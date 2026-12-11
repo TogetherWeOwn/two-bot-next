@@ -34,8 +34,6 @@ struct TestDb {
 
 impl TestDb {
     async fn new(migrate: bool) -> Result<Self, Box<dyn std::error::Error>> {
-        // Fixed approved services, empty test password. Auth/ownership failures
-        // propagate; no alternate credentials or fallback endpoints are tried.
         let host = if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             "127.0.0.1"
         } else {
@@ -59,14 +57,10 @@ impl TestDb {
             .build()
             .execute(&admin)
             .await?;
-        // Tag every pool connection with the owned schema so contention tests
-        // can attribute `pg_stat_activity` lock waits to this test alone when
-        // other suites run against the same cluster in parallel.
         let options = options.application_name(&schema);
         let pool = Self::connect(&options, &schema).await?;
         if migrate {
             sqlx::raw_sql(MIGRATION).execute(&pool).await?;
-            // Expected-schema fixture only; this is not shipped-migration proof.
             sqlx::query("ALTER TABLE operational_audit_log ADD COLUMN IF NOT EXISTS delivery_reconcile_before TEXT NULL")
                 .execute(&pool).await?;
         }
@@ -109,7 +103,6 @@ impl TestDb {
 
     async fn finish(self) -> TestResult {
         self.pool.close().await;
-        // Only the generated, run-owned schema is removed.
         QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
             .push(&self.schema)
             .push(" CASCADE")
@@ -364,8 +357,6 @@ async fn halt_is_persistent_idempotent_and_checked_per_claim_and_prepare() -> Te
         store.prepare_send(&resumed, "0").await?,
         PrepareSend::Prepared
     );
-    // A switch pulled immediately after prepare is read by the downstream
-    // pre-POST gate. Authoritative no-POST uses the same non-acceptance path.
     operator.engage_halt("456").await?;
     assert!(store.delivery_halt().await?.is_some());
     assert!(
@@ -391,7 +382,6 @@ async fn queue_is_bounded_and_excludes_rota_and_terminal_rows() -> TestResult {
             .record(&event(&format!("queue-{i:02}")), Some("123"))
             .await?;
     }
-    // Pre-existing legacy rota rows must never enter this audit API's queue.
     sqlx::query(
         "UPDATE operational_audit_log SET event_kind = 'rota_notice' WHERE entry_id = 'queue-00'",
     )
@@ -423,7 +413,6 @@ async fn failed_record_never_produces_a_send_or_a_partial_pending_row() -> TestR
         .execute(&db.pool)
         .await?;
     let mut sends = 0;
-    // Consumer contract with a fake POST: an Err has no delivery branch.
     if store
         .record(&event("write-failure"), Some("123"))
         .await
@@ -463,7 +452,6 @@ async fn switch_read_and_ack_write_errors_never_authorize_a_post() -> TestResult
     .decide();
     assert!(!decision.halted);
     assert_eq!(decision.log, Some(KillSwitchLog::ReadFailed));
-    // The legacy fail-open switch decision cannot repair failed preparation.
     assert!(store.prepare_send(&claim, "0").await.is_err());
     assert_eq!(store.get("switch-error").await?.unwrap().attempts, 0);
     assert!(store.release_unattempted(&claim).await?);
@@ -477,8 +465,6 @@ async fn switch_read_and_ack_write_errors_never_authorize_a_post() -> TestResult
         store.prepare_send(&sending, "200").await?,
         PrepareSend::Prepared
     );
-    // A fake Discord acceptance happened; then the acknowledgement DB is
-    // unavailable. Never retry the POST; recover the already-durable boundary.
     sqlx::query("ALTER TABLE operational_audit_log RENAME TO unavailable_audit")
         .execute(&db.pool)
         .await?;
@@ -504,7 +490,6 @@ async fn switch_read_and_ack_write_errors_never_authorize_a_post() -> TestResult
 #[ignore = "requires agent-testdb or CI Postgres service"]
 async fn populated_legacy_upgrade_preserves_inflight_recovery_and_halt() -> TestResult {
     let db = TestDb::new(false).await?;
-    // Frozen legacy columns, not the new migration's DDL. No app DB touched.
     sqlx::raw_sql(
         "CREATE TABLE operational_audit_log (
           entry_id TEXT PRIMARY KEY, event_kind TEXT NOT NULL, guild_id TEXT NOT NULL,

@@ -90,10 +90,6 @@ use two_bot_core::internal_actions::{
     TokenBuckets, NONCE_TTL_SECONDS, SKEW_SECONDS,
 };
 
-// ---------------------------------------------------------------------------
-// Pinned literals (spec sections 4.1 and 4.2)
-// ---------------------------------------------------------------------------
-
 const SCOPE_READ: &str = "read";
 const SCOPE_MODERATE: &str = "moderate";
 const SCOPE_ADMIN: &str = "admin";
@@ -152,10 +148,6 @@ const TABLE_COLUMNS: [&str; 10] = [
     "last_used_at",
 ];
 
-// ---------------------------------------------------------------------------
-// Pure surface: baseline adapter (offline, no database)
-// ---------------------------------------------------------------------------
-
 /// Baseline shape of the slice-0 pure surface. At baseline there is no
 /// token registry, so the adapter denies everything; every allow-case test
 /// below fails until the builder adds the inherent associated functions on
@@ -209,14 +201,8 @@ impl BaselineAdminScope for InternalFlags {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Scope map v0 over the existing verbs
-// ---------------------------------------------------------------------------
-
 #[test]
 fn scope_map_has_nineteen_rows_without_duplicates() {
-    // Guards this table against silent edits; the endpoint may grow new
-    // verbs later, which gain rows of their own.
     assert_eq!(V0_SCOPE_MAP.len(), 19);
     let mut verbs = HashSet::new();
     for (verb, scope) in V0_SCOPE_MAP {
@@ -241,9 +227,6 @@ fn read_verbs_require_read() {
 
 #[test]
 fn voice_snapshot_requires_read() {
-    // Slice 1 row: the keyless gateway-cache read maps to the read scope
-    // like the other keyless reads. The v0 map above stays pinned at
-    // nineteen rows; new verbs gain tests of their own.
     assert_eq!(
         InternalFlags::required_admin_scope("voice.snapshot"),
         Some(SCOPE_READ),
@@ -297,8 +280,6 @@ fn admin_verbs_require_admin() {
 
 #[test]
 fn role_assign_is_admin_not_moderate() {
-    // Privilege grants are admin (round-1 decision A2), even though the
-    // verb reads like membership tooling next to guild.add_member.
     assert_eq!(
         InternalFlags::required_admin_scope("role.assign"),
         Some(SCOPE_ADMIN)
@@ -323,10 +304,6 @@ fn never_verbs_have_no_scope() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Scope allowance: higher scope implies lower for reads only
-// ---------------------------------------------------------------------------
 
 #[test]
 fn every_tier_allows_read_verbs() {
@@ -361,7 +338,6 @@ fn only_explicit_moderate_allows_moderate_verbs() {
 
 #[test]
 fn exact_write_scope_matrix_and_read_implication_cover_every_existing_verb() {
-    // Literal expectations from A2, not computed using the production map.
     let cases: &[(&[&str], [bool; 3])] = &[
         (&[], [false, false, false]),
         (&[SCOPE_READ], [true, false, false]),
@@ -495,10 +471,6 @@ fn multi_scope_tokens_allow_the_union() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// Token authorize predicate: scope + guild + expiry + revocation
-// ---------------------------------------------------------------------------
-
 const GUILD: i64 = 326474832151838730;
 const OTHER_GUILD: i64 = 999988887777666555;
 const NOW: i64 = 1_791_000_000;
@@ -542,7 +514,6 @@ fn revoked_tokens_refuse_everything() {
 
 #[test]
 fn expired_tokens_refuse_at_the_boundary() {
-    // Valid while now < expires; the expiry instant itself refuses.
     assert!(
         InternalFlags::admin_token_authorizes(
             &[SCOPE_READ],
@@ -619,10 +590,6 @@ fn never_verbs_refuse_even_when_live() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Token id shape: `adm_` + 16 lowercase hex chars
-// ---------------------------------------------------------------------------
-
 #[test]
 fn well_formed_ids_validate() {
     for id in [
@@ -659,10 +626,6 @@ fn malformed_ids_refuse() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Secret hashing: sha256 hex, 32-byte minimum, hash-only storage
-// ---------------------------------------------------------------------------
 
 /// RFC 4231 / FIPS 180-2 long vector (56 bytes, over the minimum): the
 /// literal that pins the algorithm even if both sides share one crate.
@@ -718,7 +681,6 @@ fn hash_matches_an_independent_digest() {
         InternalFlags::hash_admin_token_secret(FIXTURE_SECRET).as_deref(),
         Some(FIXTURE_SECRET_SHA256)
     );
-    // Deterministic: the registry lookup re-hashes the presented secret.
     assert_eq!(
         InternalFlags::hash_admin_token_secret(FIXTURE_SECRET),
         InternalFlags::hash_admin_token_secret(FIXTURE_SECRET)
@@ -735,16 +697,10 @@ fn hash_output_never_contains_the_secret() {
         !rendered.contains("fixture-admin-token-secret"),
         "hash output must not echo the secret: {rendered}"
     );
-    // The Debug form of None (baseline) trivially passes; post-green it
-    // guards a future refactor that prints the input beside the digest.
 }
 
 #[test]
 fn baseline_adapter_stays_live_after_green() {
-    // Explicit trait paths: keeps every BaselineAdminScope method used
-    // after the builder's inherent functions shadow the unqualified calls
-    // above, so clippy `-D warnings` stays green in both states. The
-    // adapter denies/empties everything by construction.
     assert_eq!(
         <InternalFlags as BaselineAdminScope>::required_admin_scope("event.read"),
         None
@@ -773,16 +729,8 @@ fn baseline_adapter_stays_live_after_green() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Control: the HMAC/flag gate is unchanged and sufficient for service keys
-// ---------------------------------------------------------------------------
-
 #[test]
 fn hmac_service_key_path_authorizes_without_a_token() {
-    // Slice 0 adds its step AFTER this gate; the gate itself keeps its
-    // signature and behavior. Passes before and after the build.
-    // Derived (never a hardcoded HMAC-secret literal): body_hash returns 64
-    // hex chars, clearing the 32-byte key minimum.
     let secret = body_hash(b"admin-token-registry-acceptance-hmac-secret");
     let keys = KeyRing::new(parse_keys(&format!("test-key:{secret}")).expect("test key parses"));
     let raw = br#"{"action":"event.read"}"#;
@@ -791,7 +739,6 @@ fn hmac_service_key_path_authorizes_without_a_token() {
         .expect("system clock")
         .as_secs();
     let timestamp = now_secs.to_string();
-    // 32 hex chars, derived (never a hardcoded nonce literal).
     let nonce = body_hash(b"admin-token-registry-acceptance-control")[..32].to_owned();
     let signature = sign(secret.as_bytes(), &timestamp, &nonce, raw);
     let headers = AuthHeaders {
@@ -823,10 +770,6 @@ fn hmac_service_key_path_authorizes_without_a_token() {
     assert_eq!(decision.action, "event.read");
     assert_eq!(decision.key_id, "test-key");
 }
-
-// ---------------------------------------------------------------------------
-// Migration and contract files (offline: filesystem only, no database)
-// ---------------------------------------------------------------------------
 
 fn manifest_relative(path: &str) -> String {
     format!("{}/{}", env!("CARGO_MANIFEST_DIR"), path)
@@ -905,10 +848,6 @@ fn role_matrix_covers_the_registry() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Review pins: filesystem half (offline, no database)
-// ---------------------------------------------------------------------------
-
 /// Strip `--` comment lines and blank lines, then collapse every whitespace
 /// run to one space: the two chains document the same table under different
 /// file headers, so only the normalized DDL must match.
@@ -925,8 +864,6 @@ fn normalized_ddl(sql: &str) -> String {
 
 #[test]
 fn both_migrations_name_the_hash_shape_check() {
-    // Review pin 1 (named CHECK, both chains): the database probes below pin
-    // the behavior; this pins the constraint name in each chain.
     for file in [
         format!("../cutover/migrations/{CUTOVER_MIGRATION}"),
         format!("../store/migrations/{STORE_MIGRATION}"),
@@ -941,8 +878,6 @@ fn both_migrations_name_the_hash_shape_check() {
 
 #[test]
 fn both_migrations_reject_null_guild_elements() {
-    // Review pin 2 (predicate text, both chains): the guild CHECK carries
-    // exactly this predicate; the probes below pin the behavior.
     for file in [
         format!("../cutover/migrations/{CUTOVER_MIGRATION}"),
         format!("../store/migrations/{STORE_MIGRATION}"),
@@ -957,9 +892,6 @@ fn both_migrations_reject_null_guild_elements() {
 
 #[test]
 fn store_migration_matches_cutover_ddl() {
-    // Review pin 3 (store mirror): the store file is an independent copy, so
-    // a store-only constraint or index edit must fail loudly here even when
-    // every cutover-chain probe stays green.
     let cutover = normalized_ddl(&read_manifest_file(&format!(
         "../cutover/migrations/{CUTOVER_MIGRATION}"
     )));
@@ -987,10 +919,6 @@ fn store_migration_matches_cutover_ddl() {
         "store 0457 must mirror cutover 0456 exactly (comments aside)"
     );
 }
-
-// ---------------------------------------------------------------------------
-// Disposable-database pins (cutover chain, isolated database per test)
-// ---------------------------------------------------------------------------
 
 /// Whole-module gate: without the `db` feature this file is offline-only.
 #[cfg(feature = "db")]
@@ -1183,7 +1111,6 @@ mod registry_db {
         assert_eq!(row.3, vec![326474832151838730_i64]);
         assert_eq!(row.4, None, "revoked_at starts NULL (live)");
         assert_eq!(row.5, None, "last_used_at starts NULL");
-        // Lifecycle columns stay writable: revoke and touch work.
         sqlx::query(
             "UPDATE admin_api_tokens
                 SET revoked_at = $1::timestamptz, last_used_at = $1::timestamptz
@@ -1329,7 +1256,6 @@ mod registry_db {
             return;
         };
         insert_live_token(db.pool(), TEST_TOKEN).await;
-        // Every contracted column as text: the raw secret appears nowhere.
         let cells: Vec<Option<String>> = sqlx::query_scalar(
             "SELECT unnest(ARRAY[
                 token_id, secret_hash,
@@ -1375,8 +1301,6 @@ mod registry_db {
             .await
             .expect("registry drops cleanly");
         assert!(!table_exists(db.pool()).await, "drop must remove the table");
-        // Re-applying the reviewed file restores the registry: the
-        // migration is independently re-runnable, not just chain-ordered.
         let path = format!(
             "{}/../cutover/migrations/{}",
             env!("CARGO_MANIFEST_DIR"),
@@ -1388,8 +1312,6 @@ mod registry_db {
             .await
             .expect("re-apply restores the table");
         assert!(table_exists(db.pool()).await, "re-apply must restore");
-        // Historical DDL stays independently usable; it intentionally lacks
-        // the holder columns introduced by the separate forward repair.
         sqlx::query(LEGACY_INSERT_PLAIN)
             .bind(TEST_TOKEN)
             .bind(TEST_HASH)
@@ -1399,10 +1321,6 @@ mod registry_db {
             .await
             .expect("historical registry inserts after rollback");
     }
-
-    // -----------------------------------------------------------------------
-    // Review pins: database half (disposable test database only)
-    // -----------------------------------------------------------------------
 
     /// Malformed secret_hash fixtures (synthetic shape probes, never real
     /// secret material): short, non-hex, and uppercase.
@@ -1417,7 +1335,6 @@ mod registry_db {
     /// Literal INSERT shapes (sqlx 0.9 only accepts `&'static str`, so the two
     /// NULL-guild array shapes are literals, never interpolated): every
     /// timestamp bind carries `::timestamptz` like the rest of this module.
-    // Used only when explicitly probing the immutable historical base DDL.
     const LEGACY_INSERT_PLAIN: &str = "INSERT INTO admin_api_tokens
              (token_id, secret_hash, scopes, guild_ids, label, issued_by, issued_at, expires_at)
              VALUES ($1, $2, '{read}', '{1}', 'h', 'o', $3::timestamptz, $4::timestamptz)";
@@ -1518,7 +1435,6 @@ mod registry_db {
 
     #[tokio::test]
     async fn store_migration_applies_standalone_with_same_guards() {
-        // These local fixtures target ONLY shipped 0457, not the latest schema.
         const INSERT_PLAIN: &str = LEGACY_INSERT_PLAIN;
         const INSERT_NULL_GUILD: &str = "INSERT INTO admin_api_tokens
              (token_id, secret_hash, scopes, guild_ids, label, issued_by, issued_at, expires_at)
@@ -1529,8 +1445,6 @@ mod registry_db {
         let Some(db) = connect("store-standalone").await else {
             return;
         };
-        // Drop the cutover-built table, then apply ONLY the store file: the
-        // store chain must guard the registry on its own.
         sqlx::query("DROP TABLE admin_api_tokens")
             .execute(db.pool())
             .await
@@ -1545,8 +1459,6 @@ mod registry_db {
             .execute(db.pool())
             .await
             .expect("store file applies standalone");
-        // Same probes as the cutover chain: every malformed row must fail
-        // 23514, each rejected by exactly one guard.
         for (token_id, hash) in [
             ("adm_2500000000000000", BAD_HASH_SHORT),
             ("adm_2500000000000001", BAD_HASH_NON_HEX),
@@ -1585,7 +1497,6 @@ mod registry_db {
             .execute(db.pool())
             .await
             .expect("store build inserts a valid token");
-        // The live-lookup index survives the standalone apply.
         let defs: Vec<String> = sqlx::query_scalar(
             "SELECT indexdef FROM pg_indexes WHERE tablename = 'admin_api_tokens'",
         )

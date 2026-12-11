@@ -21,7 +21,6 @@ const MEMBER_TABLES: [&str; 5] = [
     "moderation_idempotency",
 ];
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 const TEST_URL: &str = "postgres://agent_test:@agent-testdb:5432/agent_test";
@@ -53,8 +52,6 @@ fn names() -> (String, Vec<String>) {
 }
 
 fn isolated(sql: &str, roles: &[String]) -> String {
-    // The read-only group name starts with the migrator group name: replace
-    // the longer name first or it becomes "<migrator>_ro".
     sql.replace("two_bot_migrator_ro", &roles[3])
         .replace("two_bot_migrator", &roles[0])
         .replace("two_bot_runtime", &roles[1])
@@ -169,8 +166,6 @@ async fn admission_as_runtime(pool: &PgPool, role: &str) -> Result<(), sqlx::Err
     result
 }
 
-// Use only the grants installed by the canonical plan on the migrated fixture.
-// The real adapter owns its transactions, so every pooled session is restricted.
 async fn preview_as_runtime(pool: &PgPool, role: &str) -> Result<(), sqlx::Error> {
     use std::time::Duration;
     use tokio::time::Instant;
@@ -300,8 +295,6 @@ fn migration_files() -> Vec<(i64, String)> {
             (version, sql)
         })
         .collect();
-    // The two ledgers are separate, but the fixtures below select by version
-    // alone, so a version reused across the chains would apply the wrong file.
     let mut seen = std::collections::BTreeSet::new();
     for (version, _) in &files {
         assert!(
@@ -313,14 +306,10 @@ fn migration_files() -> Vec<(i64, String)> {
 }
 
 async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
-    // Every real migration file in apply order, not a reduced fixture that
-    // omits trigger/sequence paths or newer tables. A new migration without a
-    // matrix row fails the offline coverage test and drifts here.
     let paths = migration_paths();
     assert!(!paths.is_empty(), "no migrations found");
     for path in paths {
         let sql = std::fs::read_to_string(&path).expect("migration file readable");
-        // Never grant a shared cluster role: isolate names even in migrations.
         execute(pool, isolated(&sql, roles)).await?;
     }
     sqlx::raw_sql("CREATE TABLE public._sqlx_migrations (version bigint PRIMARY KEY);")
@@ -419,7 +408,6 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         "SELECT * FROM public.voice_logging_settings",
     )
     .await?;
-    // Invoker trigger DML must work without runtime direct function EXECUTE.
     as_role(
         pool,
         &roles[1],
@@ -446,18 +434,13 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         $cas$;"#,
     )
     .await?;
-    // Channel runtime exclusion is DML-only and stays private to the bot.
     as_role(pool, &roles[1], "INSERT INTO public.moderation_idempotency (guild_id, idempotency_key, action, request_hash, state, claimed_at) VALUES ('channel-role-probe', 'key', 'slowmode', 'hash', 'in_flight', now()); INSERT INTO public.moderation_channel_executions (guild_id, channel_id, idempotency_key, claim_token) SELECT guild_id, 'channel', idempotency_key, claim_token FROM public.moderation_idempotency WHERE guild_id = 'channel-role-probe'; SELECT * FROM public.moderation_channel_executions; UPDATE public.moderation_channel_executions SET channel_id = 'other' WHERE guild_id = 'channel-role-probe'; DELETE FROM public.moderation_channel_executions WHERE guild_id = 'channel-role-probe'").await?;
     as_role(pool, &roles[1], "SELECT * FROM public.gateway_onboarding_jobs; INSERT INTO public.gateway_onboarding_jobs (guild_id, shard_id, session_id, seq, occurred_at_ms) VALUES ('roles', 0, 'roles', 1, 0); UPDATE public.gateway_onboarding_jobs SET state = 'running', attempts = attempts + 1 WHERE guild_id = 'roles'; DELETE FROM public.gateway_onboarding_jobs WHERE guild_id = 'roles'").await?;
-    // Migration 0200 relations are runtime-operated: event claims and panel
-    // lane leases must work under the least-privilege login.
     as_role(pool, &roles[1], "SELECT * FROM public.self_role_audit; INSERT INTO public.self_role_audit (event_id, guild_id, panel_id, member_id, source_id, source, operation, outcome, added_role_ids, removed_role_ids, created_at) VALUES ('roles-probe', 'g', 'p', 'm', 's', 'button', 'add', 'processing', '[]', '[]', '2026-01-01T00:00:00Z'); UPDATE public.self_role_audit SET reason = 'probe' WHERE event_id = 'roles-probe'; DELETE FROM public.self_role_audit WHERE event_id = 'roles-probe'").await?;
     as_role(pool, &roles[1], "SELECT * FROM public.self_role_panel_claims; INSERT INTO public.self_role_panel_claims (guild_id, member_id, panel_id, claim_token, claim_generation, processing_expires_at) VALUES ('g', 'm', 'p', 'tok', 1, now() + interval '1 minute'); UPDATE public.self_role_panel_claims SET latest_option_key = 'probe' WHERE guild_id = 'g' AND member_id = 'm' AND panel_id = 'p'; DELETE FROM public.self_role_panel_claims WHERE guild_id = 'g' AND member_id = 'm' AND panel_id = 'p'").await?;
     as_role(pool, &roles[1], "SELECT * FROM public.self_role_exchanges; INSERT INTO public.self_role_audit (event_id, guild_id, panel_id, member_id, source_id, source, operation, outcome, added_role_ids, removed_role_ids, created_at) VALUES ('exchange-roles-probe', 'g', 'p', 'm', 's', 'button', 'add', 'processing', '[]', '[]', '2026-01-01T00:00:00Z'); INSERT INTO public.self_role_exchanges (exchange_id,event_id,origin_generation,role_id,adding,compensating) VALUES ('exchange-roles-probe','exchange-roles-probe',1,'101',true,false); UPDATE public.self_role_exchanges SET disposition='no_send',completed_at=clock_timestamp() WHERE exchange_id='exchange-roles-probe'; DELETE FROM public.self_role_exchanges WHERE exchange_id='exchange-roles-probe'; DELETE FROM public.self_role_audit WHERE event_id='exchange-roles-probe'").await?;
     as_role(pool, &roles[1], "INSERT INTO public.self_role_audit (event_id, guild_id, panel_id, member_id, source_id, source, operation, outcome, added_role_ids, removed_role_ids, created_at) VALUES ('baseline-roles-probe', 'g', 'p', 'm', 's', 'button', 'add', 'processing', '[]', '[]', '2026-01-01T00:00:00Z'); INSERT INTO public.self_role_exchange_baselines (event_id) VALUES ('baseline-roles-probe'); SELECT * FROM public.self_role_exchange_baselines; UPDATE public.self_role_exchange_baselines SET legacy_pending=true WHERE event_id='baseline-roles-probe'; DELETE FROM public.self_role_exchange_baselines WHERE event_id='baseline-roles-probe'; DELETE FROM public.self_role_audit WHERE event_id='baseline-roles-probe'").await?;
     scheduled_runtime_probe(pool, &roles[1]).await?;
-    // Migration 0210 relations require runtime CRUD, including the transcript's
-    // ticket foreign key. Delete the transcript before its parent ticket.
     as_role(pool, &roles[1], "INSERT INTO public.tickets (id, guild_id, channel_id, opener_id, status, created_at) VALUES ('ticket-probe', 'g', 'c', 'm', 'open', '2026-01-01T00:00:00Z'); SELECT * FROM public.tickets; UPDATE public.tickets SET claimed_by = 'staff' WHERE id = 'ticket-probe'; INSERT INTO public.ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, claimed_by, content, message_count, created_at, purge_after) VALUES ('ticket-probe', 'g', 'c', 'm', 'staff', 'probe', 1, '2026-01-01T00:00:00Z', '2026-04-01T00:00:00Z'); SELECT * FROM public.ticket_transcripts; UPDATE public.ticket_transcripts SET content = 'updated probe' WHERE ticket_id = 'ticket-probe'; DELETE FROM public.ticket_transcripts WHERE ticket_id = 'ticket-probe'; DELETE FROM public.tickets WHERE id = 'ticket-probe'").await?;
     automod_runtime_role_regression(pool, roles).await?;
     preview_as_runtime(pool, &roles[1]).await?;
@@ -580,8 +563,6 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
 
     migrator_ro_probes(pool, roles).await?;
 
-    // Each drift starts clean, is detected, and is then restored. Effective
-    // PUBLIC/column access, attributes, inheritance and future grants all count.
     let (migrator, runtime, reader, ro) = (&roles[0], &roles[1], &roles[2], &roles[3]);
     for (change, restore) in [
         (format!("REVOKE DELETE ON public.voice_heat_hours FROM {runtime}"),
@@ -666,7 +647,6 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         findings(pool, roles).await?.is_empty(),
         "restored matrix drifted",
     )?;
-    // Reconstruct the published 1.1 contract for the historical heat backout.
     sqlx::raw_sql(
         "DROP VIEW web_v1.voice_seeding_leaderboard, web_v1.member_voice_seeding,
                    web_v1.voice_seeding_guild_summary, web_v1.guild_game_activity;
@@ -724,7 +704,6 @@ async fn exercise_music_grants(pool: &PgPool, roles: &[String]) -> Result<(), sq
 }
 
 async fn exercise_voice_heat_backout(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
-    // A pre-heat verifier has none of the newer view entries.
     let prior = ROLE_MATRIX
         .lines()
         .filter(|row| {
@@ -778,8 +757,6 @@ async fn exercise_voice_heat_grants(pool: &PgPool, roles: &[String]) -> Result<(
     .await?;
     denied(pool, &roles[1], "TRUNCATE public.voice_heat_hours").await?;
 
-    // Use the planned runtime role, not the scratch database owner, for the real
-    // writer and its explicit table lock, prune, insert and immutable replay.
     let runtime = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(
@@ -834,8 +811,6 @@ async fn exercise_voice_heat_grants(pool: &PgPool, roles: &[String]) -> Result<(
 
 async fn exercise_member_grants(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     let (migrator, runtime, reader) = (&roles[0], &roles[1], &roles[2]);
-    // Bootstrap above ran 0114 without groups. Also prove an existing deployment
-    // is repaired by the additive migration alone, executed by the object owner.
     for table in MEMBER_TABLES {
         execute(pool, format!("REVOKE ALL ON public.{table} FROM {runtime}")).await?;
     }
@@ -877,8 +852,6 @@ async fn exercise_member_grants(pool: &PgPool, roles: &[String]) -> Result<(), s
         denied(pool, runtime, &format!("DROP TABLE public.{table}")).await?;
         denied(pool, reader, &format!("SELECT * FROM public.{table}")).await?;
     }
-    // Backup/restore sequence resets and owner-level DDL remain administrative;
-    // runtime SELECT is intentionally allowed, not a blanket ban on data export.
     for sql in [
         "SELECT setval('public.moderation_member_bans_generation_seq', 1)",
         "ALTER SEQUENCE public.moderation_member_bans_generation_seq RESTART WITH 1",
@@ -914,8 +887,6 @@ async fn exercise_member_grants(pool: &PgPool, roles: &[String]) -> Result<(), s
     ).bind(reader).fetch_one(&mut *tx).await?;
     tx.rollback().await?;
     require(cannot_delegate, "runtime delegated member privileges")?;
-    // Named sequence coverage survives detachment, and effective PUBLIC/reader
-    // privileges or grant options cannot hide behind schema denial.
     for (change, expected) in [
         (format!("REVOKE SELECT ON public.moderation_warnings FROM {runtime}"), "missing table privilege:"),
         (format!("GRANT SELECT ON public.moderation_member_bans TO {runtime} WITH GRANT OPTION"), "unexpected grant option:"),
@@ -937,8 +908,6 @@ fn store_error(_: StoreError) -> sqlx::Error {
 }
 
 async fn exercise_member_store(pool: &PgPool, runtime: &str) -> Result<(), sqlx::Error> {
-    // Every connection uses the restricted group; store-owned transactions must
-    // not accidentally execute through the scratch database's admin pool.
     let setup = format!("SET ROLE {runtime}; SET search_path = public");
     let runtime_pool = PgPoolOptions::new()
         .max_connections(1)
@@ -986,8 +955,6 @@ async fn exercise_member_store(pool: &PgPool, runtime: &str) -> Result<(), sqlx:
         let jobs = store.claim_due_unbans("roles-member", due, 1).await.map_err(store_error)?;
         require(jobs.len() == 1, "runtime did not reclaim expiry")?;
         store.complete_unban(&jobs[0].request_id, &jobs[0].claim_token).await.map_err(store_error)?;
-        // The store exercised INSERT/SELECT/UPDATE and claim release DELETE.
-        // Verify remaining CRUD on every ledger, without weakening its schema.
         sqlx::raw_sql("UPDATE public.moderation_warnings SET reason = 'updated' WHERE guild_id = 'roles-member'; UPDATE public.moderation_audit SET reason = 'updated' WHERE guild_id = 'roles-member'").execute(&runtime_pool).await?;
         for table in MEMBER_TABLES {
             let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!("SELECT count(*) FROM public.{table} WHERE guild_id = 'roles-member'"))).fetch_one(&runtime_pool).await?;
@@ -1004,8 +971,6 @@ async fn automod_runtime_role_regression(
     pool: &PgPool,
     roles: &[String],
 ) -> Result<(), sqlx::Error> {
-    // The canonical plan is the only source of grants. Exercise claim fencing,
-    // ledger upserts and retention under the non-owner runtime, not the admin.
     as_role(
         pool,
         &roles[1],
@@ -1064,8 +1029,6 @@ async fn automod_runtime_role_regression(
         "automod_delivery_claims",
     ] {
         let relation = format!("public.{table}");
-        // Schema denial alone could hide accidental reader grants. Check the
-        // effective relation ACL too, including inherited/PUBLIC privileges.
         require(
             sqlx::query_scalar::<_, bool>(
                 r#"SELECT has_table_privilege($1::text, $3::text, 'SELECT')
@@ -1102,13 +1065,6 @@ async fn automod_runtime_role_regression(
 }
 
 async fn role_matrix_b2_regression(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
-    // PR-B2: six runtime tables allow runtime DML; two migrator-only tables
-    // allow the migrator and deny runtime/reader. Feeds, join-risk,
-    // containment and the channel-execution fence are gateway-written;
-    // erasure audit is operator-only and invite campaigns is a redirect
-    // store with no gateway path (see feeds_store, join_risk_store,
-    // containment_store, channel_moderation_store; erasure_cli is
-    // operator-only; invite_campaigns has no runtime caller).
     as_role(
         pool,
         &roles[1],
@@ -1175,7 +1131,6 @@ async fn role_matrix_b2_regression(pool: &PgPool, roles: &[String]) -> Result<()
         DELETE FROM public.containment_events WHERE audit_entry_id = 'contain-probe';"#,
     )
     .await?;
-    // Migrator-only: the migrator writes; runtime and reader are denied.
     as_role(
         pool,
         &roles[0],
@@ -1281,7 +1236,6 @@ async fn role_matrix_b2_regression(pool: &PgPool, roles: &[String]) -> Result<()
 /// Denied operations must stay denied; granted reads must keep working.
 async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     let ro = &roles[3];
-    // Plan-run reads: ledger pending versions plus ordinary bot tables.
     as_role(
         pool,
         ro,
@@ -1313,7 +1267,6 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         "read-only migrator least-privilege ACL differs",
     )?;
     for sql in [
-        // DML is never allowed, not even on tables it can read.
         "INSERT INTO public.members (member_id) VALUES ('ro-probe')",
         "UPDATE public.members SET member_id = 'ro-probe'",
         "DELETE FROM public.members",
@@ -1324,12 +1277,10 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         "DELETE FROM public.voice_create_reservations",
         "TRUNCATE public.voice_create_reservations",
         "INSERT INTO public._sqlx_migrations (version) VALUES (-1)",
-        // DDL is never allowed.
         "CREATE TABLE public.ro_probe (id int)",
         "CREATE TEMP TABLE ro_probe (id int)",
         "CREATE SCHEMA ro_probe",
         "ALTER TABLE public.members ADD COLUMN forbidden int",
-        // No sequence, function or web-view access.
         "SELECT nextval('public.guild_settings_cas_seq')",
         "SELECT last_value FROM public.guild_settings_cas_seq",
         "SELECT public.guild_settings_assign_version()",
@@ -1370,7 +1321,6 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
 
 async fn verifier_gap_regressions(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     let (migrator, runtime, reader) = (&roles[0], &roles[1], &roles[2]);
-    // Catalog probes inspect privileges only; never read password verifiers or files.
     as_role(pool, reader, "SELECT count(*) FROM pg_catalog.pg_class; SELECT count(*) FROM information_schema.columns; SELECT pg_catalog.lower('OK')").await?;
     denied(pool, reader, "SELECT rolname FROM pg_catalog.pg_authid").await?;
     denied(
@@ -1404,7 +1354,6 @@ async fn verifier_gap_regressions(pool: &PgPool, roles: &[String]) -> Result<(),
         (format!("GRANT EXECUTE ON FUNCTION public.guild_settings_assign_version() TO {runtime}"), "function privilege differs:"),
         ("GRANT EXECUTE ON FUNCTION public.guild_settings_assign_version() TO PUBLIC".to_owned(), "function privilege differs:"),
         ("ALTER FUNCTION public.guild_settings_assign_version() SECURITY DEFINER".to_owned(), "function owner/security differs:"),
-        // A provider schema becomes reachable once anyone grants USAGE on it.
         ("CREATE SCHEMA provider_ext; CREATE FUNCTION provider_ext.probe() RETURNS integer LANGUAGE sql AS 'SELECT 1'; GRANT USAGE ON SCHEMA provider_ext TO PUBLIC".to_owned(), "function privilege differs:"),
     ] {
         let detected = transactional_drift(pool, roles, &change).await?;
@@ -1441,7 +1390,6 @@ async fn verifier_gap_regressions(pool: &PgPool, roles: &[String]) -> Result<(),
             &format!("false boolean drifted: {spelling}"),
         )?;
     }
-    // Reapplication must repair revoked owner rights and detached serial sequences.
     execute(pool, format!("REVOKE SELECT ON public.members FROM {migrator}; REVOKE EXECUTE ON FUNCTION web_v1._iso(timestamptz) FROM {migrator}; ALTER SEQUENCE public.events_id_seq OWNED BY NONE; REVOKE USAGE, SELECT ON SEQUENCE public.events_id_seq FROM {runtime}")).await?;
     execute(pool, isolated(&database_roles::plan(), roles)).await?;
     require(
@@ -1605,19 +1553,14 @@ async fn migrator_membership_scenarios(
     if creation_self_grant.is_some() {
         return Ok(());
     }
-    // 2. Re-run over the unusable ADMIN-only row: it needs a temporary grant,
-    // which must be distinct from, and removed without touching, that row.
     plan_preserves_memberships(admin, provisioner_pool, roles, "ADMIN-only row").await?;
     cannot_set_role(provisioner_pool, migrator).await?;
-    // 3. A usable direct membership granted by someone else keeps its options.
     execute(
         admin,
         format!("GRANT {migrator} TO {provisioner} WITH ADMIN FALSE, INHERIT TRUE, SET TRUE"),
     )
     .await?;
     plan_preserves_memberships(admin, provisioner_pool, roles, "operator-granted row").await?;
-    // 4. A usable membership the identity granted itself: the old unconditional
-    // `REVOKE ... FROM CURRENT_USER` deleted exactly this row.
     execute(admin, format!("REVOKE {migrator} FROM {provisioner}")).await?;
     execute(
         admin,
@@ -1633,16 +1576,12 @@ async fn migrator_membership_scenarios(
     )
     .await?;
     plan_preserves_memberships(admin, provisioner_pool, roles, "self-granted usable row").await?;
-    // 5. A superuser provisioner with an explicit membership: the old revoke
-    // ran with the bootstrap superuser as grantor and removed that row.
     execute(
         admin,
         format!("GRANT {migrator} TO {superuser} WITH ADMIN FALSE, INHERIT TRUE, SET TRUE"),
     )
     .await?;
     plan_preserves_memberships(admin, superuser_pool, roles, "superuser membership").await?;
-    // 6. A self-granted membership that cannot be used would need its options
-    // rewritten to proceed: refuse, and change nothing.
     execute(
         admin,
         format!("REVOKE {migrator} FROM {provisioner} GRANTED BY {provisioner}"),
@@ -1694,7 +1633,7 @@ async fn scratch_membership_run(creation_self_grant: Option<&str>) {
     let url = match std::env::var("TWO_ROLES_TEST_DATABASE_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") => TEST_URL.to_owned(),
-        Err(_) => return, // Offline suite: explicitly requested and CI tests never skip.
+        Err(_) => return,
     };
     let options = test_database::test_options(&url).expect("refusing non-test-container target");
     let admin = PgPoolOptions::new()
@@ -1736,7 +1675,6 @@ async fn scratch_membership_run(creation_self_grant: Option<&str>) {
         .connect_with(options.clone().username(&superuser).database(&name))
         .await
         .unwrap();
-    // The fully migrated state, built by the non-superuser database owner.
     let setup = async {
         for (_, migration) in migration_files() {
             execute(&provisioner_pool, isolated(&migration, &roles)).await?;
@@ -1764,7 +1702,6 @@ async fn scratch_membership_run(creation_self_grant: Option<&str>) {
     .await;
     provisioner_pool.close().await;
     superuser_pool.close().await;
-    // Clean up even if a scenario failed. Only generated owned names.
     execute(&admin, format!("DROP DATABASE {name}"))
         .await
         .unwrap();
@@ -1782,7 +1719,7 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     let url = match std::env::var("TWO_ROLES_TEST_DATABASE_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") => TEST_URL.to_owned(),
-        Err(_) => return, // Offline suite: explicitly requested and CI tests never skip.
+        Err(_) => return,
     };
     let options = test_database::test_options(&url).expect("refusing non-test-container target");
     let admin = PgPoolOptions::new()
@@ -1793,10 +1730,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     let (name, roles) = names();
     let provisioner = format!("{name}_p");
     let migrator_login = format!("{name}_l");
-    // Non-superuser CREATEROLE provisioning identity owning the scratch
-    // database, plus a plain login that becomes the dedicated migrator login.
-    // Trust auth on the disposable cluster takes the empty password, exactly
-    // like the existing acceptance test.
     execute(
         &admin,
         format!("CREATE ROLE {provisioner} LOGIN CREATEROLE"),
@@ -1817,7 +1750,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
         .connect_with(options.clone().username(&provisioner).database(&name))
         .await
         .unwrap();
-    // Build the 29-version state as the provisioning identity.
     let all = migration_files();
     let mut ledger = 0usize;
     for (version, migration) in &all {
@@ -1830,7 +1762,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
         }
     }
     require(ledger == STAGING_LEDGER29.len(), "29-state incomplete").unwrap();
-    // This historical schema has the 1.0 views and helpers, but no heat table.
     let (prior, _) = include_str!("../../../sql/web_v1.sql")
         .split_once("-- Voice heat contract 1.1: trailing 28 complete UTC days; all 168 cells.")
         .expect("heat publication suffix");
@@ -1865,7 +1796,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     .execute(&provision_pool)
     .await
     .unwrap();
-    // The default phase still fails closed on the absent relations.
     let error = execute(
         &provision_pool,
         isolated(
@@ -1891,8 +1821,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
         .execute(&provision_pool)
         .await
         .unwrap();
-    // The bootstrap phase transfers the existing objects as the non-superuser
-    // identity, using the ephemeral SET membership for this transaction only.
     execute(
         &provision_pool,
         isolated(
@@ -1903,9 +1831,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     .await
     .unwrap();
     cannot_set_role(&provision_pool, &roles[0]).await.unwrap();
-    // Part A equivalent (operator action): the dedicated migrator login joins
-    // the migrator group. It keeps SET membership; the provisioning identity
-    // does not.
     execute(&admin, format!("GRANT {} TO {migrator_login}", roles[0]))
         .await
         .unwrap();
@@ -1924,7 +1849,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
         .connect_with(options.clone().username(&migrator_login).database(&name))
         .await
         .unwrap();
-    // Apply every pending migration as a SET ROLE member, then record them.
     let mut pending = Vec::new();
     for (version, migration) in &all {
         if !STAGING_LEDGER29.contains(version) {
@@ -1950,8 +1874,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     .execute(&migrator_pool)
     .await
     .unwrap();
-    // The full phase is idempotent once every object exists; the ephemeral
-    // grant is re-acquired and revoked on each run.
     for _ in 0..2 {
         execute(
             &provision_pool,
@@ -1964,8 +1886,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
         .unwrap();
         cannot_set_role(&provision_pool, &roles[0]).await.unwrap();
     }
-    // Verify as the superuser: the provisioning identity intentionally keeps
-    // no schema access after the transfer, and catalog inspection needs none.
     let scratch_admin = PgPoolOptions::new()
         .max_connections(1)
         .connect_with(options.database(&name))
@@ -1989,7 +1909,6 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     provision_pool.close().await;
     migrator_pool.close().await;
     scratch_admin.close().await;
-    // Clean up even if a privilege probe failed. Only generated owned names.
     execute(&admin, format!("DROP DATABASE {name}"))
         .await
         .unwrap();
@@ -2006,7 +1925,7 @@ async fn scratch_database_enforces_roles_and_detects_drift() {
     let url = match std::env::var("TWO_ROLES_TEST_DATABASE_URL") {
         Ok(url) => url,
         Err(_) if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") => TEST_URL.to_owned(),
-        Err(_) => return, // Offline suite: explicitly requested and CI tests never skip.
+        Err(_) => return,
     };
     let options = test_database::test_options(&url).expect("refusing non-test-container target");
     let admin = PgPoolOptions::new()
@@ -2025,7 +1944,6 @@ async fn scratch_database_enforces_roles_and_detects_drift() {
         .unwrap();
     let result = exercise(&pool, &roles).await;
     pool.close().await;
-    // Clean up even if a privilege probe failed. Only generated owned names.
     execute(&admin, format!("DROP DATABASE {name}"))
         .await
         .unwrap();

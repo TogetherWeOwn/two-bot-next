@@ -77,8 +77,6 @@ async fn audit(
 async fn mismatched_reason_audit_row_leaves_setter_unknown() {
     let (store, fixture) = database().await;
     let record = seed(&store, REASON, LOCKED_AT).await;
-    // An older cycle's successful lockdown by the same actor, with a
-    // different saved reason, must not attribute this record's setter.
     audit(
         &store,
         "reason-mismatch",

@@ -82,7 +82,6 @@ fn route(router: &InteractionRouter, name: &str, guild: Option<u64>, bits: Optio
         name,
         guild_id: guild,
         actor_permissions: bits,
-        // A same-named enabled custom row must never widen a builtin.
         custom_row: Some(true),
     }))
 }
@@ -162,7 +161,6 @@ fn guild_fence_and_unresolved_permissions() {
             let expected = case[expected_key].as_str().unwrap();
             let got = route(&router, name, ctx_guild, bits);
             let matches = match expected {
-                // Unresolved bits: the route's own deny string.
                 "ModerationPermission" | "RequiredPermission" => {
                     Some(got.as_str()) == route_row["deny"].as_str()
                 }

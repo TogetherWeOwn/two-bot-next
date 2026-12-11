@@ -57,8 +57,6 @@ struct ArchiveDirectory(PathBuf);
 impl ArchiveDirectory {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Same fallback as backup::dump_file's publication tests, not a literal
-        // /tmp directory. Controller runs keep every archive in run-owned scratch.
         let root = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
             .or_else(|| std::env::var_os("RUNNER_TEMP"))
             .map(PathBuf::from)
@@ -91,9 +89,6 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-// Audit for AssertSqlSafe below: identifiers come from the isolated database's
-// catalog and are escaped, or from checked-in allowlists/literal test SQL. The
-// fixture is checked-in SQL; no URL, archive cell or external input becomes SQL.
 fn audited(sql: String) -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(sql)
 }
@@ -181,8 +176,6 @@ async fn voice_control_fields(pool: &PgPool) -> Vec<(String, bool, Option<String
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TableSnapshot {
     columns: Vec<(String, String)>,
-    // Keep actual NULL distinct from the text "NULL" and avoid delimiter-based
-    // comparisons (fixtures also contain pipes, newlines, Unicode and JSON text).
     rows: Vec<Vec<Option<String>>>,
 }
 
@@ -353,8 +346,6 @@ fn write_raw_archive(path: &Path, contents: &DumpContents) {
         &serde_json::to_value(&contents.manifest).unwrap(),
     )
     .unwrap();
-    // Intentionally not FK order. Children such as lfg_signups precede parents;
-    // rows within a table are reversed too. Restore must use its own ordering.
     for (table, rows) in contents.buffers.iter().rev() {
         for row in rows.iter().rev() {
             write_line(
@@ -639,7 +630,6 @@ async fn allocate_owned_sequences(
 ) -> BTreeMap<(String, String), (i64, i64)> {
     let mut allocated = BTreeMap::new();
     for sequence in owned_sequences(pool).await {
-        // 0113 retry queue tickets are drawn from the ownership generation.
         let shared = if (sequence.table.as_str(), sequence.column.as_str())
             == ("moderation_member_bans", "generation")
         {
@@ -682,9 +672,6 @@ async fn allocate_owned_sequences(
     }
     assert!(allocated.contains_key(&("internal_idempotency".into(), "intent_id".into())));
     assert!(allocated.contains_key(&("internal_action_log".into(), "audit_id".into())));
-    // Fresh drill targets run real migrations only: the test-only
-    // backup_identity allocator does not exist there. Every caller that has
-    // it keeps this increment pinned.
     if let Some((_, increment)) = allocated.get(&("members".into(), "backup_identity".into())) {
         assert_eq!(*increment, 3, "test identity uses a non-default increment");
     }
@@ -695,8 +682,6 @@ async fn assert_default_inserts(
     pool: &PgPool,
     allocations: &BTreeMap<(String, String), (i64, i64)>,
 ) {
-    // Every currently migrated owned sequence gets a real DEFAULT allocation
-    // through INSERT as well as nextval(). No explicit id is bound here.
     // GENERATED ALWAYS must remain ALWAYS, while restore uses OVERRIDING SYSTEM VALUE.
     // https://www.postgresql.org/docs/16/sql-insert.html
     let inserts = [
@@ -726,9 +711,6 @@ async fn assert_default_inserts(
         );
     }
     for (table, column, statement) in inserts {
-        // Fresh drill targets run real migrations only: the test-only
-        // backup_identity allocator has no target column there, so its case
-        // is covered by the reused-target callers instead.
         let Some((allocated, increment)) = allocations.get(&(table.to_owned(), column.to_owned()))
         else {
             continue;
@@ -920,10 +902,6 @@ async fn migrated_tables_are_explicitly_classified_and_catalog_fks_are_parent_fi
             "migrated table {table} is neither DUMP_TABLES nor EXCLUDED_TABLES"
         );
     }
-    // Both chains share the backup. Inventory every persistent store CREATE,
-    // plus the explicit quoted, same-file CREATE/DROP authority reference.
-    // The helper is not a persistent exclusion. Its runtime success/refusal
-    // cleanup is independently covered by admin_registry_repair_acceptance.
     let store_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../store/migrations");
     let output = store_inventory_command()
         .arg(store_dir)
@@ -995,9 +973,6 @@ async fn migrated_tables_are_explicitly_classified_and_catalog_fks_are_parent_fi
             "destination-owned {table}.{column} is not migrated"
         );
     }
-    // Restore resets every owned serial/identity sequence. Any other sequence
-    // must be a deliberate choice: version_seq is restarted explicitly and
-    // cas_seq feeds the destination-owned guild_settings.cas_version.
     let standalone: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind = 'S' AND n.nspname = current_schema() \
@@ -1087,7 +1062,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         .iter()
         .all(|table| !EXCLUDED_TABLES.contains(&table.name.as_str())));
 
-    // Independent, freshly migrated destination, not a wipe of the source DB.
     let target = database().await.expect("test bootstrap already configured");
     let pool = target.pool();
     watermark::reserve(pool, live_guild, 0, 2).await.unwrap();
@@ -1148,11 +1122,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         report.quarantined_unbans, 0,
         "terminal expiries stay terminal"
     );
-    // The seed's legacy voice rows are the pre-0469/0470 shape: restore
-    // replays both translations instead of round-tripping them into stores
-    // nothing reads. Every other table matches the archive exactly; the
-    // four voice tables get the translated state asserted below, and that
-    // state is the baseline for the restores that follow.
     assert_eq!(report.translated_voice_command_roles, 4);
     assert_eq!(report.translated_voice_command_role_members, 3);
     assert_eq!(report.translated_voice_creation_gates, 3);
@@ -1173,9 +1142,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         vec![
             (
                 "100000000000000001".to_owned(),
-                // 'kick' keeps the enforced list over the legacy one,
-                // 'limit' moves across empty, 'notavoicecommand' is dropped,
-                // 'template' was only ever in the enforced store.
                 json!({"kick": ["100000000000000041", "100000000000000042"],
                        "limit": [], "template": []}),
             ),
@@ -1188,13 +1154,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         ],
         "0469 replay merges legacy restrictions into the enforced store"
     );
-    // The 0470 replay then merges the legacy creation switch and command
-    // role into the same store, tighten only: guild ...001's enforced
-    // values were already tighter than its legacy row and win unchanged,
-    // ...002 turns creation off and gains the imported role, ...003 gains
-    // the imported role on the row the 0469 replay inserted (which starts
-    // from the column defaults, hence creation on), and ...004 has its
-    // enforced row inserted with creation off.
     let control_fields_after = voice_control_fields(pool).await;
     assert_eq!(
         control_fields_after[0], control_fields_before[0],
@@ -1233,9 +1192,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         mirror_fields, control_fields_after,
         "the replay syncs the legacy mirror columns to the enforced values"
     );
-    // Gate decisions, not row equality: decode every restored row in full —
-    // creation switch, required role and per-command restrictions — and run
-    // non-admin members through the runtime gates, for all four merge cases.
     let gate_controls = |guild: &str| AccessControls {
         room_creation_enabled: control_fields_after
             .iter()
@@ -1274,8 +1230,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         roles: roles.to_vec(),
     };
     let roleless = member(&[]);
-    // ...001: the enforced values were already tighter, so the displaced
-    // legacy command role admits nobody and the enforced one still does.
     let enforced = gate_controls("100000000000000001");
     assert!(
         !may_create_room(&enforced),
@@ -1296,7 +1250,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         AccessDecision::Deny(AccessDenyReason::CommandRestricted),
         "a legacy restriction with no member roles denies every non-admin"
     );
-    // ...002: the imported switch and role land on a permissive row.
     let merged = gate_controls("100000000000000002");
     assert!(
         !may_create_room(&merged),
@@ -1312,9 +1265,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         AccessDecision::Allow,
         "holders of the imported role still pass the gate"
     );
-    // ...003: the imported role lands on the row the 0469 replay inserted,
-    // on top of the translated 'private' restriction, so a member needs
-    // both roles: either one alone is denied by the other gate.
     let inserted = gate_controls("100000000000000003");
     assert!(
         may_create_room(&inserted),
@@ -1344,8 +1294,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         AccessDecision::Allow,
         "holders of both roles pass both gates"
     );
-    // ...004: the translation inserts the enforced row with creation off;
-    // the switch gates creation only, never commands on existing rooms.
     let switched_off = gate_controls("100000000000000004");
     assert!(
         !may_create_room(&switched_off),
@@ -1419,7 +1367,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         let modes_before = triggers(pool).await;
         dirty_target(pool).await;
         forget_moderation_history(pool).await;
-        // Keep the floors in force before the last restore.
         floors.extend(allocation_floors(pool, &reversed.manifest.sequence_marks).await);
         let cas_before = next_cas_token(pool).await;
         let report = restore(pool, &reversed_path)
@@ -1449,8 +1396,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     assert_guards_work(pool).await;
     assert_eq!(snapshot(pool, &ledgers).await, ledger_before);
     let allocations = allocate_owned_sequences(pool, false, &floors).await;
-    // dirty_target allocated identities on the target past the restored 313;
-    // their rows are gone, but restore must not rewind the allocator onto them.
     assert!(
         allocations[&("members".into(), "backup_identity".into())].0 > 316,
         "the target's own high-water survives restore"
@@ -1466,7 +1411,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     );
     let inserted_version: i64 = sqlx::query_scalar("INSERT INTO guild_settings (guild_id, key, value, version, updated_by) VALUES ('100000000000000001', 'TWO_BACKUP_TEST', 'true', nextval('guild_settings_version_seq'), 'post-restore') RETURNING version").fetch_one(pool).await.unwrap();
     assert_eq!(inserted_version, 85);
-    // Durable dedupe remains enforceable, not merely present in the dump.
     for statement in [
         "INSERT INTO internal_nonces SELECT * FROM internal_nonces WHERE nonce_hash = repeat('a', 64)",
         "INSERT INTO internal_clock_high_water SELECT * FROM internal_clock_high_water",
@@ -1536,8 +1480,6 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
     let guild_count =
         "SELECT human_member_count FROM guild_counters WHERE guild_id = '100000000000000001'";
 
-    // A migrated singleton alone is not an installed contract. Restore also
-    // accepts a pre-heat target; bring its table back before installing the views.
     assert!(restore(pool, &old).await.unwrap().ok);
     let unpublished: String = sqlx::query_scalar("SELECT contract_version FROM web_contract_meta")
         .fetch_one(pool)
@@ -1679,7 +1621,6 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         assert_eq!(snapshot(pool, &ledgers).await, ledger_before);
     }
 
-    // An older v3 restore could leave the view installed with no backing row.
     sqlx::raw_sql(
         "DELETE FROM web_contract_meta WHERE singleton;
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
@@ -1757,7 +1698,6 @@ async fn restore_sql_failures_and_late_sequence_exhaustion_roll_back_data_guards
     write_archive(&bad_fk_path, &bad_fk);
     dirty_target(pool).await;
     forget_moderation_history(pool).await;
-    // Dirty sequence state too: rollback must not leave a reset high-water mark.
     for sequence in owned_sequences(pool).await {
         sqlx::query("SELECT nextval($1::regclass)")
             .bind(sequence.name)
@@ -1846,7 +1786,6 @@ async fn restore_sql_failures_and_late_sequence_exhaustion_roll_back_data_guards
 }
 
 fn assert_archive_omits_recovery_boundary(archive: &DumpContents) {
-    // Later migrations may be recorded while 0475 is still missing.
     assert!(!archive.manifest.cutover_migrations.contains(&475));
     let windows = archive
         .manifest
@@ -1900,8 +1839,6 @@ fn remove_recovery_boundary(snapshot: &mut Snapshot) {
 
 #[tokio::test]
 async fn pre_0475_current_archive_and_migration_fence_event_instance_windows() {
-    // Build the pre-0475 schema and ledger so the current writer reads both
-    // from PostgreSQL.
     let migrations = Migrator::with_migrations(
         CUTOVER_MIGRATIONS
             .iter()
@@ -2015,8 +1952,6 @@ async fn v15_archive_restores_and_clears_newer_event_instance_windows_without_ba
     let inspected = inspect(&old_path).expect("released v15 archive remains readable");
     assert_eq!(inspected.manifest.version, 15);
     assert_eq!(inspected.manifest.missing_tables(), newer);
-    // The v15 archive carries no windows. A destination window must not
-    // survive, and no window may be invented from the restored bindings.
     forget_moderation_history(pool).await;
     let report = restore(pool, &old_path).await.unwrap();
     assert!(report.ok);
@@ -2050,9 +1985,6 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
     let mut legacy = inspect(&source).unwrap();
     legacy.manifest.version = 3;
     legacy.manifest.sequence_marks.clear();
-    // The frozen writer's fixture is tested in backup_roundtrip. Here synthesize
-    // its required 22-table envelope using valid REAL migrated prefix rows, and
-    // omit every later table to exercise cutover compatibility (no fake DDL).
     legacy.manifest.tables = DUMP_TABLES
         .iter()
         .take(22)
@@ -2098,12 +2030,6 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
     let legacy_path = directory.path("v3-real-migrated-prefix.ndjson.gz");
     write_archive(&legacy_path, &legacy);
 
-    // Missing legacy subsystems may be omitted only when their archive is empty.
-    // Refuse nonempty data BEFORE touching current tables or guard modes.
-    // No optional-legacy table exists in this tree (every covered table is
-    // migrated), so there is no live absent table to poison: the refusal
-    // below runs only while the coverage list names one. Forgetting moderation
-    // history stays unconditional: the v3 restore below requires it.
     forget_moderation_history(pool).await;
     if let Some(absent_name) = OPTIONAL_LEGACY_TABLES.first() {
         let mut incompatible = copy_contents(&legacy);
@@ -2271,7 +2197,6 @@ fn shipped_drill_script(archives: &Path, binary: &Path) -> String {
 
 fn shipped_cli(command: &mut Command, label: &str) -> Output {
     let output = command.output().expect("start the shipped two-bot binary");
-    // Drill evidence for the CI log. The CLI never prints database URLs.
     eprintln!(
         "--- {label}: {}\n{}{}",
         output.status,
@@ -2369,7 +2294,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         tables.len()
     );
 
-    // An older archive the newest-file selector must pass over.
     let directory = ArchiveDirectory::new();
     let decoy = directory.path("two-funnel-20000101T000000Z.ndjson.gz");
     std::fs::write(&decoy, b"not a backup").unwrap();
@@ -2409,8 +2333,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         "the shipped backup records the simulated pre-0469 source evidence"
     );
 
-    // Each run allocates a NEW migrated scratch database and retains its
-    // evidence, as the drill unit does. Nothing restores into a reused target.
     let guard_before = triggers(source).await;
     let script = shipped_drill_script(&directory.0, &binary);
     let evidence_root = directory.path("drill-evidence");
@@ -2428,7 +2350,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
                     "postgres://agent_test:@agent-testdb:5432/postgres",
                 )
                 .env("TWO_RESTORE_DRILL_EVIDENCE_DIR", &evidence_root)
-                // The unit's own `Environment=` bound; the archive is seconds old.
                 .env("TWO_RESTORE_DRILL_MAX_ARCHIVE_AGE_S", "172800"),
             &format!("restore drill, month {month}"),
         );
@@ -2465,7 +2386,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
             target_name.starts_with("two_next_restore_drill_"),
             "month {month}: drill allocates its own target"
         );
-        // The retained copy must be the newest published archive, not the decoy.
         let retained = std::fs::read(dir.join("archive.ndjson.gz")).expect("retained archive copy");
         assert_eq!(
             retained.len() as u64,
@@ -2482,8 +2402,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
             json!(0),
             "month {month}: terminal fixture expiry stays terminal"
         );
-        // The test-only backup_identity column rides the archive but has no
-        // migrated target column; restore reports it dropped, never lost rows.
         assert_eq!(
             receipt["dropped_columns"],
             json!({"members": ["backup_identity"]}),
@@ -2528,9 +2446,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
                 after[table].rows.len()
             );
         }
-        // The test-only backup_identity column rides the archive but has no
-        // migrated target column; restore drops it (see receipt above) while
-        // every real column round-trips exactly.
         let mut expected = before.clone();
         if let Some(members) = expected.get_mut("members") {
             if let Some(index) = members
@@ -2687,8 +2602,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         drill_targets[0], drill_targets[1],
         "consecutive drills allocate independent targets"
     );
-    // Only the two generated drill-owned targets verified above are removed.
-    // The shipped allocator never drops databases or prunes drill evidence.
     let admin = drill_target_pool("postgres").await;
     for name in &drill_targets {
         sqlx::query(audited(format!("DROP DATABASE \"{name}\"")))
@@ -2717,8 +2630,6 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
         return;
     };
     let pool = db.pool();
-    // A live pending occurrence as a pre-0142 writer left it: claimed with a
-    // nonce while the fence column did not exist yet.
     sqlx::query(
         "INSERT INTO scheduled_messages
            (id, guild_id, channel_id, body, next_run_at, interval_seconds, enabled,
@@ -2736,7 +2647,6 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
     let fresh = directory.path("scheduled.ndjson.gz");
     dump(pool, &fresh).await.unwrap();
 
-    // A current archive restores the recorded fence faithfully.
     let report = restore(pool, &fresh).await.unwrap();
     assert!(report.ok);
     let (claim, nonce, fenced) = scheduled_pending(pool).await;
@@ -2744,8 +2654,6 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
     assert_eq!(nonce.as_deref(), Some("synthetic-nonce"));
     assert!(!fenced, "a recorded clear fence restores faithfully");
 
-    // Strip the fence column the way a pre-0142 writer never wrote it: the
-    // manifest entry (with its parallel type) and every row cell go together.
     let mut old = copy_contents(&inspect(&fresh).unwrap());
     let table = old
         .manifest

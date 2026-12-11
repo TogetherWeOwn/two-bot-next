@@ -81,7 +81,6 @@ async fn audit_rows(pool: &PgPool) -> Vec<(String, String, String, Option<String
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_applies_mee6_payload_and_refuses_live_collisions() {
     let pool = isolated_pool().await;
-    // Legacy `importMee6 preserves first text trigger` vectors.
     let parsed = parse(&json!([
         {"command": "faq", "response": "Read {server} rules"},
         {"command": "FAQ", "response": "second faq"},
@@ -118,7 +117,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
         .expect("welcome stored");
     assert_eq!(welcome.template, "hi {user}");
 
-    // A live admin row with different content is a collision, not an update.
     let live = StoredCommand {
         guild_id: GUILD.to_owned(),
         name: "live".to_owned(),
@@ -149,7 +147,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
         "refused import leaves the live row alone"
     );
 
-    // Explicit overwrite with the capability updates the row.
     let forced = parse(&json!({
         "commands": [{"command": "live", "description": "MEE6 FAQ", "response": "imported answer"}],
         "overwrite": true,
@@ -167,7 +164,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
         "imported answer"
     );
 
-    // Round trip: exporting the stored state and diffing it is a no-op.
     let rows = store::list_commands(&pool, GUILD).await.expect("list");
     let exported = serde_json::to_value(export_document(&rows)).expect("export serializes");
     let reparsed = parse(&exported);
@@ -197,8 +193,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_skips_reserved_and_invalid_definitions() {
     let pool = isolated_pool().await;
-    // Legacy `import capacity ignores invalid and reserved definitions`
-    // vectors (without the artificial budget override).
     let parsed = parse(&json!([
         {"command": "rank", "response": "reserved"},
         {"command": "empty-template", "response": "{unsupported.placeholder}"},
@@ -256,7 +250,6 @@ async fn import_overwrite_requires_the_capability() {
         "capability refusal audits nothing"
     );
 
-    // Same content converges (legacy `repeated imports converge`).
     let repeated = service::import(&pool, GUILD, ACTOR, &seed, false, "import-repeat", AT)
         .await
         .expect("repeat applies");

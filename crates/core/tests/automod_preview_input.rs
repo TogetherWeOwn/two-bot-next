@@ -42,8 +42,6 @@ fn strict_decode_refuses_unknown_duplicated_and_mistyped() {
         decode(&[("mentions", PreviewOptionValue::Integer(1))]),
         Err(PreviewInputRefusal::MissingText)
     );
-    // The unknown name is attacker-controlled vocabulary: the fixed refusal
-    // must not echo it.
     let refusal = decode(&[
         ("nope <@everyone>", PreviewOptionValue::Text("x")),
         text("hi"),
@@ -74,7 +72,6 @@ fn decoded_debug_redacts_content_including_nested_and_alternate_output() {
         assert!(!output.contains("PRIVATE_ATTACHMENT_SENTINEL"));
         assert!(output.contains("[REDACTED]"));
     }
-    // Exact output excludes excerpts, transformed content and content hashes.
     assert_eq!(format!("{input:?}"), "DecodedPreviewInput { text: [REDACTED], text_len_utf16: 24, mention_count: 0, attachment_names: [REDACTED] }");
     let mut same_shape = input.clone();
     same_shape.text = "DIFFERENT_SECRET_CONTENT".to_owned();

@@ -91,18 +91,15 @@ fn configured_count_inside_window_trips_repeat_sanction() {
     assert_eq!(policy.repeated_message_window_seconds, 10);
 
     let mut repeats = RepeatTracker::default();
-    // N - 1 copies stay clean, including past the default count of three.
     for (id, at) in [(1, T0), (2, T0 + 3_000), (3, T0 + 6_000)] {
         let copy = message(GUILD, AUTHOR, id, "buy cheap gold", at);
         assert_eq!(match_automod(&copy, policy, &mut repeats), None);
     }
-    // The Nth copy lands exactly one window after the first: inclusive cutoff.
     let nth = message(GUILD, AUTHOR, 4, "buy cheap gold", T0 + 10_000);
     assert_eq!(
         match_automod(&nth, policy, &mut repeats),
         Some(AutomodFilter::RepeatedMessage)
     );
-    // A repeat hit is an ordinary violation on the configured ladder.
     assert_eq!(
         sanction_for(1, &policy.sanctions).action,
         SanctionAction::Delete
@@ -113,10 +110,8 @@ fn configured_count_inside_window_trips_repeat_sanction() {
         let copy = message(GUILD, AUTHOR, id, "buy cheap gold", at);
         assert_eq!(match_automod(&copy, policy, &mut late), None);
     }
-    // One millisecond later the first copy is outside the window: three remain.
     let outside = message(GUILD, AUTHOR, 4, "buy cheap gold", T0 + 10_001);
     assert_eq!(match_automod(&outside, policy, &mut late), None);
-    // The streak continues from the copies still inside the window.
     let next = message(GUILD, AUTHOR, 5, "buy cheap gold", T0 + 10_002);
     assert_eq!(
         match_automod(&next, policy, &mut late),
@@ -127,10 +122,7 @@ fn configured_count_inside_window_trips_repeat_sanction() {
 #[test]
 fn expire_sweeps_every_idle_author_without_another_message() {
     let window_ms = automod_config(&[]).policy.repeated_message_window_seconds * 1_000;
-    // Control: without a sweep the delayed probe pools with the seeded rows.
     assert_eq!(seed_idle_guild_then_probe(None), [true, true]);
-    // A sweep one millisecond past the newest row's window empties the guild;
-    // neither author sent anything after the seed.
     assert_eq!(
         seed_idle_guild_then_probe(Some(T0 + 1_000 + window_ms + 1)),
         [false, false]
@@ -139,26 +131,22 @@ fn expire_sweeps_every_idle_author_without_another_message() {
 
 #[test]
 fn expire_drops_only_rows_older_than_the_window() {
-    // Count two: one surviving row plus the probe is a repeat.
     let config = automod_config(&[("TWO_AUTOMOD_REPEAT_COUNT", "2")]);
     let policy = &config.policy;
     let window = policy.repeated_message_window_seconds;
     let seed = message(GUILD, AUTHOR, 1, "boundary fixture", T0);
     let probe = message(GUILD, AUTHOR, 2, "boundary fixture", T0 + 500);
 
-    // A row exactly one window old survives the sweep (inclusive cutoff).
     let mut kept = RepeatTracker::default();
     assert!(!observe(&mut kept, &seed, policy));
     kept.expire(T0 + window * 1_000, window);
     assert!(observe(&mut kept, &probe, policy));
 
-    // One millisecond older and it is gone.
     let mut dropped = RepeatTracker::default();
     assert!(!observe(&mut dropped, &seed, policy));
     dropped.expire(T0 + window * 1_000 + 1, window);
     assert!(!observe(&mut dropped, &probe, policy));
 
-    // A sweep removes stale rows only; an author's fresher rows remain.
     let config = automod_config(&[]);
     let policy = &config.policy;
     let mut partial = RepeatTracker::default();
@@ -167,10 +155,8 @@ fn expire_drops_only_rows_older_than_the_window() {
         assert!(!observe(&mut partial, &copy, policy));
     }
     partial.expire(T0 + window * 1_000 + 1, window);
-    // Had the T0 row survived, this would already be the third copy.
     let third = message(GUILD, AUTHOR, 3, "partial fixture", T0 + 21_000);
     assert!(!observe(&mut partial, &third, policy));
-    // The retained T0 + 20s row still counts.
     let fourth = message(GUILD, AUTHOR, 4, "partial fixture", T0 + 22_000);
     assert!(observe(&mut partial, &fourth, policy));
 }
@@ -182,7 +168,6 @@ fn repeats_from_different_authors_never_combine() {
     let authors = [AUTHOR, OTHER_AUTHOR, THIRD_AUTHOR];
     let mut repeats = RepeatTracker::default();
     let mut id = 0;
-    // Six identical copies inside one window, two per author: no hit.
     for _ in 0..2 {
         for author in authors {
             id += 1;
@@ -190,11 +175,9 @@ fn repeats_from_different_authors_never_combine() {
             assert_eq!(match_automod(&copy, policy, &mut repeats), None);
         }
     }
-    // The same author id in another guild is a separate history.
     id += 1;
     let elsewhere = message(OTHER_GUILD, AUTHOR, id, "same fixture", T0 + id * 1_000);
     assert_eq!(match_automod(&elsewhere, policy, &mut repeats), None);
-    // Each author's own third copy trips: history was kept, never pooled.
     for author in authors {
         id += 1;
         let third = message(GUILD, author, id, "same fixture", T0 + id * 1_000);
@@ -207,7 +190,6 @@ fn repeats_from_different_authors_never_combine() {
 
 #[test]
 fn empty_normalized_content_never_counts() {
-    // Count two: a single recorded blank would make the next one a repeat.
     let config = automod_config(&[("TWO_AUTOMOD_REPEAT_COUNT", "2")]);
     let policy = &config.policy;
     // Whitespace that legacy `\s` and Rust `char::is_whitespace` both
@@ -230,8 +212,6 @@ fn empty_normalized_content_never_counts() {
         }
     }
 
-    // Blanks are not recorded, so they cannot displace a real streak either:
-    // count two retains only two rows per author.
     let mut streak = RepeatTracker::default();
     let first = message(GUILD, AUTHOR, 100, "streak fixture", T0);
     assert_eq!(match_automod(&first, policy, &mut streak), None);
@@ -276,8 +256,6 @@ fn messages_past_the_bad_word_check_count_even_when_a_later_filter_matches() {
                 "{content}"
             );
         }
-        // `repeated_message` precedes the later filter, and both earlier
-        // copies were observed even though they reported that filter.
         let mut third = message(GUILD, AUTHOR, 3, content, T0 + 3_000);
         third.attachment_names = attachments.iter().map(ToString::to_string).collect();
         third.mentioned_user_ids = mentioned.to_vec();
@@ -294,14 +272,11 @@ fn bad_word_hits_return_before_the_repeat_observation() {
     let config = automod_config(&[("TWO_AUTOMOD_BAD_WORDS", "spamword")]);
     let policy = &config.policy;
 
-    // Interleaved bad-word hits are not recorded, so they neither count nor
-    // displace the clean streak (count three keeps three rows per author).
     let mut repeats = RepeatTracker::default();
     let sequence = [
         ("streak fixture", None),
         ("spamword", Some(AutomodFilter::BadWords)),
         ("spamword", Some(AutomodFilter::BadWords)),
-        // A bad word that is also a third copy still reports bad_words first.
         ("spamword", Some(AutomodFilter::BadWords)),
         ("streak fixture", None),
         ("streak fixture", Some(AutomodFilter::RepeatedMessage)),
@@ -315,8 +290,6 @@ fn bad_word_hits_return_before_the_repeat_observation() {
         );
     }
 
-    // Two hits leave no rows: once the word is no longer blocked, the same
-    // text starts a fresh count instead of tripping as the third copy.
     let mut fresh = RepeatTracker::default();
     for id in 1..=2 {
         let hit = message(GUILD, AUTHOR, id, "spamword", T0 + id * 1_000);

@@ -98,13 +98,10 @@ fn surfaces(event: &AuditEvent) -> Vec<String> {
 
 fn assert_absent(event: &AuditEvent, hostile: &str, ctx: &str) {
     let haystack = surfaces(event);
-    // Whole string plus each fragment: JSON escaping, mention neutralization
-    // or truncation in the mirror can split a verbatim match.
     let needles = std::iter::once(hostile)
         .chain(hostile.split_whitespace())
         .chain([FORGED_ID]);
     for needle in needles {
-        // The failure message names the case only; it never echoes row contents.
         assert!(
             !haystack.iter().any(|s| s.contains(needle)),
             "{ctx}: hostile input surfaces in row"
@@ -134,7 +131,6 @@ fn assert_metadata_keys(event: &AuditEvent, expected: &[&str], ctx: &str) {
 
 #[test]
 fn member_update_never_carries_nicknames() {
-    // Nickname-only change: the API takes a flag, so only the flag travels.
     let delta = MemberDelta::diff(true, &["1".to_owned()], &["1".to_owned()]).expect("flag row");
     assert!(delta.nickname_changed);
     let event = classify_member_update(GUILD_NUM, MEMBER_NUM, Some(delta), AT, false).expect("row");
@@ -145,7 +141,6 @@ fn member_update_never_carries_nicknames() {
         "member nickname-only: flag"
     );
 
-    // Role change plus nickname flag.
     let delta = MemberDelta::diff(true, &["1".to_owned()], &["2".to_owned()]).expect("role row");
     let event = classify_member_update(GUILD_NUM, MEMBER_NUM, Some(delta), AT, false).expect("row");
     assert_metadata_keys(&event, MEMBER_KEYS, "member role+nick");
@@ -165,7 +160,6 @@ fn voice_boundaries_never_carry_names() {
         ),
     ] {
         let event = classify_voice_boundary(GUILD_NUM, MEMBER_NUM, boundary, AT, false);
-        // Metadata is the `{ isBot }` flag only.
         assert_metadata_keys(&event, VOICE_KEYS, ctx);
     }
 }
@@ -186,7 +180,6 @@ fn delete_packet() -> RawDispatch<'static> {
 
 #[test]
 fn raw_message_never_carries_bodies() {
-    // `RawDispatch` has no body field; both row kinds carry no metadata.
     let event = classify_raw_message(&delete_packet(), AT).expect("delete row");
     assert_metadata_keys(&event, RAW_MESSAGE_KEYS, "message delete");
 
@@ -199,9 +192,6 @@ fn raw_message_never_carries_bodies() {
     let event = classify_raw_message(&edit, AT).expect("edit row");
     assert_metadata_keys(&event, RAW_MESSAGE_KEYS, "message edit");
 
-    // A hostile non-date edited timestamp takes the shard/sequence fallback
-    // identity and the observed instant — the hostile text itself must not
-    // land in the entry id, `occurred_at` or any other surface.
     let hostile_ts = RawDispatch {
         event_type: Some("MESSAGE_UPDATE"),
         edited_timestamp: Some(HOSTILE_BODY),
@@ -251,8 +241,6 @@ fn correlated_entry(reason: String, extra_count: Option<serde_json::Value>) -> R
 
 #[test]
 fn moderation_audit_never_carries_freeform_reasons() {
-    // Correlated rows: the marker verifies, but the human suffix must not leak
-    // into `action`/`actor_id` (marker-derived) or anywhere else.
     let mac_key = fixture_mac_key();
     let reason = moderation_audit_reason(
         Some(&mac_key),
@@ -281,8 +269,6 @@ fn moderation_audit_never_carries_freeform_reasons() {
         );
     }
 
-    // Uncorrelated row: plain hostile reason with no verifiable marker keeps
-    // only the action table string.
     let entry = uncorrelated_entry(Some(HOSTILE_REASON.to_owned()));
     let event = classify_moderation_audit(&entry, GUILD_STR, Some(ACTOR_STR), None)
         .expect("uncorrelated row");
@@ -296,7 +282,6 @@ fn moderation_audit_never_carries_freeform_reasons() {
 
 #[test]
 fn empty_inputs_yield_no_rows() {
-    // Member: no change, empty sets, missing delta, or partial baseline.
     assert_eq!(
         MemberDelta::diff(false, &["1".to_owned()], &["1".to_owned()]),
         None
@@ -318,12 +303,9 @@ fn empty_inputs_yield_no_rows() {
         "partial old member must not report current roles as granted"
     );
 
-    // Voice: no boundary, or same channel on both sides.
     assert_eq!(VoiceBoundary::classify(None, None), None);
     assert_eq!(VoiceBoundary::classify(Some(10), Some(10)), None);
 
-    // Raw message: non-dispatch op, unknown type, DM, empty guild.
-    // `RawDispatch` is not `Copy`, so each case spreads a fresh packet.
     assert_eq!(
         classify_raw_message(
             &RawDispatch {
@@ -365,7 +347,6 @@ fn empty_inputs_yield_no_rows() {
         None
     );
 
-    // Moderation: unknown audit-log action records nothing.
     let unknown = RawAuditLogEntry {
         action_id: 1,
         ..uncorrelated_entry(None)

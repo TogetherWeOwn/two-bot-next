@@ -34,16 +34,12 @@ fn recorded(prior_allow: &str, prior_deny: &str, prior_exists: bool) -> Lockdown
 
 #[test]
 fn lockdown_preserves_unrelated_bits_and_records_seed() {
-    // (allow, deny) pairs with unrelated permission bits around SEND_MESSAGES.
     for (allow, deny) in [(0_u64, 0_u64), (1024, 8192), (3072, 8192), (u64::MAX, 0)] {
         let original = overwrite(&allow.to_string(), &deny.to_string());
         let plan = plan_lockdown(Some(&original)).expect("plans");
-        // Seed records the exact prior masks for unlock.
         assert_eq!(plan.seed.prior_allow, original.allow);
         assert_eq!(plan.seed.prior_deny, original.deny);
         assert!(plan.seed.prior_exists);
-        // Only the lockdown bits move (SEND_MESSAGES 2048 plus the thread and
-        // reaction bits): cleared from allow, set in deny.
         assert_eq!(
             plan.write,
             overwrite(
@@ -51,7 +47,6 @@ fn lockdown_preserves_unrelated_bits_and_records_seed() {
                 &(deny | LOCKDOWN_BITS).to_string(),
             )
         );
-        // Unrelated bits survive verbatim.
         let write_allow: u64 = plan.write.allow.parse().expect("decimal allow");
         let write_deny: u64 = plan.write.deny.parse().expect("decimal deny");
         assert_eq!(write_allow & !LOCKDOWN_BITS, allow & !LOCKDOWN_BITS);
@@ -78,8 +73,6 @@ fn unlock_preserves_live_access_edits_and_only_restores_the_send_bits() {
                 &prior_deny.to_string(),
                 prior_exists,
             );
-            // VIEW_CHANNEL was denied after lockdown; a new unrelated allow
-            // and a high permission bit were added too. None may be reverted.
             let live_allow = 8192_u64 | (1 << 48);
             let live_deny = 1024_u64 | 2048;
             let plan = plan_unlock(

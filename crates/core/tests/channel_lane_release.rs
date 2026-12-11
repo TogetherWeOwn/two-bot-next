@@ -228,7 +228,6 @@ async fn wrong_scope_and_inconsistent_tokens_are_refused() {
         .await
         .unwrap()
         .unwrap();
-    // Only the ledger generation changes: deletion must roll back if retirement loses.
     sqlx::query("UPDATE moderation_idempotency SET claim_token = pg_catalog.gen_random_uuid()::text WHERE idempotency_key = 'held'")
         .execute(db.pool()).await.unwrap();
     assert!(store

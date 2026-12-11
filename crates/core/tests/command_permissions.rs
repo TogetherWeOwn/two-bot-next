@@ -38,7 +38,6 @@ fn every_retained_command_rechecks_resolved_permissions_before_returning_a_handl
             name: row.command,
             guild_id: Some(GUILD),
             actor_permissions,
-            // Even a same-named enabled custom row cannot bypass a builtin.
             custom_row: Some(true),
         };
         for permissions in [
@@ -103,10 +102,6 @@ fn every_routed_builtin_name_has_a_permission_row() {
             .iter()
             .map(|action| action.command_name()),
     );
-    // The router safety argument, pinned: `permission_allowed` unwraps the
-    // permission row for every name `route_builtin` matches, so each one must
-    // resolve. Probing through `route_slash` with no custom row keeps an
-    // unrouted name visible as `Unknown` instead of the custom fallthrough.
     let mut routed = 0;
     for name in universe {
         match router.route_slash(&SlashContext {

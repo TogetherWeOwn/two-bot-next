@@ -54,39 +54,32 @@ fn member(id: &str, held: &[RankKey], bot: bool) -> RosterMember {
 
 #[test]
 fn rank_roles_refuse_unladdered_partial_and_duplicate_sets() {
-    // Partial ladder: one rung missing, the whole ladder is unusable.
     let names = ladder_names();
     assert!(match_rank_roles(&names[..4]).is_none());
-    // Duplicate display name: ambiguous, unusable.
     let mut duplicate = names.clone();
     duplicate.push((
         "role-duplicate".to_owned(),
         RankKey::Prospect.label().to_owned(),
     ));
     assert!(match_rank_roles(&duplicate).is_none());
-    // Duplicate of a middle rung is equally ambiguous.
     let mut duplicate_mid = names.clone();
     duplicate_mid.push((
         "role-other-soldier".to_owned(),
         RankKey::Soldier.label().to_owned(),
     ));
     assert!(match_rank_roles(&duplicate_mid).is_none());
-    // Unladdered guild: none of the ladder labels present.
     let unladdered = vec![
         ("role-a".to_owned(), "Admins".to_owned()),
         ("role-b".to_owned(), "Moderators".to_owned()),
         ("role-c".to_owned(), "Helpers".to_owned()),
     ];
     assert!(match_rank_roles(&unladdered).is_none());
-    // Empty guild: unusable.
     assert!(match_rank_roles(&[]).is_none());
-    // Caller-side reason for every refusal above (see website_store tick).
     let _ = RankSkip::RankRoleMissing;
 }
 
 #[test]
 fn snapshot_refuses_malformed_roster_and_ladder_shapes() {
-    // Empty or blank roster builds nothing.
     assert!(build_community_snapshot(&[], &ladder(), &[]).is_none());
     assert!(build_community_snapshot(
         &[RosterMember {
@@ -99,7 +92,6 @@ fn snapshot_refuses_malformed_roster_and_ladder_shapes() {
     )
     .is_none());
     let humans = vec![member("human", &[], false)];
-    // Short, empty, or misordered ladders build nothing.
     assert!(build_community_snapshot(&humans, &ladder()[..4], &[]).is_none());
     assert!(build_community_snapshot(&humans, &[], &[]).is_none());
     let mut shuffled = ladder();
@@ -119,11 +111,9 @@ fn job_gate_prevents_overlapping_snapshot_cycles() {
     assert!(!gate.is_running());
     let guard = gate.try_acquire().expect("first tick acquires");
     assert!(gate.is_running());
-    // An overlapping tick must skip instead of queueing behind the holder.
     assert!(gate.try_acquire().is_none(), "overlap must skip");
     drop(guard);
     assert!(!gate.is_running());
-    // The next tick acquires cleanly once the previous guard drops.
     // Bind the guard: a bare `try_acquire()` temporary would drop at the
     // end of the assert and release the gate before `is_running()` runs.
     let reacquired = gate.try_acquire().expect("gate releases after tick");

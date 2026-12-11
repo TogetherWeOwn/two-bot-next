@@ -17,7 +17,6 @@ fn assert_case(name: &str) {
         .into_iter()
         .find(|case| case.name == name)
         .expect("named acceptance vector exists");
-    // Serialize then decode the wire document: do not construct ParsedImport.
     let bytes = serde_json::to_vec(&case.document).expect("encode versioned fixture");
     let wire = serde_json::from_slice(&bytes).expect("decode versioned fixture");
     let parsed = parse_import_document(&wire, max_import_entries()).expect("parse v1 document");

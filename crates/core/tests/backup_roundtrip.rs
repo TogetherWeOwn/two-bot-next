@@ -91,9 +91,6 @@ async fn test_url() -> Option<String> {
 }
 
 async fn build_schema(pool: &PgPool) {
-    // Audit for the AssertSqlSafe wraps below: every interpolated identifier
-    // comes from the SCHEMA const in this file — no file, env or network
-    // input reaches SQL text. Row values travel only as bound parameters.
     for (table, _ddl) in SCHEMA {
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .execute(pool)
@@ -110,8 +107,6 @@ async fn build_schema(pool: &PgPool) {
             .await
             .unwrap();
     }
-    // This fixture intentionally exercises the legacy type surface rather than
-    // migrations. Complete-schema/FK coverage lives in backup_schema_roundtrip.
     for table in two_bot_core::backup::dump_file::DUMP_TABLES {
         if !SCHEMA.iter().any(|(name, _)| name == table) {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -181,7 +176,6 @@ async fn seed(pool: &PgPool) {
     .execute(pool)
     .await
     .unwrap();
-    // Bytea blob + NULL body: the binary and the absent value must both survive.
     sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, created_at, body, blob) VALUES ('t1', 'g1', '2026-08-04T13:00:00Z', NULL, '\\xdeadbeef')")
         .execute(pool)
         .await
@@ -278,7 +272,6 @@ async fn dump_inspect_restore_round_trip() {
     std::fs::create_dir_all(&dir).unwrap();
     let dump_path: PathBuf = dir.join("two-funnel-test.ndjson.gz");
 
-    // Dump.
     let manifest = two_bot_core::backup::dump::dump(&pool, &dump_path)
         .await
         .expect("dump");
@@ -291,7 +284,6 @@ async fn dump_inspect_restore_round_trip() {
     assert_eq!(events.count, 3);
     assert!(dump_path.exists());
 
-    // Inspect (file-only validation, no database).
     let contents = two_bot_core::backup::dump_file::inspect(&dump_path).expect("inspect");
     assert_eq!(
         contents.rows,
@@ -303,7 +295,6 @@ async fn dump_inspect_restore_round_trip() {
             .sum::<u64>()
     );
 
-    // Wipe everything, then restore.
     for (table, _ddl) in SCHEMA {
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "TRUNCATE {table} RESTART IDENTITY"
@@ -325,8 +316,6 @@ async fn dump_inspect_restore_round_trip() {
         "no dropped columns on identical schema"
     );
 
-    // Every cell remains faithful except executable moderation state, which
-    // must be quarantined even with matching snapshot acceptance evidence.
     assert_eq!(report.quarantined_unbans, 1);
     let restored_state: String =
         sqlx::query_scalar("SELECT state FROM moderation_scheduled_unbans WHERE request_id = 'r1'")
@@ -342,8 +331,6 @@ async fn dump_inspect_restore_round_trip() {
     schedules.1[0] = schedules.1[0].replace("|quarantined|", "|pending|");
     assert_eq!(before, after, "all other cells retain dump fidelity");
 
-    // The events id sequence is past the restored high-water mark: the next
-    // write must not collide with a row we just put back.
     let next: (i64,) = sqlx::query_as(
         "INSERT INTO events (guild_id, member_id, event_type, occurred_at) \
          VALUES ('g1', 'm2', 'member_join', now()) RETURNING id",
@@ -353,12 +340,8 @@ async fn dump_inspect_restore_round_trip() {
     .unwrap();
     assert!(next.0 > 3, "sequence resumed past the restored max id");
 
-    // TOG-9970: the live writer must refuse a source transcript just past its
-    // reader's real line budget, without publishing or replacing any archive.
     use two_bot_core::backup::dump_file::MAX_DUMP_LINE_BYTES;
     let valid_bytes = std::fs::read(&dump_path).unwrap();
-    // Derive the real row envelope from PostgreSQL text output, including JSON
-    // escaping and the newline. A source body alone is not the line length.
     let (ticket_id, guild_id, created_at, blob): (String, String, String, String) =
         sqlx::query_as("SELECT ticket_id, guild_id, created_at::text, blob::text FROM ticket_transcripts WHERE ticket_id = 't1'")
             .fetch_one(&pool).await.unwrap();
@@ -384,8 +367,6 @@ async fn dump_inspect_restore_round_trip() {
             .len(),
         body_at_cap
     );
-    // One byte beyond the complete-row cap must be refused, not merely the
-    // review's much larger transcript beyond the standalone-body cap.
     sqlx::query("UPDATE ticket_transcripts SET body = $1 WHERE ticket_id = 't1'")
         .bind("x".repeat(body_at_cap + 1))
         .execute(&pool)
@@ -418,7 +399,6 @@ async fn dump_inspect_restore_round_trip() {
         .await
         .unwrap();
 
-    // Optional migration ledger must not abort the repeatable-read transaction.
     sqlx::query("DROP TABLE schema_migrations")
         .execute(&pool)
         .await
@@ -445,10 +425,6 @@ async fn dump_inspect_restore_round_trip() {
         "{err}"
     );
 
-    // The actual frozen writer fixture uses the legacy events/risk-flag columns.
-    // Other tables stay present but empty, as declared in this minimal fixture.
-    // This independent fixture starts with a fresh test target, not an
-    // in-place overwrite of the moderation evidence from the previous drill.
     build_schema(&pool).await;
     sqlx::query("DROP TABLE events")
         .execute(&pool)

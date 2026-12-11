@@ -68,10 +68,6 @@ fn assert_refused(plan: QuarantinePlan, case: &str) {
     );
 }
 
-// ---------------------------------------------------------------------------
-// Incomplete or contradictory evidence: refuse, never plan.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn empty_snapshot_with_held_roles_refuses_instead_of_empty_plan_success() {
     assert_refused(
@@ -79,10 +75,6 @@ fn empty_snapshot_with_held_roles_refuses_instead_of_empty_plan_success() {
         "empty snapshot, both members hold roles",
     );
 }
-
-// ---------------------------------------------------------------------------
-// Controls: complete evidence keeps today's behavior.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn complete_snapshot_with_dangerous_role_still_plans_removal() {

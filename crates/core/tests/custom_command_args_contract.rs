@@ -27,8 +27,6 @@ fn ctx_with_args(args: &str) -> TemplateContext {
 
 #[test]
 fn args_template_validates_and_absent_args_render_empty() {
-    // ARG-01 / ARG-02: absent and empty-string values substitute empty, and
-    // templates without `{args}` behave byte-identically to before.
     validate_template("Says {args}").expect("{args} is the fifth key");
     assert_eq!(
         render_template("Says {args}", &ctx_with_args("")),
@@ -42,7 +40,6 @@ fn args_template_validates_and_absent_args_render_empty() {
 
 #[test]
 fn args_bound_accepts_500_units_and_refuses_501() {
-    // ARG-04 / ARG-05: the 500-unit boundary is authoritative UTF-16 counting.
     assert_eq!(MAX_ARGS_UNITS, 500);
     validate_args(&"x".repeat(500)).expect("boundary renders");
     assert_eq!(validate_args(&"x".repeat(501)), Err(ArgsError::TooLong));
@@ -54,8 +51,6 @@ fn args_bound_accepts_500_units_and_refuses_501() {
 
 #[test]
 fn args_never_recurse_or_leak_context() {
-    // ARG-09: argument text is never re-scanned — braces and key names
-    // render literally, and no substituted username appears.
     let hostile = "{args} {user} {{args}} {username}";
     let out = render_template("Says {args}", &ctx_with_args(hostile)).expect("renders");
     assert_eq!(out, format!("Says {hostile}"));
@@ -67,10 +62,6 @@ fn args_never_recurse_or_leak_context() {
 
 #[test]
 fn args_get_byte_identical_mention_treatment() {
-    // ARG-07: hostile mass mentions (including zero-width-split forms) get
-    // byte-identical mention treatment to the same text arriving via any
-    // existing template input — the channel path neutralizes rendered output
-    // regardless of which key carried the text.
     for hostile in [
         "@everyone look",
         "ping @here now",
@@ -96,9 +87,6 @@ fn args_get_byte_identical_mention_treatment() {
 
 #[test]
 fn prefix_remainder_is_the_args_input_before_the_bound() {
-    // ARG-11: the remainder after the trigger token is the invocation text
-    // verbatim; no remainder (or only whitespace) captures empty. The 500
-    // UTF-16-unit bound still applies past capture, never truncating.
     assert_eq!(capture_prefix_args("!quote"), "");
     assert_eq!(capture_prefix_args("!quote   "), "");
     assert_eq!(capture_prefix_args("!quote be kind"), "be kind");
@@ -116,10 +104,6 @@ fn prefix_remainder_is_the_args_input_before_the_bound() {
 
 #[test]
 fn published_custom_commands_carry_the_bounded_arguments_option() {
-    // Publish half of ARG-01/02/04: every merged custom definition carries
-    // exactly one optional `arguments` string whose advertised `max_length`
-    // matches the authoritative server-side unit bound. Absent input
-    // substitutes empty, so there is no required-args concept.
     let custom = ["faq", "quote"]
         .into_iter()
         .map(|name| CustomCommand {

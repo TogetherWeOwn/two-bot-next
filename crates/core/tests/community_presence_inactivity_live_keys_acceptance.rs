@@ -105,26 +105,6 @@ fn presence_enabled(vars: &HashMap<String, String>) -> bool {
     vars.get(PRESENCE).is_none_or(|v| v != "0")
 }
 
-// ---------------------------------------------------------------------------
-// (1) classification: the five are Hot and hot-wired.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (2) live poll: five rows report hot with env renderings and serve live.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (3) store-first: stored rows override boot env through the real loaders.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (4) delete: rows report hot changes back to boot and fall back.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (5) writes: invalid values refused with a typed code before any SQL.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn boolean_gates_invalid_writes_refused_with_typed_gate_code() {
     for key in BOOLEAN_GATES {
@@ -163,10 +143,6 @@ fn boolean_gates_invalid_writes_refused_with_typed_gate_code() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (6) B5/B7 guards: exclusion keys untouched, gaps uninvented.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
     for key in B5_EXCLUSIONS {
@@ -179,7 +155,6 @@ fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
             "{key}"
         );
     }
-    // A gate added under the prefix tomorrow refuses the same way.
     let probe = format!("{}FUTURE_ACCEPTANCE_PROBE", ENV_ONLY_KEY_PREFIXES[0]);
     assert!(
         matches!(
@@ -188,7 +163,6 @@ fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
         ),
         "{probe}"
     );
-    // Refresh ignores them; live never serves them.
     let (mut writer, live) = live_channel();
     let report = writer.publish(&snapshot(
         1,
@@ -209,8 +183,6 @@ fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
 
 #[test]
 fn b7_escalation_and_mute_role_gaps_stay_uninvented() {
-    // B7 honest gaps: no catalogue key claims warn/strike escalation or
-    // mute-role semantics — never invented as unenforced toggles.
     for (key, _) in SETTING_CLASSES {
         assert!(!key.contains("STRIKE"), "{key}");
         assert!(!key.contains("ESCALAT"), "{key}");
@@ -228,20 +200,13 @@ fn b7_escalation_and_mute_role_gaps_stay_uninvented() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (7) fallback premises: absent rows and loader refusals stay safe.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
-    // Absent rows read back as unset through every live API.
     let (_writer, live) = live_channel();
     for key in FIVE {
         assert_eq!(live.get(GUILD, key), None, "{key}");
     }
     assert!(live.env_snapshot(Some(GUILD)).is_empty());
-    // Scorecard premise: only exactly "1" enables; anything else is safely
-    // off (fail-closed) without panicking.
     for (raw, expected) in [
         ("1", true),
         ("0", false),
@@ -261,7 +226,6 @@ fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
             "{raw:?}"
         );
     }
-    // Recommendations/presence premise: on unless exactly "0".
     for (key, raw, expected) in [
         (RECOMMENDATIONS, "1", true),
         (RECOMMENDATIONS, "0", false),
@@ -284,8 +248,6 @@ fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
             assert_eq!(presence_enabled(&vars), expected, "{key} {raw:?}");
         }
     }
-    // Correction-cycles premise: default 0, parses u32, refuses garbage
-    // without panicking (the live reader's fallback trigger).
     assert_eq!(
         ScorecardGates::from_map(&HashMap::new())
             .expect("defaults parse")
@@ -298,23 +260,16 @@ fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
             .collect();
         assert!(ScorecardGates::from_map(&vars).is_err(), "{raw}");
     }
-    // Inactivity premise: default 14, parses u64, refuses garbage.
     assert_eq!(parse_inactivity_days(None).expect("default parses"), 14);
     assert_eq!(parse_inactivity_days(Some("30")).expect("days parse"), 30);
     for raw in ["many", "-5", "1.5"] {
         assert!(parse_inactivity_days(Some(raw)).is_err(), "{raw}");
     }
-    // Stored numerics render as plain integer text, the shape the live
-    // readers parse with boot fallback.
     assert_eq!(to_env_string(&json!(2)).as_deref(), Some("2"));
     assert_eq!(to_env_string(&json!(30)).as_deref(), Some("30"));
     assert_eq!(to_env_string(&json!(true)).as_deref(), Some("1"));
     assert_eq!(to_env_string(&json!("many")).as_deref(), Some("many"));
 }
-
-// ---------------------------------------------------------------------------
-// (8) control: already-wired keys stay hot-wired within one poll.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn control_feed_interval_and_raid_threshold_stay_hot_wired() {

@@ -276,26 +276,19 @@ fn approved_transport(resolver: ScriptedResolver, egress: ScriptedEgress) -> Fix
 #[test]
 fn invalid_assistant_transport_config_disables_path_before_any_request() {
     let mut invalid_endpoints: Vec<String> = vec![
-        // Plaintext and non-HTTPS schemes.
         "http://assistant.example.com/v1".to_string(),
         "ftp://assistant.example.com/v1".to_string(),
-        // Userinfo can disguise the real host; both shapes refuse.
         "https://user@assistant.example.com/v1".to_string(),
         "https://assistant.example.com@evil.example.com/v1".to_string(),
-        // Unapproved ports (443 is the only approved port).
         "https://assistant.example.com:8443/v1".to_string(),
         "https://assistant.example.com:80/v1".to_string(),
         "https://assistant.example.com:22/v1".to_string(),
-        // Hostname aliases for this machine.
         "https://localhost/v1".to_string(),
         "https://localhost:443/v1".to_string(),
-        // No host at all.
         "https://".to_string(),
         "https:///v1".to_string(),
-        // Bare authority, no scheme.
         "assistant.example.com/v1".to_string(),
     ];
-    // Every refused address class as a URL host literal.
     for address in REFUSED_ADDRESSES {
         if address.contains(':') {
             invalid_endpoints.push(format!("https://[{address}]/v1"));
@@ -321,9 +314,6 @@ fn invalid_assistant_transport_config_disables_path_before_any_request() {
             "invalid endpoint must make no request: {endpoint}"
         );
 
-        // The config gate alone must agree whenever the lower config gate
-        // let the value through: refusing at transport construction is
-        // the contract, not an accident of layering.
         if let Some(config) = assistant_config(endpoint) {
             assert!(
                 AssistantTransportConfig::from_assistant_config(&config).is_none(),
@@ -335,8 +325,6 @@ fn invalid_assistant_transport_config_disables_path_before_any_request() {
 
 #[tokio::test]
 async fn approved_destination_with_public_resolution_reaches_egress_once_with_pinned_addresses() {
-    // Positive control: proves the harness can pass, so the refusal tests
-    // below are not vacuous. Explicit :443 is the same approved origin.
     for endpoint in [APPROVED_ENDPOINT, "https://assistant.example.com:443/v1"] {
         let resolver = ScriptedResolver::new(vec![Ok(vec![public_v4(), public_v6()])]);
         let egress = ScriptedEgress::new(vec![ok_response()]);
@@ -377,9 +365,6 @@ async fn approved_destination_with_public_resolution_reaches_egress_once_with_pi
 
 #[tokio::test]
 async fn public_host_to_private_address_resolution_makes_no_follow_up_request() {
-    // Synthetic DNS flip: the approved public host resolves publicly for
-    // the first request, then flips to a private address. The second
-    // request must be refused after revalidation, with no egress call.
     let resolver = ScriptedResolver::new(vec![Ok(vec![public_v4()]), Ok(vec![ip("10.0.0.7")])]);
     let egress = ScriptedEgress::new(vec![ok_response(), ok_response()]);
     let transport = approved_transport(resolver.clone(), egress.clone());
@@ -405,8 +390,6 @@ async fn public_host_to_private_address_resolution_makes_no_follow_up_request() 
         "the flipped request must make no follow-up egress call"
     );
 
-    // Every refused class, delivered as the resolver answer for the
-    // approved public host, refuses before any request.
     for address in REFUSED_ADDRESSES {
         let resolver = ScriptedResolver::new(vec![Ok(vec![ip(address)])]);
         let egress = ScriptedEgress::new(vec![ok_response()]);
@@ -422,9 +405,6 @@ async fn public_host_to_private_address_resolution_makes_no_follow_up_request() 
         );
     }
 
-    // A mixed answer (one public, one private) refuses as a whole: the
-    // transport must not quietly keep only the public address, because
-    // connection racing could still pick the private one.
     let resolver = ScriptedResolver::new(vec![Ok(vec![public_v4(), ip("192.168.1.20")])]);
     let egress = ScriptedEgress::new(vec![ok_response()]);
     let transport = approved_transport(resolver, egress.clone());
@@ -462,8 +442,6 @@ async fn resolution_failure_and_empty_resolution_make_no_request() {
 
 #[tokio::test]
 async fn every_redirect_class_makes_no_follow_up_request() {
-    // Every redirect class, to an attacker host, to a relative path, and
-    // with no Location at all: never followed, never re-resolved.
     for status in [300_u16, 301, 302, 303, 307, 308] {
         for location in [
             Some("https://evil.example.com/steal".to_string()),
@@ -478,7 +456,7 @@ async fn every_redirect_class_makes_no_follow_up_request() {
                     location: location.clone(),
                     body: Vec::new(),
                 },
-                ok_response(), // a follow-up would consume this and be counted
+                ok_response(),
             ]);
             let transport = approved_transport(resolver.clone(), egress.clone());
 
@@ -503,9 +481,6 @@ async fn every_redirect_class_makes_no_follow_up_request() {
 
 #[tokio::test]
 async fn dashboard_and_interaction_destination_override_is_refused() {
-    // Transport door: any caller-supplied destination refuses — an
-    // attacker host, a look-alike, and even the configured endpoint
-    // itself (no equality shortcut that later callers could widen).
     let resolver = ScriptedResolver::new(vec![Ok(vec![public_v4()])]);
     let egress = ScriptedEgress::new(vec![ok_response()]);
     let transport = approved_transport(resolver.clone(), egress.clone());
@@ -530,9 +505,6 @@ async fn dashboard_and_interaction_destination_override_is_refused() {
         "override attempts must make no request"
     );
 
-    // Dashboard door: the endpoint and model keys are environment-only in
-    // the settings catalog, so a dashboard write cannot choose or change
-    // the destination.
     for key in ["TWO_ASSISTANT_ENDPOINT", "TWO_ASSISTANT_MODEL"] {
         assert_eq!(
             classify_key(key),
@@ -545,9 +517,6 @@ async fn dashboard_and_interaction_destination_override_is_refused() {
         );
     }
 
-    // Interaction door: the published command exposes exactly one option
-    // (the request text). No option can carry a destination, URL, host,
-    // endpoint or model override.
     let defs = assistant_commands();
     assert_eq!(defs.len(), 1, "exactly one assistant command is published");
     let option_names: Vec<&str> = defs[0].options.iter().map(|o| o.name.as_str()).collect();

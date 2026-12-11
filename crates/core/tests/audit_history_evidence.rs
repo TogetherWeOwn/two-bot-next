@@ -82,8 +82,6 @@ impl AuditMirror for Mirror {
             return Err(MirrorError::Rejected("permission denied".to_owned()));
         }
         self.pages.lock().unwrap().pop_front().unwrap_or_else(|| {
-            // A finite script bounds a broken renewal loop without hiding it:
-            // acceptance asserts it stops BEFORE this sentinel read.
             Err(MirrorError::Uncertain(
                 "fixture read budget exhausted".to_owned(),
             ))
@@ -169,8 +167,6 @@ fn full_page() -> Vec<MirrorMessage> {
     (701..=800).rev().map(|id| row(&id.to_string())).collect()
 }
 
-// A fresh unattempted row and a recovery owner must reject the SAME complete
-// page, including a valid-looking marker before or after the corrupt row.
 fn invalid_pages(ev: &AuditEvent) -> Vec<(&'static str, Vec<Vec<MirrorMessage>>)> {
     let mut cases = vec![
         ("duplicate", vec![vec![row("700"), row("700")]]),
@@ -199,7 +195,6 @@ fn invalid_pages(ev: &AuditEvent) -> Vec<(&'static str, Vec<Vec<MirrorMessage>>)
         ),
         ("repeated-full", vec![full_page(), full_page(), full_page()]),
     ];
-    // An unordered full page must not claim it has crossed boundary 501.
     let mut false_floor = full_page();
     false_floor[50] = row("850");
     false_floor[99] = row("500");
@@ -367,7 +362,6 @@ async fn invalid_recovery_preserves_ambiguity_then_healthy_owner_reconciles_with
         if preserved {
             retry_now(db.pool(), &ev.entry_id).await?;
             mirror.script(vec![vec![marked("650", &ev), row("500")]]);
-            // Fresh pool models process/owner replacement, not in-memory reset.
             let peer = db.independent_pool().await?;
             let restarted = service(&peer, mirror.clone());
             let recovered = deliver_bounded(&restarted, &ev.entry_id).await?;

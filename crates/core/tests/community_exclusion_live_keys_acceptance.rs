@@ -75,9 +75,6 @@ const GUILD: &str = "acceptance-guild";
 const OTHER_GUILD: &str = "other-acceptance-guild";
 const ACTOR: &str = "acceptance-actor";
 
-// Synthetic exclusion members. Readable strings, never snowflakes: `id_set`
-// accepts any non-empty trimmed entry, and readable fixtures cannot trip the
-// reference-docs snowflake tripwire.
 const AUTOMATION_ACTOR: &str = "automation-actor-1";
 const RAID_ACTOR: &str = "raid-actor-1";
 const STAGING_GUILD: &str = "staging-guild-1";
@@ -129,8 +126,6 @@ fn layer_five(
 }
 
 fn boot_vars() -> HashMap<String, String> {
-    // Boot carries no exclusions: every fixture actor classifies human until
-    // a stored row wins.
     HashMap::new()
 }
 
@@ -164,10 +159,6 @@ fn verdict_for(config: &ClassifierConfig, actor: &str, guild: &str) -> String {
     classify(config, &input_for(actor, guild)).classification
 }
 
-// ---------------------------------------------------------------------------
-// (1) classification: the five are Hot and hot-wired.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn five_keys_are_classified_hot_and_hot_wired() {
     for key in FIVE {
@@ -175,17 +166,8 @@ fn five_keys_are_classified_hot_and_hot_wired() {
         assert!(HOT_WIRED.contains(&key), "{key}");
         assert!(is_storable_key(key), "{key}");
     }
-    // 34 wired before this slice, plus these five.
     assert_eq!(HOT_WIRED.len(), 39, "HOT_WIRED must gain exactly the five");
 }
-
-// ---------------------------------------------------------------------------
-// (2) live poll: five rows report hot with env renderings and serve live.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (3) store-first: stored rows override boot env through the real classifier.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn five_stored_rows_override_boot_env_store_first() {
@@ -200,12 +182,9 @@ fn five_stored_rows_override_boot_env_store_first() {
             row(GUILD, TEST, json!([TEST_ACTOR]), 5),
         ],
     ));
-    // ONE snapshot read layers all five (bound reads).
     let snap = live.env_snapshot(Some(GUILD));
     let boot = boot_vars();
 
-    // Boot says no exclusions; the stored rows win per key through the real
-    // loader plus the real precedence function.
     let layered = ClassifierConfig::from_map(&layer_five(&boot, &snap));
     assert_eq!(
         verdict_for(&layered, AUTOMATION_ACTOR, GUILD),
@@ -221,7 +200,6 @@ fn five_stored_rows_override_boot_env_store_first() {
     assert_eq!(verdict_for(&layered, TEST_ACTOR, GUILD), "test");
     assert_eq!(verdict_for(&layered, HUMAN_ACTOR, GUILD), "eligible_human");
 
-    // Boot alone carries the old behavior, proving the override direction.
     let boot_config = ClassifierConfig::from_map(&boot);
     for actor in [
         AUTOMATION_ACTOR,
@@ -237,8 +215,6 @@ fn five_stored_rows_override_boot_env_store_first() {
         );
     }
 
-    // The reverse direction: stored rows replace boot IDs entirely (winning,
-    // not merging). Boot's IDs classify human once the stored set wins.
     let (mut writer, live) = live_channel();
     writer.publish(&snapshot(
         1,
@@ -274,18 +250,6 @@ fn five_stored_rows_override_boot_env_store_first() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// (4) delete: rows report hot changes back to boot and fall back.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (5) explicit empty retains empty; null falls back to boot.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (6) per-guild isolation.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn stored_exclusions_never_leak_across_guilds() {
     let (mut writer, live) = live_channel();
@@ -315,8 +279,6 @@ fn stored_exclusions_never_leak_across_guilds() {
             "{actor} must stay human in the unconfigured guild"
         );
     }
-    // Staging guild scope is guild-scoped too: the staged guild excludes,
-    // the neighbouring guild does not.
     assert_eq!(
         verdict_for(&own, HUMAN_ACTOR, STAGING_GUILD),
         "staging",
@@ -330,7 +292,6 @@ fn stored_exclusions_never_leak_across_guilds() {
         "a guild is staged only when its own snapshot names it"
     );
 
-    // Distinct rows per guild stay distinct.
     let (mut writer, live) = live_channel();
     writer.publish(&snapshot(
         1,
@@ -360,10 +321,6 @@ fn stored_exclusions_never_leak_across_guilds() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// (7) precedence preserved (controls: direct loader, no live snapshot).
-// ---------------------------------------------------------------------------
-
 #[test]
 fn control_configured_sets_participate_in_legacy_precedence() {
     let config = ClassifierConfig::from_map(
@@ -378,7 +335,6 @@ fn control_configured_sets_participate_in_legacy_precedence() {
         .map(|(key, value)| (key.to_owned(), value.to_owned()))
         .collect(),
     );
-    // A bot posting through a webhook is one bot bucket, not two.
     let both = ClassifyInput {
         webhook_id: Some("webhook-1".to_owned()),
         ..input_for(AUTOMATION_ACTOR, GUILD)
@@ -386,13 +342,11 @@ fn control_configured_sets_participate_in_legacy_precedence() {
     let mut both = both;
     both.is_bot = true;
     assert_eq!(classify(&config, &both).classification, "bot");
-    // A bot in every exclusion set is still a bot.
     for actor in [AUTOMATION_ACTOR, RAID_ACTOR, STAGING_ACTOR, TEST_ACTOR] {
         let mut flagged = input_for(actor, GUILD);
         flagged.is_bot = true;
         assert_eq!(classify(&config, &flagged).classification, "bot", "{actor}");
     }
-    // A webhook in every exclusion set is still a webhook.
     for actor in [AUTOMATION_ACTOR, RAID_ACTOR, STAGING_ACTOR, TEST_ACTOR] {
         let mut flagged = input_for(actor, GUILD);
         flagged.webhook_id = Some("webhook-1".to_owned());
@@ -402,11 +356,9 @@ fn control_configured_sets_participate_in_legacy_precedence() {
             "{actor}"
         );
     }
-    // Automation wins over raid/staging/test sets.
     let mut multi = input_for(HUMAN_ACTOR, GUILD);
     multi.actor_id = AUTOMATION_ACTOR.to_owned();
     assert_eq!(classify(&config, &multi).classification, "staff_automation");
-    // Event flags participate at their own levels, above lower sets.
     let mut flagged = input_for(RAID_ACTOR, GUILD);
     flagged.is_staff_automation = true;
     assert_eq!(
@@ -422,7 +374,6 @@ fn control_configured_sets_participate_in_legacy_precedence() {
     let mut flagged = input_for(HUMAN_ACTOR, GUILD);
     flagged.is_test = true;
     assert_eq!(classify(&config, &flagged).classification, "test");
-    // Set order below webhook: automation > raid > staging > test > human.
     assert_eq!(
         classify(&config, &input_for(AUTOMATION_ACTOR, GUILD)).classification,
         "staff_automation"
@@ -443,13 +394,11 @@ fn control_configured_sets_participate_in_legacy_precedence() {
         classify(&config, &input_for(HUMAN_ACTOR, GUILD)).classification,
         "eligible_human"
     );
-    // Staging guild scope excludes every actor in that guild, human or not.
     let staged = ClassifyInput {
         guild_id: STAGING_GUILD.to_owned(),
         ..input_for(HUMAN_ACTOR, STAGING_GUILD)
     };
     assert_eq!(classify(&config, &staged).classification, "staging");
-    // An empty webhook id is not a webhook.
     let mut empty_hook = input_for(HUMAN_ACTOR, GUILD);
     empty_hook.webhook_id = Some(String::new());
     assert_eq!(
@@ -457,10 +406,6 @@ fn control_configured_sets_participate_in_legacy_precedence() {
         "eligible_human"
     );
 }
-
-// ---------------------------------------------------------------------------
-// (8) hostile stored values: never crash, never leak, never falsely exclude.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn hostile_stored_values_with_real_ids_still_exclude_after_trimming() {
@@ -480,7 +425,6 @@ fn hostile_stored_values_with_real_ids_still_exclude_after_trimming() {
     ));
     let snap = live.env_snapshot(Some(GUILD));
     let layered = ClassifierConfig::from_map(&layer_five(&boot_vars(), &snap));
-    // Whitespace trimmed, empty entries dropped, duplicates deduped.
     assert_eq!(layered.automation_actor_ids.len(), 1);
     assert!(layered.automation_actor_ids.contains(AUTOMATION_ACTOR));
     assert_eq!(layered.raid_actor_ids.len(), 1);
@@ -495,7 +439,6 @@ fn hostile_stored_values_with_real_ids_still_exclude_after_trimming() {
         "eligible_human",
         "empty entries never match"
     );
-    // No leak into the neighbouring guild.
     let other = ClassifierConfig::from_map(&layer_five(
         &boot_vars(),
         &live.env_snapshot(Some(OTHER_GUILD)),
@@ -505,14 +448,6 @@ fn hostile_stored_values_with_real_ids_still_exclude_after_trimming() {
         "eligible_human"
     );
 }
-
-// ---------------------------------------------------------------------------
-// (9) generations: new facts use the new config; history is never rewritten.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (10) capture and award rules preserved (controls via the funnel seam).
-// ---------------------------------------------------------------------------
 
 #[allow(dead_code)]
 type RecordedMessage = (u64, u64, bool, Option<u64>, bool);
@@ -545,35 +480,10 @@ impl FactsSink for RecordingSink {
     fn record_voice_ended(&self, _fact: VoiceEndedFact<'_>) {}
 }
 
-// ---------------------------------------------------------------------------
-// (11) privacy preserved: exclusions never anonymize (controls).
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (12) refresh atomicity and failure preservation.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (13) bound reads: one snapshot per refresh, offline only.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (14) reference truth and verification docs.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (15) controls: already-wired keys stay live and unchanged.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// (16) AX: stable IDs, bounded refusals, no dumps, no per-actor labels.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn write_refusals_are_bounded_and_never_echo_submitted_values() {
     for key in FIVE {
         let probe = format!("{key}-actor-9Z9Z9Z");
-        // NUL is refused without echoing the payload.
         let err = validate_write(GUILD, key, Some(json!(format!("a\0{probe}"))), ACTOR)
             .expect_err("NUL must refuse");
         assert_eq!(err, WriteRefusal::NullCharacter);
@@ -585,7 +495,6 @@ fn write_refusals_are_bounded_and_never_echo_submitted_values() {
             !format!("{err:?}").contains(&probe),
             "debug refusal must not echo the value: {err:?}"
         );
-        // Missing actor is refused without echoing the payload.
         let err = validate_write(GUILD, key, Some(json!([probe.clone()])), "")
             .expect_err("missing actor must refuse");
         assert_eq!(err, WriteRefusal::MissingActor);

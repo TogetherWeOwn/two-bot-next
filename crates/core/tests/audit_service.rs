@@ -36,8 +36,6 @@ const VOICE_CH: &str = "2222";
 const MOD_CH: &str = "3333";
 const BOT: &str = "9999";
 
-// ---------------------------------------------------------------- TestDb --
-
 struct TestDb {
     admin: PgPool,
     pool: PgPool,
@@ -78,7 +76,6 @@ impl TestDb {
         let options = options.application_name(&schema);
         let pool = Self::connect(&options, &schema).await?;
         sqlx::raw_sql(MIGRATION).execute(&pool).await?;
-        // Expected-schema fixture only; this is not shipped-migration proof.
         sqlx::query("ALTER TABLE operational_audit_log ADD COLUMN IF NOT EXISTS delivery_reconcile_before TEXT NULL")
             .execute(&pool).await?;
         Ok(Self {
@@ -132,8 +129,6 @@ impl TestDb {
     }
 }
 
-// ---------------------------------------------------------- ScriptMirror --
-
 type PostResult = Result<String, MirrorError>;
 type DocResult = Result<MirrorChannel, MirrorError>;
 type PageResult = Result<Vec<MirrorMessage>, MirrorError>;
@@ -170,7 +165,6 @@ fn private_document(guild_id: &str) -> MirrorChannel {
         guild_id: guild_id.to_owned(),
         everyone: Some(two_bot_core::audit_mirror::MirrorOverwrite {
             allow: "0".to_owned(),
-            // VIEW_CHANNEL denied to @everyone: the private-mirror gate.
             deny: "1024".to_owned(),
         }),
     }
@@ -235,8 +229,6 @@ impl AuditMirror for ScriptMirror {
     }
 }
 
-// ---------------------------------------------------------------- shared --
-
 fn event(entry: &str) -> AuditEvent {
     let mut e = AuditEvent::new(
         entry.to_owned(),
@@ -271,8 +263,6 @@ fn service_for(pool: &PgPool) -> (AuditStore, AuditMirrorService<ScriptMirror>, 
         mirror,
     )
 }
-
-// ----------------------------------------------------------------- tests --
 
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI Postgres service"]
@@ -441,20 +431,17 @@ async fn record_routes_loop_store_only_and_wrong_guild_without_mirror() -> TestR
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
 
-    // Source IS a mirror channel: tamper-loop suppression.
     let mut looped = event("loop");
     looped.source_channel_id = Some(AUDIT_CH.to_owned());
     assert_eq!(
         service.record(&looped).await?,
         RecordOutcome::TamperLoop { stored: true }
     );
-    // Replay of the same row is still a loop, never re-queued.
     assert_eq!(
         service.record(&looped).await?,
         RecordOutcome::TamperLoop { stored: false }
     );
 
-    // No destination for the family: store-only. Voice channel cleared.
     let no_voice = MirrorConfig {
         channels: AuditChannelIds {
             audit: None,
@@ -470,7 +457,6 @@ async fn record_routes_loop_store_only_and_wrong_guild_without_mirror() -> TestR
         RecordOutcome::StoreOnly
     );
 
-    // Destination outside the event's guild: never mirrored.
     let foreign = MirrorConfig {
         mirror_guild_id: Some("00000000000000000099".to_owned()),
         ..config()
@@ -514,8 +500,6 @@ async fn uncertain_post_reconciles_found_mirror_without_resend() -> TestResult {
     let (store, service, mirror) = service_for(&db.pool);
     let ev = event("ack-loss");
     service.record(&ev).await?;
-    // Send-time history: newest row "500" seeds boundary "501"; the POST
-    // outcome is ambiguous (accepted-then-timeout shape).
     mirror
         .history
         .lock()
@@ -538,9 +522,6 @@ async fn uncertain_post_reconciles_found_mirror_without_resend() -> TestResult {
     assert_eq!(row.search_before.as_deref(), Some("501"));
     assert_eq!(row.state, DeliveryState::Pending);
 
-    // Restart (lease expiry + fresh claim): reconciliation must find the
-    // marked mirror at/after the boundary — a below-boundary twin does not
-    // count — and must NOT post again.
     db.expire("ack-loss").await?;
     mirror.history.lock().unwrap().push_back(Ok(vec![
         marked("777", &ev),
@@ -579,7 +560,6 @@ async fn halt_before_send_releases_without_post_and_recovers() -> TestResult {
         service.transitions().contains(&KillSwitchLog::Engaged),
         "halt engagement is logged"
     );
-    // While halted the row is not claimable again.
     assert!(store.claim("held").await?.is_none());
     operator.disengage_halt().await?;
     assert_eq!(
@@ -599,7 +579,6 @@ async fn privacy_and_guild_preflight_failures_quarantine() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);
 
-    // Destination became public: @everyone can view again.
     service.record(&event("public")).await?;
     mirror
         .documents
@@ -617,7 +596,6 @@ async fn privacy_and_guild_preflight_failures_quarantine() -> TestResult {
         DeliverOutcome::Quarantined(QuarantineReason::PermissionRevoked)
     );
 
-    // Channel document reports another guild entirely.
     service.record(&event("mismatch")).await?;
     mirror
         .documents
@@ -635,7 +613,6 @@ async fn privacy_and_guild_preflight_failures_quarantine() -> TestResult {
         DeliverOutcome::Quarantined(QuarantineReason::EvidenceConflict)
     );
 
-    // Permission vanished outright (404/403 on the document read).
     service.record(&event("gone")).await?;
     mirror
         .documents
@@ -665,8 +642,6 @@ async fn dedup_scan_adopts_existing_mirror_without_posting() -> TestResult {
     let (store, service, mirror) = service_for(&db.pool);
     let ev = event("dup");
     service.record(&ev).await?;
-    // The mirror already carries this event's marker (a pre-restart send or
-    // a peer worker's post): dedup must adopt it, never double-post.
     mirror
         .history
         .lock()

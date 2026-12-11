@@ -117,10 +117,6 @@ fn frozen_names() -> BTreeSet<&'static str> {
     FROZEN.iter().map(|f| f.name).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Routing: fence -> gate -> permission, with the exact refusal for each.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
     for on in every_gate_set() {
@@ -129,8 +125,6 @@ fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
             let ctx = format!("{} with {on:?}", f.name);
             let moderation_family = f.gate == Gate::Moderation;
 
-            // Guild fence first. Moderation answers a refusal, every other
-            // built-in stays silent; neither depends on the gate or the bits.
             for (guild, permissions) in [
                 (None, None),
                 (None, Some(u64::MAX)),
@@ -148,8 +142,6 @@ fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
                 );
             }
 
-            // Gate second: a disabled family still routes the name and refuses
-            // it, whatever the invoker's bits. It never falls through.
             if !on.gate(f.gate) {
                 let expected = refuse(gate_refusal(f.gate).expect("gated family refusal"));
                 for permissions in [None, Some(0), Some(u64::MAX)] {
@@ -162,7 +154,6 @@ fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
                 continue;
             }
 
-            // Permission third.
             let allowed = handled(f);
             assert_eq!(
                 route(&router, f.name, Some(GUILD), Some(u64::MAX), None),
@@ -184,8 +175,6 @@ fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
                 }
             } else {
                 let denied = refuse(f.denial.expect("restricted command has a refusal"));
-                // Every other bit except Administrator still denies;
-                // Administrator alone is checked below.
                 for permissions in [None, Some(0), Some(!f.mask & !ADMINISTRATOR)] {
                     assert_eq!(
                         route(&router, f.name, Some(GUILD), permissions, None),
@@ -193,8 +182,6 @@ fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
                         "denial: {ctx} permissions={permissions:?}"
                     );
                 }
-                // Administrator alone is not a substitute for the listed bit,
-                // except for the Next-only /game-mix staff read.
                 let admin_only = route(&router, f.name, Some(GUILD), Some(ADMINISTRATOR), None);
                 if f.name == "game-mix" {
                     assert_eq!(admin_only, allowed, "game-mix admits Administrator alone");
@@ -205,22 +192,6 @@ fn routing_order_and_denials_match_the_frozen_contract_in_every_gate_set() {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Publication: order, gating, wire shape.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Help, E2E matrix and parity metadata.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Registration is not publication is not execution.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Negative controls: resemblance is not registration.
-// ---------------------------------------------------------------------------
 
 /// Names that look like a built-in to a human or to a sloppy matcher but are
 /// not one. None may ever reach a built-in handler or the permission table.
@@ -282,8 +253,6 @@ fn lookalike_names_never_reach_a_builtin_handler_or_the_permission_table() {
                 !defs.iter().any(|d| d.name == *name),
                 "{name:?} was published with {on:?}"
             );
-            // No row, any bits: stale/unknown reply inside the configured
-            // guild, silence everywhere else.
             assert_eq!(
                 route(&router, name, Some(GUILD), Some(u64::MAX), None),
                 "Unknown",
@@ -312,8 +281,6 @@ fn a_custom_row_never_takes_over_a_builtin_name_in_routing_or_publication() {
     for on in every_gate_set() {
         let router = on.router();
         for f in &FROZEN {
-            // Builtins are matched first, so a stored custom row (enabled or
-            // not) cannot change the answer, including while the family is off.
             let baseline = route(&router, f.name, Some(GUILD), Some(u64::MAX), None);
             for row in [Some(true), Some(false)] {
                 assert_eq!(
@@ -324,7 +291,6 @@ fn a_custom_row_never_takes_over_a_builtin_name_in_routing_or_publication() {
                 );
             }
         }
-        // Publication withholds every custom row that squats a built-in name.
         let squatters: Vec<CustomCommand> = FROZEN
             .iter()
             .map(|f| CustomCommand {
@@ -344,7 +310,3 @@ fn a_custom_row_never_takes_over_a_builtin_name_in_routing_or_publication() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Determinism.
-// ---------------------------------------------------------------------------

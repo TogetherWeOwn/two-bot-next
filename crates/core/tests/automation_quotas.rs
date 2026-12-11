@@ -97,8 +97,6 @@ async fn schedules_count_disabled_rows_allow_replacement_and_preserve_guild_fenc
         .await
         .unwrap();
 
-    // Historical restores are not pruned or rejected by these CRUD limits.
-    // A grandfathered guild may update existing definitions, but cannot grow.
     sqlx::query("INSERT INTO scheduled_messages (id, guild_id, channel_id, body, next_run_at, interval_seconds, enabled, last_run_at, last_message_id, created_by, created_at, updated_by, updated_at, claim_token, claimed_at, occurrence_nonce) SELECT 'historical', guild_id, channel_id, body, next_run_at, interval_seconds, enabled, last_run_at, last_message_id, created_by, created_at, updated_by, updated_at, claim_token, claimed_at, occurrence_nonce FROM scheduled_messages WHERE id = 's-0'")
         .execute(db.pool()).await.unwrap();
     scheduled_store::put_scheduled(db.pool(), &schedule(GUILD, "s-0", false))
@@ -108,9 +106,6 @@ async fn schedules_count_disabled_rows_allow_replacement_and_preserve_guild_fenc
         scheduled_store::put_scheduled(db.pool(), &schedule(GUILD, "still-overflow", true)).await,
         Err(QuotaWriteError::Capacity(AutomationQuota::Schedules))
     ));
-    // The listing read stays capped at the per-guild quota even though the
-    // store still holds the grandfathered row: the restore above is not
-    // pruned, it is counted, not listed.
     assert_eq!(
         scheduled_store::count_scheduled(db.pool(), GUILD)
             .await
@@ -220,7 +215,6 @@ async fn lfg_charges_new_open_and_reopened_posts_but_not_updates_or_closed_posts
     lfg_store::close_lfg(db.pool(), GUILD, "p-2", AT)
         .await
         .unwrap();
-    // An error after the upsert rolls back both the row and its capacity lock.
     assert!(lfg_store::put_lfg(
         db.pool(),
         &post(GUILD, "rollback", LfgStatus::Open),

@@ -124,7 +124,6 @@ async fn assert_case(name: &str) {
         AT,
     )
     .await;
-    // Capture and close before assertions, including expected transaction failures.
     let rows = store::list_commands(db.pool(), cases::GUILD)
         .await
         .expect("read final rows");
@@ -342,8 +341,6 @@ async fn summary_readback_preserves_first_decisions_after_admin_edits() {
             .await
             .expect("simulate later admin edit in disposable fixture");
     }
-    // The receiver replays from the committed summary rather than invoking
-    // service::import a second time. Exercise that durable read boundary.
     let replay = store::load_audit(db.pool(), &format!("{ID}#summary"))
         .await
         .expect("load committed replay summary");
