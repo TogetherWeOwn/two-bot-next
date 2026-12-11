@@ -408,6 +408,18 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn empty_primary_database_url_never_falls_back_to_the_alias() {
+        let mut vars = vars();
+        vars.insert("TWO_DATABASE_URL".into(), " ".into());
+        vars.insert(
+            "DATABASE_URL".into(),
+            "postgres://fixture-user@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=verify-full".into(),
+        );
+        let error = executor("synthetic-token", &vars).await.unwrap_err();
+        assert!(error.contains("set but empty"), "{error}");
+    }
+
     /// Threat-model F6: the shared admission fence (same helper as the website
     /// jobs) refuses plaintext, unverified and wrong-host URLs before any
     /// socket, with no URL part in the error. The executor wiring reads those
