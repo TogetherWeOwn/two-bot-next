@@ -94,7 +94,6 @@ pub mod guild_event_tools;
 pub mod handlers;
 pub mod health;
 pub mod help;
-pub mod hotzone;
 pub mod inactivity;
 #[cfg(feature = "db")]
 pub mod inactivity_store;
@@ -132,7 +131,6 @@ pub mod moderation_recent;
 #[cfg(feature = "db")]
 pub mod moderation_recent_store;
 pub mod music_voice;
-pub mod notification_budget;
 pub mod onboarding;
 pub mod onboarding_destination;
 #[cfg(feature = "db")]
@@ -152,7 +150,6 @@ pub mod referral_rewards;
 pub mod rejection_telemetry;
 pub mod router;
 pub mod rsvp;
-pub mod rsvp_conversion;
 #[cfg(feature = "db")]
 pub mod rsvp_store;
 pub mod scheduled;
@@ -458,10 +455,6 @@ pub use rsvp::{
     ATTENDANCE_EVENT_TYPE, AUDIT_RETENTION_DAYS, CHECKIN_AUDIT_ACTION,
     CHECKIN_AUDIT_OUTCOME_RECORDED, MAX_CHECKINS_PER_OCCURRENCE, MAX_RSVPS_PER_EVENT,
     MAX_RSVP_WRITES_PER_USER_PER_MINUTE, RSVP_AUDIT_ACTION, RSVP_RETENTION_DAYS,
-};
-pub use rsvp_conversion::{
-    assign_variant, compute_conversion, reminders_due, render_report_text, AnnouncementVariant,
-    ConversionReport, ReminderKind,
 };
 #[cfg(feature = "db")]
 pub use rsvp_store::{
