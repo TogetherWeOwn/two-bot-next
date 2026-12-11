@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { MusicBot } from "../src/music/bot.ts";
@@ -206,11 +207,12 @@ async function playing(t: TestContext) {
   const commands: [string, unknown][] = [];
   const values = new Map<string, unknown>();
   const pending: Promise<unknown>[] = [];
+  const reply = { status: 204 };
   const container = {
     running: false,
     getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
       commands.push([url, JSON.parse(String(init.body))]);
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: reply.status });
     } }),
   };
   const internals = music as unknown as { env: MusicEnv };
@@ -265,7 +267,7 @@ async function playing(t: TestContext) {
     container.running = false;
     await player.onStop({ exitCode });
   };
-  return { music, internals, room, started, commands, send, exit, later, stop, state, time };
+  return { music, internals, room, started, commands, send, exit, later, stop, state, time, reply };
 }
 
 const SAVE = { opened_ms: 1, paused: false, queue: { current: { recording_mbid: "first" }, position_ms: 42_000, upcoming: [] } };
@@ -313,6 +315,32 @@ test("a replaced queue stays gone after an ended session, a drain or with nobody
       internals.env.MUSIC_POOL_SIZE = "1";
       await later(10_000);
       assert.deepEqual(commands, []);
+    });
+  }
+});
+
+test("a save the replacement player can read back is accepted, and a larger one is refused", async (t) => {
+  const session = readFileSync(new URL("../../crates/music-worker/src/session.rs", import.meta.url), "utf8");
+  const cap = Number(/const MAX_RESUME_BYTES: usize = (\d+) \* 1024;/.exec(session)?.[1]) * 1024;
+  assert.ok(cap > 0, "music-worker restore cap not found");
+  const { send } = await playing(t);
+  const padded = (bytes: number) => ({ pad: "x".repeat(bytes - JSON.stringify({ pad: "" }).length) });
+  assert.equal(await send(padded(cap)), 204);
+  assert.equal(await send(padded(cap + 1)), 400);
+});
+
+test("an older image after a rollback refuses the save once, and its player stays", async (t) => {
+  for (const status of [400, 404]) {
+    await t.test(String(status), async (t) => {
+      const { music, commands, send, later, reply } = await playing(t);
+      reply.status = status;
+      await send(SAVE);
+      await send("replaced");
+      await later();
+      assert.equal(commands.length, 1);
+      await later(10_000);
+      assert.equal(commands.length, 1, "a refused save is forgotten, never retried");
+      assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 }, "the player a member may have queued on stays");
     });
   }
 });
