@@ -89,7 +89,6 @@ struct Family {
 
 impl Family {
     fn report(&self) -> Value {
-        // SQLx logs COMMIT and queues BEGIN directly, including custom BEGIN.
         let round_trips = self.statements + self.dispatches + self.batches;
         json!({
             "events": self.events, "sqlx_statements": self.statements, "db_round_trips": round_trips,
@@ -164,9 +163,6 @@ fn replay_event(second: u64, slot: u64, cursor: &GatewaySession) -> (&'static st
             message["timestamp"] = json!(stamp(at_ms));
             ("MESSAGE_CREATE", message)
         }
-        // An edit and a delete of messages created earlier in the same second.
-        // Real deletes carry no author, so attribution comes from the cache or
-        // the stored create, as in the live lifecycle writer.
         18 | 19 => {
             let created = slot - 15;
             let index = 18 * second + created;
@@ -200,8 +196,6 @@ fn replay_event(second: u64, slot: u64, cursor: &GatewaySession) -> (&'static st
             json!({"guild_id":GUILD.to_string(),"user":{"id":(100+second).to_string()},
             "status":"online","client_status":{},"activities":[]}),
         ),
-        // Even seconds replay a role change, odd seconds a join. Real joins are
-        // far rarer, so the join writer is measured at a deliberately high rate.
         _ if second.is_multiple_of(2) => {
             let mut data = member(100 + second, at_ms);
             data["roles"] = json!(["11"]);
@@ -289,8 +283,6 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
         cursor.updated_at_ms = epoch + deadline.as_millis() as i64;
         let (kind, data) = replay_event(index / RATE, index % RATE, &cursor);
         let text = packet(cursor.sequence, kind, data);
-        // Mirror the live gateway: with lifecycle capture on, edits and deletes
-        // join the dispatch commit instead of the batched channel worker.
         let activity_kind = kind
             .starts_with("MESSAGE_")
             .then(|| channel_activity::Kind::from_dispatch(kind));
@@ -326,7 +318,6 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             _ => return Err("unexpected replay family".into()),
         };
         family.events += 1;
-        // Live presence goes to the capture queue and skips the dispatch transaction.
         if matches!(event, Event::PresenceUpdate(_)) {
             continue;
         }
@@ -374,8 +365,6 @@ async fn measure(db: &TestDatabase, observer: &TestDatabase, queries: &Queries) 
             .await?
             .into_iter()
             .collect();
-    // Deletes carry no author. Attribution needs the cache or a flushed create,
-    // so the stored count depends on timing; the statements run either way.
     let mut checked = rows.clone();
     let deletes = checked.remove("MESSAGE_DELETE").unwrap_or_default();
     let edits = checked.remove("MESSAGE_UPDATE").unwrap_or_default();

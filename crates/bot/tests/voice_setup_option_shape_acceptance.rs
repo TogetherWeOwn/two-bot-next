@@ -84,8 +84,6 @@ impl Store {
     }
 }
 
-// The worker bootstrap uses real empty successful reads. Unrelated writes fail
-// closed and remain observable, rather than being silently swallowed by a fake.
 macro_rules! store_refuses {
     ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
         async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
@@ -434,8 +432,6 @@ impl Fixture {
                 member_roles: HashMap::new(),
             }
         ));
-        // Let the immediately-ready first maintenance tick complete as well as
-        // hydration. A status message alone can run before that initial tick.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if state
@@ -732,8 +728,6 @@ async fn valid_and_unknown_control(command: &'static str) {
         let fixture = Fixture::new().await;
         let mut options = shape.options();
         if let Some(unknown) = unknown {
-            // Unknown names (including duplicates) remain ignored. Nested known
-            // names beneath an unknown option must not be promoted into fields.
             options.insert(0, option("future-option", unknown.clone()));
             options.push(option("future-option", unknown));
         }

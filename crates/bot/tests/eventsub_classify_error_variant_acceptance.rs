@@ -195,13 +195,6 @@ fn assert_variant_label_records_distinctly(error: &EventSubError) {
     );
 }
 
-// --- Vocabulary: one bounded series per variant (RED) ---
-
-// --- Hostile corpus: each variant is producible offline, then pinned to its label ---
-//
-// The `assert_eq!(error, ...)` half passes today (the corpus is valid); the
-// label half is RED until the Builder lands the vocabulary + wiring.
-
 #[test]
 fn corpus_short_long_and_nongraphic_secrets_are_invalid_secret() {
     for secret in [
@@ -265,7 +258,6 @@ fn corpus_tampered_body_and_wrong_secret_are_bad_signature() {
     assert_eq!(error, EventSubError::BadSignature);
     assert_variant_label_records_distinctly(&error);
 
-    // Same bytes, signature by a different secret: still a forgery.
     let mut tampered = body.into_bytes();
     tampered.push(b' ');
     let signature = hmac_sign(
@@ -325,8 +317,6 @@ fn corpus_signed_duplicate_keys_record_their_own_variant() {
     let subscription = &valid["subscription"];
     let event = &valid["event"];
     let escaped_key = format!("{}u0073ubscription", char::from(92));
-    // Identical values are still duplicates; escaped keys compare decoded,
-    // and duplicate keys in unknown nested fields are refused too.
     let bodies = [
         format!(
             r#"{{"subscription":{subscription},"subscription":{subscription},"event":{event}}}"#
@@ -348,8 +338,6 @@ fn corpus_signed_duplicate_keys_record_their_own_variant() {
         assert_eq!(error, EventSubError::DuplicateKeys, "corpus item {i}");
         assert_variant_label_records_distinctly(&error);
 
-        // Verification still owns forgeries: adding even whitespace after
-        // signing must fail before any duplicate-key classification.
         let tampered = format!("{body} ");
         let error =
             verify_delivery(&test_secret(), &delivered, tampered.as_bytes(), now).unwrap_err();
@@ -381,11 +369,3 @@ fn corpus_nonhttps_callback_is_invalid_callback() {
         assert_variant_label_records_distinctly(&error);
     }
 }
-
-// --- Wiring gates: the binary must record the same labels (RED) ---
-//
-// The receiver is private to the binary, so these gates read the non-test
-// sources (never `tests/`, so this file's own contract match cannot satisfy
-// them) and prove the classify-error path records the variant.
-
-// --- Flood: a forgery burst is counted in counters, never per-request logs ---

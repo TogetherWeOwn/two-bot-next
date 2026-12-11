@@ -177,7 +177,6 @@ async fn fake_discord(
     State(state): State<Arc<FakeState>>,
     request: Request,
 ) -> (StatusCode, Json<Value>) {
-    // Never echo the authorization header, even when authentication fails.
     let expected = format!("Bot {}", fake_token());
     if request
         .headers()
@@ -206,8 +205,6 @@ async fn fake_discord(
                 Json(json!({"message": "loopback induced failure"})),
             );
         }
-        // Discord role PATCH success returns the role object; an empty
-        // object is a malformed receipt, not a landed write.
         return (StatusCode::OK, Json(json!({"id": TARGET_ROLE})));
     }
     let guild_path = format!("/guilds/{TWO_STAGING_GUILD_ID}");
@@ -250,7 +247,6 @@ impl FakeDiscord {
         let app = Router::new()
             .fallback(fake_discord)
             .with_state(Arc::clone(&state));
-        // Source: https://docs.rs/axum/0.8/axum/fn.serve.html
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { base, state, task }
     }
@@ -275,9 +271,6 @@ impl Drop for FakeDiscord {
 
 fn cli(scratch: &Scratch, fake: &FakeDiscord, subcommand: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_two-bot"));
-    // Child-only env isolation: no real token, proxy, database, or uploader is
-    // inherited, and no process-global env mutation can race another test.
-    // Source: https://docs.rs/tokio/1/tokio/process/struct.Command.html#method.env_clear
     cmd.env_clear()
         .kill_on_drop(true)
         .current_dir(&scratch.0)
@@ -288,8 +281,6 @@ fn cli(scratch: &Scratch, fake: &FakeDiscord, subcommand: &str) -> Command {
         .env("GUILD_CONFIG_CDN_BASE", &fake.base)
         .env("TWO_GUILD_CONFIG_OFFLINE_TEST", "1")
         .env("TWO_GUILD_CONFIG_BACKUP_DIR", scratch.0.join("captured"))
-        // Restore applies perform no upload; this local no-op performs no
-        // network call and inherits only this explicitly scrubbed environment.
         .env("TWO_GUILD_CONFIG_UPLOAD_CMD", "/bin/true");
     forward_coverage(&mut cmd);
     cmd
@@ -308,10 +299,6 @@ fn restore_cli(scratch: &Scratch, database_url: &str, restore_url: &str) -> Comm
 }
 
 fn forward_coverage(cmd: &mut Command) {
-    // Under cargo-llvm-cov the child is instrumented and writes its profile
-    // to LLVM_PROFILE_FILE. `env_clear` would drop that redirect, so forward
-    // the harness redirect (it carries `%p`/`%m`, so each child still gets
-    // its own profile); the cleared app env stays cleared.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
     }
@@ -404,7 +391,6 @@ async fn guild_restore_plan_mode_lists_operations_without_writing() {
     let scratch = Scratch::new("plan-mode");
     scratch.write_token();
     let source = scratch.snapshot(two_op_snapshot());
-    // Even a fake that fails every write must see zero writes in plan mode.
     let fake = FakeDiscord::start(fixture(8, 10), 0).await;
 
     let labels = plan_labels(&scratch, &fake, &source, 2).await;

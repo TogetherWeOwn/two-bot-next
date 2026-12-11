@@ -133,8 +133,6 @@ impl Store {
     }
 }
 
-// The worker bootstrap uses real empty successful reads. Unrelated writes fail
-// closed and remain observable, rather than being silently swallowed by a fake.
 macro_rules! store_refuses {
     ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
         async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
@@ -483,8 +481,6 @@ impl Fixture {
                 member_roles: HashMap::new(),
             }
         ));
-        // Let the immediately-ready first maintenance tick complete as well as
-        // hydration. A status message alone can run before that initial tick.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if state
@@ -779,8 +775,6 @@ async fn valid_and_unknown_control(command: &'static str) {
         let fixture = Fixture::new().await;
         let mut options = shape.options();
         if let Some(unknown) = unknown {
-            // Unknown names (including duplicates) remain ignored. Nested known
-            // names beneath an unknown option must not be promoted into fields.
             options.insert(0, option("future-option", unknown.clone()));
             options.push(option("future-option", unknown));
         }
@@ -814,7 +808,6 @@ async fn valid_and_unknown_control(command: &'static str) {
                 "settings do not mutate live Discord"
             );
         }
-        // Repeating the valid set is byte-identical: same receipt, same row.
         let repeat = fixture.dispatch(command, shape.options()).await;
         assert_eq!(
             private_text(&repeat),
@@ -862,9 +855,6 @@ async fn textchannels_missing_channel_refuses_before_any_read() {
         .iter()
         .find(|f| f.name == "channel")
         .expect("channel field");
-    // Bare invocation plus every channel-less subset: the required channel
-    // is absent, so strict decode refuses before the creator_for(guild, 0)
-    // read the baseline still performs.
     let cases: Vec<(&str, Vec<CommandDataOption>)> = vec![
         ("bare", vec![]),
         (
@@ -935,8 +925,6 @@ async fn malformed_shapes_do_not_disclose_store_failure_or_consume_a_corrected_a
 
 #[tokio::test]
 async fn healthy_channel_scope_does_not_edit_a_foreign_creator() {
-    // A well-typed but non-creator channel keeps its validation refusal
-    // after reads: strict decode must not swallow it, and nothing saves.
     let fixture = Fixture::new().await;
     let response = fixture
         .dispatch(

@@ -22,7 +22,6 @@ use two_bot::voice_rooms::{
 use two_bot_core::voice_rooms::CreatorChannel;
 
 fn creator() -> CreatorChannel {
-    // Spec defaults store every toggle off.
     CreatorChannel::new(11, 22)
 }
 
@@ -48,7 +47,6 @@ fn textchannels_absent_toggle_does_not_enable_by_default() {
 
 #[test]
 fn explicit_toggles_set_the_stored_value() {
-    // Control: explicit input behaves exactly as today, in both directions.
     for enabled in [true, false] {
         let text = TextChannelsRequest {
             enabled: Some(enabled),
@@ -81,7 +79,6 @@ fn explicit_toggles_set_the_stored_value() {
 
 #[test]
 fn unknown_creator_still_refuses() {
-    // Control: the not-a-creator refusal is unchanged, with or without input.
     let TextChannelsPlan::Refuse { message } = decide_text_channels(
         None,
         &TextChannelsRequest {

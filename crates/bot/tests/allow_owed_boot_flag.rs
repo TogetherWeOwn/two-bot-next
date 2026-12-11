@@ -146,14 +146,6 @@ async fn seed_owed(pool: &sqlx::PgPool) {
     .expect("seeds an owed schedule");
 }
 
-// ---------------------------------------------------------------------------
-// The missing behaviour (RED until the flag is routed to the boot preflight)
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Controls: existing behaviour the routing fix must not change
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn bare_boot_without_override_still_refuses_owed_releases() {
     let Some(db) = migrated().await else { return };
@@ -180,9 +172,6 @@ async fn bare_boot_without_override_still_refuses_owed_releases() {
 
 #[tokio::test]
 async fn misspellings_and_unknown_arguments_still_exit_2() {
-    // Routing is decided before any env/DB read, so these need no database:
-    // every near-miss must keep the usage error instead of starting the
-    // service (with or without an override).
     for args in [
         &["--allow-owwed"][..],
         &["--allow-owed-releases"][..],
@@ -216,8 +205,6 @@ async fn misspellings_and_unknown_arguments_still_exit_2() {
 
 #[tokio::test]
 async fn operator_subcommands_do_not_inherit_the_service_start_flag() {
-    // The flag appended to an operator command is that command's own
-    // unexpected argument, never a silent service-start override.
     for args in [&["backup", "--allow-owed"][..], &["db", "--allow-owed"][..]] {
         let output = cli(args, &[]).await;
         assert_eq!(
@@ -244,7 +231,6 @@ async fn moderation_preflight_flag_and_refusal_semantics_unchanged() {
     seed_owed(db.pool()).await;
     let url = db_url(&db);
 
-    // The operator check's own flag keeps working exactly as before.
     let overridden = cli(
         &["moderation", "preflight", "--allow-owed"],
         &[("TWO_DATABASE_URL", &url)],
@@ -255,7 +241,6 @@ async fn moderation_preflight_flag_and_refusal_semantics_unchanged() {
     assert!(text.contains("OVERRIDE"), "{text}");
     assert!(text.contains("req-flag-owed"), "{text}");
 
-    // Without either override the same check still refuses, naming ids.
     let refused = cli(&["moderation", "preflight"], &[("TWO_DATABASE_URL", &url)]).await;
     assert_eq!(refused.status.code(), Some(1));
     let text = String::from_utf8_lossy(&refused.stdout);

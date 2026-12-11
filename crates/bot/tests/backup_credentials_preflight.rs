@@ -103,7 +103,6 @@ async fn fake_discord(
     State(state): State<Arc<FakeState>>,
     request: Request,
 ) -> (StatusCode, Json<Value>) {
-    // Never echo the authorization header, even when authentication fails.
     let expected = format!("Bot {}", fake_token());
     if request
         .headers()
@@ -124,8 +123,6 @@ async fn fake_discord(
         .unwrap()
         .push((method.clone(), path.clone()));
     if method != Method::GET {
-        // Reaching this sentinel proves preflight passed, without simulating a
-        // full restore or obscuring the assertion with post-restore hash drift.
         return (
             StatusCode::FORBIDDEN,
             Json(json!({"message": WRITE_SENTINEL})),
@@ -169,7 +166,6 @@ impl FakeDiscord {
         let app = Router::new()
             .fallback(fake_discord)
             .with_state(Arc::clone(&state));
-        // Source: https://docs.rs/axum/0.8/axum/fn.serve.html
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { base, state, task }
     }
@@ -204,9 +200,6 @@ impl Drop for FakeDiscord {
 
 fn cli(scratch: &Scratch, fake: &FakeDiscord, subcommand: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_two-bot"));
-    // Child-only env isolation: no real token, proxy, database, or uploader is
-    // inherited, and no process-global env mutation can race another test.
-    // Source: https://docs.rs/tokio/1/tokio/process/struct.Command.html#method.env_clear
     cmd.env_clear()
         .kill_on_drop(true)
         .current_dir(&scratch.0)
@@ -217,8 +210,6 @@ fn cli(scratch: &Scratch, fake: &FakeDiscord, subcommand: &str) -> Command {
         .env("GUILD_CONFIG_CDN_BASE", &fake.base)
         .env("TWO_GUILD_CONFIG_OFFLINE_TEST", "1")
         .env("TWO_GUILD_CONFIG_BACKUP_DIR", scratch.0.join("captured"))
-        // Snapshot success requires two uploads. This local no-op performs no
-        // network call and inherits only this explicitly scrubbed environment.
         .env("TWO_GUILD_CONFIG_UPLOAD_CMD", "/bin/true");
     cmd
 }

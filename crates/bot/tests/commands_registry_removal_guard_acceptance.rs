@@ -103,7 +103,6 @@ impl MockRest {
                     tokio::spawn(async move {
                         let mut buf: Vec<u8> = Vec::new();
                         let mut chunk = [0u8; 8192];
-                        // Read until the header block is complete.
                         let header_end = loop {
                             if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
                                 break pos + 4;
@@ -339,8 +338,6 @@ async fn apply_refuses_unrecognized_removal_with_zero_put() {
     );
     assert!(!rendered.contains("Published full guild registry."));
     assert!(!rendered.contains(TOKEN));
-    // One read of the snapshot the diff was computed from; no second,
-    // disconnected preflight read and no PUT.
     assert_all_gets(&mock.requests(), 1);
     mock.shutdown().await;
 }
@@ -387,8 +384,6 @@ async fn failed_and_malformed_get_never_put_and_stay_redacted_in_json() {
         mock.shutdown().await;
     }
 }
-
-// ---- Controls: behavior the baseline already has and the guard must keep. ----
 
 #[tokio::test]
 async fn control_known_disabled_builtin_removal_still_publishes() {

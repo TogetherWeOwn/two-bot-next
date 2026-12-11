@@ -286,7 +286,6 @@ async fn startup_reconciles_own_callback_deletes_before_creates() {
     );
     let mut client = HelixClient::new(transport, fixture_creds()).with_clock(|| 0);
 
-    // The startup sequence: list everything, diff against desired, execute.
     let existing = client
         .list_subscriptions()
         .await
@@ -322,7 +321,6 @@ async fn startup_reconciles_own_callback_deletes_before_creates() {
         ]
     );
 
-    // Deletes precede creates on the wire, on our callback only.
     let seen = log.requests();
     assert_eq!(seen.len(), 4, "token, listing, delete, create");
     assert_eq!(seen[0].method, Method::POST);
@@ -390,7 +388,6 @@ async fn subscription_conflict_counts_as_done_only_after_followup_listing_confir
         broadcaster_user_id: "222".to_owned(),
     }];
 
-    // Verified: the follow-up listing shows a healthy sub on our callback.
     let confirmed = json!({
         "data": [subscription_entry("existing-id", "enabled", "222", OUR_CALLBACK)],
         "pagination": {},
@@ -424,7 +421,6 @@ async fn subscription_conflict_counts_as_done_only_after_followup_listing_confir
         "the follow-up listing filters by broadcaster only (Twitch rejects multi-filter listings)"
     );
 
-    // Unverifiable conflicts stay errors: foreign callback, then failed status.
     for (callback_url, status) in [
         (FOREIGN_CALLBACK, "enabled"),
         (OUR_CALLBACK, "notification_failures_exceeded"),
@@ -489,7 +485,6 @@ fn webhook_secret_reaches_only_hmac_and_create_body_never_logs() {
     );
     assert!(rendered.contains("[REDACTED]"));
 
-    // Allowed location 1: the HMAC over message-id + timestamp + body.
     let body = br#"{"subscription":{"id":"s","type":"stream.online","version":"1"}}"#;
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -511,7 +506,6 @@ fn webhook_secret_reaches_only_hmac_and_create_body_never_logs() {
         "the HMAC path must accept the runtime-generated secret"
     );
 
-    // Allowed location 2: the create-subscription body, itself `Secret`-typed.
     let body_secret =
         create_subscription_body("222", &callback(), &secret).expect("create body must build");
     assert_eq!(format!("{body_secret:?}"), "[REDACTED]");
@@ -527,7 +521,6 @@ fn webhook_secret_reaches_only_hmac_and_create_body_never_logs() {
         EventSubError::InvalidBroadcasterId
     );
 
-    // Errors name variables and statuses, never values.
     let creds = fixture_creds();
     let rendered = format!("{creds:?} {creds:#?}");
     assert!(
@@ -576,9 +569,6 @@ fn webhook_secret_reaches_only_hmac_and_create_body_never_logs() {
     );
     assert!(rendered.contains("[REDACTED]"));
 
-    // The startup path must load the Operator-provisioned credentials: either
-    // by naming the env vars or through the typed loaders (which cite the
-    // same names in their errors).
     for (env_name, loader) in [
         (TWITCH_CLIENT_ID_ENV, "HelixCredentials"),
         (TWITCH_CLIENT_SECRET_ENV, "HelixCredentials"),

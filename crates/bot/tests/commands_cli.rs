@@ -28,9 +28,7 @@ fn bot(mock: &MockRest) -> Command {
         .env("LISTEN_ADDR", "127.0.0.1:0")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // Drop kills a timed-out child; wait_with_output reaps normal exits.
         .kill_on_drop(true);
-    // Keep coverage instrumentation, not inherited application configuration.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile);
     }
@@ -69,8 +67,6 @@ fn matching_registry() -> Value {
     let mut wire = compiled_registry();
     let commands = wire.as_array_mut().unwrap();
     for (index, command) in commands.iter_mut().enumerate() {
-        // The server echoes the writable permission gate; only everyone-commands
-        // come back null. Forcing null on a gated command would fake drift.
         let gated = command
             .get("default_member_permissions")
             .is_some_and(|value| !value.is_null());
@@ -88,10 +84,6 @@ fn matching_registry() -> Value {
         object.entry("options").or_insert(json!([]));
         for option in command["options"].as_array_mut().unwrap() {
             let object = option.as_object_mut().unwrap();
-            // The server echoes back required flags and fixed choices: only
-            // fill in Discord's defaults where the compiled option omits
-            // them, so a required choice option (like `/reopen kind`)
-            // still matches its own echo.
             object.entry("required").or_insert(json!(false));
             object.insert("autocomplete".into(), json!(false));
             object.entry("choices").or_insert(json!([]));
@@ -204,8 +196,6 @@ async fn opt_in_boot_with_voice_on_keeps_the_voice_set_in_the_put() {
         .env("TWO_VOICE", "1")
         .env("DATABASE_URL", INVALID_DB)
         .env("RUST_LOG", "two_bot=info");
-    // The scripted PUT answer is not a full receipt, so boot exits at the sync;
-    // the request body is what this test pins.
     let output = run(command).await;
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let requests = mock.requests();
@@ -219,8 +209,6 @@ async fn opt_in_boot_with_voice_on_keeps_the_voice_set_in_the_put() {
         .iter()
         .map(|command| command["name"].as_str().unwrap().to_owned())
         .collect();
-    // The early sync runs before the voice sink exists. Dropping the voice set
-    // here would delete and recreate it on every healthy restart.
     for definition in two_bot_core::voice_rooms::voice_commands() {
         assert!(names.contains(&definition.name), "{}", definition.name);
     }
@@ -350,7 +338,6 @@ async fn strict_json_flags_and_configuration_errors_never_reach_rest() {
         assert!(mock.requests().is_empty());
         mock.shutdown().await;
     }
-    // The live fence still takes precedence over missing token/application.
     let mock = MockRest::start(vec![], ScriptedResponse::status(403)).await;
     let mut command = bot(&mock);
     command
@@ -369,8 +356,6 @@ async fn ambiguous_registry_identities_fail_before_put_and_failed_put_is_not_suc
     let mut empty_name = matching_registry();
     empty_name[0]["name"] = json!("");
     let mut duplicate = matching_registry();
-    // Writable drift forces PUT if canonicalization stops rejecting duplicates;
-    // a matching snapshot would fail later cache validation and mask that bug.
     duplicate[0]["description"] = json!("Out-of-band duplicate description.");
     let repeated = duplicate[0].clone();
     duplicate.as_array_mut().unwrap().push(repeated);

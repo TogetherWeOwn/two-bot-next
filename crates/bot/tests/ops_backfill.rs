@@ -93,7 +93,6 @@ impl Drop for Bot {
         for reader in self.readers.drain(..) {
             let _ = reader.join();
         }
-        // The port lease drops only after the child has been reaped.
     }
 }
 
@@ -108,9 +107,6 @@ fn forward_logs(stream: impl Read + Send + 'static, sender: Sender<String>) -> J
 }
 
 fn spawn_bot() -> (Bot, SocketAddr) {
-    // Retain an ephemeral-port lease on one loopback address and bind the child
-    // on another. Parallel fixtures cannot select the same leased port, and no
-    // reserve/drop/rebind gap exposes the child to a sibling's listener.
     let reserved = TcpListener::bind("127.0.0.1:0").expect("reserve test port");
     let port = reserved.local_addr().expect("reserved test addr").port();
     let addr = SocketAddr::from((Ipv4Addr::new(127, 0, 0, 2), port));
@@ -121,10 +117,6 @@ fn spawn_bot() -> (Bot, SocketAddr) {
 }
 
 fn spawn_bot_at(addr: SocketAddr) -> (Bot, SocketAddr) {
-    // Parked boot: OMIT DATABASE_URL so gateway prerequisites fail and the
-    // store stays None (empty-baseline 200). A synthetic non-postgres URL
-    // with all three prerequisites present exits 1 via database_init
-    // (see startup.rs configured_*_exits_nonzero), it never parks.
     let mut command = Command::new(env!("CARGO_BIN_EXE_two-bot"));
     command
         .env_clear()
@@ -182,8 +174,6 @@ fn spawn_bot_at(addr: SocketAddr) -> (Bot, SocketAddr) {
             exited.is_none(),
             "bot exited before serving the configured port; child logs: {recent:?}"
         );
-        // A health response is relevant only after this child's successful
-        // bind event. Another process answering 200 cannot prove readiness.
         if listening {
             if let Ok(response) = raw_get(addr, "/health", &[]) {
                 if status_code(&response) == Some(200) {
@@ -195,8 +185,6 @@ fn spawn_bot_at(addr: SocketAddr) -> (Bot, SocketAddr) {
             Instant::now() < deadline,
             "bot did not serve health on the configured port; child logs: {recent:?}"
         );
-        // Bounded 20 ms backoff under the 15 s deadline (~50 health
-        // polls/s): lets the child boot without spinning a core per test.
         thread::sleep(Duration::from_millis(20));
     }
     (bot, addr)
@@ -213,18 +201,12 @@ fn raw_get(addr: SocketAddr, path: &str, headers: &[(&str, String)]) -> std::io:
     }
     request.push_str("\r\n");
     stream.write_all(request.as_bytes())?;
-    // Read bytes (not `read_to_string`): a truncated or non-UTF-8 write still
-    // yields a diagnostic body instead of an `InvalidData` transport error.
     let mut buf = Vec::new();
     stream.read_to_end(&mut buf)?;
     Ok(String::from_utf8_lossy(&buf).into_owned())
 }
 
 fn status_code(response: &str) -> Option<u16> {
-    // Strict: only a complete `HTTP/<version> <code>` status line counts, so
-    // a truncated write (e.g. `HTTP/1.1 2`) or a non-HTTP first line falls
-    // through to the retry like the empty read does instead of returning a
-    // bogus code.
     let line = response.lines().next()?;
     let mut parts = line.split_whitespace();
     let version = parts.next()?;
@@ -352,10 +334,6 @@ fn all_strings(value: &Value, out: &mut Vec<String>) {
 
 #[test]
 fn unsigned_and_mistaken_backfill_callers_share_one_401_refusal() {
-    // (2): the route keeps the existing listener's auth surface. A bare read
-    // and a read signed under an unknown key id are one indistinguishable
-    // 401, carrying the shared failure message and no key, cursor or
-    // progress material.
     let (_bot, addr) = spawn_bot();
     let bare = get_with_fresh_headers(addr, BACKFILL_PATH, Vec::new).expect("bare backfill read");
     assert_eq!(
@@ -397,10 +375,6 @@ fn unsigned_and_mistaken_backfill_callers_share_one_401_refusal() {
 
 #[test]
 fn backfill_body_carries_ids_and_counts_only() {
-    // (4): privacy fence. No per-user content beyond ids/counts: every string
-    // in the body is an id, a timestamp, or a spaceless enum token (message
-    // bodies and custom-status text always contain spaces), and no
-    // message-shaped key appears at any depth.
     let (_bot, addr) = spawn_bot();
     let raw = signed_get(addr);
     assert_eq!(
