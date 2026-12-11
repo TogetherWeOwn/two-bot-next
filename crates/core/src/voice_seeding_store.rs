@@ -53,6 +53,8 @@ async fn begin_credit<'a>(
     sqlx::query("SET TRANSACTION ISOLATION LEVEL READ COMMITTED")
         .execute(&mut *tx)
         .await?;
+    // Match the analytics privacy writer's pair lock. Spark callers supply
+    // snowflake order, so awards involving the same members cannot cycle.
     for member in members {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("privacy:{guild}:{member}"))

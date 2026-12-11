@@ -379,6 +379,14 @@ impl GuildConfigDiscordApi {
             })
             .fold(0, |a, b| a | b);
         let administrator = permissions & (1 << 3) != 0;
+        // TOG-9970 finding 4: an @everyone permissions PATCH leads op order
+        // (roles first), so later channel/overwrite/settings writes execute
+        // under POST-transition authority, not live authority. A saved mask
+        // that revokes a bit the bot holds via live @everyone passes a
+        // live-only preflight, then strands the later writes mid-restore.
+        // Derive the post-transition held union from the planned PATCH and
+        // refuse the whole plan before any mutation when the transition
+        // makes the planned later ops unexecutable.
         let everyone_live: u128 = roles
             .iter()
             .find(|r| r.get("id").and_then(Value::as_str) == Some(self.guild_id.as_str()))
@@ -431,6 +439,10 @@ impl GuildConfigDiscordApi {
                 missing.join(", ")
             )));
         }
+        // The @everyone PATCH leads op order, so every later write runs
+        // under post-transition authority. If the transition drops a bit
+        // the rest of the plan needs, refuse the whole plan now — before
+        // any mutation — rather than stranding a partial restore.
         if post_permissions != permissions {
             let post_missing: Vec<&str> = if post_administrator {
                 vec![]
@@ -683,6 +695,8 @@ impl GuildConfigDiscordApi {
             .unwrap_or(if animated { "image/gif" } else { "image/png" })
             .to_owned();
         if !content_type.starts_with("image/") {
+            // The header value is remote-controlled (a URL echo can carry a
+            // credential), so the error keeps only the constant classification.
             return Err(GuildConfigApiError::Discord(format!(
                 "Emoji {} returned a non-image response.",
                 name.unwrap_or("?")

@@ -174,6 +174,8 @@ impl<'a, T: ReplyTransport> ReplySession<'a, T> {
             }
             ReplyState::Deferred { ephemeral: false } if reply.ephemeral => {
                 *state = ReplyState::OriginalDeleted;
+                // Keep the ACK knowledge even if delete/followup fails. Never
+                // edit or retry deleting an original whose deletion is uncertain.
                 self.transport
                     .execute(ReplyOperation::DeleteOriginal)
                     .await

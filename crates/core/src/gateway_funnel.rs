@@ -103,6 +103,9 @@ impl FunnelStore for GatewayFunnelBuffer {
             state.uses = crate::invites::saturate_invite_uses(state.uses);
         }
         let mut pending = self.pending.lock().expect("funnel buffer");
+        // The persistent tracker has just staged this same mutation through
+        // InviteSnapshotStore. Replace only that matching tail with the receipt-
+        // stamped form, not unrelated/directly staged snapshot writes.
         let counterpart = if snapshot.replace_all {
             let live: HashSet<String> = snapshot.states.iter().map(|s| s.code.clone()).collect();
             matches!(pending.snapshots.as_slice(), [..,

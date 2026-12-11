@@ -259,6 +259,9 @@ pub fn render_game_activity_discord_report(guild_id: u64, rows: &[GuildGameAggre
     if crate::message_safety::text_len(&content) <= crate::message_safety::CONTENT_LIMIT {
         return content;
     }
+    // Bound labels BEFORE serializing, never clip the finished JSON. Ten
+    // 24-unit labels (even all escaped quotes/backslashes), three 64-bit
+    // numbers per row, a u64 guild id and both notes fit below 2000 units.
     if let Some(rendered) = report["rows"].as_array_mut() {
         for row in rendered {
             if let Some(game) = row["game"].as_str() {
@@ -422,6 +425,8 @@ pub fn render_game_activity_discord_browse(
         .take(GAME_MIX_PAGE_ROWS)
         .copied()
         .collect();
+    // Bound labels BEFORE serializing, shrinking the cap until the whole
+    // reply (header, rows, notes) fits; ten minimal rows always fit.
     for cap in [None, Some(24), Some(16), Some(10), Some(6)] {
         let content = browse_page_text(&guild_id, &page_rows, total, page, sort, format, cap);
         if crate::message_safety::text_len(&content) <= crate::message_safety::CONTENT_LIMIT {

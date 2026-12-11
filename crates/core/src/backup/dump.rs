@@ -345,6 +345,10 @@ pub async fn dump(pool: &PgPool, out_path: &Path) -> Result<DumpManifest, DbDump
     } else {
         Vec::new()
     };
+    // The cutover ledger is the one restore gates behavior on (see the 0469
+    // replay): only a source that had not applied 0469 holds authoritative
+    // voice restrictions in the legacy tables. Same absent-ledger care as
+    // above; only successful applications count as applied.
     let (has_cutover_ledger,): (bool,) =
         sqlx::query_as("SELECT to_regclass('_sqlx_migrations') IS NOT NULL")
             .fetch_one(&mut *tx)
@@ -712,12 +716,12 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
             .join(", ");
         let batch = batch_size_for(kept.len());
         for page in rows.chunks(batch) {
+            // Identity GENERATED ALWAYS columns need explicit-value restore too.
+            // https://www.postgresql.org/docs/16/sql-insert.html
             let mut sql = format!(
                 "INSERT INTO {} ({quoted}) OVERRIDING SYSTEM VALUE VALUES ",
                 table.name
             );
-            // Identity GENERATED ALWAYS columns need explicit-value restore too.
-            // https://www.postgresql.org/docs/16/sql-insert.html
             let mut params: Vec<Option<String>> = Vec::with_capacity(page.len() * kept.len());
             let mut placeholders: Vec<String> = Vec::with_capacity(page.len());
             let mut index = 1;
@@ -800,6 +804,30 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         .await?;
     }
 
+    // Pre-0469 archives hold per-command voice restrictions only in the
+    // legacy voice_command_roles tables. Since 0469 the command gate reads
+    // only voice_access_controls.command_roles, so restoring the legacy rows
+    // as they are would silently leave those restrictions unenforced.
+    // Replay the 0469 translation from the archived legacy rows, like the
+    // 0142 backfill above: same recognised-command filter (the live
+    // VOICE_COMMANDS the gate accepts, frozen identically in 0469) and same
+    // merge rule (a command already restricted in voice_access_controls
+    // keeps its enforced role list; a legacy-only command is added, an empty
+    // member list landing as deny-every-non-admin). Unknown legacy command
+    // names are dropped, as in 0469. The legacy tables are then emptied so
+    // the move happens once: a dump of the restored database carries the
+    // restrictions only where the gate reads them. The translation reads the
+    // archive, not the restored target tables (#1934). Targets predating
+    // either store fail the column guards and take no translation.
+    //
+    // Only a source that had not applied 0469 holds authoritative
+    // restrictions in the legacy tables. After 0469, /import mirrors its
+    // restrictions into both stores but /access updates only the gate's, so
+    // a post-0469 archive can carry a legacy row for a restriction an admin
+    // has since lifted; replaying it would resurrect that restriction.
+    // Archives proving 0469 was applied therefore restore both voice stores
+    // verbatim. Archives without recorded evidence predate the evidence
+    // field and replay fail-closed; the report names the translated counts.
     let archive_pre_voice_authority = !manifest.applied_cutover(469);
     let mut translated_voice_command_roles = 0;
     let mut translated_voice_command_role_members = 0;
@@ -861,6 +889,34 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
         }
     }
 
+    // Pre-0470 archives can hold the guild creation switch and guild-wide
+    // command role only in voice_guild_settings (/import, 0229). Since 0470
+    // the runtime gates read only voice_access_controls.room_creation_enabled
+    // and required_role_id, so restoring a disagreeing pair as archived
+    // would leave the imported switch and role silently unenforced. Replay
+    // the 0470 translation, in migration order after the 0469 one above:
+    // same tighten-only merge (creation stays off if either store says off;
+    // a role already enforced wins over the imported one) and the same
+    // mirror sync back to voice_guild_settings, leading-zero guard included,
+    // so the previous binary's /export after a backout shows what is
+    // enforced. Two differences from the migration file, neither of which
+    // changes the enforced outcome: only settings rows that can tighten
+    // (creation off, or a role present) merge, because a missing
+    // voice_access_controls row already means the permissive defaults; and
+    // there are no per-guild advisory locks, because restore already holds
+    // ACCESS EXCLUSIVE locks on the replaced tables, so no /access save from
+    // a still-running previous binary can race the merge. Targets predating
+    // either store fail the column guards and take no translation.
+    //
+    // The evidence gate is 0469's, one migration later: only a source that
+    // had not applied 0470 holds authoritative switch/role values in
+    // voice_guild_settings. After 0470 those columns are a mirror /access
+    // does not keep current, so a post-0470 archive can carry a switch or
+    // role an admin has since lifted; replaying it would resurrect that
+    // gate. Archives proving 0470 was applied therefore restore both voice
+    // stores verbatim. Archives without recorded evidence predate the
+    // evidence field and replay fail-closed; the report names how many
+    // guilds the replay tightened.
     let mut translated_voice_creation_gates = 0;
     if !manifest.applied_cutover(470)
         && has_columns(

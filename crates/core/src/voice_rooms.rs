@@ -1186,6 +1186,9 @@ impl ActionQueue {
             return None;
         }
         let suspended: Vec<(Snowflake, Snowflake)> = inner.suspended.iter().copied().collect();
+        // Carry waiting room scopes into the deferred lane too: a rename
+        // must not overtake that room's delayed lifecycle action.
+        // The reorder-route backoff is snapshotted for the same reason.
         let respace_held = inner
             .respace_not_before_ms
             .get(&guild_id)

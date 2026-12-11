@@ -168,6 +168,9 @@ impl AutomodStore {
                 true,
             )) => {
                 let Some(filter) = AutomodFilter::from_persisted_name(&filter_name) else {
+                    // An unrecognised stored name is replayable state
+                    // corruption, never an invented match: block the retry
+                    // for explicit reconciliation instead of accepting fresh.
                     return Ok(ClaimResult::InFlight);
                 };
                 let matched = AutomodMatch {
@@ -180,6 +183,9 @@ impl AutomodStore {
                     filter,
                     funnel: key.kind.funnel(true),
                 };
+                // Rotate ownership to the retry so it can reconcile through
+                // target resolution, counting and planning. Only one retry
+                // wins; losers stay InFlight.
                 let rotated: Option<(String,)> = sqlx::query_as(
                     "UPDATE automod_delivery_claims
                      SET claim_token = gen_random_uuid()::text, released = FALSE

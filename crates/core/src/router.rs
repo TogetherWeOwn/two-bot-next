@@ -1461,6 +1461,8 @@ impl InteractionRouter {
             Vec::new()
         };
         let mut merged = merge_registry(&extra, &visible)?;
+        // Preview may use a spare slot but must not evict persisted custom
+        // commands or change the existing /myroom deferral decision.
         if self.staging_automod_preview.get().is_some()
             && merged.commands.len() < GUILD_COMMAND_LIMIT
         {

@@ -336,6 +336,9 @@ impl<M: AuditMirror> AuditMirrorService<M> {
     async fn deliver_send(&self, claim: &AuditClaim) -> Result<DeliverOutcome, AuditStoreError> {
         let row = claim.row();
         let Some(destination) = row.mirror_channel_id.clone() else {
+            // A pending row without a destination can never send; leave it
+            // claimed (lease expiry re-queues it) rather than release it into
+            // a claim/release spin.
             return Ok(DeliverOutcome::Unclaimed);
         };
         let entry_id = row.event.entry_id.clone();
@@ -415,6 +418,8 @@ impl<M: AuditMirror> AuditMirrorService<M> {
             }
         }
 
+        // Adoption must survive a crash before note_accepted: its recovery
+        // boundary includes the known mirror, not the newest id's successor.
         let boundary = found.as_deref().unwrap_or(&search_before);
         match self.store.prepare_send(claim, boundary).await? {
             PrepareSend::Prepared => {}

@@ -189,6 +189,8 @@ pub async fn confirm_deleted(
     .fetch_one(&mut *tx)
     .await?;
     if !known {
+        // No confirmed initial start exists to establish an occurrence. The
+        // caller must reconcile, not acknowledge a fence we did not persist.
         return Err(sqlx::Error::RowNotFound);
     }
     sqlx::query(

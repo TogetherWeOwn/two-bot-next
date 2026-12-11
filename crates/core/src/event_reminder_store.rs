@@ -161,6 +161,7 @@ pub async fn begin_host_event_write<'guild>(
     interaction_ms: i64,
 ) -> Result<Option<HostEventWrite<'guild>>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // Admission must see membership and purge changes that committed before the locks.
     sqlx::raw_sql(
         "SET TRANSACTION ISOLATION LEVEL READ COMMITTED;
          SET LOCAL lock_timeout = '2s'; SET LOCAL statement_timeout = '3s';

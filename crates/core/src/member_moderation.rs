@@ -2081,6 +2081,8 @@ impl MemberModerationStore for MemMemberStore {
                 "lost historical ban attempt or accepted successor",
             ));
         }
+        // Unlike record_audit's replay behavior, conflicting reconciliation
+        // evidence must fail before any ledger change.
         if inner
             .audits
             .iter()

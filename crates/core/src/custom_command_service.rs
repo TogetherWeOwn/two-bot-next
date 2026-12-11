@@ -142,6 +142,8 @@ pub async fn clone_command(
         text_trigger: None,
         enabled: source.enabled,
     };
+    // An old writer may not honor the guild lock. Never fall back to the put
+    // upsert when it wins the destination key after our absent-name check.
     if !store::create_command(&mut *tx, &row, actor, at).await? {
         return Err(ServiceError::DestinationExists);
     }
@@ -397,6 +399,8 @@ pub async fn import(
     let diff = match diff_import(&existing, parsed, &builtins, parsed.overwrite) {
         Ok(diff) => diff,
         Err(err) => {
+            // Nothing is written; the rejection fact must survive the
+            // rollback, so it commits on its own connection.
             tx.rollback().await?;
             let record = AuditRecord {
                 guild_id: guild.to_owned(),

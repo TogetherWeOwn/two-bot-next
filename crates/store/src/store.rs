@@ -276,6 +276,8 @@ async fn fetch_membership_paged(
     member_id: Snowflake,
 ) -> Result<Option<MembershipPage>, sqlx::Error> {
     let mut tx = pool.begin().await?;
+    // One snapshot across pages: a reconfirmation cannot move observation
+    // evidence while the fold is crossing the page boundary.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
@@ -660,6 +662,12 @@ impl FunnelStore for PgFunnelStore {
                     error = %error,
                     "funnel has_event degraded to false after retries"
                 );
+                // Fail closed as unseen: `false` re-runs the follow-up write,
+                // which is idempotent (insert-first arbitration dedupes),
+                // rather than skipping a genuinely new event. Concurrent
+                // callers already race this way on the healthy path, so
+                // downstream tolerates the duplicate claim; the store itself
+                // stays exact.
                 false
             }
         }

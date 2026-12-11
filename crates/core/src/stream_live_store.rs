@@ -149,6 +149,8 @@ pub async fn claim_live(
             return Ok(ClaimOutcome::Claimed(token.into()));
         }
         if inserted.is_some() {
+            // A tokenless row can only come from a pre-token writer; treat
+            // it as owned elsewhere rather than inventing ownership.
             return Ok(ClaimOutcome::InFlight);
         }
         if let Some(outcome) = classify_conflict(pool, claim, STALE_CLAIM_LEASE_SECS).await? {
@@ -374,6 +376,7 @@ async fn classify_conflict(
         return Ok(Some(ClaimOutcome::Claimed(token.into())));
     }
     if updated.is_some() {
+        // Tokenless row (pre-token writer): owned elsewhere, never ours.
         return Ok(Some(ClaimOutcome::InFlight));
     }
     let row: Option<(bool,)> = sqlx::query_as(

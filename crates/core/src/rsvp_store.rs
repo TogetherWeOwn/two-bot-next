@@ -370,6 +370,9 @@ async fn record_checkin_inner(
     let key = checkin_idempotency_key(&checkin.event_occurrence_id, &checkin.member_id);
     let source = checkin_source(&checkin.event_occurrence_id);
     let mut tx = pool.begin().await?;
+    // Serialize with concurrent opt-outs: lock order matches
+    // `opt_out_member`'s sorted order, and ROW EXCLUSIVE never blocks other
+    // writers.
     sqlx::query("LOCK TABLE community_facts, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;

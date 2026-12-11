@@ -78,6 +78,9 @@ pub async fn record_fact(
     fact: &FactWrite,
 ) -> Result<bool, CommunityStoreError> {
     let mut tx = pool.begin().await?;
+    // Serialize with concurrent opt-outs (which take SHARE ROW EXCLUSIVE
+    // over these tables): the lock order matches `opt_out_member`, and ROW
+    // EXCLUSIVE never blocks other writers.
     sqlx::query("LOCK TABLE community_facts, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;

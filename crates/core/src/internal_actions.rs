@@ -486,6 +486,8 @@ pub struct BucketDecision {
 #[derive(Debug, Clone, Default)]
 pub struct TokenBuckets {
     buckets: HashMap<String, BucketState>,
+    // Refill deadlines persist only for active buckets; the clock floor
+    // survives eviction so a reinserted member cannot replay elapsed time.
     voice_members: HashMap<String, u128>,
     voice_clock_ms: u64,
 }

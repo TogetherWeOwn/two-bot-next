@@ -866,6 +866,9 @@ impl MemberModerationStore for PgMemberModerationStore {
 
     async fn surface_uncertain(&self, guild_id: &str) -> Result<Vec<UncertainRow>, StoreError> {
         self.ensure_guild(guild_id)?;
+        // Identifiers only: claim tokens never leave the ledger. Every fenced
+        // state surfaces — prepared intents, running dispatches, and all
+        // quarantined imports — so the operator reconciles rather than reaps.
         let rows = sqlx::query(
             "SELECT request_id, user_id, generation, NULL::text AS execute_at,
                'prepared_ban' AS kind

@@ -1353,6 +1353,9 @@ pub fn format_inspect_summary_with_gate(
     let examples = format!(
         "\nSaved template: /command-inspect name:{shown} view:template\nPrivate preview: /command-inspect name:{shown} view:preview\n{correction}"
     );
+    // Fixed overhead first: only the escaped description is unbounded (raw
+    // rows predate validation), so only it can be cut — with an explicit
+    // marker, never a silent partial.
     let fixed_units = heading.encode_utf16().count()
         + "\nDescription: ".encode_utf16().count()
         + "\nSaved definition \u{2014} Status: "

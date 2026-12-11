@@ -257,6 +257,8 @@ pub async fn increase_lfg_seats(
     .bind(role_key)
     .fetch_optional(&mut *tx)
     .await?;
+    // Read the clock after every lock wait, including the role row. Transaction
+    // start time can predate admission and must not authorize a late edit.
     if starts_at <= time::OffsetDateTime::now_utc() {
         return Ok(LfgSeatEditOutcome::Started);
     }
