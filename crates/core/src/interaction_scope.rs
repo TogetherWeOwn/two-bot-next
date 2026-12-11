@@ -369,24 +369,26 @@ pub fn builtin_command(name: &str) -> Option<&'static str> {
     names.binary_search(&name).ok().map(|index| names[index])
 }
 
+/// Every slash name the bot can publish or dispatch. Starts from the
+/// maintained reservation set (builtins, voice, assistant, lobby beacon,
+/// music, `/stats` and the dark routed names) and adds the router's
+/// conditionally published names it does not reserve, so a published command
+/// is never folded into `other` and a quiet one still renders at zero.
 pub(crate) fn builtin_commands() -> &'static [&'static str] {
     static BUILTINS: OnceLock<Vec<&'static str>> = OnceLock::new();
     BUILTINS.get_or_init(|| {
-        let mut names: Vec<String> = [
-            crate::commands::core_commands(),
-            crate::commands::lobby_beacon_commands(),
-            crate::feature_commands::feature_commands(),
-            crate::moderation::moderation_commands(),
-            crate::voice_rooms::voice_commands(),
-            crate::voice_assistant::assistant_commands(),
-            vec![crate::automod_preview::automod_preview_definition()],
-        ]
-        .into_iter()
-        .flatten()
-        .map(|definition| definition.name)
-        .collect();
+        let mut names = crate::custom_commands::reserved_command_names();
+        names.extend(
+            [
+                crate::commands::GAME_PRICE_COMMAND,
+                crate::guild_event_tools::COMMAND,
+                crate::lfg_list::PILOT_COMMAND,
+            ]
+            .map(str::to_owned),
+        );
+        let mut names: Vec<String> = names.into_iter().collect();
         names.sort_unstable();
-        names.dedup();
+        // One leak per distinct built-in name, bounded by the static registry.
         names
             .into_iter()
             .map(|name| &*Box::leak(name.into_boxed_str()))
@@ -436,6 +438,33 @@ mod tests {
             command: command.into(),
             ..meta(9)
         }
+    }
+
+    #[test]
+    fn custom_and_unknown_slash_names_fold_into_other_in_the_command_series() {
+        let metrics = Metrics::default();
+        for (name, expected) in [
+            ("rank", "rank"),
+            ("totally-custom-name", "other"),
+            ("mod-preflight", "mod-preflight"),
+        ] {
+            let flow = FlowMeta {
+                command: name.into(),
+                command_static: builtin_command(name),
+                ..meta(1)
+            };
+            record_unanswered(&metrics, &flow);
+            let text = metrics.render(None);
+            assert!(
+                text.contains(&format!(
+                    "two_bot_command_invocations_total{{command=\"{expected}\",outcome=\"errored\"}} 1\n"
+                )),
+                "{name} should be counted under {expected}"
+            );
+        }
+        assert!(!metrics
+            .render(None)
+            .contains("command=\"totally-custom-name\""));
     }
 
     #[tokio::test]
