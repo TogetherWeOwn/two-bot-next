@@ -179,8 +179,6 @@ async fn protected_infrastructure_with_claimed_provenance_never_deletes() {
             tokio::time::advance(EMPTY_ROOM_GRACE).await;
             worker.reconcile();
             assert!(!worker.dispatch_one(60_000).await);
-            // Also pin the dispatch guard, independently of reconcile's filter:
-            // stale work and compensation must not override infrastructure IDs.
             worker.queue_delete(id, compensate);
             dispatch(&mut worker, 60_001).await;
             assert!(trace.lock().unwrap().is_empty(), "protected {id}");
@@ -210,7 +208,6 @@ async fn ordinary_empty_room_survives_until_exact_grace_deadline() {
     live.upsert_channel(channel(500, 2, Some(CATEGORY)));
     store.rooms.lock().unwrap().insert(500, room(500));
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
-    // Direct stale work pins dispatch separately from the scheduling check.
     worker.queue_delete(500, false);
     dispatch(&mut worker, 0).await;
     assert!(trace.lock().unwrap().is_empty());
@@ -235,8 +232,6 @@ async fn human_join_and_leave_between_ticks_restart_queued_delete_grace() {
         let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
         tokio::time::advance(EMPTY_ROOM_GRACE).await;
         worker.reconcile();
-        // No intervening reconcile: the gateway publication itself cancels the
-        // old empty marker and starts a fresh stay after the human leaves.
         worker.live.voice_update(MEMBER, Some(500), bot);
         worker.live.voice_update(MEMBER, None, bot);
         dispatch(&mut worker, 60_000).await;
@@ -281,7 +276,7 @@ async fn reconnect_restarts_grace_instead_of_counting_disconnected_time() {
     tokio::time::advance(EMPTY_ROOM_GRACE).await;
     assert!(!worker.dispatch_one(120_000).await);
     worker.live.publish(snapshot(&[500], vec![]));
-    dispatch(&mut worker, 120_000).await; // stale pre-disconnect action cancels
+    dispatch(&mut worker, 120_000).await;
     assert!(trace.lock().unwrap().is_empty());
     tokio::time::advance(EMPTY_ROOM_GRACE).await;
     worker.reconcile();
@@ -315,7 +310,6 @@ async fn bot_only_occupancy_is_empty_but_unknown_identity_is_human() {
     assert!(!worker.dispatch_one(0).await);
     tokio::time::advance(EMPTY_ROOM_GRACE).await;
     worker.reconcile();
-    // 501 may also persist its caretaker succession; drain both action kinds.
     for time in 60_000..60_004 {
         worker.dispatch_one(time).await;
     }

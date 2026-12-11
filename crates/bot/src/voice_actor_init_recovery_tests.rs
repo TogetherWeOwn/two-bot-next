@@ -97,15 +97,11 @@ async fn actor_init_recovers_after_one_transient_load_failure_without_a_new_snap
     let pipeline = MemPipeline::for_replay();
     bootstrap(&runtime, &pipeline, &[]);
 
-    // The scripted failure is really consumed: the first load attempt
-    // happened and failed (otherwise recovery below proves nothing).
     assert!(
         drive_until(60, || queued_rooms_errors(&store) == 0).await,
         "the first load attempt must consume the scripted transient failure"
     );
 
-    // No second GuildCreate, no RESUMED, no restart: virtual time and
-    // ordinary yields alone must bring the actor up.
     assert!(
         drive_until_actor_answers(&runtime, 3_600).await,
         "actor must recover after a transient load failure without another snapshot"
@@ -116,7 +112,6 @@ async fn actor_init_recovers_after_one_transient_load_failure_without_a_new_snap
         "recovery must not spawn a second live actor for the guild"
     );
 
-    // A creator join after recovery reaches room creation and the move.
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
     assert!(
         drive_until(600, || trace_has_move(&trace)).await,
@@ -154,7 +149,6 @@ async fn actor_init_guild_removal_cancels_pending_retries_without_resurrection()
     let pipeline = MemPipeline::for_replay();
     bootstrap(&runtime, &pipeline, &[]);
 
-    // Precondition: retries are genuinely in flight when removal lands.
     assert!(
         drive_until(3_600, || 10_000 - queued_rooms_errors(&store) >= 2).await,
         "removal test needs pending initialization retries to cancel"
@@ -162,7 +156,6 @@ async fn actor_init_guild_removal_cancels_pending_retries_without_resurrection()
     feed(&runtime, &pipeline, guild_delete_event());
     let attempts_at_removal = 10_000 - queued_rooms_errors(&store);
 
-    // Even with a healthy store afterwards, a removed guild stays gone.
     store.rooms_errors.lock().unwrap().clear();
     queue_rooms_errors(&store, 4, StoreError::Unavailable);
     drive_secs(1_800).await;
@@ -196,9 +189,6 @@ async fn actor_init_disconnect_during_pending_init_writes_nothing() {
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
     drive_secs(600).await;
 
-    // Presence-span store writes are connectivity-independent (the
-    // transition hook records them even while disconnected); only Discord
-    // lifecycle writes are barred here.
     assert!(
         trace
             .lock()

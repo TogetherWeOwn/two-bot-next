@@ -404,11 +404,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 prefill: self.custom_names.get(&room_id).cloned(),
             },
             NameInteraction::Submit { text, .. } => {
-                // The submit renders from the interaction's fresh directory
-                // while the background re-render reads the worker's copy: copy
-                // the fresh owner and original-creator names over so the next
-                // fact change keeps the name just promised, instead of
-                // re-rendering with a stale nickname.
                 for member in [room.owner_id, room.original_creator_id] {
                     if let Some(display) = command.directory.display_for(member) {
                         self.name_directory.insert(member, display);
@@ -434,8 +429,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 }
             }
             NameInteraction::Restore { .. } => {
-                // Same fresh-directory sync as a submit: the restore reply
-                // promises a render from the interaction's facts.
                 for member in [room.owner_id, room.original_creator_id] {
                     if let Some(display) = command.directory.display_for(member) {
                         self.name_directory.insert(member, display);
@@ -568,8 +561,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             (live.ready, live.generation)
         };
         if self.halted || !ready || self.playtime_generation != Some(generation) {
-            // Presence is not authoritative across a pause or gateway gap,
-            // even if the reconnect completed between naming passes.
             for playtime in self.playtime.values_mut() {
                 playtime.suspend();
             }
@@ -579,17 +570,11 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 return;
             }
         }
-        // Skip the whole pass while nothing automatic names read has moved:
-        // voice transitions, room owners and limits, display names, settings,
-        // templates, and forgotten signatures (a forced re-render).
         let inputs = self.name_inputs_fingerprint();
         if self.name_inputs == Some(inputs) {
             return;
         }
         self.name_inputs = Some(inputs);
-        // Keep display names only for members who can still appear in a
-        // name: everyone in voice plus every room's owner and original
-        // creator.
         {
             let live = self.live.read_state();
             let rooms = &self.rooms;
@@ -623,7 +608,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             };
             command.actor_id = room.owner_id;
             command.request = NameInteraction::Restore { room_id };
-            // Playtime follows live presence, not automatic-name eligibility.
             let facts = self.name_facts(&room, &command);
             self.playtime.entry(room_id).or_default().observe(
                 shown_game(&facts),
@@ -631,15 +615,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 (self.wall_clock)(),
             );
             if move_pending {
-                // Known occupants still contribute playtime, but cached
-                // occupancy is not authoritative for naming until the move's
-                // gateway echo or a refresh. Do not publish an empty render
-                // or cache its signature.
                 self.name_inputs = None;
                 continue;
             }
-            // The status line follows the room whatever its name does: a
-            // `/name` override, a blank name template or a name wait.
             self.refresh_voice_status(&room, &command);
             let template = self
                 .creators
@@ -647,13 +625,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .map(|creator| creator.name_template.clone())
                 .filter(|template| !template.trim().is_empty());
             if let Some(stored) = self.custom_names.get(&room_id).cloned() {
-                // Automatic re-renders run only where automatic naming runs:
-                // under a blank creator template the room stays manually
-                // managed (override or not), so a status-only room never
-                // spends a rename and a `/name` submit keeps its own render.
-                // A literal override carries no template syntax, so no fact
-                // change can alter its render: leave it as the submit left it
-                // instead of spending a rename on today's channel name.
                 if template.is_some() && !is_literal_name(&stored) {
                     self.refresh_custom_name(&room, &command, &facts, &stored, now_ms);
                 }
@@ -662,11 +633,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             let Some(template) = template else {
                 continue;
             };
-            // A person whose display name is unknown would render as
-            // "member": wait briefly for the name (the GuildCreate seed and
-            // voice events supply it) instead of spending a rename, but never
-            // longer than NAME_WAIT_MS, so a room whose owner or original
-            // creator left voice before a restart still follows its template.
             let uses_original_creator = template
                 .to_ascii_lowercase()
                 .contains("@@original_creator@@");
@@ -779,10 +745,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         now_ms: u64,
     ) {
         let room_id = room.channel_id;
-        // A person whose display name is unknown would render as "member":
-        // wait briefly for the name instead of spending a rename, but never
-        // longer than NAME_WAIT_MS. Only wait for names the override actually
-        // reads: occupancy- and limit-only overrides must not wait.
         let stored_lower = stored.to_ascii_lowercase();
         let uses_owner = stored_lower.contains("@@owner@@") || stored_lower.contains("@@creator@@");
         let uses_original_creator = stored_lower.contains("@@original_creator@@");
@@ -865,16 +827,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
     /// Render the room's voice status line and leave it pending when it
     /// differs from the line last written (no line counts as empty).
     fn refresh_voice_status(&mut self, room: &VoiceRoom, command: &NameCommand) {
-        // A removed or blank template renders empty, which clears a line
-        // written earlier.
         let template = self
             .name_settings
             .status_templates
             .get(&room.creator_channel_id)
             .cloned()
             .unwrap_or_default();
-        // After a failed write the channel's line is unknown: write
-        // whatever renders, an empty clear included.
         let unknown = self.status_unknown.contains(&room.channel_id);
         let current = self
             .room_status
@@ -977,8 +935,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 self.status_unknown.insert(room_id);
                 self.pending_status.entry(room_id).or_insert(status);
             }
-            // Missing permission or a gone channel: drop this line; the next
-            // change renders again.
             Err(error) => {
                 if error == RoomHttpError::AccessDenied && !self.status_refusal_logged {
                     self.status_refusal_logged = true;
@@ -1029,7 +985,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         self.name_directory.fingerprint().hash(&mut hasher);
         format!("{:?}", self.name_settings).hash(&mut hasher);
         self.name_signatures.len().hash(&mut hasher);
-        // Time-aware names: look again every wall-clock minute.
         ((self.wall_clock)() / 60_000).hash(&mut hasher);
         hasher.finish()
     }
@@ -1055,10 +1010,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         self.name_settings_read_ms = Some(now_ms);
         let snapshot = self.store.config_snapshot(self.live.guild_id).await;
         if let Err(error) = &snapshot {
-            // A persistently failing snapshot is how a creator view stays
-            // stale for longer than the reload interval: surface it instead
-            // of swallowing it. The direct creator merge still converges the
-            // view while this fails.
             tracing::warn!(
                 guild = self.live.guild_id.to_string(),
                 ?error,
@@ -1066,10 +1017,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             );
         }
         if let Ok(config) = snapshot {
-            // Use the same snapshot for creator templates and naming settings.
-            // The export codec omits per-creator companion overrides and folds
-            // an inherited limit into zero; preserve those just as config_apply
-            // does, rather than resetting them on every naming reload.
             let creators: Option<HashMap<_, _>> = config
                 .creators
                 .iter()
@@ -1122,9 +1069,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 self.name_inputs = None;
             }
             self.update_name_settings(NameSettings::from_config(&config));
-            // An unparseable value keeps the cached controls rather than a
-            // half-built set; the snapshot came from the gate's own store,
-            // so this only fails on a hand-edited row.
             if let Some(controls) = super::import_access_controls(&config) {
                 self.access = controls;
             }
@@ -1237,8 +1181,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             user_id: command.actor_id.to_string(),
         };
         let owner_name = command.directory.get(room.owner_id);
-        // The V1 name is the fallback for a blank template or an empty
-        // render. A display name the filter blocks never becomes one.
         let mut fallback = room_name(owner_name);
         if filter_channel_name(&fallback, &command.policy, &filter).is_err() {
             fallback = room_name("member");
@@ -1254,7 +1196,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 game_name: if label.is_empty() { "General" } else { label }.to_owned(),
                 seed: room.name_seed,
                 timestamp: i64::try_from(wall_ms / 1000).unwrap_or(0),
-                // A zone stored before imports checked it, and unsupported, is UTC.
                 tz_offset_minutes: two_bot_core::voice_time_zone::offset_minutes(
                     &command.settings.time_zone,
                     i64::try_from(wall_ms / 1000).unwrap_or(0),
@@ -1272,17 +1213,8 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             fallback,
             filter,
             game_players: 0,
-            // Queued-but-unlanded renames from other tracked rooms count as
-            // held names (legacy 38041a1 siblingNames applies
-            // throttle.pending): a folded duplicate of a pending rename is
-            // refused at submit instead of landing a second channel. Shares
-            // the flush-time helper so only really-pending renames count.
-            // Pass the already-held live state: re-locking here would
-            // deadlock behind a waiting writer (see `read_state`).
             other_names: self.held_rename_names_in(&live, room.channel_id),
         };
-        // Game and stream tokens/conditions from gateway presences (empty
-        // without TWO_VOICE_PRESENCE, which leaves the no-game label).
         let occupants: Vec<OccupantPresence<'_>> = live
             .occupant_presences(room.channel_id, room.owner_id)
             .into_iter()
@@ -1292,8 +1224,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 is_owner,
             })
             .collect();
-        // Stored aliases were validated on save/import; a table that no
-        // longer loads shows raw titles rather than failing the render.
         let aliases = AliasTable::from_entries(
             command
                 .settings
@@ -1355,10 +1285,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             self.queue.mark_succeeded(&action);
             return;
         }
-        // Member-requested overrides pass the same automod name filter as
-        // every other naming path: a blocked override is refused here,
-        // before any store write or Discord call, with the stable
-        // `name_blocked` outcome. A restore (`None`) carries no name.
         if let Some(text) = custom_name.as_deref() {
             let owner_id = self
                 .rooms
@@ -1380,8 +1306,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     false,
                 );
                 metrics::global().voice_name("name_blocked");
-                // Drop the hostile override so it never renders or renames;
-                // the store keeps its previous value (or none).
                 self.custom_names.remove(&channel_id);
                 self.desired_names.remove(&channel_id);
                 self.queue.mark_succeeded(&action);
@@ -1397,9 +1321,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 self.queue.mark_succeeded(&action);
             }
             Ok(false) => {
-                // Tracked but no database row (deleted out-of-band): a write
-                // that cannot land is never retried. The override stays in
-                // the worker and surfaces as a persistence failure.
                 self.record(LifecycleFailure::Persistence {
                     channel_id: Some(channel_id),
                     error: StoreError::Conflict,
@@ -1489,10 +1410,6 @@ where
             return true;
         }
     }
-    // The settings decide a name (uniqueness, named lists), so they are read
-    // only for the steps that decide one, and an unreadable store refuses
-    // rather than guessing: a missed "unique names" check would mint a
-    // duplicate.
     let settings = if matches!(
         request,
         NameInteraction::Submit { .. } | NameInteraction::Restore { .. }

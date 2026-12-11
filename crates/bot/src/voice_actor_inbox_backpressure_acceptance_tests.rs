@@ -73,9 +73,6 @@ fn spawned_runtime(trace: Trace) -> VoiceRuntime<Store, Http> {
 
 #[tokio::test(flavor = "current_thread")]
 async fn actor_inbox_burst_never_panics_and_stays_live() {
-    // Overflow pin: a 10k burst (drops or buffers) must neither panic nor
-    // wedge the actor. The status probe travels the never-refused
-    // reply-bearing path, so it is answered once the burst drains.
     let trace = Trace::default();
     let runtime = spawned_runtime(trace);
     let actor = runtime.ensure_actor(GUILD).expect("live actor");

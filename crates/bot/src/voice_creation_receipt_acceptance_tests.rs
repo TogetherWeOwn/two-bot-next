@@ -72,8 +72,6 @@ async fn control_rejected_companion_receipt_persists_no_companion_ownership() {
         .push_back(RoomHttpError::UnknownOutcome);
     let mut worker = GuildRoomWorker::load(live, store, http).await.unwrap();
     join(&mut worker, MEMBER);
-    // Room create, creator move, then the companion create whose receipt
-    // is rejected as an uncertain outcome.
     dispatch(&mut worker, 0).await;
     dispatch(&mut worker, 1).await;
     dispatch(&mut worker, 2).await;
@@ -118,8 +116,6 @@ async fn control_rejected_join_receipt_creates_no_tracked_or_deletable_channel()
 
     let reply = worker.apply_privacy(MEMBER, false, "Ana", PrivacyCommand::Private);
     assert!(reply.contains("Making this room private"), "{reply}");
-    // First the Connect deny lands, then the Join create is rejected as
-    // an uncertain outcome.
     assert!(worker.dispatch_one(0).await);
     assert!(worker.dispatch_one(1).await);
 

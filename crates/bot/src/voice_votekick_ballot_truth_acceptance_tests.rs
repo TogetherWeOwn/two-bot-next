@@ -117,7 +117,6 @@ fn enforcement_rows(worker: &Worker) -> Vec<KickAuditRow> {
 
 #[tokio::test]
 async fn ballot_truth_control_successful_enforcement_unchanged() {
-    // Control: the success path keeps its writes and audit row (GREEN before/after).
     let (mut worker, trace) = setup().await;
     pass_vote(&mut worker);
     assert!(worker.dispatch_one(3).await);
@@ -144,9 +143,6 @@ async fn ballot_truth_control_successful_enforcement_unchanged() {
 
 #[tokio::test]
 async fn ballot_truth_timer_pass_queues_rerender_beside_enforcement() {
-    // Two Yes ballots, then OWNER and VOTER_C leave: the eligible set drops
-    // to {A, B}, required drops to 2, and the timer pass carries both the
-    // enforcement and the ballot re-render.
     let (mut worker, trace) = setup().await;
     let started = start(&mut worker, VOTER_A, TARGET).unwrap();
     assert_eq!(started.progress.required_total_text(), "3/4");

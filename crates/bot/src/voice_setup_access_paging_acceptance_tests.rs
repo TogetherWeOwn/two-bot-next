@@ -116,7 +116,6 @@ fn access_role_ids_preserves_complete_ids() {
 }
 
 fn many_creators_desc(count: usize) -> Vec<CreatorChannel> {
-    // Reverse insertion order: paging must still render channel-ID ascending.
     (0..count)
         .rev()
         .map(|index| CreatorChannel::new(GUILD, 10_000 + index as u64))
@@ -158,8 +157,6 @@ async fn setup_text(runtime: &VoiceRuntime<Store, Http>, interaction: &Interacti
 
 #[tokio::test]
 async fn setup_member_view_ignores_forged_pages_and_reads_no_store() {
-    // Failing store: a member must still see the generic view with no leak,
-    // and every forged page must answer identically without store cost.
     let (runtime, _, _) = setup_runtime_with(many_creators_desc(30), Some(StoreError::Unavailable));
     for permissions in [
         Some(Permissions::empty()),

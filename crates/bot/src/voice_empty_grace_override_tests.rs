@@ -204,8 +204,6 @@ async fn stored_row_in_a_real_database_reaches_the_live_snapshot() {
         "the database row, not the boot value, drives the resolved grace"
     );
 
-    // A hand-edited out-of-range row in the same table fails closed to the
-    // boot value through the same real load path.
     store
         .set(&guild(), KEY, Some(json!(601)), "test")
         .await

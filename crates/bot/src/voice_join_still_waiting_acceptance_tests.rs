@@ -192,8 +192,6 @@ async fn approve_then_leave_before_dispatch_corrects_the_owner() {
         JoinDecision::Approve,
         request.id.0,
     )));
-    // They leave after the press but before the queue runs: the move must
-    // no-op without pulling them out of wherever they went.
     worker
         .live
         .voice_update_at(OUTSIDER, Some(CATEGORY), Some(false), 3_000);
@@ -203,7 +201,6 @@ async fn approve_then_leave_before_dispatch_corrects_the_owner() {
         "a gone member is never moved, got: {:?}",
         calls(&trace)
     );
-    // They keep the access they were given.
     assert!(worker.privacy[&ROOM].granted.contains(&MemberId(OUTSIDER)));
     if claims_movement(&press_text) {
         let visible = owner_visible(&worker, &trace);
@@ -231,8 +228,6 @@ async fn leaving_join_withdraws_and_retires_then_rejoin_reraises() {
         .get(&(ROOM, old.id.0))
         .copied()
         .expect("prompt posted");
-    // Leaving Join undecided withdraws the request at once and retires
-    // its prompt.
     leave(&worker, OUTSIDER, 3_000);
     worker.reconcile();
     assert!(
@@ -252,8 +247,6 @@ async fn leaving_join_withdraws_and_retires_then_rejoin_reraises() {
         ))),
         "leave must edit the prompt off, got: {log:?}"
     );
-    // The withdrawn button answers per side: the owner learns it was
-    // withdrawn, the requester learns to rejoin.
     let by_owner = press(&mut worker, JoinDecision::Approve, old.id.0);
     let owner_text = lower(refused(&by_owner));
     assert!(
@@ -269,7 +262,6 @@ async fn leaving_join_withdraws_and_retires_then_rejoin_reraises() {
         is_rejoin_copy(&requester_text),
         "requester must learn to leave and rejoin, got: {requester_text}"
     );
-    // Coming back asks again, under a fresh id with a fresh prompt.
     enter(&worker, OUTSIDER, 4_000);
     worker.reconcile();
     drain(&mut worker).await;
@@ -279,8 +271,6 @@ async fn leaving_join_withdraws_and_retires_then_rejoin_reraises() {
     assert_eq!(prompts(&worker).len(), 2);
     assert!(worker.join.prompts.contains_key(&(ROOM, fresh.id.0)));
 }
-
-// --- controls: deny, block and vote-kick-deny preservation --------------------
 
 #[tokio::test]
 async fn control_deny_grants_nothing_and_rejoin_asks_again() {
@@ -336,7 +326,6 @@ async fn control_approve_still_refuses_a_vote_kick_deny() {
     drain(&mut worker).await;
     trace.lock().unwrap().clear();
     let request = request_of(&worker, OUTSIDER);
-    // A passed vote left a member-scoped Connect deny on the room.
     let mut overwrites = worker.live_overwrites(ROOM).unwrap();
     overwrites.push(PermissionOverwrite {
         allow: Permissions::empty(),

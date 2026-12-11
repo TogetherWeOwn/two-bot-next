@@ -187,8 +187,6 @@ async fn stored_row_in_a_real_database_reaches_the_invite_reply() {
         "the database row, not the vanity code, drives the invite reply"
     );
 
-    // A hand-edited invalid row in the same table fails closed to the
-    // vanity code through the same real load path, without echoing it.
     store
         .set(&guild(), KEY, Some(json!(REJECTED_CANARY)), "test")
         .await

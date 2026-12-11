@@ -164,8 +164,6 @@ fn labelled_input(value: &str) -> Vec<ModalInteractionComponent> {
     })]
 }
 
-// --- ids and responses --------------------------------------------------------
-
 #[test]
 fn clicks_and_submits_parse_and_everything_else_stays_silent() {
     let click = |id: &str| component_interaction(id, None, OWNER);
@@ -177,8 +175,6 @@ fn clicks_and_submits_parse_and_everything_else_stays_silent() {
         name_component_action(&click(&name_restore_custom_id(ROOM))),
         Some(NameInteraction::Restore { room_id: ROOM })
     );
-    // The modal id on a button, a button id on a modal, other voice ids, other
-    // namespaces, zero ids and overlong ids are not ours.
     assert_eq!(
         name_component_action(&click(&name_modal_custom_id(ROOM))),
         None
@@ -217,7 +213,6 @@ fn clicks_and_submits_parse_and_everything_else_stays_silent() {
         None
     );
 
-    // The input is found inside a label (current clients) or an action row.
     assert_eq!(
         name_component_action(&modal_interaction(
             &name_modal_custom_id(ROOM),
@@ -235,7 +230,6 @@ fn clicks_and_submits_parse_and_everything_else_stays_silent() {
         name_component_action(&modal_interaction(&name_modal_custom_id(ROOM), row)),
         Some(submit("Den row"))
     );
-    // A modal without the input still parses and later reads as empty.
     assert_eq!(
         name_component_action(&modal_interaction(&name_modal_custom_id(ROOM), Vec::new())),
         Some(submit(""))
@@ -247,7 +241,6 @@ fn hostile_name_ids_refuse_through_the_router() {
     use two_bot_core::voice_custom_id::MAX_VOICE_CUSTOM_ID_CHARS;
     let click = |id: &str| component_interaction(id, None, OWNER);
     let modal = |id: &str| modal_interaction(id, labelled_input("Den"));
-    // Valid controls stay green through both the parser and the router.
     for room_id in [1, ROOM, u64::MAX] {
         assert_eq!(
             name_component_action(&click(&name_custom_custom_id(room_id))),
@@ -264,8 +257,6 @@ fn hostile_name_ids_refuse_through_the_router() {
                 text: "Den".to_owned(),
             })
         );
-        // A modal id on a button and button ids on a modal stay silent,
-        // even at the largest encodable room.
         assert_eq!(
             name_component_action(&click(&name_modal_custom_id(room_id))),
             None
@@ -278,11 +269,7 @@ fn hostile_name_ids_refuse_through_the_router() {
             None
         );
     }
-    // Forged, truncated, separator-confused, non-numeric, control and
-    // multibyte `two:voice:name-*` ids refuse through the real router on
-    // both the button and the modal paths without panicking.
     let hostile = [
-        // Forged verbs, prefixes and lookalikes.
         "two:voice:Name-Custom:500",
         "two:voice:NAME-CUSTOM:500",
         "TWO:VOICE:name-custom:500",
@@ -296,7 +283,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         "two:self-role:name-custom:500",
         "two:voice:name-custom:500\u{200b}",
         "two:voice:name-restore:500\u{feff}",
-        // Truncated shapes.
         "two:voice:name-",
         "two:voice:name-custom",
         "two:voice:name-restore",
@@ -304,7 +290,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         "two:voice:name-custom:",
         "two:voice:name-restore:",
         "two:voice:name-modal:",
-        // Separator confusion.
         "two:voice:name-custom:500:600",
         "two:voice:name-restore:500:600",
         "two:voice:name-modal:500:600",
@@ -316,7 +301,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         "two;voice;name-custom;500",
         "two:voice:name-custom;500",
         "two:voice:name-custom/500",
-        // Non-numeric, zero and overflow rooms.
         "two:voice:name-custom:0",
         "two:voice:name-restore:00",
         "two:voice:name-modal:000",
@@ -327,7 +311,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         "two:voice:name-custom:1.5",
         "two:voice:name-custom:NaN",
         "two:voice:name-custom:abc",
-        // Control bytes, NUL and non-ASCII rooms.
         "two:voice:name-custom:\u{0}",
         "two:voice:name-custom:500\u{0}",
         "two:voice:name-custom:500\u{7f}",
@@ -347,8 +330,6 @@ fn hostile_name_ids_refuse_through_the_router() {
             "{id:?}"
         );
     }
-    // 2^64 overflows `u64`: built arithmetically so the source holds no
-    // 17-20 digit snowflake literal (snowflake gate).
     let overflow = format!("two:voice:name-custom:{}", (u64::MAX as u128) + 1);
     assert_eq!(parse_voice_custom_id(&overflow), None, "{overflow:?}");
     assert_eq!(
@@ -366,10 +347,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         None,
         "{overflow:?}"
     );
-    // Exact-boundary shape rejections refuse on both paths. The 100- and
-    // 101-byte all-`1` custom ids overflow `u64`, so they refuse on shape at
-    // any length. Lengths are pinned so the boundary cannot drift; the
-    // zero-padded pair below pins the length gate itself.
     let custom_100 = format!("two:voice:name-custom:{}", "1".repeat(78));
     let custom_101 = format!("two:voice:name-custom:{}", "1".repeat(79));
     assert_eq!(custom_100.len(), MAX_VOICE_CUSTOM_ID_CHARS);
@@ -379,10 +356,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         assert_eq!(name_component_action(&click(id)), None, "{id:?}");
         assert_eq!(name_component_action(&modal(id)), None, "{id:?}");
     }
-    // Zero-padded gate pin through the real router: `parse_id` accepts
-    // leading zeros, so the exactly-100-byte room `000…0500` (value 500)
-    // opens the modal while the 101-byte form refuses on both paths.
-    // Deleting the length gate (or an off-by-one `>=`) flips these asserts.
     let zero_100 = format!("two:voice:name-custom:{}{}", "0".repeat(75), 500);
     let zero_101 = format!("two:voice:name-custom:{}{}", "0".repeat(76), 500);
     assert_eq!(zero_100.len(), MAX_VOICE_CUSTOM_ID_CHARS);
@@ -402,9 +375,6 @@ fn hostile_name_ids_refuse_through_the_router() {
         None,
         "{zero_101:?}"
     );
-    // Multibyte boundary: 39 `é` are 78 bytes, so with the 22-byte custom
-    // prefix the id is exactly 100 bytes; 40 `é` are 102 bytes. Both refuse.
-    // One emoji is one char but two UTF-16 units and four bytes.
     let multi_100 = format!("two:voice:name-custom:{}", "é".repeat(39));
     let multi_over = format!("two:voice:name-custom:{}", "é".repeat(40));
     assert_eq!(multi_100.len(), MAX_VOICE_CUSTOM_ID_CHARS);
@@ -421,8 +391,6 @@ fn hostile_name_ids_refuse_through_the_router() {
     assert_eq!(name_component_action(&click(&emoji_over)), None);
 }
 
-// --- worker: authorization and stale ids --------------------------------------
-
 #[tokio::test]
 async fn non_owners_are_refused_and_admins_are_not() {
     let (mut worker, trace) = setup().await;
@@ -438,7 +406,6 @@ async fn non_owners_are_refused_and_admins_are_not() {
     assert!(worker.custom_names.is_empty());
     drain(&mut worker).await;
     assert!(trace.lock().unwrap().is_empty(), "a refusal writes nothing");
-    // Admins may use it in any room.
     applied(worker.apply_name(command(GUEST, true, submit("Admin pick")), 0));
     assert_eq!(
         worker.custom_names.get(&ROOM).map(String::as_str),
@@ -449,7 +416,6 @@ async fn non_owners_are_refused_and_admins_are_not() {
 #[tokio::test]
 async fn a_stale_panel_from_the_previous_owner_is_refused() {
     let (mut worker, _) = setup().await;
-    // `/transfer` moved the room to the guest after the panel was posted.
     worker.rooms.get_mut(&ROOM).unwrap().owner_id = GUEST;
     let text = refused(worker.apply_name(command(OWNER, false, submit("Den")), 0));
     assert!(text.contains("owner"), "{text}");
@@ -467,7 +433,6 @@ async fn stale_and_foreign_room_ids_are_answered() {
             room_id: 999,
             text: "Den".to_owned(),
         },
-        // A real voice channel the bot does not track.
         NameInteraction::Submit {
             room_id: LOUNGE,
             text: "Den".to_owned(),
@@ -480,8 +445,6 @@ async fn stale_and_foreign_room_ids_are_answered() {
     drain(&mut worker).await;
     assert!(trace.lock().unwrap().is_empty());
 }
-
-// --- worker: applying a custom name -------------------------------------------
 
 #[tokio::test]
 async fn custom_name_applies_through_the_coalescer_and_expands_tokens() {
@@ -528,8 +491,6 @@ async fn tokens_read_the_rooms_live_facts() {
         submit("@@game_name@@ ## @@num@@/@@limit@@ [[list:pets]]"),
     );
     cmd.settings = settings;
-    // Room number 1 (first of its creator's rooms), two humans, limit 8
-    // (the fixture channel's), the named list and the guild's no-game label.
     let text = applied(worker.apply_name(cmd, 0));
     assert!(text.contains("**Chilling #1 2/8 cat**"), "{text}");
 }
@@ -545,7 +506,6 @@ async fn unsafe_and_filtered_names_are_refused_without_a_write() {
         (&long, refusal(NameRefusal::TooLong)),
         ("Blorp den", "not allowed".to_owned()),
         ("discord.gg/abc", "not allowed".to_owned()),
-        // A blocked word in a branch that is not active yet.
         ("{{LIVE ??blorp//fine}}", "not allowed".to_owned()),
     ];
     for (text, expected) in cases {
@@ -554,7 +514,6 @@ async fn unsafe_and_filtered_names_are_refused_without_a_write() {
         let reply = refused(worker.apply_name(cmd, 0));
         assert!(reply.contains(&expected), "{text:?}: {reply}");
     }
-    // A name built from a member's display name is filtered after expansion.
     let mut cmd = command(OWNER, false, submit("@@owner@@'s den"));
     cmd.policy = policy(&["ava"]);
     let reply = refused(worker.apply_name(cmd, 0));
@@ -567,8 +526,6 @@ async fn unsafe_and_filtered_names_are_refused_without_a_write() {
 #[tokio::test]
 async fn unique_names_conflict_only_when_the_setting_is_on() {
     let (mut worker, _) = setup().await;
-    // Another voice channel is called "Lounge": a literal clash in any case,
-    // spacing or full-width form is refused, but only with the setting on.
     for text in ["lounge", "  LOUNGE ", "Ｌｏｕｎｇｅ"] {
         let mut on = command(OWNER, false, submit(text));
         on.settings.unique_names = true;
@@ -578,12 +535,10 @@ async fn unique_names_conflict_only_when_the_setting_is_on() {
     }
     let off = command(OWNER, false, submit("lounge"));
     applied(worker.apply_name(off, 0));
-    // The room's own name never conflicts with itself.
     worker.live.upsert_channel(named_channel(ROOM, "Mine"));
     let mut own = command(OWNER, false, submit("mine"));
     own.settings.unique_names = true;
     applied(worker.apply_name(own, 0));
-    // A name built from tokens is not a literal, so it is not compared.
     worker.live.upsert_channel(named_channel(LOUNGE, "Ava"));
     let mut tokens = command(OWNER, false, submit("@@owner@@"));
     tokens.settings.unique_names = true;
@@ -592,9 +547,6 @@ async fn unique_names_conflict_only_when_the_setting_is_on() {
 
 #[tokio::test]
 async fn queued_rename_blocks_folded_duplicate_before_it_lands() {
-    // Two tracked rooms with different owners: a folded duplicate of a
-    // queued-but-unlanded rename is refused at submit (legacy 38041a1
-    // siblingNames applies throttle.pending), and the first rename still lands.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -644,11 +596,6 @@ async fn queued_rename_blocks_folded_duplicate_before_it_lands() {
 
 #[tokio::test]
 async fn flush_recheck_drops_now_duplicate_rename_and_clears_override() {
-    // A sibling channel landing the folded name after submit but before the
-    // flush drops the queued rename (legacy 38041a1 drops a throttled rename
-    // that would now duplicate): no rename issues, and the never-landed
-    // override is cleared (memory plus store) so the room falls back to its
-    // template instead of stranding a custom name the channel does not carry.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -672,7 +619,6 @@ async fn flush_recheck_drops_now_duplicate_rename_and_clears_override() {
     first.settings.unique_names = true;
     applied(worker.apply_name(first, 0));
 
-    // The sibling lands the folded name before the queued rename flushes.
     worker
         .live
         .upsert_channel(named_channel(SECOND_ROOM, "squad"));
@@ -702,9 +648,6 @@ async fn flush_recheck_drops_now_duplicate_rename_and_clears_override() {
 
 #[tokio::test]
 async fn token_built_name_is_not_dropped_by_the_flush_recheck() {
-    // A token-built rename stays exempt at flush, matching submit time: even
-    // when a sibling already shows the folded rendered name, the rename
-    // lands and the override keeps the typed template.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -746,9 +689,6 @@ async fn token_built_name_is_not_dropped_by_the_flush_recheck() {
 
 #[tokio::test]
 async fn flush_recheck_is_skipped_when_unique_names_turns_off() {
-    // A rename accepted while unique-names is on still lands when the setting
-    // is turned off before the flush: the recheck is skipped, so no duplicate
-    // drop clears the override.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -772,7 +712,6 @@ async fn flush_recheck_is_skipped_when_unique_names_turns_off() {
     first.settings.unique_names = true;
     applied(worker.apply_name(first, 0));
 
-    // The sibling lands the folded name, then the setting is turned off.
     worker
         .live
         .upsert_channel(named_channel(SECOND_ROOM, "squad"));
@@ -788,9 +727,6 @@ async fn flush_recheck_is_skipped_when_unique_names_turns_off() {
 
 #[tokio::test]
 async fn stale_last_proposed_entry_never_holds_a_name() {
-    // A landed rename that later diverges externally (gateway shows
-    // Moderated while desired still says Squad) must not block a folded
-    // duplicate from another room: only really-pending renames hold names.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -816,7 +752,6 @@ async fn stale_last_proposed_entry_never_holds_a_name() {
     drain(&mut worker).await;
     assert_eq!(channel_name(&worker, ROOM).as_deref(), Some("Squad"));
 
-    // An external rename diverges the landed channel from the last proposal.
     worker.live.upsert_channel(named_channel(ROOM, "Moderated"));
 
     let mut clash = command(
@@ -833,8 +768,6 @@ async fn stale_last_proposed_entry_never_holds_a_name() {
 
 #[tokio::test]
 async fn queued_rename_holds_folded_name_before_dispatch() {
-    // A rename drained from the coalescer but still queued behind the rate
-    // limit blocks a folded duplicate at submit.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -877,7 +810,6 @@ async fn queued_rename_holds_folded_name_before_dispatch() {
 
 #[tokio::test]
 async fn in_flight_rename_holds_folded_name() {
-    // A rename still running on its own task blocks a folded duplicate.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -914,7 +846,6 @@ async fn in_flight_rename_holds_folded_name() {
 
 #[tokio::test]
 async fn scheduled_retry_holds_folded_name() {
-    // A rename waiting for its retry slot blocks a folded duplicate.
     const SECOND_ROOM: u64 = 501;
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
@@ -962,8 +893,6 @@ async fn an_unseen_channel_changes_nothing() {
     assert!(trace.lock().unwrap().is_empty());
 }
 
-// --- worker: restore ----------------------------------------------------------
-
 #[tokio::test]
 async fn restore_clears_the_override_and_returns_the_template_name() {
     let (mut worker, trace) = setup().await;
@@ -976,7 +905,6 @@ async fn restore_clears_the_override_and_returns_the_template_name() {
     let text = applied(worker.apply_name(command(OWNER, false, restore()), 0));
     assert!(text.contains("**Ava's hub**"), "{text}");
     assert!(worker.custom_names.is_empty());
-    // Rename budget recovers after the interval; the override write is urgent.
     for step in 1..8u64 {
         worker.dispatch_one(step * 1_000_000).await;
     }
@@ -996,7 +924,6 @@ async fn restore_without_a_template_uses_the_default_room_name() {
     let (mut worker, _) = setup().await;
     let text = applied(worker.apply_name(command(OWNER, false, restore()), 0));
     assert!(text.contains("**Ava's room**"), "{text}");
-    // Already restored: nothing is renamed twice.
     drain(&mut worker).await;
     let text = applied(worker.apply_name(command(OWNER, false, restore()), 0));
     assert!(text.contains("already uses its template name"), "{text}");
@@ -1026,8 +953,6 @@ async fn a_blocked_display_name_never_becomes_the_fallback_name() {
     let text = applied(worker.apply_name(cmd, 0));
     assert!(text.contains("**member's room**"), "{text}");
 }
-
-// --- worker: persistence and lifecycle ----------------------------------------
 
 #[tokio::test]
 async fn override_write_retries_after_a_store_failure_and_halts_on_a_refused_credential() {
@@ -1077,9 +1002,6 @@ async fn override_write_retries_after_a_store_failure_and_halts_on_a_refused_cre
 async fn overrides_load_survive_ownership_changes_and_go_with_the_room() {
     let trace = Trace::default();
     let live = LiveGuild::new(GUILD);
-    // This scenario predates the empty-room grace and asserts immediate
-    // deletion, so it shortens the grace; the grace itself is pinned by the
-    // paused-time guard tests.
     live.set_empty_grace(Duration::ZERO);
     live.publish(snapshot(&[ROOM], vec![occupant(GUEST, ROOM)]));
     let store = Store::new(trace.clone());
@@ -1096,23 +1018,18 @@ async fn overrides_load_survive_ownership_changes_and_go_with_the_room() {
         worker.custom_names.get(&ROOM).map(String::as_str),
         Some("Kept")
     );
-    // The owner is gone; succession hands the room to the guest and the
-    // override stays with the room.
     worker.reconcile();
     assert_eq!(worker.rooms[&ROOM].owner_id, GUEST);
     assert_eq!(
         worker.custom_names.get(&ROOM).map(String::as_str),
         Some("Kept")
     );
-    // Everyone leaves: the room is deleted and forgotten, override included.
     worker.live.voice_update(GUEST, None, Some(false));
     worker.reconcile();
     drain(&mut worker).await;
     assert!(worker.tracked().is_empty());
     assert!(worker.custom_names.is_empty());
 }
-
-// --- runtime: slash command, buttons and modal --------------------------------
 
 async fn name_capture_full(
     runtime: &VoiceRuntime<Store, Http>,
@@ -1141,7 +1058,6 @@ async fn the_full_flow_runs_through_the_runtime() {
         OWNER,
     );
 
-    // `/name`: the panel, ephemeral, with request-bound buttons.
     let (owned, response) = name_capture_full(&runtime, &slash, &names).await;
     assert!(owned);
     let panel = response.expect("panel");
@@ -1150,7 +1066,6 @@ async fn the_full_flow_runs_through_the_runtime() {
         [name_custom_custom_id(500), name_restore_custom_id(500)]
     );
 
-    // The Custom name button opens the modal for that room.
     let click = component_interaction(&name_custom_custom_id(500), None, OWNER);
     let (owned, response) = name_capture_full(&runtime, &click, &names).await;
     assert!(owned);
@@ -1161,7 +1076,6 @@ async fn the_full_flow_runs_through_the_runtime() {
         Some(VoiceAction::NameModal { room_id: 500 })
     );
 
-    // Submitting it renames the room through the queue.
     let submitted = modal_interaction(
         &name_modal_custom_id(500),
         labelled_input("@@owner@@'s den"),
@@ -1172,7 +1086,6 @@ async fn the_full_flow_runs_through_the_runtime() {
     wait_trace(&trace, "save_custom_name:500:Some(\"@@owner@@'s den\")").await;
     wait_trace(&trace, "rename:500:Ava's den").await;
 
-    // Another occupant is refused with the same panel id.
     let intruder = with_user(
         component_interaction(&name_restore_custom_id(500), None, 301),
         301,
@@ -1181,7 +1094,6 @@ async fn the_full_flow_runs_through_the_runtime() {
     assert!(owned);
     assert!(response_text(&response.expect("reply")).contains("owner"));
 
-    // Restore brings the template name back and clears the override.
     let restore = component_interaction(&name_restore_custom_id(500), None, OWNER);
     let (owned, response) = name_capture_full(&runtime, &restore, &names).await;
     assert!(owned);
@@ -1192,7 +1104,6 @@ async fn the_full_flow_runs_through_the_runtime() {
 #[tokio::test]
 async fn the_guild_role_gate_covers_every_name_step() {
     let trace = Trace::default();
-    // `/name` is restricted to a role the owner does not hold.
     let controls = AccessControls {
         command_roles: [("name".to_owned(), vec![777])].into(),
         ..AccessControls::default()
@@ -1219,8 +1130,6 @@ async fn the_guild_role_gate_covers_every_name_step() {
         trace.lock().unwrap().is_empty(),
         "a gated step writes nothing"
     );
-    // The role holder passes the gate; this runtime has no live guild actor,
-    // so the worker step answers that it is not warmed up.
     let allowed = with_roles(
         component_interaction(&name_restore_custom_id(500), None, OWNER),
         &[777],
@@ -1250,10 +1159,6 @@ async fn an_unreadable_settings_store_refuses_a_name_instead_of_guessing() {
     assert!(response_text(&response.expect("reply")).contains("Voice settings are unavailable"));
 }
 
-// --- custom-name re-render regression pins (review round 2, PR #1232) --------
-// These pin the stale-directory fix and the new re-render gates. They live
-// here (not in voice_name_rerender_tests.rs, which must stay verbatim).
-
 /// A `/name` submit renders from the interaction's fresh directory while the
 /// background re-render reads the worker's copy: the submit must copy the
 /// fresh owner name over, so a later join keeps the promised name.
@@ -1261,9 +1166,7 @@ async fn an_unreadable_settings_store_refuses_a_name_instead_of_guessing() {
 async fn submit_syncs_fresh_owner_name_so_a_later_join_keeps_it() {
     let (mut worker, trace) = setup().await;
     worker.creators.get_mut(&CREATOR).unwrap().name_template = "Template @@num@@".to_owned();
-    // The worker still holds a stale nickname for the owner.
     worker.name_directory.insert(OWNER, "Alice".to_owned());
-    // The submit sees the fresh nickname.
     let mut cmd = command(OWNER, false, submit("@@owner@@'s den"));
     cmd.directory.insert(OWNER, "Bob".to_owned());
     let text = applied(worker.apply_name(cmd, 0));
@@ -1271,8 +1174,6 @@ async fn submit_syncs_fresh_owner_name_so_a_later_join_keeps_it() {
     drain(&mut worker).await;
     trace.lock().unwrap().clear();
 
-    // A later occupant join re-renders the stored override: it must keep
-    // the promised Bob render, not fall back to the stale Alice one.
     worker.live.voice_update(302, Some(ROOM), Some(false));
     worker.refresh_template_names(1);
     assert_eq!(worker.desired_names[&ROOM], "Bob's den");
@@ -1308,19 +1209,12 @@ async fn literal_override_under_a_templated_creator_is_never_rerendered() {
 async fn occupancy_only_override_does_not_wait_for_an_unknown_owner() {
     let (mut worker, trace) = setup().await;
     worker.creators.get_mut(&CREATOR).unwrap().name_template = "Template @@num@@".to_owned();
-    // The worker knows nobody: setup loads with an empty directory.
     worker.custom_names.insert(ROOM, "@@num@@ here".to_owned());
     worker.refresh_template_names(0);
     assert!(worker.name_waits.is_empty());
     assert!(worker.dispatch_one(0).await);
     assert_eq!(*trace.lock().unwrap(), ["rename:500:2 here".to_owned()]);
 }
-
-// --- custom-name re-render regression pins (review round 3, PR #1232) --------
-// These pin the remainder of the same list: the blank-template gate, the
-// override name wait, and the original-creator sync. They live here (not in
-// voice_name_rerender_tests.rs, which must stay verbatim). Each fails under
-// its own mutant and passes on the fixed head.
 
 /// An `@@owner@@` override with an unknown owner must wait for the name
 /// instead of renaming the room to "member's den". Kills the
@@ -1329,8 +1223,6 @@ async fn occupancy_only_override_does_not_wait_for_an_unknown_owner() {
 async fn owner_override_with_an_unknown_owner_waits_for_the_name() {
     let (mut worker, trace) = setup().await;
     worker.creators.get_mut(&CREATOR).unwrap().name_template = "Template @@num@@".to_owned();
-    // The worker knows nobody: setup loads with an empty directory, so the
-    // owner display name is unknown.
     worker
         .custom_names
         .insert(ROOM, "@@owner@@'s den".to_owned());
@@ -1357,7 +1249,6 @@ async fn lost_name_worker_reply(drop_reply: bool) {
         _ = &mut call => panic!("name handler did not reach its worker boundary"),
     };
     assert!(matches!(command, ActorCommand::Name { .. }));
-    // Keep the inbox live in both cases; only the accepted reply is lost.
     let held = if drop_reply {
         drop(command);
         None

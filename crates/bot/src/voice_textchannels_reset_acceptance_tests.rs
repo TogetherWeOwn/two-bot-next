@@ -60,7 +60,6 @@ struct Harness {
 
 impl Harness {
     fn new(creator: CreatorChannel, read: Option<StoreError>, write: Option<StoreError>) -> Self {
-        // The second creator detects accidental guild-wide replacement/reset.
         let rows = Arc::new(Mutex::new(vec![creator, configured_sibling()]));
         let trace = Trace::default();
         let runtime = VoiceRuntime::new(
@@ -78,8 +77,6 @@ impl Harness {
             Duration::from_millis(10),
             true,
         );
-        // Hold the real actor's input boundary rather than starting a timed
-        // worker. We observe the actual saved notification deterministically.
         let live = LiveGuild::new(GUILD);
         live.publish(command_snapshot());
         let (tx, inbox) = mpsc::unbounded_channel();
@@ -446,7 +443,6 @@ async fn control_manage_channels_and_current_guild_creator_fences_remain() {
     }
     for channel_id in [CREATOR + 1, 999_999] {
         let mut harness = Harness::new(configured_creator(true), None, None);
-        // A real same-guild channel that is not configured as a creator.
         harness
             .rows
             .lock()
@@ -465,8 +461,6 @@ async fn control_manage_channels_and_current_guild_creator_fences_remain() {
         harness.unchanged(&before);
         assert!(response_text(&response).contains("/create"));
     }
-    // No guild: the existing dispatch contract is to not own the
-    // interaction at all (no reply, no write), not a private refusal.
     {
         let mut harness = Harness::new(configured_creator(true), None, None);
         let before = harness.rows.lock().unwrap().clone();
@@ -480,8 +474,6 @@ async fn control_manage_channels_and_current_guild_creator_fences_remain() {
         assert!(response.is_none());
         harness.unchanged(&before);
     }
-    // A different guild has no live authority facts here, so it fails
-    // closed with a private refusal and no write.
     {
         let mut harness = Harness::new(configured_creator(true), None, None);
         let before = harness.rows.lock().unwrap().clone();

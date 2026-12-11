@@ -82,8 +82,6 @@ fn assert_saved_with_one_update(
 
 #[tokio::test]
 async fn access_role_slot_scope_malformed_secondary_is_ignored() {
-    // Inapplicable secondary slots never refuse a valid `role`, whatever
-    // shape they carry: wrong-typed values and duplicated names alike.
     let cases: Vec<(&str, Vec<CommandDataOption>)> = vec![
         (
             "wrong-typed role2",

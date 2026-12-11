@@ -143,7 +143,6 @@ fn owner_override_is_included_at_creation_and_never_escalates() {
     assert!(!owner
         .allow
         .intersects(Permissions::MANAGE_ROLES | Permissions::ADMINISTRATOR));
-    // A public room leaves @everyone alone and the bot needs no grant.
     assert!(entry(&attributes, GUILD).is_none());
     assert!(entry(&attributes, BOT).is_none());
 }
@@ -180,7 +179,6 @@ fn without_manage_roles_a_public_room_syncs_to_its_category() {
             Permissions::SEND_MESSAGES,
         )],
     );
-    // The bot cannot set overrides, so none are sent: Discord syncs the room.
     assert_eq!(world.plan().unwrap().overwrites, []);
 }
 
@@ -230,8 +228,6 @@ fn a_missing_chosen_source_channel_fails_closed() {
 
 #[test]
 fn a_bot_member_deny_surviving_the_grant_is_refused_not_weakened() {
-    // A source deny on the bot still wins after `grant_bot` adds the minimum
-    // room access, so the room is refused instead of created unmanageable.
     let mut world = World::new(full());
     world.set_overwrites(
         CREATOR,
@@ -247,8 +243,6 @@ fn a_bot_member_deny_surviving_the_grant_is_refused_not_weakened() {
 
 #[test]
 fn an_unknown_source_overwrite_kind_is_refused() {
-    // An overwrite kind with no core mapping cannot be honoured: fail
-    // closed instead of silently dropping the rule.
     let mut world = World::new(full());
     world.set_overwrites(
         CREATOR,
@@ -264,7 +258,6 @@ fn an_unknown_source_overwrite_kind_is_refused() {
 
 #[test]
 fn without_manage_roles_an_unmanageable_category_is_refused_not_synced() {
-    // Syncing would leave a room the bot cannot manage; refuse instead.
     let mut world = World::new(full() & !Permissions::MANAGE_ROLES);
     world.set_overwrites(
         CATEGORY,

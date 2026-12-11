@@ -23,7 +23,6 @@ fn invalidate(live: &LiveGuild, event: &str) {
             )],
         ),
         "generation" => {
-            // Identical ACLs in a new authoritative generation are still stale.
             live.publish(snapshot(&[ROOM], vec![]));
         }
         "unready" => live.disconnect(),

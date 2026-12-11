@@ -56,7 +56,6 @@ impl VoiceHeat {
         flush: impl AsyncFnOnce(&[HourBucket]) -> Result<u64, VoiceHeatStoreError>,
     ) -> Result<(), JobErrorClass> {
         let sample_hour = truncate_to_hour(now);
-        // Advance before awaiting: a cancelled write may already have committed.
         let current_hour = self
             .latest_hour
             .map_or(sample_hour, |hour| hour.max(sample_hour));
@@ -68,7 +67,6 @@ impl VoiceHeat {
         } else {
             match tokio::time::timeout(FLUSH_BUDGET, flush(&buckets)).await {
                 Ok(Ok(_)) => {
-                    // A committed duplicate/expired-only batch may insert zero rows.
                     self.accumulator.acknowledge(&buckets);
                     Ok(())
                 }
@@ -76,7 +74,6 @@ impl VoiceHeat {
                 Err(_) => Err(JobErrorClass::Timeout),
             }
         };
-        // Give the oldest bucket a flush attempt before admission can evict it.
         if let Some(total) = total.filter(|_| sample_hour == current_hour) {
             self.accumulator.record(now, total);
         }
@@ -99,8 +96,6 @@ mod tests {
         let mut adapter = VoiceHeat::default();
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new_without_pgpass());
         pool.close().await;
-        // No batch opens the store, even with a closed pool. A complete empty
-        // observation is distinct from a gap and retains an actual watermark.
         assert_eq!(adapter.tick(FIRST, None, &pool).await, Ok(()));
         assert!(adapter.accumulator.completed(NEXT).is_empty());
         assert_eq!(adapter.tick(FIRST, Some(0), &pool).await, Ok(()));
@@ -128,14 +123,11 @@ mod tests {
         assert_eq!(original.len(), 1);
         assert_eq!(original[0].occupancy_sum, 5_000);
 
-        // The timeout must be the first tick at NEXT, so the rewind below tests
-        // that this attempt closed FIRST even though the write did not return.
         let started = tokio::time::Instant::now();
         let attempt = adapter.tick_with(NEXT, Some(7), async |buckets| {
             assert_eq!(buckets, original.as_slice());
             std::future::pending().await
         });
-        // Model 1 ms of scheduler time spent before the flush starts.
         let deadline = VoiceHeat::TICK_TIMEOUT - Duration::from_millis(1);
         let result = tokio::time::timeout(deadline, attempt).await;
         assert_eq!(result.unwrap(), Err(JobErrorClass::Timeout));
@@ -152,7 +144,7 @@ mod tests {
         adapter
             .tick_with(NEXT, None, async |buckets| {
                 assert_eq!(buckets, original.as_slice());
-                Ok(0) // The timed-out attempt could have committed already.
+                Ok(0)
             })
             .await
             .expect("successful replay acknowledges the original batch");

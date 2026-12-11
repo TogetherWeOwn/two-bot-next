@@ -41,7 +41,6 @@ impl InitWindow {
             "{self:?}: ordinary FIFO must remain bounded"
         );
         if matches!(self, Self::FailedAttempt) {
-            // Put a reply AFTER the flood so overflow cannot close it first.
             let (reply, mut response) = oneshot::channel();
             self.push(buffered, ActorCommand::Status(reply));
             assert!(matches!(
@@ -86,8 +85,6 @@ fn assert_private_create<S: RoomPersistence>(worker: &GuildRoomWorker<S, Http>) 
 
 #[tokio::test(flavor = "current_thread")]
 async fn saved_alwaysprivate_reaches_a_loaded_worker_past_a_full_inbox() {
-    // Break: creator_updated uses the gated sender after the store has saved.
-    // The loaded worker must not escape through a cold creator read-through.
     let (live, store, http, trace) = fixture();
     live.publish(command_snapshot());
     let shared_creators = store.creators.clone();
@@ -120,7 +117,6 @@ async fn saved_alwaysprivate_reaches_a_loaded_worker_past_a_full_inbox() {
         assert!(actor.try_send_command(ActorCommand::Reconcile));
     }
     assert_eq!(actor.inbox_depth(), VOICE_ACTOR_INBOX_CAP);
-    // No task owns rx, so even a yielding save cannot drain this inbox.
     let interaction = v8_interaction(
         "alwaysprivate",
         vec![
@@ -153,7 +149,6 @@ async fn saved_alwaysprivate_reaches_a_loaded_worker_past_a_full_inbox() {
 
 #[tokio::test]
 async fn latest_saved_creator_privacy_survives_init_overflow_per_channel() {
-    // Distinct creators must not overwrite each other during coalescing.
     for window in WINDOWS {
         let (live, store, http, _) = fixture();
         let other = CREATOR + 1;
@@ -176,7 +171,6 @@ async fn latest_saved_creator_privacy_survives_init_overflow_per_channel() {
         }
         window.overflow(&mut buffered);
         apply_buffer(&mut worker, buffered);
-        // Consume each actual creator policy without a reload or a store lookup.
         for (index, (id, name)) in [(CREATOR, "first saved"), (other, "second saved")]
             .into_iter()
             .enumerate()
@@ -226,9 +220,6 @@ fn retained_init_entries(buffered: &VecDeque<ActorCommand>) -> Vec<RetainedInitE
 }
 
 fn assert_keyed_init_retention(window: InitWindow, ordinary_sent: usize) {
-    // Break: deleting only the keyed remove retains every old saved payload,
-    // even though applying them all still leaves the worker at the latest value.
-    // Inspect before applying anything, independently of init_state_key().
     let mut buffered = VecDeque::new();
     for revision in 0..ordinary_sent {
         window.push(
@@ -277,8 +268,6 @@ fn assert_keyed_init_retention(window: InitWindow, ordinary_sent: usize) {
         ];
         assert_retained_init_snapshot(window, &buffered, revision, &expected_saved, 512);
         if matches!(window, InitWindow::FailedAttempt) {
-            // A real reply waits during the attempt, then closes on purge.
-            // The last 511 ordinary entries and all five state keys survive.
             let (reply, mut response) = oneshot::channel();
             window.push(&mut buffered, ActorCommand::Status(reply));
             assert!(matches!(
@@ -345,8 +334,6 @@ fn assert_retained_init_snapshot(
             RetainedInitEntry::Ordinary(MEMBER + index as u64, format!("ordinary-{index}"))
         })
         .collect();
-    // Latest replacements append at their arrival position; ordinary survivors
-    // stay FIFO. Full payload equality also prevents cross-channel replacement.
     assert_eq!(
         &actual[ordinary_retained..],
         expected_saved,
