@@ -1748,6 +1748,26 @@ mod tests {
     }
 
     #[test]
+    fn a_current_archive_missing_any_table_refuses() {
+        for table in [
+            "privacy_opt_outs",
+            "admin_api_tokens",
+            "event_voice_channels",
+        ] {
+            let mut objs = empty_dump();
+            objs[0]["tables"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| t["name"] != table);
+            let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+            assert!(
+                err.to_string().contains("manifest is missing tables"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn restore_keeps_fences_and_ledgers_and_never_replays_runtime_cursors() {
         let must_survive_restore = [
             "privacy_opt_outs",
