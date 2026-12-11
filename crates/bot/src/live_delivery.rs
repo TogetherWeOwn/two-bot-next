@@ -68,8 +68,6 @@ impl<T> Receiver<T> {
         mut attempt: impl AsyncFnMut(&T) -> Delivery,
     ) {
         while let Some(item) = self.0.recv().await {
-            // A retired generation loses even when a retry delay or attempt
-            // is ready on the same poll.
             tokio::select! {
                 biased;
                 () = retired(&item.delta) => {}

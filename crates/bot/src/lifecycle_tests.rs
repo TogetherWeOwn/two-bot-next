@@ -121,8 +121,6 @@ async fn shutdown_dispatch(stalled: bool, signal_before_http_finishes: bool) {
             move |n, _| {
                 if n == 0 {
                     started.take().unwrap().send(()).unwrap();
-                    // No handler-side timer: fatal supervision must finish
-                    // before this fixture releases a permanently stalled writer.
                     wait.recv().unwrap();
                 }
                 observed.lock().unwrap().push(n);
@@ -173,7 +171,6 @@ async fn shutdown_dispatch(stalled: bool, signal_before_http_finishes: bool) {
     }
     let result = tokio::time::timeout(Duration::from_secs(2), &mut service).await;
     if stalled {
-        // Always release before asserting so failures cannot hang test shutdown.
         release.send(()).unwrap();
     }
     let result = result.unwrap().unwrap();
@@ -242,7 +239,6 @@ async fn completed_gateway_requests_sticky_stop_before_first_http_poll() {
     while !task.is_finished() {
         tokio::task::yield_now().await;
     }
-    // No receiver exists when supervise_gateway publishes cancellation.
     let (shutdown, receiver) = watch::channel(false);
     drop(receiver);
     let http_shutdown = shutdown.clone();
@@ -359,7 +355,6 @@ async fn stalled_http_drain_does_not_bypass_website_job_join() {
     tokio::time::timeout(Duration::from_secs(2), started.notified())
         .await
         .expect("production job supervisor must start the pending action");
-    // The deadline is for draining after stop, not the HTTP service's lifetime.
     tokio::time::advance(crate::website_jobs::HTTP_DRAIN_TIMEOUT * 2).await;
     tokio::task::yield_now().await;
     assert!(!http_dropped.load(Ordering::SeqCst));
@@ -395,8 +390,6 @@ async fn stalled_http_drain_does_not_bypass_website_job_join() {
     tokio::task::yield_now().await;
     assert_eq!(starts.load(Ordering::SeqCst), 1, "no later website ticks");
 }
-
-// TOG-13044: the failing class stays readable on /readyz for a bounded linger.
 
 async fn readyz_body(state: &server::SharedState) -> serde_json::Value {
     use tower::ServiceExt as _;
@@ -497,7 +490,6 @@ async fn supervisor_still_exits_with_an_error_after_a_lingering_failure() {
             Err(sqlx::Error::InvalidArgument("not for logs".into()))
         }
     });
-    // HTTP stays up until the supervisor signals the drain, like the real server.
     let http_stop = shutdown.subscribe();
     let service = tokio::spawn(supervise_gateway_bounded(
         task,
@@ -538,7 +530,6 @@ async fn serve_jobs_fails_fast_on_an_unregistered_name() {
     };
     let status = crate::jobs::statuses(&["good"], false);
     let (shutdown, stopping) = watch::channel(false);
-    // Never-resolving HTTP: the registration check must fire before any drain.
     let http = std::future::pending::<std::io::Result<()>>();
     let error = tokio::time::timeout(
         Duration::from_secs(5),

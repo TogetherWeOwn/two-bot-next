@@ -290,8 +290,6 @@ pub(super) fn client_for(
         }
     }
     if proxied {
-        // The loopback double handles its own pacing; direct Discord calls
-        // keep Twilight's default rate limiter.
         builder = builder.ratelimiter(None);
     }
     Ok(builder.build())
@@ -501,8 +499,6 @@ mod tests {
         }
     }
 
-    // Builds a Twilight client, which needs a Tokio runtime reactor even
-    // with the loopback-double limiter disabled: keep this async.
     #[tokio::test]
     async fn api_override_refuses_non_loopback_before_network() {
         assert!(client_for("fixture-token", Some("https://discord.com")).is_err());
@@ -519,7 +515,6 @@ mod tests {
 
     #[test]
     fn gate_closed_boot_spawns_no_task() {
-        // Gate closed (marker unset): no handle, no network, no token use.
         assert!(maybe_reconcile_on_boot(None, None).is_none());
         assert!(maybe_reconcile_on_boot(Some("fixture-token".to_owned()), None).is_none());
     }

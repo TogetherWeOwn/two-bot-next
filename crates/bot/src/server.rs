@@ -40,8 +40,6 @@ fn deploy_stamp() -> (&'static str, &'static str) {
     if BUILD_REVISION == "unknown" || compiled_build != "unknown" || compiled_deploy != "unknown" {
         return (compiled_build, compiled_deploy);
     }
-    // The deploy job adds this root-owned file to the final image. Keep the
-    // source revision compiled into the binary and ignore process env overrides.
     static STAMP: OnceLock<Option<DeployStamp>> = OnceLock::new();
     let stamp = STAMP.get_or_init(|| {
         let file = std::fs::File::open("/etc/two-bot-build-identity.json").ok()?;
@@ -199,9 +197,6 @@ pub(crate) fn router_with_guard(
     jobs: crate::jobs::SharedStatus,
     guard: Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>,
 ) -> Router {
-    // Attach the backfill verifier before `with_state`: the handler reads
-    // both pool and ring from listener state (a `State + Request` pair like
-    // the internal-action receiver's `handle`), never an `Extension` layer.
     let state = state.with_backfill_ring(crate::ops_backfill::SharedRing::from_env());
     let readback = crate::event_permission_readback::router(
         state.event_permission_readback.clone(),
@@ -217,19 +212,12 @@ pub(crate) fn router_with_guard(
         .route("/healthz", get(health))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
-        // Backfill progress reads the same TWO_INTERNAL_KEYS ring as the
-        // internal-action receiver, over its own path-bound signature. Merged
-        // before `with_state` (unlike the stateless metrics route below): the
-        // handler reads pool and ring from listener state.
         .merge(crate::ops_backfill::router())
         .with_state((state.clone(), jobs.clone()))
         .layer(axum::Extension(Arc::clone(&guard)))
         .merge(readback)
         .merge(music)
-        // Metrics and readiness sample the same guard as production executors.
         .merge(crate::metrics_http::router_with_guard(Arc::clone(&guard)))
-        // Read-only operator roll-ups; the Worker gates off-container reads
-        // behind the scrape bearer, as with `/metrics`.
         .merge(crate::ops_http::router_with_state(state, jobs, guard))
         .layer(
             TraceLayer::new_for_http()
@@ -238,9 +226,6 @@ pub(crate) fn router_with_guard(
                     |classification: tower_http::classify::ServerErrorsFailureClass,
                      latency: std::time::Duration,
                      span: &tracing::Span| {
-                        // A 503 from /readyz is routine (parked, connecting or
-                        // draining, including the keepalive probes), not an
-                        // error. Anything else keeps the default ERROR level.
                         // (`tracing::event!` needs a constant level, so one
                         // fixed-level event per branch.)
                         use tower_http::classify::ServerErrorsFailureClass as Class;
@@ -328,7 +313,6 @@ async fn health() -> Json<serde_json::Value> {
 pub(crate) struct ReadinessReport {
     #[serde(flatten)]
     pub(crate) health: HealthReport,
-    // Informational component: not included in HealthReport::ready().
     pub(crate) jobs: std::collections::BTreeMap<String, crate::jobs::JobStatus>,
     /// Fixed-vocabulary phase/class plus the failing step and SQLSTATE code of
     /// the last gateway task failure; absent while none has happened. Never
@@ -369,8 +353,6 @@ pub(crate) async fn readiness(
     jobs: &crate::jobs::SharedStatus,
     token_invalid: bool,
 ) -> (StatusCode, ReadinessReport) {
-    // Sample informational jobs before the ping/gateway fence too: awaiting
-    // their lock afterward could publish a readiness snapshot from before stop.
     let jobs = jobs.read().await.clone();
     let (code, Json(health)) = readiness_after_ping(&state.gateway, async {
         match &state.database {
@@ -481,8 +463,6 @@ async fn readiness_after_ping(
     ping: impl std::future::Future<Output = bool>,
 ) -> (StatusCode, Json<HealthReport>) {
     let database_ready = ping.await;
-    // Reception can stop while the database probe waits. Never publish the
-    // pre-probe Connected snapshot after a drain or disconnect.
     let report = readiness_report(*gateway.read().await, database_ready);
     let code = if report.ready() {
         StatusCode::OK
@@ -717,8 +697,6 @@ mod tests {
             ("/health?key=fixture-query-secret", StatusCode::OK),
             ("/healthz", StatusCode::OK),
             ("/version?token=fixture-query-secret", StatusCode::OK),
-            // Private EventSub callback: the public listener 404s and the
-            // span carries the marker, never the path.
             ("/hooks/twitch", StatusCode::NOT_FOUND),
             (
                 "/api/webhooks/1/fixture-webhook-token",
@@ -748,9 +726,6 @@ mod tests {
             ),
             ("/Health", StatusCode::NOT_FOUND),
             (METRICS_URI, StatusCode::OK),
-            // The backfill progress route is signed: a bare read refuses without
-            // leaking whether any key exists. The open `/ops/backfill`
-            // roll-up stays unauthenticated (see `ops_http`).
             ("/ops/backfill/progress", StatusCode::UNAUTHORIZED),
             ("/ops/summary?token=fixture-query-secret", StatusCode::OK),
         ];
@@ -788,7 +763,6 @@ mod tests {
             });
         });
         let text = recorder.text();
-        // A failed redaction assertion must not dump the captured data itself.
         assert!(
             text.contains("capture remains active"),
             "recorder saw no events"
@@ -808,8 +782,6 @@ mod tests {
                     line.split_whitespace()
                         .any(|field| field == format!("http.request.path={known}"))
                 }),
-                // Naming the expected route is safe: it comes from this
-                // static list, never from the captured trace data.
                 "known route missing: {known}"
             );
         }
@@ -897,8 +869,6 @@ mod tests {
 
     #[test]
     fn gateway_failure_injection_fence_needs_staging_marker_and_exact_one() {
-        // Off by default and on every production-shaped combination; the
-        // only active row is the staging marker with the exact switch.
         for (deploy_env, injection, active) in [
             (None, None, false),
             (Some("staging"), None, false),

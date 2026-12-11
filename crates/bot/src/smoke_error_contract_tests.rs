@@ -28,21 +28,3 @@
 
 #[allow(dead_code)]
 const GUILD: u64 = 2222;
-
-// ---------------------------------------------------------------------------
-// Loopback REST double (compact mirror of the command-runtime suite's mock;
-// that file is dev-only inside this binary's test tree, so the scripted TCP
-// double is reproduced here to keep this fixture independent).
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Fixtures: real interactions through the real runtime, never a database.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Driven contract: one path, one outcome, one reply.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Classification: exactly one outcome per path, classes from the fixed set.
-// ---------------------------------------------------------------------------

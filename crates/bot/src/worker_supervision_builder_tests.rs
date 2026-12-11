@@ -41,7 +41,6 @@ async fn supervisor_aborts_a_wedged_worker_after_budget() {
     let (shutdown_tx, shutdown_rx) = service_shutdown();
     let aborted = Arc::new(AtomicBool::new(false));
     let mark_drop = Arc::clone(&aborted);
-    // A worker that never exits, even latched: the supervisor must abort it.
     let worker = tokio::spawn(async move {
         let _guard = DropGuard(mark_drop);
         std::future::pending::<()>().await;

@@ -10,7 +10,6 @@ use futures_util::{Stream, StreamExt};
 use tokio::sync::{mpsc, watch};
 
 pub const DISPATCH_BACKLOG: usize = 64;
-// One REST read (10s) + checkpoint (<=5s), with scheduling headroom.
 pub const DISPATCH_IO_MAX: Duration = Duration::from_secs(20);
 pub const DISPATCH_DRAIN_MAX: Duration = Duration::from_secs(30);
 
@@ -45,7 +44,6 @@ pub struct DispatchWorker<T> {
 }
 
 impl<T> DispatchWorker<T> {
-    // Renew each phase within the supervisor's total drain deadline.
     pub fn renew_deadline(&self) -> bool {
         if self.cancelled.load(Ordering::Acquire) {
             return false;
@@ -190,8 +188,6 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    // No handler-side timer: release only AFTER fatal recovery has completed.
-    // Otherwise the fixture itself could hide an unbounded dispatcher.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn never_completing_handler_exits_essential_supervisor_without_overflow() {
         let (release, wait) = std::sync::mpsc::channel();

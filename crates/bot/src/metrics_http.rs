@@ -9,9 +9,6 @@ use axum::{http::header, routing::get, Router};
 use sqlx::PgPool;
 use two_bot_core::metrics;
 
-// Match the Worker's metrics proxy cap. Allowlisted command outcomes can
-// push a populated scrape past 64 KiB. The cardinality and populated-byte
-// budget tests independently guard exposition growth.
 #[cfg(test)]
 pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 128 * 1024;
 

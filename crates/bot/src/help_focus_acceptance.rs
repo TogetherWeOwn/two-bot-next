@@ -218,7 +218,6 @@ async fn duplicate_and_wrong_typed_subcommand_selectors_get_correction() {
         interaction.member.as_mut().expect("member").permissions = Some(Permissions::empty());
         correction(&answer(&runtime, &mock, interaction).await);
     }
-    // A duplicated selector is malformed even when one copy is valid.
     for paths in [
         vec!["deletion-status", "deletion-status"],
         vec!["deletion-status", "does-not-exist"],

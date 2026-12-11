@@ -42,9 +42,6 @@ impl Drop for RestoreEnv {
 }
 
 fn with_env(pairs: &[(&str, &str)], test: impl Future<Output = ()>) {
-    // Each caller runs alone in a subprocess via the existing isolation
-    // helper. Also serialize changes and restore them on a panic, as in the
-    // existing boot-setting tests. No lock is held by an async test future.
     let _lock = ENV_LOCK.lock().expect("constructor environment lock");
     let _restore = RestoreEnv(
         ENV_KEYS

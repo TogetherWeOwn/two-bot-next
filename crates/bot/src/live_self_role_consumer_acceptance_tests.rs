@@ -85,9 +85,6 @@ async fn fixture(
         .password("")
         .database("two_bot_test_live_settings_acceptance");
     let pool = PgPoolOptions::new().connect_lazy_with(options);
-    // A mistaken admission cannot connect anywhere or mutate the database.
-    // It instead produces the ordinary deferred error reply, which fails the
-    // exact one-immediate-expired-callback assertion below.
     pool.close().await;
     let executor = ActionExecutor::with_proxy("fixture-token".into(), Some(origin))
         .expect("loopback mock executor");
@@ -249,8 +246,6 @@ async fn assert_live_stale_reply(value: Value) {
     let requests = mock.requests();
     let body: Value = serde_json::from_slice(&requests[0].body).expect("callback JSON");
     assert_eq!(body["data"]["allowed_mentions"]["parse"], json!([]));
-    // requests.len()==1 above also forbids every role mutation, message edit,
-    // member/role fetch and completion callback at the remote boundary.
     mock.shutdown().await;
 }
 

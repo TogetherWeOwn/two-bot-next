@@ -108,14 +108,14 @@ async fn conflict_or_lost_ack_requires_a_new_covering_baseline() {
         let old = begin(&mut live);
         complete(&mut live, &old);
         assert!(active(&live).is_some());
-        receive(&mut live, VOICE); // Queue a confirmed delta at 3.
+        receive(&mut live, VOICE);
         {
             let mut store = watermark.0.lock().expect("fake watermark");
             assert_eq!(store.seq, 3);
             if lose_ack {
                 store.ack = Some(Ack::Lost);
             } else {
-                store.seq = 4; // A competing reservation won the same target.
+                store.seq = 4;
             }
         }
         receive(&mut live, VOICE);
@@ -311,7 +311,6 @@ async fn signed_worker_requires_a_covering_snapshot_after_a_gap() {
             reply.send(StatusCode::NO_CONTENT).unwrap();
             return StatusCode::NO_CONTENT;
         }
-        // Mirror the Web hub's cursor gate using the signed pull response.
         let ready = applied > 0 && applied == minimum;
         minimum = minimum.max(seq);
         let cut = if ready && seq == applied + 1 {
@@ -348,9 +347,9 @@ async fn signed_worker_requires_a_covering_snapshot_after_a_gap() {
         assert_eq!(ingest(2, Some(&first)).await, StatusCode::NO_CONTENT);
         assert_eq!(ingest(3, None).await, StatusCode::NO_CONTENT);
 
-        receive(&mut live, VOICE); // Queued at 4, then retired.
+        receive(&mut live, VOICE);
         watermark.0.lock().unwrap().ack = Some(Ack::Lost);
-        receive(&mut live, VOICE); // May have committed 5.
+        receive(&mut live, VOICE);
         assert!(pull(&live, AT).is_none());
         let nonce = begin(&mut live);
         complete(&mut live, &nonce);
@@ -368,7 +367,6 @@ async fn signed_worker_requires_a_covering_snapshot_after_a_gap() {
             json!([{"userId":"31","channelId":"21"}])
         );
         assert_eq!(ingest(8, Some(&covering)).await, StatusCode::NO_CONTENT);
-        // The worker must finish the recovery attempt before this can arrive.
         live.receive(&VOICE.replace(r#""20""#, "null"), now, |_| false)
             .await;
         assert_eq!(ingest(9, None).await, StatusCode::NO_CONTENT);

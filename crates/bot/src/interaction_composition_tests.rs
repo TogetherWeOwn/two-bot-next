@@ -25,8 +25,6 @@ fn staging_activation() -> crate::activation::BootActivation {
 
 #[test]
 fn ungoverned_executor_stays_rejected_for_real_origins() {
-    // P1: absent or non-loopback DISCORD_API_BASE without admission never
-    // builds. Rejected before client construction: no I/O, no crypto needed.
     for proxy in [
         None,
         Some("https://discord.com".to_owned()),
@@ -85,8 +83,6 @@ fn staging_activation_keeps_rsvp_routable() {
 
 #[test]
 fn live_activation_refuses_uncleared_rsvp() {
-    // Synthetic live pair (guild + token segment, not credentials): only the
-    // reviewed self-role clearance survives.
     let live = crate::activation::BootActivation::from_token(
         Some(326474832151838730),
         Some("MTUzOTcxMTY4Mzg5ODExODE1NA.mock.signature"),

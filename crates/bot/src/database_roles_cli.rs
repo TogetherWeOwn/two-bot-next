@@ -1,6 +1,5 @@
 //! Database-role commands never enter the gateway or migration path.
 
-// Operator commands intentionally emit human-readable/SQL output to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::database_roles;
@@ -44,7 +43,6 @@ async fn verify() -> i32 {
         eprintln!("db roles verify: TWO_DATABASE_URL is required");
         return 1;
     };
-    // skip_migrations=true is essential: this is an audit, never a repair.
     let db = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(db) => db,
         Err(_) => {

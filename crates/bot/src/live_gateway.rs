@@ -379,11 +379,9 @@ impl<W: SequenceWatermark> Intake<W> {
         };
         let guild = wire::Id(self.guild.into_nonzero());
         let expected = active.seq;
-        let seq = expected + 1; // Active cursors are bounded by the wire codec.
+        let seq = expected + 1;
         let body = wire::encode_delta(guild, seq, at, std::slice::from_ref(&operation)).ok_or(())?;
         active.apply(guild, operation)?;
-        // Own the delivery fence across the await so dropping a possibly
-        // committed reservation also drops the generation and snapshot.
         let mut active = self.active.take().ok_or(())?;
         let result = timeout(
             RESERVATION_TIMEOUT,
@@ -484,7 +482,6 @@ impl BaselineFence {
     }
 
     fn upsert_channel(&mut self, id: wire::Id, row: wire::Channel) -> Result<(), ()> {
-        // A change between tracked kinds can invalidate existing references.
         if self.kind(id).is_some_and(|previous| previous != row.kind)
             || row.parent_id.is_some_and(|parent| {
                 matches!(row.kind, ChannelKind::Category)
@@ -500,7 +497,6 @@ impl BaselineFence {
     }
 
     fn remove_role(&mut self, guild: wire::Id, id: wire::Id) -> Result<(), ()> {
-        // Guessing how to remove a role overwrite can widen access.
         if id == guild
             || self.channels.values().any(|row| {
                 row.overwrites

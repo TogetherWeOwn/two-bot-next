@@ -61,7 +61,6 @@ async fn next_event(
         candidates.extend(live_candidate(&event, &guild, &id));
     }
     candidates.first()?;
-    // The live start may have changed since the mirror was refreshed.
     candidates.sort_unstable_by_key(|candidate| (candidate.start, candidate.id));
     let access = MemberAccess::load(executor, guild_id, member.id.get())
         .await
@@ -71,7 +70,7 @@ async fn next_event(
             continue;
         }
         let permitted = match channel {
-            None => true, // A guild-only external event needs current guild membership.
+            None => true,
             Some((channel_id, kind)) => access
                 .permits_event_channel(executor, channel_id, kind)
                 .await

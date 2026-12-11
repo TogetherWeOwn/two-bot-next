@@ -171,7 +171,6 @@ fn assert_no_publication(mock: &MockRest) {
 
 async fn rejected_defer_case(name: &str) {
     let pg = FakePg::start().await;
-    // Confirmed HTTP rejection: no mutation happened, so no read may follow.
     let (mock, origin) = MockRest::start(vec![400]).await;
     let runtime = runtime_with_pool(pending_pool(&pg.url()), origin);
     runtime
@@ -203,10 +202,6 @@ async fn rejected_rank_defer_performs_zero_store_reads() {
     rejected_defer_case("rank").await;
 }
 
-// ---------------------------------------------------------------------------
-// Ignored disposable-DB success path (mock REST only; never staging/prod)
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn leaderboard_success_completes_via_edit_with_current_season_values() {
@@ -223,8 +218,6 @@ async fn leaderboard_success_completes_via_edit_with_current_season_values() {
         GUILD,
         false,
     );
-    // Lifetime decoys in REVERSE order: a lifetime fallback would rank 77
-    // first, while the current-season board must rank 88 first.
     let season = season_id_for_ms(now_millis_for_test());
     for member in 77..89 {
         let seasonal = i64::from(member);

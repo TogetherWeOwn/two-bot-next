@@ -234,8 +234,6 @@ pub(crate) async fn privacy_command(
     };
     let guild_id = guild.to_string();
     let member = member_id.to_string();
-    // Borrow the runtime pool for one service call: no new connections, no
-    // migrations, no fallback credential — exactly the pool the gateway runs.
     let db = CutoverDb::from_pool(pool.clone());
     match privacy_action(interaction) {
         action @ (PrivacyAction::LeaderboardOptOut | PrivacyAction::LeaderboardOptIn) => {
@@ -254,8 +252,6 @@ pub(crate) async fn privacy_command(
             finish(executor, interaction, reply).await;
         }
         PrivacyAction::OptOut => {
-            // The service checks suppression and cooldown under the same
-            // pair lock as opt-in, before taking any purge table locks.
             match opt_out_member_with_cooldown(
                 &db,
                 &guild_id,
@@ -372,8 +368,6 @@ pub(crate) async fn privacy_command(
                     finish(executor, interaction, reply).await;
                 }
                 Err(err) => {
-                    // A refusal arrives as InvalidArgument; anything else
-                    // is a store outage the member should be able to cite.
                     if !matches!(err, sqlx::Error::InvalidArgument(_)) {
                         two_bot_core::interaction_scope::record_failure("privacy_store");
                     }
@@ -411,8 +405,6 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
-                    // A refusal arrives as InvalidArgument; anything else
-                    // is a store outage the member should be able to cite.
                     if !matches!(err, sqlx::Error::InvalidArgument(_)) {
                         two_bot_core::interaction_scope::record_failure("privacy_store");
                     }
@@ -446,8 +438,6 @@ pub(crate) async fn privacy_command(
                     .await;
                 }
                 Err(err) => {
-                    // A refusal arrives as InvalidArgument; anything else
-                    // is a store outage the member should be able to cite.
                     if !matches!(err, sqlx::Error::InvalidArgument(_)) {
                         two_bot_core::interaction_scope::record_failure("privacy_store");
                     }
@@ -482,7 +472,6 @@ mod tests {
         .expect("disposable privacy reply database");
         let (base, _) = url.rsplit_once('/').expect("guarded bootstrap URL");
         let fixture_url = format!("{base}/{}", fixture.name());
-        // Wider than the herd so pool admission cannot serialize the race.
         let db = two_bot_cutover::connect_with_tls(
             &fixture_url,
             16,
@@ -536,9 +525,6 @@ mod tests {
             invoker.permissions = Some(twilight_model::guild::Permissions::empty());
             invocation
         };
-        // Direct handler calls bypass the interaction lane so this proves the
-        // service boundary, not accidental serialization by gateway routing.
-        // The account is empty: its winning tap must still get the fresh reply.
         let barrier = Arc::new(tokio::sync::Barrier::new(8));
         let mut taps = Vec::new();
         for tap in 0..8 {
@@ -591,7 +577,6 @@ mod tests {
             assert!(replies[8].starts_with("Analytics persistence is back on"));
             assert_eq!(replies[9], OPT_OUT_COOLDOWN_REPLY);
         }
-        // An opt-out for a different member or server must never affect this reply.
         let other_pairs = [(GUILD, MEMBER + 1), (GUILD + 10, MEMBER)];
         for (guild, member) in other_pairs {
             set_leaderboard_opt_out(db.pool(), guild, member, true)
@@ -610,7 +595,6 @@ mod tests {
             ),
         ] {
             if suppressed {
-                // The member cooldown does not apply to assisted operator calls.
                 two_bot_cutover::privacy::opt_out_member(&db, &guild, &member, "operator:fixture")
                     .await
                     .expect("operator opt-out ignores member cooldown");
@@ -694,7 +678,6 @@ mod tests {
     #[test]
     fn lookup_decode_rejects_wrong_named_and_spaces_only_request_ids() {
         for subcommand in ["deletion-status", "deletion-receipt"] {
-            // Control: the one correctly named, valid child decodes.
             assert_ne!(
                 privacy_action(&lookup(
                     subcommand,
@@ -702,15 +685,11 @@ mod tests {
                 )),
                 PrivacyAction::Invalid
             );
-            // A single String child under any other name is not the request
-            // id, however valid its text; it never reaches the service.
             for name in ["request", "request_id", "Request-Id", "member", "status"] {
                 let interaction = lookup(subcommand, vec![(name, "del-0123456789abcdef")]);
                 assert_eq!(privacy_action(&interaction), PrivacyAction::Invalid);
                 assert_eq!(deletion_request_id(&interaction), None);
             }
-            // Spaces-only text is blank by the service's trimmed bound; it has
-            // no control character, so the blank clause alone must refuse it.
             for blank in [" ", "   ", "\u{a0}", "\u{2003}"] {
                 let interaction = lookup(subcommand, vec![("request-id", blank)]);
                 assert_eq!(privacy_action(&interaction), PrivacyAction::Invalid);

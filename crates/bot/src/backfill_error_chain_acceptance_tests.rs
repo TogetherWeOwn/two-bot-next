@@ -69,8 +69,6 @@ fn sanitize_chain_redacts_secret_token_pii_and_member_id() {
 
 #[test]
 fn store_displays_do_not_passthrough_raw_sqlx_text() {
-    // Today's `{0}` passthrough embeds the sqlx Display verbatim: a database
-    // error carrying a connection URL leaks it into every failure line.
     let cursor = BackfillCursorError::Db(sqlx::Error::InvalidArgument(SECRET_URL.into()));
     let rendered = cursor.to_string();
     assert!(
