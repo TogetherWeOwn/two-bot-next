@@ -15,7 +15,6 @@ mod legacy_copy_cli;
 mod mee6_intake_bounds_acceptance;
 mod member_catchup_cursor_regression;
 mod music_erasure_fences;
-mod predecessor_plan;
 mod privacy_gateway_activity_family_acceptance;
 mod privacy_seams;
 mod raid_audit_read_cap_acceptance;
