@@ -718,9 +718,7 @@ First response: scope the failing operation from the `op`/`outcome` labels
 on `two_bot_voice_operations_total` and the `outcome` label on
 `two_bot_voice_vote_kick_total` via the authorized `/ops/metrics`
 scrape; confirm no deploy is in progress; then read the container logs for
-the matching `voice_event="voice_operation"` warn lines (see the lifecycle
-signal inventory in
-[voice-lifecycle-alert-drill.md](voice-lifecycle-alert-drill.md)). Do not
+the matching `voice_event="voice_operation"` warn lines. Do not
 retry uncertain room writes, replay member moves, or delete untracked
 channels by hand — untracked-channel deletion by the bot is never allowed.
 
@@ -3100,16 +3098,9 @@ never change credentials or bypass the gate.
 
 A dry-run walkthrough is non-disruptive: observe the authorized staging
 baseline, walk the hypothetical outage branches below, and record what evidence
-would permit recovery. Do not actually disconnect Discord, change a Neon/
-Hyperdrive binding, delete a checkpoint, send a moderation action, or stop the
-staging container. [Tabletop evidence](incident-tabletop-2026-10-01.md) separates
-local source rehearsal, actual staging observations and unfinished acceptance.
-The [October-6 staging record](incident-tabletop-2026-10-06.md) is the Discord and
-Neon dry run against the live staging baseline, with its open evidence gaps.
-The [October-15 production postmortem](production-incident-2026-10-15-postmortem.md)
-records the production gateway crash-loop, its provisional schema-gap cause, and
-the rollback receipts; read it before any production gateway recovery.
-A denied observation or successful offline test is not a completed staging drill.
+would permit recovery. Do not actually disconnect Discord, change a database
+binding, delete a checkpoint, send a moderation action, or stop the staging
+container. A denied observation or successful offline test is not a completed staging drill.
 
 ### Discord gateway or API outage
 

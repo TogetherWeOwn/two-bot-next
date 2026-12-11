@@ -281,9 +281,8 @@ GB/day in the project release log. If volume exceeds the planned share,
 reduce verbose log fields first. Keep command error counts in Analytics
 Engine independent of trace sampling.
 
-No Logpush job or Tail Worker export is planned: the
-[October production postmortem](production-incident-2026-10-15-postmortem.md)
-was written from same-day log queries plus deploy run receipts, and every
+No Logpush job or Tail Worker export is planned: the October 2026 production
+postmortem was written from same-day log queries plus deploy run receipts, and every
 signal in this runbook (alert to log window to build SHA to change) resolves
 within days of the incident. Revisit only on a concrete trigger: a postmortem
 that misses its log window, a compliance rule that needs longer retention, or

@@ -43,9 +43,6 @@
 - [Ops dashboard](ops-dashboard.md)
 - [Gateway alerts](worker-gateway-failure-alerts.md)
 - [Sub health](eventsub-subscription-health-queries.md)
-- [Oct 1 tabletop](incident-tabletop-2026-10-01.md)
-- [Oct 6 tabletop](incident-tabletop-2026-10-06.md)
-- [Incident](production-incident-2026-10-15-postmortem.md)
 - [Audit reads](ops-control.md)
 
 ## Storage
@@ -170,10 +167,8 @@
 - [Config diff/review](voice-config-diff-core.md)
 - [Config apply](voice-config-apply.md)
 - [Staging synthetic](voice-synthetic.md)
-- [Alert drill](voice-lifecycle-alert-drill.md)
 - [Cutover rehearsal](voice-cutover-rehearsal.md)
 - [Rollbacks](voice-cutover-rollback-triggers.md)
-- [Rollback drill](voice-rollback-trigger-drill.md)
 - [Music spike](music-voice-node-spike.md)
 
 ## Staging
@@ -209,10 +204,8 @@
 - [Takeover](cutover-production-takeover-design.md)
 - [Migration ledger](cutover-migration-ledger.md)
 - [T0 input pack](cutover-t0-input-pack.md)
-- [Freeze drill](cutover-freeze-drill.md)
 - [Rollback one-pager](cutover-rollback-onepager.md)
 - [Rollback procedure](cutover-rollback-runbook.md)
-- [Rollback tabletop](cutover-rollback-tabletop.md)
 - [Rollback delta](rollback-delta.md)
 - [Dashboard queries](cutover-dashboard-queries.md)
 - [Watch handover](cutover-watch-handover.md)
@@ -221,7 +214,6 @@
 - [Watch escalation](watch-escalation-path.md)
 - [External uptime](watch-external-uptime.md)
 - [Signal queries](watch-signal-queries.md)
-- [Signal dry run](watch-signal-dry-run.md)
 - [Error-budget alerts](error-budget-alerts.md)
 
 ## Engineering

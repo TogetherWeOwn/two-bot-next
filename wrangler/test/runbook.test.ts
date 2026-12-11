@@ -203,17 +203,8 @@ function checkLocalLinks(markdown: string): number {
 
 test("runbook local file links and Markdown heading anchors resolve", () => {
   assert.ok(checkLocalLinks(runbook) > 20);
-  assert.ok(checkLocalLinks(read("docs/incident-tabletop-2026-10-01.md")) > 0);
-  assert.ok(checkLocalLinks(read("docs/incident-tabletop-2026-10-06.md")) > 0);
   assert.throws(() => checkLocalLinks("[missing](does-not-exist.md)"), /missing local/);
   assert.throws(() => checkLocalLinks("[missing](#does-not-exist)"), /missing runbook heading/);
-});
-
-test("public tabletop evidence contains no private tracker references", () => {
-  for (const doc of ["docs/incident-tabletop-2026-10-01.md", "docs/incident-tabletop-2026-10-06.md"]) {
-    assert.doesNotMatch(read(doc),
-      /\b(?:TOG|PAP)-\d+\b|\/(?:TOG|PAP)\/(?:issues|agents|projects|approvals|runs)\//);
-  }
 });
 
 test("incident playbooks cite emitted metrics and selected literal log messages", () => {
@@ -283,24 +274,6 @@ for (const contract of incidentContracts) {
     assert.throws(() => checkIncidentContract(`${runbook}\n${stale}`, contract), /stale incident claim/);
   });
 }
-
-test("historical tabletop cannot substitute for current wiring or staging acceptance", () => {
-  const history = read("docs/incident-tabletop-2026-10-01.md");
-  assert.match(history, /historical findings at the October-1 source baseline/);
-  assert.match(history, /not current\s+wiring guidance/);
-  assert.match(history, /Local source walkthrough completed; staging walkthrough blocked/);
-  assert.match(history, /successful source tests do not fill this gate/);
-});
-
-test("staging tabletop record stays a dry run with explicit open gaps", () => {
-  const record = read("docs/incident-tabletop-2026-10-06.md");
-  assert.match(record, /no outage was injected/);
-  assert.match(record, /It is not cutover acceptance/);
-  assert.match(record, /## Gaps found/);
-  assert.match(record, /Image provenance for this head is unproven/);
-  assert.ok(runbook.includes("(incident-tabletop-2026-10-06.md)"), "runbook must link the staging record");
-  assert.doesNotMatch(record, /(?:token|secret)\s*[:=]\s*[A-Za-z0-9_-]{16,}/i);
-});
 
 test("ownership runbook examples use only the covered staging control client", () => {
   const commands = shellCommands(runbook).filter((line) => line.startsWith("node "));

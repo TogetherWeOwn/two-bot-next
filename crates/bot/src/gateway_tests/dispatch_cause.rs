@@ -4,9 +4,9 @@
 //! SQLSTATE, and schema-gap drains must skip like retention instead of
 //! holding the cursor.
 //!
-//! Contract under test (postmortem `docs/production-incident-2026-10-15-postmortem.md`
-//! open gap): the worker synthesizes `InvalidArgument` for drain failures,
-//! discarding the real database error, so `gateway_failed` carries
+//! Contract under test (2026-10-15 production crash-loop): the worker
+//! synthesizes `InvalidArgument` for drain failures, discarding the real
+//! database error, so `gateway_failed` carries
 //! `error_code=none` and a missing-table drain crash-loops like 2026-10-15.
 //! The implementation must:
 //!

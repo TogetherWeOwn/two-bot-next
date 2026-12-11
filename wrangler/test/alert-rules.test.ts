@@ -242,7 +242,7 @@ test("send admission blocked needs three consecutive windows with new refusals",
 });
 
 test("voice failures fire on the lifecycle-drill failure exposition, silent on healthy", () => {
-  // Synthetic exposition mirroring docs/voice-lifecycle-alert-drill.md Q4:
+  // Synthetic failure exposition:
   // 42 successful creates, then injected create/discord x7,
   // move/persistence x4 and dead-letter create x3.
   const failing = [
