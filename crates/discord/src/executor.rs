@@ -1657,6 +1657,8 @@ impl ActionExecutor {
     pub(crate) fn stamp_paced_lane(&self, last: &mut tokio::time::Instant, _kick_lane: bool) {
         let at = tokio::time::Instant::now();
         *last = at;
+        // Emit only committed admission, synchronously under the lane lock.
+        // Reservation and refused late authorization are not admission.
         #[cfg(test)]
         if let Some(probe) = &self.inner.pacing_probe {
             let _ = probe.send(PacingAdmission {
@@ -4068,6 +4070,11 @@ impl ActionExecutor {
                     > = serde_json::from_slice(&res.body).map_err(|_| {
                         DiscordError::Unavailable("invalid command registry receipt".to_owned())
                     });
+                    // A 200 is definite: Discord stored the full replacement.
+                    // Release durable admission before validating the receipt
+                    // so an unreadable or short body cannot poison the next
+                    // boot's bootstrap (alive restart held the lane and failed
+                    // with custom_commands_init_failed).
                     res.complete().await;
                     let published = parsed?;
                     if published.len() != commands.len() {
