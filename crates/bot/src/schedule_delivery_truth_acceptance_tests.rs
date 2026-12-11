@@ -42,7 +42,6 @@ struct Case {
     view: View,
 }
 
-// Literal expectations, independent of any production state-classifier.
 const CASES: &[Case] = &[
     Case {
         name: "ready",
@@ -100,7 +99,6 @@ const CASES: &[Case] = &[
         fence: Some(true),
         view: View::Fenced,
     },
-    // The existing store treats a restored NULL fence conservatively.
     Case {
         name: "null-fence",
         enabled: true,
@@ -134,7 +132,6 @@ async fn seed(pool: &PgPool, id: &str, case: &Case, channel: &str, at: &str) {
     .bind(at)
     .bind(case.enabled)
     .bind(case.claimed.then_some(CLAIM))
-    // Deliberately stale: a claim is evidence of a lease, not a live worker.
     .bind(case.claimed.then_some("2020-01-01T00:00:00.000Z"))
     .bind((case.claimed || case.fence != Some(false)).then_some(NONCE))
     .bind(case.fence)
@@ -255,7 +252,6 @@ fn assert_facts(content: &str, id: &str, case: &Case) {
                 !lower.contains("delivery may be delayed"),
                 "lease horizon is not the ordinary due/delivery hint: {row}"
             );
-            // A horizon may be displayed, but it must be explicitly called a lease.
             if row.contains("<t:") {
                 assert!(
                     lower.contains("lease"),
@@ -328,8 +324,6 @@ fn assert_facts(content: &str, id: &str, case: &Case) {
     }
 }
 
-// Kept visible to the two legacy receipt controls. Their old exact 'Cancelled'
-// string is superseded, not their prefix, deletion, audit or validation oracles.
 pub(super) fn assert_removed_receipt(text: &str, id: &str) {
     let lower = text.to_lowercase();
     assert!(
@@ -512,8 +506,6 @@ async fn admitted_remove(result: SendResult) -> Race {
     } else {
         204
     };
-    // Separate command and send endpoints: the POST response is held, but the
-    // slash receipt can complete. The real ticker owns all claims/fences/audits.
     let (sender, gate) =
         GatedRest::start_gated(vec![response], ScriptedResponse::status(cleanup)).await;
     let rest = executor_at(sender.origin());
@@ -543,7 +535,6 @@ async fn admitted_remove(result: SendResult) -> Race {
         .expect("bounded tick")
         .expect("ticker task")
         .expect("tick");
-    // A later tick cannot recreate/retry the removed definition.
     crate::scheduled_jobs::tick(db.pool(), &executor_at(sender.origin()), GUILD_S, || {
         T0 + 120_000
     })
@@ -613,7 +604,6 @@ async fn read_failure(pattern: &str, page: i64) {
     for n in 0..27 {
         seed(db.pool(), &format!("cap-{n:02}"), &CASES[0], CHANNEL_S, AT).await;
     }
-    // Fail a specific real store read, not the executor or a fake list result.
     sqlx::query("CREATE FUNCTION fail_delivery_truth_read(pat text) RETURNS boolean AS $$ BEGIN IF current_query() LIKE pat THEN RAISE EXCEPTION 'induced-private-store-error'; END IF; RETURN TRUE; END; $$ LANGUAGE plpgsql VOLATILE")
         .execute(db.pool()).await.expect("install read fault");
     sqlx::query("ALTER TABLE scheduled_messages RENAME TO schedule_truth_base")

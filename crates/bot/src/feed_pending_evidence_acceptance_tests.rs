@@ -94,7 +94,6 @@ async fn scoped_refusal(operation: &str, count: usize) {
         let post = seed_pending(db.pool(), &relay, index).await;
         secrets.extend([post.item_key, post.nonce, format!("pending-seed-{index}")]);
     }
-    // Fresh, expired and restored tokenless rows are all unresolved evidence.
     sqlx::query("UPDATE feed_deliveries SET claimed_at = now() - interval '120 seconds' WHERE feed_id = $1 AND item_key = 'item-1'")
         .bind(&relay.id).execute(db.pool()).await.unwrap();
     sqlx::query("UPDATE feed_deliveries SET claimed_at = NULL, claim_token = NULL WHERE feed_id = $1 AND item_key = 'item-2'")

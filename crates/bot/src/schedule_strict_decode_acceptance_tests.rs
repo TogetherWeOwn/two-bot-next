@@ -65,11 +65,6 @@
 
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Locked refusal literals: name the offending option + a copyable corrected
-// invocation. Exact match (see module docs for the shape each keeps).
-// ---------------------------------------------------------------------------
-
 const INVALID_BODY: &str = "Invalid body option. Use /schedule body:<text> in-minutes:<minutes>.";
 const DUPLICATE_BODY: &str =
     "Duplicate body option. Use /schedule body:<text> in-minutes:<minutes>.";
@@ -204,22 +199,6 @@ fn valid_in_minutes() -> CommandDataOption {
     option("in-minutes", CommandOptionValue::Integer(30))
 }
 
-// ---------------------------------------------------------------------------
-// `/schedule`: wrong types and duplicates refuse before any store read.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// `/schedule-remove`: wrong types and duplicates refuse before any store read.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// `/schedule-list`: wrong types and duplicates refuse before any store read.
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Persistent-state proofs (disposable agent-testdb only).
-// ---------------------------------------------------------------------------
-
 /// RED on current `main`: every create decode failure leaves the persistent
 /// schedule, command and audit state byte-identical and answers exactly one
 /// private response. A valid one-shot control then proves the fixture was
@@ -323,8 +302,6 @@ async fn schedule_create_decode_failures_leave_store_untouched() {
         "decode failures change no schedule, command or audit row"
     );
 
-    // Valid control: the same router still creates a one-shot with today's
-    // exact confirmation shape, row and audit.
     runtime
         .on_interaction(&slash(
             "schedule",
@@ -403,7 +380,6 @@ async fn schedule_remove_decode_failures_leave_store_untouched() {
             ],
             DUPLICATE_ID,
         ),
-        // GREEN pins: missing and empty ids keep the empty-guard text.
         (Vec::new(), MISSING_ID_TEXT),
         (
             vec![option("id", CommandOptionValue::String(String::new()))],
@@ -427,8 +403,6 @@ async fn schedule_remove_decode_failures_leave_store_untouched() {
         "decode failures delete no row and audit nothing"
     );
 
-    // Valid control: the uniquely-resolving prefix still deletes exactly one
-    // row through the same router.
     runtime
         .on_interaction(&slash(
             "schedule-remove",

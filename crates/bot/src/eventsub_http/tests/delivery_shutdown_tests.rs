@@ -264,8 +264,6 @@ async fn ambiguous_send_keeps_claim_fenced_and_retry_dedupes() {
     let sender = GateSender::scripted(vec![Err(LiveSendError::Ambiguous)]);
     let app = gated_app(Arc::clone(&ledger), Arc::clone(&sender));
 
-    // The post may have landed: the answer is retryable but the started
-    // claim stays fenced — it is never released and never re-sent here.
     sender.release.add_permits(1);
     let (status, code) =
         status_and_code(post_stream(app.clone(), 400, "synthetic-ambiguous-1").await).await;
@@ -283,7 +281,6 @@ async fn ambiguous_send_keeps_claim_fenced_and_retry_dedupes() {
     assert_eq!(post_count("succeeded"), succeeded_before);
     assert_eq!(post_count("failed"), failed_before + 1);
 
-    // The retry sees the fenced claim as a duplicate and sends nothing.
     let retry = post_stream(app, 400, "synthetic-ambiguous-2").await;
     assert_eq!(retry.status(), StatusCode::OK);
     assert_eq!(

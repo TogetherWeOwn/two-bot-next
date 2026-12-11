@@ -12,7 +12,6 @@
 //! the guild's scheduled events in Discord and confirm the event is (or is
 //! not) there; the evidence you assert here is what replay serves forever.
 
-// Operator command intentionally emits its dry-run/execute report to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::internal_action_store::{
@@ -118,8 +117,6 @@ fn parse(args: &[String]) -> Result<Args, ()> {
         }
     }
     let guild = guild.filter(|id| is_snowflake(id)).ok_or(())?;
-    // The row cap belongs to listings only: silently ignoring it on a
-    // resolution would mislead the operator about what ran.
     if !matches!(mode, Some("--list")) && limit.is_some() {
         return Err(());
     }
@@ -165,8 +162,6 @@ fn parse(args: &[String]) -> Result<Args, ()> {
         }
         _ => return Err(()),
     };
-    // Listing and no-effect resolutions take no identifiers beyond the intent;
-    // effect resolutions always carry both sides of the mapping.
     if matches!(mode, Some("--list"))
         && (intent.is_some() || event_key.is_some() || event_id.is_some())
     {
@@ -196,8 +191,6 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         eprintln!("reconcile-event: TWO_DATABASE_URL is required");
         return 1;
     };
-    // Shared parser refuses unknown query keys before driver diagnostics can
-    // disclose secrets. Never print connection/SQL errors or identifiers.
     let db = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(db) => db,
         Err(_) => {
@@ -326,8 +319,6 @@ async fn run(store: &InternalActionStore, guild: &str, command: &Command, execut
                 }
                 let shown = rows.len() as i64;
                 for row in rows {
-                    // Event keys stay hashed in the database, so the listing
-                    // names only the exact intent id the operator resolves.
                     // codeql[rust/cleartext-logging]: FP - intent ids, action
                     // words and UTC timestamps are non-secret operator
                     // references to stdout; hashes, keys and tokens never
@@ -336,9 +327,6 @@ async fn run(store: &InternalActionStore, guild: &str, command: &Command, execut
                     // tool purpose.
                     println!("{}\t{}\t{}", row.intent_id, row.action, row.created_at_utc);
                 }
-                // The store pages before counting, so a listing that ends
-                // exactly at the cap prints no receipt; only a capped one
-                // names its total and the way to see the rest.
                 if let Some(receipt) = truncation_receipt(shown, total) {
                     println!("{receipt}");
                 }
@@ -356,10 +344,6 @@ async fn run(store: &InternalActionStore, guild: &str, command: &Command, execut
                 return 0;
             }
             let (response, evidence, mapping) = resolution_of(mode);
-            // A no-effect closes the row's own verb: the listing names only
-            // fenced unknown intents, and `resolve_event_intent` re-checks
-            // the row under lock before writing, so a row that moved on is
-            // still refused below.
             let looked_up;
             let unknown_action = if matches!(mode, ResolveMode::NoEffect) {
                 match store.list_unknown_event_intents(guild).await {
@@ -493,9 +477,6 @@ mod tests {
             event_id: "333333333333333333".to_owned(),
         };
         assert_eq!(expected_action(&cancelled, None), Some("event.cancel"));
-        // A proven no-effect closes the row's own verb, so a cancel intent
-        // clears without recording a cancellation that never happened; an
-        // intent with no fenced row stays refused.
         assert_eq!(
             expected_action(&ResolveMode::NoEffect, Some("event.cancel")),
             Some("event.cancel")

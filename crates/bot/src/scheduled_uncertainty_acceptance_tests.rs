@@ -193,9 +193,6 @@ impl RecordingDiscord {
     }
 }
 
-// A tiny HTTP boundary, not a scheduler model. No request headers (including
-// Authorization) are retained. Every POST physically creates another remote
-// message; a matching nonce never conceals a duplicate from these tests.
 async fn serve(
     mut stream: TcpStream,
     state: Arc<Mutex<DiscordState>>,
@@ -339,8 +336,6 @@ async fn serve(
         tokio::time::sleep(Duration::from_secs(6)).await;
     }
     if lost {
-        // Acceptance already happened. Closing a deliberately incomplete 2xx
-        // response produces transport loss without a real network/service call.
         let _ = stream
             .write_all(
                 b"HTTP/1.1 200 OK\r\ncontent-length: 100\r\nconnection: close\r\n\r\n{\"id\":",
@@ -467,7 +462,6 @@ async fn observe(
             .await
             .expect("restore retry storage");
     }
-    // Both the executor (its process-local guard/cache) and DB pool are new.
     drop(rest);
     let restarted = db
         .independent_pool()

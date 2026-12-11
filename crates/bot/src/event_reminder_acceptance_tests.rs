@@ -56,8 +56,6 @@ const TOKEN: &str = "synthetic-reminder-test-token";
 /// before it stays silent. A 14-min or 16-min implementation fails below.
 const EXPECTED_REMINDER_LEAD_MS: u64 = 15 * 60 * 1000;
 
-// Snowflake-shaped fixture ids (19 digits): the reminder path may reuse the
-// RSVP snowflake validation, so fixtures stay realistic.
 const E1: &str = "1546451670500642999";
 const E2: &str = "1546451670500643001";
 const E3: &str = "1546451670500643002";
@@ -246,7 +244,6 @@ async fn due_event_reminds_going_and_interested_once() {
     let Some(db) = fixture().await else {
         return;
     };
-    // Window opens exactly at T0.
     seed_events(
         db.pool(),
         GUILD,
@@ -273,7 +270,6 @@ async fn due_event_reminds_going_and_interested_once() {
     assert_mentions(content, &[U_GOING, U_INTERESTED], &[U_DECLINED, U_STRANGER]);
     assert_render_safe(&posts[0]);
     assert_no_dm_routes(&mock.requests(), &[C1]);
-    // Still inside the window: no second reminder.
     bounded_tick(db.pool(), &rest, GUILD, T0 + 60_000).await;
     let total = channel_posts(&mock.requests(), C1).len();
     mock.shutdown().await;
@@ -349,7 +345,6 @@ async fn restart_mid_window_still_exactly_once() {
         1,
         "first tick reminds"
     );
-    // Both the executor (its process-local guard/cache) and DB pool are new.
     let restarted = db
         .independent_pool()
         .await
@@ -477,8 +472,6 @@ async fn event_name_mass_mention_is_neutralized() {
     db.close().await.expect("verified fixture teardown");
     assert_eq!(posts.len(), 1, "the reminder still posts");
     let content = content_of(&posts[0]);
-    // The benign name fragments prove the name is included, not dropped to
-    // dodge neutralization; the mass-mention forms must not reach the wire.
     assert!(
         content.contains("Launch") && content.contains("party"),
         "reminder names the event: {content}"

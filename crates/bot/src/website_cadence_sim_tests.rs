@@ -82,8 +82,6 @@ fn events_phase_never_overlaps_counter_or_rank_lane_windows() {
 
 #[test]
 fn legacy_independent_phases_overlap_at_every_tenth_minute() {
-    // Events drawn onto the counter's own start: the 10-minute GET collides on
-    // every one of its 29 deadlines, the failure shape seen in production.
     let sim = simulate(legacy_schedules(0, 0));
     assert!(
         sim.0 >= 28,

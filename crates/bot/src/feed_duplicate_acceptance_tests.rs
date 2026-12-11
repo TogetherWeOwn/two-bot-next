@@ -203,8 +203,6 @@ fn no_creation_audit(rows: &[Audit]) {
     );
 }
 
-// Catches INSERT-error-as-outage, upsert/resume/reset, leaked source/capability,
-// and auditing a non-creation as feed.create. Both ledger states are seeded.
 async fn duplicate_command(enabled: bool, source: &str) {
     let db = fixture().await;
     let mut relay = feed("original-relay");
@@ -256,8 +254,6 @@ async fn youtube_channel_id_and_canonical_feed_url_find_the_same_saved_relay() {
     }
 }
 
-// The test observation must come from the typed store outcome, not from a
-// runtime query or from the newly attempted (never persisted) ID/state.
 #[tokio::test]
 async fn store_duplicate_reports_saved_id_and_state_instead_of_attempt_identity() {
     let db = fixture().await;
@@ -386,7 +382,6 @@ async fn unrelated_unique_violation_is_still_a_bounded_rejected_storage_failure(
     attempted.id = "unrelated-attempt".into();
     attempted.source = "https://example.org/different.xml".into();
     let direct = store::add_feed(db.pool(), &attempted).await;
-    // Runtime attempts also collide with the unrelated index, not the tuple.
     let mut interaction = add("rss", &attempted.source, CHANNEL);
     interaction
         .member

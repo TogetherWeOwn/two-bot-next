@@ -436,8 +436,6 @@ async fn flush(
         }
         batch.clear();
     } else if health.pending() {
-        // Prove the write path with an empty committed batch, so a quiet
-        // guild is active at startup. A failed probe loses nothing: retry.
         if let Ok(Ok(_)) = tokio::time::timeout(WRITE_TIMEOUT, insert(pool, guild, &[])).await {
             health.committed();
         }
@@ -454,8 +452,6 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
     sqlx::query("SET LOCAL statement_timeout = '3s'")
         .execute(&mut *tx)
         .await?;
-    // Attendance takes settings before the member lock. Match that order
-    // before taking the table lock that can block a member's opt-out.
     two_bot_cutover::privacy::lock_analytics_settings(&mut tx, guild).await?;
     sqlx::query("LOCK TABLE event_store IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
@@ -664,7 +660,6 @@ mod tests {
     async fn failed_flush_and_aborted_writer_invalidate_capture() {
         let logs = tracing_capture::Capture::default();
         let _logs = tracing::subscriber::set_default(logs.subscriber());
-        // Nothing listens on port 1, so the insert fails without a database.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(Duration::from_secs(1))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
@@ -678,7 +673,6 @@ mod tests {
         assert!(!capture.health().healthy());
         assert!(invalidation(&logs, MEMBER).contains(r#"reason="write_failed""#));
 
-        // A failed startup probe loses nothing: still pending, nothing logged.
         let logs = tracing_capture::Capture::default();
         let _logs = tracing::subscriber::set_default(logs.subscriber());
         let health = CaptureHealth::new("voice_presence");
@@ -686,7 +680,6 @@ mod tests {
         assert!(health.pending());
         assert!(!logs.text().contains("invalidated"));
 
-        // A drained writer ends quietly, but is no longer active.
         let (close, drained) = watch::channel(false);
         let (capture, worker) = Capture::start(GUILD, pool.clone(), drained);
         capture.health().committed();
@@ -695,7 +688,6 @@ mod tests {
         assert!(!capture.health().healthy());
         assert!(!logs.text().contains("invalidated"));
 
-        // An aborted writer is a loss.
         let (_close, drained) = watch::channel(false);
         let (capture, worker) = Capture::start(GUILD, pool, drained);
         capture.health().committed();
@@ -799,8 +791,6 @@ mod tests {
                 .expect("pre-opt-out rows"),
             None
         );
-        // A fresh writer stays inactive until a batch commits, even when
-        // every row is a duplicate.
         let health = CaptureHealth::new("voice_presence");
         assert!(!health.healthy());
         flush(db.pool(), &guild, &mut rows, &AtomicU64::new(0), &health).await;
@@ -812,7 +802,6 @@ mod tests {
             .expect("disable presence");
         let (close, drained) = watch::channel(false);
         let (capture, worker) = Capture::start(GUILD, db.pool().clone(), drained);
-        // A quiet writer activates from its empty startup commit alone.
         tokio::time::timeout(Duration::from_secs(10), async {
             while !capture.health().healthy() {
                 tokio::time::sleep(Duration::from_millis(10)).await;

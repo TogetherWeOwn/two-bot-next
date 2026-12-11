@@ -11,7 +11,6 @@ const GRACE_US: i64 = 15 * 60 * 1_000_000;
 const THRESHOLD_MINUTES: u8 = 10;
 const MAX_INPUT_SESSIONS: usize = 4_096;
 const MAX_INPUT_NAME_BYTES: usize = 1024 * 1024;
-// Reserve 512 bytes of the 64 KiB relay limit for the reply envelope.
 const MAX_RESULT_BYTES: usize = 64 * 1024 - 512;
 
 /// A trusted mapping and the same scope on each explicitly tagged observation.
@@ -111,8 +110,6 @@ pub fn project_attendance(
         return Err(AttendanceRefusal::OverBudget);
     }
 
-    // Retain only tagged human rows that intersect this window's grace.
-    // A zero-length row can still prove a join, but never earns credit.
     let mut observations: Vec<_> = sessions
         .iter()
         .enumerate()
@@ -128,8 +125,6 @@ pub fn project_attendance(
     observations.sort_unstable_by_key(|&(index, row)| (row.member_id, index));
     let (members, peak_concurrent) = project_members(&observations, open_us, close_us);
 
-    // Reuse the buffer. Sorting stamps then input positions makes equal
-    // timestamps keep the last input observation, as in the donor.
     observations.retain(|(_, row)| !row.channel_name.is_empty());
     observations
         .sort_unstable_by_key(|&(index, row)| (row.channel_id, row.name_observed_ns, index));
@@ -201,7 +196,6 @@ fn project_members(
             }
         })
         .collect();
-    // End events sort before starts at the same instant.
     sweep.sort_unstable();
     let mut peak = 0;
     let mut running = 0;
@@ -212,8 +206,6 @@ fn project_members(
     (members, peak)
 }
 
-// A failed move-close can leave overlapping rows. Union per member, with
-// separate unions for duration and non-AFK peak eligibility.
 fn union_intervals(mut intervals: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
     intervals.sort_unstable();
     let mut merged: Vec<(i64, i64)> = Vec::new();

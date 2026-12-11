@@ -33,9 +33,6 @@ async fn count_attempts(pool: &PgPool, guild: &str) -> i64 {
     .expect("count retained attempts")
 }
 
-// Each edit is made on an independent pool after fetching the original snapshot.
-// No source-string checks: the actual store must reject the stale candidate and
-// leave neither an attempt nor a result fact behind.
 #[tokio::test]
 async fn changed_event_or_eligible_set_is_rejected_at_direct_dispatch() {
     let Some(db) = fixture().await else { return };
@@ -78,8 +75,6 @@ async fn changed_event_or_eligible_set_is_rejected_at_direct_dispatch() {
             audits(&writer, GUILD, E1).await.is_empty(),
             "rejection must leave no audit: {label}"
         );
-        // Fixture RSVP reset, not deletion of retained replay evidence (none was
-        // admitted). The event mirror is restored by the next seed call.
         sqlx::query("DELETE FROM event_rsvps WHERE guild_id = $1 AND event_id = $2")
             .bind(GUILD)
             .bind(E1)
@@ -87,8 +82,6 @@ async fn changed_event_or_eligible_set_is_rejected_at_direct_dispatch() {
             .await
             .expect("reset fixture RSVPs");
     }
-    // Positive control proves the rejection loop wasn't a permanently false
-    // stub or an empty/deleted fixture. Going -> Interested preserves eligibility.
     seed_one(db.pool()).await;
     let selected = candidate(db.pool(), GUILD).await;
     rsvp(&writer, GUILD, E1, U1, RsvpStatus::Interested).await;
@@ -178,10 +171,6 @@ async fn wait_for_advisory_waiters(pool: &PgPool, wanted: i64) {
     .expect("both reservations reached the contested admission boundary");
 }
 
-// An INSERT trigger pauses the first reservation after its capacity predicate
-// was evaluated, BEFORE it commits. A second event must wait on guild admission
-// (not merely an event-specific lock). Removing serialization admits both from
-// the same 9,999-row snapshot and makes the exact count assertion fail.
 #[tokio::test]
 async fn distinct_events_competing_for_final_guild_slot_are_serialized() {
     let Some(db) = fixture().await else { return };
@@ -228,7 +217,6 @@ async fn distinct_events_competing_for_final_guild_slot_are_serialized() {
         9999,
         "neither held reservation committed"
     );
-    // Another guild must proceed while BOTH first-guild workers are blocked.
     seed_events(db.pool(), OTHER_GUILD, &[event(E3, "Independent")]).await;
     rsvp(db.pool(), OTHER_GUILD, E3, U3, RsvpStatus::Going).await;
     let independent = candidate(db.pool(), OTHER_GUILD).await;

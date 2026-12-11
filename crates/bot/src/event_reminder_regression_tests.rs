@@ -317,8 +317,6 @@ fn assert_outcome(rows: &[Audit], guild: &str, id: &str, outcome: &str, reason: 
     assert_eq!(result.at_ms, T0 as i64);
 }
 
-// Holding the actual HTTP response after receipt exposes the pre-wire crash
-// window. A post-send/in-memory-only fence cannot satisfy the independent read.
 #[tokio::test]
 async fn committed_attempt_is_visible_before_response_and_abort_restart_never_resends() {
     let Some(db) = fixture().await else { return };
@@ -357,8 +355,6 @@ async fn committed_attempt_is_visible_before_response_and_abort_restart_never_re
         .independent_pool()
         .await
         .expect("fresh pool after worker death");
-    // Response is STILL held. Neither the old receipt nor executor memory can
-    // supply the replay exclusion observed by this fresh worker.
     successful_tick(&restarted, &executor(&mock), GUILD, T0 + 1).await;
     assert_eq!(
         posts(&mock).len(),
@@ -470,8 +466,6 @@ async fn local_admission_refusal_has_zero_wire_posts_but_durable_attempt_and_res
         .independent_pool()
         .await
         .expect("independent restart pool");
-    // The replacement executor has a HEALTHY guard, so silence proves the
-    // durable fence, not the continued presence of the original local refusal.
     successful_tick(&peer, &executor(&mock), GUILD, T0 + 45_000).await;
     assert!(mock.requests().is_empty());
     assert_eq!(audits(&peer, GUILD, E1).await, before);
@@ -480,7 +474,6 @@ async fn local_admission_refusal_has_zero_wire_posts_but_durable_attempt_and_res
     db.close().await.expect("verified teardown");
 }
 
-// Reject first()/last()-only rendering and duplicated/missing attendee mentions.
 #[tokio::test]
 async fn complete_eligible_list_is_posted_once_with_separate_immutable_audit() {
     let Some(db) = fixture().await else { return };
@@ -508,15 +501,11 @@ async fn complete_eligible_list_is_posted_once_with_separate_immutable_audit() {
     db.close().await.expect("verified teardown");
 }
 
-// 78 nineteen-digit mentions plus spaces = 1,793 UTF-16 units. The literal
-// framing contributes 30; a 177-unit name reaches exactly 2,000. The astral
-// character contributes TWO units, exposing byte/scalar-count substitutions.
 fn boundary_name(extra: usize) -> String {
     format!("{}🚀", "a".repeat(175 + extra))
 }
 
 async fn seed_attendees(pool: &PgPool, id: &str, count: i64) -> Vec<String> {
-    // Direct fixture insertion deliberately covers rows beyond RSVP admission.
     sqlx::query(
         "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
          SELECT $1, $2, (1546451670500650000::bigint + n)::text, 'going', $3::text::timestamptz
@@ -590,8 +579,6 @@ async fn two_thousand_and_one_utf16_units_never_posts_a_partial_attendee_list() 
 #[tokio::test]
 async fn huge_astral_name_with_mass_mention_fallback_stays_bounded_and_safe() {
     let Some(db) = fixture().await else { return };
-    // Astral + hostile mention first so any head truncation must preserve the
-    // scalar and neutralize the ping; the tail forces the fallback path.
     let name = format!("🚀@everyone {}", "n".repeat(3000));
     seed_events(
         db.pool(),
@@ -641,8 +628,6 @@ async fn huge_astral_name_with_mass_mention_fallback_stays_bounded_and_safe() {
     db.close().await.expect("verified teardown");
 }
 
-// The fallback is one attempt: held response, aborted worker and restart must
-// never authorize a second fallback POST or fabricate a result row.
 #[tokio::test]
 async fn fallback_attempt_survives_abort_restart_without_resend() {
     let Some(db) = fixture().await else { return };
@@ -709,7 +694,6 @@ async fn assert_invalid_source_fails_closed(id: &str, channel: Option<&str>, use
         &[event_in_channel(id, "Invalid source", channel)],
     )
     .await;
-    // Direct fixture insert: invalid ids bypass RSVP admission by construction.
     sqlx::query(
         "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
          VALUES ($1, $2, $3, 'going', $4::text::timestamptz)",
@@ -830,8 +814,6 @@ async fn selection_failure_is_returned_as_database_error_without_wire_or_audit()
             .len(),
         1
     );
-    // Disposable fixture only: make the event SELECT unavailable while keeping
-    // the ordinary scheduled-message scan intact, so its error cannot mask this.
     sqlx::query("ALTER TABLE scheduled_events RENAME TO unavailable_events")
         .execute(db.pool())
         .await

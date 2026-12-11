@@ -423,9 +423,6 @@ async fn completed_pause_fences_fresh_claims_and_stale_polled_snapshot_fetches()
     )
     .await
     .unwrap();
-    // Release a baseline's wrongly admitted claim so the stale-fetch observation
-    // is not masked by a synthetic pending row. The final snapshot still proves
-    // the correct path never left evidence behind.
     if claim.is_some() {
         assert!(
             store::release_unposted(&reopened, GUILD, &post, "after-completed-pause")
@@ -581,8 +578,6 @@ async fn assert_audits(pool: &PgPool, expected: &[(&str, &str, &str)]) {
     );
 }
 
-// A loose find_map accepts duplicated or mixed-typed ids and mutates these
-// targets. No pending row on either target can mask that bug with a recovery refusal.
 async fn strict_id_refusal(name: &str, options: Value) {
     let db = fixture().await;
     for id in ["strict-primary", "strict-secondary"] {
@@ -600,7 +595,6 @@ async fn strict_id_refusal(name: &str, options: Value) {
     let pending = feed("strict-unrelated-pending");
     store::add_feed(db.pool(), &pending).await.unwrap();
     seed_pending(db.pool(), &pending, 1).await;
-    // Preserve nonempty audit evidence too, rather than checking only an empty log.
     command(db.pool(), "feed-resume", &pending.id).await;
     let before = snapshot(db.pool(), true).await;
     let audits = audit_snapshot(db.pool()).await;
@@ -671,8 +665,6 @@ async fn unknown_options_do_not_hide_a_valid_lifecycle_id() {
     db.close().await.unwrap();
 }
 
-// Restored data may be paused with pending evidence even though new pauses
-// refuse enabled+pending. Repeating pause must report the persisted state.
 async fn restored_paused_pending(expired: bool, tokenless: bool) {
     let db = fixture().await;
     let relay = feed("restored-paused-pending");
@@ -719,8 +711,6 @@ async fn restored_paused_pending(expired: bool, tokenless: bool) {
         "resumed pending recovery is enabled-discoverable"
     );
     assert_eq!(listed[0].id, relay.id);
-    // Read eligibility after the existing lease window without rewriting a lease
-    // or settling anything: current, expired and tokenless evidence must survive.
     let pending = store::pending_deliveries(&peer, &listed[0], now_millis_for_test() + 120_000, 20)
         .await
         .unwrap();
@@ -787,8 +777,6 @@ async fn controlled_store_failure_is_rejected_and_audited_for_each_lifecycle_com
     let relay = feed("audit-store-failure");
     store::add_feed(db.pool(), &relay).await.unwrap();
     let before = snapshot(db.pool(), true).await;
-    // Fixture-local, reversible SQL failure. The independent audit relation stays
-    // available; no credentials, network fault or production dependency is used.
     sqlx::query("ALTER TABLE feed_relays RENAME TO fixture_unavailable_feed_relays")
         .execute(db.pool())
         .await

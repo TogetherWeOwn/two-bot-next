@@ -123,7 +123,6 @@ mod tests {
     }
 
     fn lazy_pool() -> sqlx::PgPool {
-        // Never connects: pool construction performs no I/O.
         sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy("postgres://agent_test@agent-testdb/agent_test")
@@ -133,10 +132,6 @@ mod tests {
     #[tokio::test]
     async fn build_delivery_deps_refuses_an_identity_without_announcements() {
         crate::gateway::ensure_crypto_provider();
-        // Every refused identity (the live pair, cleared for self_roles only,
-        // plus unknown/mismatched/missing identities) must refuse startup
-        // with the catalogued class before any key derivation, so an enabled
-        // delivery can never post go-lives under an uncleared identity.
         for (label, activation) in crate::activation::fixtures::refused() {
             let permitted = activation.go_live_delivery_permitted();
             assert!(!permitted, "{label} must not permit go-live delivery");

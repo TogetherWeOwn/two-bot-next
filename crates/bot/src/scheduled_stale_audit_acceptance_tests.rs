@@ -133,10 +133,6 @@ async fn refuse_run_recording(pool: &PgPool) {
     .expect("install completion-refusing trigger");
 }
 
-// RED on current main: recording the posted run fails, the orphan delete
-// lands, but the claim is lost in between (definition replaced during
-// the delete), so the re-queue retains nothing and the unrecorded
-// outcome is never audited.
 #[tokio::test]
 async fn unrecorded_post_with_lost_claim_audits_the_unrecorded_outcome() {
     let Some(fixture) = fixture().await else {
@@ -145,8 +141,6 @@ async fn unrecorded_post_with_lost_claim_audits_the_unrecorded_outcome() {
     let pool = fixture.pool().clone();
     seed(&pool, "unrecorded-stale", T0 - 1_000).await;
     refuse_run_recording(&pool).await;
-    // The gate holds the orphan DELETE (the last scripted response): the
-    // window between the failed recording and the re-queue attempt.
     let (mock, gate) = MockRest::start_gated(
         vec![posted(), ScriptedResponse::status(204)],
         ScriptedResponse::status(500),
@@ -161,7 +155,6 @@ async fn unrecorded_post_with_lost_claim_audits_the_unrecorded_outcome() {
     tokio::time::timeout(Duration::from_secs(10), gate.wait_for_request())
         .await
         .expect("the orphan delete follows the failed recording");
-    // The claim is lost before the re-queue: replacing clears it.
     seed(&pool, "unrecorded-stale", T0 + 600_000).await;
     gate.release();
     let outcome = ticker.await.unwrap();

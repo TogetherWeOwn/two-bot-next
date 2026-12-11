@@ -198,10 +198,6 @@ async fn refuse_retry_update(pool: &PgPool) {
     .expect("install retry-refusing trigger");
 }
 
-// RED on current main: Discord accepted the post, recording the run
-// fails, the orphan delete lands, and then the retry update fails too —
-// the early database return skips the one audit row that records a
-// message Discord accepted.
 #[tokio::test]
 async fn unrecorded_post_cleaned_orphan_and_failed_retry_audits_persistence_failure() {
     let Some(fixture) = fixture().await else {

@@ -408,13 +408,6 @@ pub async fn reconcile_all_with_metrics<T: HelixTransport>(
         metrics.eventsub_reconcile_error("reconcile_action_failed");
     }
     if run.interrupted || stopped(shutdown) {
-        // The plan is finished or cut short, but shutdown takes priority
-        // over the verification listing: report what ran, claim no status.
-        // An action that already failed still fails the pass, exactly as in
-        // the uninterrupted path below, so shutdown never masks a failure.
-        // Mutations already made still count in actions; the interrupted pass
-        // itself stays log-only unless it failed, in which case it records
-        // the same failed/unhealthy samples as the uninterrupted failure.
         record_actions(metrics, &run.outcomes);
         let completed = run.outcomes.len() + run.failed;
         log_interrupted(completed, plan.len() - completed);
@@ -857,8 +850,6 @@ mod tests {
 
     #[test]
     fn snapshot_secret_returns_the_live_value_after_a_swap() {
-        // The pass clones whatever the receiver holds right now: a rotation
-        // that landed between passes signs the next creates.
         let current = std::sync::RwLock::new(test_secret());
         let rotated = WebhookSecret::new("synthetic-webhook-secret-02".to_owned())
             .expect("fixture secret must parse");
@@ -874,7 +865,6 @@ mod tests {
         let current = std::sync::RwLock::new(test_secret());
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = current.write().expect("snapshot lock must be writable");
-            // Match the test-only panic injection used by the shutdown tests.
             std::panic::panic_any("poison the snapshot lock");
         }));
         let error = snapshot_secret(&current).expect_err("poisoned snapshot must refuse");
@@ -1144,8 +1134,6 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_latched_before_a_pass_skips_every_helix_call() {
-        // The script holds no answers, so any Helix call would panic inside
-        // the transport; zero logged requests is the positive proof.
         let log = CallLog::default();
         let transport = ScriptTransport::new(Vec::new(), log.clone());
         let mut client = HelixClient::new(transport, creds()).with_clock(|| 0);
@@ -1313,14 +1301,8 @@ mod tests {
     async fn join_swallows_a_panicked_task_and_accepts_no_task() {
         join(None, Duration::from_secs(1)).await;
         let task = tokio::spawn(async {
-            // panic_any (not the panic macro) so the semgrep
-            // rust-panic-in-prod gate, which flags added panic lines even in
-            // inline tests, stays silent while still producing a panicked
-            // JoinError for join to swallow.
             std::panic::panic_any("synthetic reconcile task panic");
         });
-        // Returning at all is the assertion: the JoinError is logged inside
-        // join, never propagated to the shutdown path.
         join(Some(task), Duration::from_secs(60)).await;
     }
 }

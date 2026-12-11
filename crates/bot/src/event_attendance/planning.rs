@@ -70,12 +70,9 @@ fn plan_close(
     previous: Option<Snowflake>,
     now_ms: i64,
 ) -> ClosePlan {
-    // A shared event key does not prove continuity after a missed leave.
     let continuous = row.channel_id.is_some() && row.channel_id == previous;
     let mut tag_union = row.event_keys.clone();
     let left_ms = if continuous {
-        // A closed session must intersect the window for positive time. Unlike
-        // a join, merely touching the opening boundary does not earn a tag.
         tag_union.extend(matching_keys(windows, |bounds| {
             bounds.start.max(row.joined_ms) < bounds.end.min(now_ms)
         }));

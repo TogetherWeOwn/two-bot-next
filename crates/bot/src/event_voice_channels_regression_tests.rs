@@ -148,8 +148,6 @@ async fn production_claim_orders_insert_before_any_discord_call() {
     let Some(db) = ev_db().await else { return };
     let pool = db.pool();
     let at = ev_instance(2);
-    // The production claim wraps the same INSERT .. ON CONFLICT DO NOTHING
-    // the acceptance pins: first call wins, second loses, no Discord double.
     assert!(ev_claim(pool, "ev-pc", at, "tick-a").await);
     assert!(!ev_claim(pool, "ev-pc", at, "tick-b").await);
     assert_eq!(ev_row(pool, "ev-pc").await.1.as_deref(), Some("tick-a"));
@@ -188,14 +186,11 @@ async fn stale_reconcile_binds_found_and_clears_missing() {
     );
     assert_eq!(ev_row(pool, "ev-rs-a").await.2.as_deref(), Some("7801"));
     assert_eq!(ev_row(pool, "ev-rs-b").await.1, None);
-    // The cleared row survives for the next tick; the fresh row is untouched.
     assert_eq!(ev_row(pool, "ev-rs-b").await.0, "creating");
     assert_eq!(
         ev_row(pool, "ev-rs-fresh").await.1.as_deref(),
         Some("tick-new")
     );
-    // The cleared row is claimable again: the next tick re-leases it and
-    // owns the retry create.
     assert!(
         ev_claim(pool, "ev-rs-b", at, "tick-next").await,
         "a cleared claim must be re-leasable by the next tick"
@@ -215,8 +210,6 @@ async fn stale_reconcile_binds_only_the_stale_instance() {
     let at_b = ev_instance(3);
     assert!(ev_claim(pool, "ev-rs-i", at, "tick-old").await);
     ev_backdate(pool, "ev-rs-i", 6).await;
-    // Same event, sibling instance, fresh lease: must stay unbound even
-    // though the probe answers for the shared event id.
     sqlx::query(
         "INSERT INTO event_voice_channels (event_id, instance_starts_at, starts_at, ends_at, \
          status, owner_tick_lease, voice_channel_id, created_at, updated_at) \
@@ -378,8 +371,6 @@ async fn worker_transition_opens_and_closes_spans() {
     .await
     .expect("open count reads");
     assert_eq!(open, 1);
-    // Same-channel frames are filtered before the call, but the helper is
-    // idempotent anyway: no duplicate span.
     record_transition(&store, GUILD, 3201, Some(7841), Some(7841)).await;
     let total: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_voice_presence WHERE event_id = 'ev-wt' AND user_id = '3201'",
@@ -448,8 +439,6 @@ async fn orphaned_instance_is_claimable_and_rebinds_a_replacement() {
         .await
         .expect("orphan runs");
 
-    // The retry tick re-leases the orphaned row and owns the replacement
-    // create; the dead channel id stays until the rebind lands.
     assert!(
         ev_claim(pool, "ev-ro-r", at, "tick-retry").await,
         "an orphaned instance must be claimable for its retry"
@@ -494,9 +483,6 @@ async fn revive_write_failure_skips_the_row_not_the_pass() {
     .await
     .expect("revive-fail trigger seeds");
 
-    // Row one 404s, then the retry GET finds it alive again, but the revive
-    // write fails: the row is skipped (still counted orphaned) and row two
-    // is still probed.
     let mut probe = ScriptProbe::new();
     probe
         .channels
@@ -543,8 +529,6 @@ async fn failed_leave_is_closed_by_the_guild_repair() {
     .execute(pool)
     .await
     .expect("leave-fail trigger seeds");
-    // The leave write fails (saturated pool, timeout): the helper still
-    // returns normally and the span stays open.
     record_transition(&store, GUILD, 3212, Some(7901), None).await;
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_voice_presence \
@@ -559,8 +543,6 @@ async fn failed_leave_is_closed_by_the_guild_repair() {
         .await
         .expect("trigger drops");
 
-    // The member never returns: the repair closes the span against the
-    // empty snapshot instead of merging their absence into a later span.
     repair_guild_presence(&store, GUILD, &[]).await;
     let closed: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_voice_presence \
@@ -610,8 +592,6 @@ async fn failed_join_is_reopened_by_the_guild_repair() {
         .await
         .expect("trigger drops");
 
-    // The member is still sitting in the channel: the repair re-opens the
-    // span, exactly once.
     repair_guild_presence(&store, GUILD, &[(3213, 7902)]).await;
     let open: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM event_voice_presence \

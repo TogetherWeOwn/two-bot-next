@@ -34,8 +34,6 @@ const RECOVERY_LIMIT: u32 = 20;
 const HISTORY_LIMIT: u8 = 100;
 const RELAY_TIMEOUT: Duration = Duration::from_secs(30);
 const RECOVERY_BUDGET: Duration = Duration::from_secs(12);
-// Reserve the executor's five-second read deadline plus a scheduling margin.
-// Do not routinely cancel reads mid-wire and hold send admission while fetching.
 const RECOVERY_READ_RESERVE: Duration = Duration::from_secs(6);
 const PASS_BUDGET: Duration = Duration::from_secs(100);
 const JOB_TIMEOUT: Duration = Duration::from_secs(120);
@@ -91,17 +89,10 @@ impl FeedPoller {
         for feed in feeds {
             let now = tokio::time::Instant::now();
             let relay_deadline = now + self.relay_timeout;
-            // Reserve a full slot, rather than repeatedly giving the same
-            // boundary relay a residual budget too short to make progress.
             if relay_deadline > deadline {
                 return Err(ErrorClass::Timeout);
             }
-            // Advance BEFORE polling: an aborted or timed-out relay must not
-            // put the next pass back at the head of the same slow prefix.
             self.advance(&feed);
-            // No spawned work: expiration drops the entire inline relay before
-            // another starts. Claims survive cancellation for nonce recovery.
-            // https://docs.rs/tokio/1.53.1/tokio/time/fn.timeout_at.html#cancellation
             match tokio::time::timeout_at(relay_deadline, poll_relay(pool, rest, &feed, fetch))
                 .await
             {
@@ -109,7 +100,6 @@ impl FeedPoller {
                 Ok(Err(class)) => error = Some(class),
                 Err(_) => {
                     error = Some(ErrorClass::Timeout);
-                    // Do not add unbounded DB cleanup/audit after the deadline.
                     tracing::warn!(job = NAME, feed_id = %feed.id, "feed poll deadline exceeded");
                 }
             }
@@ -155,8 +145,6 @@ fn parse_fetched(
     }
     let parsed = parse_xml_feed_report(&fetched.body, feed.kind).map_err(|_| ErrorClass::Feed)?;
     if parsed.unsafe_urls_filtered > 0 {
-        // Not an audit row: the entries stay in the feed, so a row per pass
-        // would repeat. One line per pass lets an operator find a silent relay.
         tracing::warn!(job = NAME, feed_id = %feed.id, filtered = parsed.unsafe_urls_filtered,
             "feed items skipped: item URL has mass-mention text or masked-link syntax");
     }
@@ -190,8 +178,6 @@ pub(crate) fn scheduled_job(seconds: u64, action: JobAction) -> Result<Job, Erro
             let action = action.clone();
             let schedule = schedule.clone();
             let now = origin.elapsed().as_millis().min(i64::MAX as u128) as i64;
-            // Acquire when polled, not at factory creation: an unpolled future
-            // cannot strand the schedule in its running state.
             Box::pin(async move {
                 if !schedule.lock().expect("feed schedule").begin(now) {
                     return Ok(());
@@ -296,8 +282,6 @@ pub(crate) fn scheduled_job_dynamic(
     action: JobAction,
     interval: Arc<dyn Fn() -> u64 + Send + Sync>,
 ) -> Result<Job, ErrorClass> {
-    // Validate the boot value even when a live value is already published:
-    // a misconfigured boot interval must refuse registration like before.
     FeedPollSchedule::new(seconds).map_err(|_| ErrorClass::Configuration)?;
     let initial = interval();
     let schedule = Arc::new(Mutex::new(
@@ -494,10 +478,6 @@ async fn poll_relay(
     feed: &FeedRelay,
     fetch: &dyn FeedFetch,
 ) -> Result<(), ErrorClass> {
-    // A paused or removed relay stays silent even when this pass polled a
-    // stale enabled snapshot: re-read live lifecycle state before any fetch,
-    // recovery, high-water or audit write. Claim admission revalidates too,
-    // so a fetch admitted before a racing pause still cannot post after it.
     let live: Option<bool> =
         sqlx::query_scalar("SELECT enabled FROM feed_relays WHERE guild_id = $1 AND id = $2")
             .bind(&feed.guild_id)
@@ -514,8 +494,6 @@ async fn poll_relay(
         deadline: tokio::time::Instant::now() + RECOVERY_BUDGET,
         reads: 0,
     };
-    // Leave at least eighteen seconds for fresh polling even when unresolved
-    // history or recovery DB work is slow. Cancellation retains all claims.
     if tokio::time::timeout_at(
         recovery.deadline,
         recover_pending(pool, rest, feed, &mut stats, &mut recovery, &mut error),
@@ -595,7 +573,6 @@ async fn recover_pending(
     recovery: &mut RecoveryBudget,
     error: &mut Option<ErrorClass>,
 ) {
-    // This path runs even if HTTP fails or the item has aged out of XML.
     match store::pending_deliveries(pool, feed, now_millis_for_test(), RECOVERY_LIMIT).await {
         Ok(pending) => {
             for post in pending {
@@ -619,9 +596,6 @@ async fn deliver(
     recovery: &mut RecoveryBudget,
     error: &mut Option<ErrorClass>,
 ) {
-    // Observe recovery before renewing its lease. A budget-refused identity-only
-    // read must not rotate an unsearched row forever behind its neighbours.
-    // Reads are non-mutating; the later claim still arbitrates completion.
     let reconciled = if post.content.is_empty() {
         let reads = recovery.reads;
         let result = reconcile(rest, post, recovery).await;
@@ -643,8 +617,6 @@ async fn deliver(
         None
     };
     let token = new_id();
-    // Empty content denotes a ledger-only recovery placeholder, never an XML
-    // send. Only the bounded pending queue may take over an expired claim.
     let acquired = if post.content.is_empty() {
         store::claim_delivery(pool, &feed.guild_id, post, &token, now_millis_for_test()).await
     } else {
@@ -660,8 +632,6 @@ async fn deliver(
         }
     };
     if claim == DeliveryClaim::Fresh && post.content.is_empty() {
-        // A queued recovery row was removed concurrently. Its placeholder must
-        // never become a fresh POST; this acquisition is known never sent.
         if store::release_unposted(pool, &feed.guild_id, post, &token)
             .await
             .is_err()
@@ -689,8 +659,6 @@ async fn deliver(
             }
         },
         DeliveryAction::Send => {
-            // Count attempts, not just successes: failures cannot exceed the
-            // legacy per-feed POST budget either.
             stats.attempted += 1;
             debug_assert!(stats.attempted <= MAX_FEED_POSTS_PER_POLL);
             match rest
@@ -698,10 +666,6 @@ async fn deliver(
                 .await
             {
                 Ok(id) if valid_id(&id) => id,
-                // Only a pre-wire guard refusal proves nothing reached the
-                // transport. A wire rejection (even a definitive-looking
-                // 403) stays pending: the stable per-item nonce has only a
-                // short dedupe window, so a later repost is not safe.
                 Err(DiscordError::Guard(_)) => {
                     stats.failed += 1;
                     *error = Some(ErrorClass::Rest);
@@ -738,8 +702,6 @@ async fn deliver(
                 stats.delivered += 1;
             }
         }
-        // A successful POST followed by a DB error or lost fence is not a
-        // failed send. Keep the ledger claim, never release or repost it.
         _ => recovery_required(pool, feed, stats, "completion_unconfirmed", error).await,
     }
 }

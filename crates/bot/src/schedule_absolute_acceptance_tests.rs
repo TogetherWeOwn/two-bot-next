@@ -53,8 +53,6 @@ fn fixture_now() -> u64 {
 }
 
 fn future() -> u64 {
-    // Midnight two days ahead, plus a fractional second. The negative offset
-    // crosses the calendar date, catching wall-clock-only normalization.
     (fixture_now() / 86_400_000 + 2) * 86_400_000 + 123
 }
 

@@ -123,8 +123,6 @@ async fn seed_refusal_fixture(db: &TestDb) {
 /// invocation, stays bounded and mention-safe. Returns false instead of
 /// panicking so the shape demo can assert both legs.
 fn is_strict_refusal(content: &str, option: &str, command: &str) -> bool {
-    // The option name matches case-insensitively ("Debounce" and "debounce"
-    // both name the option); the corrected invocation names the command.
     let lowered = content.to_lowercase();
     !content.is_empty()
         && lowered.contains(option)
@@ -179,10 +177,6 @@ fn sticky(options: Vec<super::CommandDataOption>) -> super::Interaction {
     slash("sticky", Some(CHANNEL), options)
 }
 
-// ---------------------------------------------------------------------------
-// RED: `/feed-add` strict decode refusals
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_wrong_typed_kind_refuses_before_any_read_or_write() {
@@ -212,10 +206,6 @@ async fn feed_add_wrong_typed_kind_refuses_before_any_read_or_write() {
     db.close().await;
 }
 
-// ---------------------------------------------------------------------------
-// RED: `/feed-remove` strict decode refusals
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_duplicated_id_retains_relay_and_writes_no_audit() {
@@ -242,10 +232,6 @@ async fn feed_remove_duplicated_id_retains_relay_and_writes_no_audit() {
     db.close().await;
 }
 
-// ---------------------------------------------------------------------------
-// RED: `/sticky` strict decode refusals
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_wrong_typed_body_refuses_without_audit() {
@@ -271,10 +257,6 @@ async fn sticky_wrong_typed_body_refuses_without_audit() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// ---------------------------------------------------------------------------
-// Controls: valid invocations and value-invalid refusals stay byte-identical
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
@@ -404,8 +386,6 @@ async fn feed_list_wrong_typed_page_refusal_is_unchanged() {
         ))
         .await;
 
-    // The established strict-`page` refusal this work extends: exact text,
-    // no audit, one private response.
     assert_eq!(
         single_private_reply(&mock),
         "Invalid page. Use /feed-list page:<number> with a whole number from 1."
@@ -414,9 +394,3 @@ async fn feed_list_wrong_typed_page_refusal_is_unchanged() {
     mock.shutdown().await;
     db.close().await;
 }
-
-// ---------------------------------------------------------------------------
-// Shape demo (always runs): the refusal predicate accepts the intended
-// correction shape and rejects today's generic texts, so the RED legs above
-// fail on behavior and the GREEN contract is satisfiable.
-// ---------------------------------------------------------------------------
