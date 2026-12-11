@@ -14,7 +14,6 @@ fuzz_target!(|data: &[u8]| {
     let Ok(Value::Object(snapshot)) = serde_json::from_slice::<Value>(data) else {
         return;
     };
-    // Mirror the restore CLI's object/version gate; no apply API is called.
     if snapshot.get("version").and_then(Value::as_u64) != Some(1) {
         return;
     }
@@ -28,8 +27,6 @@ fuzz_target!(|data: &[u8]| {
         SealState::Sealed
     );
 
-    // A fixed in-memory current guild drives references/diff decoding. Match
-    // only the identity, not the uploaded roles/channels or its integrity seal.
     let mut current = serde_json::json!({
         "version": 1, "guildId": "guild", "guild": {},
         "roles": [], "channels": [], "emojis": []

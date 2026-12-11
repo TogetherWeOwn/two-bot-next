@@ -31,14 +31,10 @@ const SCHEDULE_IDS: [&str; 6] = [
 ];
 
 fuzz_target!(|data: &[u8]| {
-    // Slash options arrive as UTF-8 text. Invalid UTF-8 is discarded,
-    // matching the other `&str` harnesses.
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
 
-    // Empty/overlong base cases, independent of the fuzzer input: the
-    // #694 bounds refuse before any resolution, parsing or store access.
     assert!(parse_role_spec("").is_err());
     assert!(matches!(
         resolve_scheduled_id(SCHEDULE_IDS.iter().copied(), ""),
@@ -49,10 +45,6 @@ fuzz_target!(|data: &[u8]| {
         resolve_scheduled_id(SCHEDULE_IDS.iter().copied(), &overlong_prefix),
         IdResolution::Missing
     ));
-    // Pin the overlong guard against a matching inventory id: without the
-    // guard these would resolve Unique. Also pins the UTF-16 measure: the
-    // emoji id is only 65 chars but 130 UTF-16 units, so a `.chars()` count
-    // would wrongly accept it.
     assert!(matches!(
         resolve_scheduled_id(SCHEDULE_IDS.iter().copied(), LONG_HEX_PREFIX_129),
         IdResolution::Missing
@@ -61,8 +53,6 @@ fuzz_target!(|data: &[u8]| {
         resolve_scheduled_id(SCHEDULE_IDS.iter().copied(), LONG_EMOJI_ID),
         IdResolution::Missing
     ));
-    // Boundary pin: 128 UTF-16 units is allowed, so the 64-emoji prefix of
-    // the long emoji id still resolves Unique.
     assert!(matches!(
         resolve_scheduled_id(SCHEDULE_IDS.iter().copied(), BOUNDARY_EMOJI_PREFIX),
         IdResolution::Unique(id) if id == LONG_EMOJI_ID
@@ -74,14 +64,9 @@ fuzz_target!(|data: &[u8]| {
         Some("")
     );
 
-    // `/lfg roles` spec: refusal before parsing, bounded `BadKey` echo, and
-    // no panic or hang on hostile shapes (mentions, links, markdown, NUL,
-    // multi-thousand-char keys).
     let spec_too_long =
         raw.encode_utf16().take(MAX_ROLE_SPEC_CHARS + 1).count() > MAX_ROLE_SPEC_CHARS;
     match parse_role_spec(raw) {
-        // Refusal-before-resolution pin: `TooLong` if and only if the raw
-        // spec exceeds the published UTF-16 bound.
         Err(RoleSpecError::TooLong) => assert!(
             spec_too_long,
             "only an overlong spec refuses before parsing"
@@ -97,8 +82,6 @@ fuzz_target!(|data: &[u8]| {
         Ok(_) => assert!(!spec_too_long),
     }
 
-    // `/command name` audit rows: every `target_key` carries at most the
-    // 32-char command-name bound, exactly the char-prefix of the input.
     let expected_key: String = raw.chars().take(MAX_COMMAND_NAME_CHARS).collect();
     let put = AuditRecord::put("guild", "actor", raw, raw.len() % 2 == 0);
     assert_eq!(put.target_key.as_deref(), Some(expected_key.as_str()));
@@ -115,11 +98,6 @@ fuzz_target!(|data: &[u8]| {
     let run = AuditRecord::run("guild", "actor", raw, raw.len() % 2 == 0, None);
     assert_eq!(run.target_key.as_deref(), Some(expected_key.as_str()));
 
-    // `/schedule-remove` (and `/lfg-close`) id prefixes: empty and overlong
-    // prefixes refuse before resolution, and every other outcome agrees with
-    // an independent exact-or-prefix-match oracle over the same inventory.
-    // No database, Discord client, network or secret is touched here; only
-    // these pure functions run.
     let prefix_refused = raw.is_empty()
         || raw.encode_utf16().take(MAX_RESOURCE_ID_CHARS + 1).count() > MAX_RESOURCE_ID_CHARS;
     let oracle: Vec<&str> = SCHEDULE_IDS

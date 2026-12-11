@@ -60,7 +60,6 @@ fn assert_refusal_text(refusal: &NameRefusal) {
 }
 
 fn base_pins() {
-    // Empty/overlong base cases, independent of the fuzzer input.
     let context = RoomContext {
         room_number: 3,
         owner_name: "Ava".to_owned(),
@@ -110,9 +109,6 @@ fn base_pins() {
 
 fn drive(input: &str, data: &[u8]) {
     let flag = data.first().copied().unwrap_or(0);
-    // Member-controlled render facts: bounded prefixes of the fuzzer input so
-    // tokens such as `@@owner@@` and `@@game_name@@` pull hostile text into
-    // the render, exercising the filter-after-render check.
     let owner: String = input.chars().take(CONTEXT_CHARS).collect();
     let game: String = input.chars().rev().take(CONTEXT_CHARS).collect();
     let context = RoomContext {
@@ -153,8 +149,6 @@ fn drive(input: &str, data: &[u8]) {
         channel_id: "500".to_owned(),
         user_id: "300".to_owned(),
     };
-    // The fuzz-derived others make the "unique names" Taken refusal reachable
-    // whenever the render folds onto the owner/game text.
     let others = vec![owner, game, "Lounge".to_owned()];
     let render = RenderFacts {
         context: &context,
@@ -168,8 +162,6 @@ fn drive(input: &str, data: &[u8]) {
         other_voice_names: &others,
     };
 
-    // The literal check must never panic; the Taken refusal below re-checks it
-    // on the trimmed text the decision actually uses.
     let _ = is_literal_name(input);
     match decide_custom_name(input, &render, &checks) {
         Ok(custom) => {
@@ -208,8 +200,6 @@ fn drive(input: &str, data: &[u8]) {
     match decide_template_name(input, &render, &checks) {
         Ok(name) => assert_decided_name(&name),
         Err(refusal) => {
-            // Restores never compare for uniqueness; every filter refusal maps
-            // to `TemplateBlocked`.
             assert_eq!(
                 refusal,
                 NameRefusal::TemplateBlocked,
@@ -221,8 +211,6 @@ fn drive(input: &str, data: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Names arrive as UTF-8 text. Invalid UTF-8 is discarded, matching the
-    // other `&str` harnesses.
     let Ok(input) = std::str::from_utf8(data) else {
         return;
     };

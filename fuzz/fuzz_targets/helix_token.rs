@@ -42,7 +42,6 @@ fn expected_valid(body: &Value) -> bool {
             let secs = n.as_u64().unwrap_or(u64::MAX);
             (1..=MAX_TOKEN_EXPIRES_IN_SECS).contains(&secs)
         }
-        // Missing, string/float/bool/null/array/object: no coercion.
         _ => false,
     };
     if !expiry_ok {

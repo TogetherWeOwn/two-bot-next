@@ -7,8 +7,6 @@ fuzz_target!(|data: &[u8]| {
     let Ok(text) = std::str::from_utf8(data) else {
         return;
     };
-    // The current bot has trigger validators, not a prefix-message dispatcher.
-    // Independent byte grammar also checks Unicode and length boundaries.
     let valid_name = |bytes: &[u8]| {
         (1..=32).contains(&bytes.len())
             && bytes

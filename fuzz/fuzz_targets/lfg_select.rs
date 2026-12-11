@@ -138,9 +138,6 @@ fn check_accepted_spec(spec: &str, roles: &[LfgRoleSpec], post_id: &str) {
         );
     }
 
-    // Canonical form is a fixed point: a label left untrimmed, a key left
-    // unnormalized or a slot that does not survive decimal rendering would
-    // re-parse to something else (or refuse).
     let canonical = roles
         .iter()
         .map(|role| format!("{}:{}:{}", role.key, role.label, role.slots))
@@ -152,9 +149,6 @@ fn check_accepted_spec(spec: &str, roles: &[LfgRoleSpec], post_id: &str) {
         "canonical rendering re-parses to the same roles"
     );
 
-    // Select menu consistency: bounded post ids preserve every minted role
-    // key; invalid ids refuse even otherwise valid options. The leave entry
-    // cannot collide with a role, regardless of post-id validity.
     let custom_id = lfg_custom_id(post_id);
     let rows = spec_roles(post_id, roles);
     let options = lfg_select_options(LfgStatus::Open, &rows, &[]);
@@ -219,8 +213,6 @@ fn check_spec(spec: &str, post_id: &str) {
     let parsed = parse_role_spec(spec);
     assert_eq!(parsed, parse_role_spec(spec), "role spec is deterministic");
 
-    // Refusal before parsing: `TooLong` if and only if the raw spec exceeds
-    // the published UTF-16 bound; the count check is the next gate.
     assert_eq!(
         matches!(parsed, Err(RoleSpecError::TooLong)),
         too_long,
@@ -246,8 +238,6 @@ fn check_spec(spec: &str, post_id: &str) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Input-independent base cases. Any parser behavior change must update
-    // this target on its own card; silent drift fails the fuzzer instead.
     assert_eq!(LFG_SELECT_PREFIX, WIRE_PREFIX);
     assert_eq!(LFG_LEAVE_VALUE, WIRE_LEAVE);
     assert_eq!(lfg_custom_id("abc123"), "two:lfg:abc123");
@@ -264,7 +254,6 @@ fuzz_target!(|data: &[u8]| {
             post_id: "abc123".to_owned(),
         })
     );
-    // Empty/unknown role keys still reach the store for a valid post id.
     for role_key in ["", "unknown-role", " __leave__", "__leave__ "] {
         assert_eq!(
             parse_lfg_select("two:lfg:abc123", role_key),
@@ -275,7 +264,6 @@ fuzz_target!(|data: &[u8]| {
         );
     }
     assert_eq!(parse_lfg_select("two:lfg:", ""), None);
-    // A doubled prefix strips once; the leave value is exact-match only.
     assert_eq!(
         parse_lfg_select("two:lfg:two:lfg:x", " __leave__"),
         Some(LfgSelectAction::Signup {
@@ -283,8 +271,6 @@ fuzz_target!(|data: &[u8]| {
             role_key: " __leave__".to_owned(),
         })
     );
-    // Literal validity pins distinguish UTF-16 units from bytes/scalars and
-    // count only the suffix, without trimming or stripping a second prefix.
     for (post_id, valid) in [
         (String::new(), false),
         ("a".repeat(129), false),
@@ -333,7 +319,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let canonical = "tank:Tank:2,healer:Healer:2,dps:DPS:6";
     assert_eq!(parse_role_spec(canonical).map(|roles| roles.len()), Ok(3));
-    // Key and label are trimmed, the key is lowercased, slots may be radix.
     assert_eq!(
         parse_role_spec(" TANK : Tank \u{3000}: 0x2 "),
         Ok(vec![LfgRoleSpec {
@@ -364,8 +349,6 @@ fuzz_target!(|data: &[u8]| {
     );
     assert!(parse_role_spec("").is_err());
 
-    // Discord strings are UTF-8. Invalid UTF-8 is discarded, matching the
-    // other `&str` harnesses.
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
@@ -388,15 +371,9 @@ fuzz_target!(|data: &[u8]| {
     let post_id = field(POST_ID_IDX);
     let value = field(VALUE_IDX);
 
-    // No database, Discord client, network or secret is touched below; only
-    // these pure functions run.
-    //
-    // A well-formed custom id: the real builder over a fuzzed post id.
     let custom_id = lfg_custom_id(post_id);
     assert_eq!(custom_id.len(), WIRE_PREFIX.len() + post_id.len());
     check_select(&custom_id, value);
-    // The fuzzed post id and value reach the parser unbuilt as well, so
-    // forged, doubled and foreign prefixes stay reachable without the builder.
     check_select(field(CUSTOM_ID_IDX), value);
     check_select(post_id, field(CUSTOM_ID_IDX));
     check_select(&custom_id, WIRE_LEAVE);
