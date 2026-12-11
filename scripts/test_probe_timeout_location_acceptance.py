@@ -61,16 +61,11 @@ STAGING_READY = {
     "jobs": {},
 }
 
-# --timeout fixtures: every value here must refuse. "1e9" is over any sane
-# per-request cap; "NaN"/"Infinity" force numeric (math.isfinite) validation
-# rather than case-sensitive string matching.
 INVALID_TIMEOUTS = (
     "nan", "NaN", "inf", "-inf", "Infinity", "0", "0.0", "-0", "-1", "-0.5", "1e9",
 )
 VALID_TIMEOUTS = ("0.5", "1", "5", "20", "30")
 
-# Hostile Location values, assembled from fragments so no credential-shaped
-# literal is stored here.
 CRED_CORE = "Cred" + "NeverEcho" + "4L"
 CTL_CORE = "Ctl" + "NeverEcho" + "5M"
 FB_CORE = "Fallback" + "NeverEcho" + "6N"
@@ -127,8 +122,6 @@ class NoEchoAssertions:
     def assert_clean(self, fragments, texts, label):
         for fragment in fragments:
             for text in texts:
-                # Fixed message only: printing the fragment or the text here
-                # would itself leak the sentinel into the test log.
                 self.assertFalse(fragment in text, f"echoed Location fragment ({label})")
 
 class StagingProbeTimeoutTests(unittest.TestCase):
@@ -149,7 +142,6 @@ class CutoverProbeTimeoutTests(unittest.TestCase):
         fetch = cutover_healthy_double()
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-            # `=` form: see the staging-probe note on `-inf` vs argparse.
             code = cutover.main(["--base-url", "http://h/", f"--timeout={timeout_value}"],
                                 fetch_fn=fetch)
         return code, out.getvalue(), err.getvalue(), fetch
@@ -166,8 +158,6 @@ class LocationNoEchoTests(NoEchoAssertions, unittest.TestCase):
         self.assertEqual(result["verdict"], "PASS")
         self.assert_clean(LOCATION_FRAGMENTS, [json.dumps(result)], "request entry")
 
-        # Presence must stay observable: the same reply without a Location
-        # header records a distinguishable entry, still with no raw value.
         def plain(method, path):
             return staging_probe.Reply(200, {}, '{"status":"ok"}')
 
@@ -194,8 +184,6 @@ class LocationNoEchoTests(NoEchoAssertions, unittest.TestCase):
             return staging_probe.Reply(
                 302, {"location": FB_URL, "cache-control": "no-store"}, "")
         if method == "HEAD":
-            # The unknown slug (the only other HEAD target) redirects away
-            # from the configured fallback, which fails the check.
             return staging_probe.Reply(302, {"location": SLUG_URL}, "")
         return staging_probe.Reply(404, {"content-type": "text/plain"}, "not found\n")
 

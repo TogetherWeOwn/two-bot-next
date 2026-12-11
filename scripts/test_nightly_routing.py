@@ -20,9 +20,6 @@ class NightlyRoutingTests(unittest.TestCase):
         self.assertEqual(routed, names, "no guarded fixture runs with the incompatible bootstrap")
 
     def test_broad_sweep_never_regenerates_the_committed_reference_docs(self):
-        # The ignored regen test rewrites docs/commands.md and docs/configuration.md in
-        # the checkout; tests later in the same sweep would then compare against
-        # regenerated docs and hide drift. check.yml says it must never run in CI.
         source = (ROOT / "crates/core/tests/reference_docs.rs").read_text()
         self.assertRegex(source, r"#\[ignore[^\]]*\]\s*fn regenerate_reference_docs\(")
         workflow = WORKFLOW.read_text()
@@ -65,15 +62,11 @@ class NightlyRoutingTests(unittest.TestCase):
     def test_response_classification_fixture_does_not_shorten_default_deadline(self):
         source = (ROOT / "crates/discord/src/internal_actions/tests.rs").read_text()
         fixture = source.split("    fn executor(", 1)[1].split("\n    fn ", 1)[0]
-        # Frozen-clock contract (#151): the fixture executor pins the short
-        # 100ms deadline by default so timeout tests never use production timing.
         self.assertIn("executor.timeout = Duration::from_millis(100)", fixture)
         self.assertIn("executor.response_received =", fixture)
 
     def test_short_deadlines_remain_explicit_in_timeout_coverage(self):
         source = (ROOT / "crates/discord/src/internal_actions/tests.rs").read_text()
-        # Frozen-clock contract (#151): slowness is modeled with stall_* flags
-        # plus controlled advance(), not wall-clock delay/body_delay fields.
         self.assertNotIn("    fn deadline_executor(", source)
         self.assertNotIn("body_delay", source)
         for name in [
@@ -200,8 +193,6 @@ class NightlyRoutingTests(unittest.TestCase):
             "leveling_seasonal_leaderboard_acceptance",
             "leveling_seasonal_leaderboard_boundary_acceptance",
         )
-        # The instrumented ignored sweep is the one full run; a named rerun
-        # elsewhere would execute the same database suites twice.
         self.assertEqual(
             re.findall(r"--test[=\s]+leveling_(?:runtime|seasonal_leaderboard\w*)\b", workflow),
             [],

@@ -21,14 +21,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 EXAMPLE = "generate_command_reference"
 
-# Bounded-pool policy path shared with scripts/cargo_cache.py (DEFAULT_POOL).
-# Present only on the persistent controller; hosted CI runners are ephemeral
-# and never carry it.
 BOUNDED_POOL_POLICY = Path("/paperclip/.cache/two-bot-next-bounded/policy.json")
 
-# Lookup failures that mean "no policy here", as opposed to a broken lookup.
-# Only ENOENT: any other OSError (EACCES, ELOOP, ENOTDIR, ...) must fail
-# closed rather than silently fall back to plain cargo.
 _POLICY_ABSENT = (errno.ENOENT,)
 
 
@@ -76,7 +70,6 @@ def error(code, next_action, retryable=False):
 
 
 def build_executable(cargo, arguments, name, kind):
-    # Buffer Cargo diagnostics so the verdict comes first when the build ends.
     try:
         build = subprocess.run(cargo + arguments + ["--locked", "--message-format=json"],
                                cwd=ROOT, capture_output=True, text=True, check=False)
@@ -137,7 +130,6 @@ def main(argv=None):
     if status:
         return status
     try:
-        # Keep stdout to one final JSON report even when verification is selected.
         generated = subprocess.run([executable], cwd=ROOT, stdout=subprocess.PIPE,
                                    text=True, check=False)
         if generated.returncode:

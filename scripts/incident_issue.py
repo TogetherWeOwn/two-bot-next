@@ -36,8 +36,6 @@ LABEL = "incident"
 KEY = re.compile(r"[a-z0-9][a-z0-9:._-]{0,79}")
 MAX_RESPONSE_BYTES = 1 << 20
 PAGE_SIZE = 100
-# A bounded search: past this many open incident issues, fail closed rather
-# than miss the keyed one and open a duplicate.
 MAX_PAGES = 10
 MAX_TITLE = 200
 MAX_BODY = 6000
@@ -149,9 +147,6 @@ def open_incident(env, key, title, body):
     number = created.get("number") if isinstance(created, dict) else None
     if type(number) is not int or number <= 0:
         raise IncidentError("incident issue create returned no issue number")
-    # Two runs can both find no issue and both create one. Each re-reads
-    # after creating; whichever is not the lowest closes itself, so racers
-    # converge on one open issue without a workflow-level lock.
     first = find_open(env, key)
     if first is not None and first < number:
         _request("POST", f"/repos/{repo}/issues/{number}/comments", token,

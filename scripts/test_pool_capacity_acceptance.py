@@ -41,12 +41,12 @@ import cargo_cache as cache
 GIB = 1024 ** 3
 
 HOST_SLOTS = 2
-HOST_BUDGET = 6442450944  # 6 GiB
-HOST_FLOOR = 10737418240  # 10 GiB (min_available_bytes)
-HOST_HARD = 17179869184  # 16 GiB
-HOST_SIZE = 16729894912  # host loop fs size (~15.58 GiB)
-HOST_AVAIL = 10735038464  # host avail < floor (floor symptom)
-HOST_FLOOR_PLUS = HOST_FLOOR + HOST_SLOTS * HOST_BUDGET  # 22 GiB
+HOST_BUDGET = 6442450944
+HOST_FLOOR = 10737418240
+HOST_HARD = 17179869184
+HOST_SIZE = 16729894912
+HOST_AVAIL = 10735038464
+HOST_FLOOR_PLUS = HOST_FLOOR + HOST_SLOTS * HOST_BUDGET
 
 class FakeStatvfs:
     """Minimal statvfs double: exact byte sizes via frsize=1 by default."""

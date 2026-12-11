@@ -18,8 +18,6 @@ import unittest
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
-# Fake internal tracker IDs for the warning tests. Built from parts so this
-# public file carries no literal ID of its own.
 TOG = "TO" + "G"
 PAP = "PA" + "P"
 
@@ -34,8 +32,6 @@ def python_source(script):
 
 
 def inline_script(name, heredoc=True):
-    # TOG-11810: the pr-lint steps live in the folded supply-chain workflow;
-    # the exercised text must be the exact inline script CI runs.
     lines = (ROOT / ".github/workflows/supply-chain.yml").read_text().splitlines()
     start = lines.index(f"      - name: {name}")
     start = lines.index("        run: |", start) + 1
@@ -55,10 +51,6 @@ OVERFLOW_SENTENCE = "This release is too large to preview in the pull request bo
 PR_HEAD = "release-please--branches--main--components--two-bot-next"
 STORED_NOTES = f"## 0.2.0\n\n### Added\n\n* generated feature\n\n---\nFixes #12.\n"
 OVERFLOW_LINK = f"{OVERFLOW_SENTENCE} https://github.com/TogetherWeOwn/two-bot-next/blob/{PR_HEAD}--release-notes/release-notes.md"
-# A neutered working-tree gate: no attestation findings, always passes. The
-# check step must never import this copy: it always judges PRs with the
-# base-branch copy, so staging it proves which copy the step loads (a step
-# that imported the head copy would pass a T0 gate edit with no attestation).
 WEAKENED_HEAD_GATE = (
     "def attestation_findings(body, paths):\n"
     "    return []\n"
@@ -127,9 +119,7 @@ class PRLintTests(unittest.TestCase):
                 return stored_notes
             # Documented Contents JSON boundary
             # (docs.github.com/rest/repos/contents): object bodies above 1 MiB
-            # arrive as content "" / encoding "none". A JSON-path regression
-            # therefore resolves empty notes at that size and fails the
-            # description/card-reference gates loudly instead of passing.
+            # arrive as content "" / encoding "none".
             if len(stored_notes.encode()) > 1024 * 1024:
                 return "\n"
             return base64.b64encode(stored_notes.encode()).decode() + "\n"
@@ -149,8 +139,6 @@ class PRLintTests(unittest.TestCase):
                 expect_fetch = len(body_in.strip().splitlines()) == 1 and body_in.strip().startswith(OVERFLOW_SENTENCE)
                 self.assertEqual(gh.call_count, 1 if expect_fetch else 0)
             metadata = outputs(output.read_text())
-            # The body travels through a file, never outputs: read it back for
-            # assertions, and prove no emitted value carries the full text.
             body_path = metadata["body_file"]
             self.assertTrue(Path(body_path).is_file())
             metadata["body"] = Path(body_path).read_text(encoding="utf-8")
@@ -164,20 +152,13 @@ class PRLintTests(unittest.TestCase):
         metadata = dict(metadata)
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
             if "body" in metadata:
-                # CHECK reads the body from a file, never env: stage overrides
-                # through a file so the validation path stays identical to CI.
                 path = Path(tmp) / "body.md"
                 path.write_text(metadata.pop("body"), encoding="utf-8")
                 metadata["body_file"] = str(path)
             if "changed_files" in metadata:
-                # CHECK reads the changed-file list from a file, never env.
                 changed_path = Path(tmp) / "changed-files.txt"
                 changed_path.write_text(metadata.pop("changed_files"), encoding="utf-8")
                 metadata["changed_files_file"] = str(changed_path)
-            # Mirror CI: the check step imports the gate from the base-branch
-            # checkout (base-gate/), never the working tree. The base copy is
-            # a symlink to this repo; a head_gate fixture stages a weakened
-            # working-tree copy to prove the head copy is never imported.
             ws = Path(tmp) / "ws"
             ws.mkdir()
             if base_gate:
@@ -189,18 +170,11 @@ class PRLintTests(unittest.TestCase):
             else:
                 (ws / ".github").symlink_to(ROOT / ".github")
             env = {key.upper(): value for key, value in metadata.items()}
-            # Mirror the check step's env in supply-chain.yml: this repo is
-            # public, requires no card reference, and starts the new
-            # body/reference rules in warn mode. The workspace is the staged
-            # CI layout above, not the repo root.
             env.setdefault("REPO_PRIVATE", "false")
             env.setdefault("REQUIRE_CARD_REF", "false")
             env.setdefault("PR_STANDARDS_MODE", "warn")
             env["GITHUB_WORKSPACE"] = str(ws)
             if head_gate is not None:
-                # Drop the cached gate so this exec really imports through the
-                # staged layout: with the head copy weakened, only the base
-                # copy fails the gate, proving which copy the step loads.
                 sys.modules.pop("pr_standards", None)
             stdout = io.StringIO()
             with patch.dict(os.environ, env, clear=True), contextlib.redirect_stdout(stdout):
@@ -208,8 +182,6 @@ class PRLintTests(unittest.TestCase):
                     try:
                         exec(CHECK, {})
                     except SystemExit as result:
-                        # The script bridge exits 0 on success; a missing
-                        # exit also means success.
                         self.assertEqual(result.code, 0)
                 else:
                     with self.assertRaises(SystemExit) as result:
@@ -218,9 +190,6 @@ class PRLintTests(unittest.TestCase):
             return stdout.getvalue()
 
     def validate_subprocess(self, metadata, success=True):
-        # The reviewer's E2BIG regression: run the real validation step as a
-        # child process with the file-based env, proving a valid 182,061-char
-        # body starts the process and validates instead of failing execve.
         metadata = dict(metadata)
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
             body_text = metadata.pop("body", "")
@@ -231,8 +200,6 @@ class PRLintTests(unittest.TestCase):
             env.setdefault("REPO_PRIVATE", "false")
             env.setdefault("REQUIRE_CARD_REF", "false")
             env.setdefault("PR_STANDARDS_MODE", "warn")
-            # Mirror CI: the child imports the gate from the base-branch
-            # checkout, never the working tree.
             ws = Path(tmp) / "ws"
             ws.mkdir()
             (ws / "base-gate").symlink_to(ROOT)
@@ -294,7 +261,6 @@ class PRLintTests(unittest.TestCase):
         self.validate(metadata)
 
     def test_dispatch_overflow_without_card_ref_passes(self):
-        # A public repo needs no card reference: stored notes pass on their own.
         metadata = self.resolve({**PR, "body": OVERFLOW_LINK}, stored_notes="## 0.2.0\n\nNo card reference here at all, just release notes text.\n")
         self.assertNotIn("Internal ID", self.validate(metadata))
 
@@ -308,14 +274,11 @@ class PRLintTests(unittest.TestCase):
             self.resolve(bad, stored_notes=STORED_NOTES)
 
     def test_oversized_notes_validate_in_subprocess(self):
-        # The reviewer's E2BIG P2: a valid 182,061-char body must validate in
-        # a real child process, proving the file-based transport survives
-        # execve where a BODY env var would keep Python from starting.
         filler = "x" * (182061 - len(STORED_NOTES))
         big_notes = STORED_NOTES + filler
         self.assertEqual(len(big_notes), 182061)
-        # Prove the finding, not just the fix: the old BODY-env transport
-        # cannot even start a process at this size on this kernel.
+        # The old BODY-env transport cannot even start a process at this size
+        # on this kernel.
         with self.assertRaises(OSError):
             subprocess.run(["python3", "-c", "pass"],
                            env={"PATH": "/usr/bin:/bin", "BODY": big_notes},
@@ -325,12 +288,6 @@ class PRLintTests(unittest.TestCase):
         self.validate_subprocess(metadata)
 
     def test_dispatch_overflow_above_contents_json_limit_resolves_via_raw(self):
-        # Documented Contents JSON boundary
-        # (docs.github.com/rest/repos/contents): object bodies above 1 MiB
-        # arrive as content "" / encoding "none". A 1,215,083-byte fixture
-        # proves the resolver reads the raw representation on the dispatch
-        # path: full notes (with card footer) survive lint. Reverting to a
-        # --jq .content read resolves empty notes and fails this test.
         big_notes = STORED_NOTES + "x" * (1215083 - len(STORED_NOTES))
         self.assertGreater(len(big_notes.encode()), 1024 * 1024)
         metadata = self.resolve({**PR, "body": OVERFLOW_LINK}, stored_notes=big_notes)
@@ -338,8 +295,6 @@ class PRLintTests(unittest.TestCase):
         self.validate(metadata)
 
     def test_pr_event_overflow_above_contents_json_limit_resolves_via_raw(self):
-        # Same boundary on the pull_request event path: an edited/reopened
-        # overflow PR resolves full stored notes through the same raw read.
         big_notes = STORED_NOTES + "x" * (1215083 - len(STORED_NOTES))
         self.assertGreater(len(big_notes.encode()), 1024 * 1024)
         metadata = self.resolve(EVENT_NAME="pull_request", EVENT_BODY=OVERFLOW_LINK,
@@ -349,9 +304,6 @@ class PRLintTests(unittest.TestCase):
         self.validate(metadata)
 
     def test_pr_event_overflow_resolves_stored_notes(self):
-        # The reviewer's pull_request-event P2: an edited/reopened release PR
-        # carries the same overflow link; lint must resolve it (not fail the
-        # card-reference gate on the link) through the same branch gates.
         metadata = self.resolve(EVENT_NAME="pull_request", EVENT_BODY=OVERFLOW_LINK,
                                 EVENT_AUTHOR="github-actions[bot]", stored_notes=STORED_NOTES)
         self.assertEqual(metadata["body"], STORED_NOTES)
@@ -380,8 +332,6 @@ class PRLintTests(unittest.TestCase):
         self.validate({**self.resolve(), "title": "Ship release"}, success=False)
 
     def test_gate_edit_without_attestation_fails(self):
-        # End to end through the real check step: a PR that edits the gate
-        # with no attestation fails, judged by the base-branch copy.
         metadata = self.resolve(EVENT_NAME="pull_request", EVENT_HEAD_REF="fix/harden-gate",
                                 EVENT_AUTHOR="contributor")
         output = self.validate({**metadata, "changed_files": ".github/scripts/pr_standards.py\n"},
@@ -389,15 +339,11 @@ class PRLintTests(unittest.TestCase):
         self.assertIn("::error title=Attestation::", output)
 
     def test_missing_base_gate_fails_closed(self):
-        # Without the base-branch checkout the step must fail, never fall back
-        # to the PR's own copy.
         metadata = self.resolve()
         output = self.validate({**metadata}, success=False, base_gate=False)
         self.assertIn("Base-branch gate checkout is missing", output)
 
     def test_weakened_head_copy_is_ignored(self):
-        # The working-tree gate is neutered, but the step still fails a T0
-        # gate edit: it imports the base-branch copy, never the head copy.
         metadata = self.resolve(EVENT_NAME="pull_request", EVENT_HEAD_REF="fix/harden-gate",
                                 EVENT_AUTHOR="contributor")
         output = self.validate(
@@ -418,12 +364,10 @@ class PRLintTests(unittest.TestCase):
         self.validate({**self.resolve(), "body": "<!-- nothing here -->\n\n## Summary\n"}, success=False)
 
     def test_internal_id_in_title_fails_in_warn_mode(self):
-        # Tracker ids in public title/body always fail, even in warn mode.
         output = self.validate({**self.resolve(), "title": f"fix(auth): refuse expired sudo sessions ({TOG}-123)"}, success=False)
         self.assertIn(f"::error title=Internal reference::The PR title holds ticket id {TOG}-123", output)
 
     def test_internal_id_in_body_fails_in_warn_mode(self):
-        # Tracker ids in public title/body always fail, even in warn mode.
         body = f"Long description of what changed and why.\n\nRefs: {PAP}-42 and {TOG}-7, {TOG}-7.\n"
         output = self.validate({**self.resolve(), "body": body}, success=False)
         self.assertIn(f"::error title=Internal reference::The PR body holds ticket id {PAP}-42", output)
@@ -507,7 +451,6 @@ class ChangedFileInventoryTests(unittest.TestCase):
             if pr_base_revision is not None:
                 metadata["base"]["sha"] = git("rev-parse", pr_base_revision)
             overrides = dict(metadata_overrides or {})
-            # Retain real fixture SHAs when changing only a nested identity field.
             for key in ("head", "base"):
                 metadata[key].update(overrides.pop(key, {}))
             metadata.update(overrides)
@@ -518,8 +461,6 @@ class ChangedFileInventoryTests(unittest.TestCase):
                                            "main": {"ref": "refs/heads/main", "object":
                                                     {"type": "commit", "sha": current_main}},
                                            "pages": [entries[i:i + 100] for i in range(0, len(entries), 100)] or [[]]}))
-            # Only gh is stubbed. The actual inline step and (on dispatch) git
-            # run as child processes; no GitHub credentials or network are used.
             gh = root / "gh"
             gh.write_text("#!/usr/bin/python3\n" + textwrap.dedent('''\
                 import json, pathlib, sys
@@ -635,7 +576,6 @@ class ChangedFileInventoryTests(unittest.TestCase):
         self.assertEqual(set(paths), set(changes))
         self.assertRegex(emitted["base_sha"], r"^[0-9a-f]{40}$")
         self.assertFalse(any("/files?" in call[1] for call in calls))
-        # The complete diff still feeds the same base-branch T0 floor.
         metadata = PRLintTests().resolve(EVENT_NAME="pull_request", EVENT_HEAD_REF="fix/inventory",
                                          EVENT_AUTHOR="contributor")
         output = PRLintTests().validate({**metadata, "changed_files": "\n".join(paths)}, success=False)
@@ -647,7 +587,6 @@ class ChangedFileInventoryTests(unittest.TestCase):
             git_changes=[{"base.md": "base"}, {"main-only.md": "merged"}, {"head.md": "pr"}])
         self.assertEqual(paths, ["head.md"])
         self.assertIn(["api", "repos/TogetherWeOwn/two-bot-next/git/ref/heads/main"], calls)
-        # The gate must accept this captured main SHA, but reject later drift.
         script = inline_script("Verify base-branch gate snapshot", heredoc=False)
         env = {"GITHUB_WORKSPACE": "/fixture", "EXPECTED_BASE_SHA": emitted["base_sha"]}
         with patch.dict(os.environ, env, clear=True), patch(
