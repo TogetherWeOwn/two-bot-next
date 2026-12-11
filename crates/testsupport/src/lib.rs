@@ -97,8 +97,6 @@ fn guard_environment(mut is_set: impl FnMut(&str) -> bool) -> Result<()> {
     Ok(())
 }
 
-// Fixture pools keep a tight timeout; the admin connection only runs
-// CREATE/DROP DATABASE, which can legitimately exceed it on a loaded runner.
 const FIXTURE_STATEMENT_TIMEOUT: &str = "5000ms";
 const ADMIN_DDL_STATEMENT_TIMEOUT: &str = "120s";
 
@@ -115,12 +113,6 @@ fn connect_options(raw: &str, statement_timeout: &str) -> Result<PgConnectOption
         .options([("statement_timeout", statement_timeout)]))
 }
 
-// A seconds-long agent-testdb DNS blip failed every test in one binary with no
-// retry (run 39197217315 attempt 1: 7x bootstrap-connect "Temporary failure in
-// name resolution", 1x teardown EOF). Connect-level retry lives in
-// `retry_on_transient`/`with_bootstrap_retries`; the statement layer below
-// absorbs a blip that kills a CREATE/migrate connection instead of
-// failing the suite on the first lost packet.
 const SETUP_DDL_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 /// Run `op` until it succeeds or `delays` run out, sleeping one delay between
@@ -210,8 +202,6 @@ async fn run_create_with_retry(
     .await
 }
 
-// Fixture templates: one migrated database per migrator and role state. The
-// prefix differs from the guarded `two_bot_test_` bootstrap prefix.
 const TEMPLATE_PREFIX: &str = "two_bot_tpl_";
 
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -340,7 +330,6 @@ async fn ensure_template(
     // The lock lives with this session, so never return it to the pool.
     conn.close_on_drop();
     let key = i64::from_le_bytes(fingerprint.to_le_bytes());
-    // A stuck builder elsewhere sends this caller to the fallback path.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET lock_timeout = '{TEMPLATE_LOCK_TIMEOUT}'"
     )))
@@ -400,7 +389,6 @@ async fn build_template_locked(
                 .database(template)
                 .application_name(template),
         );
-    // No retries: the fallback path retries with the full backoff.
     let migrated = run_migrations_with_retry(&pool, migrations, &[])
         .await
         .context("migrate test database template");
@@ -445,10 +433,6 @@ async fn run_migrations_with_retry(
 static DATABASE_DDL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-// A DNS blip on the disposable Postgres service fails every fixture created
-// while it lasts (each connect fails fast, so a whole suite goes red in
-// seconds). Retry every fixture-setup connect on transport errors only, with
-// exponential backoff from this base; the sleeps below total ~7.5s.
 const BOOTSTRAP_CONNECT_ATTEMPTS: u32 = 5;
 const BOOTSTRAP_CONNECT_RETRY_BASE: Duration = Duration::from_millis(500);
 
@@ -623,12 +607,6 @@ impl Cleanup {
             pool.close().await;
         }
         pool.close().await;
-        // The name is generated internally, not supplied by a caller.
-        // Hosted runners occasionally lose the service hostname for seconds;
-        // the same blip that fails bootstrap connects can also kill an
-        // in-flight DROP with EOF. Retry only transient teardown failures;
-        // anything else fails fast with its original context. The DDL guard
-        // is per attempt inside drop_once, never held across backoff sleep.
         const ATTEMPTS: usize = 4;
         let result = with_teardown_retries(ATTEMPTS, || Self::drop_once(&admin, &name)).await;
         admin.close().await;
@@ -714,14 +692,7 @@ impl TestDatabase {
         max_connections: u32,
     ) -> Result<Self> {
         anyhow::ensure!(max_connections > 0, "test database needs a pool connection");
-        // Validate once and fail fast: guard/auth errors are deterministic and
-        // must never be retried.
         connect_options(raw, ADMIN_DDL_STATEMENT_TIMEOUT)?;
-        // Hosted runners occasionally lose the service hostname for seconds
-        // (run 39186954211: every internal_member_store fixture failed with
-        // EAI_AGAIN/EOF after all earlier store steps passed on the same
-        // host). Retry only transient bootstrap failures; anything else fails
-        // fast with its original context.
         const ATTEMPTS: usize = 4;
         with_bootstrap_retries(ATTEMPTS, || {
             Self::create_once(raw, migrations, max_connections)
@@ -751,7 +722,6 @@ impl TestDatabase {
             }
             Err(error) => Err(error),
         };
-        // Any template failure falls back to the old create-then-migrate path.
         if let Err(error) = cloned {
             eprintln!("test database template unavailable, migrating from scratch: {error:#}");
             if let Err(error) =
@@ -761,8 +731,6 @@ impl TestDatabase {
                 return Err(error).context("create disposable test database");
             }
         }
-        // Lazy construction cannot fail to connect before the cleanup owner
-        // exists, so migration/connection failures still drop the new database.
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(10))
@@ -780,10 +748,6 @@ impl TestDatabase {
                 name,
             }),
         };
-        // The pool above is lazy, so its first acquire is the fixture's first
-        // real connection to the new database. Retry it on transport errors:
-        // the cleanup owner already exists, so a persistent failure still
-        // drops the created database.
         if let Err(error) = retry_on_transient(
             BOOTSTRAP_CONNECT_ATTEMPTS,
             BOOTSTRAP_CONNECT_RETRY_BASE,
@@ -1160,8 +1124,6 @@ mod tests {
 
     #[test]
     fn template_name_is_stable_across_processes() {
-        // Pinned value, computed independently: a seeded or per-process hash
-        // would give every test process its own template.
         assert_eq!(
             tpl_name(&one_migration(1, "init", "CREATE TABLE t (id int)")),
             "two_bot_tpl_d4c5dca18814668c"
@@ -1207,7 +1169,6 @@ mod tests {
         assert_eq!(key(&TEMPLATE_ROLE_GATES), "two_bot_tpl_ded642b5b32f6d37");
         assert_ne!(key(&["two_bot_runtime"]), key(&TEMPLATE_ROLE_GATES));
         assert_ne!(key(&["two_bot_runtime"]), tpl_name(&m));
-        // Every role a migration checks for must be in the key.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut sql = String::new();
         for dir in ["cutover/migrations", "store/migrations"] {

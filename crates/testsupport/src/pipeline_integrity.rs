@@ -117,9 +117,6 @@ pub async fn completed_statement_profile(
                     }
                     pending.drain(..=last);
                 }
-                // A partial record cannot be scoped until its JSON is complete.
-                // The total 64 MiB file budget still bounds this buffer; record()
-                // enforces 64 KiB only inside the measured database/window.
             }
             let current: Option<String> =
                 sqlx::query_scalar("SELECT pg_current_logfile('jsonlog')")
@@ -138,8 +135,6 @@ pub async fn completed_statement_profile(
     })
     .await
     .context("server completion log did not drain within 10 seconds")??;
-    // A trailing partial observer record is harmless; the complete stop marker
-    // is mandatory. The measured writer backends have already exited.
     let statements = window.finish()?;
     let current: Option<String> = sqlx::query_scalar("SELECT pg_current_logfile('jsonlog')")
         .fetch_one(observer)
@@ -150,8 +145,6 @@ pub async fn completed_statement_profile(
     );
     let mut profile = BTreeMap::new();
     for (statement, count) in statements {
-        // Hash on the server for a stable PG-version-pinned mechanism identity.
-        // Only synthetic statement text, never log detail/bind values, is used.
         let fingerprint: i64 = sqlx::query_scalar("SELECT hashtextextended($1, 0)")
             .bind(statement)
             .fetch_one(observer)
