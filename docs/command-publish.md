@@ -259,8 +259,9 @@ outside this command-definition comparison.
 After a confirmed boot publication the bot can keep one quick-start card in the
 channel named by `TWO_START_CARD_CHANNEL_ID`. The card is rendered from the
 confirmed publication snapshot (the same one `/help` reads): published, bot-owned
-commands with no default permission gate. Custom rows and gated commands never
-appear. It is at most 8 lines; overflow collapses into a "+N more" line.
+commands with no default permission gate, plus the optional `/game-price`.
+Custom rows and gated commands never appear (a legacy custom row kept under a
+builtin name such as `myroom` is the one exception). It is at most 8 lines; overflow collapses into a "+N more" line.
 
 The first publish posts the card (nonce `sc:<channel>`). Later publishes find it
 by author and first line in the newest 500 messages (so the channel should be

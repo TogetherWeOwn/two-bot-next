@@ -1575,6 +1575,11 @@ impl CommandRuntime {
             warn!("command registry sync failed; details withheld");
             return;
         }
+        self.sync_start_card().await;
+    }
+
+    /// Best-effort start-card sync from the confirmed publication snapshot.
+    pub(crate) async fn sync_start_card(&self) {
         crate::start_card::after_publish(
             &self.executor,
             self.guild_id,

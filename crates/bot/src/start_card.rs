@@ -11,6 +11,7 @@ use std::collections::HashSet;
 
 use two_bot_core::{
     activation::{evaluate_activation, ActivationDecision, LiveCapability},
+    commands::GAME_PRICE_COMMAND,
     custom_commands::reserved_command_names,
     CommandDefinition,
 };
@@ -41,7 +42,11 @@ fn member_commands(defs: &[CommandDefinition]) -> Vec<&str> {
     let builtin = reserved_command_names();
     let mut seen = HashSet::new();
     defs.iter()
-        .filter(|def| def.default_member_permissions.is_none() && builtin.contains(&def.name))
+        .filter(|def| {
+            // `/game-price` is an optional published builtin outside the write reservations.
+            def.default_member_permissions.is_none()
+                && (builtin.contains(&def.name) || def.name == GAME_PRICE_COMMAND)
+        })
         .map(|def| def.name.as_str())
         .filter(|name| seen.insert(*name))
         .collect()

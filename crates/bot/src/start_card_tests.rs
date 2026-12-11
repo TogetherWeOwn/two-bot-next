@@ -46,6 +46,7 @@ fn listed(card: &str) -> Vec<&str> {
 fn card_lists_only_published_member_commands() {
     let mut defs = published();
     defs.push(CommandDefinition::new("faq", "A custom row"));
+    defs.push(two_bot_core::commands::game_price_command());
     let card = render(&defs);
     let names = listed(&card);
     assert!(names.len() > 5, "card lost its commands: {card}");
@@ -63,6 +64,10 @@ fn card_lists_only_published_member_commands() {
     let trimmed: Vec<_> = defs.iter().filter(|d| d.name != "rsvp").cloned().collect();
     assert!(!listed(&render(&trimmed)).contains(&"rsvp"));
     assert!(listed(&card).contains(&"rsvp"));
+    assert!(
+        names.contains(&"game-price"),
+        "optional builtin missing: {card}"
+    );
 }
 
 #[test]

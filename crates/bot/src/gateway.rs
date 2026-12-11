@@ -2117,7 +2117,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 commands
                     .publish_registry_checked(Some(application_id))
                     .await
-                    .map_err(registry_error)
+                    .map_err(registry_error)?;
+                commands.sync_start_card().await;
+                Ok(())
             } else {
                 ordered.publish_current().await.map_err(|_| {
                     sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
