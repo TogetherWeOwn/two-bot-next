@@ -16,8 +16,8 @@ paths as well as new wiring. This is source inspection, not live verification.
 ## Vote-kick
 
 Keep the owner/original-creator protection, room and guild boundaries, strict
-majority and one-ballot-per-member rules in
-[the core contract](voice-vote-kick-core.md). In addition:
+majority and one-ballot-per-member rules in `crates/core/src/voice_vote_kick.rs`.
+In addition:
 
 | ID | Required control | Minimum regression evidence |
 | --- | --- | --- |
@@ -27,17 +27,14 @@ majority and one-ballot-per-member rules in
 | VK-04 | Render the public reason as bounded, mention-safe plain text without clickable links, markdown formatting or embeds under the bot's name. Do not echo raw input in errors or logs. | Everyone/role/user mentions, disguised links, bare URLs, markdown and overlong reasons cannot create a ping, link, embed or formatted bot endorsement in the final Discord payload. Proved by `hostile_reasons_render_as_mention_safe_plain_text` (ballot payload) in `crates/bot/src/voice_kick_tests.rs`; ordinary text passes through via `ordinary_reasons_render_intact_and_absent_reason_renders_no_line`. Refusal, error and log paths are reason-free by construction: `kick_start` takes no reason parameter, refusals render only from the `KickRefusal` enum via `kick_refusal_text` (fixed `&'static str` per variant, all 17 pinned by `kick_refusals_never_echo_initiator_text`), audit rows carry fixed outcome codes plus snowflakes, and follow-up ballot edits never take the reason; `hostile_reasons_never_echo_in_refusals_errors_or_logs` holds the hostile matrix in scope over those paths as a regression tripwire. |
 
 The post-terminal cooldown (VK-02) and bounded retention (VK-03) have shipped
-with the limits pinned in the rows above. The [cooldown checklist](voice-vote-kick-cooldown-checklist.md)
-`Match` results record source conformance of the active-vote window, cooldown,
-initiator limit and bounded replay horizon against that implementation; they are
-evidence for the implemented limits, not approval to change them. Durable replay
+with the limits pinned in the rows above. Durable replay
 retention across restarts remains a parent obligation and is explicitly not
 promised: the ledger is in-memory only and post-restart replay is unverified.
 
 ## `/templateassistant`
 
-The [config/command contract](voice-assistant-core.md) describes a pure-core
-gate, not a secure HTTP transport. Before adding the handler or endpoint call:
+The config/command contract in `crates/core/src/voice_assistant.rs` is a
+pure-core gate, not a secure HTTP transport. Before adding the handler or endpoint call:
 
 | ID | Required control | Minimum regression evidence |
 | --- | --- | --- |

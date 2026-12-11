@@ -1,8 +1,7 @@
 //! Hermetic V9 companion text-channel lifecycle acceptance.
 //!
 //! Pins the existing `two_bot_core::voice_text_channel` public API to the
-//! lifecycle in `docs/voice-rooms.md` V9 and
-//! `docs/voice-text-channel-core.md`: visibility matrix, name sanitisation,
+//! lifecycle in `docs/voice-rooms.md` V9: visibility matrix, name sanitisation,
 //! occupancy transitions and companion deletion. No database, Redis, Discord
 //! or staging identity is used.
 

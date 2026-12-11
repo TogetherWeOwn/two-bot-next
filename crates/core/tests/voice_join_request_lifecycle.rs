@@ -1,9 +1,8 @@
 //! Hermetic V3 join-request lifecycle acceptance.
 //!
 //! Pins the raise → pending → decide → withdraw flow against the public
-//! `voice_private::PrivateRoom` API only (spec: `docs/voice-rooms.md` §V3 and
-//! `docs/voice-private-core.md`). No database, Redis, Discord, or staging
-//! identity is used.
+//! `voice_private::PrivateRoom` API only (spec: `docs/voice-rooms.md` §V3).
+//! No database, Redis, Discord, or staging identity is used.
 
 use std::collections::BTreeSet;
 

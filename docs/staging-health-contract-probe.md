@@ -84,8 +84,7 @@ A root-cause claim requires an **independent, reviewed receipt** with
 schema/ledger, checkpoint-reader ACL, or connectivity evidence tied to the
 affected staging target and deployed build. Review those separate evidence
 sources before choosing remediation; do not recommend applying migrations
-solely from this failure class. See
-[`voice-cutover-rollback-triggers.md` T1](voice-cutover-rollback-triggers.md#t1-checkpoint-read-failure-staging-rollout-timeout-lesson).
+solely from this failure class.
 
 The allowlisted JSON evidence retains `gateway_failure_class` and the
 failing `readyz` check's observed-step reason. Its additive

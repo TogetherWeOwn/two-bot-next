@@ -1501,8 +1501,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     if (wasStuckFiring || restPendingStuckStreak >= REST_PENDING_STUCK_SAMPLES) firing.push(REST_STUCK_RULE);
   }
 
-  // Voice lifecycle failures (T3 room create/move/delete budget in
-  // docs/voice-cutover-rollback-triggers.md): any outcome other than
+  // Voice lifecycle failures: any outcome other than
   // `success` (`category_full`, `discord`, `persistence`, `cancelled`)
   // counts as a failure — the join did not place a room, or the move/delete
   // did not complete. `refused` is admission policy (a member at their cap or

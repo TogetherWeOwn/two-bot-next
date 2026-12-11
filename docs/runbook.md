@@ -687,9 +687,7 @@ fix belongs to the on-call engineer, not another redeploy.
 Voice room lifecycle failures between two keepalive samples
 (`two_bot_voice_operations_total`, `two_bot_voice_dead_letters_total`,
 `two_bot_voice_orphans_total`, `two_bot_voice_vote_kick_total`). Fires when failed operations exceed 5% of
-room operations with at least 10 operations in the window (the T3 room
-create/move/delete budget in
-[voice-cutover-rollback-triggers.md](voice-cutover-rollback-triggers.md)),
+room operations with at least 10 operations in the window,
 when any new dead-letter (a queue write that exhausted 10 attempts) or
 orphan (an untracked creator-channel orphan needing manual deletion)
 appears — so a low-volume stranded-member failure still pages — or when any

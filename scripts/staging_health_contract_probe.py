@@ -15,8 +15,8 @@ Two GETs against the staging Worker origin, each traced to the Rust contract
 The probe asserts the shape, the status-code mapping (200 if and only if
 every component is ready), and the build-identity fields. A gateway_failure
 class of checkpoint_load_failed reports only the failed checkpoint read;
-its root cause needs separate reviewed schema/ACL/connectivity evidence
-(docs/voice-cutover-rollback-triggers.md T1). A shape-correct 503 is still a
+its root cause needs separate reviewed schema/ACL/connectivity evidence.
+A shape-correct 503 is still a
 FAIL: observed unready components are never E2E approval. A starting or
 down gateway does not establish a lifecycle cause.
 

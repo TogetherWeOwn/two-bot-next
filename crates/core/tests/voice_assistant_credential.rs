@@ -12,7 +12,7 @@
 //! Container secret: declared `EnvOnly` in the settings catalogue, listed in
 //! `NOT_FORWARDED` (never in the wrangler flag allowlist), and read only by
 //! the assistant gate. `AssistantConfig::from_map` is documented as the
-//! whole gate read (`docs/voice-assistant-core.md`), so "no binding" must
+//! whole gate read, so "no binding" must
 //! mean "gate off" there: no command published, no call enabled.
 //!
 //! Every credential value below is synthetic (`fixture-…`). No real

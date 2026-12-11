@@ -1,8 +1,7 @@
 //! Hermetic V4 cooldown and spam-guard acceptance against the public
 //! `VoteKickCore` API. Two guards stack: the 120 s active-vote window (one per
 //! guild/target) and the post-terminal cooldown plus per-initiator limit
-//! (VK-02); see `docs/voice-vote-cooldown-acceptance.md` for the criterion
-//! mapping.
+//! (VK-02 in `docs/command-wiring-security.md`).
 
 use std::cell::Cell;
 

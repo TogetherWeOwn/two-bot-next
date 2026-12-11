@@ -6,8 +6,7 @@
 //! `parse_voice_custom_id`); no `src` changes. Pins the wired-but-undispatched
 //! seam: `voice_custom_id` mints `two:voice:` ids, but the router has no voice
 //! branch, so every voice shape falls through to `Unknown` while `two:lfg:`
-//! and `two:self-role:` ids keep routing to their own handlers. See
-//! `docs/router-voice-prefix.md`; the future V-runtime slice adds the branch.
+//! and `two:self-role:` ids keep routing to their own handlers.
 
 use two_bot_core::router::{ComponentHandler, ComponentOutcome, InteractionRouter, RouterGates};
 use two_bot_core::voice_custom_id::{
