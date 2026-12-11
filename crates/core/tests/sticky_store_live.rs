@@ -61,7 +61,6 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     {
         return Err("refusing non-test database or credential");
     }
-    // Never fall back to an inherited PGPASSWORD or .pgpass credential.
     Ok(options.password(""))
 }
 
@@ -92,7 +91,6 @@ async fn cleanup(pool: PgPool, options: PgConnectOptions, schema: String) {
         .connect_with(options)
         .await
         .expect("reconnect for cleanup");
-    // Audited: same validated name as the CREATE above.
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)
         .await
@@ -105,7 +103,6 @@ async fn cleanup(pool: PgPool, options: PgConnectOptions, schema: String) {
 async fn sticky_live_round_trip() {
     let (pool, options, schema) = scratch_pool().await;
 
-    // The checked-in migration is what gets applied.
     sqlx::raw_sql(DDL)
         .execute(&pool)
         .await
@@ -118,8 +115,6 @@ async fn sticky_live_round_trip() {
     let now = now_ms();
     let (guild, held, burst, gone) = ("g-live", "c-held", "c-burst", "c-remove");
 
-    // Held channel (debounce 300): set → post → immediate activity is held,
-    // so a burst coalesces to no re-post.
     let created = put_sticky(
         &pool,
         &PutSticky {
@@ -160,8 +155,6 @@ async fn sticky_live_round_trip() {
         "1s after a 300s-debounce post the burst is held"
     );
 
-    // Burst channel (debounce 1): backdate the live post, then race two
-    // claims — exactly one wins the re-post window.
     put_sticky(
         &pool,
         &PutSticky {
@@ -185,8 +178,6 @@ async fn sticky_live_round_trip() {
             .await
             .expect("seed record")
     );
-    // An update preserves the live post columns (legacy putSticky keeps
-    // lastMessageId/lastPostedAt on conflict).
     let updated = put_sticky(
         &pool,
         &PutSticky {
@@ -221,7 +212,6 @@ async fn sticky_live_round_trip() {
     assert_eq!(winners[0].body, "burst sticky v2");
     assert_eq!(winners[0].previous_message_id.as_deref(), Some("m-old"));
 
-    // Release path: a failed post frees the window for the next attempt.
     put_sticky(
         &pool,
         &PutSticky {
@@ -254,8 +244,6 @@ async fn sticky_live_round_trip() {
             .expect("record")
     );
 
-    // Remove clears state: first delete returns the live message id for
-    // Discord cleanup, the second reports absent.
     assert_eq!(
         delete_sticky(&pool, guild, gone).await.expect("delete"),
         RemoveOutcome::Removed {
@@ -268,7 +256,6 @@ async fn sticky_live_round_trip() {
         RemoveOutcome::Absent
     );
 
-    // Audit rows land for the sticky.* actions.
     for (action, outcome) in [
         (StickyAuditAction::Create, StickyAuditOutcome::Ok),
         (StickyAuditAction::Run, StickyAuditOutcome::Ok),
@@ -306,14 +293,12 @@ async fn sticky_live_legacy_upgrade() {
         .execute(&pool)
         .await
         .expect("seed populated legacy TEXT timestamp schema");
-    // Also prove reapplying the DDL to already-converted columns is safe.
     for _ in 0..2 {
         sqlx::raw_sql(DDL)
             .execute(&pool)
             .await
             .expect("upgrade legacy schema");
     }
-    // The fence column lands after the legacy upgrade, as in production.
     sqlx::raw_sql(DDL_UNCERTAINTY)
         .execute(&pool)
         .await
@@ -343,8 +328,6 @@ async fn sticky_live_legacy_upgrade() {
     assert_eq!(row.body, "legacy sticky");
     assert_eq!(row.last_message_id.as_deref(), Some("m-legacy"));
     assert_eq!(row.last_posted_at_ms, Some(LEGACY_MS));
-    // The pure precheck sees elapsed debounce, not the active claim. Its
-    // Repost result does NOT authorize posting; the atomic claim below holds.
     assert!(matches!(
         decide_activity(Some(&row), false, true, true, LEGACY_MS + 5_000),
         ActivityDecision::Repost { .. }
@@ -479,7 +462,6 @@ async fn sticky_live_uncertainty_fence() {
     .await
     .expect("put sticky"));
 
-    // The atomic claim arms the fence: a probe past the 60s lease is held.
     assert!(claim_sticky_post(&pool, guild, channel, "first", now)
         .await
         .expect("first claim")
@@ -492,7 +474,6 @@ async fn sticky_live_uncertainty_fence() {
         "uncertainty survives lease expiry"
     );
 
-    // A proven no-send release disarms: the window reopens.
     release_sticky_post(&pool, guild, channel, "first")
         .await
         .expect("release");
@@ -501,15 +482,12 @@ async fn sticky_live_uncertainty_fence() {
         .expect("retry claim")
         .is_some());
 
-    // A confirmed record disarms too.
     assert!(
         record_sticky_post(&pool, guild, channel, "m-1", now, "retry")
             .await
             .expect("record")
     );
 
-    // An obsolete attempt re-arms without a claim; only an administrator
-    // reconfigure clears it again.
     mark_sticky_delivery_uncertain(&pool, guild, channel)
         .await
         .expect("re-arm fence");

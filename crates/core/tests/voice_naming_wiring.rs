@@ -26,7 +26,7 @@ fn ctx(owner: &str, members: u32, room_number: u32, seed: u64) -> RoomContext {
         stream_title: String::new(),
         members_playing: 0,
         parties: Vec::new(),
-        timestamp: 1_790_683_200, // 2026-09-29 12:00:00 UTC (a Tuesday).
+        timestamp: 1_790_683_200,
         room_minutes: 0,
         game_minutes: 0,
         tz_offset_minutes: 0,

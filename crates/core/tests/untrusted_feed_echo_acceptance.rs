@@ -30,7 +30,6 @@ fn assert_hostile_id_receipts(render: Renderer, heading: &str) {
     ] {
         let text = render(id);
         // Backslash escapes do NOT protect a delimiter inside inline code.
-        // Accept inspect-style escaping outside code OR inert text inside it.
         let accepted = [
             format!("{heading}{escaped}."),
             format!("{heading}`{stripped}`."),

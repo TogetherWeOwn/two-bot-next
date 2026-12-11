@@ -45,19 +45,8 @@ impl ExtensionPolicy for TestConditions {
 
 const CONDITIONS: TestConditions = TestConditions;
 
-// --- empty names ------------------------------------------------------------
-
-// --- never-matching conditions ----------------------------------------------
-
-// --- unknown tokens ---------------------------------------------------------
-
-// --- ordering and syntax ----------------------------------------------------
-
 #[test]
 fn template_past_the_lint_scan_bound_is_refused_not_accepted_unchecked() {
-    // The lint inspects at most 32 conditional blocks. A never-matching
-    // condition past that bound goes unchecked, so the whole template is
-    // refused instead of accepted.
     let checked = "{{GAME ?? a // b}}".repeat(32);
     assert!(validate_template(&checked, &CONDITIONS).is_ok());
     let hidden = format!("{checked}{{{{PRIVATE ?? c // d}}}}");

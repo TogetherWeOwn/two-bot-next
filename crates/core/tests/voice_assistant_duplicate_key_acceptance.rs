@@ -81,8 +81,6 @@ fn assert_refused(result: Result<Vec<()>, ReplyError>, label: &str) -> String {
 }
 
 fn refused_each(body: &[u8], label: &str) -> String {
-    // `parse_reply_each` fails the whole reply on envelope/content errors
-    // exactly as `parse_reply` does; erase the item type for the shared check.
     let result = parse_reply_each(body).map(|items| vec![(); items.len()]);
     assert_refused(result, label)
 }
@@ -102,8 +100,6 @@ fn choice(content_json: &str) -> String {
 
 #[test]
 fn envelope_duplicate_choices_is_refused_in_both_orders() {
-    // Both winners are valid choice lists with different suggestions, so
-    // last-wins proposes one of them today — a different suggestion per order.
     let content_a = suggestions_json(r###"[{"template":"##","explanation":"why-a"}]"###);
     let content_b = suggestions_json(r###"[{"template":"##","explanation":"why-b"}]"###);
     let a_first = format!(
@@ -135,8 +131,6 @@ fn unique_replies_parse_byte_identically() {
     assert_eq!(suggestion.template(), "##");
     assert_eq!(suggestion.explanation(), "why");
 
-    // Pre-existing error paths keep their own variants: refusal never
-    // swallows a syntax or shape error.
     match parse_reply(b"not json") {
         Ok(_) => panic!("invalid envelope JSON must fail"),
         Err(error @ ReplyError::NotJson) => {

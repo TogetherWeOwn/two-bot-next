@@ -32,10 +32,6 @@ fn human(state: Option<&StickyState>, now_ms: i64) -> ActivityDecision {
     decide_activity(state, false, true, true, now_ms)
 }
 
-// ---------------------------------------------------------------------------
-// (1) normalize_debounce: omitted → 5, range 1–300
-// ---------------------------------------------------------------------------
-
 #[test]
 fn debounce_omitted_defaults_to_five_seconds() {
     assert_eq!(normalize_debounce(None), Ok(5));
@@ -66,10 +62,6 @@ fn debounce_accepts_inclusive_bounds_and_refuses_outside() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// (2) repost_due: fires only once the debounce has elapsed
-// ---------------------------------------------------------------------------
 
 #[test]
 fn repost_due_when_never_posted() {
@@ -103,10 +95,6 @@ fn repost_holds_under_clock_skew() {
     assert!(!repost_due(Some(T0), T0 - 3_600_000, 5));
 }
 
-// ---------------------------------------------------------------------------
-// (3) claim_blocks: a live claim refuses a second claimant
-// ---------------------------------------------------------------------------
-
 #[test]
 fn no_claim_never_blocks() {
     assert!(!claim_blocks(None, T0));
@@ -130,10 +118,6 @@ fn claim_goes_stale_at_sixty_seconds() {
 fn future_dated_claim_conservatively_blocks() {
     assert!(claim_blocks(Some(T0 + 5_000), T0));
 }
-
-// ---------------------------------------------------------------------------
-// (4) activity_eligible: bots and guild/channel mismatches never reach the check
-// ---------------------------------------------------------------------------
 
 #[test]
 fn activity_gate_truth_table() {
@@ -175,10 +159,6 @@ fn eligible_activity_without_enabled_sticky_is_no_sticky() {
     assert_eq!(human(Some(&disabled), T0), ActivityDecision::NoSticky);
 }
 
-// ---------------------------------------------------------------------------
-// (5) decide_activity end state: old then fresh, post before delete
-// ---------------------------------------------------------------------------
-
 /// Minimal channel model: ordered message ids, oldest first. Drives a
 /// `Repost` plan in the documented wire order (post → record → delete
 /// previous) so the visible end state can be asserted.
@@ -212,14 +192,12 @@ impl Channel {
             return state.clone();
         };
         assert_eq!(body, state.body, "re-post carries the stored body");
-        // Post the replacement first; a failure stops before any delete.
         if !post_ok {
             return state.clone();
         }
         self.next_id += 1;
         let fresh = format!("fresh-{}", self.next_id);
         self.messages.push(fresh.clone());
-        // Record the replacement, then best-effort delete the previous copy.
         let mut recorded = state.clone();
         recorded.last_message_id = Some(fresh);
         recorded.last_posted_at_ms = Some(now_ms);
@@ -286,19 +264,16 @@ fn burst_coalesces_until_window_then_chains_old_then_fresh() {
     state = channel.apply(&state, human(Some(&state), now), now, true);
     assert_eq!(channel.messages, ["fresh-1"]);
 
-    // The bot's own re-post never retriggers.
     assert_eq!(
         decide_activity(Some(&state), true, true, true, now),
         ActivityDecision::Ignore
     );
 
-    // Human chatter inside the fresh window is held; nothing moves.
     for offset in [0, 1, 2_500, 4_999] {
         assert_eq!(human(Some(&state), now + offset), ActivityDecision::Hold);
         channel.messages.push(format!("chat+{offset}"));
     }
 
-    // Window elapsed: the fresh copy becomes the previous one, replaced again.
     let later = now + 5_000;
     state = channel.apply(&state, human(Some(&state), later), later, true);
     assert_eq!(

@@ -24,8 +24,6 @@ fn gates(voice: bool, assistant: bool) -> RouterGates {
 
 #[test]
 fn myroom_shared_router_yields_to_the_voice_sink_even_with_a_same_named_custom_row() {
-    // Break caught: published-but-unclaimed command, admin permission check,
-    // or a custom command taking precedence over the private room read.
     let router = InteractionRouter::new(gates(true, false));
     assert!(router.voice_owns_command("myroom"));
     for permissions in [None, Some(0), Some(u64::MAX)] {

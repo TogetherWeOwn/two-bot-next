@@ -118,15 +118,12 @@ fn matrix_everyone_viewer_implies_visible_to_all() {
 
 #[test]
 fn occupancy_join_grants_leave_removes_role_holders_untouched() {
-    // A join grants the newcomer.
     let joined = occupancy_diff(&[OCCUPANT_A], &[OCCUPANT_A, OCCUPANT_B], &[]);
     assert_eq!(joined.grants, vec![OCCUPANT_B]);
     assert!(joined.revokes.is_empty());
-    // A leave revokes the leaver.
     let left = occupancy_diff(&[OCCUPANT_A, OCCUPANT_B], &[OCCUPANT_A], &[]);
     assert!(left.grants.is_empty());
     assert_eq!(left.revokes, vec![OCCUPANT_B]);
-    // Viewer-role holders and admins who leave are never revoked.
     let protected_left = occupancy_diff(
         &[OCCUPANT_A, VIEWER_ROLE, ADMIN],
         &[OCCUPANT_A],

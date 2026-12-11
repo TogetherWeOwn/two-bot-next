@@ -93,8 +93,6 @@ fn ctx(name: &str, guild_id: Option<u64>, perms: Option<u64>) -> SlashContext<'_
     }
 }
 
-// RED at baseline: the name is unknown, so non-admins get the generic
-// unknown reply instead of the actionable Manage Server refusal.
 #[test]
 fn welcome_preview_refuses_non_admins_with_manage_server() {
     let router = InteractionRouter::new(all_on());
@@ -114,10 +112,6 @@ fn welcome_preview_refuses_non_admins_with_manage_server() {
     );
 }
 
-// RED at baseline: `welcome-preview` is not a builtin, so a stored custom
-// row under the name publishes and runs today. Like every builtin, the name
-// must be reserved: withheld from publish and never dispatched to the
-// custom handler, in every gate state.
 #[test]
 fn welcome_preview_name_is_reserved_against_custom_rows() {
     let row = CustomCommand {
@@ -169,9 +163,6 @@ fn welcome_preview_name_is_reserved_against_custom_rows() {
             "a stored custom row never executes under the builtin name ({label})"
         );
     }
-    // The reserved-name set the publish merge consults must contain the name
-    // too: a second custom row under a builtin-adjacent name still cannot
-    // collide once the builtin exists.
     let names: HashSet<String> = InteractionRouter::new(all_on())
         .publish_set(&[row])
         .expect("the set assembles")
@@ -184,8 +175,6 @@ fn welcome_preview_name_is_reserved_against_custom_rows() {
     );
 }
 
-// Control: the guild fence binds the new command exactly like the other
-// always-on builtins — foreign and missing guilds stay silent.
 #[test]
 fn welcome_preview_guild_fence_controls() {
     let router = InteractionRouter::new(all_on());

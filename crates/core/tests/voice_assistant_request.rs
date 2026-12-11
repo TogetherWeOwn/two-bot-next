@@ -10,8 +10,6 @@ use two_bot_core::voice_assistant_request::{
     MAX_REPLY_BYTES, SYSTEM_PROMPT,
 };
 
-// Token-safe and lowercase, so `@@{MARKER}@@` parses as an unknown token whose
-// name the parser keeps verbatim.
 const MARKER: &str = "leak_marker_7f3a";
 
 fn model() -> ModelName {

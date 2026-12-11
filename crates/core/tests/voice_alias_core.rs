@@ -21,7 +21,6 @@ fn rows<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<AliasRow<'a>> {
 #[test]
 fn unicode_folding_matches_across_spellings() {
     let table = rows(&[("Apex Legends", "Apex Legends"), ("Pokémon", "Pokemon")]);
-    // Full-width input folds onto the stored ASCII key.
     assert_eq!(
         resolve_alias(&normalize_game_name("\u{FF21}pex \u{FF2C}egends"), &table),
         Some("Apex Legends")
@@ -37,12 +36,10 @@ fn unicode_folding_matches_across_spellings() {
 #[test]
 fn longest_prefix_wins_and_exact_beats_prefix() {
     let table = rows(&[("apex", "Apex (short)"), ("apex legends", "Apex Legends")]);
-    // Both keys prefix the input: the longest wins.
     assert_eq!(
         resolve_alias(&normalize_game_name("Apex Legends Custom Lobby"), &table),
         Some("Apex Legends")
     );
-    // An exact key beats a shorter prefix even when listed second.
     let table = rows(&[
         ("apex", "Apex (short)"),
         ("apex legends custom lobby", "ALCL"),

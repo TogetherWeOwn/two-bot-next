@@ -56,15 +56,12 @@ async fn connect() -> TestDatabase {
 
 #[test]
 fn reset_guard_allows_only_parsed_test_container_and_scratch_database() {
-    // The shared guard also refuses PG* overrides; these pure URL cases assume
-    // the same clean environment required by the database fixtures.
     for url in [
         "postgres://agent_test:@agent-testdb:5432/two_bot_test_tog10090",
         "postgresql://agent_test:@agent-testdb:5432/two_bot_test_tog10090_guard",
     ] {
         assert!(guard_database_url(url).is_ok());
     }
-    // Pure guard tests: none of these targets are ever contacted.
     for url in [
         "postgres://user@production/two_bot",
         "postgres://test_runner@production/real_data",
@@ -305,16 +302,12 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     assert_eq!(snapshot.ranked_member_count, 2);
     assert!(snapshot.nested);
 
-    // OBSERVED_AT is weeks old: the views' 24h ceiling NULLs the aggregates
-    // while keeping the rows — assert the ladder shape on the stale write,
-    // then rewrite fresh to prove the served path.
     let gate = JobGate::default();
     let _guard = gate.try_acquire().expect("acquire");
     write_rank_snapshot(&pool, GUILD, OBSERVED_AT, &snapshot)
         .await
         .expect("write rank snapshot");
 
-    // Five aggregates.
     let ranks: Vec<(String, Option<i32>, Option<i32>)> = sqlx::query_as(
         "SELECT rank_key, member_count, holders_count FROM rank_snapshots ORDER BY rank_key",
     )
@@ -323,7 +316,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     .expect("rank rows");
     assert_eq!(ranks.len(), 5);
 
-    // Highest rank per member; no row for raid accounts (they never ranked).
     let member_rows: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT member_id, rank_key FROM member_ranks ORDER BY member_id")
             .fetch_all(&pool)
@@ -338,7 +330,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
         ]
     );
 
-    // Public exclusions: the exact grounded raid set.
     let mut exclusions: Vec<String> = sqlx::query_as::<_, (String,)>(
         "SELECT member_id FROM member_exclusions ORDER BY member_id",
     )
@@ -351,12 +342,9 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     exclusions.sort();
     assert_eq!(exclusions, vec!["raid-0", "raid-1", "raid-2"]);
 
-    // Counter moved with the ladder in the same commit.
     let (count, _) = read_counter(&pool).await.expect("counter row");
     assert_eq!(count, Some(3));
 
-    // `web_v1.rank_counts` returns all five rungs in ladder order. The stale
-    // snapshot ages out (NULL aggregates, kept rows); a fresh rewrite serves.
     let rank_view: Vec<(String, Option<i32>)> =
         sqlx::query_as("SELECT rank_key, member_count FROM web_v1.rank_counts")
             .fetch_all(&pool)
@@ -383,7 +371,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
         .expect("prospect");
     assert_eq!(prospect.1, Some(1));
 
-    // Seed profile rows so the members view has something to join.
     for (id, bot) in [
         ("prospect", false),
         ("legend", false),
@@ -457,8 +444,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
 
     let gate = JobGate::default();
 
-    // Seed the last good snapshot. `starts_at` is a week out so the
-    // `upcoming_events` view (scheduled + future + 90d window) serves it.
     let seed_start = future_iso(7);
     let seed = normalize_events(&[raw_event("old", &seed_start, 1)]).expect("seed normalizes");
     {
@@ -468,8 +453,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
             .expect("seed mirror");
     }
 
-    // Successful read replaces the mirror — old event gone, new one stored
-    // with the offset rendered to UTC.
     let next = normalize_events(&[raw_event("event-1", "2026-09-06T18:30:00+01:00", 1)])
         .expect("next normalizes");
     assert_eq!(next[0].starts_at, "2026-09-06T17:30:00.000Z");
@@ -489,10 +472,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
             .collect();
     assert_eq!(ids, vec!["event-1".to_owned()]);
 
-    // A successful empty response deletes the last event (zero rows is real).
-    // The stamp moves forward: the swap above tombstoned `old` at OBSERVED_AT,
-    // and a tick at or below the tombstone high-water is stale relative to
-    // that delete, so it changes nothing.
     const EMPTIED_AT: &str = "2026-08-25T20:00:01.000Z";
     {
         let _guard = gate.try_acquire().expect("acquire");
@@ -506,8 +485,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
         .expect("count");
     assert_eq!(count.0, 0);
 
-    // Reseed at a still-newer stamp, then a malformed response never reaches
-    // the store: the last good snapshot stays in place.
     const RESEEDED_AT: &str = "2026-08-25T20:00:02.000Z";
     {
         let _guard = gate.try_acquire().expect("acquire");
@@ -549,7 +526,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
         .collect();
     assert_eq!(ids, vec!["old".to_owned()]);
 
-    // `web_v1.upcoming_events` returns the legacy-shaped row.
     type UpcomingRow = (String, String, String, Option<String>, Option<String>);
     let upcoming: Vec<UpcomingRow> = sqlx::query_as(
         "SELECT event_id, name, starts_at, channel_id, description FROM web_v1.upcoming_events",
@@ -655,7 +631,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         .expect("read mirror row")
     }
 
-    // Poller snapshot at T1 seeds A and B.
     replace_events(
         &pool,
         GUILD,
@@ -668,7 +643,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
     .await
     .expect("seed snapshot");
 
-    // Newer mutation at T2 refreshes A.
     upsert_event(
         &pool,
         GUILD,
@@ -682,8 +656,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         Some(("A mutation".to_owned(), "active".to_owned(), T2.to_owned()))
     );
 
-    // Stale mutation at T1 cannot overwrite the newer row; still Ok because
-    // the Discord effect already happened — the mirror just keeps newer data.
     upsert_event(
         &pool,
         GUILD,
@@ -698,7 +670,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         "stale mutation must not overwrite the newer row"
     );
 
-    // Stale snapshot replay at T1 leaves the newer mutation row in place.
     replace_events(
         &pool,
         GUILD,
@@ -720,8 +691,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         Some(("B poller".to_owned(), "scheduled".to_owned(), T1.to_owned()))
     );
 
-    // Same-instant re-application still applies (idempotent writers share a
-    // millisecond), and also refreshes B to a newer mutation row.
     upsert_event(
         &pool,
         GUILD,
@@ -755,8 +724,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         ))
     );
 
-    // Older snapshot at T0 omitting B: newer rows survive the delete and the
-    // upsert alike, so B is neither deleted nor resurrected-clobbered.
     replace_events(
         &pool,
         GUILD,
@@ -784,8 +751,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         "older snapshot must not delete the newer row"
     );
 
-    // Newer snapshot at T3 omitting B: the poller did observe B as gone, so
-    // the delete still applies while A refreshes.
     replace_events(
         &pool,
         GUILD,
@@ -845,17 +810,12 @@ async fn seed_member(pool: &Pool<Postgres>, member_id: &str, bot: bool, left_at:
 
 #[tokio::test]
 async fn funnel_views_count_leavers_without_inventing_placeholders() {
-    // B4 website-read contract: the growth dashboard reads aggregates, never
-    // member ids. A join counts even when the projector never wrote a member
-    // row; a leaver counts as both a join and a leave. The members view shows
-    // leavers as non-current but never invents a row for a member it never saw.
     let fixture = connect().await;
     let pool = fixture.pool().clone();
 
     seed_member(&pool, "m1", false, Some("2026-09-21T18:00:00.000Z")).await;
     seed_member(&pool, "m2", false, Some("2026-09-20T18:00:00.000Z")).await;
     seed_member(&pool, "bot1", true, None).await;
-    // m3 and m4 join but never get a projection row: no placeholder allowed.
 
     let day_a = "2026-09-20";
     let day_b = "2026-09-21";
@@ -957,8 +917,6 @@ async fn funnel_views_count_leavers_without_inventing_placeholders() {
         ]
     );
 
-    // 'unknown' renders as itself, never folded into a real invite code; the
-    // bot join is excluded from every source bucket.
     type SourceRow = (String, String, i64);
     let by_source: Vec<SourceRow> = sqlx::query_as(
         "SELECT day, source, joins FROM web_v1.funnel_by_source ORDER BY day, source",
@@ -975,8 +933,6 @@ async fn funnel_views_count_leavers_without_inventing_placeholders() {
         ]
     );
 
-    // Leavers stay visible as non-current; the projection-less joiners and
-    // the bot get no profile row at all.
     let members: Vec<(String, bool)> = sqlx::query_as(
         "SELECT member_id, is_current_member FROM web_v1.members ORDER BY member_id",
     )
@@ -997,8 +953,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
     let pool = fixture.pool().clone();
     let gate = JobGate::default();
 
-    // Fixed-offset input proves the contract publishes UTC instants: a wall
-    // clock in +01:00 renders back as the same instant in Z.
     let instant = time::OffsetDateTime::now_utc() + time::Duration::hours(72);
     let wall = instant + time::Duration::hours(1);
     let offset_input = format!(
@@ -1032,8 +986,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
             .expect("swap mirror");
     }
 
-    // Completed, cancelled, beyond-90d and past-but-still-scheduled rows are
-    // hidden; the started-but-active event still leads in start order.
     type UpcomingRow = (String, String, String, Option<String>, Option<String>);
     let upcoming: Vec<UpcomingRow> = sqlx::query_as(
         "SELECT event_id, name, starts_at, channel_id, description
@@ -1071,8 +1023,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
         .expect("next view");
     assert_eq!(next.map(|(id,)| id), Some("active-started".to_owned()));
 
-    // Zero rows is a correct answer: the empty state stays reachable and no
-    // placeholder is ever invented.
     {
         let _guard = gate.try_acquire().expect("acquire");
         replace_events(&pool, GUILD, OBSERVED_AT, &[])
@@ -1095,7 +1045,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
 
 #[tokio::test]
 async fn job_gate_never_overlaps_ticks() {
-    // Concurrent ticks collapse to one: the losers skip, they never queue.
     let gate = Arc::new(JobGate::default());
     let entered = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();

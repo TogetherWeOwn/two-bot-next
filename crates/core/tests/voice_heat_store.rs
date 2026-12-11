@@ -24,7 +24,6 @@ async fn retention_shares_strict_cutoff_and_rolls_back() {
     let fixture = connect().await;
     let pool = fixture.pool();
     let mut tx = pool.begin().await.unwrap();
-    // Freeze now() in this transaction so the window always crosses spring-forward.
     sqlx::raw_sql(
         "CREATE SCHEMA retention_test_clock;
          CREATE FUNCTION retention_test_clock.now() RETURNS timestamptz
@@ -40,7 +39,6 @@ async fn retention_shares_strict_cutoff_and_rolls_back() {
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-    // A calendar-day cutoff would delete even the two retained buckets.
     let cutoff = now - Duration::days(35);
     assert_eq!(calendar_cutoff, cutoff + Duration::hours(1));
     let stale = cutoff - Duration::microseconds(1);
@@ -95,7 +93,6 @@ fn bucket(hour_start: OffsetDateTime, samples: i64, sum: i64) -> HourBucket {
         .completed(truncate_to_hour(observed) + Duration::hours(1))
         .pop()
         .expect("completed fixture bucket");
-    // Allow exact cutoff offsets and synthetic aggregate values in store tests.
     bucket.hour_start = hour_start;
     bucket.samples = samples;
     bucket.occupancy_sum = sum;
@@ -191,7 +188,6 @@ async fn insert_failure_rolls_back_prune() {
     .await
     .unwrap();
 
-    // The trigger proves the stale row was deleted before this CHECK fails.
     let valid = bucket(now - Duration::hours(1), 1, 10);
     let invalid = bucket(now - Duration::hours(2), 1, -1);
     assert_db_error(

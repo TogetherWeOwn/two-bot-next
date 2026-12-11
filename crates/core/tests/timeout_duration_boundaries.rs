@@ -63,9 +63,6 @@ fn assert_malformed(err: MemberError, raw: Option<i64>) {
         panic!("timeout {raw:?} must refuse as malformed, got {err:?}");
     };
     assert_eq!(field, "duration_seconds");
-    // The message is a static format string that names both bounds and never
-    // interpolates the caller-supplied value, so exact equality pins no-echo
-    // for every input at once.
     assert_eq!(
         message,
         "\"duration_seconds\" must be an integer between 60 and 2419200"
@@ -74,8 +71,6 @@ fn assert_malformed(err: MemberError, raw: Option<i64>) {
 
 #[test]
 fn timeout_refuses_outside_the_window_without_clamping() {
-    // Adjacent outsiders AND far extremes refuse: the validators narrow to
-    // the window by refusing, never by silently clamping to an edge.
     for bad in [
         Some(MIN - 1),
         Some(0),
@@ -95,14 +90,11 @@ fn timeout_refuses_outside_the_window_without_clamping() {
             "wire timeout {bad:?} must refuse"
         );
     }
-    // A missing duration refuses on both layers.
     assert_malformed(
         validate_timeout(None).expect_err("missing timeout duration must refuse"),
         None,
     );
     assert!(validate_timeout_duration(None).is_err());
-    // max+1 refuses rather than clamping down to max; min-1 refuses rather
-    // than clamping up to min.
     assert!(validate_timeout(Some(MAX + 1)).is_err());
     assert!(validate_timeout(Some(MIN - 1)).is_err());
 }

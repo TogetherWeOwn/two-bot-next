@@ -33,8 +33,6 @@ fn manifest_names(key: &str) -> Vec<String> {
                 .to_owned()
         })
         .collect();
-    // Compiled-only companion: keep the saved publication fixture immutable.
-    // This expectation does not authorize a staging or production publish.
     assert!(!names.iter().any(|name| name == "lfg-edit"));
     let after_close = names
         .iter()
@@ -117,9 +115,6 @@ fn voice_set_matches_manifest_names_and_permissions() {
 
 #[test]
 fn templateassistant_stays_unpublished_until_its_slice_lands() {
-    // The fixture keeps the assistant name (and its intended default gate)
-    // so the slice re-activates against the same shape; the router must not
-    // publish it in any gate state until then.
     let voice = voice_manifest();
     let assistant = &voice["assistant"];
     let name = assistant["name"].as_str().expect("assistant name");

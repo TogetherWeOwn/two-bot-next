@@ -114,7 +114,6 @@ fn unknown_conditions_are_false_and_never_panic() {
     }
     assert_eq!(eval("{{NOT_DEFINED ??yes//no}}", &solo, &everything), "no");
 
-    // Over-long conditions are unknown even when they would otherwise match.
     let id = "9".repeat(MAX_CONDITION_BYTES);
     let member = ConditionFacts {
         member_ids: vec![id.clone()],
@@ -128,10 +127,6 @@ fn unknown_conditions_are_false_and_never_panic() {
     };
     assert!(holds(&format!("MEMBER:{short}"), &solo, &member));
 }
-
-// ---------------------------------------------------------------------------
-// Shared template corpus
-// ---------------------------------------------------------------------------
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(64))]
@@ -151,7 +146,6 @@ proptest! {
         let out = render(&parse(&template), &room(), &V6 { conditions: Conditions::new(&facts) });
         prop_assert!(!out.is_empty());
         prop_assert!(out.chars().count() <= 100);
-        // Same input, same name.
         let again = render(&parse(&template), &room(), &V6 { conditions: Conditions::new(&facts) });
         prop_assert_eq!(out, again);
     }

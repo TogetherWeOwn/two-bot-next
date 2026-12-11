@@ -121,12 +121,8 @@ fn assert_error_clean(error: &(dyn std::error::Error + 'static), sentinels: &[&s
     }
 }
 
-// --- Missing binding fails closed ------------------------------------------
-
 #[test]
 fn missing_credential_binding_fails_closed_before_any_call_is_enabled() {
-    // Endpoint and model alone must not enable anything: no config, and
-    // therefore no published command even with the voice gate on.
     let unbound = vars(&[(ENDPOINT_KEY, CLEAN_ENDPOINT), (MODEL_KEY, "example-model")]);
     let config = AssistantConfig::from_map(&unbound);
     assert_eq!(
@@ -142,7 +138,6 @@ fn missing_credential_binding_fails_closed_before_any_call_is_enabled() {
 
 #[test]
 fn credential_smuggled_outside_the_approved_key_does_not_enable() {
-    // A credential value in any other slot is not the approved binding.
     for smuggled in [
         vars(&[(ENDPOINT_KEY, CLEAN_ENDPOINT), (MODEL_KEY, CREDENTIAL)]),
         vars(&[
@@ -192,8 +187,6 @@ fn blank_and_control_character_credentials_fail_closed() {
     }
 }
 
-// --- Sentinel-leak battery ---------------------------------------------------
-
 #[test]
 fn bound_credential_never_appears_in_debug_or_nested_debug() {
     assert_debug_clean(&bound_config(), &[CREDENTIAL]);
@@ -201,8 +194,6 @@ fn bound_credential_never_appears_in_debug_or_nested_debug() {
 
 #[test]
 fn remote_responses_echoing_credentials_never_reach_reply_errors() {
-    // Diagnostics for hostile remote bodies: the endpoint echoes credential
-    // material back; every error rendering stays sentinel-free.
     let mut oversize = vec![b'x'; MAX_REPLY_BYTES + 1];
     oversize[32..32 + REMOTE_ECHO.len()].copy_from_slice(REMOTE_ECHO.as_bytes());
     let bodies: Vec<Vec<u8>> = vec![
@@ -221,8 +212,6 @@ fn remote_responses_echoing_credentials_never_reach_reply_errors() {
         assert_error_clean(&error, &[CREDENTIAL, REMOTE_ECHO]);
     }
 }
-
-// --- Scripted transport (no network) -----------------------------------------
 
 struct TestConditions;
 
@@ -335,10 +324,6 @@ async fn build(
 
 #[tokio::test]
 async fn build_pipeline_never_receives_credential_in_endpoint_or_body() {
-    // The pipeline never sees the credential (authorization is the future
-    // transport boundary's business): the endpoint argument and the
-    // serialized request body stay sentinel-free, as does the result the
-    // admin is shown.
     let config = bound_config();
     let transport = ScriptTransport::new(vec![Ok(one_good())]);
     let built = build(&config, &transport)
@@ -394,12 +379,8 @@ async fn gate_and_refusal_paths_never_log_credential_material() {
     );
 }
 
-// --- Credential channels that must refuse -------------------------------------
-
 #[test]
 fn credential_in_endpoint_url_is_refused() {
-    // With the approved binding present, refusal is attributable to the URL:
-    // userinfo and credential query parameters are never a credential path.
     let mut endpoints = vec![
         format!("https://{URL_USER}:{URL_PASS}@example.invalid/v1/chat/completions"),
         format!("https://{URL_PASS}@example.invalid/v1/chat/completions"),
@@ -453,9 +434,6 @@ fn credential_key_is_declared_env_only_and_never_dashboard_storable() {
 
 #[test]
 fn credential_bearing_endpoint_never_appears_in_debug() {
-    // TA-02 wraps credential-bearing endpoints themselves in `Secret<T>`: a
-    // sentinel carried in the endpoint path must not render. Refusing such
-    // an endpoint outright also satisfies this test.
     let endpoint = format!("https://example.invalid/{URL_PATH}/v1/chat/completions");
     let map = vars(&[
         (ENDPOINT_KEY, &endpoint),

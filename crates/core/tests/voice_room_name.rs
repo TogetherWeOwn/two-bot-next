@@ -104,7 +104,6 @@ fn the_automod_name_filter_runs_on_the_text_and_on_the_render() {
         );
     }
     assert!(fixture.custom("blurp den").is_ok());
-    // Default policy still blocks links.
     let fixture = Fixture::new();
     assert!(matches!(
         fixture.custom("discord.gg/abc"),
@@ -112,15 +111,12 @@ fn the_automod_name_filter_runs_on_the_text_and_on_the_render() {
             filter: AutomodFilter::InviteLink
         })
     ));
-    // A blocked word in an inactive conditional branch is refused now.
     let mut fixture = Fixture::new();
     fixture.policy = words(&["blorp"]);
     assert!(matches!(
         fixture.custom("{{LIVE ??blorp//fine}}"),
         Err(NameRefusal::Blocked { .. })
     ));
-    // A member-controlled value pulled in by a token is filtered after it
-    // expands.
     let mut fixture = Fixture::new();
     fixture.policy = words(&["ava"]);
     assert!(matches!(
@@ -153,8 +149,6 @@ fn assert_refusal_text(refusal: &NameRefusal) {
 
 #[test]
 fn hostile_names_keep_the_fuzz_oracle_invariants() {
-    // Mirrors the `voice_room_name` fuzz target's oracle over fixed hostile
-    // inputs so `cargo test` pins what the fuzzer explores.
     let overlong = "a".repeat(MAX_CUSTOM_NAME_CHARS + 1);
     let overlong_wide = "é".repeat(MAX_CUSTOM_NAME_CHARS + 1);
     let hostile: Vec<&str> = vec![

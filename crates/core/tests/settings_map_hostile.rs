@@ -25,8 +25,6 @@ fn map(pairs: &[(&str, &str)]) -> HashMap<String, String> {
         .collect()
 }
 
-// --- AssistantConfig -------------------------------------------------------
-
 #[test]
 fn assistant_non_http_or_scheme_only_endpoints_disabled() {
     for endpoint in [
@@ -58,8 +56,6 @@ fn assistant_non_http_or_scheme_only_endpoints_disabled() {
 
 #[test]
 fn assistant_debug_never_renders_supplied_values() {
-    // TA-04: even an endpoint path may carry credentials. Userinfo is now
-    // refused by TA-02; use an admitted path/model to exercise Debug itself.
     let config = AssistantConfig::from_map(&map(&[
         (
             "TWO_ASSISTANT_ENDPOINT",
@@ -78,8 +74,6 @@ fn assistant_debug_never_renders_supplied_values() {
         );
     }
 }
-
-// --- ModerationGates -------------------------------------------------------
 
 #[test]
 fn moderation_flag_strictly_one() {
@@ -121,7 +115,6 @@ fn moderation_enabled_requires_snowflake_owner() {
             owner.len()
         );
     }
-    // Snowflake length window: 17 and 20 digits both accepted.
     for owner in ["12345678901234567", "12345678901234567890"] {
         assert!(
             ModerationGates::from_map(&map(&[
@@ -162,7 +155,3 @@ fn moderation_protected_roles_hostile_shapes_refused() {
         );
     }
 }
-
-// --- DisableGates ----------------------------------------------------------
-
-// --- Cross-cutting ---------------------------------------------------------
