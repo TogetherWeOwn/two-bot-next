@@ -669,6 +669,24 @@ test("gateway unpaired reads Durable Object state written before its fields exis
   assert.deepEqual(ev(gateway(8, 0), first.state).firing, []);
 });
 
+test("gateway missed events and receiver refusals read Durable Object state written before their fields existed", () => {
+  const legacy = { ...EMPTY_STATE } as Partial<MetricsAlertState>;
+  for (const key of ["gatewayMissed", "gatewayMissedSeen", "receiverRefusals", "receiverRefusalsSeen", "receiverRefusalStreaks"] as const) {
+    delete legacy[key];
+  }
+  const sample = (n: number) => [
+    `two_bot_gateway_missed_events_total 5`,
+    `two_bot_internal_actions_total{family="moderation",outcome="auth_failure"} ${n}`,
+    `two_bot_internal_actions_total{family="moderation",outcome="executed"} 10`,
+  ];
+  let state = legacy as MetricsAlertState;
+  for (const n of [5, 6, 7]) {
+    const result = ev(sample(n), state);
+    assert.deepEqual(result.firing, [], `legacy storage is a baseline, never evidence (sample ${n})`);
+    state = result.state;
+  }
+});
+
 test("gateway checkpoint failures fire on any increase, never on the first sample or a reset", () => {
   const base = ev([`two_bot_gateway_checkpoint_failures_total{stage="pre_commit"} 0`, `two_bot_gateway_checkpoint_failures_total{stage="commit"} 0`]);
   assert.deepEqual(base.firing, []);
