@@ -24,8 +24,6 @@ async fn backup_database() -> (PgPool, PgPool, String) {
         if exists {
             continue;
         }
-        // Fixed production allowlist only. These empty placeholders supply the
-        // unrelated tables' ordering columns, never moderation data/ownership.
         QueryBuilder::<Postgres>::new("CREATE TABLE ")
             .push(*table)
             .push(" (id BIGSERIAL PRIMARY KEY, guild_id TEXT, member_id TEXT, code TEXT, \
@@ -57,7 +55,6 @@ fn archive_path() -> PathBuf {
 
 async fn seed(pool: &PgPool) {
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
-    // Nontrivial restored high-water mark proves insertion order is retained.
     sqlx::query("SELECT setval(pg_get_serial_sequence('moderation_member_bans', 'generation'), 9000, false)")
         .execute(pool).await.unwrap();
     accepted_unban(&store, "guild", "temporary", "temp", DUE, NOW).await;
@@ -142,8 +139,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
         let (target_admin, target, target_schema) = backup_database().await;
         let store = PgMemberModerationStore::new(target.clone(), "guild");
         if stale_destination {
-            // An older snapshot must not discard a newer permanent ban or
-            // revive its superseded expiry. Refusal preserves the destination.
             sqlx::query("SELECT setval(pg_get_serial_sequence('moderation_member_bans', 'generation'), 50000, false)")
                 .execute(&target).await.unwrap();
             let attempt = store
@@ -178,8 +173,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
             .map(|row| row.replace("\"state\":\"pending\"", "\"state\":\"quarantined\""))
             .collect();
         assert_eq!(moderation_snapshot(&target).await, quarantined_snapshot);
-        // The file retains the original accepted/pending evidence; applying it
-        // changes only executability, never acceptance or insertion order.
         let contents = dump_file::inspect(&path).unwrap();
         assert_eq!(
             contents.buffers["moderation_scheduled_unbans"][0]["state"],
@@ -307,9 +300,6 @@ fn legacy_without_ownership(source: &Path, target: &Path) {
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    // `dump` writes v4, which must declare every table; only v3 may omit
-    // post-v3 tables. V3 also predates the additive sequence metadata
-    // (`sequenceMarks`; the retired `sequences` key is removed if present).
     lines[0]["version"] = serde_json::json!(3);
     lines[0].as_object_mut().unwrap().remove("sequences");
     lines[0].as_object_mut().unwrap().remove("sequenceMarks");
@@ -318,7 +308,6 @@ fn legacy_without_ownership(source: &Path, target: &Path) {
         .unwrap()
         .retain(|t| t["name"] != "moderation_member_bans");
     lines.retain(|line| line["table"] != "moderation_member_bans");
-    // Old v3 has no ownership, persistent dispatch fence or retry ticket.
     for column in ["dispatch_uncertain", "retry_generation"] {
         let schedule = lines[0]["tables"]
             .as_array_mut()
@@ -367,7 +356,6 @@ async fn old_v3_restore_quarantines_without_inventing_acceptance() {
     .fetch_one(&source)
     .await
     .unwrap();
-    // Cover staged/pending and running imports separately.
     sqlx::query("UPDATE moderation_scheduled_unbans SET state = 'pending', claim_token = NULL, claimed_at = NULL, dispatch_uncertain = FALSE WHERE request_id = 'temp'")
         .execute(&source).await.unwrap();
     let modern = archive_path();
@@ -375,8 +363,6 @@ async fn old_v3_restore_quarantines_without_inventing_acceptance() {
     let legacy = archive_path();
     legacy_without_ownership(&modern, &legacy);
     dump_file::inspect(&legacy).expect("the old 22-table v3 envelope remains readable");
-    // In-place restore is refused: absence of ownership in the file must not
-    // delete target PUT/DELETE evidence. A fresh target may import it safely.
     let destination = moderation_snapshot(&source).await;
     assert!(dump::restore(&source, &legacy).await.is_err());
     assert_eq!(moderation_snapshot(&source).await, destination);

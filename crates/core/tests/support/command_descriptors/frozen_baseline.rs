@@ -257,8 +257,6 @@ pub const FROZEN: [Frozen; 43] = [
         EVENTS_DENIAL,
         None,
     ),
-    // Shares parity row 26 with `lfg` on purpose: a parity row is not a
-    // unique command key.
     r(
         "lfg-edit",
         26,

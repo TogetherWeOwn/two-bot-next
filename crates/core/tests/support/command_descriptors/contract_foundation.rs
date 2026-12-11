@@ -45,9 +45,6 @@ fn gates(announcements: bool) -> RouterGates {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Synthetic descriptors
-// ---------------------------------------------------------------------------
 
 const SUCCESS: &str = "Ephemeral probe reply.";
 const DENIALS: &[&str] = &["Gate:AnnouncementsDisabled", "Perm:ManageServerRequired"];
@@ -136,9 +133,6 @@ fn probe_missing(name: &'static str, skip: &str) -> Result<CommandDescriptor, De
     b.build()
 }
 
-// ---------------------------------------------------------------------------
-// One flat projection of everything a registry drives
-// ---------------------------------------------------------------------------
 
 fn route(router: &InteractionRouter, name: &str, guild: Option<u64>, bits: Option<u64>) -> String {
     format!(
@@ -184,9 +178,6 @@ fn snapshot(reg: &DescriptorRegistry, announcements: bool, names: &[&str]) -> St
     out
 }
 
-// ---------------------------------------------------------------------------
-// A descriptor alone drives every projection
-// ---------------------------------------------------------------------------
 
 #[test]
 fn one_complete_descriptor_reaches_every_projection() {
@@ -195,7 +186,6 @@ fn one_complete_descriptor_reaches_every_projection() {
         .expect("complete descriptor registers");
     assert!(reg.names().contains(&"probe-alpha"));
 
-    // Publication, with the gate on and off.
     let on = InteractionRouter::with_registry(gates(true), &reg);
     let published = on.publish_set(&[]).unwrap();
     let def = published
@@ -215,7 +205,6 @@ fn one_complete_descriptor_reaches_every_projection() {
         .iter()
         .any(|d| d.name == "probe-alpha"));
 
-    // Dispatch: fence, then gate, then permission, then the owner handler.
     let owner = "Handled { handler: Descriptor(\"probe-alpha\") }";
     assert_eq!(
         route(&on, "probe-alpha", Some(GUILD), Some(PERM_MANAGE_GUILD)),
@@ -248,7 +237,6 @@ fn one_complete_descriptor_reaches_every_projection() {
         "a gated-off probe is still routed and refused, never silently unknown"
     );
 
-    // Permission table / parity.
     let row = reg.permission("probe-alpha").expect("parity row");
     assert_eq!(row.command, "probe-alpha");
     assert_eq!(row.parity_row, 90);
@@ -259,7 +247,6 @@ fn one_complete_descriptor_reaches_every_projection() {
     assert!(!row.allows(Some(ADMINISTRATOR)));
     assert!(!row.allows(None));
 
-    // E2E matrix: one row for the single case, derived from the same fields.
     let rows: Vec<_> = reg
         .e2e_matrix()
         .into_iter()
@@ -274,7 +261,6 @@ fn one_complete_descriptor_reaches_every_projection() {
     assert_eq!(rows[0].success_shape, SUCCESS);
     assert_eq!(rows[0].denials, DENIALS);
 
-    // /help: its own group, in the declared group slot, with the needs label.
     let help = reg.help_text(&published);
     assert!(
         help.contains("**Synthetic probes** — needs Manage Server\n/probe-alpha\n"),
@@ -295,13 +281,7 @@ fn one_complete_descriptor_reaches_every_projection() {
     assert!(!baseline_help.contains(HELP_NOTE));
 }
 
-// ---------------------------------------------------------------------------
-// Add / remove locality
-// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Fail closed
-// ---------------------------------------------------------------------------
 
 #[test]
 fn ambiguous_permissions_are_refused() {
@@ -330,7 +310,6 @@ fn ambiguous_permissions_are_refused() {
         Err(DescriptorError::AmbiguousPermission { .. }) => {}
         other => panic!("{what}: expected AmbiguousPermission, got {other:?}"),
     };
-    // Published picker default says Manage Server, runtime says everyone.
     ambiguous(
         base()
             .definition(def(Some(PERM_MANAGE_GUILD)))
@@ -338,7 +317,6 @@ fn ambiguous_permissions_are_refused() {
             .build(),
         "published bits but open runtime",
     );
-    // Published bits and runtime bits disagree.
     ambiguous(
         base()
             .definition(def(Some(PERM_MANAGE_GUILD)))
@@ -346,7 +324,6 @@ fn ambiguous_permissions_are_refused() {
             .build(),
         "published and runtime masks differ",
     );
-    // Runtime restricted, nothing published.
     ambiguous(
         base()
             .definition(def(None))
@@ -354,7 +331,6 @@ fn ambiguous_permissions_are_refused() {
             .build(),
         "restricted runtime without a published default",
     );
-    // Open and restricted declared together.
     ambiguous(
         base()
             .definition(def(Some(PERM_MANAGE_GUILD)))
@@ -363,7 +339,6 @@ fn ambiguous_permissions_are_refused() {
             .build(),
         "open() and requires() both declared",
     );
-    // A requirement with no bits is not a requirement.
     ambiguous(
         base()
             .definition(def(None))
@@ -371,7 +346,6 @@ fn ambiguous_permissions_are_refused() {
             .build(),
         "requires(0, ..)",
     );
-    // An alternative cannot widen an open command.
     ambiguous(
         base()
             .definition(def(None))
@@ -380,7 +354,6 @@ fn ambiguous_permissions_are_refused() {
             .build(),
         "alternative on an open command",
     );
-    // The unambiguous forms build.
     assert!(base().definition(def(None)).open().build().is_ok());
     assert!(base()
         .definition(def(Some(PERM_MANAGE_GUILD)))
@@ -431,9 +404,6 @@ fn an_explicit_alternative_widens_only_the_command_that_declares_it() {
         .allows(Some(ADMINISTRATOR)));
 }
 
-// ---------------------------------------------------------------------------
-// Determinism, ordering, grouping
-// ---------------------------------------------------------------------------
 
 fn permutations(items: Vec<CommandDescriptor>) -> Vec<Vec<CommandDescriptor>> {
     fn go(
@@ -458,9 +428,6 @@ fn permutations(items: Vec<CommandDescriptor>) -> Vec<Vec<CommandDescriptor>> {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Negative control: resemblance is not registration
-// ---------------------------------------------------------------------------
 
 #[test]
 fn an_unregistered_command_cannot_become_reachable_because_its_name_resembles_a_registered_one() {
@@ -469,7 +436,6 @@ fn an_unregistered_command_cannot_become_reachable_because_its_name_resembles_a_
         .unwrap();
     let router = InteractionRouter::with_registry(gates(true), &reg);
     let published = router.publish_set(&[]).unwrap();
-    // Near-misses of a synthetic registration and of a shipping built-in.
     for name in [
         "Probe-Alpha",
         "probe-alpha ",
@@ -505,7 +471,6 @@ fn an_unregistered_command_cannot_become_reachable_because_its_name_resembles_a_
             "{name:?}"
         );
     }
-    // Registering one near-miss does not leak its reachability to the rest.
     let wider = reg.with(probe("probe-alpha2", 9_002, 91)).unwrap();
     let wider_router = InteractionRouter::with_registry(gates(true), &wider);
     assert_eq!(
@@ -520,7 +485,6 @@ fn an_unregistered_command_cannot_become_reachable_because_its_name_resembles_a_
         route(&wider_router, "probe-alph", Some(GUILD), Some(u64::MAX)),
         "Unknown"
     );
-    // A removed command vanishes from dispatch, not just from the listing.
     let gone = wider.without("probe-alpha");
     let gone_router = InteractionRouter::with_registry(gates(true), &gone);
     assert_eq!(
@@ -566,7 +530,6 @@ fn a_custom_row_cannot_shadow_or_borrow_a_descriptor_name() {
             handler: HandlerId::Descriptor("probe-alpha")
         }
     ));
-    // Once the descriptor is gone the name is an ordinary free custom name.
     let gone = InteractionRouter::with_registry(gates(true), &reg.without("probe-alpha"));
     assert!(matches!(
         gone.route_slash(&ctx),
@@ -576,9 +539,6 @@ fn a_custom_row_cannot_shadow_or_borrow_a_descriptor_name() {
     ));
 }
 
-// ---------------------------------------------------------------------------
-// Registered metadata is not an executing handler
-// ---------------------------------------------------------------------------
 
 #[derive(Debug)]
 struct Stub(HandlerId);

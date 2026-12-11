@@ -65,7 +65,6 @@ pub fn invalid(key: &str) -> Vec<Value> {
         json!([[42]]),
         json!([{"id": 42}]),
         json!([false]),
-        // A stored JSON null is ignored, not an explicit row deletion (None).
         Value::Null,
     ];
     if LISTS.contains(&key) {

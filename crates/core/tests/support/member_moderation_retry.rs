@@ -90,8 +90,6 @@ pub async fn unknown_outcome_stays_fenced<S: MemberModerationStore>(
             1_700_003_600_000
         })
     };
-    // The timeout fences its row and the sweep continues: `later` lands
-    // on the same tick; the fenced row is never retried by the sweep.
     assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 1);
     assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 0);
     assert_eq!(sweep().run_due_unbans(GUILD).await.unwrap(), 0);

@@ -73,17 +73,8 @@ fn route(router: &InteractionRouter, name: &str, guild: Option<u64>, bits: Optio
     )
 }
 
-// ---------------------------------------------------------------------------
-// The shipping registry reproduces the frozen contract
-// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// Consumers are derived, not parallel
-// ---------------------------------------------------------------------------
 
-// ---------------------------------------------------------------------------
-// End state: no parallel per-command lists in the central consumers
-// ---------------------------------------------------------------------------
 
 /// The production part of a source file: everything before its test module,
 /// with line comments removed so prose cannot hide or fake a match.
