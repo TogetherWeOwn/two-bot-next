@@ -64,7 +64,6 @@ impl Client {
         key_id: &str,
         load: impl FnOnce(Id, &Cell<WireTime>) -> Option<(&'a Recovery, &'a Generation)>,
     ) -> Result<Option<&'a [u8]>, ActionError> {
-        // Freeze authentication time independently of the baseline lease tests.
         let seconds = observed().0.unix_timestamp();
         let timestamp = seconds.to_string();
         let nonce = std::mem::replace(&mut self.nonce, hex::encode(rand::random::<[u8; 16]>()));

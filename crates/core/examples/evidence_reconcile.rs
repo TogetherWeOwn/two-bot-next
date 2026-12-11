@@ -19,7 +19,6 @@
 //! --rows staging_rows.json --revision <deploy-sha> --window
 //! 2026-10-09T20-11-06Z [--out-dir .]`
 
-// Local reconcile CLI intentionally reports its result to stdout/stderr.
 #![allow(clippy::print_stdout)]
 #![allow(clippy::print_stderr)]
 

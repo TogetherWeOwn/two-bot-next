@@ -15,7 +15,6 @@ const COMMAND_SEPARATOR: &str = " · ";
 /// longest footer. The repeated description is budgeted here. Pass definitions
 /// from one confirmed snapshot.
 pub fn plan_discovery(defs: &[CommandDefinition], reserved: usize) -> Result<Vec<Page>, PlanError> {
-    // Bound formatting before allocating the catalog or joined commands.
     if defs.len() > GUILD_COMMAND_LIMIT
         || defs.iter().any(|def| {
             def.name.is_empty() || def.name.chars().nth(MAX_COMMAND_NAME_CHARS).is_some()
@@ -35,8 +34,6 @@ fn task_instructions(defs: &[CommandDefinition]) -> String {
     if member_command("rank") {
         tasks.push("**Check your progress** · Run `/rank` to see your XP, level, and server rank.");
     }
-    // The catalog uses /textchannels to identify the voice set. Check its
-    // permission too, since an older custom row can share either name.
     let manage_channels = PERM_MANAGE_CHANNELS.to_string();
     let voice_published = defs.iter().any(|def| {
         def.name == "textchannels"
@@ -55,7 +52,6 @@ fn plan_catalog(
 ) -> Result<Vec<Page>, PlanError> {
     let description = format!("{}\n{}", catalog.heading, catalog.closing_note);
     let groups: Vec<_> = catalog.sections.iter().flat_map(group_fragments).collect();
-    // The planner keeps this fragment whole and places it before the groups.
     let blocks: Vec<_> = (!tasks.is_empty())
         .then_some(Block::DescriptionFragment(tasks))
         .into_iter()
@@ -69,7 +65,6 @@ fn plan_catalog(
         .checked_sub(reserved)
         .and_then(|left| left.checked_sub(inside))
         .ok_or(PlanError)?;
-    // A tight caller budget must not make the planner split an escaped field.
     if blocks.iter().any(
         |b| matches!(b, Block::Field(title, value) if text_len(title) + text_len(value) > budget),
     ) {

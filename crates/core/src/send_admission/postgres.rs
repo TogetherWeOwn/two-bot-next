@@ -48,8 +48,6 @@ impl PgSendAdmission {
     }
 }
 
-// Reserve space for the DB clock too. Unrepresentable timing becomes an
-// indefinite hold, never a shorter guessed delay or arithmetic wraparound.
 fn finite_delay(cooldown: Option<SendCooldown>) -> Option<i64> {
     match cooldown {
         Some(SendCooldown::FiniteMs(ms)) if ms <= i64::MAX as u64 / 2 => Some(ms as i64),
@@ -157,8 +155,6 @@ impl PgSendAdmission {
 
     fn claim(&self, at: Option<Instant>) -> ClaimFuture<'_> {
         Box::pin(async move {
-            // Commit precedes sending. An unconfirmed commit cannot grant another sender.
-            // Stamp the database clock to allow later reclaim after the lease.
             let query = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms) \
@@ -200,13 +196,6 @@ impl PgSendAdmission {
                     generation,
                 })));
             }
-            // The lane is held. A fresh holder still blocks, but a holder dead
-            // past the lease (crashed process, or a completion lost to a
-            // storage outage) is reclaimed here: the generation bump turns the
-            // dead holder's late completion into `StaleClaim`, and the fresh
-            // stamp gives the new holder its own full lease. The reclaim is
-            // one atomic statement, so racing reclaimers elect exactly one
-            // winner. Indefinite and finite-cooldown holds never reclaim.
             let query = sqlx::query(
                 "UPDATE public.discord_send_admission SET \
                    in_flight = TRUE, \

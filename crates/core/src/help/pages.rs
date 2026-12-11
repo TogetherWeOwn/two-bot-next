@@ -64,7 +64,7 @@ pub fn plan(blocks: &[Block<'_>], outside: usize, inside: usize) -> Result<Vec<P
             let name = (n != 0).then_some(name);
             let value = (v != 0 || matches!(block, Block::Description(_))).then_some(value);
             for part in [name, value].into_iter().flatten() {
-                let separator = join.replace('\n'); // Remember even non-emitting parts.
+                let separator = join.replace('\n');
                 units = charge(units, usize::from(separator.is_some()))?;
                 atoms.extend(separator.into_iter().chain(part.chars()).map(Atom::Text));
             }
@@ -80,7 +80,6 @@ enum Atom {
 }
 
 fn pack(atoms: Vec<Atom>, total: usize, desc_limit: usize) -> Result<Vec<Page>, PlanError> {
-    // Boundaries in reverse order: suffix total, description units, fields, score, next cut.
     let (mut suffix, mut ends) = (vec![(0, 0, 0, 0, 0)], VecDeque::<usize>::new());
     let (mut used, mut desc, mut fields, mut scanned, mut right_text) = (0, 0, 0, 0, false);
     let glyph = |ch: char| has_message_text(ch.encode_utf8(&mut [0; 4]));
@@ -100,7 +99,6 @@ fn pack(atoms: Vec<Atom>, total: usize, desc_limit: usize) -> Result<Vec<Page>, 
         }
         right_text = f == 0;
         (used, desc, fields) = (used + d + f, desc + d, fields + usize::from(f != 0));
-        // Admit ends after visible content, evict over-budget ends, and keep the furthest tie.
         if visible {
             for end in (scanned..suffix.len()).filter(|&i| suffix[i].3 != usize::MAX) {
                 let score = suffix[end].3;
@@ -111,7 +109,6 @@ fn pack(atoms: Vec<Atom>, total: usize, desc_limit: usize) -> Result<Vec<Page>, 
             }
             scanned = suffix.len();
         }
-        // Extending left still only increases the cost: the previous leading separator now counts.
         while ends.front().is_some_and(|&end| {
             let (u, d, f, ..) = suffix[end];
             used - u - prefix > total
