@@ -44,8 +44,6 @@ impl Fixture {
             "test containers only"
         );
         assert_eq!(options.get_username(), "agent_test", "test identity only");
-        // Threat-model F6: tests opt into `LocalOnly` explicitly rather than
-        // inheriting the process `TWO_DATABASE_TLS` value.
         let admin = two_bot_store::connect_pool_with_tls(
             &url,
             two_bot_core::database_tls::TlsPolicy::LocalOnly,
@@ -79,7 +77,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA IF EXISTS {}_web_v1 CASCADE; DROP SCHEMA {} CASCADE",
             self.schema, self.schema
@@ -126,12 +123,9 @@ async fn funnel_appends_accumulate_rollback_journal_rows() {
     let f = Fixture::new().await;
     let store = PgFunnelStore::new(f.pool.clone());
 
-    // Nothing is journaled before the wired path runs.
     assert_eq!(f.journal_count().await, 0);
     assert_eq!(watermark_for(&f.pool, "events").await.unwrap(), None);
 
-    // Three appends of the wired path, one of them through the sync seam:
-    // the writer must live in the shared append core, not in one wrapper.
     let stamps = [
         "2026-09-29T12:00:00.000Z",
         "2026-09-29T12:05:00.000Z",
@@ -153,7 +147,6 @@ async fn funnel_appends_accumulate_rollback_journal_rows() {
             .inserted
     );
 
-    // A duplicate append writes no event row, so it journals nothing.
     assert!(
         !store
             .try_record(&join_at(stamps[0]))
@@ -170,8 +163,6 @@ async fn funnel_appends_accumulate_rollback_journal_rows() {
         "each committed append left exactly one journal row"
     );
 
-    // The journal rows are complete insert entries naming the events rows
-    // they evidence, in append order, with no pre-image to restore from.
     let rows = entries_since(&f.pool, "events", 0).await.unwrap();
     assert_eq!(rows.len(), 3);
     for (row, event_id) in rows.iter().zip(&event_ids) {
@@ -186,8 +177,6 @@ async fn funnel_appends_accumulate_rollback_journal_rows() {
     }
     assert!(rows.windows(2).all(|pair| pair[0].id < pair[1].id));
 
-    // The events watermark and the global restorable point track the
-    // newest journaled append.
     let newest = rows.last().unwrap().id;
     assert_eq!(
         watermark_for(&f.pool, "events").await.unwrap(),
@@ -195,8 +184,6 @@ async fn funnel_appends_accumulate_rollback_journal_rows() {
     );
     assert_eq!(restorable_point(&f.pool).await.unwrap(), newest);
 
-    // A later run of the wired path (a fresh store over the same database,
-    // as after a restart) keeps accumulating instead of starting over.
     let rerun = PgFunnelStore::new(f.pool.clone());
     assert!(
         rerun
@@ -226,17 +213,12 @@ async fn journal_write_failure_leaves_funnel_append_unaffected_with_diagnostic()
     let f = Fixture::new().await;
     let store = PgFunnelStore::new(f.pool.clone());
 
-    // Fault injection, local to this fixture's disposable schema: the
-    // journal table is renamed away, so every journal attempt fails while
-    // the primary tables stay fully writable.
     sqlx::query("ALTER TABLE rollback_journal RENAME TO rollback_journal_fault")
         .execute(&f.pool)
         .await
         .unwrap();
     let log_start = capture.text().len();
 
-    // The primary append still succeeds end to end: outcome, event row and
-    // members projection are exactly as if journaling had worked.
     let outcome = store
         .try_record(&join_at("2026-09-29T12:00:00.000Z"))
         .await
@@ -250,15 +232,12 @@ async fn journal_write_failure_leaves_funnel_append_unaffected_with_diagnostic()
         "the members projection is part of the primary write"
     );
 
-    // The failure is evidence-only, not silent: a WARN-or-above diagnostic
-    // naming the rollback journal was emitted for the faulted append.
     let logged = capture.text()[log_start..].to_lowercase();
     assert!(
         logged.contains("rollback") && (logged.contains("warn") || logged.contains("error")),
         "faulted append must emit a rollback-journal diagnostic, got: {logged}"
     );
 
-    // No partial evidence survived the fault: no journal row, no watermark.
     sqlx::query("ALTER TABLE rollback_journal_fault RENAME TO rollback_journal")
         .execute(&f.pool)
         .await
@@ -266,8 +245,6 @@ async fn journal_write_failure_leaves_funnel_append_unaffected_with_diagnostic()
     assert_eq!(f.journal_count().await, 0);
     assert_eq!(watermark_for(&f.pool, "events").await.unwrap(), None);
 
-    // The writer is not latched off by the failure: the next append on the
-    // healed schema journals normally.
     assert!(
         store
             .try_record(&join_at("2026-09-29T12:05:00.000Z"))

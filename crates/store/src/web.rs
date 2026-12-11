@@ -36,7 +36,6 @@ pub async fn apply_web_contract(pool: &Pool<Postgres>) -> Result<(), sqlx::Error
     }
     let quoted = format!("\"{}\"", contract_schema.replace('"', "\"\""));
     let sql = WEB_V1_SQL.replace("web_v1", &quoted);
-    // Only the schema identifier varies; double quotes are escaped above.
     sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
         .execute(&mut *tx)
         .await?;

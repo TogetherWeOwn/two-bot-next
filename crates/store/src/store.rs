@@ -128,11 +128,6 @@ async fn record_async(
     event: &FunnelEvent,
     observed_at: Option<&str>,
 ) -> Result<RecordOutcome, sqlx::Error> {
-    // Build the insert row through the shared observation helpers so durable
-    // inserts stamp exactly like memory: the hint lands verbatim in the blob,
-    // invalid hints and non-membership events keep the event payload as-is.
-    // `preserve_order` keeps insertion order so metadata bytes match legacy
-    // `JSON.stringify` (no key sorting).
     let mut new_row = StoredRow::from(event);
     if let Some(hint) = observed_at {
         set_observation(&mut new_row, hint);
@@ -148,9 +143,6 @@ async fn record_async(
     sqlx::query("LOCK TABLE events, members, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    // Privacy gate, inside the write transaction: a suppressed pair or a
-    // guild-disabled analytics family drops the write (and any duplicate
-    // reconfirmation below) with no event row and no members projection.
     if two_bot_core::privacy::ingestion_blocked_in(
         &mut tx,
         &guild_id,
@@ -162,9 +154,6 @@ async fn record_async(
         tx.rollback().await?;
         return Ok(RecordOutcome { inserted: false });
     }
-    // A suppressed inviter's attribution never re-enters through a join they
-    // did not perform: strip `inviterId` from `member_join` metadata when the
-    // inviter is suppressed, keeping the joiner's own row intact.
     let mut metadata = new_row.metadata.as_ref().map(|v| v.to_string());
     if event.event_type.as_str() == "member_join" {
         if let Some(inviter) = two_bot_core::privacy::inviter_in_metadata(metadata.as_deref()) {
@@ -193,20 +182,9 @@ async fn record_async(
     let Some((event_row_id,)) = inserted else {
         let outcome = advance_duplicate(&mut tx, event, &key, observed_at).await?;
         tx.commit().await?;
-        // Duplicates write no event row, so they journal nothing.
         return Ok(outcome);
     };
     project_event(&mut tx, event, &guild_id).await?;
-    // Rollback-journal writer for the `PgFunnelStore` seam (the production
-    // gateway batch writer in `cutover::gateway_session` journals its own
-    // appends the same way): each `PgFunnelStore` funnel append leaves one
-    // `events` insert entry naming the inserted row, journaled inside the
-    // primary transaction under a savepoint so the row and its evidence
-    // commit atomically — no crash window between a primary commit and a
-    // second journal transaction can leave a committed row unjournaled.
-    // Evidence-only and best-effort: only journal statement errors are
-    // isolated by rolling back the savepoint; they never fail or alter the
-    // primary write.
     let entry = crate::journal::JournalEntry {
         table_name: "events".to_owned(),
         row_identity: event_row_id.to_string(),
@@ -268,12 +246,8 @@ async fn advance_duplicate(
             .fetch_optional(&mut **tx)
             .await?;
     let Some((current_meta,)) = current else {
-        // Unreachable: rows are append-only, so the lost insert race that
-        // reached this path still left a row behind. Report the duplicate.
         return Ok(RecordOutcome { inserted: false });
     };
-    // Only metadata participates in the maximum; the scratch row reuses the
-    // shared helper so durable convergence matches memory exactly.
     let mut stored = StoredRow {
         metadata: parse_metadata(current_meta.as_deref())?,
         ..StoredRow::from(event)
@@ -290,9 +264,6 @@ async fn advance_duplicate(
         .execute(&mut **tx)
         .await?;
         if updated.rows_affected() != 1 {
-            // Another writer replaced the locked value out from under this
-            // compare-and-swap: surface the lost update loudly instead of
-            // reporting a quiet duplicate with a dropped maximum.
             return Err(sqlx::Error::RowNotFound);
         }
     }
@@ -305,8 +276,6 @@ async fn fetch_membership_paged(
     member_id: Snowflake,
 ) -> Result<Option<MembershipPage>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // One snapshot across pages: a reconfirmation cannot move observation
-    // evidence while the fold is crossing the page boundary.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         .execute(&mut *tx)
         .await?;
@@ -353,8 +322,6 @@ async fn fetch_member_rows(
     guild_id: Snowflake,
     member_id: Snowflake,
 ) -> Result<Vec<StoredRow>, sqlx::Error> {
-    // `ORDER BY id` mirrors memory's insertion-ordered readback; projection
-    // itself never uses arrival order.
     sqlx::query(
         "SELECT event_type, member_id, guild_id,
                 to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"') AS occurred_at,
@@ -488,8 +455,6 @@ async fn project_event(
                 .execute(&mut **tx)
                 .await?;
         }
-        // Log-only rows: no projection column, recency untouched (they carry
-        // their own channel attribution via `source`).
         EventType::InviteClick
         | EventType::OnboardingPrompted
         | EventType::GameRolesSelected
@@ -523,11 +488,6 @@ async fn advance_activity(
 impl FunnelStore for PgFunnelStore {
     fn mark_bot(&self, guild_id: Snowflake, member_id: Snowflake) {
         crate::retry::block_on_retry(&self.handle, || async {
-            // Suppressed pairs stay unwritten: the flag would create a
-            // per-user `members` row for a member who opted out. The gate
-            // runs inside the write transaction under the shared table lock
-            // so a concurrent opt-out purge cannot slip between gate and
-            // write.
             let mut tx = self.pool.begin().await?;
             sqlx::query("LOCK TABLE members, privacy_opt_outs IN ROW EXCLUSIVE MODE")
                 .execute(&mut *tx)
@@ -588,10 +548,6 @@ impl FunnelStore for PgFunnelStore {
         let member_id = snowflake_text(member_id);
         let at = at.to_owned();
         crate::retry::block_on_retry(&self.handle, || async {
-            // Suppressed pairs stay untouched: the bump would create or
-            // refresh a per-user `members` row for a member who opted out.
-            // Like `mark_bot`, the gate runs under the shared table lock so
-            // a concurrent opt-out cannot slip between gate and write.
             let mut tx = self.pool.begin().await?;
             sqlx::query("LOCK TABLE members, privacy_opt_outs IN ROW EXCLUSIVE MODE")
                 .execute(&mut *tx)
@@ -657,12 +613,6 @@ impl FunnelStore for PgFunnelStore {
                     error = %error,
                     "funnel next_message_rung degraded to None after retries"
                 );
-                // Fail closed as ladder-full: `None` fills no rung this
-                // window, so an outage under-counts instead of inventing
-                // milestones. This is the opposite of the empty-ladder
-                // answer (`Some(FirstMessage)`): every message during the
-                // outage fills nothing, and the next healthy message
-                // re-reads the true ladder — no stuck state.
                 return None;
             }
         };
@@ -710,12 +660,6 @@ impl FunnelStore for PgFunnelStore {
                     error = %error,
                     "funnel has_event degraded to false after retries"
                 );
-                // Fail closed as unseen: `false` re-runs the follow-up write,
-                // which is idempotent (insert-first arbitration dedupes),
-                // rather than skipping a genuinely new event. Concurrent
-                // callers already race this way on the healthy path, so
-                // downstream tolerates the duplicate claim; the store itself
-                // stays exact.
                 false
             }
         }
@@ -746,9 +690,6 @@ impl MembershipStore for PgFunnelStore {
                     error = %error,
                     "funnel membership_rows degraded to empty after retries"
                 );
-                // Fail closed as no rows: projecting zero rows yields `None`,
-                // the same unknown-member answer as a never-seen member —
-                // never a fabricated row.
                 Vec::new()
             }
         }
@@ -936,8 +877,6 @@ mod privacy_lock_tests {
             let store = PgFunnelStore::new(writer_pool);
             for i in 0..30 {
                 let at = format!("2026-10-13T00:{i:02}:00.000Z");
-                // `try_record` is async (no sync bridge); serialization
-                // errors on the rarest timing are retried once.
                 let event = join_event(guild, member, &at);
                 if store.try_record(&event).await.is_err() {
                     let _ = store.try_record(&event).await;
@@ -1011,7 +950,6 @@ mod privacy_lock_tests {
         .unwrap();
         assert_eq!(rows, 0, "no bump or flag row survives the opt-out");
 
-        // Other members still bump after the race.
         let store = PgFunnelStore::new(pool.clone());
         store.touch_activity(
             guild,

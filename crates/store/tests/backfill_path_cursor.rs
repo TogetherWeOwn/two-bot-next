@@ -41,10 +41,6 @@ fn assert_invalid_cursor_error(result: Result<String, BackfillHistoryError>) {
     }
 }
 
-// --- Green paths: zero or one cursor, byte-identical to the old builder ---
-
-// --- Red paths: every impossible combination errs, none panics ---
-
 #[test]
 fn before_and_after_cursor_combination_returns_typed_error() {
     assert_invalid_cursor_error(history_messages_path("123", 2, Some("1"), Some("2"), None));

@@ -99,8 +99,6 @@ use two_bot_discord::{
 };
 use two_bot_store::{migrate, DB_POOL_MAX};
 
-// ── Fixture ids (numeric snowflakes: the executor route parser needs u64) ──
-
 const GUILD_ID: &str = "2222";
 const EVENT_ID: &str = "3333";
 const CHANNEL_ID: &str = "4444";
@@ -111,10 +109,6 @@ const USER_A: &str = "111111111111111111";
 const USER_B: &str = "222222222222222222";
 const USER_C: &str = "333333333333333333";
 const BLOCKED_USER: &str = "999999999999999999";
-
-// ── Lean loopback double (as in backfill_ratelimit.rs) ────────────────────
-// Scripted HTTP server: replays a response queue while recording every
-// request's method + full path (query included) on the mock side.
 
 #[derive(Debug, Clone)]
 struct FakeResponse {
@@ -467,10 +461,6 @@ async fn fetch_all_pins(exec: &ActionExecutor) -> Result<Vec<FetchedPin>, String
     Err("pins listing did not terminate".to_owned())
 }
 
-// ── Persist helpers (mirror the builder's SQL byte for byte) ───────────────
-// Privacy fence: ids/timestamps/enums only. No message bodies, no
-// custom-status text, no payload columns.
-
 async fn put_event_user(pool: &Pool<Postgres>, user_id: &str) {
     sqlx::query(
         "INSERT INTO backfill_event_users (guild_id, event_id, user_id, observed_at)
@@ -513,8 +503,6 @@ async fn put_pin(pool: &Pool<Postgres>, pin: &FetchedPin) {
     .await
     .unwrap();
 }
-
-// ── Disposable-DB fixture (as in backfill_cursors.rs) ──────────────────────
 
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
@@ -591,8 +579,6 @@ impl Fixture {
     }
 }
 
-// ── Fixture pages ──────────────────────────────────────────────────────────
-
 fn event_user_row(id: &str) -> serde_json::Value {
     serde_json::json!({
         "user_id": id,
@@ -616,7 +602,6 @@ fn limit_of(path: &str) -> Option<u64> {
         .find_map(|pair| pair.strip_prefix("limit=")?.parse::<u64>().ok())
 }
 
-// (1a) Event-users pagination runs through the rate-limit client with max 100.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
 async fn event_users_paginate_through_rate_limit_client_with_max_100() {
@@ -643,8 +628,6 @@ async fn event_users_paginate_through_rate_limit_client_with_max_100() {
         vec![USER_A.to_owned(), USER_B.to_owned(), USER_C.to_owned()]
     );
 
-    // Pagination proof: three paced reads, every one capped at the documented
-    // maximum, follow-ups carrying the last-seen id as `after`.
     let seen = mock.requests();
     assert_eq!(seen.len(), 3, "event-users must paginate across pages");
     assert!(seen.iter().all(|r| r.method == "GET"), "reads only");
@@ -675,7 +658,6 @@ async fn event_users_paginate_through_rate_limit_client_with_max_100() {
         seen[2].path
     );
 
-    // End-to-end: the fetched ids persist as metadata-only rows.
     let f = Fixture::new().await;
     for id in &ids {
         put_event_user(&f.pool, id).await;
@@ -693,7 +675,6 @@ async fn event_users_paginate_through_rate_limit_client_with_max_100() {
     mock.shutdown().await;
 }
 
-// (1b) Reaction-users pagination runs through the rate-limit client.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
 async fn reaction_users_paginate_through_rate_limit_client() {
@@ -762,7 +743,6 @@ async fn reaction_users_paginate_through_rate_limit_client() {
     mock.shutdown().await;
 }
 
-// (1c) Pins listing runs through the rate-limit client and persists metadata.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
 async fn pins_list_through_rate_limit_client_persists_metadata_only() {
@@ -822,8 +802,6 @@ async fn pins_list_through_rate_limit_client_persists_metadata_only() {
         seen.iter().map(|r| &r.path).collect::<Vec<_>>()
     );
 
-    // Metadata only: ids + instants persist; there is nowhere for a body to go
-    // (the schema test below pins the exact columns).
     let f = Fixture::new().await;
     for pin in &pins {
         put_pin(&f.pool, pin).await;
@@ -847,13 +825,9 @@ async fn pins_list_through_rate_limit_client_persists_metadata_only() {
     mock.shutdown().await;
 }
 
-// (2) Blocklisted users are skipped for per-user rows; aggregates keep counting.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
 async fn blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting() {
-    // Fixture blocklist modelling the TOG-22850 opt-out: the builder must wire
-    // this predicate to the real blocklist lookup. The aggregate (total seen)
-    // counts everyone; only per-user row writes skip the blocked id.
     let blocklisted: HashSet<String> = [BLOCKED_USER.to_owned()].into_iter().collect();
 
     let mock = FakeRest::start(
@@ -888,7 +862,6 @@ async fn blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_count
         .await
         .expect("reaction-users catch-up for the blocklist case");
 
-    // Aggregates count every id the API returned, blocked included.
     assert_eq!(event_ids.len(), 2);
     assert_eq!(reaction_ids.len(), 2);
 
@@ -942,7 +915,6 @@ async fn blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_count
     reaction_mock.shutdown().await;
 }
 
-// (3) Persisted rows hold ids/timestamps/enums only.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
 async fn persisted_rows_hold_ids_timestamps_enums_only() {
@@ -958,7 +930,6 @@ async fn persisted_rows_hold_ids_timestamps_enums_only() {
     )
     .await;
 
-    // Exact column pins: any body/status-text/payload column fails this.
     for (table, expected) in [
         (
             "backfill_event_users",
@@ -1013,7 +984,6 @@ async fn persisted_rows_hold_ids_timestamps_enums_only() {
         assert_eq!(columns, expected, "{table} must hold ids/timestamps only");
     }
 
-    // Round-trips are opaque ids, never bodies.
     let user: String = sqlx::query_scalar(
         "SELECT user_id FROM backfill_event_users WHERE guild_id = $1 AND event_id = $2",
     )
@@ -1026,7 +996,6 @@ async fn persisted_rows_hold_ids_timestamps_enums_only() {
     f.finish().await;
 }
 
-// (4) Resume continues from persisted cursors per family.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
 async fn resume_continues_from_persisted_cursors_per_family() {
@@ -1043,15 +1012,12 @@ async fn resume_continues_from_persisted_cursors_per_family() {
         .await
         .expect("checkpoint pins");
 
-    // Crash-restart: only durably persisted cursors survive.
     f.restart_pool().await;
     assert_eq!(
         get_backfill_cursor(&f.pool, "event_users").await.unwrap(),
         Some(USER_A.to_owned())
     );
 
-    // The resumed event-users fetch starts after the persisted cursor: the
-    // fake serves the post-cursor page, and the first request must carry it.
     let mock = FakeRest::start(
         vec![
             FakeResponse::json(200, serde_json::json!([event_user_row(USER_C)])),
@@ -1067,7 +1033,6 @@ async fn resume_continues_from_persisted_cursors_per_family() {
         .expect("event_users must have a persisted cursor");
     assert_eq!(cursor, USER_A);
 
-    // Resume manually from the cursor: the first read carries `after=<cursor>`.
     let path = event_users_path(Some(&cursor));
     assert!(path.contains(&format!("after={USER_A}")));
     let observed = exec
@@ -1080,7 +1045,6 @@ async fn resume_continues_from_persisted_cursors_per_family() {
     assert_eq!(page.len(), 1);
     assert_eq!(event_user_id(&page[0]).as_deref(), Some(USER_C));
 
-    // Checkpoint the new cursor; the other families are untouched.
     put_backfill_cursor(&f.pool, "event_users", USER_C)
         .await
         .expect("advance event_users");

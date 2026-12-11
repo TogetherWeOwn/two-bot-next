@@ -75,7 +75,6 @@ impl std::fmt::Display for BackfillCursorError {
 impl std::fmt::Debug for BackfillCursorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            // Never the payload: derived `Debug` would print the whole sqlx chain.
             Self::Db(_) => write!(f, "Db"),
             Self::Invalid(reason) => write!(f, "Invalid({reason:?})"),
         }
@@ -84,7 +83,6 @@ impl std::fmt::Debug for BackfillCursorError {
 
 impl std::error::Error for BackfillCursorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Never the payload: the sqlx chain carries URLs and statements.
         None
     }
 }

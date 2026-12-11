@@ -60,7 +60,6 @@ impl std::fmt::Display for BackfillHistoryError {
 impl std::fmt::Debug for BackfillHistoryError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            // Never the payload: derived `Debug` would print the whole sqlx chain.
             Self::Db(_) => write!(f, "Db"),
             Self::Invalid(reason) => write!(f, "Invalid({reason:?})"),
         }
@@ -69,7 +68,6 @@ impl std::fmt::Debug for BackfillHistoryError {
 
 impl std::error::Error for BackfillHistoryError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Never the payload: the sqlx chain carries URLs and statements.
         None
     }
 }
@@ -162,11 +160,6 @@ mod tests {
 
     #[test]
     fn db_error_display_and_debug_hide_sqlx_text() {
-        // Fail-closed regression: ordinary non-pattern text such as
-        // `invalid member display name` matches no token redactor, so the
-        // fixed Display/Debug/source must drop it structurally. The
-        // `InvalidArgument` case is the strongest one: its message is
-        // verbatim caller text, the exact shape a pattern redactor keeps.
         for raw in [
             sqlx::Error::InvalidArgument("invalid member display name".into()),
             sqlx::Error::RowNotFound,
@@ -220,9 +213,6 @@ mod tests {
             (None, Some("2"), Some("3")),
             (Some("1"), Some("2"), Some("3")),
         ] {
-            // `expect_err` plus a non-constant `matches!` keeps the test free
-            // of `panic!` literals (rust-panic-in-prod gate) and of
-            // `assert!(false, ..)` (clippy::assertions-on-constants).
             let err = history_messages_path("123", 2, before, after, around)
                 .expect_err("expected typed Invalid cursor error");
             assert!(

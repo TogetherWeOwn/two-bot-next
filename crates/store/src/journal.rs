@@ -46,7 +46,6 @@ use thiserror::Error;
 /// each cutover-chain feature table and side-effect ledger. The cutover
 /// procedure treats a write to a table outside this list as uncovered.
 pub const COVERED_TABLES: &[&str] = &[
-    // S6 bot chain (`crates/store/migrations/0400-0405`).
     "events",
     "members",
     "invite_snapshots",
@@ -58,19 +57,16 @@ pub const COVERED_TABLES: &[&str] = &[
     "scheduled_events",
     "counter_snapshots",
     "member_exclusions",
-    // Operational audit + delivery ledger.
     "operational_audit_log",
     "audit_kill_switch",
     "automation_audit_log",
     "announcements_audit_log",
-    // Internal actions: intents, idempotency, nonces, deliveries.
     "internal_action_log",
     "internal_action_roles",
     "internal_idempotency",
     "internal_nonces",
     "internal_discord_events",
     "internal_event_keys",
-    // Scheduling, gateway sessions, guild settings.
     "scheduled_messages",
     "gateway_sessions",
     "guild_settings",
@@ -78,7 +74,6 @@ pub const COVERED_TABLES: &[&str] = &[
     "guild_settings_audit",
     "guild_settings_versions",
     "guild_settings_allocator",
-    // Engagement features.
     "sticky_messages",
     "lfg_posts",
     "lfg_roles",
@@ -96,7 +91,6 @@ pub const COVERED_TABLES: &[&str] = &[
     "self_role_audit",
     "self_role_panel_claims",
     "join_risk_flags",
-    // Moderation + leveling ledgers.
     "moderation_audit",
     "moderation_lockdowns",
     "moderation_channel_executions",
