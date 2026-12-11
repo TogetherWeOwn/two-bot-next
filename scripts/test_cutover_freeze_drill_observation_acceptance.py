@@ -104,7 +104,6 @@ class ObservedDiscord:
                 inert = self.restore_inert == "slowmode"
             if not inert:
                 channel["rate_limit_per_user"] = seconds
-            # An ACK payload claims success even for an inert write.
             return 200, {**copy.deepcopy(channel), "rate_limit_per_user": seconds}
         if (method, path) == ("PUT", OVERWRITE_PATH):
             inert = (self.restore_inert == "overwrite" if self.restoring

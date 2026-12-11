@@ -125,8 +125,6 @@ def replay_layer(instructions, root, stage):
             operations.append(("copy", [sources, destination]))
         elif kind == "run":
             operations.extend(_run_commands(instruction[4:]))
-    # A caller may supply an existing layer. Refuse its symlink escapes too;
-    # replay itself creates only directories and ordinary file contents.
     for kind, operands in operations:
         paths = (operands[1],) if kind in ("copy", "echo") else operands
         if kind == "copy":
@@ -159,8 +157,6 @@ def main():
     parser.add_argument("--cargo", action="store_true")
     args = parser.parse_args()
 
-    # Both images must retain the complete dependency layer. Print no PASS
-    # until every layer and wiring pin holds, including the voice-probe copy.
     reports = []
     for dockerfile in ("Dockerfile", "crates/voice-probe/Dockerfile"):
         layer = (ROOT / dockerfile).read_text().split("COPY . .", 1)[0]
@@ -199,7 +195,6 @@ def main():
                 + (", cargo fetch --locked passed" if args.cargo
                    else " (Cargo not run)"))
 
-    # The root image's default build must not pull the experimental probe in.
     workspace = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]
     members = workspace["members"]
     require("crates/voice-probe" in members,

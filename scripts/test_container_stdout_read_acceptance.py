@@ -51,7 +51,7 @@ WINDOW_END = datetime(2026, 10, 11, 12, 20, 0, tzinfo=timezone.utc)
 WINDOW_START = WINDOW_END - timedelta(minutes=5)
 MID = datetime(2026, 10, 11, 12, 18, 0, tzinfo=timezone.utc)
 
-SNOWFLAKE_INT = 987654321098765432  # 18 digits: Discord-snowflake shaped
+SNOWFLAKE_INT = 987654321098765432
 SNOWFLAKE_TEXT = str(SNOWFLAKE_INT)
 CANONICAL_RUN_ID = "1791721100000000000-1"
 # Assembled at run time so no scanner mistakes the sentinel for a real id.
@@ -79,7 +79,6 @@ def answer_with(events):
 
 class AcceptanceBase(unittest.TestCase):
     def setUp(self):
-        # The matrix is fully offline: any real connection attempt is a bug.
         refused = AssertionError("network access is disabled in this suite")
         for patcher in (mock.patch.object(socket.socket, "connect", side_effect=refused),
                         mock.patch.object(socket, "create_connection", side_effect=refused)):
@@ -128,7 +127,6 @@ class WindowAcceptance(AcceptanceBase):
             make_event(MID, marker),
             make_event(WINDOW_START - timedelta(seconds=1), "stale"),
         ]
-        # No partial success: even the in-window event's text stays unpublished.
         self.assert_failed_closed(events, hidden=(marker, "stale"))
 
 class LimitAcceptance(AcceptanceBase):

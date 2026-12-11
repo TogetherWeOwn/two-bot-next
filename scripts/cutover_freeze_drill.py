@@ -41,10 +41,6 @@ from script_intake import (
     unique_object as _unique_json_object,
 )
 
-# Pinned identity guards. Sources: crates/core/src/backup/guild_config.rs
-# (TWO_STAGING_GUILD_ID, STAGING_BOT_APPLICATION_ID) and
-# crates/cutover/src/lib.rs (LIVE_GUILD_ID). No snowflake may be added here
-# without updating those authorities first.
 STAGING_GUILD_ID = "1545644954272137297"
 LIVE_GUILD_ID = "326474832151838730"
 STAGING_APPLICATION_ID = "1469137636663758888"
@@ -56,10 +52,6 @@ LIVE_TRANSPORT = "staging-discord-rest"
 BODY_CAP = 64 << 10
 REDIRECT_STATUSES = (301, 302, 303, 307, 308)
 
-# Drill bounds mirror crates/core/src/channel_moderation.rs: slowmode
-# 0..=21600 (0 disables) and the lockdown bits: SEND_MESSAGES (2048) plus
-# SEND_MESSAGES_IN_THREADS, CREATE_PUBLIC_THREADS, CREATE_PRIVATE_THREADS and
-# ADD_REACTIONS (`LOCKDOWN_BITS`).
 MAX_SLOWMODE_SECONDS = 21_600
 SEND_MESSAGES_BIT = 2048
 LOCKDOWN_BITS = SEND_MESSAGES_BIT | (1 << 6) | (1 << 35) | (1 << 36) | (1 << 38)
@@ -593,9 +585,6 @@ def evidence_shape(outcome, transport, run_id):
             "restore": outcome.get("restore")}
 
 
-# Ordered step names printed by the dry-run plan. Mirrors the nine
-# timer.run calls in run_drill; the dry-run acceptance suite pins both
-# surfaces to this order.
 DRY_RUN_STEPS = ("baseline-read", "freeze-notice-post", "slowmode-on",
                  "lockdown", "command-surface-verify", "slowmode-restore",
                  "unlock-restore", "notice-delete", "restore-verify")
@@ -672,10 +661,6 @@ def main(argv=None, call=None):
         transport = MOCK_TRANSPORT
     channel = args.channel_id or "mock-drill-channel"
     if args.dry_run:
-        # Guards above already validated guild, reason, transport mode and
-        # (for live) confirm, channel and token exactly like the live path.
-        # Run the read-only baseline step so a wrong-guild or already-locked
-        # channel refuses exactly like live step 1, then print the plan.
         try:
             _read_baseline(call, channel)
         except DrillError as error:

@@ -1,4 +1,3 @@
-// Offline exporter preconditions: no legacy dependencies, network or DB required.
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,8 +29,6 @@ function fixture(t) {
   git('add', '.');
   git('-c', 'user.name=Fixture', '-c', 'user.email=fixture@example.invalid',
     'commit', '--quiet', '-m', 'test: initial offline fixture');
-  // Deliberately not the real frozen commit: dirty validation must run BEFORE
-  // revision validation, dependency resolution and source imports.
   assert.notEqual(git('rev-parse', 'HEAD'), frozenRevision);
   const output = join(scratch, 'golden.json');
   writeFileSync(output, sentinel);

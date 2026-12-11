@@ -39,14 +39,11 @@ QUERY_PATH = f"/accounts/{ACCOUNT}/workers/observability/telemetry/query"
 TOKEN = "tok-" + "A1b2C3d4" * 4  # fake; assembled so no scanner mistakes it for a credential
 TS_MS = int(datetime(2026, 10, 11, 12, 18, tzinfo=timezone.utc).timestamp() * 1000)
 
-# Hostile markers are assembled at run time so the file stays scanner-clean,
-# and stay short enough to survive redaction had they ever reached an event.
+# Hostile markers are assembled at run time so the file stays scanner-clean.
 HOSTILE_KEY = "hos" + "tile" + "-dup-key"
 HOSTILE_VALUE = "hos" + "tile" + "-dup-value-9"
 
 EMPTY_RESULT = '{"events": {"events": []}}'
-# Duplicate-key answers. Pre-fix each parses last-wins; post-fix the
-# transport itself refuses every one with bad_response.
 CONFLICT_TRUE_WINS = (
     '{"success": false, "result": %s, "success": true}' % EMPTY_RESULT
 ).encode()

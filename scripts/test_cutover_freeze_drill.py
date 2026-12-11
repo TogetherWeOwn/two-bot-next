@@ -25,8 +25,6 @@ REASON = "cutover freeze rehearsal (staging only)"
 
 class DrillTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the harness only gets the mock
-        # transport or an injected double here, never live network.
         guard = mock.patch("urllib.request.OpenerDirector.open",
                            side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -64,7 +62,6 @@ class DrillTests(unittest.TestCase):
         self.assertEqual(outcome["result"], "fail")
         failed = [s for s in outcome["steps"] if s["result"] == "fail"]
         self.assertEqual([s["name"] for s in failed], ["command-surface-verify"])
-        # Best-effort restore ran: the channel is back to baseline.
         self.assertEqual(call.state["channel"]["rate_limit_per_user"], 0)
         self.assertEqual(call.state["channel"]["permission_overwrites"], [])
         self.assertEqual(call.state["notices"], {})

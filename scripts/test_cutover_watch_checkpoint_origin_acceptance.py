@@ -38,25 +38,19 @@ PRODUCTION_B = "https://two-bot-next.example.workers.dev"
 STAGING = (
     "https://two-bot-next-staging.example.workers.dev",
     "https://two-bot-next-staging.example.workers.dev/",
-    # Staging by host, like the canonical probe: extra defects do not change
-    # the verdict class.
     "https://two-bot-next-staging.example.workers.dev:8443",
 )
 
-# Every non-staging refusal shares one stable code.
 NOT_ADMITTED = (
-    # Arbitrary hosts.
     "https://example.com",
     "https://example.com/",
     "https://attacker.example/",
-    # Lookalikes: the allowlist is a fullmatch, so affixes fail.
     "https://two-bot-next-production.evil.com",
     "https://two-bot-next-production.example.workers.dev.evil.com",
     "https://two-bot-next.example.workers.dev.attacker.example",
     "https://two-bot-next-production-example.workers.dev",
     "https://sub.two-bot-next.example.workers.dev",
     "https://two-bot-next.example.workers.devx",
-    # Production-shaped but not a bare https origin.
     "http://two-bot-next.example.workers.dev",
     "https://user@two-bot-next.example.workers.dev",
     "https://user:pass@two-bot-next.example.workers.dev",
@@ -65,7 +59,6 @@ NOT_ADMITTED = (
     "https://two-bot-next.example.workers.dev/readyz",
     "https://two-bot-next.example.workers.dev/?x=1",
     "https://two-bot-next.example.workers.dev#frag",
-    # Unparseable or wrong scheme.
     "not a url",
     "ftp://two-bot-next.example.workers.dev",
     "https://",

@@ -57,8 +57,6 @@ def channel_dup_bytes(first_name: str, second_name: str) -> bytes:
     return raw
 
 def channel_nested_dup_bytes() -> bytes:
-    # Duplicate "allow" inside a foreign overwrite; the survivor is valid
-    # and foreign rows are skipped, so bare loads still passes today.
     overwrites = ('[{"id": "5555555555555555555", "type": 0, '
                   '"allow": "%s", "allow": "999", "deny": "888"}]' % SENTINEL).encode()
     base = dict(CHANNEL_JSON)
@@ -110,10 +108,6 @@ class FreezeDrillDuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assertNotIn(HEADER_SENTINEL, str(ctx.exception))
         self.assertNotIn("SENTINEL_DUP", str(ctx.exception))
 
-    # -- controls ------------------------------------------------------------
-
-    # -- direct: channel reads refuse ----------------------------------------
-
     def test_direct_channel_conflicting_both_orders_refused(self):
         for first, second in (("cutover-drill", "other-valid-name"),
                               ("other-valid-name", "cutover-drill")):
@@ -124,10 +118,6 @@ class FreezeDrillDuplicateKeyAcceptanceTests(unittest.TestCase):
                 with self.assertRaises(drill.DrillError) as ctx:
                     self.call()("get_channel", channel_id=CHANNEL)
                 self.assert_duplicate_error(ctx)
-
-    # -- direct: notice replies refuse ---------------------------------------
-
-    # -- end-to-end: refused reads fail closed and still restore -------------
 
     def assert_failed_closed(self, result, failed_step: str):
         self.assertEqual(result["result"], "fail")

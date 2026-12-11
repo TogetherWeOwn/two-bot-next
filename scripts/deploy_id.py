@@ -35,10 +35,8 @@ from build_identity import (
 
 ENVIRONMENTS = ("staging", "production")
 DEPLOYMENTS_PER_PAGE = 100
-# Six pages (600 rows) bound one day's count: each deploy takes minutes, so
-# a fuller day is a miscount, not a deploy rate, and refuses instead of
-# minting a duplicate N. Total history is unbounded: the listing stops at
-# the first row older than the date (the API returns newest first).
+# The listing stops at the first row older than the date (the API returns
+# newest first).
 DEPLOYMENTS_MAX_PAGES = 6
 
 
@@ -210,8 +208,6 @@ def cmd_next(args):
     else:
         deployments = list_deployments(_repo(), args.environment, date_text)
     deploy_id = next_deploy_id(deployments, date_text, args.sha)
-    # The single stdout line is a GITHUB_ENV assignment; the workflow appends
-    # it, humans read it directly.
     print(f"DEPLOY_ID={deploy_id}")
     return 0
 

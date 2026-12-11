@@ -41,8 +41,6 @@ def _audit_writes(event, args):
     path = Path(os.fsdecode(args[0])).resolve()
     if not path.is_relative_to(fixture):
         return
-    # Creating the empty temporary layer itself is not replay. Creating its
-    # contents is: even a late refusal must leave no earlier replay writes.
     if event == "os.mkdir" and path.parent == scratch:
         return
     writes.append((event, str(path.relative_to(fixture))))
@@ -71,8 +69,6 @@ def make_fixture(parent, with_scripts=False):
         dest.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(ROOT / name, dest)
     if with_scripts:
-        # Copy the script tree so a shared parser/helper can be used without
-        # requiring any particular helper name or module layout.
         shutil.copytree(ROOT / "scripts", root / "scripts",
                         ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     return root
@@ -108,8 +104,6 @@ class DockerReplayConfinementAcceptanceTests(unittest.TestCase):
                             extra = f"RUN echo overwritten > {shlex.quote(target + '/sentinel')}"
                     docker = (root / name).read_text()
                     self.assertIn("COPY . .", docker)
-                    # Put the bad instruction last to catch validation that
-                    # starts replaying a valid prefix before inspecting it.
                     mutated = docker.replace("COPY . .", extra + "\nCOPY . .", 1)
                     fetched = []
                     error = None

@@ -38,10 +38,6 @@ import rollback_readiness_probe as probe  # noqa: E402
 
 from script_intake import decode_legacy_json, unique_object as _unique_json_object
 
-# Thresholds and wire constants are read from the existing probe/deploy
-# config, never redefined here: the component vocabulary and parked set come
-# from the M1.2 probe, the SHA/build identity shapes from the production
-# deploy gate.
 USER_AGENT = probe.USER_AGENT
 READYZ_TIMEOUT_SECONDS = probe.READYZ_TIMEOUT_SECONDS
 READYZ_BODY_CAP = probe.READYZ_BODY_CAP
@@ -52,16 +48,11 @@ SHA = deploy_gate.SHA
 DIGITS = deploy_gate.DIGITS
 UNSTAMPED = deploy_gate.UNSTAMPED
 
-# The passive production probe owns the production-origin allowlist; the
-# checkpoint reuses its objects so it can never drift into a second policy.
 PROD_HOST = prod_probe.PROD_HOST
 STAGING_LABEL = prod_probe.STAGING_LABEL
 
-# The five cutover watch-template rows; this is now their only source.
 CHECKPOINTS = ("+15m", "+1h", "+6h", "+24h", "+48h")
 
-# Operator next step per stable reason id. Fixed vocabulary only: receipts
-# never echo unvalidated input.
 NEXT_ACTION = {
     "ready_match": "paste the GO row onto the execution card and continue the watch",
     "missing_origin": "supply --production-url (or $PRODUCTION_WORKER_URL) "
@@ -277,9 +268,6 @@ def run(args, fetch_fn=None):
         return _receipt(args, "EXTEND", error.code or "readyz_unexpected",
                         str(error), origin, expected, observed)
     except probe.ProbeError as error:
-        # readyz_state converts strict-decode duplicates into a ProbeError
-        # whose "duplicate JSON object key" vocabulary is pinned by both
-        # modules' tests; classify on it, everything else is unexpected.
         detail = str(error)
         reason = "duplicate_keys" if "duplicate JSON object key" in detail else "readyz_unexpected"
         return _receipt(args, "EXTEND", reason, detail, origin, expected, observed)

@@ -62,7 +62,7 @@ class DeployProduction(unittest.TestCase):
         self.assertEqual(self.deploy["permissions"]["statuses"], "write")
 
     def test_no_manual_gate_or_input_survives(self):
-        text = yaml.safe_dump(self.workflow)  # parsed, so comments cannot trip it
+        text = yaml.safe_dump(self.workflow)
         for gone in ("inputs.", "workflow_run", "schedule:", "reviewer", "deploy-staging",
                      "production-soak", "release_plan", "allow_unstaged"):
             self.assertNotIn(gone, text)
