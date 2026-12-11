@@ -122,8 +122,6 @@ class ExplicitTargetTests(unittest.TestCase):
                     build_claim(plan, {**ENV, "STAGING_DATABASE": database})
 
     def test_staging_gate_refuses_the_production_canonical_host(self):
-        # Production's own valid host is prod-like, so the staging gate refuses
-        # it even with the explicit staging marker and matching pins.
         staging_plan = marked(self.plan)
         staging_plan["target"]["host"] = "prod-host.invalid"
         with self.assertRaises(Refused):

@@ -19,10 +19,6 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 
-# Every file converted to the classifiers. `main.rs` keeps zero `error = %` sites
-# (config/gate failures log under `reason`); the other three classify every
-# database failure through `db_log` and every Discord failure through
-# `DiscordError::cause`.
 SCOPED_FILES = [
     "crates/bot/src/command_runtime.rs",
     "crates/bot/src/schedule_runtime.rs",
@@ -31,11 +27,7 @@ SCOPED_FILES = [
     "crates/bot/src/moderation_recent_command.rs",
 ]
 
-# `error = %err`, `error=%error`, `error = ?err` — any raw error value in the
-# structured `error` field.
 RAW_ERROR_FIELD = re.compile(r"\berror\s*=\s*[?%]")
-# `warn!(..., %error, ...)` / `?err` / `%e` — the shorthand that records the
-# value under its own name. `reason = %err` and `?error.class()` stay legal.
 RAW_ERROR_SHORTHAND = re.compile(r"[(,]\s*[%?](?:e|err|error)\s*[,)]")
 
 class DbErrorLintTests(unittest.TestCase):

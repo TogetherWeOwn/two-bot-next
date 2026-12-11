@@ -30,8 +30,6 @@ SPEC = importlib.util.spec_from_file_location(
 gate = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(gate)
 
-# Inline suppressions a real checker would honour mid-line. Concatenated so
-# this file never contains the contiguous literal the guard scans for.
 ESLINT_OFF = "eslint-" + "disable-next-line no-console"
 NOQA = "# " + "noqa: F401"
 GITLEAKS_ALLOW = "gitleaks:" + "allow"

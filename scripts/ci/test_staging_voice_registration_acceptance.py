@@ -41,8 +41,6 @@ TOKEN = "fixture-bot-token-not-a-real-credential"
 SENTINEL = "REMOTE_REGISTRATION_SENTINEL"
 MISSING = object()
 
-# Full targeted surface: control plus voice plus extended. Lifecycle probes
-# run on top; these tests pin registration, not probe wording.
 NAMES = ("rank", *smoke.VOICE_COMMANDS, *smoke.EXTENDED_COMMANDS)
 
 def entry(index, name):
@@ -90,8 +88,6 @@ class VoiceRegistrationAcceptanceTests(unittest.TestCase):
             self.requested.append(url)
             if url in routes:
                 return routes[url]
-            # Let malformed detail URLs reach a successful fake response so
-            # zero-request assertions detect URL admission, not a routing error.
             if url.startswith(LIST + "/"):
                 return body(commands()[0])
             raise AssertionError("unexpected offline request")
@@ -120,7 +116,6 @@ class VoiceRegistrationAcceptanceTests(unittest.TestCase):
         with self.subTest(property="no command PASS"):
             self.assertNotIn("PASS " + target + ":", out)
         with self.subTest(property="target is FAIL not SKIP"):
-            # Ambiguous/malformed entries are defects, never pending registration.
             self.assertIn("FAIL " + target + ":", out)
         with self.subTest(property="receipt non-PASS"):
             if receipt is not None:

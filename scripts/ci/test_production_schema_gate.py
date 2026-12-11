@@ -118,8 +118,6 @@ class VerifyBindingTests(unittest.TestCase):
             verify_binding(wrong_host, PROD_HOST, PROD_DB, "")
 
     def test_prod_like_pins_stay_allowed(self):
-        # The production host and database are production-like by
-        # construction; only the staging fence applies.
         self.assertEqual(
             verify_binding(
                 "postgresql://two_bot_migrator_ro:pw@ep-prod-1.example.com:5432/two_bot_prod",
@@ -212,7 +210,6 @@ class RunGateArgvTests(unittest.TestCase):
         self.assertEqual(self.flag_value(argv, "--production-database"), "postgres")
 
     def test_forwards_empty_branch_for_non_planetscale_host(self):
-        # The binary treats an empty --production-branch-id as no-pin.
         argv = self.capture_argv(PROD_URL, PROD_HOST, PROD_DB, "")
         self.assertEqual(self.flag_value(argv, "--production-branch-id"), "")
 

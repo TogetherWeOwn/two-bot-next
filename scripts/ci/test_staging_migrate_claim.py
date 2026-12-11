@@ -46,7 +46,6 @@ class ClaimTests(unittest.TestCase):
     def test_actual_publisher_matches_shared_consumer_vector(self):
         expected = json.loads(CLAIM.read_text())
         self.assertEqual(build_claim(self.plan, ENV), expected)
-        # The exact output script, not a handcrafted claim-shaped mock.
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as directory:
             output = Path(directory) / "claim.json"
             result = subprocess.run(["python3", str(ROOT / "scripts/ci/staging_migrate_claim.py"),
@@ -73,7 +72,6 @@ class ClaimTests(unittest.TestCase):
             plan = deepcopy(self.plan)
             mutation(plan)
             self.assertNotEqual(projection_hash(plan), digest)
-        # A source migration that is not pending still enters the projection.
         plan = deepcopy(self.plan)
         plan["pending_before"] = [1]
         digest = projection_hash(plan)
@@ -93,7 +91,6 @@ class ClaimTests(unittest.TestCase):
             plan = deepcopy(self.plan)
             mutation(plan)
             self.assertNotEqual(store_projection_hash(plan), digest)
-        # The cutover projection never sees the store table and vice versa.
         plan = deepcopy(self.plan)
         plan["source_migrations"][0]["description"] = "cutover changed"
         self.assertEqual(store_projection_hash(plan), digest)
@@ -268,7 +265,6 @@ class ClaimTests(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(archive.getvalue())) as reader:
                 self.assertEqual(reader.getinfo(path.name).compress_type, zipfile.ZIP_STORED)
                 self.assertEqual(reader.read(path.name), path.read_bytes())
-            # ZIP digest is not the request's embedded projection digest either.
             self.assertNotEqual(hashlib.sha256(archive.getvalue()).hexdigest(), ENV["PLAN_MANIFEST_SHA256"])
 
 

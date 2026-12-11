@@ -46,7 +46,6 @@ def load_script(name):
 
 
 def load_workflow(path):
-    # PyYAML belongs to offline policy checks, not the real-binary runtime suite.
     import yaml
 
     return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
@@ -94,7 +93,7 @@ def compiles_reference_consumers(line):
     if re.search(executable + r"llvm-cov\s+(?:clean|report|show-env)\b", line):
         return False
     if re.search(executable + r"llvm-cov\b", line):
-        return True  # coverage invokes its standalone executable through COV
+        return True
     if re.search(r"\bcargo\s+(?:build|check)\b", line) and "--all-targets" not in line:
         return False
     return (("--workspace" in line and "--doc" not in line)
@@ -139,7 +138,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
     def test_controller_mode_selection(self):
         generator = load_script("generate_command_reference")
         cases = (
-            # (argv, environment, pool present, expected controller mode)
             ([], {"PAPERCLIP_RUN_ID": "run"}, False, False),
             ([], {"TWO_CARGO_CONTROLLER": "0"}, False, False),
             ([], {"TWO_CARGO_CONTROLLER": "0"}, True, False),
@@ -147,13 +145,10 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
             ([], {"TWO_CARGO_CONTROLLER": "1"}, True, True),
             (["--controller"], {}, False, True),
             (["--controller"], {}, True, True),
-            # An explicit flag wins over a conflicting environment opt-out.
             (["--controller"], {"TWO_CARGO_CONTROLLER": "0"}, False, True),
-            # Implicit selection follows the bounded pool policy only.
             ([], {}, False, False),
             ([], {}, True, True),
             ([], {"PAPERCLIP_RUN_ID": "run"}, True, True),
-            # Hosted CI keeps plain cargo even where a pool policy exists.
             ([], {"GITHUB_ACTIONS": "true"}, True, False),
             ([], {"GITHUB_ACTIONS": "true", "TWO_CARGO_CONTROLLER": "1"}, True, True),
             (["--controller"], {"GITHUB_ACTIONS": "true"}, True, True),
@@ -235,9 +230,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
                 with self.assertRaises(OSError) as caught:
                     generator.bounded_pool_present()
                 self.assertEqual(caught.exception.errno, errno.ELOOP)
-            # A directory at the policy path is not a regular file: the probe
-            # raises EINVAL, and end to end the generator refuses to build
-            # instead of falling back to plain cargo.
             directory = Path(tmp) / "policy-dir"
             directory.mkdir()
             with mock.patch.object(generator, "BOUNDED_POOL_POLICY", directory):

@@ -167,7 +167,6 @@ class AcceptanceTests(unittest.TestCase):
                     envelope.update(ok=True, result=RESULT)
                     body = json.dumps(envelope).encode()
                     if duplicate:
-                        # A last-wins decoder would still see the valid result.
                         body = body.replace(b'"starts_at":',
                                             b'"starts_at":"synthetic-private-response-text","starts_at":', 1)
                     return addinfourl(BytesIO(body), headers, request.full_url, 200)

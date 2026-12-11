@@ -108,7 +108,6 @@ def invoke(target, payload=None, *, stdout=None, stderr="", returncode=0,
     with tempfile.TemporaryDirectory(dir=scratch) as directory:
         artifact = Path(directory) / (CANARY + ".json" if unwritable else "manifest.json")
         if unwritable:
-            # Real local I/O failure, without depending on uid or chmod behavior.
             artifact.mkdir()
         args = [
             str(ROOT / "scripts" / "ci" / f"{target}_schema_gate.py"),
@@ -155,8 +154,6 @@ class SchemaGatePlanBindingAcceptance(unittest.TestCase):
     TARGETS = ("staging", "production")
 
     def assert_failed_evidence_only(self, result):
-        # The refusal may save nothing or an explicitly failed envelope. It must
-        # not publish even a transient unlabelled, apparently clean plan.
         artifacts = list(result.written)
         if result.saved is not None:
             artifacts.append(result.saved)

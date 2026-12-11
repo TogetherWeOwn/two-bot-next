@@ -140,7 +140,6 @@ class ReleaseRestoreHandoffTests(unittest.TestCase):
                 with self.assertRaisesRegex(AssertionError, reason):
                     self.assert_handoff(replay, plan)
 
-        # Keep the other fields current to exercise the copy and time checks independently.
         for section, key, copy_reason, time_reason in readbacks:
             for field, reason in (("copy_id", copy_reason), ("at", time_reason)):
                 with self.subTest(section=section, readback=key, stale=field):

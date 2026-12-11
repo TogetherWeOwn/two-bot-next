@@ -91,8 +91,6 @@ class RegistrationAcceptanceTests(unittest.TestCase):
             self.requested.append(url)
             if url in routes:
                 return routes[url]
-            # Let malformed detail URLs reach a successful fake response so
-            # zero-request assertions detect URL admission, not a routing error.
             if url.startswith(LIST + "/"):
                 return body(commands()[0])
             raise AssertionError("unexpected offline request")
@@ -128,7 +126,6 @@ class RegistrationAcceptanceTests(unittest.TestCase):
 
     def assert_refused(self, result, target="rank", sentinel=SENTINEL):
         code, out, artifact, receipt = result
-        # Independent subtests expose both grading and projection defects on RED.
         with self.subTest(property="non-PASS exit"):
             self.assertEqual(code, 1, out)
         with self.subTest(property="no remote stdout echo"):
@@ -218,7 +215,6 @@ class RegistrationAcceptanceTests(unittest.TestCase):
         rows = commands()
         rows[1]["id"] = rows[0]["id"]
         routes = self.routes(rows)
-        # Each detail independently looks valid to a name-first inspector.
         routes[LIST + "/" + IDS[0]] = body(rows[0])
         self.assert_refused(self.run_cli(routes))
 

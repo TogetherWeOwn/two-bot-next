@@ -9,7 +9,6 @@ from pathlib import Path
 
 GATE = Path(__file__).with_name("music_gate.py")
 DELIVERED = {"self_deaf": True, "opus_frames_sent": 55, "close_4017": 0, "media_datagrams": 0, "start_to_audio_ms": 100}
-# Failure receipts: before connecting the counters are zero; after, they are null.
 FAILED = {**DELIVERED, "opus_frames_sent": 0, "start_to_audio_ms": None}
 UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
@@ -50,7 +49,6 @@ def hist(*n, max_us):
     return {"le_ms": [21, 25, 30, 40, 60, 100, 250], "n": [*n, *[0] * (8 - len(n))], "max_us": max_us}
 
 
-# A 10-minute soak is 30000 frames. Clean: every gap within 25 ms, nothing dry. Dropout: one 120 ms stall.
 CLEAN = {"counters": {"frames_sent": 30000, "frames_expected": 30000, "underruns": 0}, "gap": hist(29000, 990, 9, max_us=30500)}
 DROPOUT = {"counters": {"frames_sent": 29994, "frames_expected": 30000, "underruns": 1},
            "gap": hist(29000, 990, 3, 0, 1, max_us=120000)}
@@ -123,7 +121,6 @@ class MusicGateTests(unittest.TestCase):
                                                    "p99_ms": 25, "frames_sent": 30000, "frames_expected": 30000,
                                                    "underruns": 0, "frames_wanted": 30000, "ok": True})
         self.assertEqual(clean["listener"]["arrival"]["over_100"], 1)
-        # The same receipt without a soak is judged as before, and a dropout is still a transport pass.
         self.assertTrue(summary_for(lines([{**DELIVERED, "cadence": DROPOUT}], {1: "200"}), joins=1)["pass"])
         for name, cadence in {
             "stall": DROPOUT,
@@ -161,7 +158,7 @@ class MusicGateTests(unittest.TestCase):
     def test_missing_malformed_or_partial_evidence_fails(self):
         for body in [UNMEASURED, {**FAILED, "media_datagrams": -1}, {**FAILED, "media_datagrams": 0.5},
                      {**FAILED, "close_4017": "0"}, {**FAILED, "close_4017": False},
-                     {"close_4017": 0, "media_datagrams": 0},  # only zero counters
+                     {"close_4017": 0, "media_datagrams": 0},
                      {**FAILED, "self_deaf": "true"}, {**FAILED, "opus_frames_sent": True}, "", "not json", "[]",
                      '{"self_deaf":true,"opus_frames_sent":0,"close_4017":1,"close_4017":0,"media_datagrams":0}']:
             with self.subTest(body=body):
@@ -207,7 +204,6 @@ class MusicGateTests(unittest.TestCase):
         def result(**fields):
             return listener_result(list(range(1, 51)), **fields)
         self.assertTrue(gate(lines([DELIVERED] * 50), listener=listener_result(list(range(1, 50)))))
-        # Media on one join only, a lost or failed listener, or untyped counters all fail.
         for listener in ["", result(joins_heard=1), result(joins_heard=48), result(joins_heard=None),
                          result(ok=False, failure="Gateway"), result(close_4017=1), result(close_4017=False),
                          result(close_4017=0.0), result(joins_heard=50.0), json.dumps({"listener": [1]}) + "\n",
@@ -223,7 +219,6 @@ class MusicGateTests(unittest.TestCase):
         for invalid in ([*range(1, 50), 49], [*range(1, 50), 51], list(range(1, 52))):
             with self.subTest(observations=invalid):
                 self.assertFalse(gate(attempts, listener=listener_result(invalid)))
-        # A reused SSRC cannot prove which attempt the listener heard.
         ambiguous = lines([DELIVERED] * 49 + [{**FAILED, "ssrc": 49}])
         self.assertFalse(gate(ambiguous, listener=listener_result(list(range(1, 50)))))
 

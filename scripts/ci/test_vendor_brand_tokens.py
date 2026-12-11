@@ -49,7 +49,6 @@ class VendorBrandTokensTest(unittest.TestCase):
             patcher = mock.patch.object(vbt, name, path)
             patcher.start()
             self.addCleanup(patcher.stop)
-        # Any network use must be explicit; fail loudly otherwise.
         patcher = mock.patch.object(
             vbt.urllib.request, "urlopen", side_effect=AssertionError("network used")
         )

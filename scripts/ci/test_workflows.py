@@ -102,8 +102,6 @@ def ignored_test_names(suite):
         name = _match_fn_name(text, _skip_trivia(text, line_end + 1))
         if name is not None:
             names.append(name)
-    # This is a source-style scanner, not a Rust parser. Unsupported syntax
-    # must fail policy validation, never silently shrink the sweep's skip set.
     if len(names) != len(marks):
         raise ValueError(
             f"{path.name}: discovered {len(names)} of {len(marks)} ignored test functions; "
@@ -112,28 +110,18 @@ def ignored_test_names(suite):
     return names
 
 
-# Quarantined red backfill acceptance (TOG-34944): 15 ignored tests that run
-# in NO lane — skipped in the check.yml coverage sweep, the check.yml store
-# lane and the nightly sweep — because their builders have not landed yet.
-# Each entry maps the test fn to the build card tracking it. Shrink-only: a
-# builder PR removes the "quarantined red" marker (keeping the DB ignore),
-# un-skips its family in all three lanes AND ratchets this pin down in the
-# same PR. Growth fails closed; see backfill_quarantine_errors.
 BACKFILL_QUARANTINE = {
-    # Audit-log family: TOG-22948 lands the fetcher + backfill_audit_entries.
     "audit_log_pagination_limit_1_to_100_before_after_covers_45d_window": "TOG-22948",
     "audit_log_requests_ride_rate_limit_client_never_direct_rest": "TOG-22948",
     "audit_cursor_persists_per_window_and_resumes_mid_window": "TOG-22948",
     "audit_rows_hold_ids_timestamps_enums_only": "TOG-22948",
     "audit_429_retry_after_pauses_without_losing_place": "TOG-22948",
-    # Event-users/reactions/pins family: TOG-22951 lands the three fetchers.
     "event_users_paginate_through_rate_limit_client_with_max_100": "TOG-22951",
     "reaction_users_paginate_through_rate_limit_client": "TOG-22951",
     "pins_list_through_rate_limit_client_persists_metadata_only": "TOG-22951",
     "blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting": "TOG-22951",
     "persisted_rows_hold_ids_timestamps_enums_only": "TOG-22951",
     "resume_continues_from_persisted_cursors_per_family": "TOG-22951",
-    # Bans/invites/onboarding family: TOG-22952 lands the family fetchers.
     "bans_fetch_applies_blocklist_and_counts_everyone": "TOG-22952",
     "invite_rows_hold_metadata_only": "TOG-22952",
     "onboarding_rows_hold_ids_enums_metadata_only": "TOG-22952",
@@ -439,8 +427,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("pending == 'true'", jobs["migrate_apply"]["if"])
         deploy = jobs["deploy"]
         self.assertEqual(deploy["needs"], ["changes", "migrate_plan", "migrate_apply"])
-        # A failed migration job must not read as "skipped": only success or a
-        # genuine skip (nothing pending) lets the new code serve.
         for job in ("migrate_plan", "migrate_apply"):
             self.assertIn(f"needs.{job}.result == 'success'", deploy["if"])
             self.assertIn(f"needs.{job}.result == 'skipped'", deploy["if"])
@@ -458,7 +444,6 @@ class WorkflowTests(unittest.TestCase):
         import tomllib
         config = tomllib.loads((ROOT / ".config/nextest.toml").read_text(encoding="utf-8"))
         profile = config["profile"]["ci"]
-        # The lane only runs weekly now, so pin the JUnit path it copies.
         self.assertEqual(profile["junit"]["path"], "junit.xml")
         self.assertEqual(profile.get("retries"), 1)
         self.assertIs(profile.get("fail-fast"), False)
