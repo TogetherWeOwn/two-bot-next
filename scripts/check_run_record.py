@@ -78,7 +78,6 @@ from script_intake import decode_legacy_json, read_with_overflow
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_SCHEMA = ROOT / "docs" / "staging-e2e-run-record.schema.json"
 
-# Conservative public-safety scan over every string value in the record.
 SECRET_MARKERS = (
     re.compile(r"\bTOG-\d+\b"),
     re.compile(r"\bPAP-\d+\b"),
@@ -104,8 +103,6 @@ def is_utc_field(path):
 
 FRACTION_RE = re.compile(r"\.\d+")
 
-# A completion past a fractionless window end by less than this is
-# second-truncation, not an impossible window (see module docstring).
 TRUNCATION_ALLOWANCE = datetime.timedelta(seconds=1)
 
 TYPE_NAMES = {
@@ -117,14 +114,10 @@ TYPE_NAMES = {
 }
 
 
-# Keeps every recursive walk far below the interpreter's recursion limit.
 MAX_NESTING_DEPTH = 32
 NESTING_MESSAGE = f"nesting depth exceeds the {MAX_NESTING_DEPTH}-level budget"
 DECODER_DIGITS_MESSAGE = "integer literal exceeds the decoder digit limit"
 
-# Bounds every document read before decoding: the loader issues one bounded
-# read of at most MAX_DOCUMENT_BYTES + 1 (the extra byte witnesses EOF) and
-# refuses larger input before UTF-8 decoding or JSON parsing.
 MAX_DOCUMENT_BYTES = 1024 * 1024
 BYTE_LIMIT_MESSAGE = "document exceeds byte limit"
 
@@ -150,7 +143,6 @@ class _ObjectPairs(list):
 
 
 def safe_key(key):
-    # Untrusted keys can themselves contain a secret; do not echo it in diagnostics.
     if any(marker.search(key) for marker in SECRET_MARKERS):
         return "[redacted-key]"
     return key
@@ -213,9 +205,6 @@ def load_json(text):
 
 
 def load_document(path):
-    # One bounded read: even a file that was small at stat time can grow,
-    # so a post-read length check is too late. The size refusal wins over
-    # decoding and parsing, and counts encoded bytes, not characters.
     with Path(path).open("rb") as handle:
         data = read_with_overflow(handle, MAX_DOCUMENT_BYTES)
     if len(data) > MAX_DOCUMENT_BYTES:
@@ -423,8 +412,6 @@ def validate(record, schema, allow_mock=False):
         return [f"$: {NESTING_MESSAGE}"]
     errors = []
     scan_public_safety(record, "$", errors)
-    # Schema diagnostics can also echo values (enum, pattern, date-time).
-    # Refuse unsafe records first, so those diagnostics never see a secret.
     if errors:
         return errors
     check_instance(record, schema, "$", errors)
@@ -525,9 +512,6 @@ def check_execution_window(record, errors):
                 f"$.commands[{index}].started_utc: outside execution window; "
                 "command invocations must fall within [window start, window end]"
             )
-            # Still check completion when the start parses, so a record
-            # with both defects reports both; skip only when duration is
-            # unusable (schema already reports bad durations).
         duration = command.get("duration_ms")
         if isinstance(duration, bool) or not isinstance(duration, int):
             continue

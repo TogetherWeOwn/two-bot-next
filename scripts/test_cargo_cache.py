@@ -94,8 +94,6 @@ class CacheTests(unittest.TestCase):
             time.sleep(.01)
 
     def test_legacy_foreign_material_blocks_migration(self):
-        # Foreign/evidence material in a legacy slot must not be
-        # auto-deleted: the slot is skipped for Operator inspection.
         slot = self.pool / 'slot-0'
         (slot / 'target' / 'debug').mkdir(parents=True)
         (slot / 'target' / 'debug' / 'stashed-source.rs').write_bytes(b'x' * 16)
@@ -110,9 +108,6 @@ class CacheTests(unittest.TestCase):
         self.assertTrue((slot / 'target' / 'debug' / 'stashed-source.rs').exists())
 
     def test_evict_refuses_worktree_subdir_with_protected_content(self):
-        # Eviction runs the preservation veto first: another worktree's
-        # subdir holding protected material is left for Operator
-        # inspection instead of being deleted as build output.
         work_a = self.root / 'work-a'
         work_b = self.root / 'work-b'
         work_a.mkdir()
@@ -135,10 +130,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(list((slot / 'target').iterdir()), [slot / 'target' / ws_a])
 
     def test_over_budget_other_worktree_output_reuses_slot_after_eviction(self):
-        # The post-eviction re-measure restores a slot that was over
-        # budget only because of another worktree's subdirs: eviction
-        # frees the bytes, then acquire re-measures before the budget
-        # gate instead of refusing until Operator inspection.
         work_other = self.root / 'work-other'
         work_new = self.root / 'work-new'
         work_other.mkdir()
@@ -160,9 +151,6 @@ class CacheTests(unittest.TestCase):
             os.close(fd)
 
     def test_eviction_io_error_skips_slot_instead_of_aborting(self):
-        # A filesystem error while evicting one slot refuses that slot
-        # so acquire tries the next one instead of aborting the pool
-        # scan with a raw OSError.
         work_a = self.root / 'work-a'
         work_b = self.root / 'work-b'
         work_a.mkdir()
@@ -190,8 +178,6 @@ class CacheTests(unittest.TestCase):
         self.assertIn('slot_worktree_unpreparable', err.getvalue())
 
     def test_symlinked_own_subdir_refuses_without_evicting_others(self):
-        # The requester's own ws-* entry being a symlink must refuse the
-        # slot in preflight, before another worktree's subdir is evicted.
         work_a = self.root / 'work-a'
         work_b = self.root / 'work-b'
         work_a.mkdir()
@@ -266,10 +252,6 @@ class CacheTests(unittest.TestCase):
             cache.load_policy(self.pool)
 
     def assert_growth_stopped(self, growth_area, sampler_delay):
-        # Catch missing target/scratch accounting, refusal and full-group stop.
-        # Each case grows only one tree, independently of the other's accounting.
-        # The writer grants one bounded burst, not a scheduler-dependent rate:
-        # a sampled guard promises termination, not a hard overshoot ceiling.
         growth_env = {'target': 'CARGO_TARGET_DIR', 'scratch': 'TMPDIR'}[growth_area]
         idle_area = 'scratch' if growth_area == 'target' else 'target'
         # Seeded noise stays reproducible without compressing to a few blocks.
@@ -336,8 +318,6 @@ class CacheTests(unittest.TestCase):
                 grew = True
                 real_sleep(sampler_delay)
             else:
-                # Missing accounting/refusal must fail, not hang. Let the
-                # bounded writer exit normally if the next sample missed it.
                 child.stdin.write(b'finish\n')
                 child.stdin.flush()
                 child.wait(timeout=10)
@@ -365,9 +345,8 @@ class CacheTests(unittest.TestCase):
         self.assertTrue((slot / 'lease.json').exists())
         self.assertEqual(list(idle_dir.iterdir()), [])
         child = children[0]
-        # Both leader and descendant hold these pipes. Wait for bounded EOF
-        # before probing stdin: KILL can reap the leader before the writer exits.
-        # A surviving writer fails EOF rather than accepting another append.
+        # Wait for bounded EOF before probing stdin: KILL can reap the leader
+        # before the writer exits.
         self.assertEqual(read_reply(child), b'')
         with self.assertRaises(BrokenPipeError):
             child.stdin.write(b'after-stop\n')
@@ -392,7 +371,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(list(self.pool.glob('slot-*/lease.json')), [])
 
     def no_cargo_environment(self):
-        # PATH, CARGO_HOME and HOME all point at empty directories.
         empty = self.root / 'no-cargo'
         empty.mkdir(exist_ok=True)
         return patch.dict(os.environ, PATH=str(empty), CARGO_HOME=str(empty), HOME=str(empty))
@@ -404,7 +382,6 @@ class CacheTests(unittest.TestCase):
         self.assertEqual(slot.name, 'slot-0')
 
     def test_missing_cargo_is_refused_before_leasing(self):
-        # TOG-11995: agent PATH had no cargo, so every run wedged a slot.
         with self.no_cargo_environment():
             with patch.object(cache, 'acquire', side_effect=AssertionError('pool touched')):
                 with self.assertRaisesRegex(cache.Refusal, 'not found on PATH'):
@@ -418,10 +395,6 @@ class CacheTests(unittest.TestCase):
         self.assert_slots_reusable()
 
     def test_failed_spawn_releases_its_own_lease(self):
-        # Popen raising OSError means exec/fork failed and no writer ever
-        # existed, while this process still holds the slot flock: the
-        # wrapper removes its own sentinel. Covers a mocked FileNotFoundError
-        # and a real exec failure (executable with a missing interpreter).
         import signal as sigmod
         lease = self.pool / 'slot-0' / 'lease.json'
 
@@ -488,9 +461,6 @@ class RetentionTests(unittest.TestCase):
         return self.audit()['candidates'][0]['reason']
 
     def make_workspace(self, name):
-        # A second ignored-target workspace that reaches every gate the
-        # fixture workspace reaches, so multi-row tests use one row per
-        # distinct canonical path.
         workspace = self.worktrees / name
         workspace.mkdir()
         subprocess.run(['git', 'init', '-q', str(workspace)], check=True)
@@ -521,11 +491,6 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((self.workspace / 'evidence.md').read_text(), 'preserve me')
 
     def test_unclassified_or_foreign_target_is_ineligible(self):
-        # P1: filename heuristics cannot mint provenance. An attested
-        # Operator build-output-only classification is required; these three
-        # foreign files all pass the name checks (debug subtree, no
-        # protected stem/suffix), so without the classification gate they
-        # would be reported eligible.
         (self.target / 'debug' / 'incident-20260930.json').write_bytes(b'x' * 64)
         (self.target / 'debug' / 'snapshot.tar.gz').write_bytes(b'x' * 64)
         (self.target / 'debug' / 'src').mkdir()
@@ -551,8 +516,6 @@ class RetentionTests(unittest.TestCase):
         def primary_reason():
             return self.by_target()[key]['reason']
 
-        # Build-output-only heuristics remain as a backstop: material the
-        # heuristics do catch still vetoes even with a classification.
         (self.target / 'evidence').mkdir()
         (self.target / 'evidence' / 'incident.md').write_bytes(b'x' * 64)
         self.assertIn('preserved', primary_reason())
@@ -586,10 +549,6 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(self.reason(), 'unattributed')
 
     def test_conflicting_symlink_inventory_rows_refused(self):
-        # Symlink/bind-mount aliases share (st_dev, st_ino) with the real
-        # workspace. A terminal row under the real path and a live/queued row
-        # under the alias — with no process entry — must refuse the whole
-        # audit, not select only the terminal row.
         alias_dir = self.root / 'alias-worktrees'
         alias_dir.mkdir()
         link = alias_dir / 'terminal-card'
@@ -599,7 +558,6 @@ class RetentionTests(unittest.TestCase):
         self.inventory['workspaces'] = [self.row, live]
         with self.assertRaisesRegex(cache.Refusal, 'ambiguous'):
             self.audit()
-        # Symlink spellings are refused outright.
         self.inventory['workspaces'] = [self.row | {'path': str(link)}]
         with self.assertRaisesRegex(cache.Refusal, 'ambiguous'):
             self.audit()
@@ -609,13 +567,9 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual(self.reason(), 'tracked or not ignored')
 
     def test_bind_aliased_target_reconciled_across_rows(self):
-        # Two distinct canonical roots sharing one bind-aliased target: a
-        # terminal row under A and a live row under B. Without target
-        # reconciliation the shared output would be offered as a retention
-        # candidate; with it the whole audit refuses. A symlink stands in
-        # for the bind mount: os.stat follows it, so both inventory rows
-        # report the same target identity while the workspace roots stay
-        # distinct and canonical.
+        # A symlink stands in for the bind mount: os.stat follows it, so both
+        # inventory rows report the same target identity while the workspace
+        # roots stay distinct and canonical.
         other = self.make_workspace('live-alias-root')
         shutil.rmtree(other / 'target')
         (other / 'target').symlink_to(self.target, target_is_directory=True)
@@ -626,14 +580,10 @@ class RetentionTests(unittest.TestCase):
             self.audit()
 
     def test_deleted_container_reference_vetoes_or_refuses(self):
-        # An unlinked artifact opened under a container spelling matches
-        # neither the host path nor a live workspace inode. When the path
-        # reads inside the candidate workspace it vetoes that candidate;
-        # when it is attributable to nothing, the whole audit refuses.
         # A dangling fixture symlink would be skipped by the exit-race
         # guard, so simulate the kernel's ' (deleted)' readlink suffix
         # with a live target (real /proc fd stat succeeds on unlinked
-        # open files too) and exercise the attribution branches exactly.
+        # open files too).
         pid = self.fake_pid()
         gone = self.target / 'debug' / 'replaced.so'
         gone.write_bytes(b'x' * 64)
@@ -664,7 +614,6 @@ class RetentionTests(unittest.TestCase):
         self.assertIn('actual process', self.reason())
         (pid / 'fd' / '7').unlink()
         info = (self.target / 'debug' / 'fixture').stat()
-        # Container path differs from host; dev/inode identity must still veto.
         (pid / 'maps').write_text(f'100-200 r--p 00000000 '
                                  f'{os.major(info.st_dev):x}:{os.minor(info.st_dev):x} '
                                  f'{info.st_ino} /different/container/mount/cache\n')
@@ -677,9 +626,6 @@ class RetentionTests(unittest.TestCase):
                 self.audit()
 
     def test_multithreaded_zombie_group_refuses_audit(self):
-        # A Z leader with surviving worker tasks may still hold workspace
-        # references through its workers; the leader state alone must not
-        # establish group death.
         pid = self.proc / '123'
         pid.mkdir()
         (pid / 'task').mkdir()
@@ -969,12 +915,6 @@ class SharedPoolRetainTests(unittest.TestCase):
         self.assertIn('preserved', self.by_slot(receipt)['slot-0']['reason'])
 
     def test_maps_deleted_never_device_excluded(self):
-        # Maps devices are kernel-printed superblock numbers, which need not
-        # equal the stat device for the same file (btrfs per-subvolume
-        # anon_dev, pre-6.8 overlayfs). A maps deleted entry whose device is
-        # in no slot output therefore proves nothing -- e.g. a replaced slot
-        # proc-macro .so still mapped by a live process -- so it stays
-        # fail-closed and refuses the whole run with no mutation.
         target = self.pool / 'slot-0' / 'target'
         observed = {os.stat(self.pool / f'slot-{n}' / sub).st_dev
                     for n in range(2) for sub in ('target', 'scratch')}
@@ -989,10 +929,7 @@ class SharedPoolRetainTests(unittest.TestCase):
 
     def test_non_file_maps_deleted_excluded_by_identity(self):
         # Shared-host shape: PostgreSQL backends map SYSV IPC segments and
-        # /dev/zero, shown deleted on device 00:01. Those paths denote kernel
-        # objects that can never be regular files, so they cannot alias slot
-        # output and are excluded (and counted) by identity -- never by
-        # device comparison. Real-path maps entries still refuse (above).
+        # /dev/zero, shown deleted on device 00:01.
         shm = os.makedev(0x00, 0x01)
         with patch.object(cache, 'process_references',
                           return_value=([], [('/SYSV00000000', shm, 1, False),
@@ -1003,9 +940,6 @@ class SharedPoolRetainTests(unittest.TestCase):
         self.assertFalse((self.pool / 'slot-0' / 'lease.json').exists())
 
     def test_map_files_missing_stays_fail_closed(self):
-        # No map_files entry (anonymous object without one, hidepid, or an
-        # exit/munmap race): the kernel-printed identity is kept and stays
-        # fail-closed -- the whole run refuses with no mutation.
         pid = self.fake_pid()
         target = self.pool / 'slot-0' / 'target'
         pool_dev = os.stat(target).st_dev
@@ -1030,8 +964,6 @@ class SharedPoolRetainTests(unittest.TestCase):
             yield
 
     def test_device_unknown_deleted_refuses_whole(self):
-        # A deleted entry with no usable device identity cannot prove
-        # non-aliasing, so it stays fail-closed and refuses the whole run.
         with patch.object(cache, 'process_references',
                           return_value=([], [('/elsewhere/stale.so', None, 7, True)])):
             with self.assertRaisesRegex(cache.Refusal, 'unresolved deleted'):
@@ -1051,9 +983,6 @@ class SharedPoolRetainTests(unittest.TestCase):
         self.assertIn('incomplete slot scan', row['reason'])
         self.assertTrue((slot / 'lease.json').exists())
         (slot / 'target' / 'debug' / 'link').unlink()
-        # A symlinked target directory itself must skip only that slot (with
-        # a receipt for the healthy slot), never refuse the whole run: the
-        # name check above passes while real_directory raises Refusal.
         shutil.rmtree(slot / 'target')
         (slot / 'target').symlink_to(self.root, target_is_directory=True)
         receipt = self.retain()
@@ -1061,8 +990,6 @@ class SharedPoolRetainTests(unittest.TestCase):
         self.assertFalse(by_slot['slot-0']['eligible'])
         self.assertIn('real slot directory', by_slot['slot-0']['reason'])
         self.assertTrue((slot / 'lease.json').exists())
-        # The healthy slot is still processed (earlier retains in this test
-        # already emptied it, so bytes need not move here).
         self.assertTrue(by_slot['slot-1']['eligible'])
 
 class RetainIdleStaleAcceptanceTests(unittest.TestCase):
@@ -1142,9 +1069,6 @@ class RetainIdleStaleAcceptanceTests(unittest.TestCase):
         return pid
 
     def test_long_cmdline_token_is_kept_as_lexical_reference(self):
-        # RED: headless-Chrome argv shape -- one absolute token longer than
-        # PATH_MAX. Must survive as (text, None, None) like a missing path,
-        # not refuse the whole scan with exit 75.
         pid = self.fake_pid()
         token = '/' + 'x' * 5000
         try:
@@ -1159,9 +1083,6 @@ class RetainIdleStaleAcceptanceTests(unittest.TestCase):
         self.assertIn((token, None, None), refs)
 
     def test_idle_stale_in_review_over_budget_slot_is_reclaimed(self):
-        # RED: an over-budget slot is never handed out by acquire() again,
-        # so its retained output helps nobody. An in_review row that is
-        # idle_stale (and otherwise clean) must be reclaimed.
         slot = self.pool / 'slot-0'
         (slot / 'scratch' / 'retained').write_bytes(
             b'x' * self.policy['slot_budget_bytes'])
@@ -1182,8 +1103,6 @@ class RetainIdleStaleAcceptanceTests(unittest.TestCase):
         self.assertEqual(list((slot / 'scratch').iterdir()), [])
 
     def test_idle_stale_with_live_run_or_referenced_still_skipped(self):
-        # Guard: idle_stale opens only the nonterminal gate. Live and
-        # referenced rows stay skipped.
         for key in ('live_run', 'referenced'):
             with self.subTest(key=key):
                 row = self.inventory['slots'][0]

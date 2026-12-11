@@ -117,7 +117,6 @@ class InspectFixture(DockerFixture):
 
 class InspectFieldsRegressionTests(unittest.TestCase):
     def setUp(self):
-        # Any real subprocess is a test failure: docker is always stubbed.
         guard = patch.object(
             smoke.subprocess, "run",
             side_effect=AssertionError("real subprocess in an offline test"))
@@ -166,16 +165,10 @@ class InspectFieldsRegressionTests(unittest.TestCase):
             self.assertIn(token, str(error),
                           f"failure does not name {token!r} in case {label}")
 
-    # --- missing State fields -------------------------------------------
-
-    # --- missing image fields --------------------------------------------
-
     def test_image_entry_missing_size_fails_cleanly(self):
         fixture = InspectFixture(image_inspect=image_entry_without("Size"))
         error, out, err = self.run_smoke(fixture)
         self.assert_clean_fail(error, out, err, ["Size"], "no-size")
-
-    # --- guard pins: shapes the guards already handle ---------------------
 
 if __name__ == "__main__":
     unittest.main()

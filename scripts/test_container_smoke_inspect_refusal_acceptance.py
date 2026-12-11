@@ -53,7 +53,6 @@ NO_HOST_PROCESS = "container PID 1 has no host process"
 TOP_MISSING_PID1 = "docker top did not report PID 1"
 CANARY = "INSPECT-CANARY-NEVER-ECHO-7Q3Z"
 
-# Structural failures: no call site can use these, whatever it reads.
 STRUCTURAL_MALFORMED = (
     ("not json " + CANARY, INVALID_JSON),
     ("", INVALID_JSON),
@@ -209,18 +208,6 @@ class InspectRefusalAcceptanceTests(unittest.TestCase):
         self.assertNotIn(CANARY, str(caught.exception),
                          msg=f"daemon reply echoed in case {label}")
         self.assertNotIn("Traceback", str(caught.exception))
-
-    # --- PID 1 identity --------------------------------------------------
-
-    # --- health-wait -----------------------------------------------------
-
-    # --- health-status ---------------------------------------------------
-
-    # --- shutdown --------------------------------------------------------
-
-    # --- CLI surface: nonzero exit, no traceback ------------------------------
-
-    # --- passing controls: valid behavior byte-identical -----------------------
 
     def test_control_valid_pid1_identity_unchanged(self):
         fixture = SmokeFixture()

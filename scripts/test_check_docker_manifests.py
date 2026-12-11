@@ -26,7 +26,6 @@ SPEC.loader.exec_module(manifests)
 ROOT = Path(__file__).resolve().parents[1]
 CHECK_YML = ROOT / ".github/workflows/ci.yml"
 
-# Minimal synthetic tree: two package targets plus the root manifest.
 SYNTHETIC_MANIFEST = """\
 [package]
 name = "fixture"
@@ -104,7 +103,6 @@ class ReplayTests(unittest.TestCase):
             self.assertEqual(manifests.validate_layer(dest), 2)
 
 
-# Keep the protected replay acceptance battery on the existing CI entrypoint.
 from test_docker_replay_intake_acceptance import DockerReplayConfinementAcceptanceTests
 
 if __name__ == "__main__":

@@ -16,26 +16,14 @@ import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parents[1]
-# Coverage floors: the guard fails instead of passing vacuously when the scan
-# sees fewer files or Debug-derived types than this. Measured 464 files and
-# 1169 Debug-derived types on 2026-10-21; re-baseline deliberately (never to
-# make a red guard green) when the tree shrinks for good.
 MIN_SCANNED_FILES = 400
 MIN_DEBUG_DERIVED_TYPES = 1000
-# The attribute run may hold several derive attributes (in either order, with
-# other attributes between them); Debug in ANY of them counts. Doc comments
-# are already blanked to whitespace before matching, so plain `\s*` covers
-# the gaps between the bracketed attributes.
 DERIVE = re.compile(
     r"(?P<attrs>(?:#\[[^\]]*\]\s*)+)"
     r"(?:pub(?:\([^)]*\))?\s+)?(?:struct|enum)\s+(?P<name>\w+)[^{;]*\{"
 )
 DERIVE_ONE = re.compile(r"#\[derive\((?P<traits>[^)]*)\)\]")
 FIELD = re.compile(r"\b(\w+)\s*:(?!:)\s*")
-# Tuple variants carry no field name, so key off an exactly
-# credential-bearing variant name (a claim token is an ownership
-# credential in this codebase). Anchored: `SecretTooShort(String)`
-# carries a key id, not a secret, and must not trip this.
 TUPLE_VARIANT = re.compile(r"\b([A-Z]\w*)\s*\(")
 SENSITIVE_VARIANT = re.compile(
     r"(?:claimed?|claimtoken|token|accesstoken|refreshtoken|secret|password|credentials?)",
@@ -46,8 +34,6 @@ SENSITIVE = re.compile(
     r"|^(?:database_url|webhook_url|access_key_id|secret_access_key)$"
 )
 RAW = re.compile(r"\b(?:String|str|u8)\b")
-# Public one-way correlation hashes, NOT credentials. Exceptions are exact,
-# audited type.field pairs, never a wildcard path or generic token exemption.
 EXCEPTIONS = {
     ("crates/core/src/mac.rs", "ModerationMarker", "token"):
         "one-way moderation correlation hash, no authentication authority",
@@ -117,11 +103,7 @@ def split_top_level(payload):
         elif ch in ")]}":
             depth -= 1
         elif ch == ">":
-            # The `>` of a `->` return arrow is not a closing angle
-            # bracket: counting it drives depth to -1, the following
-            # top-level comma is missed, and a raw field can hide
-            # behind an earlier `Secret<...>`. Clamp stray `>` at 0
-            # for the same reason.
+            # The `>` of a `->` return arrow is not a closing angle bracket.
             if i > 0 and payload[i - 1] == "-":
                 continue
             if depth > 0:
@@ -362,9 +344,6 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(len(violations(code)), 1, code)
 
     def test_arrow_inside_secret_at_depth_passes(self):
-        # The `>` of `->` at depth > 0 must not close a bracket: without
-        # that guard the payload splits/strips at the arrow and the raw
-        # `String` inside the `Secret<...>` span looks unwrapped.
         self.assertFalse(violations('#[derive(Debug)] enum Fixture { Token(Secret<fn() -> u64, String>), }'))
         self.assertFalse(violations('#[derive(Debug)] enum Fixture { Token(Secret<fn() -> String>), }'))
 
@@ -433,7 +412,6 @@ class GuardTests(unittest.TestCase):
 
     def test_renamed_exception_entry_is_stale(self):
         cases = [
-            # (relpath, type, field, file body or None for a missing file)
             ("crates/demo/src/w.rs", "Widget", "token",
              '#[derive(Debug)] struct Widget { token_id: u64, }\n'),
             ("crates/demo/src/w.rs", "Widget", "token",
@@ -466,8 +444,6 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(result["errors"], [])
 
     def test_secret_wrapped_exception_goes_stale(self):
-        # The exception is no longer needed once the field is wrapped: the
-        # allowlist must shrink with the code instead of rotting.
         root = _scratch_root(self)
         (root / "src").mkdir()
         (root / "src" / "w.rs").write_text(
@@ -493,8 +469,6 @@ class GuardTests(unittest.TestCase):
         self.assertEqual(len(packet["findings"]), 1)
 
     def test_human_output_keeps_the_pass_line(self):
-        # Against the real tree: pins the production floors as holding and
-        # the pass line byte-identical.
         out, err = io.StringIO(), io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
             code = main(["--root", str(ROOT)])

@@ -86,7 +86,6 @@ class InspectFixture(DockerFixture):
 
 class FailPathsAcceptanceTests(unittest.TestCase):
     def setUp(self):
-        # Any real subprocess is a test failure: docker is always stubbed.
         guard = patch.object(
             smoke.subprocess, "run",
             side_effect=AssertionError("real subprocess in an offline test"))
@@ -122,11 +121,9 @@ class FailPathsAcceptanceTests(unittest.TestCase):
                         smoke.main()
                 else:
                     smoke.smoke("two-bot:fixture")
-            except BaseException as caught:  # SystemExit included on purpose
+            except BaseException as caught:
                 error = caught
         return error, out.getvalue(), err.getvalue()
-
-    # --- helpers --------------------------------------------------------
 
     def combined(self, error, out, err):
         return "\n".join([out, err, str(error)])
@@ -156,20 +153,10 @@ class FailPathsAcceptanceTests(unittest.TestCase):
             self.assertNotIn(crash, code + out + err,
                              f"raw crash type leaks in CLI case {label}")
 
-    # --- empty image inspect --------------------------------------------
-
     def test_empty_image_inspect_fails_cleanly_via_cli(self):
         fixture = InspectFixture(image_inspect=IMAGE_EMPTY)
         error, out, err = self.run_smoke(fixture, via_main=True)
         self.assert_clean_cli_fail(error, out, err, ["image"], "cli-image-empty")
-
-    # --- empty container inspect ----------------------------------------
-
-    # --- missing State / Health ------------------------------------------
-
-    # --- HEALTHCHECK deadline honesty -------------------------------------
-
-    # --- passing controls ---------------------------------------------------
 
 if __name__ == "__main__":
     unittest.main()

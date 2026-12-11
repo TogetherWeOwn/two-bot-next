@@ -18,10 +18,6 @@ NEXTEST_WORKFLOW = (
     Path(__file__).resolve().parents[1] / ".github/workflows/reusable-rust-nextest.yml"
 )
 NEXTEST_WORKFLOW_TEXT = NEXTEST_WORKFLOW.read_text()
-# The four Rust test lanes (rust-tests, coverage-shard, ignored-db-stores,
-# ignored-db-runtime) each run their own copy of this service; the stores
-# service is the storage reference. Normal integration and coverage also need
-# a JSON collector for the log-reader regression; pin that instrumentation below.
 SERVICES = [part.split("    steps:\n", 1)[0] for part in WORKFLOW_TEXT.split("      agent-testdb:\n")[1:]]
 SERVICE = SERVICES[2]
 TOKENS = shlex.split(SERVICE.split("        options: >-\n", 1)[1])
@@ -38,8 +34,6 @@ NEXTEST_SCRIPT = textwrap.dedent(
     NEXTEST_VERIFY_TAILS[0].split("python3 - <<'PY'\n", 1)[1].split("\n          PY", 1)[0]
 )
 POSTGRES_LANES = ("rust-tests", "coverage-shard", "ignored-db-stores", "ignored-db-runtime")
-# Coverage legs need earlier checkpoints on the same 1 GiB tmpfs. Only
-# its WAL targets differ; all five probes must enforce the same safety checks.
 WAL_BUDGETS = {
     "rust-tests": ("128MB", "32MB"),
     "coverage-shard": ("128MB", "32MB"),

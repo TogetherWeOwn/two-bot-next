@@ -18,10 +18,6 @@ ROOT = Path(__file__).resolve().parents[1]
 PATH = re.compile(r"crates/[^/]+/migrations/([0-9]{4})_[a-z][a-z0-9_]*\.sql")
 CHECKSUM = re.compile(r"[0-9a-f]{64}")
 
-# Bounded-subprocess policy: every child wait is finite so a stalled child
-# fails closed here instead of hanging until the external CI ceiling. Local Git
-# reads answer in well under a second; 30s bounds the stall without touching
-# valid runs.
 GIT_TIMEOUT_SECONDS = 30
 
 
@@ -105,8 +101,6 @@ def git(root, *args):
 
 
 def baseline(root, ref):
-    # Resolve once, fail closed on a missing/shallow/invalid revision. Blob reads
-    # use the resolved object ID, never an unchecked ref in a shell command.
     revision = git(root, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").decode().strip()
     paths = []
     for record in git(root, "ls-tree", "-r", "-z", revision).decode().split("\0"):

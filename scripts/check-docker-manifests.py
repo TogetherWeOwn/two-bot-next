@@ -10,8 +10,6 @@ import tomllib
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# The standalone verifier also runs from exported single-script fixtures.
-# Keep the shared parser there; importing it must not execute its CLI.
 _DEPS_SPEC = importlib.util.spec_from_file_location(
     "docker_dependency_layer", Path(__file__).with_name("test-docker-deps.py"))
 _deps = importlib.util.module_from_spec(_DEPS_SPEC)
@@ -21,21 +19,12 @@ require = _deps.require
 _copy_parts = _deps._copy_parts
 
 
-# Bounded-subprocess policy: every child wait is finite so a stalled child
-# fails closed here instead of hanging until the external CI ceiling. Local
-# Git/metadata probes answer in well under a second; 30s bounds the stall
-# without touching valid runs.
 SUBPROCESS_TIMEOUT_SECONDS = 30
 
 
 class MetadataFetchError(ValueError):
     """The locked cargo-metadata probe failed, timed out or never spawned."""
 
-# Pinned dependency-layer inputs, derived from the workspace members so the
-# pin can never drift from `Cargo.toml`: every COPY source before `COPY . .`
-# must be exactly this set. The validator fails closed when the layer gains
-# or loses an input, or carries an instruction it does not understand, so
-# Dockerfile drift this script does not understand can never pass silently.
 def _expected_sources(root):
     manifest = tomllib.loads((root / "Cargo.toml").read_text())
     return frozenset({
@@ -190,8 +179,6 @@ def check_tree(docker_text, root, scratch_dir=None, fetch=run_locked_fetch):
     with tempfile.TemporaryDirectory(
             prefix="docker-manifests-", dir=scratch_dir) as directory:
         layer = Path(directory)
-        # Called unconditionally: only the boolean goes through require(),
-        # so `python -O` still runs the replay instead of stripping it.
         fetch_checked = reconstruct(docker_text, root, layer)
         require(fetch_checked, "dependency fetch layer was not checked")
         validate_layer(layer)

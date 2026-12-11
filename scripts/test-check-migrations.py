@@ -285,8 +285,6 @@ class MigrationTests(unittest.TestCase):
         self.assertIn("'origin/main'", step)
         self.assertIn('python3 scripts/check-migrations.py --base-ref "$MIGRATION_BASE"', step)
         self.assertIn("python3 scripts/test-check-migrations.py", step)
-        # The cheap PR gate step (#3210) now precedes checkout, so find the
-        # checkout step itself rather than assuming it comes first.
         steps = selector.split("steps:", 1)[1].split("\n      - ")
         checkout = next(s for s in steps if "actions/checkout@" in s)
         self.assertIn("fetch-depth: 0", checkout)

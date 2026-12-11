@@ -22,11 +22,9 @@ import re
 from pathlib import Path, PurePosixPath
 
 ROOT = Path(__file__).resolve().parents[1]
-# The authored commands.md landing stays indexed. This optional build output
-# has separate read-only drift tests and still obeys the byte budget if present.
 GENERATED_DOCS = frozenset({"docs/generated/commands.md"})
 DOC_LIMIT = 64 * 1024
-INDEX_LIMIT = 12_000  # Strictly below 12 KB, including UTF-8 and Markdown syntax.
+INDEX_LIMIT = 12_000
 LARGE_DOCS = {
     "docs/metrics.md": "Existing metric catalog; split by area in a separate content change.",
     "docs/observability-event-catalog.md": "Existing observability event catalog; split by area in a separate content change.",
@@ -38,8 +36,6 @@ ROW = re.compile(r"- \[([^\]\n]+)\]\(([A-Za-z0-9_./-]+\.md)\)")
 
 def check(root=ROOT, large_docs=LARGE_DOCS):
     docs = root / "docs"
-    # Case-insensitive inventory: ROW only accepts lowercase .md targets, so an
-    # uppercase .MD file lands in missing until renamed, never silently ignored.
     files = {
         p.relative_to(root).as_posix(): p
         for p in docs.rglob("*")

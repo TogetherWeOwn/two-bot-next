@@ -106,7 +106,7 @@ class BudgetAcceptanceTests(unittest.TestCase):
         ) as err:
             try:
                 smoke.main()
-            except BaseException as caught:  # SystemExit included on purpose
+            except BaseException as caught:
                 error = caught
         return error, out.getvalue(), err.getvalue(), docker_calls
 
@@ -117,8 +117,6 @@ class BudgetAcceptanceTests(unittest.TestCase):
         if binary_max is not None:
             argv += ["--binary-max-bytes", str(binary_max)]
         return self.run_cli(argv)
-
-    # --- refusal assertions ------------------------------------------------
 
     def assert_refuses_before_docker(self, error, out, err, calls, value, flag, label):
         self.assertIsInstance(
@@ -141,7 +139,6 @@ class BudgetAcceptanceTests(unittest.TestCase):
             any(token in lowered for token in ("refus", "invalid", "must be", "positive")),
             f"refusal lacks fixed vocabulary in case {label}: {code!r}",
         )
-        # Over-cap numbers must not be echoed back into the diagnostic.
         if value is not None and value >= TEN_GIB:
             self.assertNotIn(
                 str(value), code, f"refusal echoes the supplied budget in case {label}"
@@ -161,7 +158,6 @@ class BudgetAcceptanceTests(unittest.TestCase):
         self.assertIn("SIGTERM exits 0", out, f"smoke did not complete in case {label}")
 
     def assert_budget_comparison(self, error, out, err, calls, fragment, label):
-        # Tiny but valid budgets reach the size comparison (not a refusal).
         self.assertIsInstance(
             error, SystemExit, f"Tiny budget must exit nonzero in case {label}"
         )
@@ -171,12 +167,6 @@ class BudgetAcceptanceTests(unittest.TestCase):
         )
         self.assertGreater(len(calls), 0, f"Tiny budget never reached Docker in case {label}")
         self.assertNotIn("Traceback", out + err, f"traceback printed in case {label}")
-
-    # --- image budgets -----------------------------------------------------
-
-    # --- binary budgets ----------------------------------------------------
-
-    # --- passing controls --------------------------------------------------
 
     def test_control_default_budgets_pass_through(self):
         error, out, err, calls = self.run_cli(["container-smoke.py", "two-bot:fixture"])

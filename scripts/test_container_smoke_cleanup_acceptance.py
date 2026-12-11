@@ -64,8 +64,6 @@ parked_readyz_body = _base.parked_readyz_body
 
 ROOT = Path(__file__).resolve().parents[1]
 
-# Assembled from fragments so no credential-shaped literal is stored;
-# fixed assertion messages keep a red run from echoing it either.
 BODY_SENTINEL = "DockerBody" + "NeverEcho" + "7Q"
 STDERR_SENTINEL = "DockerStderr" + "NeverEcho" + "8R"
 LAUNCH_SENTINEL = "LaunchDetail" + "NeverEcho" + "9S"
@@ -195,11 +193,9 @@ class CleanupAcceptanceTests(unittest.TestCase):
                         smoke.main()
                 else:
                     smoke.smoke("two-bot:fixture")
-            except BaseException as caught:  # SystemExit included on purpose
+            except BaseException as caught:
                 error = caught
         return error, out.getvalue(), err.getvalue()
-
-    # --- helpers --------------------------------------------------------
 
     def combined(self, error, out, err):
         return "\n".join([out, err, exception_chain_text(error)])
@@ -242,23 +238,11 @@ class CleanupAcceptanceTests(unittest.TestCase):
         flat = [arg for args, _ in self.fixture.calls for arg in args]
         self.assertNotIn("prune", flat, f"broad prune issued in case {label}")
 
-    # --- nonzero removal, one stage at a time ---------------------------
-
     def test_measurement_cleanup_nonzero_fails_visibly(self):
         self.fixture.failures["measurement"] = "nonzero"
         error, out, err = self.run_smoke()
         self.assert_cleanup_failure(error, out, err, "measurement", "measure-nonzero")
         self.assert_only_owned_removals("measure-nonzero")
-
-    # --- timeout and process-launch failure ------------------------------
-
-    # --- CLI exit contract -----------------------------------------------
-
-    # --- primary failure plus cleanup failure ------------------------------
-
-    # --- documentation ------------------------------------------------------
-
-    # --- passing controls -----------------------------------------------------
 
 if __name__ == "__main__":
     unittest.main()

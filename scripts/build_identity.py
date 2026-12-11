@@ -8,8 +8,6 @@ DIGITS = re.compile(r"[0-9]+")
 UNSTAMPED = "unknown"
 REVIEWED_STAGING_TITLE = "reviewed staging source "
 
-# Remote build IDs are `<run id>-<attempt>` (digits-digits); bound both the
-# total and each half so an overlong value never reaches diagnostics.
 MAX_BUILD_ID_LEN = 64
 MAX_BUILD_ID_PART_LEN = 20
 
@@ -46,11 +44,6 @@ def is_build_id_shape(value):
     )
 
 
-# Deploy IDs are `YYYY.MM.DD.N+sha7`: the UTC calendar date, N = the Nth
-# deploy of that environment that day (starting at 1), and the 7-char short
-# SHA of the deployed commit. Stamped at build (`BOT_DEPLOY_ID`), reported on
-# /readyz and /version, and recorded as the GitHub Deployment description —
-# never a tag or Release.
 DEPLOY_ID = re.compile(r"[0-9]{4}\.[0-9]{2}\.[0-9]{2}\.[0-9]+\+[0-9a-f]{7}")
 SHA7 = re.compile(r"[0-9a-f]{7}")
 MAX_DEPLOY_ID_LEN = 32
@@ -153,6 +146,8 @@ def count_deployments_for_date(deployments, date_text):
         want = datetime.strptime(date_text, "%Y.%m.%d").date()
     except (ValueError, TypeError):
         raise ValueError("date must be a real YYYY.MM.DD calendar date") from None
+    # GitHub Actions also auto-creates Deployment rows for `environment:` jobs
+    # (each deploy job's own run included); those carry no deploy ID and never count toward N.
     return sum(1 for row in deployments
                if deployment_utc_date(row) == want
                and is_deploy_id_shape(row.get("description")))
