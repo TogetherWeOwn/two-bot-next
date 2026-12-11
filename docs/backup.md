@@ -450,8 +450,7 @@ source names the allocator and supplies its archive mark. The truncate does
 configured start, one step past the restored rows, the archive's mark and the
 target's own position, in the sequence's direction and within its bounds. A
 restore therefore never reissues a value the source or the target handed out,
-including one whose row was deleted (the
-[cutover allocator gate](cutover.md#data-copy-and-verification)). That
+including one whose row was deleted. That
 matters beyond the database: `community_scorecard_runs.watermark` is a
 `community_facts.id`. Exhaustion, or a mark running the other way from the
 target, refuses and rolls back.

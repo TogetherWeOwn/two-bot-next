@@ -55,9 +55,8 @@
 //! 3. `authorize` and `assert_allowed` keep their signatures and their
 //!    HMAC/flag behavior: the scope/token step is additive and runs after
 //!    them. A valid service-key request still authorizes with no token.
-//! 4. `sql/database_role_matrix.sql` gains the `admin_api_tokens` row and
-//!    `docs/cutover-migration-ledger.md` gains the 0456 row, so the table
-//!    the tests prove is the table the runtime can read.
+//! 4. `sql/database_role_matrix.sql` gains the `admin_api_tokens` row, so the
+//!    table the tests prove is the table the runtime can read.
 //!
 //! Review pins (same protected file, no new suite): `secret_hash` must
 //! match `^[0-9a-f]{64}$` through a CHECK named
@@ -903,15 +902,6 @@ fn role_matrix_covers_the_registry() {
     assert!(
         matrix.contains("admin_api_tokens"),
         "the runtime grant matrix must list admin_api_tokens"
-    );
-}
-
-#[test]
-fn cutover_ledger_records_the_migration() {
-    let ledger = read_manifest_file("../../docs/cutover-migration-ledger.md");
-    assert!(
-        ledger.contains("0456_admin_api_tokens"),
-        "the cutover ledger must record 0456_admin_api_tokens"
     );
 }
 

@@ -19,9 +19,8 @@
 //!   [`MAX_RECEIPTS`] receipts. Overflow sets a flag and stops recording —
 //!   coverage reads UNKNOWN/truncated, never assumed zero-loss.
 //!
-//! This crate never touches the network. The live collection procedure (which
-//! fixture identity, which transport, caps, retention) is `docs/evidence-route.md`;
-//! this module is the offline-testable data seam underneath it.
+//! This crate never touches the network; this module is the offline-testable
+//! data seam underneath live evidence collection.
 
 use std::collections::HashSet;
 

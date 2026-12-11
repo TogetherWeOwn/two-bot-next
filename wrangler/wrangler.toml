@@ -179,7 +179,7 @@ TWO_ANNOUNCEMENTS = "1"
 # staging-only; the live-guild fence still refuses early sync for a live GUILD_ID.
 TWO_COMMANDS_PUBLISH_ON_BOOT = "1"
 DISCORD_APPLICATION_ID = "1469137636663758888"
-# Staging-only temporary voice gate (docs/voice-cutover-rehearsal.md): attaches
+# Staging-only temporary voice gate: attaches
 # the voice sink to the gateway so the staging guild exercises room lifecycle
 # events. It reads the voice tables (migrations 0224-0229, 0412-0414, 0416-0418), so
 # the staging ledger must already carry them (post-apply plan shows no pending). Reconcile only touches rows the
@@ -250,7 +250,7 @@ TWO_GUILD_NAME = "TogetherWeOwn"
 TWO_HOME_RANK_ROLE_IDS = "prospect=1144789677057003636,member=1078755185423286372,soldier=1078755880343965777,veteran=1078755949814231160,legend=1078756016071659605"
 WEB_ANALYTICS_SITE_TAG = "81a6546a4c9b4e72a47c342efde0279b"
 # Execute ships through the protected retention-only release after the
-# restore rehearsal (docs/production-deploy.md "Voice Seeding activation").
+# restore rehearsal.
 # Spark capture is enabled separately after a verified production Execute pass.
 TWO_RETENTION_MODE = "execute"
 # Privacy Policy v12 reached 100% of production traffic in the two-web-next

@@ -31,8 +31,7 @@ Rules for every query below:
 - REST guard and retry contract: [REST guard](rest-guard.md).
 - Unban queue contract: `moderation_scheduled_unbans` plus the member
   queue and 25-claims-per-sweep rule in
-  [member moderation](member-moderation.md); cutover pending-unban notes in
-  [cutover](cutover.md).
+  [member moderation](member-moderation.md).
 
 Fetch one scrape like this (operator supplies the Worker URL and the
 already-provisioned scrape token; the token never goes in a PR or log):
@@ -355,7 +354,4 @@ stays silent. Runbook: [runbook](runbook.md#alert-receiver-refusals).
 - No alert rule, webhook, scrape job, or dashboard is added.
 - No database probe is authorized against staging or production.
 - No retry, breaker-reset, takeover, rollback, or credential step is
-  included; those live in the runbook and cutover docs.
-- Dry-run record for the DB-error and send-admission queries (staging
-  read-only, offline rehearsal, threshold comparison):
-  [watch-signal-dry-run.md](watch-signal-dry-run.md).
+  included; those live in the runbook.

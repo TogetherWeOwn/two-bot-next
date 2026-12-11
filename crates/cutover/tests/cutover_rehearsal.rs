@@ -203,8 +203,8 @@ fn ready_groups() -> Vec<String> {
         .collect()
 }
 
-/// Pending or unknown groups fail loudly rather than being omitted
-/// (`docs/cutover.md:204`). No database needed.
+/// Pending or unknown groups fail loudly rather than being omitted.
+/// No database needed.
 #[test]
 fn pending_groups_fail_loudly_in_copy_and_verify() {
     let ready = ready_groups();

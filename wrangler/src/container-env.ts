@@ -2,7 +2,7 @@
  * Reviewed `TWO_*` runtime flags the Worker forwards into the Container
  * (TOG-12020). Before this list, `containerEnvVars` forwarded only the token,
  * database, guild and listener, so every feature gate fell back to its
- * default under the Worker (docs/cutover.md "Runtime gates").
+ * default under the Worker.
  *
  * Explicit names only — never a prefix wildcard. A name joins
  * FORWARDED_FLAGS when it is a non-secret runtime flag the bot reads from

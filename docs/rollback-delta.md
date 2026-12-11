@@ -1,8 +1,7 @@
 # Next-window delta report for rollback decisions
 
 `rollback-delta` measures the full captured Next delta from the `T_f`
-baseline, read-only. It answers the rollback question in `docs/cutover.md`
-(§Rollback): how many rows were inserted or updated after `T_f`, per
+baseline, read-only. It answers the cutover rollback question: how many rows were inserted or updated after `T_f`, per
 bot-owned table. It never copies rows forward and never imports anything
 back: a reverse import stays out of scope. Code:
 `crates/cutover/src/rollback_delta.rs`, CLI:

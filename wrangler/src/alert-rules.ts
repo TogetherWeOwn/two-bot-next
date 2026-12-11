@@ -968,8 +968,8 @@ function pairGatewayDisconnects(samples: Sample[], prev: MetricsAlertState): { f
   // cold-resume IDENTIFY (`transport_disconnected` in crates/bot/src/gateway.rs),
   // so one recovered outage routinely adds N disconnects against a single
   // recovery; subtracting the growths would leave a permanent N-1 remainder
-  // that pages forever (docs/cutover-dashboard-queries.md forbids exactly this
-  // subtraction). Presence, not arithmetic, pairs each loss with its recovery.
+  // that pages forever. Presence, not arithmetic, pairs each loss with its
+  // recovery.
   if (recoveries > carried.gatewayRecoveries) {
     return {
       firing: false,

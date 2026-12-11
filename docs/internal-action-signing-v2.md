@@ -386,7 +386,7 @@ and CISO on the deployment card, not to this spec.
 
 **Ledgers.** The legacy bot's ledgers and the next bot's ledgers are separate,
 so a v1 retry sent to the legacy bot never dedupes against next. That is a
-cutover sequencing concern (`docs/cutover.md`), unchanged by v2.
+cutover sequencing concern, unchanged by v2.
 
 ## Implementation slices (not part of this PR)
 

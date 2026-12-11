@@ -244,8 +244,7 @@ The DO renews activity and probes `/readyz` every `KEEPALIVE_SECONDS` (default
 60); `sleepAfter` is 30 minutes. Outbound gateway traffic alone does not keep
 an idle container awake. Do not disable the keepalive or increase capacity
 without measured evidence. `lite`, `max_instances=1` is the declared placement,
-not a measurement or B2 acceptance criterion. B2 requires flat memory and has
-no accepted numeric RSS threshold; see [staging soak](staging-soak.md).
+not a measurement. There is no accepted numeric RSS threshold.
 
 ### Sustained-unready alerts
 
@@ -1070,8 +1069,7 @@ recoveries (`two_bot_gateway_resumes_total` plus fresh READY from
 `two_bot_gateway_events_total{event="READY"}`) have not caught up for 3
 consecutive completed samples. Every disconnect should pair with a later
 RESUMED or fresh READY; an unpaired one means the gateway never came back.
-This is page severity (SEV-1 in the
-[watch escalation path](watch-escalation-path.md)).
+This is page severity.
 
 The bound is 3 samples. Samples arrive about every 60 s and a normal reconnect
 resumes within seconds. A RESUMED that lands before the next sample or the one
@@ -1086,8 +1084,7 @@ the outstanding loss at once, even when the same window also added
 disconnects: the disconnect series counts every failed Twilight retry, close
 frame, op 9 invalid session and cold-resume IDENTIFY, so one recovered outage
 routinely adds several disconnects against a single recovery, and subtracting
-the growths would page forever on the leftover (see the pairing warning in
-[cutover dashboard queries](cutover-dashboard-queries.md)). The alert fires
+the growths would page forever on the leftover. The alert fires
 when a loss stays outstanding for 3 consecutive samples and resolves on the
 first sample with recovery growth. The first sample only stores the baseline. A
 missing, duplicated, mislabeled, or invalid counter sample changes nothing and
@@ -1143,8 +1140,7 @@ The scraped `/readyz` gateway component stayed non-ready (`starting` or
 needs no disconnect edge: it catches a gateway stuck starting (Armed,
 reconnecting but never connecting), parked (Unconfigured, so the shard never
 starts) or draining, where `two_bot_gateway_disconnects_total` never grows
-and the pairing rule stays silent. This is page severity (SEV-1 in the
-[watch escalation path](watch-escalation-path.md)).
+and the pairing rule stays silent. This is page severity.
 
 The bound is 3 samples. Samples arrive about every 60 s, so the third
 consecutive non-ready sample comes about two to three minutes after the
@@ -1213,9 +1209,8 @@ at once. A clean boot (Connected within ~1 min, first ACK within another
 interval) never reaches the third sample. The first valid sample only stores
 the baseline and never fires; malformed rows (duplicated, labeled, negative,
 infinite) and missing rows hold the previous state, and a failed scrape
-re-baselines the streak while holding a firing page. This is page severity
-(SEV-1 in the [watch escalation path](watch-escalation-path.md)). The firing
-key is the constant `gateway_latency_dead`.
+re-baselines the streak while holding a firing page. This is page severity.
+The firing key is the constant `gateway_latency_dead`.
 
 Read this page beside [`gateway_not_ready`](#alert-gateway-not-ready): both
 firing together mean the gateway never connected (follow the not-ready
@@ -1257,8 +1252,7 @@ three consecutive rising windows (~2-3 min, the sibling gateway bound). A
 flat window resolves at once, a backwards counter (process restart)
 re-baselines, the first valid sample only stores the baseline and never
 fires, and missing or malformed samples hold a firing page without
-manufacturing evidence. This is page severity (SEV-1 in the [watch
-escalation path](watch-escalation-path.md)). The firing key is the constant
+manufacturing evidence. This is page severity. The firing key is the constant
 `gateway_reconnect_flapping`.
 
 A flapping transport usually pairs with climbing disconnects; what it does
@@ -2418,8 +2412,7 @@ persisted `deploymentId + epoch + phase` grants ownership. Missing/unreadable
 storage fails closed. Startup/proxy/keepalive gates cover the pinned SDK's
 separate auto-start paths. A changed version stops an inactive reattached
 process and cannot auto-claim the record. The fence coordinates **only one shared
-DO namespace/singleton**, not legacy or another namespace. See the full
-[control protocol and staging rehearsal](cutover.md#workerdo-ownership-fence-implemented-rehearsal-still-required).
+DO namespace/singleton**, not legacy or another namespace.
 
 The staging-only client validates a `two-bot-next-staging.<subdomain>.workers.dev`
 HTTPS origin, refuses redirects, reads the dedicated `OWNERSHIP_CONTROL_TOKEN`
@@ -3264,11 +3257,9 @@ publicly. Preserve sanitized evidence, not URLs or unredacted SQL errors.
 **First five minutes.**
 
 1. Identify the affected dependency from approved non-secret deployment
-   metadata. For staging, [staging configuration](staging-soak.md#provisioning-operator-once)
-   records the dedicated `two_bot` DB/role on Neon, separate from the web's
-   `two`/`two_app`; production uses PlanetScale. Never derive a replacement URL
-   from another application's secrets. The deployed binding must be confirmed,
-   not merely assumed from this configuration document.
+   metadata. Staging and production both use PlanetScale. Never derive a
+   replacement URL from another application's secrets. Confirm the deployed
+   binding; do not assume it.
 2. Save both bot health responses and available sanitized startup/checkpoint
    logs. Check the affected provider's status—[Neon](https://neonstatus.com/)
    for staging or PlanetScale for production—and

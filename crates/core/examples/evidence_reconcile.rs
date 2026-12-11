@@ -1,4 +1,4 @@
-//! Runnable B2 soak reconciler (`docs/evidence-route.md` step 3).
+//! Runnable B2 soak evidence reconciler.
 //!
 //! Reads (1) QA JSON `[{alias, family, event_type?, at, disposition?,
 //! reason?}]` (event kind required unless declared) and (2) sanitized rows

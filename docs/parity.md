@@ -14,7 +14,6 @@
 - [8. Observable behaviours](#8-observable-behaviours)
 - [9. Drops (not ported, with reason)](#9-drops-not-ported-with-reason)
 - [10. New slice cards (created from this matrix)](#10-new-slice-cards-created-from-this-matrix)
-- [11. B4 gate checklist](#11-b4-gate-checklist)
 - [12. Baseline additions and post-freeze obligations](#12-baseline-additions-and-post-freeze-obligations)
 - [13. Exact-range post-freeze ledger](#13-exact-range-post-freeze-ledger)
 <!-- /start-here -->
@@ -330,13 +329,6 @@ backfill, not this read path.
 | **[TOG-9882](/TOG/issues/TOG-9882)** | Cutover data imports (MEE6 XP import, level rewards, history backfill, message-milestone scan, join capture, dedupe) | DevOps & Reliability Engineer | Same cutover-data domain as [TOG-9881](/TOG/issues/TOG-9881); one owner for the cutover data path |
 
 Founding Engineer keeps S3–S6 (in flight); the three slices above run in parallel with S4/S6 and merge into the S6 cutover. If S5 stalls, split the audit-sink half to the Automation Engineer — call it in the weekly review, not mid-flight.
-
-## 11. B4 gate checklist
-
-- [ ] 0 unmapped rows (this matrix: **0** — every row mapped or dropped above).
-- [ ] [TOG-9880](/TOG/issues/TOG-9880) / [TOG-9881](/TOG/issues/TOG-9881) / [TOG-9882](/TOG/issues/TOG-9882) merged.
-- [ ] Staging-guild soak executed against §§1–8 **and the §12 additions / §13 non-replay obligations** (every retained contract exercised or explicitly waived with reason on [TOG-9699](/TOG/issues/TOG-9699)). The original [soak-checklist.md](soak-checklist.md) covers §§1–8 only; consume the linked delta cards' exact-SHA receipts as supplemental evidence, not implicit waivers.
-- [ ] 48h watch log + rollback path on [TOG-9699](/TOG/issues/TOG-9699).
 
 ## 12. Baseline additions and post-freeze obligations
 

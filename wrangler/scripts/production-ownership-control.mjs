@@ -1,12 +1,12 @@
 #!/usr/bin/env node
-// Production-only ownership control client (M1.5, docs/cutover-production-takeover-design.md P2-P3).
+// Production-only ownership control client (docs/runbook.md "Persisted ownership control").
 // Secrets are read from env, never argv or stdout. Staging keeps its own
 // client (ownership-control.mjs) and behavior; this file never talks to staging.
 //
 // P2 is `status` (authenticated GET read, no start). P3 is `takeover` with the
 // P2 epoch (optimistic epoch check, single POST, bounded 5xx-only retry that
-// re-reads first). `fence` parks all versions for the rollback path
-// (docs/cutover-rollback-runbook.md section 4). A routine deploy never unparks
+// re-reads first). `fence` parks all versions for the rollback path.
+// A routine deploy never unparks
 // the singleton: a fenced/pristine record needs OWNERSHIP_RELEASE_FENCE=true,
 // which the production workflow sets only when its `takeover` dispatch input
 // is true (B4 cutover execution). Production activation (GO) stays separate.

@@ -9,7 +9,7 @@ Four checks, one PASS/FAIL line each; exit 1 if any fails, 0 if all pass:
   sequences      every live serial/identity sequence, from a saved result of
                  SEQUENCES_QUERY, has a manifest high-water at or past its live
                  `last_value`. A restore restarts allocators from the archive,
-                 so anything less rewinds them (docs/cutover.md, allocator gate).
+                 so anything less rewinds them.
   readyz         the staging Worker answers /readyz with the bot's truthful
                  component breakdown (wrangler/scripts/check-readyz.mjs).
   deploy-config  each named environment in wrangler.toml declares the required

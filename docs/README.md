@@ -53,7 +53,6 @@
 - [Migrations](migrations.md)
 - [Legacy data copy](legacy-copy.md)
 - [Legacy verify](legacy-verify.md)
-- [Store](store-cutover.md)
 - [Member erasure](privacy.md)
 - [Membership](membership-contract.md)
 - [Send admission](discord-send-admission.md)
@@ -167,16 +166,11 @@
 - [Config diff/review](voice-config-diff-core.md)
 - [Config apply](voice-config-apply.md)
 - [Staging synthetic](voice-synthetic.md)
-- [Cutover rehearsal](voice-cutover-rehearsal.md)
 - [Rollbacks](voice-cutover-rollback-triggers.md)
 - [Music spike](music-voice-node-spike.md)
 
 ## Staging
 
-- [Soak](staging-soak.md)
-- [Soak plan](soak-checklist.md)
-- [Soak gates](soak-entry-gates.md)
-- [Evidence](evidence-route.md)
 - [Joins](expected-joins-acceptance.md)
 - [E2E matrix](staging-e2e-command-matrix.md)
 - [E2E log](staging-e2e-run-record.md)
@@ -188,7 +182,6 @@
 - [Replies](smoke-expected-responses.md)
 - [Smoke log](smoke-run-record.md)
 - [Smoke map](smoke-surface-inventory.md)
-- [T0 smoke](t0-acceptance-smoke-contract.md)
 - [User flow](synthetic-user-flow.md)
 - [Binary lifecycle](alive-acceptance.md)
 - [Presence probe](presence-probe-acceptance.md)
@@ -197,22 +190,7 @@
 
 ## Cutover
 
-- [Cutover procedure](cutover.md)
-- [Cutover guard](cutover-guard-checklist.md)
-- [Preflight](cutover-preflight-checklist.md)
-- [Forward sequence](cutover-sequence.md)
-- [Takeover](cutover-production-takeover-design.md)
-- [Migration ledger](cutover-migration-ledger.md)
-- [T0 input pack](cutover-t0-input-pack.md)
-- [Rollback one-pager](cutover-rollback-onepager.md)
-- [Rollback procedure](cutover-rollback-runbook.md)
 - [Rollback delta](rollback-delta.md)
-- [Dashboard queries](cutover-dashboard-queries.md)
-- [Watch handover](cutover-watch-handover.md)
-- [Watch checklist](watch-checklist.md)
-- [Watch ack owners](watch-ack-owners.md)
-- [Watch escalation](watch-escalation-path.md)
-- [External uptime](watch-external-uptime.md)
 - [Signal queries](watch-signal-queries.md)
 - [Error-budget alerts](error-budget-alerts.md)
 

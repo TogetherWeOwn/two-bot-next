@@ -267,7 +267,7 @@ Safety rails, verified in code:
   rejects `TWO_DB_POOL_MAX` outside `1..=32` (absent defaults to 5) before
   admission, file or database I/O, including rollback import plan output.
   These fixed refusals exit 2, name `code=` and `next_action=`, and never echo
-  rejected values. See [input preflight](cutover.md#cutover-cli-input-preflight).
+  rejected values.
 
 Staging-name-only recipe (no secrets, no live run performed for this
 doc; Operator cards own execution and bindings):

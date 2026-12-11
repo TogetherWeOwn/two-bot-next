@@ -3,9 +3,8 @@
 //! explicit none) and one fixed user-facing reply.
 //!
 //! The staging smoke harness runs core slash commands and must classify a red
-//! run against the 48-hour watch log, which accepts only the fixed
-//! error-class vocabulary in `docs/production-deploy.md` (sourced from
-//! `docs/startup-diagnostics.md`). This module pins the decision table the
+//! run with only the fixed error-class vocabulary in
+//! `docs/startup-diagnostics.md`. This module pins the decision table the
 //! harness triages with, driving each path through the real
 //! [`CommandRuntime::on_interaction`] over a loopback REST double and a lazy
 //! pool that can never connect (the same never-DB shape as

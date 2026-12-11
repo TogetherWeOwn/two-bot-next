@@ -118,7 +118,7 @@ notification list, retry delivery or hold the next owned turn.
 
 This alert covers a running keepalive loop, not a missing Worker/alarm or a total
 monitoring outage. Separate external uptime checks are still needed for those
-failure modes. See [staging soak](staging-soak.md) for deployment readiness gates.
+failure modes.
 
 ### Offline verification
 

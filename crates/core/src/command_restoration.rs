@@ -1,6 +1,5 @@
-//! Command restoration rehearsal (TOG-12143): dry-run harness for the
-//! `docs/cutover.md` precondition "Command definitions and separate guild
-//! permission recovery".
+//! Command restoration rehearsal (TOG-12143): dry-run harness for command
+//! definitions and separate guild permission recovery.
 //!
 //! Cutover requires restoration to be rehearsed for **both global and guild
 //! scopes**, permission-restore access to be verified upfront (the bot token
@@ -66,8 +65,8 @@ impl CommandScope {
     }
 }
 
-/// Role/user/channel target of a guild permission override. `cutover.md`
-/// requires retaining these IDs verbatim, including `guild_id` (`@everyone`)
+/// Role/user/channel target of a guild permission override. Restoration
+/// retains these IDs verbatim, including `guild_id` (`@everyone`)
 /// and `guild_id - 1` (All Channels).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub enum OverrideTarget {
@@ -456,7 +455,7 @@ pub fn verify_permission_restore_access(
 // --- watch-window drift + reconciliation ------------------------------------
 
 /// One watch-window registry/permission change to simulate against the frozen
-/// baseline (every class `cutover.md` requires rehearsing).
+/// baseline (every class the rehearsal must cover).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DriftEvent {
     /// An allow entry was removed (role/user/channel): a revocation.

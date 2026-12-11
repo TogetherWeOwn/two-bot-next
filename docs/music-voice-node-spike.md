@@ -123,8 +123,7 @@ auto-leave, metrics).
 ## Experiment protocol
 
 This is the music-node placement experiment, not a second B4 voice executor or
-an authorization to run. Current qualification timing follows the
-[evidence-bounded checklist](soak-checklist.md#evidence-bounded-timing-exits):
+an authorization to run. Current qualification timing is evidence-bounded:
 retain ≥49/50 audible joins, no4017, both rekeys and actual sustained playback
 in the exact-SHA music-placement run log. Two hours is the maximum
 investigation, not a minimum endurance wait or proof by elapsed time. Before an
@@ -145,10 +144,10 @@ That log is not the dedicated temporary-voice acceptance receipt. B4 consumes
 the existing exact-SHA dedicated voice evidence table and verdict named by the
 canonical checklist, with row/scenario IDs and UTC windows:
 
-- [s3-14 and s3-15](soak-checklist.md#3-gateway-event-handlers): channel-change
+- s3-14 and s3-15: channel-change
   audit, leave→join ordering and XP hook, mute-only no-transition, and
   restart/session-reset evidence with no outage-inflated duration or XP.
-- [s12-01](soak-checklist.md#12-baseline-additions-and-corrections): creator-room,
+- s12-01: creator-room,
   control-panel, `/voice` subcommand and leave/sweep evidence.
 
 Attach those existing dedicated receipts; do not repeat their live exercises.

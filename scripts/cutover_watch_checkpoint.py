@@ -18,9 +18,8 @@ Usage:
       --expected-sha <40-hex> --expected-build-id <run>-<attempt> \\
       --production-url https://<production-worker>/ [--format markdown|json]
 
-Procedure: docs/cutover-sequence.md section 5 (watch handoff) and
-docs/production-deploy.md (48-hour watch log, signal thresholds). The
-checkpoint labels below are that template's five rows, in order.
+The checkpoint labels below are the cutover watch template's five rows, in
+order.
 """
 
 import argparse
@@ -58,9 +57,7 @@ UNSTAMPED = deploy_gate.UNSTAMPED
 PROD_HOST = prod_probe.PROD_HOST
 STAGING_LABEL = prod_probe.STAGING_LABEL
 
-# The five watch-template rows (docs/cutover-sequence.md section 5,
-# docs/production-deploy.md 48-hour watch log). This is the first code source
-# for the labels; the docs remain authoritative for the procedure.
+# The five cutover watch-template rows; this is now their only source.
 CHECKPOINTS = ("+15m", "+1h", "+6h", "+24h", "+48h")
 
 # Operator next step per stable reason id. Fixed vocabulary only: receipts
@@ -236,7 +233,7 @@ def valid_build_id(value):
 def parse_args(argv):
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("--checkpoint", required=True, choices=CHECKPOINTS,
-                        help="watch-template row to record (docs/production-deploy.md 48-hour watch log)")
+                        help="watch-template row to record")
     parser.add_argument("--expected-sha", required=True, type=valid_sha,
                         help="deployed 40-hex commit the compiled build_revision must equal")
     parser.add_argument("--expected-build-id", required=True, type=valid_build_id,

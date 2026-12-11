@@ -1,6 +1,6 @@
 //! Durable cutover rollback journal and per-table watermarks (TOG-12137).
 //!
-//! `docs/cutover.md` precondition: a durable journal/watermark must cover
+//! Cutover precondition: a durable journal/watermark must cover
 //! every affected table, deletes and the side-effect ledger — "No complete
 //! rollback data path = NO-GO". The rollback window is `[T_0, T_r]` (up to
 //! the full 48-hour watch), not the time since the last backup, so

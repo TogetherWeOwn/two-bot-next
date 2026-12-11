@@ -1,6 +1,6 @@
 //! Operator V11 voice configuration apply: the `/import` preview and Confirm
 //! for an Operator with the database and bot credentials, so a cutover does
-//! not depend on a Discord admin session (`docs/voice-cutover-rehearsal.md`).
+//! not depend on a Discord admin session.
 //!
 //! `voice-config-apply --guild <id> --file <v11.json>` reads a trusted guild
 //! inventory from Discord (channels, roles, members; never from the file),

@@ -98,7 +98,7 @@ pub enum ImportError {
 pub enum ImportApplyError {
     #[error("database error (details omitted)")]
     Database(#[from] sqlx::Error),
-    #[error("import into '{table}' violates {constraint} (parent row missing or already changed; see docs/cutover.md)")]
+    #[error("import into '{table}' violates {constraint} (parent row missing or already changed)")]
     ConstraintViolation { table: String, constraint: String },
     #[error("invalid table name in validated import")]
     InvalidTable(String),

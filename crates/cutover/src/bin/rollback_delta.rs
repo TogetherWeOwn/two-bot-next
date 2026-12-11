@@ -232,7 +232,7 @@ async fn run_import(args: Args) -> i32 {
             constraint,
         }) => {
             eprintln!(
-                "rollback-delta import: import into '{table}' violates {constraint} (parent row missing or already changed; see docs/cutover.md)"
+                "rollback-delta import: import into '{table}' violates {constraint} (parent row missing or already changed)"
             );
             1
         }
