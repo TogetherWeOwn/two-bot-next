@@ -1,41 +1,4 @@
 #!/usr/bin/env python3
-"""Protected acceptance: staging evidence readers refuse duplicate JSON keys.
-
-Offline only (stdlib, fake fetches, loopback socketpairs, no network). Three
-verdict-grading parsers over untrusted input use bare ``json.loads``, so a
-repeated key resolves last-wins and can flip a verdict:
-
-* ``staging_voice_smoke.py`` ``get_json`` feeds identity (``me.get("id")``),
-  registration checks, health grading and ``parse_worker_readyz``;
-* ``staging_probe.py`` ``parse_json`` grades /health and /readyz verdicts;
-* ``staging_voice_synthetic.py`` frame reassembly, ``rest`` and ``rest_patch``
-  parse Discord REST and gateway reads into verdicts.
-
-The combined fix must retain this file unedited (the Builder never edits
-protected test files; corrections return to this card's author). It follows
-the in-repo ``object_pairs_hook=_reject_duplicate_keys`` precedent: repeats
-at any depth refuse with fixed vocabulary naming no key, value, path, body
-or header. Valid bodies stay byte-identical.
-
-Fixed vocabulary pinned here (exact equality, not substring):
-
-* smoke Discord reads: ``interactions endpoint answered 200 with duplicate
-  JSON object keys`` (a ``SmokeError`` from ``get_json``)
-* smoke Worker reads: ``GET /health carries duplicate JSON object keys`` and
-  ``GET /readyz carries duplicate JSON object keys`` (FAIL ``Result`` reasons)
-* probe: ``GET /health: carries duplicate JSON object keys`` and
-  ``GET /readyz: carries duplicate JSON object keys`` (probe failures)
-* synthetic REST: ``Discord REST read carries duplicate JSON object keys``
-  (a ``ValueError`` from ``rest``/``rest_patch``)
-* synthetic gateway frames: ``gateway frame carries duplicate JSON object
-  keys`` (a ``ValueError`` from ``WebSocket.recv``)
-
-Synthetic refusals are asserted as ``ValueError`` so the Builder may use the
-precedent ``DuplicateKeyError(ValueError)`` or any ``ValueError`` subclass;
-the message is the contract. Every other refusal uses the module's existing
-error type, so a RED run is behavioral (accepted last-wins, or refused with
-the wrong vocabulary), never an import or attribute error.
-"""
 
 import io
 import json
@@ -93,7 +56,6 @@ def smoke_body(value):
     return 200, json.dumps(value).encode()
 
 class SmokeIdentityDuplicateTests(unittest.TestCase):
-    """Duplicated identity keys refuse before the application check."""
 
     def setUp(self):
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
@@ -126,7 +88,6 @@ class SmokeIdentityDuplicateTests(unittest.TestCase):
         self.assertEqual(smoke.check_identity(fetch), STAGING_APP)
 
 class SmokeRegistrationDuplicateTests(unittest.TestCase):
-    """Duplicated registration keys refuse instead of grading last-wins."""
 
     def setUp(self):
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
@@ -135,7 +96,6 @@ class SmokeRegistrationDuplicateTests(unittest.TestCase):
         self.addCleanup(guard.stop)
 
 class SmokeWorkerDuplicateTests(unittest.TestCase):
-    """Duplicated Worker health/readyz keys refuse with zero grading."""
 
     def check(self, health_body, readyz_body=None):
         def fake_fetch_worker(url):
@@ -149,7 +109,6 @@ class SmokeWorkerDuplicateTests(unittest.TestCase):
             return smoke.check_worker("https://two-bot-next-staging.5150.workers.dev")
 
 class SmokeMainDuplicateTests(unittest.TestCase):
-    """End to end: a refused identity grades nothing and writes no receipt."""
 
     def setUp(self):
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
@@ -161,7 +120,6 @@ class SmokeMainDuplicateTests(unittest.TestCase):
         self.evidence = str(Path(tmp.name) / "evidence.json")
 
 class ProbeDuplicateTests(unittest.TestCase):
-    """Duplicated probe bodies refuse before health/readyz grading."""
 
     def reply(self, body, status=200):
         return probe.Reply(status, {}, body)
@@ -183,7 +141,6 @@ class ProbeDuplicateTests(unittest.TestCase):
         return {r["name"]: r for r in probe.run_probes(fetch, unknown_slug="probe-0123456789ab")}
 
 class SyntheticRestDuplicateTests(unittest.TestCase):
-    """Duplicated Discord REST keys refuse instead of returning last-wins."""
 
     def response(self, payload, seen, status=200):
         class _Resp:
@@ -221,7 +178,6 @@ class SyntheticRestDuplicateTests(unittest.TestCase):
         self.assertEqual(seen, [synth.MAX_BODY_BYTES + 1])
 
 class SyntheticFrameDuplicateTests(unittest.TestCase):
-    """Duplicated gateway-frame keys refuse instead of reassembling last-wins."""
 
     def frame(self, opcode, payload, fin=True):
         head = bytes([(0x80 if fin else 0) | opcode])

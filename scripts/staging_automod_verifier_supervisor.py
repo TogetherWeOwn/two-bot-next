@@ -1,5 +1,3 @@
-"""Linux process supervisor for the protected inventory verifier."""
-
 import ctypes
 import os
 import select

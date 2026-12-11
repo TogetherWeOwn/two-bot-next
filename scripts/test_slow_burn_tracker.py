@@ -1,5 +1,3 @@
-"""Offline slow-burn tracker fixtures; stdlib only, no network access."""
-
 import importlib
 import json
 import os
@@ -34,7 +32,6 @@ def base_env(extra=None):
     return env
 
 class FakeGh:
-    """In-memory `gh issue` double driven by argv inspection."""
 
     def __init__(self, issues=None):
         self.issues = issues if issues is not None else []
@@ -243,13 +240,6 @@ class TrackerUnitTests(unittest.TestCase):
         self.assertEqual(json.loads(Path(ring_path).read_text()), next_ring)
 
     def drive_unknown_loop(self, step, runs, start=1_700_000_000):
-        """Drive live unknown runs from an empty ring with no sidecar.
-
-        Mocks the scrape and the verdict (always uncovered) so the loop
-        proves the tracker warning, not the evaluator: the evaluator pins
-        that 420/590 s spacings stay uncovered in the driver tests below.
-        Returns (warn_chunks, last_evidence, ring_path, coverage_path).
-        """
         ring_path = self.dir / "ring.json"
         coverage_path = self.dir / "coverage.json"
         evidence = str(self.dir / "evidence.json")
@@ -331,7 +321,6 @@ class TrackerDriverTests(unittest.TestCase):
         return tracker.run_driver(NODE, str(DRIVER), expo, ring_path, now)
 
     def run_burn_loop(self, step_fn, snapshots):
-        """Replay a sustained 8x burn at the given per-step spacings."""
         now = int(time.time())
         stamps = [now]
         for index in range(snapshots):
@@ -359,7 +348,6 @@ class TrackerDriverTests(unittest.TestCase):
         return tracker.run_driver(NODE, str(DRIVER), expo, ring_path, now)
 
 class TrackerCacheDuplicateKeyTests(unittest.TestCase):
-    """Duplicate keys in the cached ring/sidecar rebuild, like other malformed cache data."""
 
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()

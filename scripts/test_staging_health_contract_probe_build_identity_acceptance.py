@@ -1,38 +1,3 @@
-"""Acceptance fixtures: the staging probe validates build identity shape.
-
-Offline only (stdlib, fake fetches, no network). The canonical identity
-contract is the one the production passive probe and the deploy gates
-already use (scripts/build_identity.py, scripts/prod_passive_probe.py):
-
-  build_revision  a 40-character lowercase hex commit, or the documented
-                  unstamped marker "unknown" (crates/bot/src/server.rs:
-                  option_env!("BOT_BUILD_REVISION").unwrap_or("unknown")).
-  build_id        "<run id>-<attempt>", digits-digits with each part at
-                  most 20 digits, or the same unstamped marker "unknown".
-                  The unstamped representation is the pair: both fields
-                  "unknown". One stamped and one unstamped field is not
-                  a documented form.
-
-Anything else a readiness response carries in those fields is remote,
-untrusted text: the build check must FAIL with a fixed diagnostic, and
-the value must never reach stdout, stderr, a Result reason, or the JSON
-evidence (negative receipts carry null identity fields).
-
-An optional expected SHA (--expected-sha / $EXPECTED_SHA) is local
-input of the same shape. A malformed pin is an input refusal in the
-origin-fence class: exit 2, zero network calls, no evidence written,
-and the pin value is never echoed. A supplied pin can only be matched
-by a canonical stamped revision: never by the unstamped pair or by a
-malformed remote identity, and a stamped revision whose build_id is
-malformed is not a matched deployment either.
-
-The unstamped pair with no pin keeps passing, but only as explicitly
-unstamped evidence (the reason names it unstamped and never claims a
-matched deployment); its receipt keeps the fixed "unknown" pair. The
-independent readyz classification (parked and checkpoint-read wording,
-including the unverified-root-cause evidence) must not change.
-"""
-
 import io
 import json
 import os
@@ -70,7 +35,6 @@ def ready(revision=SHA, build_id=BUILD_ID):
     }
 
 def with_field(field, value):
-    """A ready report with one JSON identity field replaced verbatim."""
     report = ready()
     report[field] = value
     return report
@@ -99,7 +63,6 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
         Path(self.evidence).unlink(missing_ok=True)
 
     def drive(self, report, *extra, status=200, env=None, raw_readyz=None):
-        """Run the CLI against one readyz report; capture out, err, receipt."""
         routes = {STAGING + "/health": body({"status": "ok"}),
                   STAGING + "/readyz": (raw_readyz if raw_readyz is not None
                                         else body(report, status=status))}

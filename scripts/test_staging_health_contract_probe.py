@@ -1,5 +1,3 @@
-"""Offline health-contract probe fixtures; stdlib only, no network access."""
-
 import io
 import json
 import os
@@ -366,7 +364,6 @@ class HealthContractProbeTests(unittest.TestCase):
                     probe.parse_readyz(http_status, value)
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized bodies are refused before JSON parsing (M4.42)."""
 
     def setUp(self):
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",

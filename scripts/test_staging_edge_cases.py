@@ -1,5 +1,3 @@
-"""Offline staging-smoke edge-case fixtures; stdlib only, no network access."""
-
 import sys
 import unittest
 from pathlib import Path

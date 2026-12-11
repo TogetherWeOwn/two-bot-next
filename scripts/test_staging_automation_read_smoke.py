@@ -1,5 +1,3 @@
-"""Offline automation-read-smoke fixtures; stdlib only, no network access."""
-
 import http.server
 import io
 import json
@@ -120,7 +118,6 @@ class AutomationReadSmokeTests(unittest.TestCase):
                                  ["FAIL interactions: interactions endpoint answered 200 with invalid JSON"])
 
 class BodyCapRefusalTests(unittest.TestCase):
-    """Oversized bodies are refused before JSON parsing (M4.42)."""
 
     def setUp(self):
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
@@ -180,7 +177,6 @@ class BodyCapRefusalTests(unittest.TestCase):
         self.assertNotIn("SENTINEL_BODY", out)
 
 class _Loopback:
-    """Isolated 127.0.0.1 server that records every request it receives."""
 
     def __init__(self, handler_for):
         self.hits = []
@@ -209,7 +205,6 @@ class _Loopback:
         self.server.server_close()
 
 class RedirectTransportTests(unittest.TestCase):
-    """Real opener and handlers against loopback: no redirect is ever followed."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*"})

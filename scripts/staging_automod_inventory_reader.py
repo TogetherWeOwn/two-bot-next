@@ -1,5 +1,3 @@
-"""Authenticate the inventory artifact from an approved staging ownership run."""
-
 import json
 import sys
 from zlib import error as ZlibError
@@ -30,7 +28,6 @@ def verify_protected_main(sha, api):
 
 
 def read_inventory(workflow_sha, run_id, api=github):
-    """Use the protected publisher and the authenticated run-scoped artifact list."""
     require(matches(SHA, workflow_sha) and matches(RUN_ID, run_id) and int(run_id) < 2**53,
             "invalid_inventory_pin")
     route = f"actions/runs/{run_id}"

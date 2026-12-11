@@ -1,49 +1,5 @@
 #!/usr/bin/env python3
-"""Mock-only staging-guild E2E prep skeleton (stdlib only).
-
-Drives the guild interactions-endpoint shape against LOCAL fixtures through
-an injected fetch function: identity (`GET /users/@me`), the guild command
-list, then one per-command resource read per surface (the per-command read
-through the interactions endpoint). There is no network code and no token
-handling in this module: the only fetch it ever calls is the one the caller
-injects (`--mock` builds it from the fixtures below), so the skeleton run is
-mock-only by construction.
-
-Guild fence (fail-closed, before anything else): the run proceeds only when
-the guild id is exactly the TWO Staging guild. A live-guild id aborts before
-any request is built or sent; any other or missing id refuses the same way.
-
-Surfaces (each read twice: once in the guild command list, once as its own
-command resource):
-
-  rank          positive control: expected registered, so a missing control
-                proves the fixture or guild is wrong rather than the surface
-                being unpublished.
-  leaderboard   second core publish-set surface
-                (`core_commands` in crates/core/src/commands.rs): proves the
-                list-plus-resource shape a second time.
-
-Registration identity contract: the list is admitted for every targeted
-name before any resource is read: the name must appear on exactly one
-entry, its id must be a canonical snowflake (ASCII decimal 1..2**64-1,
-no sign, padding or path/query characters) carried by no other entry,
-and the entry must name the fenced guild (when it names one) and a
-canonical version. One malformed or ambiguous targeted entry fails that
-command and leaves every other admitted command unread, so no resource
-URL is built from an unadmitted id; a missing name fails only that
-command. The resource read must repeat the admitted id and name and
-pass the same identity checks independently. Valid version drift
-between the two reads is allowed and the receipt records the resource
-(detail) version. Failure reasons are fixed vocabulary; stdout and the
-receipt carry only admitted ids and versions, never remote text.
-
-The live Discord transport (authed GETs against discord.com/api/v10) arrives
-with the full staging suite; this skeleton never reads a token and sends no
-credentials anywhere.
-
-Usage (mock fixtures only, no network):
-  python3 scripts/staging_guild_e2e_prep.py --mock [--evidence FILE]
-"""
+"""Mock-only staging-guild E2E prep skeleton (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -90,7 +46,6 @@ class Result:
 
 
 def guild_fence(guild_id):
-    """Allowlist exactly the TWO Staging guild; refuse everything else unread."""
     if not guild_id:
         raise PrepError("refusing: no staging guild id given ($DISCORD_STAGING_GUILD_ID)")
     if guild_id == LIVE_GUILD_ID:
@@ -101,7 +56,6 @@ def guild_fence(guild_id):
 
 
 def fixture_commands():
-    """Local publish-set fixture: the endpoint shape, not a live registry."""
     return [
         {"id": "1549621908675366953", "name": "rank", "type": 1,
          "guild_id": STAGING_GUILD_ID, "version": "1000000000000000001"},
@@ -111,7 +65,6 @@ def fixture_commands():
 
 
 def fixture_fetch(commands=None):
-    """Mock transport over local fixtures: URL in, (status, body) out."""
     entries = commands if commands is not None else fixture_commands()
     app_url = f"{API}/applications/{STAGING_APPLICATION_ID}/guilds/{STAGING_GUILD_ID}/commands"
     routes = {
@@ -131,7 +84,6 @@ def fixture_fetch(commands=None):
 
 
 def get_json(fetch_fn, url):
-    """One mock GET returning parsed JSON; shape failures are PrepErrors."""
     try:
         status, body = fetch_fn(url)
     except PrepError:
@@ -149,7 +101,6 @@ def get_json(fetch_fn, url):
 
 
 def check_identity(fetch_fn):
-    """The transport must answer as the staging application; anything else refuses."""
     me = get_json(fetch_fn, API + "/users/@me")
     if not isinstance(me, dict) or me.get("id") != STAGING_APPLICATION_ID:
         raise PrepError("refusing: transport is not the staging application")
@@ -164,18 +115,11 @@ SNOWFLAKE_MAX = (1 << 64) - 1
 
 
 def is_snowflake(value):
-    """Canonical ASCII decimal 1..2**64-1 only: safe in a URL path and a receipt."""
     return (isinstance(value, str) and SNOWFLAKE_RE.fullmatch(value) is not None
             and int(value) <= SNOWFLAKE_MAX)
 
 
 def identity_fault(command, guild_id):
-    """Fixed phrase for a command object with no usable identity, or None.
-
-    E1 scope is the registration binding (guild scope when named, canonical
-    version); the staging-application and slash-type pins stay on the
-    automation copy.
-    """
     if "guild_id" in command and command["guild_id"] != guild_id:
         return "is not scoped to the staging guild"
     if not is_snowflake(command.get("version")):
@@ -184,7 +128,6 @@ def identity_fault(command, guild_id):
 
 
 def admit_entry(guild_id, entries, name):
-    """List-stage admission: (command id, None) or (None, fixed failure reason)."""
     matches = [c for c in entries if isinstance(c, dict) and c.get("name") == name]
     if not matches:
         return None, NOT_REGISTERED
@@ -203,7 +146,6 @@ def admit_entry(guild_id, entries, name):
 
 
 def read_command(fetch_fn, app_id, guild_id, name, command_id):
-    """Read an admitted command's own resource and bind it to the list entry."""
     detail = get_json(
         fetch_fn,
         f"{API}/applications/{app_id}/guilds/{guild_id}/commands/{command_id}",
@@ -222,7 +164,6 @@ def read_command(fetch_fn, app_id, guild_id, name, command_id):
 
 
 def check_command(fetch_fn, app_id, guild_id, entries, name):
-    """Read one command's registration: list entry plus its own resource."""
     command_id, reason = admit_entry(guild_id, entries, name)
     if command_id is None:
         return Result(name, False, reason)
@@ -230,7 +171,6 @@ def check_command(fetch_fn, app_id, guild_id, entries, name):
 
 
 def run(guild_id, fetch_fn):
-    """Fence first, then identity, then the control, then each prep surface."""
     try:
         guild = guild_fence(guild_id)
     except PrepError as error:
@@ -263,7 +203,6 @@ def run(guild_id, fetch_fn):
 
 
 def evidence_shape(results):
-    """Allowlisted receipt: command names, verdicts and shape tokens only."""
     return [{"command": result.name, "verdict": "pass" if result.ok else "fail",
              "detail": result.reason, "command_id": result.command_id,
              "version": result.version} for result in results]

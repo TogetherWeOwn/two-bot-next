@@ -1,5 +1,3 @@
-"""Offline staging-guild E2E prep fixtures; stdlib only, no network access."""
-
 import io
 import json
 import os

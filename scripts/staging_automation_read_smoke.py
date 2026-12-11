@@ -1,64 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only staging smoke for automation command read paths (stdlib only).
-
-Reads the staging guild's registered application-command surface through
-Discord's interactions (application-commands) REST endpoint and verifies the
-three guild-scoped automation list commands answer their read paths:
-
-  command-list    custom-command list surface
-  schedule-list   scheduled-message list surface
-  feed-list       feed-relay list surface (feeds are the polled automation
-                  surface; see FeatureGates.feed_poll_seconds)
-
-`rank` is a positive control: it is expected to be registered, so a missing
-control proves the endpoint, credential or guild is wrong rather than the
-automation surface being unpublished. Each surface is read twice: once in the
-guild command list, once as its own command resource
-(GET .../commands/{id}), which is the per-command read through the
-interactions endpoint.
-
-The smoke never writes, never touches production, and sends no credentials
-anywhere except the Authorization header Discord itself requires. The only
-network calls are GETs against discord.com/api/v10; the token comes only from
-$DISCORD_STAGING_BOT_TOKEN (there is no flag for it, so it never lands in
-shell history), and it is never printed, logged, or written to evidence.
-A 401 refuses with a fixed message: rotation is an operator decision, and no
-substitute credential is ever tried.
-
-Body-cap refusal contract: the transport reads at most BODY_CAP+1 bytes so a
-hidden suffix is detected. Any body longer than BODY_CAP (64 KiB) is refused
-before JSON parsing with the fixed message "interactions endpoint answered
-over the body cap"; exact-cap valid input passes, and the extra byte never
-reaches a successful JSON path. Refusals never echo the body, headers, URL or
-parse exceptions.
-
-Guild fence (fail-closed, before any request): the run proceeds only when the
-guild id is exactly the TWO Staging guild. The live guild, any other guild,
-or a missing id refuses with exit 2 and no request is sent.
-
-Registration identity contract (Discord application-command object,
-https://docs.discord.com/developers/interactions/application-commands): `id`,
-`application_id` and `version` are required snowflakes, `type` is optional
-and defaults to 1 (slash command), `guild_id` is optional. Every read is
-decoded with duplicate object keys refused at any depth. The list is admitted
-for every targeted name before any resource is read: the name must appear on
-exactly one entry, its id must be a canonical snowflake (ASCII decimal
-1..2**64-1, no sign, padding or path/query characters) carried by no other
-entry, and the entry must name the staging application, the fenced guild (when
-it names one), slash type and a canonical version. One malformed or ambiguous
-targeted entry fails that command and leaves every other admitted command
-unread, so no resource URL is built from an unadmitted id; a missing name
-fails only that command. The resource read must repeat the admitted id and
-name and pass the same identity checks independently. The two GETs are not an
-atomic snapshot: valid version drift between them is allowed and the receipt
-records the resource (detail) version. Failure reasons are fixed vocabulary;
-stdout and the receipt carry only admitted ids and versions, never remote
-text. This is registration inspection only: no command handler is invoked.
-
-Usage:
-  DISCORD_STAGING_BOT_TOKEN=... DISCORD_STAGING_GUILD_ID=... \\
-      python3 scripts/staging_automation_read_smoke.py [--evidence FILE]
-"""
+"""Read-only staging smoke for automation command read paths (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -115,7 +56,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def is_snowflake(value):
-    """Canonical ASCII decimal 1..2**64-1 only: safe in a URL path and a receipt."""
     return (isinstance(value, str) and SNOWFLAKE_RE.fullmatch(value) is not None
             and int(value) <= SNOWFLAKE_MAX)
 
@@ -133,7 +73,6 @@ class Result:
 
 
 def guild_fence(guild_id):
-    """Allowlist exactly the TWO Staging guild; refuse everything else unread."""
     if not guild_id:
         raise SmokeError("refusing: no staging guild id given ($DISCORD_STAGING_GUILD_ID)")
     if guild_id == LIVE_GUILD_ID:
@@ -150,7 +89,6 @@ def require_token(token):
 
 
 def make_fetch(token):
-    """Build the only network function; the token never leaves this closure."""
 
     def fetch(url):
         request = urllib.request.Request(
@@ -174,7 +112,6 @@ def make_fetch(token):
 
 
 def get_json(fetch_fn, url):
-    """One authed GET returning parsed JSON; transport/auth failures are SmokeErrors."""
     try:
         status, body = fetch_fn(url)
     except (OSError, http.client.HTTPException) as error:
@@ -199,7 +136,6 @@ def get_json(fetch_fn, url):
 
 
 def check_identity(fetch_fn):
-    """The token must belong to the staging application; anything else refuses."""
     me = get_json(fetch_fn, API + "/users/@me")
     if not isinstance(me, dict) or me.get("id") != STAGING_APPLICATION_ID:
         raise SmokeError("refusing: token is not the staging application")
@@ -207,11 +143,6 @@ def check_identity(fetch_fn):
 
 
 def identity_fault(command, app_id, guild_id):
-    """Fixed phrase for a command object that is not ours, or None.
-
-    `type` defaults to the slash type when omitted and `guild_id` is optional
-    on Discord's command object; a supplied value must still agree.
-    """
     if command.get("application_id") != app_id:
         return "is not owned by the staging application"
     if "guild_id" in command and command["guild_id"] != guild_id:
@@ -225,7 +156,6 @@ def identity_fault(command, app_id, guild_id):
 
 
 def admit_entry(app_id, guild_id, entries, name):
-    """List-stage admission: (command id, None) or (None, fixed failure reason)."""
     matches = [c for c in entries if isinstance(c, dict) and c.get("name") == name]
     if not matches:
         return None, NOT_REGISTERED
@@ -244,7 +174,6 @@ def admit_entry(app_id, guild_id, entries, name):
 
 
 def read_command(fetch_fn, app_id, guild_id, name, command_id):
-    """Read an admitted command's own resource and bind it to the list entry."""
     detail = get_json(
         fetch_fn,
         f"{API}/applications/{app_id}/guilds/{guild_id}/commands/{command_id}",
@@ -262,7 +191,6 @@ def read_command(fetch_fn, app_id, guild_id, name, command_id):
 
 
 def check_command(fetch_fn, app_id, guild_id, entries, name):
-    """Read one command's registration: list entry plus its own resource."""
     command_id, reason = admit_entry(app_id, guild_id, entries, name)
     if command_id is None:
         return Result(name, False, reason)
@@ -270,7 +198,6 @@ def check_command(fetch_fn, app_id, guild_id, entries, name):
 
 
 def run(guild_id, token, fetch_fn=None):
-    """Fence first, then identity, then the control, then each automation surface."""
     try:
         guild = guild_fence(guild_id)
         require_token(token)
@@ -302,7 +229,6 @@ def run(guild_id, token, fetch_fn=None):
 
 
 def evidence_shape(results):
-    """Allowlisted receipt: names, verdicts, fixed reasons, admitted ids/versions only."""
     return [{"command": result.name, "verdict": "pass" if result.ok else "fail",
              "detail": result.reason, "command_id": result.command_id,
              "version": result.version} for result in results]

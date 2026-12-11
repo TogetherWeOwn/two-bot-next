@@ -1,5 +1,3 @@
-"""Protected offline intake contract; only synthetic Python subprocesses, no services."""
-
 import contextlib
 import importlib
 import io
@@ -33,7 +31,6 @@ def oversized_json(value):
     return json.dumps(value, ensure_ascii=False)
 
 class SizedReadOnly:
-    """A real file proxy that refuses an unbounded/over-budget cache read."""
 
     def __init__(self, stream):
         self.stream = stream

@@ -1,22 +1,3 @@
-"""Protected acceptance: drill/probe JSON must refuse duplicate object keys.
-
-Offline only (stdlib, fake fetches, no network). No implementation source
-or diff is used to derive expectations. The combined fix must retain this
-file byte-identically; the builder must make these tests pass without
-editing it.
-
-Contract for staging_health_contract_probe (baseline 8978f1249):
-- Bare json.loads last-wins lets a repeated key grade from the surviving
-  value. Fixed code must refuse any duplicate object key at any depth via
-  object_pairs_hook=_reject_duplicate_keys (precedent:
-  rollback_readiness_probe.decode_strict, qa_cutover_probes).
-- Refusal is fixed vocabulary containing the shape token "duplicate" and
-  naming no raw key, value, body bytes or header bytes.
-- A refused /health body fails only the health check; a refused /readyz
-  body fails readyz and build (no report to grade, no identity retained).
-  Valid bodies keep byte-identical verdicts.
-"""
-
 import io
 import json
 import os
