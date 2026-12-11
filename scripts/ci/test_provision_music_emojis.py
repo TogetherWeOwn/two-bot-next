@@ -1,5 +1,3 @@
-"""Use a fake Discord application inventory to exercise emoji provisioning."""
-
 import base64
 import io
 import json

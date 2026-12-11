@@ -1,5 +1,3 @@
-"""Bad and good fixtures for the Python intake ratchet."""
-
 import importlib.util
 from contextlib import redirect_stdout
 from io import StringIO

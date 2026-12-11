@@ -60,12 +60,6 @@ NIGHTLY_HELPER = ".github/scripts/nightly_partition.py"
 
 
 def helper_compile_modes():
-    """Helper modes that spawn `cargo test --workspace` (compile or doctest).
-
-    Read from the helper itself so the census follows the implementation: plan
-    and run call discover(), whose CARGO build uses --no-run; docs runs CARGO
-    with --doc. Aggregate never spawns cargo.
-    """
     import ast
     source = (ROOT / NIGHTLY_HELPER).read_text()
     tree = ast.parse(source)
@@ -323,7 +317,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
 
 
 def runtime_suite(reference_binary, generator_binary):
-    """Create tests only on explicit invocation, using actual compiled binaries."""
     class ReferenceLifecycle(unittest.TestCase):
         def setUp(self):
             self.temporary = tempfile.TemporaryDirectory()

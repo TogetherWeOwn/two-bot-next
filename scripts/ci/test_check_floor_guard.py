@@ -1,18 +1,3 @@
-"""Offline tests for the floor-guard HARD gate (CONSTRAINTS.md floor).
-
-TDD: these fixtures were written before each rule. They feed synthetic
-added/removed line sets, full CONSTRAINTS.md texts and miniature git repos
-through the gate and assert it fails added suppressions, added skips, deleted
-test files, stripped assertions and lowered thresholds. They also assert it
-passes clean diffs, routed database ignores, moved assertions, recorded
-exceptions, tightened thresholds and markdown prose.
-
-Only the inline-suppression fixtures are string-concatenated: any contiguous
-suppression literal in this file's own committed diff would trip the guard it
-tests (the fixture strings are data, not suppressions). Rust attributes need
-no such treatment because the gate only honours them at line start.
-"""
-
 import importlib.util
 import os
 import subprocess

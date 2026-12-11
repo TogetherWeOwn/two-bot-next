@@ -1,18 +1,3 @@
-"""Never log raw database errors.
-
-`docs/logging.md` forbids logging raw database errors: a `sqlx::Error`
-Display/Debug chain can carry connection URLs and statement detail, and
-several store wrappers embed one (`feed store database error: {0}`).
-`crates/bot/src/db_log.rs` classifies every in-scope failure to a fixed
-token; this lint rejects new `error = %err`-style sites (and the `%error`
-shorthand) in the five converted files so the next failure log reaches for
-a helper instead of formatting the error.
-
-It is a name-based tripwire, not a proof: it matches the field and variable
-names a failure log reaches for, not every way to render an error value.
-`reason` is reserved for helper tokens and authored, secret-free text.
-"""
-
 from pathlib import Path
 import re
 import unittest

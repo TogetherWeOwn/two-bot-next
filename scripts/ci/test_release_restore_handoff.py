@@ -1,5 +1,3 @@
-"""Exercise the restore handoff using synthetic observations and the checked-in inverse."""
-
 from copy import deepcopy
 from datetime import datetime, timedelta
 from hashlib import sha256

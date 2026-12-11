@@ -1,18 +1,3 @@
-"""Offline regressions for the deterministic JUnit-to-flake-ledger parser.
-
-Hermetic fixtures only: no cargo, no nextest, no network, no clock. Each
-case writes a small JUnit document to a temp dir and asserts the exact
-ledger rows, so a schema or rule change fails here before it can turn an
-advisory CI ledger into silent greens.
-
-Fixtures mirror what cargo-nextest 0.9.99 actually emits with
-`--profile ci` (retries = 1): ONE <testcase> per test, with failed attempts
-as child elements. A fail-then-pass test carries a flakyFailure child; a
-test that fails every retry carries its terminal failure plus a
-rerunFailure child. Repeated <testcase> elements (which nextest never
-emits) are covered only by the merged-input test below.
-"""
-
 import json
 import subprocess
 import sys

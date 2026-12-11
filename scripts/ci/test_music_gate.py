@@ -1,5 +1,3 @@
-"""Behavior of the Phase 4c join gate (music_gate.py) that deploy-music-staging.yml applies."""
-
 import json
 import subprocess
 import sys
@@ -14,7 +12,6 @@ UNMEASURED = {**FAILED, "close_4017": None, "media_datagrams": None}
 
 
 def lines(bodies, statuses=None):
-    """One workflow line per join, numbered 1..N; a body is a dict or raw text."""
     return [{"join": n, "status": (statuses or {}).get(n, "200" if body is DELIVERED else "503"), "at": "t",
              "body": json.dumps({"receipt": body if isinstance(body, str) else json.dumps({"ssrc": n, **body}), "stop_confirmed": True})}
             for n, body in enumerate(bodies, 1)]
@@ -26,7 +23,6 @@ def listener_result(ssrcs, **fields):
 
 
 def summary_for(rows, joins=50, listener=None, soak=None):
-    """`listener` is the result file's raw text; by default a listener that heard every join."""
     text = "".join(json.dumps(row) + "\n" for row in rows)
     if listener is None:
         listener = listener_result(list(range(1, joins + 1)))

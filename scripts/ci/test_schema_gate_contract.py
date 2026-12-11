@@ -1,5 +1,3 @@
-"""Additional boundary and publication regressions for both read-only gates."""
-
 import contextlib
 import io
 import json

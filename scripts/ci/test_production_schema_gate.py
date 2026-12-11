@@ -1,5 +1,3 @@
-"""Offline gate-contract tests; no database, no Actions dispatch, no secrets."""
-
 import json
 import os
 import tempfile
@@ -104,8 +102,6 @@ class PinsFromUrlTests(unittest.TestCase):
 
 
 class VerifyBindingTests(unittest.TestCase):
-    """The binding is compared with independently pinned vars, never itself."""
-
     def test_matching_binding_passes_and_returns_pins(self):
         self.assertEqual(verify_binding(PROD_URL, PROD_HOST, PROD_DB, ""), (PROD_HOST, PROD_DB, ""))
 
@@ -175,8 +171,6 @@ class VerifyBindingTests(unittest.TestCase):
 
 
 class RunGateArgvTests(unittest.TestCase):
-    """run_gate must forward the identity pins to the binary, not just to main."""
-
     def capture_argv(self, *args):
         captured = []
 
@@ -442,14 +436,6 @@ class ConnectionWarningTests(unittest.TestCase):
 
 
 class DuplicateManifestRefusalTests(unittest.TestCase):
-    """Duplicate manifest fields refuse with fixed vocabulary, never last-wins.
-
-    A duplicated ``pending_before`` must not read last-wins (the gate
-    could pass on the second copy); every object at any depth is
-    strict, and an excessively nested manifest maps to the existing
-    invalid-JSON refusal instead of escaping as a traceback.
-    """
-
     def run_with_stdout(self, stdout):
         def fake_run(argv, **kwargs):
             return types.SimpleNamespace(returncode=0, stdout=stdout, stderr="")

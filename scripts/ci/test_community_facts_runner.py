@@ -1,11 +1,3 @@
-"""Offline snapshot/prerequisite regressions for the protected facts runner.
-
-Run the real runner and canonical command-reference script in a tiny Git fixture.
-Only the Cargo boundary and its compiled generator artifact are doubles: no real
-Cargo command or cache admission is allowed. Existing scripts/ci discovery runs
-this suite without workflow changes.
-"""
-
 import json
 import os
 from pathlib import Path

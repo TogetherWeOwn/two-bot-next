@@ -1,5 +1,3 @@
-"""Offline role-gate contract tests; no database, no Actions dispatch, no secrets."""
-
 import json
 import os
 import tempfile
@@ -102,8 +100,6 @@ class DriftMessageTests(unittest.TestCase):
 
 
 class VerifyBindingTests(unittest.TestCase):
-    """The binding is compared with independently pinned vars, never itself."""
-
     def test_matching_staging_binding_passes(self):
         self.assertEqual(
             verify_binding("staging", STAGING_URL, STAGING_HOST, STAGING_DB, ""),
