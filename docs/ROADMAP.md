@@ -40,11 +40,10 @@ not by this page.
 
 ## Deferred direction and non-goals
 
-Later milestone (M3) specifications are deferred, no-build work, not current
-implementation demand or delivery commitments. Keeping a proposal in the
-[documentation map](README.md) preserves its design history; it does not make it
-an active feature. Reconsideration needs an attributable member or host need and
-an explicit scope decision, not merely the existence of a specification.
+Later milestone (M3) proposals are deferred, no-build work, not current
+implementation demand or delivery commitments ([ADR 0003](adr/0003-m3-deferred.md)).
+Reconsideration needs an attributable member or host need and an explicit scope
+decision, not merely the existence of a proposal.
 
 This roadmap does not commission another feature theme, a broader moderation
 oracle, reason-bearing warning search/export, or an expanded template language.
