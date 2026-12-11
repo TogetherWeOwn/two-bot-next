@@ -545,6 +545,13 @@ class WorkflowRuleTests(unittest.TestCase):
             if "VOICE_SYNTHETIC_REQUIRED" in step.get("run", ""):
                 self.assertIn("${VOICE_SYNTHETIC_REQUIRED:-true}", step["run"], "a missing token must fail by default")
 
+    def test_called_voice_synthetic_never_waits_on_or_releases_its_parents_window(self):
+        workflow = self.workflows["voice-synthetic.yml"]
+        group = workflow["concurrency"]["group"]
+        self.assertIn("inputs.deploy_staging_call", group)
+        self.assertIn("staging-voice-consumer-{0}', github.run_id", group)
+        self.assertIn("!inputs.deploy_staging_call", workflow["jobs"]["staging-use-release"]["if"])
+
     def test_staging_voice_move_pins_the_bearer_to_the_live_transport_origin(self):
         steps = self.workflows["staging-voice-move.yml"]["jobs"]["verify-lease"]["steps"]
         pin = named_step({"steps": steps}, "Pin the staging Worker origin")["run"]
