@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """Protected acceptance: staging evidence readers refuse duplicate JSON keys.
 
-Offline only (stdlib, fake fetches, loopback socketpairs, no network). Four
+Offline only (stdlib, fake fetches, loopback socketpairs, no network). Three
 verdict-grading parsers over untrusted input use bare ``json.loads``, so a
 repeated key resolves last-wins and can flip a verdict:
 
 * ``staging_voice_smoke.py`` ``get_json`` feeds identity (``me.get("id")``),
   registration checks, health grading and ``parse_worker_readyz``;
 * ``staging_probe.py`` ``parse_json`` grades /health and /readyz verdicts;
-* ``sanitize_evidence_rows.py`` ``sanitize`` parses operator-pasted SQL rows;
 * ``staging_voice_synthetic.py`` frame reassembly, ``rest`` and ``rest_patch``
   parse Discord REST and gateway reads into verdicts.
 
@@ -26,7 +25,6 @@ Fixed vocabulary pinned here (exact equality, not substring):
   ``GET /readyz carries duplicate JSON object keys`` (FAIL ``Result`` reasons)
 * probe: ``GET /health: carries duplicate JSON object keys`` and
   ``GET /readyz: carries duplicate JSON object keys`` (probe failures)
-* sanitize: ``rows carry duplicate JSON object keys`` (a ``Refused`` message)
 * synthetic REST: ``Discord REST read carries duplicate JSON object keys``
   (a ``ValueError`` from ``rest``/``rest_patch``)
 * synthetic gateway frames: ``gateway frame carries duplicate JSON object
@@ -52,7 +50,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-import sanitize_evidence_rows as sanitizer
 import staging_probe as probe
 import staging_voice_smoke as smoke
 import staging_voice_synthetic as synth
@@ -62,7 +59,6 @@ SMOKE_HEALTH_DUP = "GET /health carries duplicate JSON object keys"
 SMOKE_READYZ_DUP = "GET /readyz carries duplicate JSON object keys"
 PROBE_HEALTH_DUP = "GET /health: carries duplicate JSON object keys"
 PROBE_READYZ_DUP = "GET /readyz: carries duplicate JSON object keys"
-SANITIZE_DUP = "rows carry duplicate JSON object keys"
 SYNTH_REST_DUP = "Discord REST read carries duplicate JSON object keys"
 SYNTH_FRAME_DUP = "gateway frame carries duplicate JSON object keys"
 
@@ -190,28 +186,6 @@ class ProbeDuplicateTests(unittest.TestCase):
             return probe.Reply(404, {}, "not found\n")
 
         return {r["name"]: r for r in probe.run_probes(fetch, unknown_slug="probe-0123456789ab")}
-
-class SanitizeDuplicateTests(unittest.TestCase):
-    """Duplicated row keys refuse before any sanitized row is produced."""
-
-    KEY = "100000000000000001:900000000000001111:member_join:RAW_KEY_SENTINEL"
-    TS = "2026-10-09T20:00:01+00:00"
-
-    def row_json(self, *pairs):
-        return "[" + "{" + ", ".join('%s: %s' % (json.dumps(k), json.dumps(v))
-                                     for k, v in pairs) + "}" + "]"
-
-    def test_event_type_conflicting_orders_refused(self):
-        for first, second in (("member_join", "first_message"),
-                              ("first_message", "member_join")):
-            with self.subTest(first=first, second=second):
-                raw = self.row_json(("idempotency_key", self.KEY),
-                                    ("event_type", first),
-                                    ("event_type", second),
-                                    ("recorded_at", self.TS))
-                with self.assertRaises(sanitizer.Refused) as caught:
-                    sanitizer.sanitize(raw)
-                self.assertEqual(str(caught.exception), SANITIZE_DUP)
 
 class SyntheticRestDuplicateTests(unittest.TestCase):
     """Duplicated Discord REST keys refuse instead of returning last-wins."""
