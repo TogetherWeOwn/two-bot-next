@@ -1,29 +1,5 @@
 #!/usr/bin/env python3
-"""Staging-only cutover freeze/lock/unlock dry-run harness (stdlib only).
-
-Rehearses the cutover-eve freeze sequence on the TWO Staging guild and
-proves the guild was left as found: post a freeze notice, enable slowmode,
-lock `@everyone` sends, verify the command surface still answers, then
-restore everything and compare the pre/post semantic hash.
-
-Guild fence (fail-closed, before anything else): the run proceeds only when
-the guild id is exactly the TWO Staging guild. The live guild id aborts
-before any request is built or sent; any other or missing id refuses the
-same way. The live transport reads its token from the environment at call
-time and never writes it to stdout, the receipt, or logs.
-
-Transports: `--mock` drives local fixtures (no network, no token). `--live`
-drives the real Discord REST transport and additionally requires
-`--channel-id`, `--reason` and `--confirm-staging`. Anything else refuses
-with no transport.
-
-Usage (offline fixtures, no network):
-  python3 scripts/cutover_freeze_drill.py --mock [--evidence FILE]
-
-Live (staging guild only, Operator window):
-  python3 scripts/cutover_freeze_drill.py --live --channel-id <id> \\
-      --reason "cutover rehearsal" --confirm-staging [--evidence FILE]
-"""
+"""Staging-only cutover freeze/lock/unlock dry-run harness (stdlib only)."""
 
 import argparse
 import hashlib
@@ -75,7 +51,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def guild_fence(guild_id):
-    """Allowlist exactly the TWO Staging guild; refuse everything else unread."""
     if not guild_id:
         raise DrillError("refusing: no staging guild id given ($DISCORD_STAGING_GUILD_ID)")
     if guild_id == LIVE_GUILD_ID:
@@ -86,7 +61,6 @@ def guild_fence(guild_id):
 
 
 def check_reason(reason):
-    """Trimmed, non-empty audit reason of at most 512 chars, like the bot."""
     text = (reason or "").strip()
     if not text:
         raise DrillError("refusing: a non-blank audit reason is required")
@@ -96,13 +70,11 @@ def check_reason(reason):
 
 
 def semantic_hash(slowmode, allow, deny, overwrite_exists):
-    """Fingerprint-only channel state: proves pre == post without raw IDs."""
     canonical = f"{slowmode}|{allow}|{deny}|{int(bool(overwrite_exists))}"
     return hashlib.sha256(canonical.encode()).hexdigest()[:16]
 
 
 def plan_lockdown_masks(prior_allow, prior_deny):
-    """Mirror plan_lockdown: clear the lockdown bits from allow, set them in deny."""
     try:
         allow = int(prior_allow) & ~LOCKDOWN_BITS
         deny = int(prior_deny) | LOCKDOWN_BITS
@@ -112,12 +84,6 @@ def plan_lockdown_masks(prior_allow, prior_deny):
 
 
 def everyone_overwrite(channel):
-    """Read the @everyone permission overwrite from a channel payload.
-
-    The @everyone overwrite is the role overwrite (type 0) whose id is the
-    guild's own id. Both must match: any other role overwrite is skipped so
-    a foreign seed is never read from or written back to @everyone.
-    """
     guild_id = channel.get("guild_id")
     if not guild_id:
         return {"allow": "0", "deny": "0", "exists": False}
@@ -132,7 +98,6 @@ def everyone_overwrite(channel):
 
 
 def _to_int(value, what):
-    """Parse a live payload integer, normalizing failures to DrillError."""
     try:
         return int(value)
     except (TypeError, ValueError):
@@ -140,7 +105,6 @@ def _to_int(value, what):
 
 
 def _check_channel_identity(channel, channel_id):
-    """Refuse a readback from the wrong guild or channel before trusting it."""
     if channel.get("guild_id") != STAGING_GUILD_ID:
         raise DrillError("refusing: channel is not in the staging guild")
     if channel.get("id") != channel_id:
@@ -148,7 +112,6 @@ def _check_channel_identity(channel, channel_id):
 
 
 class StepTimer:
-    """Per-step UTC start + monotonic duration capture."""
 
     def __init__(self):
         self.rows = []
@@ -170,14 +133,12 @@ class StepTimer:
 
 
 def mock_channel():
-    """Fixture channel: open staging drill channel with no @everyone overwrite."""
     return {"id": "mock-drill-channel", "guild_id": STAGING_GUILD_ID,
             "name": "cutover-drill", "rate_limit_per_user": 0,
             "permission_overwrites": []}
 
 
 def mock_transport(state=None):
-    """In-memory transport over fixtures: URL-shaped calls in, payloads out."""
     box = state if state is not None else {"channel": mock_channel(),
                                            "notices": {},
                                            "commands": [{"id": "1", "name": "ping"},
@@ -229,7 +190,6 @@ def mock_transport(state=None):
 
 
 def live_transport(token):
-    """Real Discord REST transport. Token stays in memory; never logged."""
     if not token:
         raise DrillError("refusing: no staging bot token in the environment")
     opener = no_redirect_opener(
@@ -269,11 +229,6 @@ def live_transport(token):
         return value
 
     def request_notice(url):
-        """GET one message: 404+10008 proves absence, anything else does not.
-
-        Uses the same refusing opener, timeout, body cap and fixed error
-        vocabulary as `request`, so the token, bodies and headers never leak.
-        """
         req = urllib.request.Request(
             url, method="GET",
             headers={"Authorization": f"Bot {token}", "User-Agent": USER_AGENT,
@@ -360,7 +315,6 @@ def freeze_notice_content():
 
 
 def run_drill(guild_id, channel_id, reason, call, timer=None):
-    """Nine fenced steps: baseline, freeze, verify surface, restore, verify."""
     timer = timer or StepTimer()
     guild = guild_fence(guild_id)
     audit_reason = check_reason(reason)
@@ -515,7 +469,6 @@ def _unlock(call, channel_id, guild, prior, applied, _reason):
 
 
 def _notice_is_absent(result):
-    """Only Discord's Unknown Message proves the exact notice is gone."""
     return isinstance(result, dict) and result.get("code") == UNKNOWN_MESSAGE_CODE
 
 
@@ -574,7 +527,6 @@ def _best_effort_restore(call, channel_id, guild, baseline, applied, reason, tim
 
 
 def evidence_shape(outcome, transport, run_id):
-    """Allowlisted receipt: names, verdicts, timings and hashes only."""
     return {"run_id": run_id, "guild_id": outcome.get("guild_id"),
             "transport": transport,
             "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
@@ -591,7 +543,6 @@ DRY_RUN_STEPS = ("baseline-read", "freeze-notice-post", "slowmode-on",
 
 
 def dry_run_plan_text(guild_id, channel_id, reason, transport):
-    """Fixed-vocabulary ordered plan; no timestamps, no transport calls."""
     lines = ["cutover freeze drill dry-run plan",
              f"guild_id: {guild_id}",
              f"channel_id: {channel_id}",

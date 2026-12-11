@@ -1,53 +1,4 @@
 #!/usr/bin/env python3
-"""Read-only readback of recent container stdout (stdlib only; no start, no Worker/container mutation).
-
-The Rust process's stdout/stderr reaches Cloudflare Workers Observability as the
-`containers` dataset (docs/startup-diagnostics.md, "Reading container stdout").
-This script runs the documented telemetry query for ONE Container application id
-and prints the newest lines as sanitized JSON, so the log literals the playbooks
-cite (`durable gateway failed`, `gateway reconnect failed; Twilight will retry`,
-`gateway ready; checkpoint committed`, ...) can be checked against a live line.
-
-It never touches the Worker or the container: the query goes straight to the
-Cloudflare API, so it cannot wake a sleeping container or reach a bot route. The
-observability API stores the query run itself (its `dry` defaults to false).
-Only two calls are possible, and the transport refuses anything else before it sends:
-
-  * GET  /accounts                (only when no account id is supplied)
-  * POST /accounts/<id>/workers/observability/telemetry/query   (a read query)
-
-The credential is $CLOUDFLARE_API_TOKEN (a read-only Workers Observability token);
-it is never an argument, never logged, and never reaches stdout or stderr. The
-request does not follow redirects, so the token cannot be replayed to another host.
-
-Output (stdout), newest line last:
-
-  {"schema_version": 1,
-   "service": "<application id>",
-   "window": {"start": "...Z", "end": "...Z"},
-   "contains": <true when a message filter was supplied>,
-   "limit": 100,
-   "event_count": <lines kept>,
-   "possibly_truncated": <true when the query returned exactly `limit` lines>,
-   "redactions": <values replaced>,
-   "events": [{"ts": "...Z", "level": "info", "message": "...", "msg": "...", ...}]}
-
-Only a short list of structured fields is kept (FIELD_KEYS); every other field is
-dropped. Every kept value is redacted for secret-like content (tokens, URLs,
-bearer headers, key=value secrets, long opaque strings, Discord snowflakes) before it
-is printed. Zero events means "not observed in this window", not "did not happen".
-
-Telemetry returns the newest 100 events per query: keep windows to a few minutes
-around the time you care about (`--end` takes a UTC instant for a past window).
-
-Exit status: 0 read, 1 read failed (one fixed-vocabulary line on stderr), 2 refused
-by a fence (nothing was sent).
-
-Usage:
-  CLOUDFLARE_API_TOKEN=... python3 scripts/container_stdout_read.py \\
-      --service <container-application-id> [--minutes 5] [--end 2026-10-11T12:00:00Z] \\
-      [--contains "durable gateway failed"] [--limit 100] [--account-id <32 hex>]
-"""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -134,7 +85,6 @@ def _reject_duplicate_keys(pairs):
 
 
 def redact(text):
-    """Return (text with secret-like values replaced, number of replacements)."""
     count = 0
 
     def sub(pattern, replacement, value):
@@ -161,7 +111,6 @@ def redact(text):
 
 
 def clean_value(key, value):
-    """Redact one structured value; returns (value, replacements) or None to drop."""
     if key == "build_sha":
         if isinstance(value, str) and BUILD_SHA_RE.fullmatch(value):
             return value, 0
@@ -227,8 +176,6 @@ def build_query(service, start, end, limit, contains, query_id):
 
 
 class HttpTransport:
-    """The only network path. `base` is a constructor argument for loopback tests;
-    the command line cannot change it."""
 
     def __init__(self, token, base=API_BASE, timeout=HTTP_TIMEOUT_SECONDS):
         self._token = token
@@ -287,7 +234,6 @@ def resolve_account(transport, supplied):
 
 
 def sanitize_event(raw):
-    """One telemetry event -> (kept event, replacements); fail closed on a bad shape."""
     if not isinstance(raw, dict) or not isinstance(raw.get("timestamp"), int) or isinstance(raw["timestamp"], bool):
         raise ReadFailed("bad_response")
     source = raw.get("source") if isinstance(raw.get("source"), dict) else {}

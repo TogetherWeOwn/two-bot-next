@@ -1,27 +1,3 @@
-"""Acceptance matrix for the container-stdout evidence contract (offline only).
-
-These tests pin three properties of scripts/container_stdout_read.py through
-its CLI surface (`main` with an injected transport; no socket is ever opened):
-
-* identity-sensitive redaction cannot be bypassed by encoding a value as a
-  JSON integer instead of a string, while bounded numeric counters keep
-  their values;
-* every event instant is validated against the requested query window
-  (both boundaries inclusive, millisecond precision) before a packet is
-  printed;
-* the requested result-count limit is enforced as a validity check, never
-  by silently truncating or relabeling an over-limit response.
-
-Malformed timestamps, out-of-window events and over-limit responses must
-fail the whole read with the existing fixed vocabulary and print no partial
-JSON. Valid responses keep the current oldest-first ordering, empty-result
-meaning and conservative `possibly_truncated` signal (true at exactly the
-requested limit).
-
-This file is the contract: satisfy it by changing the reader, its docs and
-its CI wiring, not by editing these tests.
-"""
-
 import copy
 from datetime import datetime, timedelta, timezone
 import fnmatch

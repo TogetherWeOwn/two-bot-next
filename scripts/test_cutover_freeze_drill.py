@@ -1,5 +1,3 @@
-"""Offline cutover freeze-drill harness checks; stdlib only, no network access."""
-
 import copy
 import http.server
 import io
@@ -109,13 +107,6 @@ def discord_routes(overrides):
     return routes
 
 class LoopbackDiscord:
-    """127.0.0.1 stand-in for Discord: stateful channel/notice, canned commands.
-
-    Acknowledged channel and notice writes apply to `channel`/`notices` so the
-    harness's independent GET readbacks observe them; an explicit override in
-    `routes` still wins so malformed-reply cases keep their canned bodies.
-    Every hit is recorded with its Authorization header.
-    """
 
     def __init__(self):
         self.routes = {}
@@ -157,7 +148,6 @@ class LoopbackDiscord:
         threading.Thread(target=self.server.serve_forever, daemon=True).start()
 
     def stateful(self, key, payload):
-        """Apply acknowledged writes; GETs observe the current fixture state."""
         method, path = key
         if key == ("GET", CHANNEL_PATH):
             return 200, {}, json.dumps(self.channel).encode()
@@ -272,7 +262,6 @@ class LiveTransportTests(unittest.TestCase):
                 self.assertNotIn(REMOTE_SENTINEL, blob)
 
 class _Loopback:
-    """Isolated server that records the method, path and Authorization header."""
 
     def __init__(self, handler_for):
         self.hits = []
@@ -303,7 +292,6 @@ class _Loopback:
         self.server.server_close()
 
 class RedirectTransportTests(unittest.TestCase):
-    """Real urllib opener and loopback transport; no Discord or Worker calls."""
 
     def setUp(self):
         env = mock.patch.dict(os.environ, {"NO_PROXY": "*", "no_proxy": "*",
@@ -318,7 +306,6 @@ class RedirectTransportTests(unittest.TestCase):
         return server
 
 class DryRunBaselineTests(unittest.TestCase):
-    """Builder pins: --dry-run runs the read-only baseline before planning."""
 
     MUTATING = ("post_notice", "patch_slowmode", "patch_overwrite",
                 "delete_overwrite", "delete_notice")

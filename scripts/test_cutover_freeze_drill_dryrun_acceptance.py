@@ -1,42 +1,4 @@
 #!/usr/bin/env python3
-"""Acceptance tests: cutover freeze drill --dry-run previews the plan.
-
-DR (staging drill dry-run). Offline only: injected fixture transport, no
-network, no subprocess, no Discord, no credentials on disk.
-
-Contract under test
--------------------
-1. ``cutover_freeze_drill.py --live --dry-run --channel-id <id> --reason
-   <r> --confirm-staging --guild-id <staging> --run-id <fixed>`` with a
-   staging token in the environment exits 0, prints a stable plan to
-   stdout, and performs zero Discord mutations. Stable means
-   byte-identical stdout across two runs. The plan names ``dry-run`` and
-   ``plan``, the channel id, the staging guild id, and the nine drill
-   steps in order.
-2. Zero mutations means the transport is never called with ``post_notice``,
-   ``patch_slowmode``, ``patch_overwrite``, ``delete_overwrite`` or
-   ``delete_notice``. Read ops (``get_channel``, ``get_notice``,
-   ``get_commands``) are allowed for pre-mutation validation. Token
-   handling for ``--dry-run`` is unspecified (the builder may read the
-   baseline or print a static plan); only input-validation parity is
-   pinned.
-3. Plan/live pre-mutation parity: every invalid input class (guild fence,
-   reason, missing ``--channel-id``, missing ``--confirm-staging``)
-   refuses with the identical message in ``--dry-run`` and live mode,
-   before any mutation.
-4. RED is behavioral: every failing assertion fails on an exit code,
-   plan-text or call-count comparison, never on an import error, missing
-   fixture or refusal to run. ``--dry-run`` is missing today, so argparse
-   exits 2 and the dry-run assertions fail.
-
-Controls assert the existing live/mock refusal vocabulary is unchanged;
-they pass before and after the builder's change.
-
-Protected file: the Builder builds on this commit and must never edit
-this file; test corrections go back to its author.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_cutover_freeze_drill_dryrun_acceptance.py' -v
-"""
 
 import contextlib
 import io
@@ -65,7 +27,6 @@ STEP_ORDER = ("baseline-read", "freeze-notice-post", "slowmode-on",
               "unlock-restore", "notice-delete", "restore-verify")
 
 def fixture_double(channel_id=CHANNEL):
-    """Counting transport with valid reads for the drill channel."""
     calls = []
 
     def call(op, **kw):
@@ -86,7 +47,6 @@ def fixture_double(channel_id=CHANNEL):
     return call
 
 def run_main(argv, env):
-    """Run main offline; argparse exits surface as codes, never errors."""
     with tempfile.TemporaryDirectory() as scratch:
         evidence = str(Path(scratch) / "evidence.json")
         argv = list(argv) + ["--evidence", evidence, "--run-id", RUN_ID]
@@ -186,7 +146,6 @@ class DryRunRefusalParityTests(unittest.TestCase):
                          f"--dry-run refusal must not mutate ({label})")
 
 class LiveRefusalControls(unittest.TestCase):
-    """Existing live/mock vocabulary; green before and after the change."""
 
     def setUp(self):
         guard = mock.patch("urllib.request.OpenerDirector.open",

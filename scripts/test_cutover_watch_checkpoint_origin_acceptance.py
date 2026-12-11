@@ -1,22 +1,3 @@
-"""Protected acceptance: watch checkpoints admit only the production origin.
-
-Offline only (stdlib, fake fetches, no network). No implementation source
-or diff is used to derive expectations. The combined fix must retain this
-file byte-identically; the builder must make these tests pass without
-editing it.
-
-Contract: scripts/cutover_watch_checkpoint.py admits exactly the
-production Worker origins the passive production probe admits, reusing its
-canonical PROD_HOST allowlist and STAGING_LABEL objects (assertIs: never a
-second regex). A missing origin, a staging host, or any other non-admitted
-target (HTTP, userinfo, port, path/query/fragment, arbitrary or lookalike
-host, unparseable input) is refused before any fetch with a stable
-snake_case CheckpointError code: missing_origin, staging_refused, or
-origin_not_admitted. Refused targets send zero fetches, exit 1 with an
-EXTEND row that carries the code and never echoes the rejected input, and
-no flag may relabel staging evidence as production.
-"""
-
 import contextlib
 import io
 import json
@@ -79,7 +60,6 @@ def argv(*extra, sha=SHA, build_id=BUILD_ID, url=PRODUCTION_A, checkpoint_label=
             "--expected-build-id", build_id, "--production-url", url, *extra]
 
 def refusal_code(error):
-    """The stable code, or None when the seam is missing (clean FAIL, not ERROR)."""
     return getattr(error, "code", None)
 
 

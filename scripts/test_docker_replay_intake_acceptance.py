@@ -1,10 +1,3 @@
-"""Protected offline acceptance for confined replay and both verifier layers.
-
-All mutated paths stay inside a disposable fixture. The manifest gate's fetch
-is a local witness, never Cargo; CLI mutations change only COPY, so no mutated
-RUN text is passed to a shell. Run this module normally and with python -O.
-"""
-
 import contextlib
 import importlib.util
 import os
@@ -29,7 +22,6 @@ SPEC.loader.exec_module(manifests)
 _WRITE_WATCH = None
 
 def _audit_writes(event, args):
-    """Observe real filesystem writes, including ones erased by temp cleanup."""
     if _WRITE_WATCH is None or event not in ("open", "os.mkdir"):
         return
     if event == "open" and not args[2] & (
@@ -59,7 +51,6 @@ def watch_writes(fixture, scratch):
         _WRITE_WATCH = previous
 
 def make_fixture(parent, with_scripts=False):
-    """Copy the committed manifests and Dockerfiles, not application sources."""
     root = parent / "root"
     members = tomllib.loads((ROOT / "Cargo.toml").read_text())["workspace"]["members"]
     files = ["Cargo.toml", "Cargo.lock", *DOCKERFILES,

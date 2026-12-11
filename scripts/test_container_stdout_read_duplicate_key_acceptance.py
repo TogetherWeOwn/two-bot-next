@@ -1,25 +1,3 @@
-"""Duplicate-key refusal acceptance for scripts/container_stdout_read.py (offline only).
-
-The transport parses every API answer with a hookless ``json.loads``
-(``HttpTransport.__call__``), so a repeated object key currently keeps the
-last value and the reader grades it: a repeated ``success`` can flip a
-failed query into a printed packet, and a repeated event field can smuggle
-a second message past redaction into evidence.
-
-Contract pinned here: any duplicate object key in an answer — conflicting
-in both orders, identical values, nested, or hidden behind an escaped
-spelling — refuses with the existing fixed vocabulary ``bad_response``,
-with exit 1, an empty stdout, the exact one-line stderr diagnostic, and no
-echo of the hostile keys, values or bodies. Duplicate-free answers parse
-byte-identically to ``json.loads``.
-
-Stdlib only: the real transport runs against a stubbed opener, so no socket
-is ever opened and no credential is needed.
-
-This file is the contract: satisfy it by changing the reader, not by
-editing these tests.
-"""
-
 from datetime import datetime, timezone
 import io
 import json
@@ -94,7 +72,6 @@ class FakeResponse:
         return self._payload
 
 class FakeOpener:
-    """Stubbed urlopen: answers every request with the canned payload."""
 
     def __init__(self, payload, status=200):
         self.payload = payload
@@ -106,8 +83,6 @@ class FakeOpener:
         return FakeResponse(self.payload, self.status)
 
 def offline_transport(payload, status=200):
-    """The real transport with a stubbed opener: the allowlist, the cap and
-    the parse under test all run; no socket is ever opened."""
     opener = FakeOpener(payload, status)
     with mock.patch.object(reader.urllib.request, "build_opener", return_value=opener):
         return reader.HttpTransport(TOKEN)

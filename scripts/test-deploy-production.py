@@ -1,10 +1,4 @@
 #!/usr/bin/env python3
-"""Offline policy fixtures for the automatic production deploy and PR previews.
-
-Every merge to main deploys production with no manual gate; staging is replaced
-by label-triggered PR previews. These tests pin that shape so a later edit
-cannot quietly bring back a gate or a second trigger.
-"""
 
 import contextlib
 import io
@@ -121,7 +115,6 @@ class RemovedGates(unittest.TestCase):
 
 
 class DeployGateScript(unittest.TestCase):
-    """The render and readyz calls deploy-production.yml makes on every merge."""
 
     SHA = "a" * 40
     DEPLOY_ID = "2026.12.11.1+aaaaaaa"

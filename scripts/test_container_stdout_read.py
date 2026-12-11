@@ -1,5 +1,3 @@
-"""Offline fixtures for scripts/container_stdout_read.py; loopback HTTP only, no Cloudflare."""
-
 import copy
 from datetime import datetime, timezone
 import http.server
@@ -55,7 +53,6 @@ def hostile_event(message, **source):
 _FIXTURE = object()
 
 class FakeTransport:
-    """Records every call; answers the accounts list and the telemetry query."""
 
     def __init__(self, query_answer=_FIXTURE, accounts=None):
         self.calls = []
@@ -215,7 +212,6 @@ class FailureTests(unittest.TestCase):
                 self.assertEqual(err.strip(), "container_stdout_read: read failed (bad_response)")
 
 class _Recorder(http.server.BaseHTTPRequestHandler):
-    """Loopback stand-in for api.cloudflare.com; behaviour is set on the server."""
 
     def log_message(self, *args):
         pass

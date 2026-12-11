@@ -22,14 +22,12 @@ class Refusal(Exception):
 
 
 def require(condition, message):
-    """Raise :class:`Refusal` when condition is false, else return None."""
     if not condition:
         raise Refusal(message)
     return None
 
 
 def _command_words(command):
-    """Keep COPY and RUN quoting failures on the same typed refusal path."""
     try:
         return shlex.split(command)
     except ValueError as error:
@@ -38,7 +36,6 @@ def _command_words(command):
 
 
 def _relative_path(path):
-    """Only replay literal relative operands, never host paths or traversal."""
     parsed = Path(path)
     require(path and not parsed.is_absolute() and ".." not in parsed.parts,
             "unsupported dependency-layer path: expected a nonempty relative path")
@@ -57,13 +54,6 @@ def _copy_parts(instruction):
 
 
 def _run_commands(command):
-    """Parse the supported shell subset, keeping operators distinct from words.
-
-    Non-POSIX lexing retains quotes/escapes on each token; only the raw `>`
-    and `&&` tokens are operators. Decode operands separately, after checking
-    their lexical role. In particular, `'>'` and `\\>` are not redirections.
-    Unsupported shell syntax refuses instead of being executed on the host.
-    """
     lexer = shlex.shlex(command, posix=False, punctuation_chars="&>|;()<")
     lexer.whitespace_split = True
     lexer.commenters = ""
@@ -117,7 +107,6 @@ def _run_commands(command):
 
 
 def replay_layer(instructions, root, stage):
-    """Validate the entire replay before writing any dependency-layer files."""
     operations = []
     for kind, instruction in instructions:
         if kind == "copy":

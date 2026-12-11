@@ -1,20 +1,3 @@
-"""Protected acceptance: freeze drill refuses duplicate JSON keys.
-
-Offline only (loopback doubles, no Discord, no network beyond 127.0.0.1).
-No implementation source or diff is used to derive expectations. The
-combined fix must retain this file byte-identically; the builder must make
-these tests pass without editing it.
-
-Contract (baseline 8978f1249): live Discord replies are decoded with bare
-json.loads, so a repeated key last-wins before absence proofs, identity
-checks and verdict grading. Fixed code uses
-object_pairs_hook=_reject_duplicate_keys (precedent:
-rollback_readiness_probe, qa_cutover_probes) and refuses with fixed
-vocabulary containing "duplicate", echoing no raw key, value, body or
-header. Refused replies grade nothing; valid replies keep byte-identical
-verdicts and the drill still restores.
-"""
-
 import copy
 import json
 import os

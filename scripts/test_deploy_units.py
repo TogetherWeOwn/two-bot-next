@@ -1,9 +1,3 @@
-"""Lint the shipped deploy/*.service units and exercise the drill's age refusal.
-
-Offline: reads unit files, runs the drill's own ExecStart script under bash
-against temporary archives and a stub binary. No host, timer, systemd or
-database is touched.
-"""
 import json
 import os
 import re
@@ -77,7 +71,6 @@ def values_for(lines, key):
 
 
 def timeout_start_s(lines):
-    """Last TimeoutStartSec as seconds; None when unset, 0 for infinity."""
     values = values_for(lines, "TimeoutStartSec")
     if not values:
         return None
@@ -91,7 +84,6 @@ def timeout_start_s(lines):
 
 
 def unquoted(word):
-    """Strip one layer of matching systemd quotes; bare words pass through."""
     bare = word.strip()
     if len(bare) >= 2 and bare[0] == bare[-1] and bare[0] in ("'", '"'):
         return bare[1:-1].strip()
@@ -148,15 +140,9 @@ def _trailing_backslashes(line):
 
 
 def continuation_findings(text, unit_name):
-    """Refuse line continuations the lint could join differently than systemd.
-
-    Joining is lexical: a trailing backslash merges the next physical line
-    into the current directive before sections or keys are read. systemd
-    continues only on an unescaped trailing backslash and skips comment lines
+    """systemd continues only on an unescaped trailing backslash and skips comment lines
     inside continuations, so a disguised line can hide a whole directive the
-    lint never sees although systemd applies it. Only the shipped shape - a
-    chain starting at ExecStart=, plain script lines, single trailing
-    backslashes - is accepted; everything else fails closed.
+    lint never sees although systemd applies it.
     """
     findings = []
     in_chain = False
@@ -203,7 +189,6 @@ def continuation_findings(text, unit_name):
 
 
 def lint(deploy_dir):
-    """One finding per problem, each naming the unit file."""
     findings = []
     sections_by_unit = {}
     units = sorted(Path(deploy_dir).glob("*.service"))
@@ -283,7 +268,6 @@ def lint(deploy_dir):
 
 
 def systemd_word(exec_line):
-    """The single -c script systemd would hand to bash for the drill ExecStart."""
     prefix = "ExecStart=/usr/bin/bash -o pipefail -c '"
     if not (exec_line.startswith(prefix) and exec_line.endswith("'")):
         raise ValueError("drill must run one single-quoted bash -o pipefail script")

@@ -1,5 +1,3 @@
-"""Cutover watch-checkpoint regressions: canned /readyz only, no network or databases."""
-
 import contextlib
 import io
 import json
@@ -124,13 +122,6 @@ class CutoverWatchCheckpointTests(unittest.TestCase):
                 self.assertEqual(requested, [])
 
 class DuplicateJsonKeysTests(unittest.TestCase):
-    """Duplicate /readyz object keys refuse before any identity grading.
-
-    Plain json.loads keeps the last duplicate, so a repeated
-    build_revision could mask a stale container as this run's build.
-    Every object at any depth is strict: identical repeats and both
-    conflicting orders fail closed with fixed vocabulary.
-    """
 
     COMPONENTS = [["process", "ready"], ["gateway", "ready"],
                   ["database", "ready"], ["token_invalid", "ready"]]

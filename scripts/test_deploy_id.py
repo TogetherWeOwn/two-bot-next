@@ -1,5 +1,3 @@
-"""Offline deploy-ID fixtures; stdlib only, no GitHub API (gh is stubbed)."""
-
 import io
 import json
 import subprocess
@@ -209,7 +207,6 @@ class RequestTests(unittest.TestCase):
 
 class GhTests(unittest.TestCase):
     def run_cli(self, argv, outputs=(), failures=()):
-        """Run main() with a stubbed `gh api` returning one JSON value per call."""
         calls = []
 
         def fake_run(cmd, **kwargs):

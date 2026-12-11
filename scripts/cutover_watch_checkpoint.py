@@ -1,26 +1,5 @@
 #!/usr/bin/env python3
-"""Record one 48-hour watch checkpoint with a read-only readiness poll (stdlib only).
-
-One checkpoint per invocation: poll the production Worker's /readyz once,
-check the compiled revision/build-ID match per the production-deploy watch
-rows, and emit the checkpoint row (a markdown table row plus a GO/EXTEND
-verdict, or a one-line JSON receipt with --format json). The probe never writes,
-migrates, or connects to a database; the only network call is one GET to the
-supplied production origin, with no redirects followed. A ROLLBACK decision
-stays human: anything short of a fully ready revision match is EXTEND, never GO.
-
-Only the canonical production workers.dev origin is admitted (the same
-allowlist the passive production probe enforces); staging, arbitrary hosts
-and malformed origins are refused before any fetch, with zero requests sent.
-
-Usage:
-  python3 scripts/cutover_watch_checkpoint.py --checkpoint +15m \\
-      --expected-sha <40-hex> --expected-build-id <run>-<attempt> \\
-      --production-url https://<production-worker>/ [--format markdown|json]
-
-The checkpoint labels below are the cutover watch template's five rows, in
-order.
-"""
+"""Record one 48-hour watch checkpoint with a read-only readiness poll (stdlib only)."""
 
 import argparse
 import http.client
@@ -88,12 +67,10 @@ def _reject_duplicate_keys(pairs):
 
 
 def decode_strict(body):
-    """Decode JSON while refusing duplicate object keys at any depth."""
     return decode_legacy_json(body, object_pairs_hook=_reject_duplicate_keys)
 
 
 def production_readyz_url(url):
-    """Admit only the canonical production origin; return its /readyz endpoint."""
     if not url:
         raise CheckpointError("no production Worker URL given (--production-url or PRODUCTION_WORKER_URL)",
                               code="missing_origin")
@@ -119,20 +96,11 @@ def production_readyz_url(url):
 
 
 def is_build_id_shape(value):
-    """Digits-digits run shape, shared by CLI validation and remote checks."""
     parts = value.split("-")
     return len(parts) == 2 and all(DIGITS.fullmatch(p) for p in parts)
 
 
 def check_build_identity(body, expected_sha, expected_build_id):
-    """Match the compiled revision/build ID per the production-deploy watch rows.
-
-    Remote identity shapes are validated before any value enters diagnostics:
-    only the unstamped marker, a 40-char hex revision, or a digits-digits
-    build ID can appear in output. Anything else is a fixed EXTEND reason, so
-    a newline, pipe, or secret-shaped remote string can neither break the
-    single checkpoint row nor leak into evidence.
-    """
     try:
         report = decode_strict(body)
     except DuplicateKeyError:
@@ -169,12 +137,6 @@ def check_build_identity(body, expected_sha, expected_build_id):
 
 
 def observed_identity(body):
-    """The validated stamped identity from a /readyz body, or None.
-
-    Only a 40-char hex revision paired with a digits-digits build ID is
-    returned; anything unvalidated (duplicates, non-JSON, unstamped or
-    malformed identity) yields None so receipts never echo it.
-    """
     try:
         report = decode_strict(body)
     except (ValueError, RecursionError):
@@ -189,7 +151,6 @@ def observed_identity(body):
 
 
 def check_checkpoint(status, body, expected_sha, expected_build_id):
-    """Grade one /readyz answer: GO only on 200 + all-ready + identity match."""
     state = probe.readyz_state(status, body)
     identity = check_build_identity(body, expected_sha, expected_build_id)
     not_ready = sorted((name, value) for name, value in state.items() if value != "ready")
@@ -248,7 +209,6 @@ def _receipt(args, verdict, reason, detail, origin, expected, observed):
 
 
 def run(args, fetch_fn=None):
-    """Poll once and grade the checkpoint. Returns a receipt dict."""
     fetch_one = fetch_fn if fetch_fn is not None else probe.fetch
     expected = {"build_revision": args.expected_sha, "build_id": args.expected_build_id}
     try:
