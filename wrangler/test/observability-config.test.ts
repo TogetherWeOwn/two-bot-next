@@ -175,3 +175,42 @@ test("fixture TOML strings reject each unsafe per-env shape", () => {
   const canary = parseFixture(production(`${valid}[env.canary.vars]\nBOT_PORT = "8080"\n`));
   assert.deepEqual(observabilityErrors(canary), [`[env.canary.observability]: ${MISSING}`]);
 });
+
+type Containers = { containers?: { class_name?: unknown; instance_type?: unknown }[] };
+type DeployConfig = RawConfig & Containers & { env?: Record<string, Containers & { vars?: Record<string, unknown> }> };
+
+function varSections(path: string): [string, Record<string, unknown>][] {
+  const raw = experimental_readRawConfig({ config: path }).rawConfig as DeployConfig;
+  return [
+    ["[vars]", raw.vars ?? {}],
+    ...Object.entries(raw.env ?? {}).map(([name, env]) => [`[env.${name}.vars]`, env.vars ?? {}] as [string, Record<string, unknown>]),
+  ];
+}
+
+test("the deploy-stamped container release is never a committed var", () => {
+  for (const [section, vars] of varSections(CONFIG)) {
+    assert.ok(!("CONTAINER_RELEASE" in vars), `${section}: only the generated deploy config may stamp CONTAINER_RELEASE`);
+  }
+});
+
+test("the automation gate stays staging-only", () => {
+  for (const [section, vars] of varSections(CONFIG)) {
+    if (section !== "[env.staging.vars]") assert.ok(!("TWO_AUTOMATIONS" in vars), `${section}: TWO_AUTOMATIONS is staging-only`);
+  }
+});
+
+test("Music credentials and per-guild identity settings are never committed vars", () => {
+  const secret = /^(MUSIC_CONTROL_HMAC|MUSIC_SMOKE_AUTH|NNTUNE_API_KEY|NNTUNE_API_BASE|MUSIC_GUILD_ID|MUSIC_BOT_(TOKEN|APP|PUBKEY)_\d+)$/;
+  for (const [section, vars] of varSections(MUSIC_CONFIG)) {
+    assert.deepEqual(Object.keys(vars).filter((name) => secret.test(name)), [], `${section}: set these as Worker secrets`);
+  }
+});
+
+test("every bot Container stays on the lite instance (ADR 0001)", () => {
+  const raw = experimental_readRawConfig({ config: CONFIG }).rawConfig as DeployConfig;
+  const declared = [raw.containers ?? [], ...REQUIRED_ENVS.map((env) => raw.env?.[env]?.containers ?? [])];
+  for (const containers of declared) {
+    assert.ok(containers.length > 0);
+    for (const container of containers) assert.equal(container.instance_type, "lite", String(container.class_name));
+  }
+});
