@@ -1,6 +1,3 @@
-# Complete required companion series for the offline slow-burn proof mode.
-# Regenerate from wrangler/test/fixtures/metrics.ts when required inputs change.
-# The three burn counters are supplied by fixture_inputs, not this file.
 two_bot_process_incarnation{part="0"} 0
 two_bot_process_incarnation{part="1"} 0
 two_bot_process_incarnation{part="2"} 0
