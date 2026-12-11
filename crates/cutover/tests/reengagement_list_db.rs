@@ -130,7 +130,6 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         .execute(&pool)
         .await
         .unwrap();
-    // Quiet past the 14-day cutoff: listed.
     seed_member(
         &pool,
         SeedMember {
@@ -144,8 +143,6 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         },
     )
     .await;
-    // Quiet 60 days ago but flagged 30 days ago (before the cutoff): a new
-    // quiet spell, listed again.
     seed_member(
         &pool,
         SeedMember {
@@ -159,7 +156,6 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         },
     )
     .await;
-    // Active yesterday: not listed.
     seed_member(
         &pool,
         SeedMember {
@@ -173,7 +169,6 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         },
     )
     .await;
-    // Quiet but a bot / departed / flagged-this-spell: not listed.
     seed_member(
         &pool,
         SeedMember {
@@ -213,7 +208,6 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         },
     )
     .await;
-    // Quiet in another guild: guild-scoped out.
     seed_member(
         &pool,
         SeedMember {
@@ -227,7 +221,6 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         },
     )
     .await;
-    // Never seen at all (neither activity nor join): SQL NULL logic excludes.
     seed_member(
         &pool,
         SeedMember {
@@ -248,15 +241,11 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
     assert!(rows
         .iter()
         .all(|r| r.guild_id == GUILD && r.occurred_at == NOW && r.threshold_days == 14));
-    // Row-for-row CSV acceptance: the DB rows render and parse back exactly.
     let csv = render_reengagement_csv(&InactivityOutcome {
         flagged: rows.clone(),
     })
     .unwrap();
     assert_eq!(parse_reengagement_csv(&csv).unwrap(), rows);
-    // Empty scope: a guild with no member rows renders the header plus hint.
-    // (OTHER_GUILD holds quiet member ...007, so it lists one row — that is
-    // the guild-scoping check, not the empty check.)
     let other = list_reengagement(&pool, OTHER_GUILD, NOW, 14)
         .await
         .unwrap();
@@ -272,11 +261,9 @@ async fn list_is_guild_scoped_selector_shaped_and_read_only() {
         "guild_id,member_id,occurred_at,threshold_days"
     );
     assert!(parse_reengagement_csv(&empty_csv).unwrap().is_empty());
-    // Bad timestamp is a query error, not a panic.
     assert!(list_reengagement(&pool, GUILD, "invalid", 14)
         .await
         .is_err());
-    // Read-only: no events recorded, no flags projected.
     let (events, flagged): (i64, i64) = sqlx::query_as(
         "SELECT (SELECT COUNT(*) FROM events), (SELECT COUNT(*) FROM members WHERE inactive_flagged_at IS NOT NULL)",
     )

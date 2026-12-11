@@ -70,7 +70,6 @@ impl PgVoiceConfigStore {
     pub async fn snapshot(&self, guild_id: u64) -> Result<VoiceConfiguration, sqlx::Error> {
         let guild = guild_id.to_string();
         let mut tx = self.pool.begin().await?;
-        // Must be the first statement of the transaction.
         sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
             .execute(&mut *tx)
             .await?;
@@ -111,15 +110,10 @@ impl PgVoiceConfigStore {
             ));
         }
         let mut tx = self.pool.begin().await?;
-        // One writer per guild: concurrent applies would otherwise interleave
-        // their DELETE/INSERT pairs and trip primary keys.
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(format!("voice_config:{guild}"))
             .execute(&mut *tx)
             .await?;
-        // Compare-and-swap inside the lock: the preview hash already bound
-        // (`current`, `candidate`), but the re-read happened without the
-        // lock. A mismatch here means the guild changed in between.
         let current = read_configuration(&mut tx, &guild).await?;
         if current != *expected {
             return Err(sqlx::Error::RowNotFound);
@@ -129,8 +123,6 @@ impl PgVoiceConfigStore {
         write_aliases(&mut tx, &guild, config).await?;
         write_lists(&mut tx, &guild, config).await?;
         write_logging(&mut tx, &guild, config).await?;
-        // Settings last: the usual rejected row is a bad setting, which
-        // exercises the rollback of every section written above.
         write_settings(&mut tx, &guild, config).await?;
         tx.commit().await
     }
@@ -235,9 +227,6 @@ async fn read_configuration(
                 .await?,
             }),
         };
-    // The runtime gates' own store (0469, 0470): `/access` and `/import`
-    // share it. No row is the defaults: creation on, no guild-wide role,
-    // no per-command restrictions.
     let access = sqlx::query(
         "SELECT room_creation_enabled, required_role_id, command_roles::text AS command_roles
          FROM voice_access_controls WHERE guild_id = $1",
@@ -320,8 +309,6 @@ async fn write_creators(
             RoomPosition::Above => "above",
             RoomPosition::Below => "below",
         };
-        // Upsert, not delete + insert: columns the configuration does not
-        // carry (a creator's V9b text-channel name and viewer role) survive.
         sqlx::query(
             "INSERT INTO voice_creators
              (guild_id, channel_id, name_template, status_template, permission_source,
@@ -524,12 +511,6 @@ async fn write_settings(
     .bind(command_role_id)
     .execute(&mut **tx)
     .await?;
-    // The creation switch, the guild-wide role gate and the per-command
-    // restrictions go to the store the runtime gates read
-    // (`PgRoomStore::access_controls`), so an imported gate is enforced
-    // like one saved with `/access` (0469, 0470). The
-    // `voice_guild_settings` row above mirrors the switch and the role
-    // for the previous binary's `/export` (expand/contract).
     let mut command_roles: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
     for restriction in &settings.command_roles {
         if !is_voice_command(&restriction.command) {
@@ -618,8 +599,6 @@ fn decode_creator(row: &PgRow) -> Result<CreatorConfiguration, sqlx::Error> {
         channel_id: row.try_get("channel_id")?,
         name_template: row.try_get("name_template")?,
         status_template: row.try_get("status_template")?,
-        // NULL (inherit the live creator's limit) has no codec value; see the
-        // module docs.
         default_limit: row
             .try_get::<Option<i32>, _>("default_limit")?
             .map_or(Ok(0), u16::try_from)
@@ -640,9 +619,6 @@ mod tests {
 
     #[test]
     fn noncanonical_zero_and_out_of_range_ids_are_refused() {
-        // Retirement import guard: a template carrying any of these IDs must
-        // fail the apply before a single row is written, so a bad interim
-        // export can never create ghost channels or cross-guild references.
         for id in [
             "",
             "0",

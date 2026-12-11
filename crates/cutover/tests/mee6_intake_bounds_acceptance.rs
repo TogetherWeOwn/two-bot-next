@@ -45,8 +45,6 @@ const MAX_KEPT_PROBLEMS: usize = 5000;
 
 #[test]
 fn xp_parse_fails_closed_on_extreme_nesting() {
-    // Depth alone already fails closed at the JSON recursion limit; this pins
-    // that behavior so the new bounds cannot regress it into a panic or hang.
     let nested = format!("{}{}", "[".repeat(300), "]".repeat(300));
     let err = parse_mee6_export(&nested).expect_err("extreme nesting must fail closed");
     assert!(

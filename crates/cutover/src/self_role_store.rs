@@ -44,7 +44,6 @@ pub struct AuditEffects {
 }
 
 impl AuditEffects {
-    // The recovery SELECT constructs exactly eight fields in this order.
     fn decoded(fields: &[String]) -> Result<Self, serde_json::Error> {
         Ok(Self {
             added_role_ids: serde_json::from_str(&fields[0])?,
@@ -967,7 +966,6 @@ impl SelfRoleStore {
                 let next = generation
                     .checked_add(1)
                     .ok_or(StoreError::GenerationExhausted)?;
-                // Invalid snapshots fail closed rather than recovering an empty target.
                 let desired_role_ids = serde_json::from_str(&desired)?;
                 let pre_mutation_role_ids = serde_json::from_str(&before)?;
                 let (token,): (String,) = sqlx::query_as(
@@ -998,8 +996,6 @@ impl SelfRoleStore {
             }
         };
         if let Some(claim) = &claim {
-            // INSERT may have waited on a conflicting uncommitted row. Grant a
-            // fresh lease only once this transaction owns the row.
             let expires = self.expiry(self.now(&mut tx).await?)?;
             sqlx::query("UPDATE self_role_audit SET processing_expires_at=$2 WHERE event_id=$1")
                 .bind(&claim.event_id)
@@ -1183,8 +1179,6 @@ impl SelfRoleStore {
             .execute(&mut *tx)
             .await?;
         }
-        // Superseding audits can also wait for locks. Start the winning lease
-        // only after all admission work, while we still own the panel row.
         let expires = self.expiry(self.now(&mut tx).await?)?;
         sqlx::query("UPDATE self_role_panel_claims SET processing_expires_at=$4 WHERE guild_id=$1 AND member_id=$2 AND panel_id=$3")
             .bind(&key.guild_id).bind(&key.member_id).bind(&key.panel_id)
@@ -1441,9 +1435,6 @@ impl SelfRoleStore {
                 return Ok(None);
             }
         }
-        // Fixed refusal before any insert: a capped guild/member/event or an
-        // oversized row refuses here, so a refused attempt never partially
-        // writes. The transaction rolls back on drop.
         enforce_acknowledgement_caps(&mut tx, claim, intent).await?;
         let ticket = insert_role_exchange(&mut tx, claim, intent).await?;
         tx.commit().await?;
@@ -1921,8 +1912,6 @@ impl SelfRoleStore {
         exchange_pending: Option<bool>,
         legacy_journal: bool,
     ) -> Result<bool, StoreError> {
-        // Read pending tickets only after the audit lock wait. A statement begun
-        // before a journal commits must not clear it using a pre-wait snapshot.
         let mut tx = self.pool.begin().await?;
         lock_event(&mut tx, claim).await?;
         let mut query = sqlx::query(
@@ -2057,8 +2046,6 @@ impl SelfRoleStore {
             return Err(StoreError::WrongPanel);
         }
         let mut tx = self.pool.begin().await?;
-        // Match lane admission's panel -> audit lock order. Check panel expiry
-        // only after BOTH locks; settlement must not wait after authorization.
         lock_panel(&mut tx, panel).await?;
         lock_event(&mut tx, claim).await?;
         let now = self.now(&mut tx).await?;
@@ -2076,7 +2063,6 @@ impl SelfRoleStore {
 }
 
 fn ids_json(ids: &Vec<String>) -> String {
-    // Serialization of a Vec<String> cannot fail.
     serde_json::to_string(ids).expect("role-id array serializes")
 }
 
@@ -2132,7 +2118,6 @@ async fn enforce_acknowledgement_caps(
     .bind(&claim.event_id)
     .fetch_one(&mut *conn)
     .await?;
-    // Counts cannot be negative; an unrepresentable count fails closed.
     SelfRoleStore::check_acknowledgement_caps(
         u32::try_from(guild_unresolved).unwrap_or(u32::MAX),
         u32::try_from(member_unresolved).unwrap_or(u32::MAX),
@@ -2186,9 +2171,6 @@ async fn check_panel_scope(
     Ok(guild)
 }
 
-// Audit locking serializes baseline capture with tracked and legacy journals.
-// Only the pre-ticket aggregate is captured; repeated calls never absorb ticket
-// uncertainty into the legacy floor. Missing upgrade attribution fails closed.
 async fn ensure_exchange_baseline(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2206,8 +2188,6 @@ async fn ensure_exchange_baseline(
     Ok(())
 }
 
-// A baseline exists only after upgrade/capture. Before that, the aggregate itself
-// remains the legacy provenance and will be captured before any tracked ticket.
 async fn pin_legacy_exchange(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2243,7 +2223,6 @@ async fn lock_exchange_receipts(
     Ok(())
 }
 
-// Caller owns panel -> audit -> receipt locks and checked the post-wait clock.
 async fn retire_exchange_evidence(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2282,12 +2261,6 @@ async fn retire_exchange_evidence(
         &legacy_removed,
         &receipts,
     );
-    // Retiring an ambiguous ticket settles it as expired-unknown; definite
-    // rows keep settled_* NULL and already-settled rows keep their decision.
-    // Evidence semantics above are unchanged: settlement never clears
-    // uncertainty, it only records that the ticket stopped being probed.
-    // Missing columns abort a PostgreSQL transaction. Isolate the new-column
-    // write in a savepoint so the legacy fallback can use the enclosing one.
     let mut settlement = conn.begin().await?;
     let retired = sqlx::query(
         "UPDATE self_role_exchanges SET retired_at=$2,retired_generation=$3,
@@ -2355,9 +2328,6 @@ fn retired_receipt_evidence(
             .iter()
             .any(|receipt| receipt.0 == *role && !receipt.1)
     });
-    // Clear only newly completed ticket contributions, then union every pending
-    // ticket and the immutable legacy floor. Already-retired ambiguity remains
-    // snapshot evidence: do not clear it here or resurrect it after observation.
     for (ids, adding) in [
         (&mut effects.unresolved_added_role_ids, true),
         (&mut effects.unresolved_removed_role_ids, false),
@@ -2389,8 +2359,6 @@ fn retired_receipt_evidence(
         exchange_pending: legacy_pending || unattributed,
     };
     for (role, adding, compensating, disposition, status, retired) in receipts {
-        // Retirement preserves historical attempts/204 compensation but only a
-        // newly incorporated response contributes new effect uncertainty.
         merge_receipt_evidence(
             &mut evidence,
             role,
@@ -2404,10 +2372,6 @@ fn retired_receipt_evidence(
     evidence
 }
 
-// Caller holds the audit lock and has checked every applicable live fence.
-// Receipt reads use a new post-lock snapshot. Completion takes no audit lock,
-// so a receipt arriving after this read is picked up by a later incorporation;
-// observing pending is conservative and never retires unknown work.
 async fn incorporate_exchange_evidence(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2449,7 +2413,6 @@ async fn incorporate_exchange_evidence(
          unresolved_added_role_ids=$5,unresolved_removed_role_ids=$6,
          exchange_pending=exchange_pending OR $7 WHERE event_id=$8",
     );
-    // Observed fields are snapshot evidence, never reconstructed from a receipt.
     for field in evidence.effects.encoded().into_iter().skip(2) {
         query = query.bind(field);
     }
@@ -2489,8 +2452,6 @@ fn merge_receipt_evidence(
         || (disposition == "response"
             && status.is_some_and(|status| status == 204 || (400..=499).contains(&status)));
     if !definite && include_uncertainty {
-        // A received ambiguous status is not an unknown in-flight send. Retain
-        // effect uncertainty without reopening a sender-resolved pending flag.
         if disposition != "response" {
             evidence.exchange_pending = true;
         }
@@ -2501,8 +2462,6 @@ fn merge_receipt_evidence(
         };
         retain_role(unresolved, role);
     }
-    // Even a definite receipt cannot erase aggregate unknown evidence: it may
-    // overlap a different same-role attempt or legacy work without a ticket.
 }
 
 fn retain_role(ids: &mut Vec<String>, role: &str) {
@@ -2532,9 +2491,6 @@ async fn owns_live_panel(
     Ok(owned)
 }
 
-// Caller holds the event lock (and a panel lock when required) and has checked
-// all applicable fences against one post-lock clock. No receipt is fabricated
-// for legacy aggregate uncertainty: pre-existing pending/effects stay intact.
 async fn insert_role_exchange(
     conn: &mut PgConnection,
     claim: &EventClaim,
@@ -2732,7 +2688,6 @@ async fn require_settleable_event(
     }
 }
 
-// Call only with the panel row locked and time sampled after all needed locks.
 async fn set_panel_option(
     conn: &mut PgConnection,
     claim: &PanelClaim,
@@ -2906,8 +2861,6 @@ mod receipt_tests {
                         ),
                         evidence,
                     );
-                    // Observation can resolve effect ambiguity only after sender
-                    // completion. Replaying retirement must not reopen it.
                     let observed = retired_receipt_evidence(
                         AuditEffects::default(),
                         false,
@@ -2935,7 +2888,7 @@ mod receipt_tests {
             ..AuditEffects::default()
         };
         let evidence = retired_receipt_evidence(effects, false, &[], &[], &[ambiguous, no_send]);
-        assert!(evidence.exchange_pending); // unrelated unattributed work
+        assert!(evidence.exchange_pending);
         assert_eq!(evidence.effects.unresolved_added_role_ids, ["101", "999"]);
     }
 }

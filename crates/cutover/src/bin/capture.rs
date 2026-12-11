@@ -9,7 +9,6 @@
 //!
 //! `capture --dry-run` reports and writes nothing.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use std::collections::BTreeMap;
@@ -70,9 +69,6 @@ async fn main() {
         std::process::exit(2);
     }
 
-    // Stamp the window BEFORE reading anything: a join landing between this
-    // instant and the fetch falls in the next window, and double-counting is
-    // not a risk (member_join is keyed on guild/member/joined_at).
     let captured_at = now_iso();
 
     let rest = RestClient::from_env(token, args.values.get("discord-base").cloned())
@@ -93,10 +89,6 @@ async fn main() {
     );
     println!("  guild {guild_id}\n");
 
-    // --- 1. previous window --------------------------------------------------
-    // `uses` is INTEGER (INT4) per the legacy DDL; decode as i32.
-    // A failed snapshot read is fatal, not an empty baseline: silently
-    // re-baselining would misattribute the whole next window.
     let prev_rows: Vec<(String, i32, String)> =
         sqlx::query_as("SELECT code, uses, to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM invite_snapshots WHERE guild_id = $1")
             .bind(&guild_id)
@@ -115,7 +107,6 @@ async fn main() {
         prev_uses.insert(code.clone(), *uses as u64);
     }
 
-    // --- 2. invite counters ----------------------------------------------------
     let raw_invites = match rest.guild_invites(guild).await {
         Ok(Some(inv)) => inv,
         _ => {
@@ -136,7 +127,6 @@ async fn main() {
     let growth = invite_growth(&prev_uses, &current);
     let total_growth: u64 = growth.values().sum();
 
-    // --- 3. new members ----------------------------------------------------------
     let members = match rest.fetch_all_members(guild).await {
         Ok(Some(m)) => m,
         _ => {
@@ -148,8 +138,6 @@ async fn main() {
         eprintln!("Read zero members. That is Server Members Intent being OFF.");
         std::process::exit(1);
     }
-    // A refused guild read is lost access, not an absent vanity URL: refuse
-    // to baseline against an unreadable guild.
     let code = rest
         .guild(guild)
         .await
@@ -179,15 +167,12 @@ async fn main() {
         let Some(joined) = m.joined_at.as_ref().map(|t| t.iso_8601().to_string()) else {
             continue;
         };
-        // First ever capture has no `since`; the member list is history, not
-        // this window, and backfill owns history. Baseline only.
         if since.as_ref().is_some_and(|s| joined > *s) {
             new_joins.push((id, joined));
         }
     }
     new_joins.sort_by(|a, b| a.1.cmp(&b.1));
 
-    // --- 4. attribute + write ------------------------------------------------------
     let attributions = attribute_joins(&growth, new_joins.len(), has_vanity);
     let mut written = 0usize;
     if !dry_run {
@@ -217,11 +202,9 @@ async fn main() {
                 written += 1;
             }
         }
-        // New counters LAST: a crash mid-write re-reads the same window.
         store_counters(&db, &guild_id, &raw_invites, &captured_at).await;
     }
 
-    // --- 5. report -------------------------------------------------------------------
     let label = match since.as_deref() {
         None => "first capture - baseline only".to_owned(),
         Some(s) => format!("window {s} -> {captured_at}"),
@@ -327,8 +310,6 @@ mod tests {
 
     #[test]
     fn vanity_presence_distinguishes_absence_from_refusal() {
-        // `RestError` is not `PartialEq` (it wraps transport errors), so the
-        // readable cases assert on the unwrapped bool, not the `Result`.
         assert!(
             vanity_presence(Ok(Some("two".to_owned()))).expect("present code must read"),
             "a vanity code reads present"

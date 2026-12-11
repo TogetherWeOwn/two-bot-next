@@ -166,8 +166,6 @@ pub async fn request_member_deletion(
     validate_token_free_id(interaction_id, "invalid deletion interaction")?;
     let request_id = deterministic_request_id(guild_id, requester_id, interaction_id);
 
-    // Fast path: an interaction retry returns the same request without taking
-    // the per-pair lock.
     let existing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT guild_id, user_id, status FROM retention_deletion_requests WHERE request_id = $1",
     )
@@ -181,19 +179,12 @@ pub async fn request_member_deletion(
         return Ok(DeletionAck { request_id, status });
     }
 
-    // Serialize the pending-cap check with the insert under a per-pair
-    // transaction-scoped advisory lock. Without this, concurrent requests with
-    // distinct interaction ids all observe a count below the cap and all
-    // insert. The lock key is namespaced to this intake so it never collides
-    // with other per-pair locks.
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("{guild_id}:{requester_id}:deletion-intake"))
         .execute(&mut *tx)
         .await?;
 
-    // Re-check inside the lock: a concurrent retry may have inserted the same
-    // request id between the fast path and the lock acquisition.
     let existing: Option<(String, String, String)> = sqlx::query_as(
         "SELECT guild_id, user_id, status FROM retention_deletion_requests WHERE request_id = $1",
     )

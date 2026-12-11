@@ -154,7 +154,6 @@ fn admission_bootstrap_tls_spy_refuses_before_any_socket() {
         ])
         .env("ADMISSION_SPY_PROBE", "1")
         .env("TWO_DATABASE_URL", &url)
-        // No TWO_DATABASE_TLS: unset means Required, so plaintext refuses.
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -163,8 +162,6 @@ fn admission_bootstrap_tls_spy_refuses_before_any_socket() {
     let (status, stdout, stderr) = loop {
         match child.try_wait().expect("probe wait") {
             Some(status) => {
-                // The child has exited, so both pipes are at EOF: drain them
-                // directly instead of another wait on the reaped process.
                 let mut stdout = Vec::new();
                 let mut stderr = Vec::new();
                 child

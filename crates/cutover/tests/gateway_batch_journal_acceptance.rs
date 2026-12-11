@@ -171,7 +171,6 @@ async fn batch_commit_journals_every_inserted_row() {
     };
     let mut dispatcher = Dispatcher::new(&db);
 
-    // Nothing is journaled before the batch writer runs.
     assert_eq!(journal_count(&db).await, 0);
     assert_eq!(watermark_for(db.pool(), "events").await.unwrap(), None);
 
@@ -193,8 +192,6 @@ async fn batch_commit_journals_every_inserted_row() {
         "each committed row left exactly one journal entry"
     );
 
-    // The journal entries are complete insert entries naming the events rows
-    // they evidence, in batch order, with no pre-image to restore from.
     let rows = entries_since(db.pool(), "events", 0).await.unwrap();
     assert_eq!(rows.len(), 3);
     for (row, event_id) in rows.iter().zip(&event_ids) {
@@ -209,8 +206,6 @@ async fn batch_commit_journals_every_inserted_row() {
     }
     assert!(rows.windows(2).all(|pair| pair[0].id < pair[1].id));
 
-    // The events watermark and the global restorable point track the newest
-    // journaled append.
     let newest = rows.last().unwrap().id;
     assert_eq!(
         watermark_for(db.pool(), "events").await.unwrap(),
@@ -236,18 +231,12 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
     };
     let mut dispatcher = Dispatcher::new(&db);
 
-    // Fault injection, local to this fixture's disposable database: the
-    // journal table is renamed away, so every journal attempt fails while
-    // the primary tables stay fully writable.
     sqlx::query("ALTER TABLE rollback_journal RENAME TO rollback_journal_fault")
         .execute(db.pool())
         .await
         .unwrap();
     let log_start = capture.text().len();
 
-    // The primary batch still commits end to end: outcome, event rows,
-    // members projection and checkpoint are exactly as if journaling had
-    // worked.
     let batch = FunnelBatch {
         events: vec![join(MEMBER, T1), join(MEMBER, T2)],
         ..Default::default()
@@ -275,15 +264,12 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
             .unwrap();
     assert_eq!(checkpoint, 1, "the checkpoint is part of the primary write");
 
-    // Require the level, target and message on one line: SQLx DEBUG query
-    // text and an `error=` field are not a gateway WARN diagnostic.
     let logged = capture.text()[log_start..].to_owned();
     assert!(
         logged.lines().any(is_journal_warning),
         "faulted batch must emit the gateway rollback-journal WARN diagnostic, got: {logged}"
     );
 
-    // No partial evidence survived the fault: no journal row, no watermark.
     sqlx::query("ALTER TABLE rollback_journal_fault RENAME TO rollback_journal")
         .execute(db.pool())
         .await
@@ -291,8 +277,6 @@ async fn journal_write_failure_keeps_primary_batch_write_with_diagnostic() {
     assert_eq!(journal_count(&db).await, 0);
     assert_eq!(watermark_for(db.pool(), "events").await.unwrap(), None);
 
-    // The writer is not latched off by the failure: the next batch on the
-    // healed schema journals normally.
     let healed = FunnelBatch {
         events: vec![join(MEMBER, T3)],
         ..Default::default()
@@ -327,7 +311,6 @@ async fn duplicate_replays_journal_nothing() {
     };
     let mut dispatcher = Dispatcher::new(&db);
 
-    // The first batch commits two rows.
     let first = FunnelBatch {
         events: vec![join(MEMBER, T1), join(OTHER_MEMBER, T2)],
         ..Default::default()
@@ -339,8 +322,6 @@ async fn duplicate_replays_journal_nothing() {
     );
     assert_eq!(event_count(&db).await, 2);
 
-    // Replaying the same events in a new dispatch inserts nothing: the same
-    // idempotency keys lose `ON CONFLICT DO NOTHING`.
     let replayed = FunnelBatch {
         events: vec![join(MEMBER, T1), join(OTHER_MEMBER, T2)],
         ..Default::default()
@@ -352,15 +333,12 @@ async fn duplicate_replays_journal_nothing() {
     );
     assert_eq!(event_count(&db).await, 2, "replayed events insert no rows");
 
-    // ... and journals nothing new: the journal still covers exactly the
-    // committed rows.
     assert_eq!(
         journal_count(&db).await,
         event_count(&db).await,
         "journal covers exactly the committed rows; duplicates journal nothing"
     );
 
-    // A duplicate dispatch (same session + sequence) commits nothing at all.
     let journal_before = journal_count(&db).await;
     let duplicate = FunnelBatch {
         events: vec![join(MEMBER, T4)],

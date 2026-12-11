@@ -237,8 +237,6 @@ async fn erase_departed_member_in(
     if !suppressed {
         fence_erased_member(tx, guild, member).await?;
     }
-    // The existing music locks serialize history writes. A rolling migration
-    // may still have the older music tables alone.
     let mut savepoint = tx.begin().await?;
     let result = sqlx::query(DELETE_HISTORY)
         .bind(guild)
@@ -247,7 +245,6 @@ async fn erase_departed_member_in(
         .await
         .map(|_| ());
     skip_missing_table(savepoint, result).await?;
-    // Use a separate savepoint so a missing playlist table preserves history cleanup.
     let mut savepoint = tx.begin().await?;
     let result = sqlx::query(DELETE_PLAYLISTS)
         .bind(guild)
@@ -279,7 +276,6 @@ impl DeparturePurge {
                 .then_some(Self::Fenced));
         }
 
-        // Use the checkpoint's membership table, resolved by its search path.
         sqlx::query("LOCK TABLE members IN ROW EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
@@ -591,7 +587,6 @@ pub fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error>
 }
 
 fn playlist_write_error(error: sqlx::Error) -> sqlx::Error {
-    // PostgreSQL constraint diagnostics can include the bound name.
     match error {
         sqlx::Error::Database(error) => sqlx::Error::Protocol(format!(
             "playlist write failed [{}]",

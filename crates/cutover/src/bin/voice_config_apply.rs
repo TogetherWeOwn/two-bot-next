@@ -14,7 +14,6 @@
 //!
 //! Env: `DISCORD_TOKEN` (or `DISCORD_BOT_TOKEN`), `TWO_DATABASE_URL`.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use twilight_model::id::Id;
@@ -88,8 +87,6 @@ async fn main() {
     if !args.positionals.is_empty() {
         usage_error("unexpected positional argument");
     }
-    // Canonical snowflake first (no sign, no leading zero), so the live-guild
-    // fence and every later read/write see the same id.
     let guild = require_guild(&args, "guild");
     let guild_id: u64 = guild
         .parse()
@@ -109,8 +106,6 @@ async fn main() {
         usage_error("--apply needs --expect-hash <hash> from the reviewed dry run");
     }
 
-    // Trusted inventory first: a partial read refuses rather than validating
-    // against an incomplete guild.
     let rest = rest_client(args.values.get("discord-base").cloned()).await;
     let guild_key = Id::new(guild_id);
     let discord_guild = match rest.guild(guild_key).await {

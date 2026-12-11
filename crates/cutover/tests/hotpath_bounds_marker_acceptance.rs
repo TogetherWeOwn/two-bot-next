@@ -75,8 +75,6 @@ use two_bot_testsupport::TestDatabase;
 
 const OVER_CAP: usize = 30;
 
-// --- shared fixture -------------------------------------------------------
-
 fn bootstrap_url(test: &str) -> Option<String> {
     match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => Some(url),
@@ -97,8 +95,6 @@ async fn fixture(bootstrap: &str) -> TestDatabase {
         .await
         .unwrap()
 }
-
-// --- settings -------------------------------------------------------------
 
 const SGUILD: &str = "100000000000000001";
 const SKEY: &str = "TWO_RAID_JOIN_THRESHOLD";
@@ -152,12 +148,6 @@ async fn guild_snapshot_returns_only_the_target_guild() {
     );
     db.close().await.unwrap();
 }
-
-// --- retention ------------------------------------------------------------
-
-// --- burst ----------------------------------------------------------------
-
-// --- funnel ---------------------------------------------------------------
 
 const FGUILD: u64 = 111;
 const FMEMBER: u64 = 222;

@@ -19,9 +19,6 @@ fn pgpass_probe_redacts_malformed_entry_child() {
             .build()
             .unwrap();
         rt.block_on(async {
-            // Passwordless URL with no URL/env password: the driver consults
-            // the passfile. The parent points PGPASSFILE at a synthetic
-            // malformed fixture, never a real credential or file.
             let error = two_bot_cutover::connect_with_tls(
                 "postgres://fixture-user@agent-testdb/db?sslmode=disable",
                 1,
@@ -30,8 +27,6 @@ fn pgpass_probe_redacts_malformed_entry_child() {
             )
             .await
             .unwrap_err();
-            // Parse succeeded and only the connection failed: the passfile
-            // lookup ran (no URL/env password), so a vacuous pass is excluded.
             assert_eq!(error.to_string(), "database connection failed");
             for shown in [format!("{error}"), format!("{error:?}")] {
                 assert!(!shown.contains("fixture-pgpass-secret"));
@@ -56,7 +51,7 @@ fn pgpass_probe_redacts_malformed_entry_child() {
 #[test]
 fn malformed_passfile_entry_never_reaches_warn_logs() {
     if std::env::var("CUTOVER_PGPASS_PROBE").is_ok() {
-        return; // child run: covered by the probe test above
+        return;
     }
     let dir = std::env::temp_dir().join(format!(
         "two-bot-pgpass-probe-{}-{}",
@@ -214,8 +209,6 @@ fn shared_parser_valid_passfile_child() {
             "postgres://fixture-user@agent-testdb/db?sslmode=disable",
         )
         .unwrap();
-        // `PgConnectOptions` derives `Debug` with the password visible
-        // in-memory; the assertion message itself carries no credential.
         let debug = format!("{options:?}");
         assert!(
             debug.contains("fixture-valid-pass"),

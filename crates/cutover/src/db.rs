@@ -37,7 +37,6 @@ pub async fn connect(
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<TlsPolicy, sqlx::Error> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))
 }
@@ -52,10 +51,7 @@ fn voice_pool_options(pool_max: u32) -> PgPoolOptions {
     pool_options(pool_max)
         .min_connections(1)
         // SQLx 0.9 reaps idle connections even at the minimum, then reconnects.
-        // Disable that churn for voice; retain the normal max-lifetime rotation.
         .idle_timeout(None)
-        // A warm socket may have died during a DB/proxy restart. Keep the
-        // liveness round trip so acquire replaces it before a room transaction.
         .test_before_acquire(true)
 }
 
@@ -105,15 +101,9 @@ async fn connect_with_pool_options(
     }
     two_bot_core::database_url::validate(url)
         .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`).
     database_tls::enforce(url, tls)
         .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-    // Passfile diagnostics stay suppressed during the synchronous parse, but a
-    // well-formed entry still supplies the password (see `database_url`).
     let mut options = database_tls::apply(two_bot_core::database_url::connect_options(url)?, tls);
-    // Statement timeout rides the connection options (server-side setting
-    // per connection), so no per-connection SET is needed.
     options = options.options([("statement_timeout", format!("{}ms", STATEMENT_TIMEOUT_MS))]);
     let pool = pool_options
         .connect_with(options)
@@ -144,8 +134,6 @@ mod pool_options_tests {
         let fixture =
             two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
                 .await?;
-        // Use the real voice profile but retain the fixture's guarded target,
-        // empty password, disabled passfile fallback and 5s statement timeout.
         let pool = voice_pool_options(1)
             .connect_with(fixture.pool().connect_options().as_ref().clone())
             .await;
@@ -169,8 +157,6 @@ mod pool_options_tests {
                 }
             })
             .await?;
-            // Kill only the identified connection inside this fixture's owned
-            // database, waiting for exit before testing the very next acquire.
             let terminated: bool = sqlx::query_scalar(
                 "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
                  WHERE pid = $1 AND datname = current_database()",
@@ -294,11 +280,6 @@ pub async fn record_event(
 ) -> Result<(bool, Option<i64>), sqlx::Error> {
     let key = idempotency_key(e);
     let mut tx = db.pool.begin().await?;
-    // Serialize with concurrent opt-outs (which take SHARE ROW EXCLUSIVE
-    // over these tables): whoever locks first wins, so a write that passes
-    // the gate can never land after the purge. Lock order matches
-    // `opt_out_member`'s sorted order, and ROW EXCLUSIVE never blocks other
-    // writers.
     sqlx::query("LOCK TABLE events, members, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
@@ -313,10 +294,6 @@ pub async fn record_event(
         tx.rollback().await?;
         return Ok((false, None));
     }
-    // A suppressed inviter's attribution never re-enters through a join they
-    // did not perform: strip `inviterId` from `member_join` metadata when the
-    // inviter is suppressed, keeping the joiner's own row (and every other
-    // metadata key) intact.
     let mut metadata = e.metadata.clone();
     if e.event_type == "member_join" {
         if let Some(inviter) = two_bot_core::privacy::inviter_in_metadata(metadata.as_deref()) {
@@ -400,13 +377,11 @@ pub(crate) async fn project_event(
             sqlx::query("UPDATE members SET inactive_flagged_at = NULL WHERE guild_id = $1 AND member_id = $2")
                 .bind(&e.guild_id).bind(member_id).execute(&mut **tx).await?;
         }
-        // Earliest wins: a rejoin re-screens, but conversion counts the first.
         "gate_cleared" => {
             sqlx::query("UPDATE members SET gate_cleared_at = $1::timestamptz WHERE guild_id = $2 AND member_id = $3 AND gate_cleared_at IS NULL")
                 .bind(&e.occurred_at).bind(&e.guild_id).bind(member_id).execute(&mut **tx).await?;
         }
         "first_message" | "third_message" | "first_voice_session" => {
-            // Fill the selected milestone only once, independently of recency.
             sqlx::query(
                 "UPDATE members SET
                     first_message_at = COALESCE(first_message_at,
@@ -431,7 +406,6 @@ pub(crate) async fn project_event(
             .execute(&mut **tx)
             .await?;
         }
-        // The second-message rung exists only in the log and advances recency.
         "second_message" => {
             advance_activity(tx, &e.guild_id, member_id, &e.occurred_at).await?;
         }
@@ -484,8 +458,6 @@ pub async fn touch_activity(
     at: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = db.pool().begin().await?;
-    // Lock order matches `opt_out_member`'s sorted order; ROW EXCLUSIVE
-    // never blocks other writers.
     sqlx::query("LOCK TABLE members, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
@@ -540,9 +512,6 @@ pub async fn record_earliest(
     db: &CutoverDb,
     e: &FunnelWrite,
 ) -> Result<(bool, Option<i64>), sqlx::Error> {
-    // Gate before the insert AND before the pull-back below: for a
-    // suppressed pair or a disabled family even reconfirming an existing row
-    // would refresh per-user state, so the whole call is a no-op.
     if two_bot_core::privacy::ingestion_blocked(
         db.pool(),
         &e.guild_id,
@@ -559,8 +528,6 @@ pub async fn record_earliest(
     }
     let key = idempotency_key(e);
     let mut tx = db.pool.begin().await?;
-    // Rendered as UTC ISO text (legacy 0009 contract): the Rust side
-    // compares and stores ISO-8601 strings throughout.
     let existing: Option<(i64, String)> =
         sqlx::query_as("SELECT id, to_char(occurred_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM events WHERE idempotency_key = $1 FOR UPDATE")
             .bind(&key)
@@ -570,7 +537,6 @@ pub async fn record_earliest(
         tx.commit().await?;
         return Ok((false, None));
     };
-    // ISO-8601 UTC compares lexicographically (legacy string compare).
     if e.occurred_at >= current_at {
         tx.commit().await?;
         return Ok((false, Some(id)));
@@ -584,11 +550,6 @@ pub async fn record_earliest(
     .bind(id)
     .execute(&mut *tx)
     .await?;
-    // The column name comes from a fixed 3-way match over event types, so
-    // each branch is a static string (sqlx 0.9 audits dynamic SQL).
-    // `$4` binds ISO-8601 text and must cast: without it Postgres refuses
-    // `timestamptz > text`, so the pull-back errors instead of moving the
-    // milestone earlier.
     if let Some(member_id) = e.member_id.as_deref() {
         let pull_back = match e.event_type.as_str() {
             "first_message" => Some(
@@ -621,7 +582,6 @@ pub async fn role_rewards(
     db: &CutoverDb,
     guild_id: &str,
 ) -> Result<Vec<crate::LevelRoleReward>, sqlx::Error> {
-    // `level` is INTEGER (INT4) per the legacy DDL; decode as i32.
     let rows: Vec<(i32, String)> = sqlx::query_as(
         "SELECT level, role_id FROM level_role_rewards WHERE guild_id = $1 ORDER BY level ASC",
     )
@@ -796,7 +756,6 @@ mod message_scan_write_tests {
             sqlx::raw_sql(include_str!("../migrations/0001_funnel.sql"))
                 .execute(db.pool())
                 .await?;
-            // The ladder writer consults the opt-out suppression table.
             sqlx::raw_sql(include_str!("../migrations/0433_privacy_opt_out.sql"))
                 .execute(db.pool())
                 .await?;
@@ -806,7 +765,6 @@ mod message_scan_write_tests {
                 "2026-03-02T00:00:00.000Z",
                 "2026-03-03T00:00:00.000Z",
             ];
-            // First pass over a full three-rung ladder writes three events.
             let mut first_written = 0;
             for (i, at) in times.iter().enumerate() {
                 let (is_new, _) = record_earliest(&db, &ladder_write(member, i, at)).await?;
@@ -815,9 +773,6 @@ mod message_scan_write_tests {
                 }
             }
             assert_eq!(first_written, 3);
-            // A pure repeat of the same ladder is a no-op: 0 new events, and
-            // the stored rung times are untouched (record_earliest only moves
-            // earlier, never later).
             let mut second_written = 0;
             for (i, at) in times.iter().enumerate() {
                 let (is_new, _) = record_earliest(&db, &ladder_write(member, i, at)).await?;
@@ -832,8 +787,6 @@ mod message_scan_write_tests {
                     .fetch_one(db.pool())
                     .await?;
             assert_eq!(count.0, 3);
-            // An older re-scan of the same rung pulls the milestone back
-            // without inserting (record_earliest semantics, not record).
             let (is_new, _) = record_earliest(
                 &db,
                 &ladder_write(member, 0, "2026-02-28T00:00:00.000Z"),
@@ -857,7 +810,6 @@ mod message_scan_write_tests {
         }
         .await;
         db.close().await;
-        // Only this generated schema is disposable; preserve all shared data.
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;
@@ -941,7 +893,6 @@ mod reward_tests {
     #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn reward_replacement_preserves_ladder_on_invalid_input(
     ) -> Result<(), Box<dyn std::error::Error>> {
-        // No inherited app URL or credentials; only the disposable test service.
         let host = if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             "127.0.0.1"
         } else {
@@ -1018,7 +969,6 @@ mod reward_tests {
         }
         .await;
         db.close().await;
-        // Only this generated schema is disposable; preserve all shared data.
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&admin)
             .await?;

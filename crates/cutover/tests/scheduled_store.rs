@@ -33,7 +33,6 @@ struct TestDb {
 impl TestDb {
     async fn finish(self) {
         self.pool.close().await;
-        // Only our generated schema, never shared guild rows or public tables.
         QueryBuilder::<Postgres>::new("DROP SCHEMA ")
             .push(&self.schema)
             .push(" CASCADE")
@@ -53,8 +52,8 @@ impl TestDb {
 
 /// Fixed clock: 2026-01-01T00:00:00.000Z, so every timestamp is exact.
 const T0: u64 = 1_767_225_600_000;
-const NOW: u64 = T0 + 600_000; // 00:10, the tick time
-const LEASE: u64 = NOW + 60_000; // claim parks the row here
+const NOW: u64 = T0 + 600_000;
+const LEASE: u64 = NOW + 60_000;
 
 fn validate_test_db_url(url: &str, ci: bool) -> Result<(), &'static str> {
     let options: sqlx::postgres::PgConnectOptions =
@@ -116,7 +115,6 @@ async fn setup() -> Option<TestDb> {
             .as_nanos(),
         SCHEMA_SEQUENCE.fetch_add(1, Ordering::Relaxed)
     );
-    // Identifier is only a constant prefix plus numeric process/time/sequence.
     QueryBuilder::<Postgres>::new("CREATE SCHEMA ")
         .push(&schema)
         .build()
@@ -169,7 +167,6 @@ where
         return;
     };
     let pool = db.pool.clone();
-    // Capture migration/query/assertion panics, then await teardown before failing.
     let result = tokio::spawn(async move {
         migrate(&pool).await;
         scenario(pool).await;
@@ -186,7 +183,6 @@ async fn legacy_queue_upgrade_preserves_rows_and_decodes_store_shape() {
     with_db(|pool| async move {
         let pool = &pool;
         for has_claim_columns in [false, true] {
-            // Replace only this test schema's tables, then roll back each legacy shape.
             let mut tx = pool.begin().await.unwrap();
             sqlx::raw_sql(
                 "DROP TABLE scheduled_messages; DROP TABLE automation_audit_log;",
@@ -258,7 +254,6 @@ async fn legacy_queue_upgrade_preserves_rows_and_decodes_store_shape() {
                 rows[0].claimed_at.as_deref(),
                 has_claim_columns.then_some("2026-01-01T00:00:00.000Z")
             );
-            // 0142 backfills pending work fenced, idle definitions open.
             assert_eq!(
                 rows[0].delivery_uncertain, has_claim_columns,
                 "a pre-upgrade claim backfills fenced"
@@ -316,13 +311,11 @@ async fn put_get_list_round_trip_in_ticker_order() {
         assert!(row.enabled);
         assert!(row.claim_token.is_none());
 
-        // Ticker order: earliest next_run_at first.
         let rows = list_scheduled(pool, guild).await.unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, "early");
         assert_eq!(rows[1].id, "late");
 
-        // Prefix resolution: unique, missing, ambiguous.
         assert_eq!(
             resolve_scheduled_id_store(pool, guild, "ear")
                 .await
@@ -434,7 +427,6 @@ async fn two_due_messages_claim_independently_and_retry_keeps_nonce() {
                 .is_empty()
         );
 
-        // An expired lease after restart still identifies the same occurrence.
         let restarted = claim_due(
             pool,
             guild,
@@ -461,7 +453,6 @@ async fn single_due_row_has_exactly_one_winner_under_contention() {
         let pool = &pool;
         let guild = "sched-claim-race";
 
-        // A guild with no rows claims nothing.
         assert!(
             claim_due(
                 pool,
@@ -477,8 +468,6 @@ async fn single_due_row_has_exactly_one_winner_under_contention() {
             "empty queue returns none"
         );
 
-        // One due row plus a future-dated row that must stay untouched (it is
-        // not due at the tick time, so the race loser must find nothing).
         assert!(put_scheduled(pool, &write(guild, "race", &iso(T0), None))
             .await
             .unwrap());
@@ -488,8 +477,6 @@ async fn single_due_row_has_exactly_one_winner_under_contention() {
                 .unwrap()
         );
 
-        // Two schedulers race for the queue: exactly one wins, and the winner
-        // takes the earliest-due row.
         let now = iso(NOW);
         let lease = iso(LEASE);
         let (first, second) = tokio::join!(
@@ -517,7 +504,6 @@ async fn single_due_row_has_exactly_one_winner_under_contention() {
         assert_eq!(winner.claim_token.as_deref(), Some(token));
         assert_eq!(winner.occurrence_nonce.as_deref(), Some(nonce));
 
-        // The loser (and any latecomer) finds nothing due: no double-fire.
         assert!(
             claim_due(
                 pool,
@@ -544,11 +530,9 @@ async fn claim_happens_once_then_one_shot_disables() {
         let pool = &pool;
         let guild = "sched-claim-once";
 
-        // Due row (next_run_at in the past relative to the tick).
         assert!(put_scheduled(pool, &write(guild, "once", &iso(T0), None))
             .await
             .unwrap());
-        // Future row is never claimed.
         assert!(
             put_scheduled(pool, &write(guild, "future", &iso(NOW + 3_600_000), None))
                 .await
@@ -562,17 +546,13 @@ async fn claim_happens_once_then_one_shot_disables() {
         assert_eq!(claimed[0].id, "once");
         assert_eq!(claimed[0].claim_token.as_deref(), Some("claim-1"));
         assert_eq!(claimed[0].occurrence_nonce.as_deref(), Some("nonce-1"));
-        // The lease parks next_run_at in the future: a restarted scheduler that
-        // missed the claim columns still sees the row as not-due.
         assert_eq!(claimed[0].next_run_at, iso(LEASE));
 
-        // A second scheduler (or a restart) claims nothing: no double post.
         let reclaimed = claim_due(pool, guild, &iso(NOW), "claim-2", &iso(LEASE), "nonce-2")
             .await
             .unwrap();
         assert!(reclaimed.is_empty(), "claimed row must not be re-claimed");
 
-        // Completing the run disables the one-shot and clears the claim.
         let done = complete_run(pool, guild, "once", &iso(NOW), Some("msg-1"), "claim-1")
             .await
             .unwrap()
@@ -582,7 +562,6 @@ async fn claim_happens_once_then_one_shot_disables() {
         assert_eq!(done.last_message_id.as_deref(), Some("msg-1"));
         assert!(done.claim_token.is_none());
 
-        // Disabled rows never come due again.
         let again = claim_due(
             pool,
             guild,
@@ -604,8 +583,6 @@ async fn stale_completion_loses_and_recurring_advances() {
         let pool = &pool;
         let guild = "sched-stale-recur";
 
-        // Stale path: claim, then the definition is replaced (clears the claim),
-        // then the old completion arrives and loses.
         assert!(put_scheduled(pool, &write(guild, "edited", &iso(T0), None))
             .await
             .unwrap());
@@ -635,7 +612,6 @@ async fn stale_completion_loses_and_recurring_advances() {
             "completion with a cleared claim must lose"
         );
 
-        // Recurring path: advance from the run time, not the stale schedule.
         assert!(
             put_scheduled(pool, &write(guild, "hourly", &iso(T0), Some(3600)))
                 .await
@@ -644,7 +620,6 @@ async fn stale_completion_loses_and_recurring_advances() {
         let claimed = claim_due(pool, guild, &iso(NOW), "claim-h", &iso(LEASE), "nonce-h")
             .await
             .unwrap();
-        // "hourly" is due before "edited" (T0+5s); claim only that occurrence.
         assert_eq!(claimed.len(), 1);
         assert_eq!(claimed[0].id, "hourly");
         let done = complete_run(pool, guild, "hourly", &iso(NOW), Some("msg-h"), "claim-h")
@@ -679,7 +654,6 @@ async fn retry_requeues_keeping_nonce() {
             .unwrap();
         assert_eq!(claimed.len(), 1);
 
-        // Retryable failure: re-queue 30 s out, keeping the nonce.
         let retry_at = iso(NOW + 30_000);
         assert!(
             retry_scheduled(pool, guild, "flaky", "claim-f", &retry_at, true)
@@ -691,13 +665,11 @@ async fn retry_requeues_keeping_nonce() {
         assert!(row.claim_token.is_none());
         assert_eq!(row.occurrence_nonce.as_deref(), Some("nonce-f"));
 
-        // Wrong claim token rewrites nothing.
         assert!(
             !retry_scheduled(pool, guild, "flaky", "claim-wrong", &iso(NOW), true)
                 .await
                 .unwrap()
         );
-        // Orphan-cleanup path drops the nonce.
         let claimed = claim_due(
             pool,
             guild,
@@ -734,13 +706,10 @@ async fn schedule_ids_are_guild_scoped() {
         assert!(put_scheduled(pool, &write(a, "shared", &iso(T0), None))
             .await
             .unwrap());
-        // Same id in another guild is refused (legacy guild-scoped upsert).
         assert!(!put_scheduled(pool, &write(b, "shared", &iso(T0), None))
             .await
             .unwrap());
         assert!(get_scheduled(pool, b, "shared").await.unwrap().is_none());
-        // The refused upsert left no row in B, so deleting there removes nothing —
-        // while A's row is untouched.
         assert!(!delete_scheduled(pool, b, "shared").await.unwrap());
         assert!(get_scheduled(pool, a, "shared").await.unwrap().is_some());
         assert!(delete_scheduled(pool, a, "shared").await.unwrap());
@@ -775,9 +744,6 @@ async fn legacy_pending_occurrences_backfill_fenced() {
         let pool = &pool;
         let guild = "sched-fence-backfill";
 
-        // Roll back to the pre-0142 shape, seed legacy pending/idle rows with
-        // raw SQL (the store write requires the fence column), then re-apply
-        // 0142 and prove the backfill plus preserved facts.
         sqlx::raw_sql("ALTER TABLE scheduled_messages DROP COLUMN delivery_uncertain;")
             .execute(pool)
             .await
@@ -832,7 +798,6 @@ async fn legacy_pending_occurrences_backfill_fenced() {
             assert_eq!(row.next_run_at, iso(T0));
         }
 
-        // New definitions after the upgrade stay unfenced.
         assert!(put_scheduled(pool, &write(guild, "after", &iso(T0), None))
             .await
             .unwrap());
@@ -907,8 +872,6 @@ async fn restart_reclaim_preserves_fence_and_nonce() {
         assert!(armed.delivery_uncertain);
         assert_eq!(armed.occurrence_nonce.as_deref(), Some("nonce-1"));
 
-        // A restart after lease expiry reclaims the same occurrence: the fence
-        // and original nonce survive, the fresh nonce is ignored.
         let restarted = claim_due(
             pool,
             guild,
@@ -969,8 +932,6 @@ async fn begin_fences_only_the_matching_live_claim() {
             "an armed occurrence never re-arms"
         );
 
-        // Replacement is a new generation: claim, nonce and fence clear, and
-        // the old claim authorizes no send.
         let mut replaced = write(guild, "begin", &iso(T0 + 5_000), None);
         replaced.created_by = "admin1".to_owned();
         replaced.created_at = iso(T0);
@@ -986,7 +947,6 @@ async fn begin_fences_only_the_matching_live_claim() {
             "a replaced claim authorizes no send"
         );
 
-        // Disabled rows and nonce-less claims never arm.
         assert_eq!(
             claim_due(
                 pool,
@@ -1040,7 +1000,6 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
         let pool = &pool;
         let guild = "sched-fence-reset";
 
-        // Uncertain retain: fence and nonce survive the requeue.
         assert!(put_scheduled(pool, &write(guild, "retain", &iso(T0), None))
             .await
             .unwrap());
@@ -1064,7 +1023,6 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
         assert_eq!(retained.occurrence_nonce.as_deref(), Some("nonce-r"));
         assert!(retained.claim_token.is_none());
 
-        // Proven no-effect reset: fence and nonce clear together.
         assert!(put_scheduled(pool, &write(guild, "reset", &iso(T0), None))
             .await
             .unwrap());
@@ -1087,7 +1045,6 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
         assert!(!cleared.delivery_uncertain);
         assert!(cleared.occurrence_nonce.is_none());
 
-        // Completion clears the fence for one-shots and recurring rows alike.
         assert!(put_scheduled(pool, &write(guild, "done", &iso(T0), None))
             .await
             .unwrap());
@@ -1108,7 +1065,6 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
         assert!(!completed.delivery_uncertain);
         assert!(completed.occurrence_nonce.is_none());
 
-        // Replacement clears the fence for the new generation.
         assert!(put_scheduled(pool, &write(guild, "repl", &iso(T0), None))
             .await
             .unwrap());
@@ -1131,7 +1087,6 @@ async fn reset_clears_fence_only_after_proven_no_effect_or_completion() {
         assert!(next.occurrence_nonce.is_none());
         assert!(next.claim_token.is_none());
 
-        // Preserve on an unfenced row keeps it unfenced with the nonce.
         assert!(put_scheduled(pool, &write(guild, "open", &iso(T0), None))
             .await
             .unwrap());

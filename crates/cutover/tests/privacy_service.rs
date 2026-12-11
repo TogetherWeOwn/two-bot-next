@@ -86,8 +86,6 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
         !inserted,
         "suppressed pair stays dropped after the service call"
     );
-    // `member_join` is repeatable per timestamp, so a fresh join proves the
-    // other member still persists while the opted-out pair drops.
     let mut join = event(GUILD, OTHER_MEMBER, "member_join");
     join.occurred_at = "2026-10-12T01:00:00Z".to_owned();
     let (inserted, _) = record_event(&db, &join).await.unwrap();
@@ -113,9 +111,6 @@ async fn service_opt_out_purges_suppresses_audits_then_reenables() {
     test_db.close().await.unwrap();
 }
 
-// Each identity can identify the opted-out member independently. Exercise
-// rows with several subjects, the same user in another guild, and the audit
-// exception through both purge and writes hitting the database trigger.
 const CAPTURE_FIXTURE: &str = "
     INSERT INTO event_store
         (dedup_key, event_type, guild_id, user_id, actor_id, target_id, inviter_id, event_time)

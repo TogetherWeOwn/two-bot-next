@@ -81,7 +81,6 @@ pub async fn run(
         if messages.is_empty() {
             return Ok(true);
         }
-        // Recheck after the GET and before committing or reading the next page.
         prove_public(pool, rest, scope).await?;
         let next = scope.record_page(pool, cursor, &messages).await?;
         if past_window(next) {

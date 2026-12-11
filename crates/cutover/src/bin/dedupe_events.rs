@@ -9,15 +9,12 @@
 //! Deleting copies in 200-id chunks requires bare `--apply`; the live guild
 //! additionally requires bare `--allow-live-guild` even for a dry run.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashSet;
 use two_bot_cutover::cli::{open_db, require_guild, Args};
 use two_bot_cutover::{collapse_cross_source_duplicates, DedupableEvent, DEFAULT_TOLERANCE_MS};
 
-// Validate raw argv before the shared parser can fold duplicates or turn
-// `--apply=false` into presence. This leaf accepts no valued opt-ins.
 fn validate_options(argv: &[String]) -> Result<(), &'static str> {
     let mut seen = HashSet::new();
     let mut i = 0;
@@ -71,7 +68,6 @@ async fn main() {
     let guild = require_guild(&args, "guild");
     let dry_run = !args.flags.contains("apply");
 
-    // A maintenance tool operates on existing schema, never migrates it.
     let db = open_db(&args, true).await;
     println!(
         "\nEvent de-duplication for guild {guild}{}",

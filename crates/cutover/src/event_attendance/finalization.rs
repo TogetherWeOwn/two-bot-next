@@ -7,7 +7,7 @@ pub const PAGE_SIZE: usize = 32;
 pub const CLOSES_PER_TURN: usize = 8;
 
 // The outer CASE gates both expansions. SQL boolean conditions alone do not
-// guarantee evaluation order. NULL here means unsupported; '{}' is valid.
+// guarantee evaluation order.
 macro_rules! bounded_tags {
     () => {
         "CASE

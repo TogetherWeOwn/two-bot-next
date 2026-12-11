@@ -1,4 +1,3 @@
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::{
@@ -73,8 +72,6 @@ async fn run(args: Args) -> Result<(), String> {
     let bound = since
         .format(&time::format_description::well_known::Rfc3339)
         .map_err(|_| "cannot normalize --since timestamp".to_owned())?;
-    // Read-only by construction: no migrations, and every query runs inside a
-    // READ ONLY snapshot transaction (see rollback_delta).
     let db = open_db(&args, true).await;
     let summary = report(db.pool(), &bound).await.map_err(|e| e.to_string())?;
     println!(
@@ -146,8 +143,6 @@ async fn run_import(args: Args) -> i32 {
             return 2;
         }
     };
-    // Offline validation first: a malformed file, an unknown table or a
-    // row-cap overrun refuses before any write (or any connection).
     let rows = match parse_import(&contents) {
         Ok(rows) => rows,
         Err(error) => {
@@ -155,15 +150,12 @@ async fn run_import(args: Args) -> i32 {
             return 2;
         }
     };
-    // The live-target fence precedes every connection attempt and never
-    // echoes the URL.
     if apply && !allow_live {
         eprintln!(
             "rollback-delta import: Refusing live/unknown target without --allow-live-target; pass it only for an owner-approved rollback"
         );
         return 2;
     }
-    // The row-count plan prints before any mutation, in both modes.
     let mode = if apply { "apply" } else { "dry-run" };
     println!(
         "{}",
@@ -178,8 +170,6 @@ async fn run_import(args: Args) -> i32 {
         eprintln!("rollback-delta import: TWO_DATABASE_URL is required.");
         return 2;
     }
-    // Shape-check the target URL before connecting (never echoed). The
-    // opt-in above already passed, so this only rejects malformed URLs.
     if let Err(error) = guarded_target(&url, true) {
         eprintln!("rollback-delta import: {error}");
         return 2;
@@ -281,8 +271,6 @@ mod tests {
 
     #[tokio::test]
     async fn over_cap_file_refuses_before_parsing() {
-        // One byte past the cap, otherwise shaped to sail through every
-        // later check, so only the size enforcement can refuse it.
         let line = "{\"table\":\"events\",\"row\":{\"id\":1}}\n";
         let repeats = two_bot_cutover::INTAKE_CAP_BYTES / line.len() + 1;
         let contents = line.repeat(repeats);

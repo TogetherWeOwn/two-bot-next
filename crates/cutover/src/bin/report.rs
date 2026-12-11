@@ -58,7 +58,6 @@
 //!   duration only; null when none), `measured` (sessions in the mean) and
 //!   `excludedUnknownStarts` (`startKnown:false` ends left out).
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use twilight_model::id::marker::GuildMarker;
@@ -182,7 +181,6 @@ async fn voice_reconcile(args: Args) -> i32 {
             usage_error(&format!("unknown argument --{flag}"));
         }
     }
-    // window_days validates the positionals (subcommand plus optional days).
     let seeded = args.has("seed");
     let (days, since) = window_days(&args);
     let gap_ms = max_gap_ms(&args);
@@ -239,8 +237,6 @@ async fn bounded_roster(guild: &str, proxy: Option<String>) -> (Vec<RosterMember
             std::process::exit(2);
         }
     };
-    // Loopback mock: ungoverned transport, zero writes. Production: the
-    // shared durable send admission, same as every REST-calling operator tool.
     let rest = match proxy {
         Some(base) => RestClient::with_proxy("report-roster-read".to_owned(), Some(base)),
         None => {
@@ -303,12 +299,8 @@ async fn leave_gap(args: Args) -> i32 {
             usage_error(&format!("unknown argument --{flag}"));
         }
     }
-    // window_days validates the positionals (subcommand plus optional days).
     let seeded = args.has("seed");
     let (days, since) = window_days(&args);
-    // The log floor comes from the flag, not a guess: without it every gap
-    // reads as log-miss with the floor-unknown note rather than a fabricated
-    // pre-coverage label.
     let floor: Option<String> = match args.values.get("floor") {
         None => None,
         Some(raw) => match parse_iso_millis(raw) {
@@ -353,8 +345,6 @@ async fn leave_gap(args: Args) -> i32 {
             eprintln!("report: query failed; check authorized database/schema (no migrations are applied)");
             std::process::exit(1);
         });
-    // Close before the network: the DB feeds are in hand, and a stalled
-    // roster must not hold pool connections.
     db.close().await;
     let (roster, discord_requests) = bounded_roster(&guild, proxy).await;
     let result = classify_leave_gaps(&feeds.joins, &feeds.leaves, &roster, floor.as_deref());
@@ -398,8 +388,6 @@ async fn bounded_live_voice(guild: &str, proxy: Option<String>) -> (Vec<u64>, u6
             std::process::exit(2);
         }
     };
-    // Loopback mock: ungoverned transport, zero writes. Production: the
-    // shared durable send admission, same as every REST-calling operator tool.
     let rest = match proxy {
         Some(base) => RestClient::with_proxy("report-channels-read".to_owned(), Some(base)),
         None => {
@@ -497,8 +485,6 @@ async fn voice_ghosts(args: Args) -> i32 {
         );
         std::process::exit(1);
     });
-    // Close before the network: the tracked rows are in hand, and a stalled
-    // channel read must not hold pool connections.
     db.close().await;
     let (live, discord_requests) = bounded_live_voice(&guild, proxy).await;
     let counts = count_ghosts(&tracked, &live);
@@ -529,7 +515,6 @@ async fn main() {
         println!("{USAGE}");
         return;
     }
-    // Owned first: the arms move `args`, so the subcommand must not borrow it.
     let subcommand = args.positionals.first().cloned().unwrap_or_default();
     let code = match subcommand.as_str() {
         "voice-reconcile" => voice_reconcile(args).await,

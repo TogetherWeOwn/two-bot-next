@@ -3,8 +3,6 @@ use std::path::Path;
 use std::process::{Command, Output};
 use two_bot_cutover::LIVE_GUILD_ID;
 
-// `dedupe-events` validates raw argv with its own leaf validator and is covered
-// by `dedupe_events_cli.rs`; it never reaches the shared parser.
 const BINS: [&str; 6] = [
     env!("CARGO_BIN_EXE_levels-import-mee6"),
     env!("CARGO_BIN_EXE_levels-role-rewards"),
@@ -17,7 +15,6 @@ const MISSING_INPUT: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/tests/fixtures/safety-flags-absent/export.json"
 );
-// Closed test-container port, empty password, no inherited credentials or DB URL.
 const TEST_ONLY_DB: &str = "postgres://agent_test:@agent-testdb:1/two_bot_test_safety_flags";
 
 fn run(bin: &str, args: &[&str]) -> Output {

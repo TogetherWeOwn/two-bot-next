@@ -86,7 +86,6 @@ fn over_cap_audit_open_is_refused_fail_closed() {
         err.contains("repair evidence"),
         "refusal must carry repair-evidence wording, got: {err:?}"
     );
-    // Refusal must release the lock so repaired evidence can resume.
     std::fs::write(&path, "").unwrap();
     let audit = FileAudit::open(&path, G).unwrap();
     assert!(audit.done.is_empty());

@@ -75,7 +75,6 @@ async fn schema_gapped_deletion_defers_ledger_without_rolling_back_run() {
         return;
     };
     let pool = db.pool();
-    // One expired presence row (time-window stage) for the gapped guild.
     sqlx::query(
         "INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count, bot_floor)
          VALUES ($1, to_char(now() - interval '31 days', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 10, NULL)",
@@ -93,9 +92,6 @@ async fn schema_gapped_deletion_defers_ledger_without_rolling_back_run() {
     let request_id = request_user_deletion(pool, DEFER_GUILD, DEFER_MEMBER)
         .await
         .unwrap();
-    // `owner_id` trips the identity-column tripwire while the table stays
-    // outside the erasure plan, so `schema_gaps` is nonempty for this run.
-    // Distinct probe table from the #962 acceptance suite on purpose.
     sqlx::query(
         "CREATE TABLE retention_deferral_acceptance_probe (guild_id TEXT NOT NULL, owner_id TEXT NOT NULL)",
     )
@@ -117,9 +113,6 @@ async fn schema_gapped_deletion_defers_ledger_without_rolling_back_run() {
         "dry run must not promise a completion while gapped, got {dry:?}"
     );
 
-    // Pre-fix this returns Err (the schema refusal aborts the run and rolls
-    // the presence delete back); post-fix it commits the time window and
-    // defers only the gapped request.
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(
         live.presence_raw_deleted, 1,
@@ -167,8 +160,6 @@ async fn dry_run_counts_exclude_staged_deletes_without_double_count() {
         return;
     };
     let pool = db.pool();
-    // presence_probe: one expired (time-window stage) and one fresh (guild
-    // stage) row for the queued guild.
     sqlx::query(
         "INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count, bot_floor)
          VALUES
@@ -179,8 +170,6 @@ async fn dry_run_counts_exclude_staged_deletes_without_double_count() {
     .execute(pool)
     .await
     .unwrap();
-    // Member footprint for the deletion user: the user-deletion stage takes
-    // these rows, so the guild stage must not count them again.
     sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, $2)")
         .bind(COUNT_GUILD)
         .bind(COUNT_MEMBER)
@@ -206,9 +195,6 @@ async fn dry_run_counts_exclude_staged_deletes_without_double_count() {
 
     let dry = run_retention(pool, RetentionMode::DryRun).await.unwrap();
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
-    // Execute ground truth: 1 expired presence row in the time-window
-    // stage, the eligible deletion completes, and only the fresh presence
-    // row is left for the guild stage.
     assert_eq!(
         (
             live.presence_raw_deleted,
@@ -273,8 +259,6 @@ async fn guild_purge_refused_while_containment_guard_unresolved() {
     .execute(pool)
     .await
     .unwrap();
-    // Active containment incident for the departed guild: a replay fence the
-    // purge must not wipe, or a retry could release the block.
     sqlx::query(
         "INSERT INTO containment_events
            (audit_entry_id, guild_id, executor_id, action, target_id, weight, occurred_at, state, reason, created_at)
@@ -299,7 +283,6 @@ async fn guild_purge_refused_while_containment_guard_unresolved() {
         handle_guild_delete(pool, GUARD_GUILD, None).await.unwrap(),
         "a real removal enqueues a purge"
     );
-    // Backdate the queue row so the deferred-age signal has a known floor.
     sqlx::query(
         "UPDATE retention_guild_purge_queue SET enqueued_at = clock_timestamp() - interval '2 hours' WHERE guild_id = $1",
     )
@@ -308,8 +291,6 @@ async fn guild_purge_refused_while_containment_guard_unresolved() {
     .await
     .unwrap();
 
-    // The dry run must preview exactly what the live run will do: no rows,
-    // no failure, one guard deferral with the queue age attached.
     let dry: RetentionReport = run_retention(pool, RetentionMode::DryRun).await.unwrap();
     assert_eq!(
         dry.guild_rows_purged, 0,
@@ -328,8 +309,6 @@ async fn guild_purge_refused_while_containment_guard_unresolved() {
         "the dry run must report the queue age, got {dry:?}"
     );
 
-    // Pre-fix the purge deletes with no guard probe; post-fix it refuses
-    // with rows untouched and the guild queued.
     let live: RetentionReport = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(
         live.guild_rows_purged, 0,
@@ -367,8 +346,6 @@ async fn guild_purge_refused_while_containment_guard_unresolved() {
         assert_eq!(rows, 1, "the guarded guild's {table} must survive the refused purge");
     }
 
-    // Settle the incident through its own path (never by deleting the fence
-    // row); the next run must purge the guild.
     sqlx::query(
         "UPDATE containment_incidents SET state = 'contained' WHERE id = 'deferral-acceptance-inc'",
     )

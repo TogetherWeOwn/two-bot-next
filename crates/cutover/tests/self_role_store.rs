@@ -77,7 +77,6 @@ static SCHEMA_SEQ: AtomicU64 = AtomicU64::new(0);
 fn schema_name_at(pid: u32, timestamp: Duration) -> String {
     let nonce = timestamp.as_nanos();
     let sequence = SCHEMA_SEQ.fetch_add(1, Ordering::Relaxed);
-    // At most 61 bytes: prefix 11 + PID 8 + separators 2 + nanos 24 + sequence 16.
     // Keep the sequence inside PostgreSQL's 63-byte identifier limit.
     format!("self_roles_{pid:x}_{nonce:x}_{sequence:016x}")
 }
@@ -98,12 +97,8 @@ where
         .max_connections(1)
         .connect_with(options.clone())
         .await?;
-    // Generated identifier contains lowercase ASCII/digits/underscores only.
-    // Each scenario owns its namespace; cleanup uses that exact same identifier.
     let timestamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)?;
     let schema = schema_name_at(std::process::id(), timestamp);
-    // Audited: bounded identifier is a fixed prefix plus hex PID, time and sequence.
-    // https://docs.rs/sqlx/0.9.0/sqlx/struct.AssertSqlSafe.html
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;
@@ -207,7 +202,6 @@ async fn receipt_retirement_preserves_provenance(pool: &PgPool) -> TestResult {
                     .await?
                     .unwrap();
                 assert!(store.complete_role_exchange(&completed, receipt).await?);
-                // Even a completed receipt cannot be erased by aggregate callers.
                 assert!(
                     store
                         .checkpoint_exchange(&original, &AuditEffects::default(), true, Some(false))
@@ -222,7 +216,7 @@ async fn receipt_retirement_preserves_provenance(pool: &PgPool) -> TestResult {
                     .retire_role_receipts(&original, Some(&lane))
                     .await?
                     .unwrap();
-                assert!(evidence.exchange_pending); // same-role pending ticket survives
+                assert!(evidence.exchange_pending);
                 assert_eq!(incorporation_authority_state(pool, &id).await?, authority);
                 let unresolved = if adding {
                     &evidence.effects.unresolved_added_role_ids
@@ -321,8 +315,6 @@ async fn receipt_retirement_preserves_provenance(pool: &PgPool) -> TestResult {
                         Err(StoreError::PendingExchange)
                     ));
                 } else {
-                    // A later legacy journal must not borrow an already-retired
-                    // same-role ticket's identity, even when the IDs overlap.
                     let mut legacy_effects = evidence.effects.clone();
                     if adding {
                         legacy_effects.unresolved_added_role_ids.push("101".into());
@@ -357,8 +349,6 @@ async fn receipt_retirement_preserves_provenance(pool: &PgPool) -> TestResult {
             }
         }
     }
-    // A typed terminal owner refreshes its inherited snapshot after retirement,
-    // without resurrecting the old event or publishing a different target.
     let clock = Arc::new(AtomicI64::new(TEST_NOW_MS));
     let store = SelfRoleStore::with_test_clock(pool.clone(), 300, clock.clone())?;
     let id = "retirement-terminal";
@@ -451,7 +441,6 @@ async fn exchange_receipts_survive_generation_transfer(pool: &PgPool) -> TestRes
             Err(StoreError::InvalidAudit)
         ));
     }
-    // Even repeated same-role/direction work has distinct provenance.
     let first = store
         .journal_role_exchange(&original, Some(&lane), &intent)
         .await?
@@ -515,7 +504,6 @@ async fn exchange_receipts_survive_generation_transfer(pool: &PgPool) -> TestRes
             .await?
     );
     let before = exchange_owner_state(pool, &audit.event_id).await?;
-    // A received 500 is durable response provenance, NOT a no-effect verdict.
     assert!(
         store
             .complete_role_exchange(&second, ExchangeReceipt::Response { status: 500 })
@@ -544,7 +532,6 @@ async fn exchange_receipts_survive_generation_transfer(pool: &PgPool) -> TestRes
     .fetch_one(pool)
     .await?;
     assert_eq!(pending, 1);
-    // An aggregate checkpoint cannot erase a different ticket's unknown send.
     assert!(
         store
             .checkpoint_exchange(&recovered, &AuditEffects::default(), false, Some(false))
@@ -568,7 +555,7 @@ async fn exchange_receipts_survive_generation_transfer(pool: &PgPool) -> TestRes
             .bind(&audit.event_id)
             .fetch_one(pool)
             .await?;
-    assert!(pending); // Receipt alone never retires aggregate work.
+    assert!(pending);
 
     let new_lane = acquired(
         store
@@ -834,8 +821,6 @@ async fn exchange_journal_and_checkpoint_lock_waits(pool: &PgPool) -> TestResult
             result = &mut checkpoint => panic!("checkpoint did not wait: {result:?}"),
             _ = tokio::time::sleep(Duration::from_millis(30)) => {}
         }
-        // Model a journal that commits after the checkpoint has started waiting.
-        // Only this owned fixture transaction may write the test ticket directly.
         sqlx::query("INSERT INTO self_role_exchanges(event_id,origin_generation,role_id,adding,compensating) VALUES ($1,$2,'101',true,FALSE)")
             .bind(id).bind(claim.generation).execute(&mut *holder).await?;
         sqlx::query("UPDATE self_role_audit SET exchange_pending=TRUE WHERE event_id=$1")
@@ -938,8 +923,6 @@ async fn terminal_discovery_and_claim_race(pool: &PgPool) -> TestResult {
         )
         .await?;
     }
-    // Scope, terminal outcome/code, dirty evidence, completion and due eligibility
-    // are separate predicates. A discovery hint carries none of their authority.
     for (id, change) in [
         (0, "outcome='processing'"),
         (1, "outcome='switched'"),
@@ -951,7 +934,6 @@ async fn terminal_discovery_and_claim_race(pool: &PgPool) -> TestResult {
         (7, "source='reaction'"),
         (8, "repair_complete=TRUE"),
     ] {
-        // Audited: fixed fixture fragments, no external identifiers or SQL.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "UPDATE self_role_audit SET {change} WHERE event_id='terminal-discovery-{id:02}'"
         )))
@@ -1008,7 +990,6 @@ async fn terminal_discovery_and_claim_race(pool: &PgPool) -> TestResult {
             .await?
     );
     assert!(store.owns_superseded_claim(&replacement).await?);
-    // Malformed persisted arrays refuse acquisition without rotating ownership.
     let malformed = &candidates[1];
     sqlx::query("UPDATE self_role_audit SET desired_role_ids='{}' WHERE event_id=$1")
         .bind(&malformed.event_id)
@@ -1131,7 +1112,6 @@ async fn terminal_repair_fences_and_completion(pool: &PgPool) -> TestResult {
                 store.finish_superseded_repair(&claim, &maintenance).await,
                 Err(StoreError::PendingExchange)
             ));
-            // Even journaling a new repair cannot discard the inherited unknown.
             assert!(
                 store
                     .journal_superseded_repair(&claim, &maintenance, &AuditEffects::default())
@@ -1177,8 +1157,6 @@ async fn terminal_repair_fences_and_completion(pool: &PgPool) -> TestResult {
                 .superseded_audits("test-guild", &name, "test-message", PanelMode::Button, 32)
                 .await?
                 .is_empty());
-            // Accepted late evidence invalidates a prior completion receipt, but
-            // only a fresh acquisition can authorize any additional repair.
             assert!(
                 store
                     .record_superseded_repair(&claim, &journal, true)
@@ -1378,8 +1356,6 @@ async fn pending_intent_initialization(pool: &PgPool) -> TestResult {
     pending.pre_mutation_role_ids.clear();
     let original = store.claim_pending_audit(&pending).await?.unwrap();
     assert!(!original.intent_initialized);
-    // Admission can crash before any member fetch. Recovery must not treat
-    // placeholder [] as a committed empty target.
     clock.store(TEST_NOW_MS + 300, Ordering::SeqCst);
     let mut expired = original.clone();
     assert!(!store.initialize_intent(&mut expired, &[], &[]).await?);
@@ -1387,7 +1363,6 @@ async fn pending_intent_initialization(pool: &PgPool) -> TestResult {
     assert!(recovered.recovered);
     assert!(!recovered.intent_initialized);
     assert!(!store.initialize_intent(&mut expired, &[], &[]).await?);
-    // Empty is a real initialized intent, not a signal to replan on retry.
     assert!(store.initialize_intent(&mut recovered, &[], &[]).await?);
     assert!(recovered.intent_initialized);
     assert!(
@@ -1452,7 +1427,7 @@ async fn compensation_phase_recovery(pool: &PgPool) -> TestResult {
     )
     .fetch_one(pool)
     .await?;
-    assert!(compensating); // neither recovery nor an applying checkpoint resets rollback
+    assert!(compensating);
     Ok(())
 }
 
@@ -1485,7 +1460,7 @@ async fn recovery_discovery_scope_limits_and_claim_race(pool: &PgPool) -> TestRe
         .recoverable_audits(&a.guild_id, &a.panel_id, &a.source_id, a.source, 32)
         .await?
         .is_empty());
-    clock.store(TEST_NOW_MS + 300, Ordering::SeqCst); // equality is expired
+    clock.store(TEST_NOW_MS + 300, Ordering::SeqCst);
     let hints = store
         .recoverable_audits(&a.guild_id, &a.panel_id, &a.source_id, a.source, 32)
         .await?;
@@ -1507,7 +1482,6 @@ async fn recovery_discovery_scope_limits_and_claim_race(pool: &PgPool) -> TestRe
         .recoverable_audits(&a.guild_id, &a.panel_id, &a.source_id, a.source, 1)
         .await?;
     assert_eq!(one.len(), 1);
-    // Two sweepers seeing the same hint still have exactly one fenced owner.
     let (first, second) = tokio::join!(store.claim_audit(&a), store.claim_audit(&a));
     let (first, second) = (first?, second?);
     assert_eq!(
@@ -1554,7 +1528,6 @@ async fn recovery_discovery_scope_limits_and_claim_race(pool: &PgPool) -> TestRe
 async fn exercise(pool: &PgPool) -> TestResult {
     let migration = include_str!("../migrations/0200_self_roles.sql");
     sqlx::raw_sql(migration).execute(pool).await?;
-    // Migration replay is harmless and does not lose state.
     sqlx::raw_sql(migration).execute(pool).await?;
     let (audit_columns,): (i64,) = sqlx::query_as(
         "SELECT count(*) FROM information_schema.columns WHERE table_schema=current_schema() AND table_name='self_role_audit'",
@@ -1612,7 +1585,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
         Err(StoreError::InvalidLease)
     ));
     let audit = row("event-one", "0001");
-    // Distinct connections concurrently arbitrate the same event id.
     let (a, b) = tokio::join!(store.claim_audit(&audit), store.claim_audit(&audit));
     let (a, b) = (a?, b?);
     assert_eq!(usize::from(a.is_some()) + usize::from(b.is_some()), 1);
@@ -1624,7 +1596,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     assert!(store.renew_claim(&original).await?);
     clock.store(TEST_NOW_MS + 300, Ordering::SeqCst);
     assert!(store.claim_audit(&audit).await?.is_none());
-    // Strict expiry boundary: expired claims cannot renew or authorize work.
     clock.store(TEST_NOW_MS + 500, Ordering::SeqCst);
     assert!(!store.owns_claim(&original).await?);
     assert!(!store.renew_claim(&original).await?);
@@ -1675,7 +1646,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
         store.claim_panel(&key, Some(("event-new", "0003"))).await?,
         PanelClaimResult::Busy
     ));
-    // A busy contender is not allowed to reject the current worker's audit.
     assert!(store.owns_claim(&old_event).await?);
     clock.store(TEST_NOW_MS + 200, Ordering::SeqCst);
     assert!(store.renew_panel_claim(&first).await?);
@@ -1686,7 +1656,7 @@ async fn exercise(pool: &PgPool) -> TestResult {
     let mut second = acquired(store.claim_panel(&key, Some(("event-new", "0003"))).await?);
     assert_eq!(second.generation, 2);
     assert_eq!(second.target.option_key.as_deref(), Some("go"));
-    assert!(second.target.committed); // uncommitted incoming intent never overwrites go
+    assert!(second.target.committed);
     assert!(!store.release_panel_claim(&first).await?);
     assert!(
         !store
@@ -1709,7 +1679,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
         PanelClaimResult::Superseded(_)
     ));
 
-    // A stale event must roll back the panel target publication as well.
     assert!(matches!(
         store
             .finish_audit_and_set_panel_option(&old, &old_event, &mut second, Some("chess"))
@@ -1720,7 +1689,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
         "SELECT latest_option_key FROM self_role_panel_claims WHERE guild_id='test-guild' AND member_id='test-member' AND panel_id='games'",
     ).fetch_one(pool).await?;
     assert_eq!(target.as_deref(), Some("go"));
-    // Recover the current event first; publishing requires its exact fence.
     let newer_recovered = store
         .claim_audit(&newer)
         .await?
@@ -1741,7 +1709,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     );
     assert_eq!(second.target.option_key.as_deref(), Some("chess"));
     assert!(store.release_panel_claim(&second).await?);
-    // A maintenance claim retains chronology and the last committed target.
     let mut repair = acquired(store.claim_panel(&key, None).await?);
     assert_eq!(repair.target.latest_event_order.as_deref(), Some("0003"));
     assert_eq!(repair.target.option_key.as_deref(), Some("chess"));
@@ -1751,8 +1718,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     let empty = acquired(store.claim_panel(&key, None).await?);
     assert!(empty.target.committed && empty.target.option_key.is_none());
 
-    // Independent panels do not contend; same lane has one winner even when
-    // the incoming event ids differ.
     let other = PanelKey {
         panel_id: "other".to_owned(),
         ..key.clone()
@@ -1844,7 +1809,6 @@ async fn early_processing_supersession(pool: &PgPool) -> TestResult {
             unresolved_added_role_ids: vec!["role-a".into()],
             unresolved_removed_role_ids: vec!["role-b".into()],
         };
-        // Insert AFTER the winner so bulk supersession cannot hide this gap.
         let event = store.claim_audit(&audit).await?.unwrap();
         assert!(
             store
@@ -1864,7 +1828,7 @@ async fn early_processing_supersession(pool: &PgPool) -> TestResult {
                     .claim_panel(&supplied_key, Some((&winner, "0002")))
                     .await?,
             );
-            assert!(store.release_panel_claim(&lane).await?); // a real later lane, but wrong audit scope
+            assert!(store.release_panel_claim(&lane).await?);
         }
         if case == "expired" || case == "rotated" {
             clock.store(TEST_NOW_MS + 300, Ordering::SeqCst);
@@ -1921,7 +1885,7 @@ async fn early_processing_supersession(pool: &PgPool) -> TestResult {
                     true
                 )
             );
-            assert!(!store.supersede_processing_audit(&event, &key).await?); // no replay/reopening
+            assert!(!store.supersede_processing_audit(&event, &key).await?);
             assert!(!store.owns_claim(&event).await?);
             assert!(store
                 .recoverable_audits(
@@ -1987,7 +1951,7 @@ async fn early_processing_supersession_waits(pool: &PgPool) -> TestResult {
             sqlx::query("UPDATE self_role_panel_claims SET latest_event_order='0001' WHERE guild_id=$1 AND member_id=$2 AND panel_id=$3")
                 .bind(&key.guild_id).bind(&key.member_id).bind(&key.panel_id).execute(&mut *blocker).await?;
         } else {
-            clock.store(TEST_NOW_MS + 300, Ordering::SeqCst); // equality is expired AFTER the lock wait
+            clock.store(TEST_NOW_MS + 300, Ordering::SeqCst);
         }
         blocker.commit().await?;
         assert!(!operation.await?);
@@ -2023,7 +1987,7 @@ async fn pending_exchange_and_live_settlement(pool: &PgPool) -> TestResult {
             .checkpoint_exchange(&event, &effects, false, Some(true))
             .await?
     );
-    assert!(store.update_audit_effects(&event, &effects).await?); // cannot clear pending
+    assert!(store.update_audit_effects(&event, &effects).await?);
     assert!(matches!(
         store.finish_owned_audit(&audit, &event).await,
         Err(StoreError::PendingExchange)
@@ -2055,7 +2019,6 @@ async fn pending_exchange_and_live_settlement(pool: &PgPool) -> TestResult {
             .record_superseded_exchange(&event, &effects, Some(false))
             .await?
     );
-    // A recovery checkpoint with no pending argument preserves the unknown work.
     assert!(
         store
             .checkpoint_execution(&recovered, &effects, true)
@@ -2069,8 +2032,6 @@ async fn pending_exchange_and_live_settlement(pool: &PgPool) -> TestResult {
     .await?;
     assert!(pending && phase);
 
-    // A live panel is insufficient if the event expired while waiting. Both
-    // atomic target settlement and nonexclusive runtime settlement refuse it.
     clock.store(TEST_NOW_MS, Ordering::SeqCst);
     let mut expired = row("expired-settlement", "0001");
     expired.panel_id = "expired-settlement".into();
@@ -2130,7 +2091,6 @@ async fn stored_effects(pool: &PgPool, event_id: &str) -> TestResult<AuditEffect
 }
 
 fn assert_effects(actual: &AuditEffects, expected: &AuditEffects) {
-    // Historical unions are sets; do not depend on their serialized ordering.
     for (actual, expected) in [
         (&actual.added_role_ids, &expected.added_role_ids),
         (&actual.removed_role_ids, &expected.removed_role_ids),
@@ -2194,7 +2154,7 @@ async fn exercise_effect_recovery(pool: &PgPool) -> TestResult {
         .await?
         .expect("recover effects claim");
     assert!(recovered.recovered);
-    assert_eq!(recovered.effects, checkpoint); // all eight arrays survive recovery
+    assert_eq!(recovered.effects, checkpoint);
     assert!(
         !store
             .update_audit_effects(&original, &AuditEffects::default())
@@ -2231,7 +2191,6 @@ async fn exercise_effect_recovery(pool: &PgPool) -> TestResult {
         ..next
     };
     assert_effects(&stored_effects(pool, &audit.event_id).await?, &cumulative);
-    // A fresh empty final snapshot clears observed/ambiguous effects, not history.
     store.finish_audit(&audit, &recovered).await?;
     let final_effects = AuditEffects {
         added_role_ids: vec![],
@@ -2265,13 +2224,11 @@ async fn exercise_superseded_evidence(pool: &PgPool) -> TestResult {
             )
             .await?,
     );
-    // Attempt history recorded before supersession survives.
     let pre = AuditEffects {
         attempted_added_role_ids: vec!["role-a".to_owned()],
         ..Default::default()
     };
     assert!(store.update_audit_effects(&old_event, &pre).await?);
-    // An event-generation transfer rejects the former worker's evidence.
     clock.store(TEST_NOW_MS + 500, Ordering::SeqCst);
     let current = store
         .claim_audit(&old)
@@ -2284,7 +2241,6 @@ async fn exercise_superseded_evidence(pool: &PgPool) -> TestResult {
             .update_audit_effects(&old_event, &AuditEffects::default())
             .await?
     );
-    // A newer lane admission supersedes the transferred generation.
     store.claim_audit(&newer).await?.expect("newer event");
     let mut second = acquired(
         store
@@ -2301,9 +2257,6 @@ async fn exercise_superseded_evidence(pool: &PgPool) -> TestResult {
     assert_eq!(code.as_deref(), Some("superseded_by_later_event"));
     assert_eq!(token.as_deref(), Some(current.token.expose().as_str()));
     assert_eq!(generation, current.generation);
-    // Late result/compensation evidence records under the still-current
-    // token/generation; the rejection stays terminal and authorizes neither
-    // settlement nor panel-target publication.
     let late = AuditEffects {
         added_role_ids: vec!["role-a".to_owned()],
         compensated_added_role_ids: vec!["role-b".to_owned()],
@@ -2408,7 +2361,6 @@ async fn exercise_generated_event_order(pool: &PgPool) -> TestResult {
     assert_eq!(outcome, "rejected");
     assert_eq!(code.as_deref(), Some("superseded_by_later_event"));
     assert_eq!(order, older_order);
-    // Recovering the winner does not change its event order either.
     let recovered = store.claim_audit(&newer).await?.expect("recover winner");
     assert!(!store.owns_claim(&newer_event).await?);
     assert!(store.owns_claim(&recovered).await?);
@@ -2429,10 +2381,6 @@ enum WaitKind {
 }
 
 async fn wait_past_expiry(conn: &mut PgConnection, expires: OffsetDateTime) -> TestResult {
-    // Derive the wait from the database clock, including on a held pool connection.
-    // The timeout bounds failures without trusting the controller's wall clock.
-    // It must cover the full DB-clock lease plus scheduling slack: pg_sleep waits
-    // out the remainder of the lease before returning.
     tokio::time::timeout(
         Duration::from_millis(DB_CLOCK_LEASE_MS + 5_000),
         sqlx::query(
@@ -2463,9 +2411,6 @@ async fn exercise_db_clock_wait(
     operation: WaitOperation,
     kind: WaitKind,
 ) -> TestResult {
-    // A 1s lease made the liveness precondition below flake whenever loaded-CI
-    // setup roundtrips (claim, option set, expiry fetch, pool drain) consumed
-    // the lease first; see TOG-12129.
     let store = SelfRoleStore::with_lease(pool.clone(), DB_CLOCK_LEASE_MS)?;
     let suffix = format!("{kind:?}-{operation:?}");
     let mut audit = row(&format!("clock-{suffix}"), &format!("clock-order-{suffix}"));
@@ -2552,7 +2497,6 @@ async fn exercise_db_clock_wait(
             }
         }
     });
-    // Poll, rather than merely constructing a future, while admission is blocked.
     assert!(
         tokio::time::timeout(Duration::from_millis(100), pending.as_mut())
             .await
@@ -2567,7 +2511,7 @@ async fn exercise_db_clock_wait(
     if let Some(tx) = lock.take() {
         tx.rollback().await?;
     }
-    drop(connections); // releases all five slots in the pool-exhaustion case
+    drop(connections);
     let changed = tokio::time::timeout(Duration::from_secs(3), pending.as_mut()).await??;
     assert!(!changed, "expired {kind:?}/{operation:?} must be refused");
     drop(pending);
@@ -2587,7 +2531,6 @@ async fn exercise_db_clock_wait(
 }
 
 async fn exercise_atomic_finish_wait(pool: &PgPool) -> TestResult {
-    // Same loaded-CI flake guard as exercise_db_clock_wait; see TOG-12129.
     let store = SelfRoleStore::with_lease(pool.clone(), DB_CLOCK_LEASE_MS)?;
     let mut audit = row("atomic-clock-event", "atomic-clock-order");
     audit.panel_id = "atomic-clock-panel".to_owned();
@@ -2640,8 +2583,6 @@ async fn exercise_atomic_finish_wait(pool: &PgPool) -> TestResult {
             .await
             .is_err()
     );
-    // The panel row is free initially. Its expiry must be checked AFTER the
-    // event-row wait, not before updating the audit under its lock.
     wait_past_expiry(&mut lock, expiry).await?;
     lock.rollback().await?;
     assert!(!tokio::time::timeout(Duration::from_secs(3), pending.as_mut()).await??);
@@ -2722,7 +2663,6 @@ async fn exercise_settlement_row_guards(pool: &PgPool) -> TestResult {
         adding: true,
         compensating: false,
     };
-    // Expire a stale pending ticket, then refuse notes and bumps on it.
     let expired_claim = store
         .claim_audit(&row("settled-guards-expired", "settled-guards-expired"))
         .await?
@@ -2754,7 +2694,6 @@ async fn exercise_settlement_row_guards(pool: &PgPool) -> TestResult {
             .await?,
         "settled pending rows never take timeout notes"
     );
-    // A second supersede of the same row refuses.
     let supersede_claim = store
         .claim_audit(&row("settled-guards-supersede", "settled-guards-supersede"))
         .await?
@@ -2779,7 +2718,6 @@ async fn exercise_settlement_row_guards(pool: &PgPool) -> TestResult {
         !store.supersede_role_exchange(&first, &third).await?,
         "an already-settled row must not re-supersede"
     );
-    // Retiring a superseded ambiguous completion keeps its decision.
     let retire_claim = store
         .claim_audit(&row("settled-guards-retire", "settled-guards-retire"))
         .await?
@@ -2934,7 +2872,6 @@ async fn exercise_settlement_legacy_fallback(pool: &PgPool) -> TestResult {
         .journal_role_exchange(&claim, None, &intent)
         .await?
         .expect("journal must succeed");
-    // The ambiguous receipt lands through the legacy statement.
     assert!(
         store
             .complete_role_exchange(&ticket, ExchangeReceipt::Response { status: 500 })
@@ -2949,7 +2886,6 @@ async fn exercise_settlement_legacy_fallback(pool: &PgPool) -> TestResult {
     .await?;
     assert_eq!(disposition, "response");
     assert_eq!(status, Some(500));
-    // Settlement writes degrade to "wrote nothing".
     assert!(
         !store.note_wire_retry(&ticket).await?,
         "retry bump must degrade ahead of the migration"
@@ -2993,7 +2929,6 @@ async fn exercise_settlement_legacy_fallback(pool: &PgPool) -> TestResult {
         vec![pending_id],
         "unfiltered pending fallback must keep listing the pending ticket"
     );
-    // Retirement keeps working through the legacy statement.
     store
         .retire_role_receipts(&claim, None)
         .await?

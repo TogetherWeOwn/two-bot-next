@@ -302,8 +302,6 @@ async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complet
     .execute(pool)
     .await
     .unwrap();
-    // The target guild's request sorts after a full batch. Its completion will
-    // create a second cutoff in the target guild in the next retention tick.
     sqlx::query(
         "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id)
          SELECT 'req-a' || n, $1, $2 FROM generate_series(1, 25) AS n",
@@ -370,7 +368,6 @@ async fn prove(removal: Removal) {
     let b_before = state(pool, B).await;
     assert_eq!((b_before.0.len(), b_before.1), (4, false));
 
-    // A write that committed first is deleted; B stays byte-identical.
     let delayed = interaction(pool).await;
     remove(pool, removal, A).await;
     let rows = music_history::recent(pool, GUILD).await.unwrap();
@@ -379,12 +376,10 @@ async fn prove(removal: Removal) {
     assert_eq!(state(pool, A).await, (vec![], true), "{removal:?}");
     assert_eq!(state(pool, B).await, b_before, "{removal:?} touched B");
 
-    // A delayed write whose interaction predates the removal is fenced.
     assert_eq!(
         write_music(pool, A, delayed).await,
         Err(WriteRefusal::Fenced)
     );
-    // A later interaction before an authoritative rejoin fails, even after it.
     let before_rejoin = interaction(pool).await;
     let not_member = Err(WriteRefusal::NotMember);
     assert_eq!(write_music(pool, A, before_rejoin).await, not_member);
@@ -393,13 +388,10 @@ async fn prove(removal: Removal) {
     assert!(!play(pool, A, early, interaction(pool).await).await);
     assert!(state(pool, A).await.0.is_empty());
 
-    // Leave → rejoin → new interaction writes again.
     write_music(pool, A, interaction(pool).await).await.unwrap();
     assert_eq!(state(pool, A).await.0.len(), 4);
     assert_eq!(state(pool, B).await, b_before);
 
-    // Hold the music locks while the removal and a pre-removal write queue on
-    // them: whichever commits first, A ends with no music rows.
     let mut gate = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE music_favorites IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *gate)
@@ -592,7 +584,6 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
     let saved_b = state(pool, B).await;
     assert_eq!((saved_a.0.len(), saved_b.0.len()), (4, 4));
 
-    // Reject the final cursor write after the deletes and membership projection.
     sqlx::query(
         "ALTER TABLE gateway_sessions ADD CONSTRAINT fixture_hold_checkpoint CHECK (seq = 0)",
     )

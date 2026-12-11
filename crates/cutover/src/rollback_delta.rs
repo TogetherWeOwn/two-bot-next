@@ -69,27 +69,17 @@ pub struct TableSpec {
 /// here, and on any entry here that appears in neither list (outside the two
 /// documented feed tables).
 pub const TABLE_SPECS: &[TableSpec] = &[
-    // Admin API token registry (0456/0457): issuance plus the revocation and
-    // last-use lifecycle writes; expires_at is a future deadline, not a
-    // write time, so it stays out of the measure.
     TableSpec { table: "admin_api_tokens", measure: TableMeasure::Columns(&["issued_at", "revoked_at", "last_used_at"]) },
     TableSpec { table: "announcements_audit_log", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec { table: "assistant_monthly_builds", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "audit_kill_switch", measure: TableMeasure::Columns(&["engaged_at"]) },
     TableSpec { table: "automation_audit_log", measure: TableMeasure::Columns(&["created_at"]) },
-    // Pending-publication marker (0468): requested_at is stamped once at the
-    // first failed publication and the row is deleted on the next confirmed
-    // one, so it is the row's only write time.
     TableSpec { table: "automation_command_registry_resync", measure: TableMeasure::Columns(&["requested_at"]) },
     TableSpec { table: "automation_commands", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Flag flips (matched/mutation_started/counted/released) happen inside the
-    // claim's lifetime, so a delta claim shows up via claimed_at/completed_at.
     TableSpec { table: "automod_delivery_claims", measure: TableMeasure::Columns(&["claimed_at", "completed_at"]) },
     TableSpec { table: "automod_processed_messages", measure: TableMeasure::Columns(&["processed_at"]) },
     TableSpec { table: "automod_violations", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "backfill_cursors", measure: TableMeasure::Columns(&["updated_at"]) },
-    // History rows may be inserted long after their Discord send time during
-    // catch-up; sent_at is source time, not the row's write time.
     TableSpec {
         table: "backfill_history_messages",
         measure: TableMeasure::Unmeasurable("sent_at records message time, not when catch-up inserted the row", DISPOSITION_MANUAL_RECONCILE_REQUIRED),
@@ -98,8 +88,6 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "backfill_metadata_daily_counts", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "community_facts", measure: TableMeasure::Columns(&["recorded_at"]) },
     TableSpec { table: "community_scorecard_alerts", measure: TableMeasure::Columns(&["created_at"]) },
-    // Retry reservation (TOG-11145): next_attempt_at is a BIGINT epoch-ms
-    // backoff deadline, not a write time, and has no timestamptz cast.
     TableSpec {
         table: "community_scorecard_attempts",
         measure: TableMeasure::Unmeasurable("no timestamp column; next_attempt_at is an epoch-ms retry deadline, and a completed week is visible via community_scorecard_runs.generated_at", DISPOSITION_ACCEPT_WITH_REASON),
@@ -108,31 +96,13 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "community_stream_heartbeats", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "containment_events", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec { table: "containment_incidents", measure: TableMeasure::Columns(&["started_at"]) },
-    // Same shape as guild_counters: one read-time per count, no updated_at.
     TableSpec { table: "counter_snapshots", measure: TableMeasure::Columns(&["human_member_count_at", "online_count_at"]) },
     TableSpec { table: "event_attendance_windows", measure: TableMeasure::Columns(&["changed_at"]) },
-    // Event instance windows (0472): durable lifecycle, order and revocation
-    // evidence for accepted Discord event observations. Confirmed lifecycle
-    // writes stamp observed_at/revoked_at; status-only omissions stamp omitted_at
-    // without masking delayed terminal evidence. All three are canonical UTC
-    // text, cast like scheduled_events_claim.epoch; their maximum covers each
-    // write. The fences carry no member column.
     TableSpec { table: "event_instance_windows", measure: TableMeasure::Columns(&["observed_at", "omitted_at", "revoked_at"]) },
     TableSpec { table: "event_rsvps", measure: TableMeasure::Columns(&["responded_at"]) },
-    // Append-only event-store capture (0427 voice + 0428 presence + 0429 thread
-    // lifecycle + 0430 message/reaction + 0431 stage/interaction/audit + 0432
-    // member deltas + 0439 invite/scheduled-event): `event_time` is the gateway event time and `received_at`
-    // the capture time (same shape as events.recorded_at), both written once
-    // per row; the maximum across both is the row's last write.
     TableSpec { table: "event_store", measure: TableMeasure::Columns(&["event_time", "received_at"]) },
     TableSpec { table: "events", measure: TableMeasure::Columns(&["recorded_at"]) },
-    // Event voice idempotency rows (0455): the claim stamps created_at once;
-    // bind/clear/orphan transitions rewrite updated_at without touching
-    // created_at, so the maximum across both is the row's last write.
     TableSpec { table: "event_voice_channels", measure: TableMeasure::Columns(&["created_at", "updated_at"]) },
-    // Event voice presence spans (0455): the join stamps joined_at once; the
-    // leave rewrites left_at from NULL without touching joined_at, so the
-    // maximum across both is the row's last write (same shape as tickets).
     TableSpec { table: "event_voice_presence", measure: TableMeasure::Columns(&["joined_at", "left_at"]) },
     TableSpec { table: "event_voice_sessions", measure: TableMeasure::Columns(&["changed_at"]) },
     TableSpec { table: "feed_deliveries", measure: TableMeasure::Columns(&["first_seen_at"]) },
@@ -144,15 +114,9 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         measure: TableMeasure::Unmeasurable("transient restart-recovery queue with no timestamp column (occurred_at_ms is a gateway event time); rows hold no durable member state", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec { table: "gateway_sessions", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Timed-entry giveaways (0460/0461): every definition mutation stamps
-    // updated_at (create, claim, release, status, draw, announce), so its
-    // maximum is the row's last write. Entries and draws are insert-only;
-    // their insert stamps are the last write.
     TableSpec { table: "giveaways", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "giveaway_entries", measure: TableMeasure::Columns(&["entered_at"]) },
     TableSpec { table: "giveaway_draws", measure: TableMeasure::Columns(&["drawn_at"]) },
-    // Collector read-times ride the same row write, so their maximum is the
-    // row's last write.
     TableSpec { table: "guild_analytics_settings", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_counters", measure: TableMeasure::Columns(&["human_member_count_at", "online_count_at"]) },
     TableSpec { table: "guild_settings", measure: TableMeasure::Columns(&["updated_at"]) },
@@ -162,17 +126,11 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         measure: TableMeasure::Unmeasurable("monotonic revision counter with no timestamp column; changes are visible via guild_settings.updated_at", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec { table: "internal_action_log", measure: TableMeasure::Columns(&["created_at"]) },
-    // One row per clock domain, rewritten on every burn; observed_at is the
-    // DB instant that advanced the mark, so its maximum is the row's last write.
     TableSpec { table: "internal_clock_high_water", measure: TableMeasure::Columns(&["observed_at"]) },
     TableSpec { table: "internal_discord_events", measure: TableMeasure::Columns(&["claimed_at"]) },
-    // Re-mapped keys rewrite updated_at without touching created_at, so the
-    // maximum across both is the row's last write (same shape as tickets).
     TableSpec { table: "internal_event_keys", measure: TableMeasure::Columns(&["created_at", "updated_at"]) },
     TableSpec { table: "internal_idempotency", measure: TableMeasure::Columns(&["created_at"]) },
     TableSpec { table: "internal_nonces", measure: TableMeasure::Columns(&["burned_at"]) },
-    // Retirements rewrite disabled_at without touching created_at, so the
-    // maximum across both is the row's last write (same shape as tickets).
     TableSpec { table: "invite_campaigns", measure: TableMeasure::Columns(&["created_at", "disabled_at"]) },
     TableSpec { table: "invite_snapshots", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "join_risk_flags", measure: TableMeasure::Columns(&["created_at"]) },
@@ -201,11 +159,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "member_levels", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_ranks", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_voice_seeding_stats", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Newer awards advance updated_at and reset the decay watermark.
-    // Late Spark credits are visible through the Spark event recorded_at
-    // and seeding counters. Decay writes its own occurred_at in xp_awards.
     TableSpec { table: "member_season_xp", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Pure projection: any milestone/activity write must move the maximum.
     TableSpec {
         table: "members",
         measure: TableMeasure::Columns(&[
@@ -240,26 +194,14 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "rank_snapshots", measure: TableMeasure::Columns(&["snapshot_at"]) },
     TableSpec { table: "rollback_journal", measure: TableMeasure::Columns(&["recorded_at"]) },
     TableSpec { table: "rollback_watermarks", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Retention deletion ledger (0438): request creation stamps requested_at,
-    // completion rewrites completed_at without touching requested_at, so the
-    // maximum across both is the row's last write (same shape as tickets).
     TableSpec {
         table: "retention_deletion_requests",
         measure: TableMeasure::Columns(&["requested_at", "completed_at"]),
     },
-    // Retention guild-purge queue (0438): insert-once per guild, stamped on
-    // enqueue; a purge deletes the row, so only enqueues are measurable.
     TableSpec { table: "retention_guild_purge_queue", measure: TableMeasure::Columns(&["enqueued_at"]) },
     TableSpec { table: "scheduled_events", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "guild_event_tools", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Epoch-claim guard for the scheduled-event mirror (0450/0451): every
-    // winning fetch rewrites epoch inside the swap transaction, so its
-    // maximum is the row's last write.
     TableSpec { table: "scheduled_events_claim", measure: TableMeasure::Columns(&["epoch"]) },
-    // Delete tombstones for the scheduled-event mirror (0452/0453): every
-    // delete writes deleted_at and every re-delete refreshes it forward, so
-    // its maximum is the row's last write (purges and cap trims only remove
-    // rows, like any other deletion).
     TableSpec { table: "scheduled_events_tombstone", measure: TableMeasure::Columns(&["deleted_at"]) },
     TableSpec { table: "scheduled_messages", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "self_role_audit", measure: TableMeasure::Columns(&["created_at"]) },
@@ -267,8 +209,6 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         table: "self_role_exchange_baselines",
         measure: TableMeasure::Unmeasurable("no timestamp column; baseline rows are pinned/retired in place by the legacy-journal path without touching self_role_exchanges (see pin_legacy_exchange, retire_exchange_evidence); accepted with a per-event baseline dump comparison as alternate evidence", DISPOSITION_ACCEPT_WITH_REASON),
     },
-    // Ticket creation, settlement and retirement each rewrite a different
-    // column without touching the others, so the maximum is the row's last write.
     TableSpec {
         table: "self_role_exchanges",
         measure: TableMeasure::Columns(&["created_at", "completed_at", "retired_at"]),
@@ -287,14 +227,8 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "music_playlists", measure: TableMeasure::Unmeasurable("private playlist names are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "music_playlist_items", measure: TableMeasure::Unmeasurable("private playlist tracks are excluded from logical archives", DISPOSITION_MANUAL_RECONCILE_REQUIRED) },
     TableSpec { table: "sticky_messages", measure: TableMeasure::Columns(&["updated_at"]) },
-    // Claim/start/stamp/takeover transitions rewrite claimed_at,
-    // send_started_at and delivered_at without touching the others, so the
-    // maximum across all three is the row's last write (same shape as
-    // tickets). Migrations 0440/0443.
     TableSpec { table: "stream_live_claims", measure: TableMeasure::Columns(&["claimed_at", "send_started_at", "delivered_at"]) },
     TableSpec { table: "ticket_transcripts", measure: TableMeasure::Columns(&["created_at"]) },
-    // Status/close transitions rewrite these columns without touching
-    // created_at, so the maximum across all three is the row's last write.
     TableSpec {
         table: "tickets",
         measure: TableMeasure::Columns(&["created_at", "closing_started_at", "closed_at"]),
@@ -307,34 +241,19 @@ pub const TABLE_SPECS: &[TableSpec] = &[
         table: "voice_heat_hours",
         measure: TableMeasure::Unmeasurable("timestamps record observations, not writes; derived calibration is excluded from backups and discarded on restore", DISPOSITION_ACCEPT_WITH_REASON),
     },
-    // V3 block list (0416): one row per blocked member, stamped on insert; an
-    // unblock deletes the row, so only additions are measurable.
     TableSpec { table: "voice_room_blocks", measure: TableMeasure::Columns(&["created_at"]) },
-    // V3 approved Connect grants (0418): one row per approved member, stamped
-    // on intent; a revocation or refused grant deletes the row, so only
-    // approvals are measurable.
     TableSpec { table: "voice_join_grants", measure: TableMeasure::Columns(&["created_at"]) },
-    // Insert-once creation snapshot plus V2 ownership handoffs, whose
-    // timestamp lives in `owner_touched_at` (migration 0412), V3 `/name`
-    // custom-name changes, stamped in `name_touched_at` (migration 0414), and V3
-    // privacy writes, stamped in `privacy_touched_at` (migration 0416).
     TableSpec {
         table: "voice_rooms",
         measure: TableMeasure::Columns(&["created_at", "owner_touched_at", "name_touched_at", "privacy_touched_at"]),
     },
-    // Capture both accepted creates and post-baseline bindings/rollbacks of
-    // reservations created before the baseline (migration 0422).
     TableSpec { table: "voice_create_reservations", measure: TableMeasure::Columns(&["created_at", "settled_at"]) },
     TableSpec {
         table: "voice_create_reservation_deletions",
         measure: TableMeasure::Unmeasurable("settled reservation erasure operation persists no rows", DISPOSITION_ACCEPT_WITH_REASON),
     },
     TableSpec { table: "voice_owner_grants", measure: TableMeasure::Columns(&["touched_at"]) },
-    // Same insert-once shape as voice_rooms (PgRoomStore::add_companion never
-    // overwrites the creation snapshot).
     TableSpec { table: "voice_text_companions", measure: TableMeasure::Columns(&["created_at"]) },
-    // V11b configuration tables (0229): replaced wholesale by
-    // PgVoiceConfigStore::apply, so none carries a write timestamp.
     TableSpec {
         table: "voice_channel_templates",
         measure: TableMeasure::Unmeasurable("no timestamp column; configuration is replaced wholesale (see PgVoiceConfigStore::apply)", DISPOSITION_ACCEPT_WITH_REASON),
@@ -385,8 +304,6 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     },
     TableSpec { table: "voice_seeding_daily", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "voice_spark_events", measure: TableMeasure::Columns(&["recorded_at"]) },
-    // Append-only vote-kick audit rows (migration 0417); `occurred_at` is the
-    // event time, written once per row.
     TableSpec { table: "voice_vote_kick_audit", measure: TableMeasure::Columns(&["occurred_at"]) },
     TableSpec {
         table: "web_contract_meta",
@@ -539,7 +456,6 @@ pub struct DeltaReport {
 }
 
 async fn table_exists(tx: &mut Transaction<'_, Postgres>, table: &str) -> Result<bool, DeltaError> {
-    // Resolve through the same search_path as the COUNT, without reading rows.
     Ok(sqlx::query_scalar("SELECT to_regclass($1) IS NOT NULL")
         .bind(table)
         .fetch_one(&mut **tx)
@@ -569,8 +485,6 @@ async fn count_table(
         return Ok(missing_table(spec.table));
     }
     let predicate = recency_predicate(spec)?;
-    // Table and column names are static constants validated by `quote`;
-    // only the timestamp bound is bound.
     let sql = format!("SELECT COUNT(*) FROM {table} WHERE {predicate}");
     let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
         .bind(since)
@@ -610,7 +524,6 @@ async fn report_at(
         })?;
     let mut tables = Vec::with_capacity(TABLE_SPECS.len());
     for spec in TABLE_SPECS {
-        // Pre-heat targets lack this migrator-only table; probe only the catalog.
         if spec.table == "voice_heat_hours" && !table_exists(&mut tx, spec.table).await? {
             tables.push(missing_table(spec.table));
             continue;
@@ -697,10 +610,6 @@ pub async fn export_delta(
             exported += 1;
         }
     }
-    // Parent join: the roles of every exported post round-trip with the post
-    // and its signups, so the `(lfg_id, role_key)` FK never aborts the import
-    // on a missing parent. Roles carry no timestamp, hence no recency
-    // predicate: membership in this set is by exported post id.
     if !exported_post_ids.is_empty() {
         let exists: bool = sqlx::query_scalar("SELECT to_regclass('lfg_roles') IS NOT NULL")
             .fetch_one(&mut *tx)

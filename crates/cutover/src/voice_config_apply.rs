@@ -305,13 +305,11 @@ mod tests {
         };
         let current_with =
             |role: Option<u64>| decode_configuration(&document_with(role)).expect("decodes");
-        // The role exists in the inventory, so only the change guard refuses.
         assert!(matches!(
             plan_apply(&empty_config(), &document_with(Some(GUILD)), &inventory()),
             ApplyPlan::Refuse { message }
                 if message.contains("settings.command_role_id") && message.contains("not enforced")
         ));
-        // The stored role re-imports unchanged, and clearing it is always allowed.
         let mut kept: serde_json::Value =
             serde_json::from_slice(&document_with(Some(GUILD))).unwrap();
         kept["settings"]["creation_enabled"] = serde_json::json!(false);
@@ -374,8 +372,6 @@ mod tests {
 
     #[test]
     fn non_canonical_live_guild_spellings_are_not_snowflakes() {
-        // The binary takes --guild through `cli::require_guild`, whose
-        // canonical check refuses these before the live-guild fence compares.
         for spelling in [
             "0326474832151838730",
             "+326474832151838730",

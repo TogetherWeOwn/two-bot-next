@@ -250,9 +250,6 @@ impl FileAudit {
         file.try_lock()
             .map_err(|_| "audit lock unavailable; inspect concurrent run")?;
         let mut file = file;
-        // Fail closed: returning here drops `file`, which releases the lock.
-        // The refusal keeps the existing repair-evidence style and names the
-        // role and the cap.
         let text = crate::cli::read_text_capped(&mut file, MAX_AUDIT_BYTES)
             .map_err(|_| "cannot read audit file")?
             .ok_or("audit file exceeds 8 MiB; repair evidence before resuming")?;
@@ -261,7 +258,6 @@ impl FileAudit {
         }
         let mut done = HashSet::new();
         for line in text.lines().filter(|l| !l.trim().is_empty()) {
-            // Fail closed on damaged evidence; never hide a successful kick.
             let r: RemovalRecord = serde_json::from_str(line)
                 .map_err(|_| "invalid audit record; repair evidence before resuming")?;
             r.validate()?;
@@ -275,8 +271,6 @@ impl FileAudit {
                 done.insert(r.member_id);
             }
         }
-        // Resolve relative paths and symlink aliases to the actual parent.
-        // Establish the pathname as well as file data before any executor exists.
         let resolved = path
             .canonicalize()
             .map_err(|_| "cannot resolve audit file")?;
@@ -319,8 +313,6 @@ impl FileAudit {
         record.validate()?;
         let mut bytes = serde_json::to_vec(record).map_err(|_| "cannot encode audit record")?;
         bytes.push(b'\n');
-        // Hard backstop for `ensure_capacity`: never grow the file past what
-        // `open` will replay.
         if self.len + bytes.len() > MAX_AUDIT_BYTES {
             return Err("audit file would exceed 8 MiB; stopped before next target".into());
         }
@@ -373,8 +365,6 @@ async fn target_state(
     let bot_member = get(format!("/guilds/{guild}/members/{bot_id}"))
         .await?
         .ok_or("bot membership missing")?;
-    // Target membership is the final network read: no metadata exchange or
-    // pacing may intervene between these role facts and the guarded DELETE.
     let Some(member) = get(format!("/guilds/{guild}/members/{id}")).await? else {
         return Ok(TargetState::Missing);
     };
@@ -400,7 +390,6 @@ async fn target_state(
     let mut protected_roles = protected.clone();
     let mut known = HashSet::new();
     let (mut target_top, mut bot_top, mut bot_perms) = (0, 0, 0_u64);
-    // Shared staff permissions, plus Manage Messages and Manage Guild Expressions.
     let dangerous = DANGEROUS_PERMISSIONS | (1 << 13) | (1 << 29);
     for role in roles {
         let rid = required(role, "id")?;
@@ -513,8 +502,6 @@ pub async fn remove_accounts(
                     (RemovalOutcome::Protected, None, attempt.attempts)
                 }
                 Err((_, attempt)) => {
-                    // Keep the new protection, but an earlier unavailable DELETE
-                    // can still apply. Do not report that refusal as a clean run.
                     stop = true;
                     (RemovalOutcome::Failed, None, attempt.attempts)
                 }

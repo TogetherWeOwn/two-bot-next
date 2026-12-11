@@ -58,7 +58,6 @@ fn is_loggy(name: &str) -> bool {
     if has_compound_log_suffix(&lower) {
         return true;
     }
-    // `^\d+-[a-z]`: starts with digits, dash, then a lowercase letter.
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -443,28 +442,24 @@ mod tests {
             "c1",
             vec![
                 post("1", "alice", "2026-03-01T00:00:00.000Z"),
-                // No author id.
                 ScannedMessage {
                     id: "2".to_owned(),
                     at: "2026-03-02T00:00:00.000Z".to_owned(),
                     author_id: None,
                     author_is_bot: false,
                 },
-                // Empty message id.
                 ScannedMessage {
                     id: String::new(),
                     at: "2026-03-03T00:00:00.000Z".to_owned(),
                     author_id: Some("alice".to_owned()),
                     author_is_bot: false,
                 },
-                // Unparseable timestamp.
                 ScannedMessage {
                     id: "4".to_owned(),
                     at: "not-a-timestamp".to_owned(),
                     author_id: Some("alice".to_owned()),
                     author_is_bot: false,
                 },
-                // A bot row is skipped, not malformed.
                 ScannedMessage {
                     id: "5".to_owned(),
                     at: "2026-03-05T00:00:00.000Z".to_owned(),

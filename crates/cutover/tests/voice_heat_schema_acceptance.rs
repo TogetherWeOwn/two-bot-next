@@ -79,8 +79,6 @@ async fn voice_heat_hours_constraints_bind_observation_to_samples(pool: &Pool<Po
                 let error = error.as_database_error().expect("CHECK violation");
                 assert_eq!(error.code().as_deref(), Some("23514"));
                 let actual = error.constraint();
-                // Negative samples violate both checks; do not depend on which
-                // constraint PostgreSQL reports first.
                 assert!(
                     actual == Some(expected)
                         || (samples < 0 && actual == Some("voice_heat_observation_valid")),

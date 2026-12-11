@@ -263,8 +263,6 @@ impl ApplyOutcome {
 #[must_use]
 pub fn row_key_hint(row: &serde_json::Value) -> String {
     let str_field = |name: &str| row.get(name).and_then(serde_json::Value::as_str);
-    // `id` is TEXT on most tables but a JSON number on BIGSERIAL ones
-    // (`xp_awards`, `level_import_runs`): accept both so the hint names the row.
     if let Some(field) = row.get("id") {
         if let Some(id) = field.as_str() {
             return format!("id={id}");
@@ -296,7 +294,6 @@ pub fn row_key_hint(row: &serde_json::Value) -> String {
     }
     let flat = serde_json::to_string(row).unwrap_or_default();
     let flat: String = flat.chars().filter(|c| !c.is_whitespace()).collect();
-    // Char-boundary safe: byte `truncate` would panic on a multibyte split.
     flat.chars().take(80).collect()
 }
 
@@ -337,7 +334,6 @@ pub async fn primary_key_columns<'e>(
     .bind(table)
     .fetch_all(executor)
     .await?;
-    // Defense in depth: only static-quoted names ever reach SQL.
     for col in &cols {
         quote(col)?;
     }
@@ -376,11 +372,8 @@ pub fn divergence_check_sql(
     let owned = destination_owned_columns(table);
     let mut strip = String::new();
     for col in &owned {
-        // Static column names from `DESTINATION_OWNED_COLUMNS`; the `-`
-        // operator takes a text key, never an identifier, so no quoting.
         strip.push_str(&format!(" - '{col}'"));
     }
-    // Without owned columns keep the historical SQL verbatim.
     if owned.is_empty() {
         if pk_columns.is_empty() {
             return Ok(format!(
@@ -457,7 +450,6 @@ pub fn insert_sql(table: &str, pk_columns: &[String]) -> Result<String, ImportAp
         strip.push_str(&format!(" - '{col}'"));
     }
     let stored = format!("(to_jsonb({table_q}.*){strip})");
-    // `_r` is the incoming record; `to_jsonb(_r)` renders its row value.
     let incoming = format!("(to_jsonb(_r){strip})");
     Ok(format!(
         "INSERT INTO {table_q} SELECT _r.* FROM jsonb_populate_record(NULL::{table_q}, $1) AS _r \
@@ -535,8 +527,6 @@ pub async fn apply_import(
     pool: &PgPool,
     rows: &[ImportRow],
 ) -> Result<ApplyOutcome, ImportApplyError> {
-    // ImportRow is public: validate the whole batch before even opening the
-    // transaction, including a bad row after an otherwise valid prefix.
     if rows.iter().any(|row| {
         row.table == "scheduled_events_tombstone"
             && !is_canonical_tombstone_timestamp(row.row.get("deleted_at"))
@@ -545,19 +535,12 @@ pub async fn apply_import(
     }
     let ordered = ordered_rows(rows);
     let mut tx = pool.begin().await?;
-    // The exporter pins UTC (`legacy_verify::read_only_transaction`); pin it
-    // here too so `to_jsonb` renders timestamptz identically and an identical
-    // re-run is not misclassified on non-UTC targets.
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
     sqlx::query("SET LOCAL DateStyle TO 'ISO, YMD'")
         .execute(&mut *tx)
         .await?;
-    // Serial writers behind this import read `events_id_seq`; hold the table
-    // while its rows land so the post-insert reconciliation sees a stable
-    // maximum. Only when the file carries events rows and the target has the
-    // table (partially migrated targets may not).
     if rows.iter().any(|row| row.table == "events") {
         let events_exists: bool = sqlx::query_scalar("SELECT to_regclass('events') IS NOT NULL")
             .fetch_one(&mut *tx)
@@ -576,9 +559,6 @@ pub async fn apply_import(
     let mut divergence_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut insert_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     for row in &ordered {
-        // The primary key is looked up before the first insert for each
-        // table (one catalog query per table, cached): keyless tables need
-        // the conditional insert, and the divergence check needs the same key.
         if !divergence_sql_cache.contains_key(row.table.as_str()) {
             let pk_cols = primary_key_columns(&mut *tx, row.table.as_str()).await?;
             let divergence_sql = divergence_check_sql(row.table.as_str(), &pk_cols)?;
@@ -586,7 +566,6 @@ pub async fn apply_import(
             divergence_sql_cache.insert(row.table.clone(), divergence_sql);
             insert_sql_cache.insert(row.table.clone(), row_insert_sql);
         }
-        // Table names are validated statics; only the row document is bound.
         let sql = insert_sql_cache
             .get(row.table.as_str())
             .expect("just cached")
@@ -629,10 +608,6 @@ pub async fn apply_import(
         } else {
             skipped += 1;
             entry.skipped += 1;
-            // Containment classifies the skip: an identical row present means
-            // an idempotent re-run; no identical match means the conflicting
-            // row differs and the update was dropped. Keyed by primary key
-            // so N skips cost N index lookups, not N sequential scans.
             let identical_sql = divergence_sql_cache
                 .get(row.table.as_str())
                 .expect("just cached");
@@ -710,26 +685,21 @@ mod tests {
 
     #[test]
     fn malformed_lines_name_the_physical_line() {
-        // Not JSON on line 2.
         let err =
             parse_import(&format!("{}\n{{broken\n", line("member_levels", "{}"))).unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 2 });
         assert!(err.to_string().contains("malformed import file"));
         assert!(err.to_string().contains("line 2"));
 
-        // Missing row object.
         let err = parse_import("{\"table\":\"member_levels\"}\n").unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
 
-        // Non-object row.
         let err = parse_import(&format!("{}\n", line("member_levels", "42"))).unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
 
-        // Top-level array.
         let err = parse_import("[1,2]\n").unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
 
-        // Non-string table.
         let err = parse_import("{\"table\":42,\"row\":{}}\n").unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
     }
@@ -746,8 +716,6 @@ mod tests {
         assert!(err.to_string().contains("unknown table"));
         assert!(err.to_string().contains("no_such_table"));
 
-        // Classified but never exported (unmeasurable) is outside the
-        // exporter's vocabulary too.
         let err = parse_import(&format!("{}\n", line("rank_ladder", "{}"))).unwrap_err();
         assert_eq!(
             err,
@@ -766,7 +734,6 @@ mod tests {
 
     #[test]
     fn ordered_rows_replays_parents_before_children_stably() {
-        // Child listed before its parents: the parent rows still apply first.
         let rows = parse_import(&format!(
             "{}\n{}\n{}\n{}\n",
             line("ticket_transcripts", "{}"),
@@ -783,7 +750,6 @@ mod tests {
             tables,
             vec!["members", "tickets", "tickets", "ticket_transcripts"]
         );
-        // Same-table file order is preserved (stable sort).
         let ordered = ordered_rows(&rows);
         assert_eq!(
             ordered[1].row,

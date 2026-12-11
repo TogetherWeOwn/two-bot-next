@@ -95,7 +95,6 @@ pub fn build_seed_ghost_data() -> (Vec<VoiceRoom>, Vec<Snowflake>) {
         created_at: "2026-09-20T12:00:00.000Z".to_owned(),
     };
     let tracked = vec![room(101), room(102), room(103)];
-    // 101 and 102 still exist; 103 was deleted by hand; 201 was never tracked.
     let live = vec![101, 102, 201];
     (tracked, live)
 }

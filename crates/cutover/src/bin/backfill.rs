@@ -8,7 +8,6 @@
 //! `backfill --dry-run` reports and writes nothing. Env: `DISCORD_TOKEN` (or
 //! `DISCORD_BOT_TOKEN`), `DISCORD_GUILD_ID`, `TWO_DATABASE_URL`.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashSet;
@@ -117,7 +116,6 @@ async fn main() {
     );
     println!("  guild {guild_id}   max {max_pages} pages/channel\n");
 
-    // --- 1. current members ------------------------------------------------
     let members = match rest.fetch_all_members(guild).await {
         Ok(Some(m)) => m,
         Ok(None) | Err(_) => {
@@ -151,15 +149,13 @@ async fn main() {
             id,
             joined_at: m.joined_at.as_ref().map(|t| t.iso_8601().to_string()),
             // twilight's `pending` is `bool` with serde default: absent
-            // (screening off) reads as false, which takes the same
-            // non-stuck branch legacy's `pending === undefined` takes.
+            // (screening off) reads as false.
             pending: Some(m.pending),
             is_bot: false,
         });
     }
     let humans = listed.len();
 
-    // --- 2. log channels ----------------------------------------------------
     let channels = match rest.guild_channels(guild).await {
         Ok(Some(channels)) => channels,
         Ok(None) | Err(_) => {
@@ -196,7 +192,6 @@ async fn main() {
     for ch in candidates.iter() {
         let name = ch.name.clone().unwrap_or_else(|| ch.id.get().to_string());
         let channel_kind = member_log_kind_for_channel(&name);
-        // Probe one page: the bar is a HIT RATE (5%), not a single hit.
         let probe = match rest.scan_channel(ch.id, 1, None).await {
             Ok(p) => p,
             Err(e) => {
@@ -281,8 +276,6 @@ async fn main() {
                 continue;
             }
             if let Some(voice) = parse_voice_message(&view) {
-                // 'leave' tells us a session ended; the START is what the
-                // funnel measures. Counting leaves would re-stamp the session.
                 if voice.kind == two_bot_cutover::VoiceKind::Leave
                     || bot_ids.contains(&voice.member_id)
                 {
@@ -319,7 +312,6 @@ async fn main() {
         skipped
     );
 
-    // --- 3. reconcile --------------------------------------------------------
     let merge = plan_backfill_merge(&log_joins, &log_leaves, &listed);
     println!(
         "  member list          {:>5} members  ({humans} human, {} bots)",
@@ -331,7 +323,6 @@ async fn main() {
         merge.gate_clearings, merge.gate_stuck
     );
 
-    // --- 4. write ------------------------------------------------------------
     let mut inserted = [0usize; 4];
     let mut already = 0usize;
     if !dry_run {
@@ -376,7 +367,6 @@ async fn main() {
                 }
             }
         }
-        // Voice sessions found in logs (session starts beyond the first).
         for v in &voice_events {
             let (is_new, _) = record_earliest(&db, v).await.unwrap_or_else(|err| {
                 eprintln!("write failed: {err}");
@@ -398,7 +388,6 @@ async fn main() {
         }
     }
 
-    // --- 5. invite baseline --------------------------------------------------
     let raw_invites = rest.guild_invites(guild).await.unwrap_or(None);
     let invite_note = match raw_invites {
         None => "FAILED to read invite list - check Manage Server".to_owned(),
@@ -417,7 +406,6 @@ async fn main() {
         }
     };
 
-    // --- 6. report -------------------------------------------------------------
     let times: Vec<&str> = {
         let mut t: Vec<&str> = merge
             .ordered
@@ -504,12 +492,6 @@ async fn store_invite_baseline(
     invites: &[twilight_model::guild::invite::Invite],
     now: &str,
 ) {
-    // The backfill baseline is the same seam as the standalone capture's
-    // counter baseline: suppressed inviters keep the aggregate `uses` count
-    // with a blanked inviter field, under the shared table lock so a
-    // concurrent opt-out cannot slip between gate and write. Delegating to
-    // the shared writer (rather than a second copy of the SQL) keeps the
-    // two baselines from drifting.
     let rows: Vec<two_bot_cutover::invite_store::CounterRow> = invites
         .iter()
         .map(|inv| two_bot_cutover::invite_store::CounterRow {

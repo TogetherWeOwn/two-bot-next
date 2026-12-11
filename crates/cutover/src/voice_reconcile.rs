@@ -246,8 +246,6 @@ pub fn reconcile_voice_halves(
                 WalkPayload::Start(start) => {
                     // A second start before any end: the tracker REPLACES (one
                     // channel at a time), so the earlier session's end is gone.
-                    // Its close is bounded above by this start but the instant
-                    // is unknowable: flag it, never stamp this start's time.
                     if let Some((prev, _)) = open.take() {
                         let bound = ((ev.at - parse_iso_millis(&prev.occurred_at).unwrap_or(ev.at))
                             .max(0) as f64
@@ -274,8 +272,6 @@ pub fn reconcile_voice_halves(
                     open = Some((start.clone(), ev.at));
                 }
                 WalkPayload::Leave(leave) => {
-                    // Pre-TOG-6122 server leave: no end row, but the leave
-                    // proves presence up to its instant.
                     if let Some((prev, started)) = open.take() {
                         if started <= ev.at {
                             result.resolved.push(ResolvedSession {
@@ -304,9 +300,6 @@ pub fn reconcile_voice_halves(
                     };
 
                     if end.start_known && clean.is_some() {
-                        // The healthy case: both halves seen, duration
-                        // measured. Counted so the summary proves what was NOT
-                        // swept.
                         result.complete += 1;
                         if open_usable.is_some() {
                             open = None;
@@ -315,8 +308,6 @@ pub fn reconcile_voice_halves(
                     }
 
                     if end.start_known {
-                        // Known start, unusable duration: first try the row's
-                        // own `startedAt`, then the open start row.
                         if let Some(meta_at) = end.started_at.as_deref().and_then(parse_iso_millis)
                         {
                             let clamped = meta_at > ev.at;
@@ -341,9 +332,6 @@ pub fn reconcile_voice_halves(
                             continue;
                         }
                         if let Some((prev, started)) = open_usable {
-                            // The flag claims the start was seen but the row's
-                            // own record of it is unusable; the earlier start
-                            // row on file is what saves it.
                             result.resolved.push(ResolvedSession {
                                 guild_id: prev.guild_id.clone(),
                                 member_id: prev.member_id.clone(),
@@ -379,8 +367,6 @@ pub fn reconcile_voice_halves(
                         continue;
                     }
 
-                    // Unknown start: the restart-loss case. Pair with the
-                    // latest open start at or before the end.
                     if let Some((prev, started)) = open_usable {
                         result.resolved.push(ResolvedSession {
                             guild_id: prev.guild_id.clone(),
@@ -414,8 +400,6 @@ pub fn reconcile_voice_halves(
             }
         }
 
-        // Whatever is still open after the last event is either live right now
-        // or lost without a trace: the report says which it cannot tell apart.
         if let Some((prev, _)) = open {
             result.unresolvable.push(UnresolvableSession {
                 guild_id: prev.guild_id.clone(),
@@ -435,7 +419,6 @@ pub fn reconcile_voice_halves(
         }
     }
 
-    // Stable output: oldest first, member as the tiebreak.
     result.resolved.sort_by(|a, b| {
         a.start_at
             .cmp(&b.start_at)
@@ -468,13 +451,8 @@ fn parse_end_meta(metadata: Option<&str>) -> (bool, Option<String>, Option<f64>)
     let duration_seconds = match value.get("durationSeconds") {
         None | Some(serde_json::Value::Null) => None,
         Some(serde_json::Value::Number(n)) => n.as_f64(),
-        // Legacy `Number()` coercion on strings, form for form.
         Some(serde_json::Value::String(s)) => js_number(s),
-        // Legacy `Number(boolean)`: true is 1, false is 0.
         Some(serde_json::Value::Bool(b)) => Some(if *b { 1.0 } else { 0.0 }),
-        // Accepted divergence: legacy `Number([])` is 0 and `Number([60])` is
-        // 60. A container is not a duration, and reading `[]` as a measured
-        // zero would fabricate time, so it stays unmeasured.
         _ => None,
     };
     (start_known, started_at, duration_seconds)
@@ -502,7 +480,6 @@ fn js_number(raw: &str) -> Option<f64> {
         _ => None,
     };
     if let Some(radix) = radix {
-        // `to_digit` takes ASCII digits only, and no sign: `-0x10` is NaN.
         let digits = &s[2..];
         if digits.is_empty() {
             return None;
@@ -591,8 +568,6 @@ pub async fn fetch_voice_halves(
     since: Option<&str>,
 ) -> Result<VoiceHalves, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // All feeds describe one snapshot, even if gateway writes commit between
-    // SELECTs. Set both guarantees before the first read fixes that snapshot.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *tx)
         .await?;
@@ -629,10 +604,6 @@ pub async fn fetch_voice_halves(
     .bind(since)
     .fetch_all(&mut *tx)
     .await?;
-    // `recorded_at` (when WE wrote the row), not `occurred_at` (when Discord
-    // says it happened): a backfilled row has a fresh `recorded_at`, so the
-    // series measures bot liveness, not event time. Every event type counts;
-    // the presence-probe table is deliberately not a source (TOG-469).
     let write_rows: Vec<time::OffsetDateTime> = sqlx::query_scalar(
         "SELECT DISTINCT recorded_at FROM events
           WHERE ($1::text IS NULL OR guild_id = $1)
@@ -647,7 +618,6 @@ pub async fn fetch_voice_halves(
 
     let iso =
         |t: &time::OffsetDateTime| format_iso_millis((t.unix_timestamp_nanos() / 1_000_000) as i64);
-    // Memberless rows never pair (legacy drops them at the read, uncounted).
     let member = |m: Option<String>| m.filter(|m| !m.is_empty());
     let mut ends = Vec::with_capacity(end_rows.len());
     let mut duration_rows = Vec::with_capacity(end_rows.len());
@@ -733,19 +703,12 @@ pub fn build_seed_halves(now_ms: i64) -> VoiceHalves {
     };
     let mut halves = VoiceHalves {
         starts: vec![
-            // m1: healthy pair, ends below as a complete (not listed).
             start("m1", -5 * HOUR, "ch-a"),
-            // m2: restart loss: the tracker forgot this start.
             start("m2", -4 * HOUR, "ch-a"),
-            // m3: pre-TOG-6122 server leave: no end row at all.
             start("m3", -2 * HOUR, "ch-a"),
-            // m4: nothing after this start: still open (or lost).
             start("m4", -HOUR, "ch-b"),
-            // m5: two starts, one end: the first start is superseded.
             start("m5", -50 * MIN, "ch-a"),
             start("m5", -40 * MIN, "ch-b"),
-            // m7: the end below carries a null duration but a valid
-            // startedAt, so the duration recomputes from the row itself.
             start("m7", -90 * MIN, "ch-a"),
         ],
         ends: vec![
@@ -759,7 +722,6 @@ pub fn build_seed_halves(now_ms: i64) -> VoiceHalves {
             ),
             end("m2", -3 * HOUR, "ch-a", false, None, None),
             end("m5", -35 * MIN, "ch-b", true, Some(-40 * MIN), Some(300.0)),
-            // m6: unknown end with no start anywhere on file.
             end("m6", -20 * MIN, "ch-a", false, None, None),
             end("m7", -60 * MIN, "ch-a", true, Some(-90 * MIN), None),
         ],
@@ -768,9 +730,6 @@ pub fn build_seed_halves(now_ms: i64) -> VoiceHalves {
             member_id: "m3".to_owned(),
             occurred_at: at(-2 * HOUR + 600_000),
         }],
-        // Hourly writes, then a 3.5h silence (-4h to -30min) that swallows the
-        // m2 end (-3h) and, as the latest window start at or before it, the m6
-        // end (-20min); two more writes close the series.
         heartbeats: [-6 * HOUR, -5 * HOUR, -4 * HOUR, -30 * MIN, -10 * MIN]
             .into_iter()
             .map(&at)
@@ -1113,8 +1072,6 @@ mod tests {
             )],
             &[],
         );
-        // Ends sort before starts at equal timestamps: the end closes the
-        // first session as a complete, the new start stays open.
         assert_eq!(r.complete, 1);
         assert!(r.resolved.is_empty());
         assert_eq!(
@@ -1178,9 +1135,6 @@ mod tests {
 
     #[test]
     fn numeric_string_durations_follow_javascript_number() {
-        // What legacy `Number(raw)` yields, string by string (`None` = NaN).
-        // Radix prefixes and the whitespace set are the forms Rust's own
-        // `f64` parse disagrees on.
         let cases: &[(&str, Option<f64>)] = &[
             ("60", Some(60.0)),
             ("600", Some(600.0)),
@@ -1198,17 +1152,13 @@ mod tests {
             ("0o74", Some(60.0)),
             ("0b111100", Some(60.0)),
             ("0x0", Some(0.0)),
-            // Whitespace: JavaScript's set (NBSP, BOM, line terminators),
-            // not Rust's (U+0085 is NaN there).
             ("  60  ", Some(60.0)),
             ("\n\t60\r\n", Some(60.0)),
             ("\u{a0}60\u{feff}", Some(60.0)),
             ("\u{2028}60\u{2029}", Some(60.0)),
             ("\u{85}60", None),
-            // Empty and all-whitespace are 0, not missing.
             ("", Some(0.0)),
             ("  \n", Some(0.0)),
-            // NaN forms.
             ("abc", None),
             ("6 0", None),
             ("6_0", None),
@@ -1238,8 +1188,6 @@ mod tests {
             assert_eq!(js_number(raw), *want, "{raw:?}");
             assert_eq!(meta_duration(serde_json::json!(raw)), *want, "{raw:?}");
         }
-        // `Infinity` is a real JavaScript number, rejected like NaN once it
-        // reaches `usable_duration`; so is a decimal that overflows.
         assert_eq!(js_number("Infinity"), Some(f64::INFINITY));
         assert_eq!(js_number("+Infinity"), Some(f64::INFINITY));
         assert_eq!(js_number("-Infinity"), Some(f64::NEG_INFINITY));
@@ -1253,20 +1201,16 @@ mod tests {
     #[test]
     fn end_metadata_never_fabricates_a_duration() {
         let d = |raw: &str| parse_end_meta(Some(raw)).2;
-        // Numbers, numeric strings and the legacy boolean coercions.
         assert_eq!(d(r#"{"durationSeconds":60}"#), Some(60.0));
         assert_eq!(d(r#"{"durationSeconds":"600"}"#), Some(600.0));
         assert_eq!(d(r#"{"durationSeconds":"0x3c"}"#), Some(60.0));
         assert_eq!(d(r#"{"durationSeconds":true}"#), Some(1.0));
         assert_eq!(d(r#"{"durationSeconds":false}"#), Some(0.0));
-        // Null, missing and unreadable metadata carry no duration.
         assert_eq!(d(r#"{"durationSeconds":null}"#), None);
         assert_eq!(d(r#"{}"#), None);
         assert_eq!(d("not json"), None);
         assert_eq!(d(r#"{"durationSeconds":"#), None);
         assert_eq!(parse_end_meta(None).2, None);
-        // Accepted divergence from legacy `Number()`: a container is never a
-        // duration (`Number([])` is 0, `Number([60])` is 60 in JavaScript).
         for raw in [
             r#"{"durationSeconds":[]}"#,
             r#"{"durationSeconds":[60]}"#,
@@ -1276,9 +1220,6 @@ mod tests {
         ] {
             assert_eq!(d(raw), None, "{raw}");
         }
-        // Negative and non-finite values parse, then `usable_duration`
-        // refuses them: reconcile falls back to the row's own start, never
-        // a measured zero.
         assert_eq!(d(r#"{"durationSeconds":-5}"#), Some(-5.0));
         assert_eq!(usable_duration(d(r#"{"durationSeconds":-5}"#)), None);
         assert_eq!(usable_duration(d(r#"{"durationSeconds":"-5"}"#)), None);
@@ -1291,7 +1232,6 @@ mod tests {
             usable_duration(d(r#"{"durationSeconds":"0x3c"}"#)),
             Some(60)
         );
-        // The start flag is read separately, from the flag only.
         assert!(!parse_end_meta(Some(r#"{"startKnown":false,"durationSeconds":"600"}"#)).0);
         assert!(parse_end_meta(Some(r#"{"startKnown":"false"}"#)).0);
         assert!(parse_end_meta(Some(r#"{"startKnown":null}"#)).0);
@@ -1314,7 +1254,6 @@ mod tests {
 
     #[test]
     fn javascript_number_forms_decide_complete_versus_flagged() {
-        // `"0x3c"` is a measured 60 in legacy: a healthy complete session.
         let r = reconcile_voice_halves(
             &[],
             &[end_with_metadata(
@@ -1326,8 +1265,6 @@ mod tests {
         );
         assert_eq!(r.complete, 1);
         assert!(r.resolved.is_empty() && r.unresolvable.is_empty());
-        // `"nan"` and `"-5"` are not durations: with nothing else on file the
-        // end is flagged, never counted complete with an invented time.
         for raw in ["nan", "NaN", "inf", "Infinity", "-5", "abc", "0x", "-0x3c"] {
             let blob = serde_json::json!({"startKnown": true, "durationSeconds": raw}).to_string();
             let r = reconcile_voice_halves(
@@ -1340,7 +1277,6 @@ mod tests {
             assert_eq!(r.unresolvable.len(), 1, "{raw}");
             assert_eq!(r.unresolvable[0].reason, UnresolvableReason::BadEndRow);
         }
-        // The same unusable string recomputes from the row's own `startedAt`.
         let blob =
             r#"{"startKnown":true,"startedAt":"2026-09-20T10:00:00.000Z","durationSeconds":"nan"}"#;
         let r = reconcile_voice_halves(
@@ -1355,10 +1291,7 @@ mod tests {
 
     #[test]
     fn multibyte_zone_in_a_timestamp_never_aborts_the_sweep() {
-        // `+1é1` used to panic inside the timestamp parser and abort the
-        // whole report. Legacy `Date.parse` is NaN: the row is unparseable.
         const BAD: &str = "2026-09-20T12:00:00+1é1";
-        // As the end's own `startedAt`: no recompute, so a bad end row.
         let r = reconcile_voice_halves(
             &[],
             &[end("m", "2026-09-20T12:30:00.000Z", true, Some(BAD), None)],
@@ -1368,7 +1301,6 @@ mod tests {
         assert_eq!(r.unresolvable.len(), 1);
         assert_eq!(r.unresolvable[0].reason, UnresolvableReason::BadEndRow);
         assert_eq!(r.unresolvable[0].start_at.as_deref(), Some(BAD));
-        // With an earlier start row on file it falls through to that start.
         let r = reconcile_voice_halves(
             &[start("m", "2026-09-20T12:00:00.000Z", "ch-a")],
             &[end("m", "2026-09-20T12:30:00.000Z", true, Some(BAD), None)],
@@ -1378,7 +1310,6 @@ mod tests {
         assert_eq!(r.resolved.len(), 1);
         assert_eq!(r.resolved[0].resolution, ResolutionKind::RestartGap);
         assert_eq!(r.resolved[0].duration_seconds, 1800);
-        // As a row's own `occurred_at`: skipped and counted, never paired.
         let r = reconcile_voice_halves(
             &[start("m", BAD, "ch-a")],
             &[end("m", BAD, true, None, Some(60.0))],
@@ -1387,7 +1318,6 @@ mod tests {
         assert_eq!(r.skipped, 3);
         assert_eq!(r.complete, 0);
         assert!(r.resolved.is_empty() && r.unresolvable.is_empty());
-        // The same through the metadata blob `fetch_voice_halves` parses.
         let blob = serde_json::json!({
             "startKnown": true, "startedAt": BAD, "durationSeconds": null
         })
@@ -1423,11 +1353,11 @@ mod tests {
             "2026-09-20T20:30:00.000Z",
         ]);
         let ends = [
-            end_at("2026-09-20T09:30:00.000Z", false), // before every window
-            end_at("2026-09-20T15:05:00.000Z", false), // window 1
-            end_at("2026-09-20T15:10:00.000Z", true),  // known start: never counted
-            end_at("2026-09-20T15:30:00.000Z", false), // window 1
-            end_at("2026-09-20T20:40:00.000Z", false), // window 2
+            end_at("2026-09-20T09:30:00.000Z", false),
+            end_at("2026-09-20T15:05:00.000Z", false),
+            end_at("2026-09-20T15:10:00.000Z", true),
+            end_at("2026-09-20T15:30:00.000Z", false),
+            end_at("2026-09-20T20:40:00.000Z", false),
         ];
         let report = blind_window_report(&heartbeats, &ends, TWO_HOURS_MS);
         assert_eq!(report.heartbeat_source, "events.recorded_at");
@@ -1464,9 +1394,6 @@ mod tests {
                 start_known: true,
                 duration_seconds: Some(1200.0),
             },
-            // An unknown start carrying a number is still excluded (flag, not
-            // null, decides) and a known start without one is dropped, not
-            // zero-filled.
             VoiceDurationRow {
                 start_known: false,
                 duration_seconds: Some(99_999.0),
@@ -1492,11 +1419,8 @@ mod tests {
         ));
         assert!(known.start_known);
         assert_eq!(known.duration_seconds, Some(300.0));
-        // A decimal numeric string is a measured duration, as in legacy.
         let stringy = strict_duration_row(Some(r#"{"startKnown":true,"durationSeconds":"300"}"#));
         assert_eq!(stringy.duration_seconds, Some(300.0));
-        // The JavaScript `Number()` coercions reconcile's own parse accepts
-        // (`""`/`false` -> 0, `true` -> 1) are never measured here.
         for raw in [
             r#"{"startKnown":true,"durationSeconds":""}"#,
             r#"{"startKnown":true,"durationSeconds":false}"#,
@@ -1510,7 +1434,6 @@ mod tests {
             r#"{"startKnown":false,"startedAt":null,"durationSeconds":null}"#,
         ));
         assert!(!unknown.start_known);
-        // Unreadable or missing metadata never claims an unknown start.
         for raw in [None, Some("not json"), Some("[]")] {
             let row = strict_duration_row(raw);
             assert!(row.start_known && row.duration_seconds.is_none());

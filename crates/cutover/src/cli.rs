@@ -162,9 +162,6 @@ impl Args {
         if out.has("apply") && out.has("dry-run") {
             return Err("--apply conflicts with --dry-run".to_owned());
         }
-        // Preflight every shared consumer before admission, file reads or DB
-        // access, including rollback import and consumers that ignore --help.
-        // No credentials are needed; an absent pool setting retains the default.
         out.pool_max = match std::env::var("TWO_DB_POOL_MAX") {
             Ok(raw) => {
                 bounded_integer(&raw, u64::from(MAX_DB_POOL)).ok_or(POOL_INPUT_ERROR)? as u32
@@ -294,7 +291,6 @@ pub fn now_iso() -> String {
         .unwrap_or_default();
     let secs = now.as_secs() as i64;
     let millis = now.subsec_millis() as i64;
-    // Format manually: time crate's Rfc3339 needs an OffsetDateTime.
     let dt =
         time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     let date = dt.date();

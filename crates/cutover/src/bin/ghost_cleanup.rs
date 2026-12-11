@@ -1,4 +1,3 @@
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 //! Ghost-channel cleanup (TOG-13564): reconcile tracked voice rooms against a
@@ -77,7 +76,6 @@ async fn run(args: Args) -> Result<i32, String> {
         return Ok(0);
     }
 
-    // Live-guild fence BEFORE any database or file access.
     let guild = require_guild(&args, "guild");
     let guild_id: u64 = guild
         .parse()
@@ -110,8 +108,6 @@ async fn run(args: Args) -> Result<i32, String> {
     validate_execute_count(mode, expected, plan.action_count()).map_err(|e| e.to_owned())?;
 
     if mode == RemovalMode::DryRun {
-        // The store holds a clone of this pool, so it stays open until the
-        // last write lands; dry run writes nothing, so it can close here.
         db.close().await;
         let report = render_report(
             &guild,
@@ -128,13 +124,12 @@ async fn run(args: Args) -> Result<i32, String> {
     }
 
     let reason = args.get("reason").ok_or("execute requires --reason")?;
-    // Discord counts audit reasons in UTF-16 units, like the moderation seam.
+    // Discord counts audit reasons in UTF-16 units.
     if reason.trim().is_empty() || reason.encode_utf16().count() > 512 {
         return Err(
             "reason must be nonempty and within 512 characters (Discord audit bound)".into(),
         );
     }
-    // No client or token access in dry-run mode. No alternate credentials.
     let token = std::env::var("DISCORD_TOKEN").map_err(|_| {
         "DISCORD_TOKEN required; ask its authorized provisioner, do not substitute credentials"
     })?;

@@ -280,9 +280,6 @@ pub async fn copy(
             .await
             .map_err(error)?;
         }
-        // LIMIT 0 resolves all source columns and conversion types without
-        // reading a batch. Target EXPLAIN resolves columns/conflict arbiter;
-        // it does not execute an INSERT, even in dry-run.
         sqlx::query(sqlx::AssertSqlSafe(table.page_sql()))
             .bind(Option::<Value>::None)
             .bind(0_i64)
@@ -326,9 +323,6 @@ pub async fn copy(
                     .collect::<Result<_, _>>()
                     .map_err(error)?;
                 let mut batch = target.begin().await.map_err(error)?;
-                // Serialize diff/insert/sequence reconciliation against writers
-                // of this table. Both bot writers must still be stopped for the
-                // whole cutover: this is not online replication.
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
                     relation(table.target)
@@ -352,8 +346,6 @@ pub async fn copy(
                     }
                     changed_payload.push(row.try_get::<Value, _>("payload").map_err(error)?);
                 }
-                // A lost commit acknowledgement is safe: unchanged batches
-                // replay without DML, including append-only settings audit.
                 let changed = if changed_payload.is_empty() {
                     0
                 } else {
@@ -365,8 +357,7 @@ pub async fn copy(
                         .rows_affected()
                 };
                 if let Some(sequence) = table.sequence {
-                    // Never move an allocated sequence backwards. setval is not
-                    // transactional; rollback may leave a harmless forward gap.
+                    // setval is not transactional; rollback may leave a harmless forward gap.
                     // Source: postgresql.org/docs/18/functions-sequence.html
                     sqlx::query(sqlx::AssertSqlSafe(format!(
                         "SELECT setval($1::regclass, m.maximum, true) \

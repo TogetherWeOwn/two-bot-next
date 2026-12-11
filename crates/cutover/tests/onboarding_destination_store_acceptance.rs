@@ -32,7 +32,6 @@ fn command(key: &str, value: Value, actor: &str, version: i64) -> SettingsComman
 }
 
 async fn closed_pool() -> sqlx::PgPool {
-    // No connection is made: closing the lazy pool makes *any* SQL fail.
     let pool = PgPoolOptions::new()
         .connect_lazy("postgres://agent_test:@agent-testdb:5432/two_bot_test_local")
         .unwrap();
@@ -46,7 +45,6 @@ async fn invalid_destinations_refuse_before_pool_acquisition_or_cas() {
     let store = SettingsStore::new(&pool);
     for key in cases::ALL {
         for value in cases::invalid(key) {
-            // An intentionally stale CAS token must not mask syntax refusal.
             let result = store
                 .set_if_version(GUILD, key, Some(value), ACTOR, Some(-99))
                 .await;
@@ -123,8 +121,6 @@ async fn durable_row_cas_audit_and_live_snapshot_survive_invalid_writes() -> Tes
             .fetch_one(db.pool())
             .await?;
 
-        // Capture observations first and close the disposable fixture before
-        // asserting RED; failed acceptance must not strand a database.
         let mut observations = Vec::new();
         for invalid in [
             json!("42,private-destination-sentinel"),
@@ -150,8 +146,6 @@ async fn durable_row_cas_audit_and_live_snapshot_survive_invalid_writes() -> Tes
                 Arc::ptr_eq(&before_live, &live.snapshot()),
             ));
         }
-        // Restore a valid value using the current token even on the unfixed
-        // baseline, allowing the remaining attribution/CAS controls to run.
         let current = store.get(GUILD, key).await?.unwrap().1;
         let update =
             execute_settings(&store, GUILD, &command(key, json!(43), EDITOR, current)).await?;
@@ -185,7 +179,6 @@ async fn durable_row_cas_audit_and_live_snapshot_survive_invalid_writes() -> Tes
         assert_eq!(last_two[0], (Some(json!(43)), None, ACTOR.into()));
         assert_eq!(last_two[1].1, Some(json!(43)));
         assert_eq!(last_two[1].2, EDITOR);
-        // Do not stop at the first key before fixture teardown.
         results.extend(observations.into_iter().map(|observed| (key, observed)));
     }
     db.close().await?;

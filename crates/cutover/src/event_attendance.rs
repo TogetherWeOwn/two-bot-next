@@ -36,11 +36,6 @@ pub struct AttendanceSession {
     pub left_at: OffsetDateTime,
 }
 
-// The mapping, lifecycle, suppression and tagged sessions share one snapshot.
-// Historical capture never substitutes for a missing or repointed mapping.
-// Limit before decoding; oversized cells become invalid sentinels, not prefixes.
-// Only send timestamps in the supported calendar range to SQLx's decoder.
-// NULL in a required timestamp turns any invalid row into a whole-read error.
 const FINALIZED_SQL: &str = "WITH spans AS MATERIALIZED (
     SELECT s.id, w.starts_at, w.ends_at,
            CASE WHEN octet_length(s.member_id) <= 20 THEN s.member_id ELSE '' END AS member_id,
@@ -124,7 +119,7 @@ pub async fn finalized_attendance(
         .bind(guild_id)
         .bind(event_key)
         .bind((MAX_SESSIONS + 1) as i64)
-        .bind(4096_i32) // maximum capture-stop history examined per row
+        .bind(4096_i32)
         .fetch_all(pool)
         .await?;
     let Some(first) = rows.first() else {

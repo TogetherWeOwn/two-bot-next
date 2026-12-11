@@ -12,8 +12,6 @@
 //! Env: `TWO_DATABASE_URL` (required), `TWO_INACTIVITY_DAYS` (fallback for
 //! `--days`, legacy default 14).
 
-// On-demand operator report: the CSV goes to stdout by contract (header always);
-// diagnostics and usage errors use stderr.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::inactivity::{
@@ -41,7 +39,6 @@ async fn main() {
         eprintln!("reengagement-list: unknown or malformed argument");
         std::process::exit(2);
     }
-    // Unscoped: exit 0 with the empty-state hint; no database is opened.
     if !args.values.contains_key("guild") {
         print!("{}", render_reengagement_unscoped());
         return;
@@ -54,8 +51,6 @@ async fn main() {
 }
 
 async fn run(args: Args, guild: String) -> Result<(), String> {
-    // Explicit `--days` wins; otherwise the legacy `TWO_INACTIVITY_DAYS`
-    // gate; otherwise the 14-day default — one parser for all three.
     let days_raw = args
         .get("days")
         .map(str::to_owned)
@@ -76,8 +71,6 @@ async fn run(args: Args, guild: String) -> Result<(), String> {
         .map_err(|_| {
             "query failed; check authorized database/schema (no migrations are applied)"
         })?;
-    // Fail closed on non-snowflake IDs: the renderer enforces the snowflake
-    // contract and returns the error here (exit 2), emitting nothing.
     let output = render_reengagement_csv(&InactivityOutcome { flagged: rows })
         .map_err(|_| "refusing to emit a non-snowflake ID")?;
     db.close().await;

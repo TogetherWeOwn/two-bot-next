@@ -100,7 +100,6 @@ async fn forbidden_thread_listing_is_refusal_not_absence() {
 
 #[tokio::test]
 async fn missing_thread_listing_stays_absent() {
-    // Control: genuine 404 absence keeps today's `Ok(None)` contract.
     let (base, count) = serve(404, "{}".to_owned());
     let rest = RestClient::with_proxy("t".into(), Some(base));
     let listing = rest
@@ -113,7 +112,6 @@ async fn missing_thread_listing_stays_absent() {
 
 #[tokio::test]
 async fn healthy_thread_listing_still_returns_the_body() {
-    // Control: the well-formed path decodes exactly as today.
     let (base, _) = serve(200, empty_listing_body());
     let rest = RestClient::with_proxy("t".into(), Some(base));
     let listing = rest

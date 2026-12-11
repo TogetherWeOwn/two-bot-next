@@ -186,8 +186,6 @@ pub fn classify_leave_gaps(
             result.skipped += 1;
             continue;
         };
-        // Empty and malformed timestamps are skipped, never paired
-        // somewhere (legacy `usableTime` rejects falsy and NaN alike).
         let Some(at) = parse_iso_millis(&j.occurred_at) else {
             result.skipped += 1;
             continue;
@@ -225,16 +223,13 @@ pub fn classify_leave_gaps(
     for ((guild_id, member_id), (guild, times)) in joins_by_member {
         let key = (guild_id.clone(), member_id.clone());
         if left_members.contains(&key) {
-            // At least one leave row: the departure is recorded.
             result.resolved += 1;
             continue;
         }
         if on_roster.contains(&key) {
-            // Still here with no leave row is the correct state, not a gap.
             result.present += 1;
             continue;
         }
-        // Compare instants, retain the source spelling in reports and fills.
         let mut times = times;
         times.sort_by_key(|a| a.0);
         let last_join_ms = times.last().map(|(ms, _)| *ms).unwrap_or(0);
@@ -341,8 +336,6 @@ pub async fn fetch_leave_gap_feeds(
     let iso = |t: &time::OffsetDateTime| {
         two_bot_core::funnel::format_iso_millis((t.unix_timestamp_nanos() / 1_000_000) as i64)
     };
-    // Memberless rows pass through here (legacy `fetchLeaveGapFeeds` maps
-    // them); the classifier counts them as skipped.
     Ok(LeaveGapFeeds {
         joins: join_rows
             .into_iter()
@@ -376,20 +369,13 @@ pub fn build_seed_gap_data() -> (Vec<GapJoin>, Vec<GapLeave>, Vec<RosterMember>,
         source: "backfill:log:join-leave-log".to_owned(),
     };
     let joins = vec![
-        // Still here with no leave row: correct, counted as present.
         join(Some("m-present"), "2025-06-01T10:00:00.000Z"),
-        // Join plus leave, gone: resolved.
         join(Some("m-clean"), "2025-05-01T10:00:00.000Z"),
-        // Last join older than the floor: pre-coverage.
         join(Some("m-pre"), "2023-01-15T10:00:00.000Z"),
-        // Last join inside history with no leave: log-miss.
         join(Some("m-miss"), "2025-06-15T10:00:00.000Z"),
-        // Joined mid-raid, never seen leaving: raid residue, not churn.
         join(Some("m-raid"), "2025-07-06T21:00:00.000Z"),
-        // Two joins, no leaves: left between them and after the last one.
         join(Some("m-rejoin"), "2024-05-01T10:00:00.000Z"),
         join(Some("m-rejoin"), "2024-09-01T10:00:00.000Z"),
-        // Malformed: skipped, never paired.
         join(None, "2025-06-01T10:00:00.000Z"),
         join(Some("m-badtime"), "not-a-timestamp"),
     ];
@@ -399,7 +385,6 @@ pub fn build_seed_gap_data() -> (Vec<GapJoin>, Vec<GapLeave>, Vec<RosterMember>,
             member_id: Some("m-clean".to_owned()),
             occurred_at: "2025-05-10T10:00:00.000Z".to_owned(),
         },
-        // Malformed: skipped, never paired.
         GapLeave {
             guild_id: G.to_owned(),
             member_id: None,
@@ -468,7 +453,6 @@ mod tests {
 
     #[test]
     fn coverage_uses_instants_for_equivalent_spellings() {
-        // `2026-08-31T22:30Z` == `2026-09-01T00:30+02:00` == `2026-08-31T17:30-05:00`.
         for (spellings, floor, kind) in [
             (
                 vec![
@@ -592,20 +576,16 @@ mod tests {
         assert_eq!(r.present, 1);
         assert_eq!(r.resolved, 1);
         assert_eq!(r.skipped, 3);
-        // Every proposed fill is bounded THAT-not-WHEN, never a bare timestamp.
         for g in &r.gaps {
             assert!(!g.fills.is_empty());
             assert!(g.fills.iter().all(|f| f.bound == "earliest-possible"));
             assert!(!g.detail.is_empty());
         }
-        // No two fills for one member share a timestamp: occurred_at-keyed
-        // idempotency would merge them and a departure would vanish.
         for g in &r.gaps {
             let distinct: std::collections::HashSet<_> =
                 g.fills.iter().map(|f| &f.occurred_at).collect();
             assert_eq!(distinct.len(), g.fills.len());
         }
-        // Legacy pins 5 proposed fills across the 4 gaps (1+1+1+2).
         assert_eq!(r.gaps.iter().map(|g| g.fills.len()).sum::<usize>(), 5);
     }
 }

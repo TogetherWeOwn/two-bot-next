@@ -84,8 +84,6 @@ async fn claims_use_confirmed_window_and_preserve_stable_identity_and_lease_age(
         description: None,
         status: EventStatus::Scheduled,
     };
-    // Claim first: fresh observation adopts the legacy instance, not its
-    // unfenced mutable schedule. Losing claims never refresh the lease age.
     assert!(claim(pool, &event.id, at, "tick-a").await);
     upsert_event(
         pool,
@@ -203,10 +201,7 @@ async fn stale_select_uses_lease_age_not_claim_age() {
     assert!(bind_event_voice_channel(pool, "ev-bound", at, "7701")
         .await
         .expect("bind runs"));
-    // Bound but untouched for 6 minutes: excluded by the bound rule alone.
     backdate_updated(pool, "ev-bound", 6).await;
-    // A row claimed long ago but re-leased just now is not stale: backdate
-    // the claim instant only and leave updated_at fresh.
     assert!(claim(pool, "ev-released", at, "tick-re").await);
     sqlx::query(
         "UPDATE event_voice_channels SET created_at = NOW() - make_interval(mins => 30) \
@@ -359,8 +354,6 @@ async fn close_absent_stamps_only_the_missing_members() {
             .await
             .expect("join runs");
     }
-    // One member left earlier through the packet path: their closed span is
-    // history the repair must not touch.
     record_event_voice_leave(pool, "7771", "3113")
         .await
         .expect("leave runs");
@@ -371,7 +364,6 @@ async fn close_absent_stamps_only_the_missing_members() {
     assert_eq!(span_counts(pool, "3111").await, (1, 1));
     assert_eq!(span_counts(pool, "3112").await, (1, 0));
     assert_eq!(span_counts(pool, "3113").await, (1, 0));
-    // Nobody present closes every remaining open span of the instance.
     let closed_all = close_event_voice_spans_absent(pool, "ev-absent", at, &[])
         .await
         .expect("empty close-absent runs");

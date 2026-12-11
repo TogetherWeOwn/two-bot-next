@@ -13,7 +13,6 @@
 //!   Exit codes: 0 ok (already-engaged and already-clear count as ok),
 //!   1 database failure, 2 usage or refused target.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use time::format_description::well_known::Rfc3339;
@@ -41,7 +40,6 @@ async fn engage(store: &AuditStore, actor: &str) -> i32 {
             0
         }
         Ok(false) => {
-            // First engagement wins, so name the holder instead of the loser.
             let holder = store
                 .delivery_halt()
                 .await
@@ -80,8 +78,6 @@ async fn report(store: &AuditStore) -> i32 {
     let halt = match store.delivery_halt().await {
         Ok(halt) => halt,
         Err(error) => {
-            // Fail-open is the mirror's read path, not this reporter's: an
-            // unreadable switch must surface, never print CLEAR.
             eprintln!("halt read failed: {error}");
             return 1;
         }
@@ -118,8 +114,6 @@ async fn run() -> i32 {
         println!("{USAGE}");
         return 0;
     }
-    // A typo'd flag on a kill-switch must fail loudly, never silently
-    // no-op while the operator believes the halt engaged.
     for flag in &args.flags {
         if !matches!(flag.as_str(), "halt" | "resume" | "status" | "actor") {
             usage_error(&format!("unknown argument --{flag}"));
@@ -157,13 +151,10 @@ async fn run() -> i32 {
         eprintln!("TWO_DATABASE_URL is required.");
         std::process::exit(2);
     }
-    // Fail-closed fence before any socket: only disposable agent-testdb
-    // databases. The guard errors are static; the URL itself is never printed.
     if let Err(error) = guarded_target(&url, false) {
         eprintln!("refusing database target (agent-testdb test databases only): {error}");
         std::process::exit(2);
     }
-    // Migrations off: an operator switch must never build schema by accident.
     let db = open_db(&args, true).await;
     let store = AuditStore::new(db.pool());
     let code = if args.has("halt") {

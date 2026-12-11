@@ -42,7 +42,6 @@ async fn counter_checkpoint_is_atomic() -> TestResult {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let schema = format!("invite_store_{}_{}", std::process::id(), nonce);
-    // Audited: identifier is a fixed prefix plus numeric PID and timestamp.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;
@@ -90,7 +89,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     .await?;
     let before = snapshot(pool).await?;
 
-    // Fail the second upsert (code 'b' uses=20) after 'a' already succeeded.
     sqlx::raw_sql(
         "CREATE FUNCTION fail_b() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN IF NEW.code = 'b' AND NEW.uses = 20 THEN RAISE EXCEPTION 'injected'; END IF; RETURN NEW; END $$;
@@ -107,7 +105,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
         "failed checkpoint must roll back fully"
     );
 
-    // Retry succeeds once the fault is gone.
     sqlx::raw_sql("DROP TRIGGER fail_b ON invite_snapshots")
         .execute(pool)
         .await?;
@@ -141,7 +138,6 @@ async fn counter_checkpoint_blanks_suppressed_inviters() -> TestResult {
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let schema = format!("invite_privacy_{}_{}", std::process::id(), nonce);
-    // Audited: identifier is a fixed prefix plus numeric PID and timestamp.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;

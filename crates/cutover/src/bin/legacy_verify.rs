@@ -1,7 +1,6 @@
 //! Read-only legacy-versus-next verification. Exit 0 equal, 1 mismatch,
 //! 2 usage, unsafe mapping, connection or query failure. URLs are never printed.
 
-// Operator commands intentionally emit human-readable/JSON output to stdout.
 #![allow(clippy::print_stdout)]
 
 use sqlx::{postgres::PgConnectOptions, ConnectOptions, Connection, PgConnection};
@@ -77,14 +76,12 @@ impl Args {
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<TlsPolicy, String> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|message| message.to_owned())
 }
 
 fn connection_options(text: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'static str> {
-    // SQLx defaults consult libpq environment. Refuse those settings instead
-    // of accidentally using a server credential or a different endpoint.
+    // SQLx defaults consult libpq environment.
     for key in [
         "PGHOST",
         "PGHOSTADDR",
@@ -115,16 +112,8 @@ fn connection_options(text: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'
     {
         return Err("URL must specify a PostgreSQL host, username and database (only sslmode query is supported)");
     }
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`). The
-    // allowlist check runs first so unsupported query values never reach the
-    // driver's WARN diagnostics; every refusal below is a fixed string with
-    // no URL, host or credential material.
     two_bot_core::database_url::validate(text)?;
     database_tls::enforce(text, tls)?;
-    // The sslmode-only check above is a strict subset of the shared allowlist,
-    // so the shared parser preserves it while suppressing the passfile
-    // diagnostic target during the synchronous parse.
     let mut options =
         two_bot_core::database_url::connect_options(text).map_err(|_| "invalid database URL")?;
     if url.password().is_none() {
@@ -148,10 +137,6 @@ async fn run(args: Args) -> Result<bool, String> {
     };
     let spec = MappingSpec::parse(&text).map_err(|e| e.to_string())?;
     spec.select(&args.groups).map_err(|e| e.to_string())?;
-    // Validate BOTH endpoints before connecting. Stop on the first connection
-    // failure; never retry with another credential or an inherited app URL.
-    // The TLS policy (unset means `required`) fences both URLs before SQLx
-    // parses them; a refusal is a fixed non-echoing string and exit code 2.
     let tls = tls_policy_from_env()?;
     let source_options = connection_options(&args.source, tls)?;
     let target_options = connection_options(&args.target, tls)?;
@@ -348,7 +333,6 @@ mod tests {
 
     #[tokio::test]
     async fn over_cap_mapping_refuses_before_any_connection() {
-        // Content never parses: the cap fires on byte length alone.
         let path = scratch_mapping("over-cap");
         std::fs::write(&path, vec![b' '; two_bot_cutover::INTAKE_CAP_BYTES + 1]).unwrap();
         let err = run(offline_args(&path.to_string_lossy()))
@@ -407,8 +391,6 @@ mod tests {
     #[test]
     fn tls_policy_gates_hosts_and_modes_before_parsing() {
         let (_lock, _env, _home) = SavedEnv::clear_pg_and_isolate_home();
-        // `LocalOnly` admits the disposable service host with any known mode,
-        // preserving the sslmode query behavior operators rely on.
         let local = "postgres://operator:explicit@agent-testdb:5432/bot";
         assert!(connection_options(local, TlsPolicy::LocalOnly).is_ok());
         assert!(
@@ -417,8 +399,6 @@ mod tests {
         assert!(
             connection_options(&format!("{local}?sslmode=disable"), TlsPolicy::LocalOnly).is_ok()
         );
-        // `Required` (the unset default) refuses the local host outright and
-        // admits a remote host only with an explicit TLS mode.
         let remote =
             "postgres://operator:explicit@ep-fixture-host.us-east-2.aws.neon.tech:5432/bot";
         assert_eq!(
@@ -437,7 +417,6 @@ mod tests {
                 .unwrap_err(),
             "database sslmode does not require TLS"
         );
-        // `LocalOnly` never reaches a remote host, whatever the mode.
         assert_eq!(
             connection_options(&format!("{remote}?sslmode=require"), TlsPolicy::LocalOnly)
                 .unwrap_err(),

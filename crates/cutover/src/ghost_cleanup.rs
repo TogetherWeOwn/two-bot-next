@@ -297,7 +297,7 @@ pub fn build_seed_ghost_cleanup() -> (Vec<VoiceRoom>, Vec<SnapshotChannel>) {
         seen(102, 0, true),
         seen(103, 2, true),
         seen(104, 0, false),
-        seen(201, 0, true), // untracked
+        seen(201, 0, true),
     ];
     (tracked, live)
 }
@@ -326,7 +326,6 @@ mod tests {
             )
             .is_err()
         );
-        // Integer ids get the same 17–20-digit shape as string ids.
         assert!(parse_snapshot(
             r#"[{"channel_id": 42, "human_occupants": 0, "manageable": true}]"#
         )

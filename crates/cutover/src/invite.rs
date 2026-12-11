@@ -161,8 +161,6 @@ mod tests {
 
     #[test]
     fn backwards_counter_clamps_and_cannot_cancel_real_rise() {
-        // Deleted-and-recreated codes reset to zero; unclamped that would
-        // subtract from the total and disguise a genuine join as vanity.
         assert_eq!(
             invite_growth(
                 &prev(&[("reset", 9), ("real", 1)]),

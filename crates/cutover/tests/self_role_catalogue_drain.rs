@@ -86,12 +86,10 @@ async fn catalogue_replacement_removal_and_delete_refuse_until_all_work_drains()
         ));
         assert_eq!(settings.get(GUILD, KEY).await.unwrap().unwrap().0, original);
     }
-    // No-op saves do not retire anything and remain safe while work is active.
     settings
         .set(GUILD, KEY, Some(original.clone()), "fixture")
         .await
         .unwrap();
-    // A terminal owner is unfinished even while its repair lease is still live.
     sqlx::query("UPDATE self_role_audit SET outcome='rejected',code='superseded_by_later_event',attempted_added_role_ids='[\"100000000000000004\"]',repair_expires_at=now()+interval '1 hour' WHERE event_id=$1")
         .bind(&claim.event_id).execute(db.pool()).await.unwrap();
     assert!(matches!(
