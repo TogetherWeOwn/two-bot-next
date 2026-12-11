@@ -6,12 +6,20 @@ by label-triggered PR previews. These tests pin that shape so a later edit
 cannot quietly bring back a gate or a second trigger.
 """
 
+import contextlib
+import io
+import json
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "scripts"))
+import production_deploy  # noqa: E402
+
 WORKFLOWS = ROOT / ".github" / "workflows"
 REMOVED = (
     "deploy-staging.yml", "deploy-production-interrupted.yml", "deploy-production-recovery.yml",
@@ -110,6 +118,77 @@ class RemovedGates(unittest.TestCase):
     def test_ci_runs_the_migration_safety_check_inside_check(self):
         ci = load("ci.yml")
         self.assertIn("migration", ci["jobs"]["check"]["needs"])
+
+
+class DeployGateScript(unittest.TestCase):
+    """The render and readyz calls deploy-production.yml makes on every merge."""
+
+    SHA = "a" * 40
+    DEPLOY_ID = "2026.12.11.1+aaaaaaa"
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+
+    def call(self, *argv):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+            try:
+                code = production_deploy.main(list(argv))
+            except SystemExit as exc:
+                code = exc.code
+        return code, output.getvalue()
+
+    def readyz(self, report=None, raw=None, status="200"):
+        body = self.root / "readyz.json"
+        body.write_bytes(raw if raw is not None else json.dumps(report).encode())
+        return self.call("readyz", "--sha", self.SHA, "--mode", "deploy", "--build-id", "900-1",
+                         "--status", status, "--body", str(body))
+
+    def live_report(self):
+        return {"build_revision": self.SHA, "build_id": "900-1", "components": [["gateway", "ready"]]}
+
+    def test_render_stamps_the_build_identity_and_keeps_capture_off(self):
+        out = self.root / "deploy.json"
+        code, message = self.call("render", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
+                                  "--sha", self.SHA, "--run-id", "900", "--attempt", "1",
+                                  "--deploy-id", self.DEPLOY_ID)
+        self.assertEqual(code, 0, message)
+        config = json.loads(out.read_text())
+        production = config["env"]["production"]
+        self.assertEqual(production["containers"][0]["image_vars"], {
+            "BOT_BUILD_REVISION": self.SHA, "BOT_BUILD_ID": "900-1", "BOT_DEPLOY_ID": self.DEPLOY_ID})
+        self.assertEqual(production["vars"]["CONTAINER_RELEASE"], self.SHA)
+        self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
+        self.assertTrue(Path(config["main"]).is_absolute())
+
+    def test_render_refuses_a_deploy_id_for_another_commit(self):
+        code, _ = self.call("render", "--config", str(ROOT / "wrangler/wrangler.toml"),
+                            "--out", str(self.root / "deploy.json"), "--sha", "b" * 40,
+                            "--run-id", "900", "--attempt", "1", "--deploy-id", self.DEPLOY_ID)
+        self.assertNotEqual(code, 0)
+        self.assertFalse((self.root / "deploy.json").exists())
+
+    def test_readyz_passes_this_build_with_the_gateway_ready(self):
+        code, message = self.readyz(self.live_report())
+        self.assertEqual(code, 0, message)
+
+    def test_readyz_refuses_over_the_body_cap_before_parsing(self):
+        code, message = self.readyz(raw=b'{"build_revision": "' + self.SHA.encode() + b'"}' + b"#" * (64 * 1024))
+        self.assertNotEqual(code, 0, message)
+        self.assertIn("body cap", message)
+
+    def test_readyz_refuses_unparsable_mismatched_or_unready_answers(self):
+        code, message = self.readyz(raw=b"not json")
+        self.assertNotEqual(code, 0, message)
+        for report in (dict(self.live_report(), build_revision="f" * 40),
+                       dict(self.live_report(), build_id="899-1"),
+                       dict(self.live_report(), components=[["gateway", "down"]]),
+                       {"build_revision": self.SHA}):
+            with self.subTest(report=report):
+                code, message = self.readyz(report)
+                self.assertNotEqual(code, 0, message)
 
 
 if __name__ == "__main__":
