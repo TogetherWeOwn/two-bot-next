@@ -17,8 +17,6 @@ tracker = importlib.import_module("slow_burn_tracker")
 REAL_RUN = tracker.subprocess.run
 INVALID_UTF8 = b'\xffremote-body-sentinel'
 NOW = 1_700_000_000
-# An acceptance ceiling, not a required implementation constant: smaller finite
-# caps are fine. Normal receipts, 84-snapshot rings and 50 issue rows fit easily.
 INTAKE_CEILING = 1024 * 1024
 TITLE = "[voice-join-slow-burn] fixture"
 VERDICT = {"slow": True, "fast": False, "held": False,
@@ -31,7 +29,6 @@ def nested_json():
     return "[" * 10000 + '"remote-body-sentinel"' + "]" * 10000
 
 def oversized_json(value):
-    # Valid JSON below the character ceiling but above the UTF-8 byte ceiling.
     value = dict(value, padding="é" * (INTAKE_CEILING // 2 + 1))
     return json.dumps(value, ensure_ascii=False)
 
@@ -66,7 +63,6 @@ class TrackerIntakeAcceptanceTests(unittest.TestCase):
         previous = Path.cwd()
         os.chdir(self.dir)
         self.addCleanup(os.chdir, previous)
-        # Fail closed if a fixture accidentally reaches a live boundary.
         self.no_network = mock.patch.object(
             tracker.urllib.request, "build_opener",
             side_effect=AssertionError("offline acceptance must not scrape"))
@@ -258,8 +254,6 @@ class TrackerIntakeAcceptanceTests(unittest.TestCase):
     def invalid_driver_answer(self, argv, **kwargs):
         self.assertNotEqual(argv[0], "gh", "invalid driver must never reconcile")
         raw = INVALID_UTF8
-        # Model subprocess.run's actual text-mode decode, not an always-string
-        # Mock: restoring text=True must expose a missing decode guard.
         if kwargs.get("text") or kwargs.get("universal_newlines") or kwargs.get("encoding"):
             raw = raw.decode(kwargs.get("encoding") or "utf-8",
                              errors=kwargs.get("errors") or "strict")

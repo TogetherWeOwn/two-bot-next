@@ -63,12 +63,6 @@ REFRESH_SECONDS = 6 * 3600
 # this threshold the baseline is already pruned and the verdict stays
 # unknown. Warn instead of reading green.
 CADENCE_WARN_SECONDS = 600
-# Entry age alone cannot prove coverage: sub-600 s spacings (420 s steady,
-# 590 s steady, alternating 300/560 s) also leave the narrow baseline window
-# empty, so the verdict stays unknown with no warning. The tracker therefore
-# records the most recent covered moment beside the cached ring and warns
-# once the slow windows have gone this long without coverage: genuine burns
-# go unfiled and open cards stay unclosed while coverage is gone.
 UNCOVERED_WARN_SECONDS = int(6.5 * 3600)
 MARKER_RE = re.compile(r"<!-- slow-burn-tracker:last-update=([0-9]{1,19}) -->")
 # The staging edge answers the stdlib default agent with 403/error 1010, so
@@ -76,15 +70,10 @@ MARKER_RE = re.compile(r"<!-- slow-burn-tracker:last-update=([0-9]{1,19}) -->")
 # 401, never a 403).
 USER_AGENT = "two-bot-next-slow-burn-tracker/1.0"
 TIMEOUT_SECONDS = 6
-# The exposition grows with every fixed job label; match the Worker's metrics
-# cap (MAX_METRICS_BODY_BYTES in wrangler/src/index.ts).
 MAX_BODY_BYTES = 128 * 1024
-# Plenty for a six-hour ring or 50 ordinary issue rows. Check UTF-8 bytes,
-# not characters, before decoding any cached or subprocess JSON.
 MAX_JSON_BYTES = 1024 * 1024
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -275,14 +264,6 @@ def fixture_inputs(kind, now):
     """Now-anchored (exposition, ring) fixture. `fire` burns at 8x, `clear` is healthy."""
     if kind not in ("fire", "clear"):
         raise TrackError("fixture refused: expected fire or clear")
-    # Five-minute steps at 8x burn (25 genuine, 1 slow each): all but the
-    # last form the restored ring and the last is the fresh scrape, because
-    # the evaluator lags receive counters one scrape behind moves. A ring
-    # that already contains the exposition has an empty common window and
-    # stays silent by design. The five-minute cadence is load-bearing: the
-    # slow long-window baseline sits one long window behind the previous
-    # scrape, so anything coarser than ten minutes prunes its own baseline
-    # and the ticket can never fire.
     step = 300
     snapshots = 84
     ring = []
@@ -298,8 +279,6 @@ def fixture_inputs(kind, now):
                 "duplicate": 0,
                 "fastMoves": fast,
             })
-    # Checked-in complete companions keep proof mode under the same strict
-    # scrape contract as live mode. The driver never fills missing live series.
     try:
         companions = (REPO_ROOT / "scripts" / "fixtures" / "slow-burn-companion.prom").read_text(
             encoding="utf-8")
@@ -351,8 +330,6 @@ def gh_with_body(args, body, repo, token_env):
         try:
             scratch.cleanup()
         except OSError:
-            # gh may already have accepted the write; a leftover scratch
-            # directory must not turn that into a failure with no receipt.
             pass
 
 
@@ -581,9 +558,6 @@ def main(argv=None, env=None):
     next_ring = verdict["ring"]
     evidence["ring_size"] = len(next_ring)
     if verdict["held"]:
-        # The join series were unusable: the previous firing state holds, so
-        # this run decides nothing. It must not file, refresh, resolve, close
-        # or rewrite the ring; silence here is not recovery.
         evidence["verdict"] = "held"
         Path(args.evidence_out).write_text(json.dumps(evidence, indent=2) + "\n",
                                            encoding="utf-8")
@@ -595,10 +569,6 @@ def main(argv=None, env=None):
     elif slow_covered:
         evidence["verdict"] = "clear"
     else:
-        # The slow windows lack full history (late start, a coarse cadence,
-        # or a rebuilt ring): this is unknown, not a clear. The ring still
-        # persists so history rebuilds, but no issue is filed, refreshed or
-        # closed; silence here is not recovery.
         evidence["verdict"] = "unknown"
         if args.fixture == "live":
             Path(args.ring).write_text(json.dumps(next_ring) + "\n", encoding="utf-8")

@@ -104,10 +104,6 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
             self.assertNotIn(HEADER_SENTINEL, text)
             self.assertNotIn("SENTINEL_DUP", text)
 
-    # -- controls: valid bodies keep byte-identical verdicts -----------------
-
-    # -- /health duplicates: zero grading from the refused body --------------
-
     def assert_health_refused(self, health_raw: bytes):
         headers = {"X-Dup-Sentinel": HEADER_SENTINEL}
         code, results, _, out, receipt_text, receipt = self.drive(
@@ -118,12 +114,10 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assert_no_raw_echo(out, receipt_text, results["FAIL health"])
         self.assertIsNotNone(receipt)
         self.assertEqual(receipt["result"], "fail")
-        # The readyz leg still grades from its own valid body.
         self.assertEqual(receipt["build_revision"], SHA)
         self.assertEqual(self.requested, [STAGING + "/health", STAGING + "/readyz"])
 
     def test_health_conflicting_ok_then_degraded_refused(self):
-        # Last-wins today grades "degraded" (FAIL for the wrong reason).
         self.assert_health_refused(b'{"status": "ok", "status": "degraded"}')
 
     def test_health_nested_duplicate_refused(self):
@@ -136,8 +130,6 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
         raw = b'{"status": "ok", "\\u0073\\u0074\\u0061\\u0074\\u0075\\u0073": "ok"}'
         self.assertEqual(json.loads(raw), {"status": "ok"})
         self.assert_health_refused(raw)
-
-    # -- /readyz duplicates: no breakdown, no identity from refused bytes ----
 
     def assert_readyz_refused(self, readyz_raw: bytes, status=200):
         headers = {"X-Dup-Sentinel": HEADER_SENTINEL}
@@ -157,12 +149,10 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assertIsNone(receipt.get("gateway_failure_root_cause"))
 
     def readyz_with(self, fragment: bytes) -> bytes:
-        # Splice a duplicate fragment into an otherwise valid readyz body.
         base = ready_report()
         prefix = json.dumps({k: base[k] for k in ("components", "jobs")})[:-1].encode()
         suffix = b', "build_revision": "%s", "build_id": "%s"}' % (
             base["build_revision"].encode(), base["build_id"].encode())
-        # Caller supplies the duplicate pair; we keep the valid tail.
         return prefix + b", " + fragment + suffix
 
     def test_readyz_build_revision_conflicting_both_orders_refused(self):
@@ -172,15 +162,12 @@ class DuplicateKeyAcceptanceTests(unittest.TestCase):
                 self.requested = []
                 frag = ('"build_revision": "%s", "build_revision": "%s"'
                         % (first, second)).encode()
-                # Build the full body manually: components/jobs + dup + build_id.
                 base = ready_report()
                 raw = (json.dumps({"components": base["components"],
                                             "jobs": base["jobs"]})[:-1].encode()
                        + b", " + frag
                        + (' , "build_id": "%s"}' % BUILD_ID).encode())
                 self.assert_readyz_refused(raw)
-
-    # -- seam: the JSON decode itself must refuse -----------------------------
 
 if __name__ == "__main__":
     unittest.main()

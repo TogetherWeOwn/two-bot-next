@@ -62,8 +62,6 @@ PROBE_READYZ_DUP = "GET /readyz: carries duplicate JSON object keys"
 SYNTH_REST_DUP = "Discord REST read carries duplicate JSON object keys"
 SYNTH_FRAME_DUP = "gateway frame carries duplicate JSON object keys"
 
-# The shared shape token every refusal must carry (and the only
-# duplicate-related wording allowed: no key, value, path or body).
 DUP_TOKEN = "duplicate JSON object keys"
 
 HOSTILE_KEY = "SENTINEL_dupkey_F3_hostile_9f31"
@@ -114,16 +112,13 @@ class SmokeIdentityDuplicateTests(unittest.TestCase):
         self.assertIn(DUP_TOKEN, str(caught.exception))
 
     def test_id_conflicting_orders_refused(self):
-        # Last-wins would pass one order (correct id wins) and fail the
-        # other with the wrong vocabulary ("not the staging application").
-        # Both must refuse with the duplicate vocabulary instead.
         good = f'{{"id": "{STAGING_APP}"}}'
         bad = f'{{"id": "{OTHER_APP}"}}'
         self.assert_get_json_refuses(
             ('{"id": "%s", "username": "x", "id": "%s"}' % (OTHER_APP, STAGING_APP)).encode())
         self.assert_get_json_refuses(
             ('{"id": "%s", "username": "x", "id": "%s"}' % (STAGING_APP, OTHER_APP)).encode())
-        self.assertNotEqual(good, bad)  # the orders genuinely conflict
+        self.assertNotEqual(good, bad)
 
     def test_valid_identity_still_authenticates(self):
         fetch = smoke_fetch({self.identity_url(): smoke_body(

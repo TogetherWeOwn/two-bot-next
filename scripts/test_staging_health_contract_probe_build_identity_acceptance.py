@@ -49,7 +49,6 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER_SHA = "fedcba9876543210fedcba9876543210fedcba98"
 BUILD_ID = "37512552064-1"
 
-# Assembled at runtime so no credential-shaped literal sits in the source.
 CREDENTIAL_URL = "".join(
     ("https://", "fixture-user", ":", "synthetic-fixture-secret",
      "@evil.example", "/collect?x=1"))
@@ -78,7 +77,6 @@ def with_field(field, value):
 
 class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the probe only gets fake fetches here.
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -112,7 +110,6 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
             try:
                 code = probe.main(argv, fetch_fn=self.fetch(routes))
             except SystemExit as exit_:
-                # An argparse-style input refusal is still an exit code.
                 code = exit_.code if isinstance(exit_.code, int) else 1
         receipt_text = (Path(self.evidence).read_text()
                         if Path(self.evidence).exists() else None)
@@ -131,24 +128,16 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
         self.assertIsNotNone(receipt, "a failed build check still writes a receipt")
         self.assertEqual(self.verdicts(receipt)["build"], "fail")
         self.assertEqual(receipt["result"], "fail")
-        # Negative receipts retain no rejected identity value in either field.
         self.assertIsNone(receipt.get("build_revision"))
         self.assertIsNone(receipt.get("build_id"))
         for sentinel in sentinels:
-            # Short shapes ("-1", "1_2") occur in dates and summaries by
-            # chance; their FAIL + null-receipt assertions above still bind.
             if not sentinel or len(sentinel) < 8:
                 continue
             self.assertNotIn(sentinel, out)
             self.assertNotIn(sentinel, err)
             self.assertNotIn(sentinel, receipt_text)
-        # The probe stays read-only: exactly the two documented GET routes.
         self.assertEqual(self.requested, [STAGING + "/health", STAGING + "/readyz"])
         return out, receipt
-
-    # -- controls: canonical identities keep their current behaviour ---------
-
-    # -- the unstamped pair: permitted, explicit, never a matched pin -------
 
     def test_unstamped_pair_never_matches_a_supplied_pin(self):
         code, out, _, _, receipt = self.drive(ready("unknown", "unknown"),
@@ -157,14 +146,11 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
         self.assertIn("PASS readyz", out)
         self.assertIn("FAIL build", out)
         self.assertNotIn("matches the expected SHA", out)
-        # The fixed unstamped pair is safe evidence; the pin stays unmatched.
         self.assertEqual(receipt["build_revision"], "unknown")
         self.assertEqual(receipt["build_id"], "unknown")
         self.assertEqual(receipt["expected_sha"], SHA)
         self.assertEqual(self.verdicts(receipt)["build"], "fail")
         self.assertEqual(receipt["result"], "fail")
-
-    # -- malformed remote identity: build fails, nothing is echoed ----------
 
     def test_arbitrary_printable_revision_fails_build_without_echo(self):
         sentinel = "noncanonical-printable-sentinel"
@@ -192,14 +178,9 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
                 self.assert_rejected_without_echo(with_field(field, value), fragment)
 
     def test_malformed_remote_identity_never_matches_the_same_pin_text(self):
-        # Even byte-identical non-canonical text on both sides is no match:
-        # the pin itself is refused before any request (see pin tests), and
-        # a canonical pin cannot equal a malformed revision.
         sentinel = "noncanonical-printable-sentinel"
         self.assert_rejected_without_echo(ready(sentinel), sentinel,
                                           extra=("--expected-sha", SHA))
-
-    # -- malformed local pin: input refusal before any request --------------
 
     def assert_pin_refused(self, pin, *extra, env=None):
         code, out, err, receipt_text, receipt = self.drive(ready(), *extra, env=env)
@@ -208,30 +189,26 @@ class StagingBuildIdentityAcceptanceTests(unittest.TestCase):
         self.assertIsNone(receipt_text, "no evidence may be written on a pin refusal")
         self.assertIsNone(receipt)
         fragment = pin.strip()
-        # Short pins ("unknown", "abc123") are generic vocabulary; the
-        # exit-2 + zero-request + no-evidence assertions above still bind.
         if fragment and len(fragment) >= 8:
             self.assertNotIn(fragment, out)
             self.assertNotIn(fragment, err)
             self.assertNotIn(CREDENTIAL_FRAGMENT, out + err)
 
     def test_malformed_cli_pins_refuse_before_any_request(self):
-        for pin in ("abc123",                                            # short
-                    "deadbeef",                                          # short hex
-                    "0123456789abcdef0123456789abcdef0123456",           # 39 hex
-                    "0123456789abcdef0123456789abcdef012345678",         # 41 hex
-                    "0123456789ABCDEF0123456789ABCDEF01234567",          # uppercase
-                    "ghij" * 10,                                         # non-hex
-                    "unknown",                                           # unstamped marker
-                    " " + SHA,                                           # padded
+        for pin in ("abc123",
+                    "deadbeef",
+                    "0123456789abcdef0123456789abcdef0123456",
+                    "0123456789abcdef0123456789abcdef012345678",
+                    "0123456789ABCDEF0123456789ABCDEF01234567",
+                    "ghij" * 10,
+                    "unknown",
+                    " " + SHA,
                     "malformed-pin-sentinel",
                     CREDENTIAL_URL,
                     "a" * 5000):
             with self.subTest(pin=pin[:24]):
                 self.reset()
                 self.assert_pin_refused(pin, "--expected-sha", pin)
-
-    # -- seams below the CLI: reasons and the receipt shape itself -----------
 
 if __name__ == "__main__":
     unittest.main()

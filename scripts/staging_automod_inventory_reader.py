@@ -41,8 +41,6 @@ def read_inventory(workflow_sha, run_id, api=github):
             and all(number(mapping(run.get(key)).get("id")) == REPOSITORY_ID
                     for key in ("repository", "head_repository")), "invalid_inventory_run")
     run_identity(run, WORKFLOW, "workflow_dispatch")
-    # The pinned producer also checks the job's protected runner ref and
-    # verifies dispatch again before it publishes this uniquely named artifact.
     verify_protected_main(workflow_sha, api)
 
     listing = mapping(api(f"{route}/artifacts?per_page=2"))
@@ -61,7 +59,6 @@ def read_inventory(workflow_sha, run_id, api=github):
             and number(inventory.get("schema_version")) == 1 and inventory.get("workflow_sha") == workflow_sha
             and number(inventory.get("workflow_run_id")) == int(run_id), "invalid_inventory_provenance")
     plan = checked_plan_summary(inventory["plan"])
-    # The AutoMod admission and action approvals own the database gate.
     allowed = ((("provider_only", "plan_not_supplied"),) if plan is None
                else (("full_tuple", "verified"), ("provider_only", "worker_unsupported")))
     require((inventory["verification"], inventory["runtime_database"]) in allowed, "invalid_inventory_plan")
@@ -76,7 +73,7 @@ def main(argv, api=github):
         require(len(argv) == 2, "invalid_inventory_pin")
         inventory = read_inventory(argv[0], argv[1], api)
         output = json.dumps(inventory, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-        require(len(output) < MAX_OUTPUT_BYTES, "inventory_projection_too_large")  # Include the newline.
+        require(len(output) < MAX_OUTPUT_BYTES, "inventory_projection_too_large")
         print(output)
     except (GateError, ProofError, KeyError, OSError, TypeError, ValueError, OverflowError, ZlibError):
         print("Staging inventory evidence unconfirmed", file=sys.stderr)

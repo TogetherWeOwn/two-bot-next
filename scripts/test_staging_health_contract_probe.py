@@ -31,7 +31,6 @@ READY = {
 
 class HealthContractProbeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the probe only gets fake fetches here.
         guard = mock.patch.object(probe.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -73,8 +72,6 @@ class HealthContractProbeTests(unittest.TestCase):
         self.assertIn(reason, results[f"FAIL {name}"])
 
     def assert_readyz_unreadable(self, reason, code, results):
-        # An unparseable readyz body fails both the breakdown and the build
-        # identity (no body to read it from); health still answers.
         self.assertEqual(code, 1)
         self.assertEqual(set(results), {"PASS health", "FAIL readyz", "FAIL build"})
         self.assertIn(reason, results["FAIL readyz"])

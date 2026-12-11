@@ -21,9 +21,6 @@ NODE = shutil.which("node")
 DRIVER = Path(__file__).resolve().parent.parent / "wrangler" / "scripts" / "slow-burn-decide.mjs"
 
 def setUpModule():
-    # main() defaults its ring, coverage and evidence paths to the cwd. Run
-    # the module from private scratch so the suite never writes into the
-    # checkout it was started from.
     scratch = tempfile.TemporaryDirectory(prefix="slow-burn-tracker-cwd-")
     previous = Path.cwd()
     os.chdir(scratch.name)
@@ -193,8 +190,6 @@ class TrackerUnitTests(unittest.TestCase):
         self.assertEqual(writes, [])
 
     def test_body_scratch_cleanup_failure_keeps_the_completed_write(self):
-        # gh has already accepted the write; a cleanup fault must not turn
-        # that into a failure with no receipt for the completed action.
         fake = FakeGh()
         with mock.patch("subprocess.run", fake), \
                 mock.patch.object(tracker.tempfile.TemporaryDirectory, "cleanup",
@@ -219,8 +214,6 @@ class TrackerUnitTests(unittest.TestCase):
         self.assertEqual(stored["action"], "none")
 
     def test_uncovered_windows_never_close_and_keep_the_ring(self):
-        # Slow windows without full history are unknown, not clear: the open
-        # card stays open, yet the ring still persists so history rebuilds.
         now = 1_700_000_000
         body = tracker.with_marker("firing", now - 3600)
         fake = FakeGh([{"number": 7,
@@ -310,8 +303,6 @@ class TrackerUnitTests(unittest.TestCase):
 class TrackerDriverTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        # Hand-built cadence fixtures need every companion series a Worker
-        # scrape requires; keep fixture_inputs itself under test unchanged.
         fixture = (DRIVER.parent.parent / "test" / "fixtures" / "metrics.ts").as_uri()
         import subprocess
         completed = subprocess.run(
@@ -382,7 +373,6 @@ class TrackerCacheDuplicateKeyTests(unittest.TestCase):
         self.assertEqual(tracker._load_sidecar_dict(str(sidecar)), {})
         self.assertIsNone(tracker.load_covered_at(str(sidecar)))
 
-# Keep protected intake acceptance tests in the existing CI entrypoint.
 from test_slow_burn_tracker_intake_acceptance import TrackerIntakeAcceptanceTests
 from test_slow_burn_tracker_scratch_acceptance import TrackerScratchAcceptanceTests
 

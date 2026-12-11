@@ -31,9 +31,6 @@ recorded on each fixture case, not here.
 import json
 from pathlib import Path
 
-# Pinned surfaces, transcribed from the authorities named above. The offline
-# suite asserts each literal still appears in its source file, so copy drift
-# fails the test instead of silently redefining the shape.
 MANAGE_SERVER_DENIAL = (
     "You need the Manage Server permission to use this command. "
     "Ask a server admin to grant it."

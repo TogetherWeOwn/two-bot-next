@@ -19,14 +19,11 @@ OTHER_GUILD = "9999999999999999999"
 STAGING_APP = "1469137636663758888"
 OTHER_APP = "1111111111111111111"
 TOKEN = "RAW_SECRET_SENTINEL_never_disclose_bot_token"
-# Both bodies fit BODY_CAP, so the decoder, not the size cap, must refuse them.
 DEEP_ARRAY = b"[" * 32768 + b"]" * 32768
 DEEP_OBJECT = b'{"":' * 13000 + b"{}" + b"}" * 13000
 
 class PrepTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the skeleton only gets fixture
-        # fetches here (it has no network code of its own).
         guard = mock.patch("urllib.request.OpenerDirector.open",
                            side_effect=AssertionError("network access in a unit test"))
         guard.start()

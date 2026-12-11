@@ -55,10 +55,6 @@ import time
 
 from script_intake import decode_legacy_json
 
-# Pinned identity guards. Sources: crates/core/src/backup/guild_config.rs
-# (TWO_STAGING_GUILD_ID, STAGING_BOT_APPLICATION_ID) and
-# crates/cutover/src/lib.rs (LIVE_GUILD_ID). No snowflake may be added here
-# without updating those authorities first.
 STAGING_GUILD_ID = "1545644954272137297"
 LIVE_GUILD_ID = "326474832151838730"
 STAGING_APPLICATION_ID = "1469137636663758888"
@@ -70,7 +66,6 @@ MOCK_TRANSPORT = "mock-local-fixtures"
 BODY_CAP = 64 << 10
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -220,7 +215,6 @@ def read_command(fetch_fn, app_id, guild_id, name, command_id):
     fault = identity_fault(detail, guild_id)
     if fault is not None:
         return Result(name, False, "command resource " + fault, command_id=command_id)
-    # The detail version is admitted on its own; drift from the list is allowed.
     version = detail["version"]
     return Result(name, True,
                   f"registered in the staging guild (version {version})",
@@ -249,8 +243,6 @@ def run(guild_id, fetch_fn):
         entries = get_json(fetch_fn, f"{API}/applications/{app_id}/guilds/{guild}/commands")
         if not isinstance(entries, list):
             raise PrepError("command list answered 200 without a list")
-        # Admit every target before the first resource read: one malformed or
-        # ambiguous entry means the list itself is not trusted for any URL.
         targets = (CONTROL_COMMAND, *PREP_COMMANDS)
         admitted = [admit_entry(guild, entries, name) for name in targets]
         trusted = all(command_id is not None or reason == NOT_REGISTERED
@@ -291,16 +283,12 @@ def parse_args(argv):
 
 def main(argv=None, fetch_fn=None):
     args = parse_args(argv)
-    # An injected fetch always wins: tests drive every refusal through
-    # doubles, and the CLI only builds fixtures when --mock is passed.
     fetch = fetch_fn if fetch_fn is not None else (fixture_fetch() if args.mock else None)
     origin, results = run(args.guild_id, fetch)
     for result in results:
         print(result.line())
     failed = sum(not result.ok for result in results)
     if origin is None:
-        # Fence, transport or endpoint refusal: nothing to attest, and no
-        # transport label is claimed on a run that sent nothing.
         return 2 if any(r.name == "guild-fence" for r in results) else 1
     print(f"staging-guild E2E prep: {len(results) - failed}/{len(results)} checks passed"
           f" ({MOCK_TRANSPORT})")

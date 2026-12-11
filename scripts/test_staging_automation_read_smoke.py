@@ -21,7 +21,6 @@ OTHER_GUILD = "9999999999999999999"
 STAGING_APP = "1469137636663758888"
 OTHER_APP = "1111111111111111111"
 TOKEN = "RAW_SECRET_SENTINEL_never_disclose_bot_token"
-# Both bodies fit BODY_CAP, so the decoder, not the size cap, must refuse them.
 DEEP_ARRAY = b"[" * 32768 + b"]" * 32768
 DEEP_OBJECT = b'{"":' * 13000 + b"{}" + b"}" * 13000
 
@@ -39,7 +38,6 @@ COMMANDS = [
 
 class AutomationReadSmokeTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the smoke only gets fake fetches here.
         guard = mock.patch.object(smoke.urllib.request.OpenerDirector, "open",
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
@@ -173,7 +171,6 @@ class BodyCapRefusalTests(unittest.TestCase):
         base = json.dumps({"id": STAGING_APP, "note": sentinel}).encode()
         body = base + b" " * (smoke.BODY_CAP + 1 - len(base))
         self.assertEqual(len(body), smoke.BODY_CAP + 1)
-        # Still valid JSON (trailing whitespace): the old parser would accept.
         self.assertEqual(json.loads(body)["note"], sentinel)
         routes[f"{smoke.API}/users/@me"] = (200, body)
         code, out = self.run_main(routes)

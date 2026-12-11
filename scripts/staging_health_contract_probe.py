@@ -68,10 +68,6 @@ USER_AGENT = "two-bot-next-staging-health-contract-probe/1.0 (read-only E2E)"
 PREVIEW_HEADER = "x-two-staging-preview"
 
 REQUIRED_COMPONENTS = ("process", "gateway", "database", "token_invalid")
-# Per-surface allowlist: exactly the four components the container serves
-# (crates/bot/src/server.rs readiness_report + with_token_state). No
-# optionals on this surface; anything else is refused with fixed vocabulary
-# naming no component data.
 ALLOWED_COMPONENTS = frozenset({"process", "gateway", "database", "token_invalid"})
 STATUSES = ("ready", "starting", "down")
 FAILURE_PHASE = "durable_gateway"
@@ -89,7 +85,6 @@ FAILURE_CLASSES = frozenset({
     "gateway_runtime_failed",
     "gateway_task_panicked",
 })
-# This class records the failed read step, not its schema/ACL/connectivity cause.
 CHECKPOINT_READ_CLASS = "checkpoint_load_failed"
 
 
@@ -232,8 +227,6 @@ def parse_readyz(status, value):
                        and row[1] in STATUSES for row in components)):
         raise ProbeError(f"readyz {status} without the bot's component breakdown "
                          "(ownership refusal or broken deploy)")
-    # Reject duplicates before any readiness math: last-wins would let a
-    # later ready mask an earlier down.
     names = [row[0] for row in components]
     if len(set(names)) != len(names):
         raise ProbeError(f"readyz {status} repeats a component name")
@@ -417,7 +410,6 @@ def main(argv=None, fetch_fn=fetch):
     failed = sum(not result.ok for result in results)
     print(f"staging health-contract probe: {len(results) - failed}/{len(results)} checks passed")
     if origin is None:
-        # Origin/input fence refusal: no request was sent, nothing to attest.
         return 2
     receipt = {"origin": origin,
                "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

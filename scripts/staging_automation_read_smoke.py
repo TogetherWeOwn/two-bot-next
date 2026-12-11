@@ -78,10 +78,6 @@ from script_intake import (
     unique_object as _unique_json_object,
 )
 
-# Pinned identity guards. Sources: crates/core/src/backup/guild_config.rs
-# (TWO_STAGING_GUILD_ID, STAGING_BOT_APPLICATION_ID) and
-# crates/cutover/src/lib.rs (LIVE_GUILD_ID). No snowflake may be added here
-# without updating those authorities first.
 STAGING_GUILD_ID = "1545644954272137297"
 LIVE_GUILD_ID = "326474832151838730"
 STAGING_APPLICATION_ID = "1469137636663758888"
@@ -99,7 +95,6 @@ SLASH_COMMAND_TYPE = 1
 NOT_REGISTERED = "not registered in the staging guild"
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -261,7 +256,6 @@ def read_command(fetch_fn, app_id, guild_id, name, command_id):
     fault = identity_fault(detail, app_id, guild_id)
     if fault is not None:
         return Result(name, False, "command resource " + fault, command_id=command_id)
-    # The detail version is admitted on its own; drift from the list is allowed.
     version = detail["version"]
     return Result(name, True, f"registered in the staging guild (version {version})",
                   command_id=command_id, version=version)
@@ -288,8 +282,6 @@ def run(guild_id, token, fetch_fn=None):
         entries = get_json(fetch, f"{API}/applications/{app_id}/guilds/{guild}/commands")
         if not isinstance(entries, list):
             raise SmokeError("command list answered 200 without a list")
-        # Admit every target before the first resource read: one malformed or
-        # ambiguous entry means the list itself is not trusted for any URL.
         targets = (CONTROL_COMMAND, *AUTOMATION_COMMANDS)
         admitted = [admit_entry(app_id, guild, entries, name) for name in targets]
         trusted = all(command_id is not None or reason == NOT_REGISTERED
@@ -335,7 +327,6 @@ def main(argv=None, fetch_fn=None):
     failed = sum(not result.ok for result in results)
     print(f"staging automation read smoke: {len(results) - failed}/{len(results)} checks passed")
     if origin is None:
-        # Fence, credential or endpoint refusal: nothing to attest.
         return 2 if any(r.name == "guild-fence" for r in results) else 1
     receipt = {"application_id": origin["application_id"],
                "guild_id": origin["guild_id"],
