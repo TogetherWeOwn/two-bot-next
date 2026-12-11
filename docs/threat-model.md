@@ -588,17 +588,6 @@ characterize the remaining clock-policy gap:
   mark, past-tolerance reads refuse without moving the mark, and a restored
   mark refuses an earlier clock while resuming at/above it.
 
-New since the prior review (source regressions, not HTTP, deployment or DB
-acceptance tests): four signing/key/moderation property tests in the same file,
-`crates/core/tests/moderation_caps.rs` (inclusive edges, adjacent refusals,
-non-echoing errors, builder parity), `database_url` allowlist/passfile tests,
-and member/channel-moderation/ticket suites. Existing durable-store CI covers
-transaction races/restarts/ambiguous outcomes. No local cargo toolchain exists
-in this run (`cargo: command not found`), so neither `cargo fmt --check` nor
-the bounded-cache compile ran locally; hosted CI (check + pr-lint + gitleaks)
-on the exact head is the merge gate. Do not bypass the cache wrapper or create
-another controller target.
-
 F3 key-spec and body-shape refusals ([TOG-12243](/TOG/issues/TOG-12243)), same
 file unless noted; the canonical string, signed fields and frozen vectors are
 unchanged:

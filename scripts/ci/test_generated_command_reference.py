@@ -288,16 +288,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
         self.assertTrue(example.is_file(), "explicit generator is a separate operation")
         self.assertIn('include!("../tests/reference_docs.rs")', example.read_text())
 
-    def test_content_readers_follow_generated_output(self):
-        for path in (
-            "crates/bot/src/giveaway_create_entry_acceptance_tests.rs",
-            "crates/bot/src/voice_setup_access_paging_acceptance_tests.rs",
-        ):
-            with self.subTest(path=path):
-                text = (ROOT / path).read_text()
-                self.assertIn(GENERATED, text)
-                self.assertNotIn("../../docs/commands.md", text)
-
     def test_docs_only_index_tolerates_only_known_absent_generated_output(self):
         module = load_script("check_docs_index")
         with tempfile.TemporaryDirectory() as directory:

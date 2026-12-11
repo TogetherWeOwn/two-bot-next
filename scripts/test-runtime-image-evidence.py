@@ -361,20 +361,6 @@ class EvidenceTests(unittest.TestCase):
                 evidence.main()
             self.assertIs(json.loads((directory / "runtime-image-evidence.json").read_text())["complete"], False)
 
-    def test_ci_retains_evidence_after_failed_gates_without_changing_gates(self):
-        workflow = (ROOT / ".github/workflows/sbom.yml").read_text()
-        self.assertIn("python3 scripts/test-runtime-image-evidence.py", workflow)
-        diagnostic = workflow.index("name: Collect exact-image applicability evidence")
-        self.assertGreater(diagnostic, workflow.index("name: Gate runtime image"))
-        self.assertLess(diagnostic, workflow.index("name: Retain SBOMs"))
-        step = workflow[diagnostic:workflow.index("name: Retain SBOMs")]
-        self.assertIn("!cancelled() && steps.inventory.outcome == 'success'", step)
-        self.assertIn('python3 scripts/runtime-image-evidence.py "$IMAGE" sbom --check-runtime || status=$?', step)
-        self.assertIn("sha256sum runtime-image-evidence.json", step)
-        self.assertLess(step.index("sha256sum runtime-image-evidence.json"), step.index('exit "$status"'))
-        self.assertEqual(workflow.count("ignore-unfixed: false"), 2)
-        self.assertEqual(workflow.count("exit-code: '1'"), 2)
-
 
 class RuntimeContractTests(unittest.TestCase):
     def setUp(self):

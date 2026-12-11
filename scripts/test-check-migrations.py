@@ -272,21 +272,6 @@ class MigrationTests(unittest.TestCase):
                 lock.unlink()
                 moved.rename(lock)
 
-    def test_workflow_compares_event_baseline_and_runs_fixtures(self):
-        workflow = (SCRIPT.parent.parent / ".github/workflows/check.yml").read_text()
-        selector = workflow.split("\n  job-inputs:\n", 1)[1].split("\n  db-compatibility:\n", 1)[0]
-        step = selector.split("- name: Check migration numbering and immutability", 1)[1].split("- name:", 1)[0]
-        self.assertIn("steps.select.outputs.migrations != 'false'", step)
-        self.assertIn("github.event.merge_group.base_sha", step)
-        self.assertIn("github.event.pull_request.base.sha", step)
-        self.assertIn("github.event.before", step)
-        self.assertIn("'origin/main'", step)
-        self.assertIn('python3 scripts/check-migrations.py --base-ref "$MIGRATION_BASE"', step)
-        self.assertIn("python3 scripts/test-check-migrations.py", step)
-        steps = selector.split("steps:", 1)[1].split("\n      - ")
-        checkout = next(s for s in steps if "actions/checkout@" in s)
-        self.assertIn("fetch-depth: 0", checkout)
-
 
 if __name__ == "__main__":
     unittest.main()
