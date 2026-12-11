@@ -573,6 +573,21 @@ mod tests {
     }
 
     #[test]
+    #[should_panic(expected = "S3 endpoint was validated at configuration load")]
+    fn sign_put_refuses_an_endpoint_that_skipped_validation() {
+        let mut unvalidated = target();
+        unvalidated.endpoint =
+            Secret::new("https://acct.r2.cloudflarestorage.com/?X-Amz-Credential=x#f".to_owned());
+        sign_put(
+            &unvalidated,
+            "two-bot/f.gz",
+            b"data",
+            "20260903T041700Z",
+            "20260903",
+        );
+    }
+
+    #[test]
     fn signing_key_matches_the_aws_worked_example() {
         // Key, date, region, service and expected hex are the ones in the
         // spec. If this line ever needs changing to make the suite pass, the
