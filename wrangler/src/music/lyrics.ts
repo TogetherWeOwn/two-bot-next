@@ -172,6 +172,8 @@ const SYNCED = "-# Synced lyrics";
 const MOVED_ON = "Playback moved on. Open Synced lyrics again for the current song.";
 const LINE_UNITS = 300;
 const BAR_CELLS = 34;
+// The elapsed time and bar are edited only this often, which keeps a long
+// song well under Discord's message edit limits.
 const CLOCK_EDIT_MS = 5_000;
 
 function clock(ms: number): string {

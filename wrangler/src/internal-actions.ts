@@ -10,6 +10,8 @@ export const RECEIVER_PORT = 8091;
  * TOG-16851: the Containers port check and `containerFetch` cannot reach a
  * loopback-only socket inside the Container, so the receiver listens on all interfaces.
  */
+// The Containers port check and `containerFetch` cannot reach a loopback-only
+// socket inside the Container, so the receiver listens on all interfaces.
 export const RECEIVER_BIND = `0.0.0.0:${RECEIVER_PORT}`;
 export const CONTAINER_MARKER = "TWO_INTERNAL_CONTAINER";
 export const CONTAINER_MARKER_VALUE = "1";

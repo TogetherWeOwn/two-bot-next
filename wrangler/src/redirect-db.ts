@@ -1,3 +1,6 @@
+// One Client per request: Hyperdrive owns the pool, and a Worker I/O object
+// must not outlive the request that created it.
+// https://developers.cloudflare.com/hyperdrive/examples/connect-to-postgres/postgres-drivers-and-libraries/node-postgres/
 import { Client } from "pg";
 import { DB_TIMEOUT_MS, type ConnectFn } from "./redirect-store.ts";
 
