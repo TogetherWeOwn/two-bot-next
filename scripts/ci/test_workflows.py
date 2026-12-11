@@ -1,8 +1,10 @@
 from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
+import ast
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -424,6 +426,168 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(profile["junit"]["path"], "junit.xml")
         self.assertEqual(profile.get("retries"), 1)
         self.assertIs(profile.get("fail-fast"), False)
+
+
+def named_step(job, name):
+    return next(s for s in job["steps"] if s.get("name") == name)
+
+
+class WorkflowRuleTests(unittest.TestCase):
+    def setUp(self):
+        self.workflows = load_workflows()
+
+    def test_music_deploy_requires_ci_jobs_that_exist(self):
+        guard = self.workflows["deploy-music-production.yml"]["jobs"]["guard"]["steps"][0]["run"]
+        required = re.search(r"REQUIRED_CHECKS = \(([^)]*)\)", guard).group(1)
+        names = {job.get("name") for job in self.workflows["ci.yml"]["jobs"].values()}
+        for check in re.findall(r'"([^"]+)"', required):
+            self.assertIn(check, names, f"ci.yml has no job named {check!r}; music deploys could never admit")
+
+    def test_music_deploys_never_run_install_scripts(self):
+        for name in ("deploy-music-production.yml", "deploy-music-staging.yml"):
+            for job in self.workflows[name]["jobs"].values():
+                for step in job.get("steps", []):
+                    if "npm ci" in step.get("run", ""):
+                        self.assertIn("--ignore-scripts", step["run"], name)
+
+    def test_release_never_cancels_or_drops_a_queued_release(self):
+        concurrency = self.workflows["release.yml"]["concurrency"]
+        self.assertEqual(concurrency["cancel-in-progress"], "false")
+        self.assertEqual(concurrency.get("queue"), "max")
+
+    def test_release_announcement_never_fails_a_published_release(self):
+        job = self.workflows["release.yml"]["jobs"]["announce_discord"]
+        self.assertEqual(named_step(job, "Announce release on Discord")["continue-on-error"], "true")
+
+    def test_pr_size_runs_no_pull_request_code(self):
+        workflow = self.workflows["pr-size.yml"]
+        self.assertIn("pull_request_target", workflow["on"])
+        for name, job in workflow["jobs"].items():
+            for step in job.get("steps", []):
+                self.assertFalse(str(step.get("uses", "")).startswith("actions/cache"), name)
+                self.assertNotRegex(step.get("run", ""), r"\b(?:npm|pnpm|yarn|cargo|pip|make)\s", name)
+
+    def test_ci_imports_build_cache_only_on_mains_chain(self):
+        container = self.workflows["ci.yml"]["jobs"]["container"]
+        scope = next(s for s in container["steps"] if s.get("id") == "cache_scope")
+        build = next(s for s in container["steps"] if s.get("id") == "build")
+        for key in ("cache-from", "cache-to"):
+            self.assertIn("steps.cache_scope.outputs.trusted-cache == 'true'", build["with"][key])
+        cases = (("pull_request", "main", "refs/pull/1/merge", "true"),
+                 ("pull_request", "feature", "refs/pull/1/merge", "false"),
+                 ("push", "", "refs/heads/main", "true"),
+                 ("push", "", "refs/heads/feature", "false"),
+                 ("workflow_dispatch", "", "refs/heads/Main", "false"))
+        with tempfile.TemporaryDirectory() as directory:
+            output = Path(directory) / "output"
+            for event, base, ref, trusted in cases:
+                output.write_text("")
+                env = {"PATH": "/usr/bin:/bin", "GITHUB_OUTPUT": str(output), "CACHE_EVENT": event,
+                       "CACHE_BASE_REF": base, "CACHE_REF": ref}
+                subprocess.run(["bash", "-c", scope["run"]], env=env, check=True, timeout=30)
+                self.assertEqual(output.read_text(), f"trusted-cache={trusted}\n", (event, base, ref))
+
+    def test_slow_burn_tracker_keeps_its_five_minute_cadence(self):
+        self.assertEqual(self.workflows["slow-burn-tracker.yml"]["on"]["schedule"], [{"cron": "*/5 * * * *"}])
+
+    def test_slow_burn_fixture_proofs_hold_no_staging_bearer(self):
+        fixture = self.workflows["slow-burn-tracker.yml"]["jobs"]["fixture"]
+        self.assertNotIn("environment", fixture)
+        secrets = set(re.findall(r"secrets\.(\w+)", yaml.safe_dump(fixture)))
+        self.assertLessEqual(secrets, {"GITHUB_TOKEN"})
+        self.assertNotIn("vars.", yaml.safe_dump(fixture))
+
+    def test_slow_burn_ring_is_restored_and_saved_in_separate_steps(self):
+        tracker = self.workflows["slow-burn-tracker.yml"]["jobs"]["tracker"]
+        uses = [str(s.get("uses", "")).split("@")[0] for s in tracker["steps"]]
+        self.assertNotIn("actions/cache", uses, "a full cache step saves the stale ring in its post phase")
+        self.assertIn("actions/cache/restore", uses)
+        save = next(s for s in tracker["steps"] if str(s.get("uses", "")).startswith("actions/cache/save@"))
+        self.assertNotIn("restore-keys", save["with"])
+
+    def test_periodic_readers_only_observe_the_staging_window(self):
+        for workflow, job in (("slow-burn-tracker.yml", "tracker"), ("synthetic-user-flow.yml", "staging")):
+            job = self.workflows[workflow]["jobs"][job]
+            self.assertEqual(job["environment"]["deployment"], "false", workflow)
+            calls = [line for step in job["steps"] for line in step.get("run", "").splitlines()
+                     if "staging-use" in line]
+            self.assertEqual(calls, ["node wrangler/scripts/staging-use.mjs observe"], workflow)
+
+    def test_staging_migrate_refusal_fails_the_job(self):
+        jobs = self.workflows["staging-migrate.yml"]["jobs"]
+        for name in ("plan", "apply"):
+            run = named_step(jobs[name], "Run")
+            self.assertEqual(run["shell"], "bash", name)
+            self.assertTrue(run["run"].startswith("set -o pipefail\n"), name)
+
+    def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
+        jobs = self.workflows["staging-migrate.yml"]["jobs"]
+        for job in jobs.values():
+            self.assertTrue(job["if"].startswith("github.ref == 'refs/heads/main'"))
+        for name in ("claim", "apply"):
+            self.assertIn("inputs.mode == 'apply'", jobs[name]["if"])
+        self.assertEqual(jobs["apply"]["needs"], ["plan", "claim"])
+        self.assertEqual(jobs["plan"]["environment"], "staging-migrate-plan")
+        self.assertEqual(jobs["apply"]["environment"], "staging-migrate-apply")
+
+    def test_staging_migrate_apply_cannot_skip_its_plan_provenance(self):
+        jobs = self.workflows["staging-migrate.yml"]["jobs"]
+        upload = named_step(jobs["plan"], "Upload plan manifest")
+        self.assertEqual(upload["with"]["retention-days"], "14")
+        fetch = named_step(jobs["apply"], "Fetch producing plan manifest")
+        self.assertNotIn("continue-on-error", fetch)
+        self.assertEqual(fetch["with"]["run-id"], "${{ inputs.plan_run_id }}")
+
+    def test_voice_synthetic_consumer_never_sees_the_control_token(self):
+        workflow = self.workflows["voice-synthetic.yml"]
+        self.assertNotIn("STAGING_OWNERSHIP_CONTROL_TOKEN", yaml.safe_dump(workflow["jobs"]["synthetic"]))
+        for step in workflow["jobs"]["synthetic"]["steps"]:
+            if "VOICE_SYNTHETIC_REQUIRED" in step.get("run", ""):
+                self.assertIn("${VOICE_SYNTHETIC_REQUIRED:-true}", step["run"], "a missing token must fail by default")
+
+    def test_staging_voice_move_pins_the_bearer_to_the_live_transport_origin(self):
+        steps = self.workflows["staging-voice-move.yml"]["jobs"]["verify-lease"]["steps"]
+        pin = named_step({"steps": steps}, "Pin the staging Worker origin")["run"]
+        live = (ROOT / "wrangler/scripts/staging-voice-move-live.mjs").read_text(encoding="utf-8")
+        origin = re.search(r'STAGING_WORKER_ORIGINS = \["([^"]+)"', live).group(1)
+        self.assertIn(f'[ "$STAGING_WORKER_URL" = "{origin}" ]', pin)
+        prior = named_step({"steps": steps}, "Verify the prior rehearsal run")["run"]
+        self.assertIn("main $GITHUB_SHA workflow_dispatch completed success 1 $GITHUB_REPOSITORY", prior)
+
+    def test_release_profile_unwinds_so_handler_panics_stay_isolated(self):
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertEqual(cargo["profile"]["release"]["panic"], "unwind")
+
+    def test_serde_json_keeps_insertion_order_for_legacy_metadata_bytes(self):
+        cargo = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertIn("preserve_order", cargo["workspace"]["dependencies"]["serde_json"]["features"])
+
+    def test_toolchain_pin_matches_the_builder_image(self):
+        channel = tomllib.loads((ROOT / "rust-toolchain.toml").read_text(encoding="utf-8"))["toolchain"]["channel"]
+        self.assertRegex(channel, r"^\d+\.\d+\.\d+$", "a looser channel downloads a second toolchain in the builder")
+        builder = (ROOT / "Dockerfile").read_text(encoding="utf-8").splitlines()[0]
+        major_minor = channel.rsplit(".", 1)[0]
+        self.assertTrue(builder.startswith(f"FROM rust:{major_minor}-"), builder)
+
+    def test_ci_checkers_bound_every_child_wait(self):
+        for path in ("scripts/check-docker-manifests.py", "scripts/check-migrations.py",
+                     "scripts/ci/check-floor-guard.py"):
+            tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
+            calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call)
+                     and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
+                     and node.func.value.id == "subprocess"]
+            self.assertTrue(calls, path)
+            for call in calls:
+                self.assertIn("timeout", {kw.arg for kw in call.keywords}, f"{path}:{call.lineno}")
+
+    def test_trivy_install_verifies_before_extracting_only_the_binary(self):
+        lines = (ROOT / "scripts/install-trivy.sh").read_text(encoding="utf-8").splitlines()
+        check = next(i for i, line in enumerate(lines) if "sha256sum --check --strict" in line)
+        extract = next(i for i, line in enumerate(lines) if line.startswith("tar "))
+        self.assertLess(check, extract)
+        self.assertEqual(lines[extract], 'tar -xOzf "$download/$archive" -- trivy > "$bin/trivy"')
+        for line in lines:
+            self.assertNotRegex(line, r"\|\s*(?:ba)?sh\b|\b(?:ba)?sh\s+\"?\$download", "never run a downloaded installer")
 
 
 if __name__ == "__main__":
