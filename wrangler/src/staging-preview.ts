@@ -4,7 +4,6 @@ import { isSnowflake } from "./container-env.ts";
 export { parseUniqueJson as parseRegistryJson } from "./unique-json.ts";
 
 export const PREVIEW_HEADER = "x-two-staging-preview";
-// Match the pinned staging application and guild in the bot command registry.
 const APP = "1469137636663758888";
 const GUILD = "1545644954272137297";
 const API = "https://discord.com/api/v10";

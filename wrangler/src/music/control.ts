@@ -1,4 +1,3 @@
-// Wire format matches music-core::control::Envelope (direction ToMusic).
 const utf8 = new TextEncoder();
 export const MAX_CONTROL_BODY = 64 * 1024;
 export const PLAY_ROUTE = "/internal/session/play";
@@ -35,7 +34,6 @@ function hex(value: string | null, length: number): Uint8Array | undefined {
   return Uint8Array.from(value.match(/../g) ?? [], (byte) => parseInt(byte, 16));
 }
 
-/** Reads at most `limit` bytes before `signal` aborts; a longer or late body is refused, never truncated. */
 export async function boundedBody(
   message: { headers: Headers; body: ReadableStream<Uint8Array> | null }, limit = MAX_CONTROL_BODY, signal?: AbortSignal,
 ): Promise<Uint8Array | undefined> {
@@ -56,14 +54,12 @@ export async function boundedBody(
       size += chunk.value.byteLength;
     }
   } catch {
-    return; // A failed stream is refused like an oversized one.
+    return;
   } finally {
-    // Never wait on a stalled producer.
     reader?.cancel().catch(() => {});
   }
 }
 
-/** Verifies the envelope over the method, exact target, body hash, time and nonce. */
 export async function verifiedNonce(request: Request, secret: string, now: number, scope: "control" | "catalogue" | "callback" = "control") {
   const nonce = request.headers.get("x-music-nonce");
   const nonceBytes = hex(nonce, 16);
@@ -128,10 +124,6 @@ async function envelope(direction: number, method: string, path: string, body: U
   return data;
 }
 
-/**
- * Claims a verified nonce once, in one storage transaction, against a
- * nondecreasing clock. Nonces stay recorded for 120 s.
- */
 export function claimNonce(storage: DurableObjectStorage, signed: { nonce: string; time: number }): boolean {
   const sql = storage.sql;
   return storage.transactionSync(() => {

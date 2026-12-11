@@ -1,54 +1,20 @@
-/**
- * Bot HTTP MCP server (Streamable HTTP, read-only tools first).
- *
- * Stateless `POST /mcp` JSON-RPC handler on the Worker (ops host). No
- * session state, no SSE stream, no McpAgent/Durable Object session: each
- * request is an independent JSON-RPC message closed with its response.
- * The bearer gate lives in `index.ts` (before this handler runs), so every
- * call here is already authenticated with the `mcp:read` bearer.
- *
- * Phase 1 tools (all read-only). Two separate budgets share the 6 s / 64 KiB
- * shape but never each other: inbound intake collects at most 64 KiB under a
- * six-second deadline before JSON parsing (measured on bytes read, never on
- * Content-Length), while every outbound container read keeps its own 6 s
- * timeout + 64 KiB cap:
- * - `get_status` → `GET http://c/health` (single container read)
- * - `get_gateway` → `GET http://c/readyz`, gateway excerpt only
- * - `get_backfill_progress` → `GET http://c/readyz` jobs excerpt, with an
- *   explicit `implemented: false` marker (no backfill JSON API exists yet)
- * - `get_config` → redacted non-secret Worker snapshot (no container read,
- *   never secrets)
- * - `get_audit` → `GET http://c/ops/audit`, bounded redacted audit excerpt
- *
- * Control tools are out of scope (deferred behind step-up scope + control
- * token + audit write). Unknown tool names return JSON-RPC `-32601`.
- */
-
 import { DEPLOYMENT_HEADER, deploymentId } from "./ownership.ts";
 import { withSecurityHeaders } from "./security-headers.ts";
 
-/** Minimal view of the Worker env this handler needs. */
 export interface McpEnv {
   TWO_BOT: DurableObjectNamespace;
   CF_VERSION_METADATA?: { id: string };
 }
 
 export const MCP_PROTOCOL_VERSION = "2025-06-18";
-/** Protocol versions this handler implements; initialize never echoes others. */
 export const MCP_SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26"];
 export const MCP_SERVER_NAME = "two-bot-next-mcp";
 export const MCP_SERVER_VERSION = "0.1.0";
-/** Container-fetch bound for every MCP tool call (mirrors the scrape bound). */
 export const MCP_FETCH_TIMEOUT_MS = 6000;
 export const MCP_MAX_BODY_BYTES = 64 * 1024;
-/** Inbound intake bound for authenticated request bodies (a separate budget
- * from the outbound container bound above): at most 64 KiB collected under a
- * six-second deadline before JSON parsing. */
 export const MCP_INBOUND_MAX_BODY_BYTES = 64 * 1024;
 export const MCP_INBOUND_BODY_TIMEOUT_MS = 6000;
 
-// Internal binding dispatch, not a credential. Public ingress strips this
-// header; only the authenticated MCP handler stamps it on its fixed GET.
 export const MCP_AUDIT_READ_HEADER = "x-two-bot-mcp-audit-read";
 const SINGLETON_NAME = "two-bot";
 
@@ -69,16 +35,10 @@ function isToolName(value: unknown): value is McpToolName {
   );
 }
 
-/** Echo only JSON-RPC scalar correlation IDs; anything else becomes null so
- * refusals never reflect untrusted values. Falsy-but-valid IDs (`0`, `""`)
- * are preserved. */
 function safeId(value: unknown): string | number | null {
   return typeof value === "string" || typeof value === "number" ? value : null;
 }
 
-/** Every advertised tool takes no arguments: omitted or an empty object. Any
- * scalar, array, null, or unexpected own key (including falsy values and an
- * own `__proto__` key) is refused before dispatch. */
 function hasValidArguments(params: Record<string, unknown>): boolean {
   if (!("arguments" in params)) return true;
   const args = params["arguments"];
@@ -107,7 +67,6 @@ function toolEntries(): unknown[] {
   }));
 }
 
-/** Bound awaits even when the DO/container stream does not observe abort. */
 async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   let onAbort = () => {};
   const aborted = new Promise<never>((_, reject) => {
@@ -122,12 +81,10 @@ async function abortable<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   }
 }
 
-/** Cleanup never extends a deadline or replaces the intended refusal. */
 function cancelBestEffort(body: { cancel(): Promise<void> } | null): void {
   try {
     void body?.cancel().catch(() => {});
   } catch {
-    // A synchronous cleanup failure is no more authoritative than a rejection.
   }
 }
 
@@ -139,7 +96,6 @@ function releaseReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
   }
 }
 
-/** Read at most `limit` bytes; oversize returns null without buffering. */
 async function readBoundedText(
   response: Response,
   limit: number,
@@ -203,7 +159,6 @@ function toolResult(id: unknown, data: unknown): Response {
   });
 }
 
-/** One bounded container GET through the fenced singleton DO. */
 async function containerGet(
   env: McpEnv,
   path: "/health" | "/readyz" | "/ops/audit",
@@ -227,8 +182,6 @@ async function containerGet(
         signal,
       }),
     );
-  // A stub may return the Response itself; a missing `.then` must not turn a
-  // healthy reply into a generic failure. Late headers get the same cleanup.
   return abortable(Promise.resolve(upstream).then((response) => {
     if (signal.aborted) cancelBestEffort(response.body);
     return response;
@@ -250,10 +203,6 @@ function combineSignals(request: Request, timeoutMs: number): AbortSignal {
   }
 }
 
-/** The bot's /readyz answers 200 when ready and 503 JSON when any component
- * is not ready (see crates/bot/src/server.rs). Both carry the full report;
- * only bot-shaped responses may be parsed, mirroring isBotProbeResponse in
- * index.ts. Other statuses (SDK-synthesized text, 429/500) stay failures. */
 function isReadyzBotResponse(status: number, contentType: string | null): boolean {
   if (status === 200) return true;
   return (
@@ -261,12 +210,6 @@ function isReadyzBotResponse(status: number, contentType: string | null): boolea
   );
 }
 
-/** A parsed /readyz body is only a readiness report when it carries the
- * HealthReport shape: every component is an exact [string, status] pair,
- * with status ready, starting or down (crates/core/src/health.rs). The
- * Worker's ownership/storage fence also answers 503 application/json with
- * `{error:"ownership_fenced"}` (see ownership.ts refused()); that body must
- * stay a generic failure, never an empty gateway/jobs success. */
 function isReadyzReport(data: unknown): boolean {
   if (typeof data !== "object" || data === null) return false;
   const components = (data as Record<string, unknown>)["components"];
@@ -281,7 +224,6 @@ function isReadyzReport(data: unknown): boolean {
   );
 }
 
-/** Reject schema drift rather than accidentally proxying private audit columns. */
 function isAuditExcerpt(data: unknown): boolean {
   if (typeof data !== "object" || data === null || Array.isArray(data)) return false;
   const excerpt = data as Record<string, unknown>;
@@ -343,9 +285,6 @@ async function readContainerJson(
     return { ok: false, oversize: false };
   }
   if (body === null || signal.aborted) {
-    // Oversize (null) or a timeout that won the race during the read: never
-    // echo upstream bytes, just report the class. The reader already owns
-    // best-effort cleanup; do not cancel the same body a second time.
     return { ok: false, oversize: body === null };
   }
   try {
@@ -357,7 +296,6 @@ async function readContainerJson(
     return { ok: true, data };
   } catch {
     if (path !== "/health") {
-      // Non-JSON bodies are not readiness reports or audit excerpts.
       return { ok: false, oversize: false };
     }
     return { ok: true, data: { text: body } };
@@ -370,8 +308,6 @@ function gatewayExcerpt(readyz: unknown): Record<string, unknown> {
   const out: Record<string, unknown> = {};
   if ("gateway_failure" in report) out["gateway_failure"] = report["gateway_failure"];
   const components = report["components"];
-  // HealthReport.components is Vec<(String, ComponentStatus)>, serialized as
-  // [["process","ready"],["gateway","down"],...] (crates/core/src/health.rs).
   if (Array.isArray(components)) {
     for (const entry of components) {
       if (Array.isArray(entry) && entry[0] === "gateway") {
@@ -435,8 +371,6 @@ async function callTool(
           res.oversize ? "container body exceeds limit" : "container request failed",
         );
       }
-      // No backfill JSON API exists yet: pin the explicit stub shape around
-      // the /readyz jobs excerpt instead of faking progress data.
       return toolResult(id, {
         implemented: false,
         source: "readyz.jobs",
@@ -444,11 +378,6 @@ async function callTool(
       });
     }
     case "get_config": {
-      // Worker-side redacted snapshot only: build identity plus non-secret
-      // routing/keepalive vars. Secrets are never read here by construction.
-      // CF_VERSION_METADATA.id is the Worker version (already on McpEnv);
-      // the /mcp route only forwards BOT_PORT/KEEPALIVE_SECONDS, so no
-      // CF_REVISION key exists in fullEnv.
       return toolResult(id, {
         build_revision: env.CF_VERSION_METADATA?.id ?? fullEnv["CF_REVISION"] ?? "unknown",
         bot_port: fullEnv["BOT_PORT"] ?? "8080",
@@ -469,15 +398,6 @@ async function callTool(
   }
 }
 
-/**
- * Collect at most `limit` inbound bytes under `timeoutMs` before parsing.
- * The count is measured on the bytes actually read, never on Content-Length.
- * Oversize, deadline, client-abort and stream errors all resolve `ok: false`;
- * cancellation is attempted once without awaiting its result, and the reader
- * is released where legal so cleanup cannot hold the refusal or drain the tail.
- * Decoding happens once, after a complete read, so a multi-byte character
- * split across chunks still parses.
- */
 async function readInboundText(
   request: Request,
   limit: number,
@@ -489,11 +409,8 @@ async function readInboundText(
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
   let size = 0;
-  // The deadline and the client abort share one mechanism: cancelling the
-  // reader settles the pending read as done, and the flags below tell that
-  // apart from a genuine end of body. Native stream cancellation closes pending
-  // reads before waiting for the underlying cancel hook; never await that hook.
-  // Keeping each read to one await also stops oversize intake before tail pulls.
+  // Native stream cancellation closes pending reads before waiting for the
+  // underlying cancel hook; never await that hook.
   let expired = false;
   let complete = false;
   let cancelled = false;
@@ -515,7 +432,6 @@ async function readInboundText(
       try {
         next = await reader.read();
       } catch {
-        // Stream error mid-body: same fixed refusal, never an echo.
         return { ok: false };
       }
       if (expired || clientSignal?.aborted) return { ok: false };
@@ -542,10 +458,6 @@ async function readInboundText(
   }
 }
 
-/**
- * Stateless per-request JSON-RPC over POST. The caller is already
- * authenticated; this function never touches auth state.
- */
 export async function handleMcp(
   request: Request,
   env: McpEnv,
@@ -587,8 +499,7 @@ export async function handleMcp(
     rawParams === undefined ||
     (typeof rawParams === "object" && rawParams !== null && !Array.isArray(rawParams));
 
-  // JSON-RPC notifications (no id) get a bare 202, never a result body —
-  // but only for notification-named methods with well-formed params.
+  // JSON-RPC notifications (no id) get a bare 202, never a result body.
   if (rawId === undefined || rawId === null) {
     if (!method.startsWith("notifications/")) {
       return jsonError(null, -32600, "invalid request");
@@ -646,9 +557,6 @@ export async function handleMcp(
       return jsonResult(id, {});
     }
     default: {
-      // Only requests reach this branch (id-less notifications returned
-      // above), so a notification-named method with an ID is a request for
-      // an unknown method: a method response, never a silent 202.
       return jsonError(id, -32601, "method not found");
     }
   }

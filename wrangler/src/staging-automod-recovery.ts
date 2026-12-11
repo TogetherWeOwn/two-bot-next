@@ -5,7 +5,6 @@ import { AUTOMOD_STAGING_PURPOSE, MAX_STAGING_USE_MS } from "./staging-use-windo
 
 const KEY = "two-bot:staging-automod-recovery:v1";
 const RESERVATION_KEY = "two-bot:staging-automod-reservation:v1";
-// Same fixed guild slash identity as the protected staging preview reader.
 export const STAGING_AUTOMOD_TARGET = Object.freeze({
   applicationId: "1469137636663758888", guildId: "1545644954272137297",
   name: "automod-preview",
@@ -49,16 +48,8 @@ type CleanupProof = Readonly<{
   | Readonly<{ registry: "owned"; command: CommandRevision }>
 );
 
-/** The protected caller supplies the existing staging authority and writer fence.
- * Inspect must prove the original publication cannot still land remotely, and
- * affirm absence with a complete scoped read. "Owned" additionally requires
- * attributable creation and matching list/detail. A matching name/definition,
- * a timeout, or an aborted client request is insufficient. Unknown outcomes throw.
- */
 export interface AutomodCleanup {
   inspect(intent: AutomodIntent, created: CommandRevision | null): Promise<CleanupProof>;
-  /** Recheck cleanup authority and exact scoped ID/version at the DELETE. No
-   * registry replacement, name-based removal, or mutation of a changed command. */
   removeOwned(owned: AutomodOwnedCommand): Promise<void>;
 }
 
@@ -133,11 +124,6 @@ function canReplaceIntent(journal: IntentJournal | undefined, lease: Lease): boo
   return !journal || (journal.phase === "complete" && !sameLease(journal.intent.lease, lease));
 }
 
-/** Dormant DO journal. The existing ownership gate must serialize each whole
- * operation with publication, cleanup, lifecycle and other registry writers.
- * The active hold must bar competing uses across restart. This class supplies
- * no authentication, transport, alarms or activation on its own.
- */
 export class StagingAutomodRecovery {
   private readonly storage: JournalStorage;
 
@@ -145,7 +131,6 @@ export class StagingAutomodRecovery {
     this.storage = storage;
   }
 
-  /** Use the original tuple even after expiry. An unused reservation also holds the gate. */
   async pending(): Promise<AutomodIntent | Reservation<"reserved"> | undefined> {
     const intent = await this.readIntent();
     if (intent && intent.phase !== "complete") return intent.intent;
@@ -161,7 +146,6 @@ export class StagingAutomodRecovery {
     return reservation?.phase === "retired" && sameLease(reservation.lease, lease);
   }
 
-  /** Include this record in the same storage write as the new active lease. */
   async reservation(lease: Lease): Promise<Record<typeof RESERVATION_KEY, Reservation<"reserved">>> {
     if (!validLease(lease) || lease.purpose !== AUTOMOD_STAGING_PURPOSE) {
       throw new Error("staging_automod_intent_invalid");
@@ -182,9 +166,6 @@ export class StagingAutomodRecovery {
     await this.write({ ...journal, phase: "retired" });
   }
 
-  /** The publication adapter supplies a digest from its fresh absent registry
-   * read under current admission. Success permits a single POST, subject to
-   * the adapter's own send-boundary checks. A repeat must go to recovery. */
   async persistIntent(intent: AutomodIntent, currentAdmission: () => Promise<Admission | undefined>,
     now = Date.now): Promise<true> {
     if (!validIntent(intent)) throw new Error("staging_automod_intent_invalid");
@@ -211,8 +192,6 @@ export class StagingAutomodRecovery {
     return true;
   }
 
-  /** Record only a validated fresh-create receipt. The adapter still owes
-   * the positive detail and full-registry delta before it reports success. */
   async recordCreated(command: AutomodOwnedCommand): Promise<true> {
     const journal = await this.readIntent();
     if (!journal || journal.phase !== "publishing" || !validRevision(command) || !sameIntent(journal.intent, command.intent)
@@ -225,8 +204,6 @@ export class StagingAutomodRecovery {
     return true;
   }
 
-  /** A create receipt alone does not authorize boot. Call after the full
-   * registry delta and scoped detail match have been verified. */
   async confirmPublication(command: AutomodOwnedCommand): Promise<void> {
     const journal = await this.readIntent();
     if (!journal || journal.phase !== "publishing" || !journal.created
@@ -236,8 +213,6 @@ export class StagingAutomodRecovery {
     await this.write({ ...journal, phase: "ready" });
   }
 
-  /** Spend the startup grant before invoking the runtime. A lost response
-   * leaves recovery as the only allowed operation on this intent. */
   async claimStartup(expected: Lease, check: (intent: AutomodIntent) => Promise<void>): Promise<AutomodIntent> {
     const journal = await this.readIntent();
     if (!journal || journal.phase !== "ready" || !sameLease(journal.intent.lease, expected)) {
@@ -248,8 +223,6 @@ export class StagingAutomodRecovery {
     return journal.intent;
   }
 
-  /** Fence new publication before inspection. Finish only on affirmative
-   * absence and confirmed stop under the existing cleanup authority. */
   async recover(lease: Lease, adapter: AutomodCleanup): Promise<void> {
     let journal = await this.readIntent();
     if (!journal || !sameLease(journal.intent.lease, lease)) {
@@ -264,7 +237,6 @@ export class StagingAutomodRecovery {
     const command = await this.inspect(adapter, intent, created);
     if (command !== null) {
       if (created === null) {
-        // A separately proven lost receipt must become durable before DELETE.
         journal = { ...journal, created: command };
         await this.write(journal);
       }
@@ -274,8 +246,6 @@ export class StagingAutomodRecovery {
         throw new Error("staging_automod_absence_unverified");
       }
     }
-    // Retain a singleton replay tombstone. The staging lifecycle prevents an
-    // ended run/attempt from reacquiring its old lease after it is replaced.
     await this.write({ ...journal, phase: "complete" });
   }
 
@@ -332,7 +302,6 @@ export class StagingAutomodRecovery {
   private async write(journal: Journal, consumeReservation = false): Promise<void> {
     try {
       if (consumeReservation) {
-        // Use one write so a lost intent can never expose stale unused evidence.
         await this.storage.put({ [KEY]: journal, [RESERVATION_KEY]: null });
       } else {
         await this.storage.put("intent" in journal ? KEY : RESERVATION_KEY, journal);

@@ -1,5 +1,3 @@
-// Closed v1 reply from crates/core/src/realtime_wire/snapshot.rs, as consumed by
-// Web's live snapshot loader. Web also checks the observation lease and cursor coverage.
 import { isJsonObject } from "./internal-actions.ts";
 
 type Check = (value: unknown) => boolean;

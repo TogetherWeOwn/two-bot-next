@@ -3,9 +3,7 @@ import { sameLease, STAGING_AUTOMOD_TARGET } from "./staging-automod-recovery.ts
 import { AUTOMOD_STAGING_PURPOSE, parseStagingUseChange, type StagingUse, type StagingUseChange } from "./staging-lifecycle.ts";
 import { parseUniqueJson } from "./unique-json.ts";
 
-/** Authenticated Worker -> Durable Object path for the protected AutoMod job. */
 export const STAGING_AUTOMOD_PATH = "/internal/staging-automod";
-/** Carries a fresh GitHub Actions OIDC token, verified inside the DO. */
 export const STAGING_AUTOMOD_OIDC_HEADER = "x-two-actions-oidc";
 export const STAGING_AUTOMOD_AUDIENCE = "two-bot-staging-automod";
 export const STAGING_AUTOMOD_BODY_BYTES = 4_096;
@@ -26,7 +24,6 @@ const REQUIRED_CLAIMS = Object.freeze({
   workflow_ref: "TogetherWeOwn/two-bot-next/.github/workflows/staging-automod-preview.yml@refs/heads/main",
 });
 
-/** The run scope bound by a verified token. */
 export type StagingAutomodRun = Readonly<{ runId: string; runAttempt: 1; sha: string }>;
 type Lease = Readonly<StagingUse>;
 type Pin = Readonly<{
@@ -39,7 +36,6 @@ type LeaseContext = Readonly<{
 }>;
 type Action = "start" | "recover";
 
-/** Closed operation set. Each names exactly one bindProtectedAutomodInstance member. */
 export type StagingAutomodOperation =
   | Readonly<{ op: "acquire"; pin: Pin; change: Readonly<StagingUseChange> }>
   | Readonly<{ op: "read-lease"; context: LeaseContext }>
@@ -90,7 +86,6 @@ function action(value: unknown): Action | undefined {
   return value === "start" || value === "recover" ? value : undefined;
 }
 
-/** Parse one strict body. Unknown operations are "unknown"; any other defect is undefined. */
 export function parseStagingAutomodOperation(body: unknown): StagingAutomodOperation | "unknown" | undefined {
   if (typeof body !== "object" || body === null || Array.isArray(body)) return;
   const op = (body as { op?: unknown }).op;
@@ -122,7 +117,6 @@ export function parseStagingAutomodOperation(body: unknown): StagingAutomodOpera
   }
 }
 
-/** The run scope named by an operation. The verified token must match it. */
 export function operationRun(operation: StagingAutomodOperation): Readonly<{ runId: string; runAttempt: number; sha: string }> {
   if (operation.op === "acquire") return operation.change;
   if (operation.op === "read-lease") return operation.context;
@@ -165,7 +159,6 @@ function numericDate(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
 }
 
-/** Return the authenticated workflow and release scope, or undefined on refusal. */
 export async function verifyStagingAutomodOidc(token: string | null, release: string | undefined,
   signal: AbortSignal, now = Date.now()): Promise<StagingAutomodRun | undefined> {
   try {

@@ -8,13 +8,11 @@ import { boundedBody } from "./control.ts";
 export interface NntuneEnv {
   NNTUNE_API_BASE?: string;
   NNTUNE_API_KEY?: string;
-  // Set together or not at all.
   NNTUNE_ACCESS_CLIENT_ID?: string;
   NNTUNE_ACCESS_CLIENT_SECRET?: string;
   NNTUNE_STREAM_ORIGIN?: string;
 }
 
-/** An https origin on nntune.com or a subdomain, with no port, path or query. */
 function origin(raw: string | undefined): URL {
   const url = new URL(raw ?? "");
   if (url.origin !== raw?.replace(/\/$/, "") || url.protocol !== "https:" || url.port
@@ -22,11 +20,9 @@ function origin(raw: string | undefined): URL {
   return url;
 }
 
-// Credentials are visible ASCII with no spaces: whitespace or an empty value is a broken secret, not a header.
 const TOKEN = /^[\x21-\x7e]{1,512}$/;
 const utf8 = new TextEncoder();
 
-/** Separate NNTune service-account seats without sharing Discord identifiers. */
 export async function nntunePlaybackSession(key: string, app: string, guild: string): Promise<string> {
   const signingKey = await crypto.subtle.importKey("raw", utf8.encode(key), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
   const signed = await crypto.subtle.sign("HMAC", signingKey, utf8.encode(`two-music-nntune-session-v1:${app}:${guild}`));
@@ -40,7 +36,6 @@ function access(env: NntuneEnv): Record<string, string> {
   return { "cf-access-client-id": id!, "cf-access-client-secret": secret! };
 }
 
-/** The API base and request headers; throws when any part is missing or malformed. */
 export function nntuneApi(env: NntuneEnv): { base: URL; headers: Record<string, string> } {
   const base = origin(env.NNTUNE_API_BASE);
   const key = env.NNTUNE_API_KEY ?? "";
@@ -48,11 +43,6 @@ export function nntuneApi(env: NntuneEnv): { base: URL; headers: Record<string, 
   return { base, headers: { authorization: `Bearer ${env.NNTUNE_API_KEY}`, ...access(env) } };
 }
 
-/**
- * The NNTune variables a playback container receives: all of them once the
- * configuration is complete and valid, otherwise none, so fixture playback
- * never runs with half a credential set.
- */
 export function nntuneContainerEnv(env: NntuneEnv): Record<string, string> {
   try {
     nntuneApi(env);
@@ -75,9 +65,7 @@ const MAX_BODY_BYTES = 64 * 1024;
 const MAX_TEXT_CHARS = 1024;
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
-/** `duration_ms` and `explicit` are left out when NNTune does not send them. */
 export type SearchTrack = { mbid: string; title: string; artist: string; release: string; available: boolean; duration_ms?: number; explicit?: true };
-/** `transient` is an outage worth falling back from (5xx, 429, unreachable); `refused` is any other answer. */
 export type SearchResult = { status: "ok"; tracks: SearchTrack[] } | { status: "transient" } | { status: "refused" };
 
 export type TrackRequestOutcome = "created" | "joined" | "already_requested";
@@ -94,7 +82,6 @@ export type RequestsResult =
   | { status: "ok"; eligible: boolean; quota: unknown; requests: MemberTrackRequest[] }
   | { status: "unavailable" };
 
-/** One pinned, bearer-authenticated call; undefined when the configuration is broken or the call fails in transit. */
 async function call(env: NntuneEnv, path: string, timeoutMs: number, init: { query?: Record<string, string>; body?: object } = {}) {
   try {
     const { base, headers } = nntuneApi(env);
@@ -110,9 +97,9 @@ async function call(env: NntuneEnv, path: string, timeoutMs: number, init: { que
     const bytes = await boundedBody(response, MAX_BODY_BYTES, signal);
     if (!bytes) return;
     let json: unknown;
-    try { json = JSON.parse(utf8Decoder.decode(bytes)); } catch { /* an error status may carry no JSON */ }
+    try { json = JSON.parse(utf8Decoder.decode(bytes)); } catch { }
     return { status: response.status, json: json as Record<string, unknown> | null | undefined };
-  } catch { /* unreachable, timed out or misconfigured */ }
+  } catch { }
 }
 
 const text = (value: unknown): value is string => typeof value === "string" && value.length <= MAX_TEXT_CHARS;
@@ -129,7 +116,6 @@ function searchTrack(value: unknown): SearchTrack | undefined {
   };
 }
 
-/** GET /v1/search for recordings; the whole MusicBrainz catalogue, each marked playable or requestable. */
 export async function searchTracks(env: NntuneEnv, q: string, timeoutMs: number): Promise<SearchResult> {
   const answer = await call(env, "/v1/search", timeoutMs, { query: { q, type: "track", limit: "25" } });
   if (!answer || answer.status === 429 || answer.status >= 500) return { status: "transient" };
@@ -138,7 +124,6 @@ export async function searchTracks(env: NntuneEnv, q: string, timeoutMs: number)
   return { status: "ok", tracks: tracks.slice(0, 25).flatMap((row) => searchTrack(row) ?? []) };
 }
 
-/** POST /v1/track-requests: creates or joins a request, on the bot key's plan allowance. */
 export async function requestTrack(env: NntuneEnv, kind: "recording" | "release", mbid: string, timeoutMs = 5_000): Promise<RequestResult> {
   const answer = await call(env, "/v1/track-requests", timeoutMs, { body: { kind, mbid } });
   if (!answer) return { status: "unavailable" };
@@ -153,17 +138,13 @@ export async function requestTrack(env: NntuneEnv, kind: "recording" | "release"
 }
 
 export type LiveHint = { title: string; artist: string; release?: string; art_url?: string };
-/** `duration_ms` is absent when NNTune does not know it yet; the caller asks the metadata route. */
 export type LiveTrack = LiveHint & { duration_ms?: number };
-/** `live` is a fetch in progress, `available` a track the library already has; a missing endpoint reads as `not_available`. */
 export type LiveResult =
   | { status: "live" | "available"; track: LiveTrack }
   | { status: "not_available" | "plan_limit" | "unavailable" };
 
-// NNTune has taken 12.8 s to say a song is not available, and giving up on a `live` answer wastes a charged request.
 export const LIVE_REQUEST_TIMEOUT_MS = 15_000;
 
-/** POST /v1/live-requests: starts a live fetch of one recording, charged to the bot key's allowance. */
 export async function requestLive(env: NntuneEnv, mbid: string, timeoutMs = LIVE_REQUEST_TIMEOUT_MS): Promise<LiveResult> {
   const answer = await call(env, "/v1/live-requests", timeoutMs, { body: { mbid } });
   if (!answer) return { status: "unavailable" };
@@ -181,7 +162,6 @@ export async function requestLive(env: NntuneEnv, mbid: string, timeoutMs = LIVE
     ...(text(album) && album ? { release: album } : {}), ...(text(art_url) && art_url ? { art_url } : {}) } };
 }
 
-/** GET /v1/me/track-requests: the key owner's requests and where each stands. */
 export async function listRequests(env: NntuneEnv, timeoutMs = 5_000): Promise<RequestsResult> {
   const answer = await call(env, "/v1/me/track-requests", timeoutMs);
   const { eligible, quota, requests } = answer?.json ?? {};

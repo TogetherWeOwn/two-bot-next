@@ -1,53 +1,20 @@
-/**
- * Read-only ops dashboard (TOG-22861): a static Worker-served page polling
- * `GET /ops/summary`.
- *
- * - Human auth is Cloudflare Access service tokens on the summary: every
- *   request to `GET /ops/summary` must carry both `CF-Access-Client-Id` and
- *   `CF-Access-Client-Secret` headers. The page itself is static and ungated
- *   so a browser can open it. Its application fetches only the summary.
- *   The edge Access app (Service Auth rule, strict mode) validates the
- *   summary first; the Worker re-validates against its own
- *   `OPS_DASHBOARD_CLIENT_ID` / `OPS_DASHBOARD_CLIENT_SECRET` Worker secrets
- *   so a direct `workers.dev` hit cannot bypass the gate either. Strict mode
- *   semantics: both headers on every summary request, no cookies or
- *   sessions, and failures are 401 text (never a login redirect).
- * - Strictly read-only: the page issues only `GET /ops/summary` fetches and
- *   the summary proxies only the container's `GET /ops/summary` roll-up JSON
- *   (never `/readyz`; the DO maps `ready: false` to 503). All mutations
- *   stay on their existing API routes; nothing here accepts POST/PUT/DELETE.
- * - Break-glass: staging and production both keep their `workers.dev` routes
- *   (see wrangler.toml) until a custom domain and Access app exist; either
- *   flips to the custom domain in a separate change.
- *
- * Secrets live only as Worker secrets (never wrangler.toml vars — enforced by
- * scripts/check-env-bindings.py) and are never logged.
- */
-
 import { withSecurityHeaders } from "./security-headers.ts";
 
-/** Exact paths served by the outer Worker (before the redirect handler). */
 export const OPS_DASHBOARD_PATH = "/ops/dashboard";
 export const OPS_SUMMARY_PATH = "/ops/summary";
 
-/** Service-token headers, as sent by Access service-token clients. */
 export const DASHBOARD_CLIENT_ID_HEADER = "cf-access-client-id";
 export const DASHBOARD_CLIENT_SECRET_HEADER = "cf-access-client-secret";
 
-/** The client secret follows the ownership/scrape-token floor. */
 export const MIN_DASHBOARD_SECRET_LENGTH = 32;
-/** Client IDs are UUID-shaped; this floor only rejects typos, not attackers. */
 export const MIN_DASHBOARD_CLIENT_ID_LENGTH = 8;
-/** Bound the digest input like the metrics bearer cap. */
 const MAX_CREDENTIAL_CHARS = 4096;
 
-/** Minimal shape this module needs; the full Worker `Env` satisfies it. */
 export interface DashboardEnv {
   OPS_DASHBOARD_CLIENT_ID?: string;
   OPS_DASHBOARD_CLIENT_SECRET?: string;
 }
 
-/** Compare via digests so length/prefix timing does not leak the secret. */
 async function tokenMatches(provided: string, expected: string): Promise<boolean> {
   const enc = new TextEncoder();
   const [a, b] = await Promise.all([
@@ -61,18 +28,8 @@ async function tokenMatches(provided: string, expected: string): Promise<boolean
   return diff === 0;
 }
 
-// A short Operator secret is a misconfiguration, not per-request
-// information: say so once per isolate so scanners cannot flood the logs.
 let dashboardShortSecretLogged = false;
 
-/**
- * Service-token gate for the summary. The static page is ungated (it holds
- * no data); only `/ops/summary` calls this. Returns `null` when the request
- * is authorized, else the refusal to send:
- * - unconfigured or short Operator secrets → 404 (the route does not exist);
- * - missing/wrong/oversize credentials → 401.
- * Never throws and never echoes secrets.
- */
 export async function dashboardRefusal(
   request: Request,
   env: DashboardEnv,
@@ -109,7 +66,6 @@ export async function dashboardRefusal(
   return null;
 }
 
-/** The dashboard markup shared by both environments. */
 export const DASHBOARD_HTML = `<!doctype html>
 <html lang="en">
 <head>
@@ -345,14 +301,10 @@ document.getElementById("disconnect").addEventListener("click", () => {
 </html>
 `;
 
-// Pin the Cloudflare release and its integrity hash because the dashboard
-// also accepts operator credentials in the browser.
 const RUM_SCRIPT = "https://static.cloudflareinsights.com/beacon.min.js/vce701823e78c4301a35b7e07294d87301792088814092";
 const RUM_INTEGRITY = "sha384-DSBfgE0somecFTMgit0M4sNXN8O0JQ/LGM3DGGPVvgXIPZvW+H1zSYjc6O83LLBv";
 const RUM_ENDPOINT = "https://cloudflareinsights.com/cdn-cgi/rum";
 
-// Hash the exact inline block bytes, including their surrounding newlines.
-// The dashboard test checks these pins whenever the static page changes.
 const DASHBOARD_CSP = (rum: boolean) => [
   "default-src 'none'",
   `connect-src 'self'${rum ? ` ${RUM_ENDPOINT}` : ""}`,
@@ -363,10 +315,7 @@ const DASHBOARD_CSP = (rum: boolean) => [
   "style-src 'sha256-XfBF+coe4Stt3RC6YIku87CPj/YAhk41yequAyR3nkA='",
 ].join("; ");
 
-/** Serve the static page: exact path, `GET` only, never cached. */
 export function dashboardPageResponse(siteTag?: string): Response {
-  // The tag is Cloudflare's public site identifier. Restrict its alphabet
-  // before interpolating it into an HTML attribute.
   const rum = siteTag?.length === 32 && /^[a-f0-9]{32}$/.test(siteTag);
   const html = rum ? DASHBOARD_HTML.replace("</body>", [
     `<script defer fetchpriority="low" src="${RUM_SCRIPT}" integrity="${RUM_INTEGRITY}" crossorigin="anonymous" data-cf-beacon='{"token":"${siteTag}"}'></script>`,

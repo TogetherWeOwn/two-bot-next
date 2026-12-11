@@ -4,14 +4,11 @@ import { SNOWFLAKE, validInteractionToken } from "./discord-ids.ts";
 const FOLLOW_UP_RETRY_MS = [250, 750, 2_000];
 const INITIAL_LYRICS_RETRY_MS = [250, 750];
 
-// Contract: an older music worker (or a rollback of it) still sends a card refusal as empty `content` plus a
-// Components V2 card, and this relay deploys first. Remove the empty-content branch once no such worker is live.
 const COMPONENTS_V2 = 32_768;
 const LEGACY_REFUSAL_FLAGS = 64 | COMPONENTS_V2;
 type Components = readonly object[];
 export type FollowupOutcome = "success" | "discord_refusal" | "rpc_failure";
 
-/** The only outbound URL containing an interaction token is in the private, untraced Worker. */
 export async function deliverFollowup(
   application: string, token: string, content: string, delays = FOLLOW_UP_RETRY_MS, edit = false, components?: Components,
 ): Promise<FollowupOutcome> {
@@ -21,7 +18,6 @@ export async function deliverFollowup(
     for (const delay of [0, ...delays]) {
       if (delay) await new Promise((resolve) => setTimeout(resolve, delay));
       const path = edit ? "/messages/@original" : "";
-      // An edit with components and no text turns the deferred reply into a Components V2 message.
       const data = edit ? (content ? { embeds: [{ description: content }] } : { flags: COMPONENTS_V2 })
         : content ? { content, flags: 64 } : { flags: LEGACY_REFUSAL_FLAGS };
       const response = await fetch(`https://discord.com/api/v10/webhooks/${application}/${token}${path}`, {
@@ -40,9 +36,7 @@ export async function deliverFollowup(
   }
 }
 
-/** Reachable only through the named service binding. */
 export class DiscordFollowups extends WorkerEntrypoint {
-  // The relay is deployed first. Older callers still expect booleans.
   async deliver(application: string, token: string, content: string, components?: Components): Promise<boolean> {
     return await this.deliverOutcome(application, token, content, components) === "success";
   }
@@ -51,7 +45,6 @@ export class DiscordFollowups extends WorkerEntrypoint {
     return deliverFollowup(application, token, content, undefined, false, components);
   }
 
-  // `components` arrive with an empty description for a lyrics panel; the music Worker that sends them deploys after this relay.
   async editLyrics(application: string, token: string, description: string, initial: boolean, components?: Components): Promise<boolean> {
     return await deliverFollowup(application, token, description, initial ? INITIAL_LYRICS_RETRY_MS : [], true, components) === "success";
   }

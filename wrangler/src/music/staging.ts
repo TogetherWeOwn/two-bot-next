@@ -1,33 +1,22 @@
 import { LEASE_MS, type MusicEnv, poolSize, SNOWFLAKE } from "./guild.ts";
 
 export interface SmokeEnv extends MusicEnv {
-  /** Set only by deploy-music-staging, fresh per run; absent everywhere else. */
   MUSIC_SMOKE_AUTH?: string;
-  /** Epoch milliseconds after which the key opens nothing; 0 disarms it. */
   MUSIC_SMOKE_EXPIRES_AT?: string;
   MUSIC_SMOKE_CHANNEL_ID?: string;
 }
 
 const KEY = /^[a-f0-9]{64}$/;
-// The synthetic player sends no heartbeats, so this request renews its own lease.
 export const RENEW_MS = LEASE_MS / 3;
 const utf8 = new TextEncoder();
 
-/** Whether this request is for the keyed qualification smoke; nothing else reaches it. */
 export function isSmoke(request: Request): boolean {
   return new URL(request.url).pathname === "/smoke";
 }
 
-/**
- * One staging qualification join through the real lease path: lease, launch,
- * the container's playback receipt, then stop-and-confirm before release.
- * Without a live MUSIC_SMOKE_AUTH it answers 404 and starts nothing.
- * Only this request's own launch is stopped; every answer reports `stop_confirmed`.
- */
 export async function smoke(request: Request, env: SmokeEnv): Promise<Response> {
   const expected = env.MUSIC_SMOKE_AUTH ?? "";
   const expires = env.MUSIC_SMOKE_EXPIRES_AT ?? "";
-  // Only a finite millisecond deadline arms the key; "Infinity" or junk never does.
   const live = /^[1-9]\d{0,15}$/.test(expires) && Date.now() < Number(expires);
   if (!live || !KEY.test(expected) || request.method !== "POST" || !isSmoke(request)) {
     return new Response(null, { status: 404 });
@@ -57,7 +46,6 @@ export async function smoke(request: Request, env: SmokeEnv): Promise<Response> 
   } finally {
     stopped = await player.stop();
   }
-  // Keep the receipt raw so the gate can reject duplicate keys.
   const status = !stopped && receipt?.status === 200 ? 502 : receipt?.status ?? 409;
   return Response.json({ receipt: receipt?.body ?? "", stop_confirmed: stopped }, { status });
 }
@@ -70,8 +58,6 @@ async function start(env: SmokeEnv, guild: string, channel: string, qualificatio
   const bot = env.MUSIC_BOT.getByName(`${guild}:${identity}`);
   const renewal = setInterval(() => void leases.renew(identity, epoch).catch(() => {}), RENEW_MS);
   try {
-    // A failed launch retires itself; one refused because the epoch is already
-    // launched belongs to another request, whose container this one must not stop.
     await bot.launch({ guild, channel, identity, epoch, qualification });
   } catch (error) {
     clearInterval(renewal);

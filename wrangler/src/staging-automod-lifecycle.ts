@@ -17,7 +17,6 @@ type Observation = {
   active: boolean;
   running: boolean;
   policy?: RuntimePolicy;
-  // Separate bounded authority for cleanup, including after lease expiry.
   cleanupBefore?: number;
 };
 type DrainEvidence = { lease: Lease; publicationDrained: boolean; startupDrained: boolean };
@@ -28,21 +27,12 @@ interface Dependencies {
   env: Readonly<Parameters<typeof admitStagingAutomod>[1]>;
   get: Parameters<typeof admitStagingAutomod>[3];
   request: Parameters<typeof publishStagingAutomod>[1]["request"];
-  // One shared gate across all callers and registry/runtime writers. Every
-  // competing use enters through otherUse, including on a fresh instance.
   exclusive<T>(operation: () => Promise<T>): Promise<T>;
-  // Read current ownership, active status and sole purpose for the exact lease.
-  // Recovery can return its original binding after expiry or release.
   observe(lease: Lease): Promise<Observation | undefined>;
-  // Fence both kinds of work on this lease and prove earlier remote effects cannot land.
-  // Client abort, timeout and local task completion alone cannot prove this.
   fenceAndDrain(lease: Lease, before: number): Promise<DrainEvidence | undefined>;
   stop(lease: Lease, before: number): Promise<boolean>;
   dryRun?: {
-    // Effective launch configuration derived by the protected runtime adapter.
     policy: RuntimePolicy;
-    // Enforce this policy at launch and refuse after the deadline. An uncertain
-    // remote start must remain fenced by recovery even after caller restart.
     start(lease: Lease, policy: typeof DRY_RUN_POLICY, before: number): Promise<void>;
   };
   now?: () => number;
@@ -55,9 +45,6 @@ function isolated(policy: RuntimePolicy | undefined): boolean {
     && policy.registrySync === false && policy.interactionDispatch === false && policy.dedicatedIntents === true;
 }
 
-/** Dormant coordinator. Publication stays read-only until it commits the
- * intent under the gate. The reservation and intent each exclude competing
- * use until the recovery journal commits completion. */
 export class StagingAutomodLifecycle {
   private readonly deps: Dependencies;
   private readonly journal: StagingAutomodRecovery;
@@ -102,8 +89,6 @@ export class StagingAutomodLifecycle {
     });
   }
 
-  /** Protected entry within the held window. The ordinary startup path checks
-   * otherUse and stays barred until recovery completes. */
   startDryRun(expected: Lease): Promise<void> {
     return this.deps.exclusive(async () => {
       const { dryRun, enabled, env } = this.deps;
@@ -120,8 +105,6 @@ export class StagingAutomodLifecycle {
       const intent = await this.journal.claimStartup(expected, async intent => { await requireRuntime(intent, false); });
       const at = await requireRuntime(intent, false);
       const deadline = AbortSignal.timeout(intent.publishBefore - at);
-      // A lost response cannot retain the gate past the cutoff. The durable
-      // claim stays pending and recovery still requires authoritative drain.
       try {
         await boundRead(dryRun.start(intent.lease, DRY_RUN_POLICY, intent.publishBefore), deadline);
         await boundRead(requireRuntime(intent, true), deadline);
@@ -129,8 +112,6 @@ export class StagingAutomodLifecycle {
     });
   }
 
-  /** Cancellation and expiry supply the exact lease. Restart can resume the
-   * pending journal without a live lease. Recovery also works with publishing off. */
   recover(expected?: Lease): Promise<void> {
     return this.deps.exclusive(async () => {
       const pending = await this.journal.pending();
@@ -138,8 +119,6 @@ export class StagingAutomodLifecycle {
       const { lease } = pending;
       if (expected !== undefined && !sameLease(lease, expected)) throw refused();
       if ("phase" in pending) {
-        // Only an explicitly bound caller can retire a reservation. A durable
-        // reserved phase proves neither publication nor startup got a claim.
         if (expected === undefined) throw refused();
         await this.journal.retireReservation(expected, async () => {
           const deadline = await this.cleanupDeadline(lease);

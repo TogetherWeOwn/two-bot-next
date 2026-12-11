@@ -25,7 +25,7 @@ export async function eligibleVoice({ room, token }: Readback, user: string, sig
       typeof voice.deaf !== "boolean" || typeof voice.self_deaf !== "boolean") return;
     if (voice.channel_id !== room.channel || voice.deaf || voice.self_deaf) return "ineligible";
     return { member: voice.member };
-  } catch { /* the voice read failed */ }
+  } catch { }
 }
 
 export async function readback({ callback, secret }: Pick<Readback, "callback" | "secret">, route: Parameters<typeof callbackRequest>[1],
@@ -35,7 +35,6 @@ export async function readback({ callback, secret }: Pick<Readback, "callback" |
   return relayControl((forward) => callback.fetch(forward), signed, signal);
 }
 
-/** two-bot's answer for the channel; anything unclear, including a failed call, is "unverifiable". */
 export async function humansPresent(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string }, guild_id: string, channel_id: string) {
   const callback = env.TWO_BOT;
   if (!callback) return "unverifiable";
@@ -50,7 +49,6 @@ export async function humansPresent(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC
   }
 }
 
-/** The ID two-bot's `/music` command has in the guild, for the card's `</music play:ID>` mention; undefined when unknown. */
 export async function musicCommandId(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string }, guild_id: string) {
   const callback = env.TWO_BOT;
   if (!callback) return;
@@ -58,7 +56,7 @@ export async function musicCommandId(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMA
     const response = await readback({ callback, secret: env.MUSIC_CONTROL_HMAC ?? "" }, "command", { guild_id }, AbortSignal.timeout(1_500));
     const { music } = response.ok ? await response.json<{ music?: unknown }>() : {};
     return typeof music === "string" && SNOWFLAKE.test(music) ? music : undefined;
-  } catch { /* the card keeps its plain text */ }
+  } catch { }
 }
 
 export async function autoplayCandidates(input: Readback, revision: number, live: () => Promise<boolean>) {

@@ -1,19 +1,7 @@
 /**
- * Hyperdrive-backed mapping lookup + click write for the go.two.gg port.
- *
- * SQL mirrors two-bot exactly:
- * - lookup: migration 0006 (`invite_campaigns` by slug; disabled rows still
- *   resolve — retiring never breaks a posted link);
- * - insert: `EventStore.record` (`events`, `ON CONFLICT (idempotency_key)
- *   DO NOTHING`, `member_id` NULL, `metadata = {"campaign": slug}`).
- *
- * With `REDIRECT_DB` bound, a cache miss opens one client through `connect`
- * (redirect-db.ts), bounds connect + query by `DB_TIMEOUT_MS` and always ends
- * the client; hits and short-lived misses are served from the in-memory
- * `CampaignLookupCache` below. Unbound, the Worker serves from `REDIRECT_MAPPINGS_JSON` (a JSON
+ * Unbound, the Worker serves from `REDIRECT_MAPPINGS_JSON` (a JSON
  * snapshot of the same rows, e.g. exported via `npm run campaigns`); clicks
- * are then logged and dropped, never faked into a store. Resolution behavior —
- * the byte-identical acceptance — is the same either way.
+ * are then logged and dropped, never faked into a store.
  */
 
 import {
@@ -28,7 +16,6 @@ export interface HyperdriveLike {
   connectionString: string;
 }
 
-/** Minimal query surface the store needs (node-postgres compatible). */
 export interface DbClient {
   query(
     text: string,
@@ -39,26 +26,16 @@ export interface DbClient {
 
 export type ConnectFn = (connectionString: string) => Promise<DbClient>;
 
-/**
- * Upper bound on connect + query for one store call. A visitor's redirect
- * waits on the lookup; past this the outage path serves the fallback invite.
- */
 export const DB_TIMEOUT_MS = 3_000;
-/** Ending a client never holds a redirect longer than this. */
 const END_TIMEOUT_MS = 1_000;
 
-/** Fixed message: the caller logs only the class (see redirectErrorClass). */
 export class DbTimeoutError extends Error {
   constructor() {
     super("redirect store timed out");
-    // Explicit: a subclass instance otherwise reports name "Error", and the
-    // classifier in redirect.ts matches on this name (an import would cycle
-    // back into redirect.ts and break the standalone Miniflare embed).
     this.name = "DbTimeoutError";
   }
 }
 
-/** End a client without throwing or waiting more than END_TIMEOUT_MS. */
 async function endClient(client: DbClient): Promise<void> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
@@ -67,7 +44,6 @@ async function endClient(client: DbClient): Promise<void> {
       new Promise<void>((resolve) => { timer = setTimeout(resolve, END_TIMEOUT_MS); }),
     ]);
   } catch {
-    // The query already settled; a failed goodbye must not change its result.
   } finally {
     clearTimeout(timer);
   }
@@ -84,22 +60,9 @@ interface CampaignRow {
 const LOOKUP_SQL = `SELECT slug, invite_code, label, disabled_at, created_at
   FROM invite_campaigns WHERE slug = $1`;
 
-/**
- * Legacy campaigns.ts contract (TOG-11153, parity §12 row 1): hits live 30s,
- * null misses live at most 2s (`negativeTtlMs ?? min(2_000, ttlMs)`), so a
- * newly added campaign resolves quickly while URL-walking bots are blunted.
- * The store adds the bound legacy lacks: at most DEFAULT_MAX_ENTRIES entries
- * with oldest-first eviction, so a slug spray cannot grow isolate memory.
- */
 export const DEFAULT_HIT_TTL_MS = 30_000;
 export const MAX_NEGATIVE_TTL_MS = 2_000;
 export const DEFAULT_MAX_ENTRIES = 1_024;
-/**
- * Snapshot row cap: the snapshot path holds at most what the live path
- * caches, so an unbounded config array cannot grow isolate memory or lookup
- * cost past the live bound. Over-cap snapshots are refused whole, like any
- * other malformed snapshot — never silently truncated.
- */
 export const SNAPSHOT_ROW_CAP = DEFAULT_MAX_ENTRIES;
 
 const INSERT_CLICK_SQL = `INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, metadata, idempotency_key)
@@ -115,10 +78,7 @@ function rowToCampaign(row: CampaignRow): Campaign {
   };
 }
 
-/** Parse the `REDIRECT_MAPPINGS_JSON` snapshot fallback (same row shape). */
 export function parseMappingsSnapshot(json: unknown): Campaign[] {
-  // Treat snapshots as configuration, not trusted database rows. Reject the
-  // entire snapshot (including duplicates) rather than silently dropping rows.
   try {
     if (typeof json !== "string") throw new Error();
     const rows: unknown = JSON.parse(json);
@@ -163,9 +123,6 @@ export class CampaignLookupCache {
     const hit = spec.hitTtlMs ?? DEFAULT_HIT_TTL_MS;
     this.hitTtlMs = Number.isFinite(hit) ? Math.max(0, hit) : DEFAULT_HIT_TTL_MS;
     const negative = spec.negativeTtlMs ?? Math.min(MAX_NEGATIVE_TTL_MS, this.hitTtlMs);
-    // Negative entries are short-lived by contract: clamped to at most 2s
-    // (and never past the hit TTL), so a newly added slug resolves quickly
-    // and a misconfigured large TTL cannot become a long-lived negative.
     this.negativeTtlMs = Number.isFinite(negative)
       ? Math.min(Math.max(0, negative), MAX_NEGATIVE_TTL_MS, this.hitTtlMs)
       : Math.min(MAX_NEGATIVE_TTL_MS, this.hitTtlMs);
@@ -174,12 +131,10 @@ export class CampaignLookupCache {
     this.clock = now;
   }
 
-  /** Tracked entries (hits + misses). For tests/observability. */
   get size(): number {
     return this.entries.size;
   }
 
-  /** A defined return is a live entry; `undefined` means uncached or expired. */
   get(slug: string): { value: Campaign | null } | undefined {
     const entry = this.entries.get(slug);
     if (entry === undefined) return undefined;
@@ -222,9 +177,6 @@ export class RedirectStore {
   ) {
     this.db = db;
     this.connect = connect;
-    // Built-once index: snapshot lookups are O(1), and mutating the caller's
-    // array after construction cannot change results. First row wins on
-    // duplicate slugs, matching the previous Array.find scan.
     this.snapshotIndex = new Map();
     for (const campaign of snapshot) {
       if (!this.snapshotIndex.has(campaign.slug)) {
@@ -239,7 +191,6 @@ export class RedirectStore {
     return this.db !== undefined && this.connect !== undefined;
   }
 
-  /** Null = no such slug (404). Throw = unreachable (outage path). */
   async lookup(slug: string): Promise<Campaign | null> {
     if (!isValidSlug(slug)) return null;
     if (!this.live) {
@@ -247,8 +198,6 @@ export class RedirectStore {
     }
     const cached = this.lookupCache.get(slug);
     if (cached !== undefined) return cached.value;
-    // Throws (outage) are never cached: only a completed query stores an
-    // entry, so a failed lookup retries the database on the next request.
     const result = await this.withClient(async (client) => {
       const { rows } = await client.query(LOOKUP_SQL, [slug]);
       const row = rows[0] as CampaignRow | undefined;
@@ -271,10 +220,6 @@ export class RedirectStore {
     );
   }
 
-  /**
-   * One client per call: connect + `run` share one deadline, and the client
-   * is always ended — including one that connects after the deadline.
-   */
   private async withClient<T>(run: (client: DbClient) => Promise<T>): Promise<T> {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {

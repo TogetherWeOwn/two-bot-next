@@ -11,8 +11,6 @@ type RuntimePolicy = NonNullable<Awaited<ReturnType<Lifecycle["observe"]>>>["pol
 
 export type ProtectedAutomodCall = Readonly<{ action: "start" | "recover"; issuedLease: Lease }>;
 
-/** Trusted adapters supplied by the eventual protected workflow caller.
- * Runtime and cleanup readbacks each identify their own issued lease. */
 export type ProtectedAutomodEffects = Pick<Lifecycle, "enabled" | "dryRun" | "fenceAndDrain" | "stop" | "request"> & {
   readRuntime(lease: Lease): Promise<{ lease: Lease; running: boolean; policy?: RuntimePolicy } | undefined>;
   readCleanupGrant(lease: Lease): Promise<{ lease: Lease; before: number } | undefined>;
@@ -64,8 +62,6 @@ export async function runProtectedAutomod(call: ProtectedAutomodCall, authority:
       if (action === "start" && !bound.active) throw refused();
       const result = await operation();
       if (action === "recover") {
-        // Require durable same-lease completion for both publication cleanup
-        // and unused retirement, including retry after an interrupted release.
         if (!await journal.completedFor(issued)) throw refused();
         await authority.confirmStoppedBeforeRelease?.();
         await staging.releaseAutomod(issued, await authority.identity());
@@ -94,7 +90,6 @@ export async function runProtectedAutomod(call: ProtectedAutomodCall, authority:
       if (!(Date.now() < before)) throw refused();
       return effects.stop(lease, before);
     },
-    // This caller handles only startup and cleanup. It has no publication path.
     get: async () => { throw refused(); },
     request: (url, init) => {
       if (action !== "recover" || (init.method !== "GET" && init.method !== "DELETE")) throw refused();

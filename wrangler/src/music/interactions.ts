@@ -7,26 +7,21 @@ import type { FollowupOutcome } from "./discord-followups.ts";
 import { cardStay247, settingsResponse } from "./settings.ts";
 import { type CardLook, cardLook, seekPanel } from "./panel.ts";
 
-// Container controls match music-core's parser. Lyrics, Synced lyrics and Seek Controls are handled entirely in this Worker.
 const CONTROL = /^twm:([a-z0-9]{20}):([0-9]+):(previous|play|pause|skip|stop|queue|queue_prev|queue_next|queue_last|queue_first|history|reverse_queue|clear_queue|clear_history|shuffle|loop_off|loop_track|loop_queue|seek_back|seek_forward|seek|add_song|lyrics|synced_lyrics|browse|settings|playlists|toggle_247|unavailable|restore|autoplay|join)$/;
-// A menu's values are card actions: its `twm:<marker>:<revision>:options` (or `manage`) press becomes one.
 const OPTIONS = /^(twm:[a-z0-9]{20}:[0-9]+:)(options|manage)$/;
 const OPTION_ACTIONS = new Map([
   ["add_song", "add_song"], ["lyrics", "lyrics"], ["synced_lyrics", "synced_lyrics"], ["loop_off", "loop_off"],
   ["loop_queue", "loop_queue"], ["loop_track", "loop_track"], ["stop", "stop"],
   ["autoplay", "unavailable"], ["smart_shuffle", "unavailable"], ["radio", "unavailable"], ["seek", "seek"], ["reconnect", "unavailable"],
-  // The previous release's menu entries, for cards still on screen. Remove them a release after.
   ["seek_back", "unavailable"], ["seek_forward", "unavailable"], ["favorite", "add_song"],
 ]);
 const MANAGE_ACTIONS = new Map([["reverse_queue", "reverse_queue"], ["clear_queue", "clear_queue"], ["clear_history", "clear_history"]]);
 const U64_MAX = 2n ** 64n - 1n;
-// Discord's timestamp is Unix seconds; a stale signed body is refused as a replay.
 const SKEW_S = 5 * 60;
 const BODY_LIMIT = 64 * 1024;
 const PERMISSIONS = /^(?:0|[1-9]\d{0,19})$/;
 const EPHEMERAL = 64;
 const NOT_YET = "That isn't available in TWO Music yet.";
-// Card buttons that point at a command instead of acting on the player.
 const INFO: Record<string, string> = {
   unavailable: NOT_YET,
   playlists: "Use `/music playlist list` to see your playlists.",
@@ -38,11 +33,9 @@ const READ_MS = 2_000;
 
 export type InteractionEnv = MusicEnv;
 
-/** A verified Discord card button press. */
 export type Press = { id: string; until: number; identity: number; guild: string; channel: string; message: string; user: string;
   roles: string[]; permissions: string; customId: string; look?: CardLook };
 export type PressResult = string | { message: string } | null;
-/** The container's answer to PageUp on the queue's first page: it needs the history songs to open that view. */
 export const NEEDS_HISTORY = "needs history";
 
 type InteractionContext = Pick<ExecutionContext, "waitUntil"> & Partial<Pick<ExecutionContext, "tracing">>;
@@ -51,7 +44,6 @@ async function relayOutcome(deliver: () => Promise<FollowupOutcome>): Promise<Fo
   try {
     return await deliver();
   } catch {
-    // RPC errors can echo input.
     return "rpc_failure";
   }
 }
@@ -77,7 +69,6 @@ function bytes(hex: string | null, length: number): Uint8Array | undefined {
   return Uint8Array.from(hex.match(/../g)!, (byte) => parseInt(byte, 16));
 }
 
-/** Discord's Ed25519 signature over timestamp + raw body, under this identity's application key. */
 async function verified(key: Uint8Array, signature: Uint8Array, timestamp: string, body: Uint8Array): Promise<boolean> {
   try {
     const verifier = await crypto.subtle.importKey("raw", key, { name: "Ed25519" }, false, ["verify"]);
@@ -87,10 +78,9 @@ async function verified(key: Uint8Array, signature: Uint8Array, timestamp: strin
   }
 }
 
-/** The button press in a component interaction, or undefined for anything else. */
 export function press(payload: Record<string, any>, identity: number, guild: string | undefined, until: number): Press | undefined {
   const { member, data, message } = payload, roles: unknown = member?.roles;
-  const channel: unknown = payload.channel?.id ?? payload.channel_id; // channel_id is the legacy field
+  const channel: unknown = payload.channel?.id ?? payload.channel_id;
   const option = data?.component_type === 3 && typeof data.custom_id === "string" ? OPTIONS.exec(data.custom_id) : null;
   const actions = option?.[2] === "manage" ? MANAGE_ACTIONS : OPTION_ACTIONS;
   const action = option && Array.isArray(data.values) && data.values.length === 1 ? actions.get(data.values[0]) : undefined;
@@ -105,7 +95,6 @@ export function press(payload: Record<string, any>, identity: number, guild: str
     roles: roles as string[], permissions: member.permissions, customId };
 }
 
-/** `POST /interactions/<identity>`: a valid press is ACKed (deferred update) before it touches the session or container. */
 export async function interaction(
   request: Request, env: InteractionEnv, ctx: InteractionContext,
   requestId: string = ensureRequestId(request.headers.get(REQUEST_ID_HEADER)),
@@ -116,7 +105,6 @@ export async function interaction(
   const key = bytes(env[`MUSIC_BOT_PUBKEY_${identity}`] ?? null, 32);
   const signature = bytes(request.headers.get("x-signature-ed25519"), 64);
   const timestamp = request.headers.get("x-signature-timestamp") ?? "";
-  // An unsigned or stale request is refused before any of its body is read.
   const fresh = /^[1-9]\d{0,11}$/.test(timestamp) && Math.abs(Date.now() / 1000 - Number(timestamp)) <= SKEW_S;
   if (!key || !signature || !fresh) return new Response(null, { status: 401 });
   const body = await boundedBody(request, BODY_LIMIT, AbortSignal.timeout(READ_MS));
@@ -124,7 +112,6 @@ export async function interaction(
   if (!await verified(key, signature, timestamp, body)) return new Response(null, { status: 401 });
   let payload: Record<string, any>;
   try { payload = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: false }).decode(body)); } catch { return new Response(null, { status: 400 }); }
-  // The signed application must be this route's identity, even if keys were swapped in config.
   const application: unknown = payload?.application_id;
   if (typeof application !== "string" || !SNOWFLAKE.test(application) || application !== env[`MUSIC_BOT_APP_${identity}`]) return new Response(null, { status: 401 });
   if (payload.type === 1) return Response.json({ type: 1 });
@@ -139,7 +126,6 @@ export async function interaction(
     console.warn(JSON.stringify({ event: "music_interaction_refused", request_id: requestId, reason }));
     return text;
   };
-  // Lyrics replies are plain embed or edit text, so they carry the Ref line; card refusals only log it.
   const refusalContent = (content: string) => `${content}\n-# Ref: ${requestId}`;
   if (!pressed) return Response.json({ type: 4, data: { content: refusal(ENDED), flags: EPHEMERAL, allowed_mentions: { parse: [] } } });
   const opened = control(pressed.customId);
@@ -170,7 +156,6 @@ export async function interaction(
     try {
       result = await env.GUILD_MUSIC.getByName(pressed.guild).press(pressed);
     } catch {
-      // Name the failure class only: RPC errors can echo member input.
       rpcFailed = true;
       result = UNAVAILABLE;
     }
