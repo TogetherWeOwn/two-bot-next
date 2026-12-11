@@ -51,8 +51,6 @@ NEXT_ACTION = {
 
 
 class CheckpointError(Exception):
-    """A checkpoint's EXTEND reason, with a stable snake_case code."""
-
     def __init__(self, message, code=None):
         super().__init__(message)
         self.code = code
