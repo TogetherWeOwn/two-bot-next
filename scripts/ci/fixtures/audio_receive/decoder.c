@@ -1,4 +1,3 @@
-/* Local symbols must be detected even when they are absent from .dynsym. */
 #define KEEP_DECODER(name) static __attribute__((used)) int name(void) { return 1; }
 
 KEEP_DECODER(opus_decode24)
