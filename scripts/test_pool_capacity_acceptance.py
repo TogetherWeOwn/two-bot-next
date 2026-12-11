@@ -1,27 +1,4 @@
 #!/usr/bin/env python3
-"""Pool capacity-contract acceptance: provisioning warning + floor/lease pins.
-
-A-tests define the startup warning contract (run_cargo, after load_policy,
-before the floor check): if floor + slots*budget > fs_size or hard_limit >
-fs_size (statvfs on the pool path), print a structured stderr JSON finding
-and continue unchanged (warning, never refusal).
-
-Positive A-cases (A1, A4-A8) are RED on current code (no warning exists yet)
-and go green when the Builder implements the finding. A2/A3/A9 are no-finding
-negative controls: green before and after by design. A10 pins frsize scaling:
-24 GiB stays silent, 20 GiB warns with the exact byte size.
-
-B-tests pin current behavior and must stay green before and after.
-
-Finding shape (adopted exactly as recommended, no deviation):
-  {"finding": "pool_provisioning_mismatch",
-   "floor_plus_budgets_bytes": int, "hard_limit_bytes": int,
-   "filesystem_size_bytes": int, "slots": int,
-   "slot_budget_bytes": int, "min_available_bytes": int}
-
-Offline only: tmp fixture pools, `true` stub or tiny Python stubs, mocked
-os.statvfs / cache.available. No network, no live pool, no compiling Cargo.
-"""
 
 import contextlib
 import io
@@ -49,7 +26,6 @@ HOST_AVAIL = 10735038464
 HOST_FLOOR_PLUS = HOST_FLOOR + HOST_SLOTS * HOST_BUDGET
 
 class FakeStatvfs:
-    """Minimal statvfs double: exact byte sizes via frsize=1 by default."""
 
     def __init__(self, size_bytes, avail_bytes, frsize=1):
         self.f_frsize = frsize
@@ -58,7 +34,6 @@ class FakeStatvfs:
         self.f_bfree = self.f_bavail
 
 def provisioning_findings(stderr_text):
-    """All pool_provisioning_mismatch JSON objects on stderr."""
     out = []
     for line in stderr_text.strip().splitlines():
         line = line.strip()
@@ -73,7 +48,6 @@ def provisioning_findings(stderr_text):
     return out
 
 def stderr_json_findings(stderr_text):
-    """All JSON findings on stderr, in order (for precedence checks)."""
     out = []
     for line in stderr_text.strip().splitlines():
         line = line.strip()
@@ -133,7 +107,6 @@ class PoolFixture(unittest.TestCase):
 
 
 class BehaviorPinTests(PoolFixture):
-    """B-suite: behavior pins that hold before and after the warning."""
 
     def test_b7_statvfs_error_fails_closed(self):
         self.save_policy(self.small_policy())

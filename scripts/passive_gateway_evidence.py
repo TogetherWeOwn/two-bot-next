@@ -38,7 +38,6 @@ def is_sha(value):
 
 
 def summarize(packet, *, service, sha, start, end):
-    """Count observed signals only within the independently verified serving window."""
     if (not isinstance(packet, dict) or type(packet.get("schema_version")) is not int
             or packet["schema_version"] != SCHEMA_VERSION):
         return {"verdict": "invalid_packet"}

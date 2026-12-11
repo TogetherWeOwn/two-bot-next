@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Token-free Docker image smoke; only the container this script creates is removed."""
 
 import json
 import re

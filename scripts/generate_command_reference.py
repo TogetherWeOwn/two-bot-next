@@ -27,13 +27,6 @@ _POLICY_ABSENT = (errno.ENOENT,)
 
 
 def bounded_pool_present():
-    """True when the controller's bounded Cargo pool policy exists.
-
-    Raises OSError when the lookup itself fails, so the caller fails closed
-    instead of silently falling back to plain cargo. Probes with stat()
-    directly: Path.is_file() swallows ELOOP and ENOTDIR into False, which
-    would select plain cargo on a broken lookup.
-    """
     try:
         mode = BOUNDED_POOL_POLICY.stat().st_mode
     except OSError as exc:
@@ -47,13 +40,6 @@ def bounded_pool_present():
 
 
 def controller_selected(explicit_flag):
-    """True when the generator build must go through bounded Cargo admission.
-
-    An explicit --controller flag or TWO_CARGO_CONTROLLER=1 always wins, and
-    TWO_CARGO_CONTROLLER=0 opts out unless --controller is passed. Otherwise
-    the bounded pool policy selects controller mode implicitly, except on
-    hosted CI (GITHUB_ACTIONS), which keeps running plain cargo.
-    """
     forced = os.environ.get("TWO_CARGO_CONTROLLER")
     if explicit_flag or forced == "1":
         return True

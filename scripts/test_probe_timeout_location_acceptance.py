@@ -1,44 +1,4 @@
 #!/usr/bin/env python3
-"""Acceptance tests: probe --timeout validation and Location no-echo.
-
-D2 (staging probes fail closed on hostile input). Offline only: injected
-transports, no network, no credentials, no databases.
-
-Contract under test
--------------------
-1. ``--timeout`` validation (both ``staging_probe.py`` and
-   ``qa_cutover_probes.py``): non-finite (``nan``/``inf``, any case),
-   zero, negative and over-cap values refuse with a FIXED message and a
-   nonzero exit before any request is attempted. Fixed means the refusal
-   text is byte-identical across every invalid fixture, names
-   ``--timeout``, and never echoes the supplied value. ``staging_probe``
-   uses its established refusal exit (2); the cutover probe uses any
-   nonzero exit. The over-cap boundary itself is the Builder's documented
-   choice; these tests only require that ``1e9`` seconds (31 years) is
-   over it and that ``0.5``..``30`` stay valid, with defaults unchanged
-   (20.0 / 10).
-2. Location no-echo (``staging_probe.py``): raw server ``Location``
-   values never appear in the JSON report, in failure text, or on
-   stdout/stderr. Request entries record presence/shape only, the
-   fallback observation carries a shape token instead of the raw target,
-   and the unknown-slug failure names the check without the target.
-   Existing verdicts are unchanged (404/no-Location checks, fallback
-   configured/unset, unknown-slug fallback). The cutover probe's
-   transport drops headers by construction, so its redirect refusal is
-   pinned as a control.
-3. RED is behavioral: every failing assertion below fails on a verdict,
-   exit code, call count or report-text comparison against live code
-   paths, never on an import error, missing fixture or refusal to run.
-
-Failing assertions use fixed messages so a red run never echoes a
-sentinel into the test log. Sentinels are assembled from fragments at
-runtime; no credential-shaped literal is stored in this repository.
-
-Protected file: the Builder builds on this commit and must never edit
-this file; test corrections go back to its author.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_probe_timeout_location_acceptance.py' -v
-"""
 
 import contextlib
 import io
@@ -80,7 +40,6 @@ LOCATION_FRAGMENTS = (CRED_URL, CTL_URL, FB_URL, SLUG_URL,
                       CRED_CORE, CTL_CORE, FB_CORE, SLUG_CORE)
 
 def staging_healthy_fetch(method, path):
-    """A fully green staging surface with no Location headers anywhere."""
     text = {"content-type": "text/plain"}
     if path == "/health":
         return staging_probe.Reply(200, {"content-type": "application/json"},

@@ -1,8 +1,3 @@
-"""Exercise the workflow's actual inline Python without GitHub credentials.
-
-The resolve step stays inline; the check step bridges the resolved body file
-into .github/scripts/pr_standards.py, whose own unit tests live beside it."""
-
 import base64
 import contextlib
 import copy

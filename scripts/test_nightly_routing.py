@@ -1,4 +1,3 @@
-"""Keep guarded fixtures, mock deadlines and strict docs correctly separated."""
 import re
 import unittest
 from pathlib import Path

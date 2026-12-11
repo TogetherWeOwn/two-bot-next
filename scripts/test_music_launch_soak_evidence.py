@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline acceptance tests for the evidence collected during the Music launch watch."""
 
 import contextlib
 import io
