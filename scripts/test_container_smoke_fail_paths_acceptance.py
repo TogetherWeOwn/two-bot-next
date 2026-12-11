@@ -1,33 +1,4 @@
 #!/usr/bin/env python3
-"""Acceptance tests: container smoke FAILs cleanly on malformed inspect output.
-
-Protected acceptance file: the implementation change must satisfy these
-tests without editing them. Test defects are corrected here, not by
-weakening assertions in the build.
-
-Contract under test (``scripts/container-smoke.py``):
-
-* Malformed ``docker`` inspect output -- an empty ``image inspect``
-  array, an empty ``inspect`` array, and ``inspect`` entries missing
-  ``State`` or ``Health`` -- becomes a ``RuntimeError`` naming the
-  check via ``smoke()`` and ``FAIL container smoke: ...`` naming the
-  check via ``main()``. Never an ``IndexError``/``KeyError``/
-  ``TypeError`` traceback, never echoed Docker bodies.
-* Every inspect site is covered: the image probe, the PID 1 probe, the
-  /health-wait probe, the HEALTHCHECK-wait probe, and the shutdown
-  probe.
-* The Docker HEALTHCHECK wait enforces its own full documented 30s
-  budget measured from its own start: time the /health loop already
-  consumed cannot shrink it, and the failure text still states the 30s
-  budget.
-* Valid smoke behavior is unchanged (passing controls).
-
-Docker and HTTP are fully mocked through the ``DockerFixture`` in
-``scripts/test_container_smoke.py``: no daemon, no containers, no
-network, no real sleep.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_fail_paths_acceptance.py' -v
-"""
 
 import contextlib
 import importlib.util
@@ -59,13 +30,6 @@ INSPECT_NO_HEALTH = (
 RAW_CRASH_TYPES = ("Traceback", "IndexError", "KeyError", "TypeError")
 
 class InspectFixture(DockerFixture):
-    """DockerFixture with scripted raw inspect stdout.
-
-    ``image_inspect`` replaces ``docker image inspect`` stdout;
-    ``inspect_script`` is a list of stdout strings served in order to
-    successive ``docker inspect`` calls (the last entry repeats).
-    ``None`` keeps the default healthy output for that probe.
-    """
 
     def __init__(self, image_inspect=None, inspect_script=None):
         super().__init__()
@@ -105,7 +69,6 @@ class FailPathsAcceptanceTests(unittest.TestCase):
         return (200, {"status": "ok"})
 
     def run_smoke(self, fixture, http=None, via_main=False):
-        """Run the smoke and capture (exception, stdout, stderr)."""
         error = None
         http = http or self.healthy_http
         with patch.object(smoke, "docker", fixture), patch.object(

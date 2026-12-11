@@ -1,5 +1,3 @@
-"""Offline fixtures for the container gate; no Docker or Cargo needed."""
-
 import contextlib
 import importlib.util
 import io
@@ -20,7 +18,6 @@ smoke = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(smoke)
 
 def tar_of(path, data, mode=0o644, extra=()):
-    """The archive `docker cp CONTAINER:PATH -` writes for one file."""
     buffer = io.BytesIO()
     with tarfile.open(fileobj=buffer, mode="w") as tar:
         for name, content, member_mode in ((Path(path).name, data, mode), *extra):
@@ -123,7 +120,6 @@ def json_reply(handler, status, body):
     handler.wfile.write(body)
 
 class FlakyHealthHandler(BaseHTTPRequestHandler):
-    """Closes the first /health connection unanswered (RemoteDisconnected)."""
 
     unanswered = True
 
@@ -138,7 +134,6 @@ class FlakyHealthHandler(BaseHTTPRequestHandler):
         json_reply(self, 200, b'{"status": "ok"}')
 
 class TruncatedBodyHandler(BaseHTTPRequestHandler):
-    """Promises 16 body bytes, sends 8, then closes (dropped mid-body)."""
 
     truncate = True
 
@@ -157,7 +152,6 @@ class TruncatedBodyHandler(BaseHTTPRequestHandler):
         json_reply(self, 200, b'{"status": "ok"}')
 
 class RedirectReadyzHandler(BaseHTTPRequestHandler):
-    """/readyz 302 -> /other 503 with the expected JSON (the review repro)."""
 
     def log_message(self, *args):
         pass
@@ -175,12 +169,10 @@ class RedirectReadyzHandler(BaseHTTPRequestHandler):
             json_reply(self, 200, b'{"status": "ok"}')
 
 def padded_json(size):
-    """A valid JSON object of exactly `size` bytes (trailing whitespace)."""
     head = b'{"status": "ok"}'
     return head + b" " * (size - len(head))
 
 class SizedBodyHandler(BaseHTTPRequestHandler):
-    """Answers every GET with a valid JSON body of `size` bytes."""
 
     size = 0
     user_agents = []
@@ -196,7 +188,6 @@ class SizedBodyHandler(BaseHTTPRequestHandler):
             pass
 
 class EndlessBodyHandler(BaseHTTPRequestHandler):
-    """Streams a close-delimited body with no Content-Length, until hung up on."""
 
     written = 0
     ended = threading.Event()
@@ -344,7 +335,6 @@ class ContainerSmokeTests(unittest.TestCase):
         self.assertEqual(top[2:], ("-o", "pid,ruid,euid,suid,fsuid"))
 
 class MalformedInspectRegressionTests(unittest.TestCase):
-    """Review regression: malformed `image inspect` FAILs clean, never tracebacks."""
 
     def run_cli(self, stdout):
         calls = []

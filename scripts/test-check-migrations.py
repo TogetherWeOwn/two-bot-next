@@ -1,5 +1,3 @@
-"""Offline migration fixtures, including the actual CLI against a temporary Git repo."""
-
 import importlib.util
 import json
 import os

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline fixtures for check_migration_rollback_safe.py (temporary git repo)."""
 
 import os
 import subprocess

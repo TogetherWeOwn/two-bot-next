@@ -1,5 +1,3 @@
-"""Canonical compiled build identity shapes shared by deploy and probe gates."""
-
 from datetime import datetime, timezone
 import re
 
@@ -13,7 +11,6 @@ MAX_BUILD_ID_PART_LEN = 20
 
 
 def is_build_revision_shape(value):
-    """Return whether a compiled revision is a canonical 40-character SHA."""
     return isinstance(value, str) and len(value) == 40 and SHA.fullmatch(value) is not None
 
 
@@ -23,7 +20,6 @@ def reviewed_staging_run(run):
 
 
 def staging_source(run):
-    """Resolve the advertised source after the caller verifies the workflow origin."""
     if not reviewed_staging_run(run):
         return run.get("head_sha")
     source = run["display_title"].removeprefix(REVIEWED_STAGING_TITLE)
@@ -33,7 +29,6 @@ def staging_source(run):
 
 
 def is_build_id_shape(value):
-    """Digits-digits run shape, bounded so overlong never reaches output."""
     if not isinstance(value, str) or len(value) > MAX_BUILD_ID_LEN:
         return False
     parts = value.split("-")
@@ -51,12 +46,6 @@ MAX_DEPLOY_ID_N_LEN = 6
 
 
 def parse_deploy_id(value):
-    """Split a deploy ID into (`YYYY.MM.DD` date, N, sha7); ValueError unless canonical.
-
-    Canonical means the fixed shape, a real calendar date (month 13 and
-    February 30 refuse), N a positive integer without leading zeros, and a
-    lowercase 7-hex short SHA.
-    """
     if not isinstance(value, str) or DEPLOY_ID.fullmatch(value) is None:
         raise ValueError("not a deploy ID")
     dated, sha7 = value.split("+")
@@ -71,7 +60,6 @@ def parse_deploy_id(value):
 
 
 def is_deploy_id_shape(value):
-    """Return whether a value is a canonical `YYYY.MM.DD.N+sha7` deploy ID."""
     if not isinstance(value, str) or len(value) > MAX_DEPLOY_ID_LEN:
         return False
     try:
@@ -82,7 +70,6 @@ def is_deploy_id_shape(value):
 
 
 def format_deploy_id(date_text, n, sha7):
-    """Build the canonical ID from parts; ValueError unless every part is canonical."""
     if not isinstance(date_text, str):
         raise ValueError("deploy ID date must be YYYY.MM.DD")
     try:
@@ -101,22 +88,11 @@ def format_deploy_id(date_text, n, sha7):
 
 
 def deploy_id_sort_key(value):
-    """Ordering key (date, N, sha7); ValueError unless canonical.
-
-    The zero-padded date orders chronologically as a string; N then the
-    short SHA break ties across same-day deploys and environments.
-    """
     date_text, n, sha7 = parse_deploy_id(value)
     return (date_text, n, sha7)
 
 
 def deployment_utc_date(row):
-    """A deployment row's `created_at` as a UTC date; ValueError unless parseable.
-
-    A row without a parseable zoned timestamp fails closed: silently
-    skipping it could mint a duplicate N (in the count) or stop the listing
-    early (in the fetch).
-    """
     if not isinstance(row, dict):
         raise ValueError("deployment row is not an object")
     raw = row.get("created_at")
@@ -132,16 +108,6 @@ def deployment_utc_date(row):
 
 
 def count_deployments_for_date(deployments, date_text):
-    """How many recorded deploy IDs went out on a UTC `YYYY.MM.DD` date.
-
-    `deployments` are GitHub deployment mappings with `created_at` ISO-8601
-    timestamps. Only rows carrying a canonical deploy ID as their
-    description count: those are the records `deploy_id.py record` minted.
-    GitHub Actions also auto-creates Deployment rows for `environment:` jobs
-    (each deploy job's own run included); those carry no deploy ID and never
-    count toward N. A row without a parseable zoned timestamp fails closed
-    (ValueError): silently skipping it could mint a duplicate N.
-    """
     try:
         want = datetime.strptime(date_text, "%Y.%m.%d").date()
     except (ValueError, TypeError):

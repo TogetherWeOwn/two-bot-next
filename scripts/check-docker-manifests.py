@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Reconstruct Docker's dependency layer and validate it without a Docker daemon."""
 import importlib.util
 import os
 from pathlib import Path
@@ -38,16 +37,6 @@ EXPECTED_SOURCES = _expected_sources(ROOT)
 
 
 def _layer_instructions(docker_text):
-    """Validated (kind, text) pairs for every instruction before `COPY . .`.
-
-    kind is "preamble" (the pinned builder `FROM` / `WORKDIR /app`), "copy",
-    or "run". Blank lines and comments are skipped. The preamble is validated
-    too: `FROM` once, then exactly `WORKDIR /app`, then the layer — so a
-    `COPY`, `RUN` or `ADD` slipped between `FROM` and `WORKDIR`, a second
-    `WORKDIR`, or any other verb (`ENV`, `ARG`, lowercase variants) raises
-    instead of passing unchecked. Dockerfile verbs are case-insensitive, so
-    only the uppercase spellings this validator understands are accepted.
-    """
     from_seen = False
     workdir_seen = False
     layer_started = False
@@ -95,11 +84,6 @@ def _layer_instructions(docker_text):
 
 
 def dependency_sources(docker_text):
-    """COPY sources of the dependency layer (everything before `COPY . .`).
-
-    Raises on any layer or preamble instruction this validator does not
-    understand, so drift anywhere before `COPY . .` fails closed.
-    """
     sources = []
     for kind, stripped in _layer_instructions(docker_text):
         if kind != "copy":
@@ -110,7 +94,6 @@ def dependency_sources(docker_text):
 
 
 def check_sources(sources, root=ROOT):
-    """Fail closed when the layer drifts from the workspace-derived input set."""
     expected = _expected_sources(root)
     missing = expected - set(sources)
     extra = set(sources) - expected
@@ -121,17 +104,10 @@ def check_sources(sources, root=ROOT):
 
 
 def reconstruct(docker_text, root, dest):
-    """Replay the dependency-layer instructions into dest.
-
-    Returns True when the layer ends in the locked fetch. Raises on any
-    instruction this validator does not understand, so new Dockerfile verbs
-    fail closed instead of passing unchecked.
-    """
     return _deps.replay_layer(_layer_instructions(docker_text), root, dest)
 
 
 def validate_layer(dest):
-    """Every workspace member must resolve from the replayed layer."""
     manifest = tomllib.loads((dest / "Cargo.toml").read_text())
     require((dest / "Cargo.lock").is_file(),
             "Cargo.lock missing from dependency layer")
@@ -147,7 +123,6 @@ def validate_layer(dest):
 
 
 def run_locked_fetch(dest):
-    """The real locked fetch; raises when the layer does not resolve."""
     try:
         subprocess.run(
             ["cargo", "metadata", "--offline", "--locked", "--no-deps",
@@ -172,7 +147,6 @@ def run_locked_fetch(dest):
 
 
 def check_tree(docker_text, root, scratch_dir=None, fetch=run_locked_fetch):
-    """Full offline validation of one Dockerfile text against one root."""
     sources = dependency_sources(docker_text)
     require(sources, "no dependency-layer COPY sources found")
     check_sources(sources, root)

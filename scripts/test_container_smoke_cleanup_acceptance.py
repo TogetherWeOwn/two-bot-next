@@ -1,45 +1,4 @@
 #!/usr/bin/env python3
-"""Acceptance tests: container smoke fails visibly when cleanup fails.
-
-Protected acceptance file: the implementation change must satisfy these
-tests without editing them. Test defects are corrected here, not by
-weakening assertions in the build.
-
-Contract under test (``scripts/container-smoke.py`` owns three
-invocation-generated containers: the never-started measurement
-container, the detached main smoke container, and the no-network
-health-probe container named ``<main>-probe``):
-
-* A failed ``docker rm --force`` of any one of the three owned
-  containers prevents overall success, even when every smoke check
-  passed. The failure is reported with a bounded diagnostic that
-  names the cleanup stage (measurement, health-probe, or main; the
-  generated container name also names the stage).
-* Removal timeout and process-launch failure (``OSError`` from
-  starting Docker) get the same bounded cleanup diagnostic instead
-  of propagating as a raw exception.
-* Cleanup diagnostics use fixed vocabulary only: they never print
-  uncontrolled Docker stdout/stderr bodies or interpolated
-  exception text, and any single diagnostic line stays bounded
-  (at most 300 characters in these tests).
-* When the smoke already failed, the primary failure stays visible
-  (raised, chained, or printed) and the cleanup failure is reported
-  separately; cleanup of every applicable owned container is still
-  attempted. Containers never created are not "applicable".
-* Successful cleanup keeps the current success behavior.
-* Only the generated names this invocation created are removed,
-  each as exactly ``rm --force <name>``; no prune or other broad
-  host operation is issued.
-* The cleanup-failure exit contract is documented in
-  ``scripts/container-smoke.py`` itself, and at the CLI boundary a
-  cleanup failure surfaces as ``FAIL container smoke: ...`` via
-  ``SystemExit``, like every other smoke failure.
-
-Docker is fully mocked through the ``DockerFixture`` in
-``scripts/test_container_smoke.py``: no daemon, no containers.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_cleanup_acceptance.py' -v
-"""
 
 import contextlib
 import importlib.util
@@ -87,12 +46,6 @@ def stage_of(name):
     return None
 
 class CleanupFixture:
-    """DockerFixture plus injectable ``rm --force`` failures per stage.
-
-    ``failures`` maps a stage to "nonzero", "timeout", or "launch".
-    Every removal attempt is recorded on the wrapped fixture, exactly
-    as a real ``docker`` wrapper with ``check=False`` would observe it.
-    """
 
     def __init__(self, failures=None):
         self.inner = DockerFixture()
@@ -137,12 +90,6 @@ class CleanupFixture:
         return [args[2] for args in self.removals() if len(args) >= 3]
 
 def exception_chain_text(error):
-    """Bounded chain walk with traceback semantics.
-
-    A chained primary counts as preserved; a context suppressed
-    with ``from None`` is not displayed by a traceback, so it counts
-    neither as preserved nor as echoed.
-    """
     parts = []
     seen = set()
     current = error
@@ -172,7 +119,6 @@ class CleanupAcceptanceTests(unittest.TestCase):
         return self.clock
 
     def run_smoke(self, via_main=False):
-        """Run the smoke and capture (exception, stdout, stderr)."""
         error = None
         with patch.object(smoke, "docker", self.fixture), patch.object(
             smoke, "http_response", side_effect=lambda url: self.http(url)

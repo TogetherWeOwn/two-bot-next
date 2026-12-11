@@ -1,70 +1,4 @@
 #!/usr/bin/env python3
-"""Offline validator for staging E2E run records (stdlib only, no network).
-
-Validates a run-record JSON file against
-`docs/staging-e2e-run-record.schema.json`, which is the single source of
-truth: this script interprets the schema subset the schema file uses
-(`type`, `required`, `properties`, `additionalProperties`, `enum`, `const`,
-`pattern`, `minLength`, `minimum`, `minItems`, `format: date-time`,
-`allOf`/`if`/`then`) instead of duplicating its rules in code.
-
-Two record-specific rules live here, not in the schema:
-
-* records carrying `"mock": true` are worked examples, never evidence. They
-  validate only with `--allow-mock`; without it they fail closed.
-* verdict consistency: a record with any `commands[].result == "fail"` and
-  `verdict.disposition == "PASS"` is rejected. A run with a failed command
-  must be `NEEDS WORK`.
-* execution window: `window.end_utc` must not precede `window.start_utc`;
-  every `commands[].started_utc` must fall inside the window and its
-  completion (`started_utc` + `duration_ms`) must not exceed the window end
-  under the timestamp-precision policy below. `deployment.first_readyz_utc`
-  is deliberately unchecked: a deployment may predate command execution.
-  Malformed or incomparable timestamps fail safely with path-only
-  diagnostics. This check never enforces the separate UTC-representation
-  rule (which suffixes are allowed); it only orders the instants it can
-  parse as timezone-aware datetimes.
-* public-safety scan: no internal tracker IDs (`TOG-`, `PAP-`) and no
-  high-confidence secret markers in any string value or object key. Key
-  hits are reported at redacted paths, never echoing the key. This repo
-  is public.
-* input limits: a record or schema may hold at most `MAX_DOCUMENT_BYTES`
-  UTF-8 bytes; larger files are refused with a fixed message before any
-  decoding or parsing, so no read is unbounded. A record or schema may
-  nest at most `MAX_NESTING_DEPTH`
-  container levels (the root container is level 1). Deeper input, and input
-  the decoder refuses (recursion overflow or an oversized integer literal),
-  is refused with a fixed message. Bytes that are not UTF-8 are refused with
-  their byte offset. No diagnostic echoes raw bytes or values.
-* condition subset: `if` conditions support `properties` with `const`
-  only, the subset the checked-in schema uses. Any other `if` operator
-  is refused with a loud validation error instead of being silently
-  treated as satisfied.
-
-Timestamp policy for fields named `*_utc` (`window.start_utc`,
-`window.end_utc`, `commands[].started_utc`, `deployment.first_readyz_utc`):
-they must be timezone-aware UTC: a trailing `Z` or an explicit zero offset
-(`+00:00`, `+0000`). Negative zero (`-00:00`, `-0000`) is accepted and
-normalized to UTC, matching `datetime.fromisoformat` and RFC 3339's
-`-00:00` (unknown local offset, same UTC instant). Timezone-naive values
-(no suffix) and nonzero offsets (for example `+03:00`, `+00:30`) are
-rejected, as are impossible calendar dates.
-
-Timestamp-precision policy: instants compare as exact parsed datetimes, so
-fractional seconds are preserved. The producer emits second-precision
-`window` bounds (`%Y-%m-%dT%H:%M:%SZ`), truncating the true clock. A
-completion that exceeds a second-precision (fractionless) window end by
-less than one second is therefore attributed to truncation and allowed.
-A completion at or past end + 1s, or any overrun past a fractional end,
-is rejected. Command starts have no allowance: they must lie within
-[start, end] exactly.
-
-Usage:
-  python3 scripts/check_run_record.py --record <file.json> [--allow-mock]
-  [--schema <schema.json>]
-
-Exit 0 when the record is valid, 1 with one error per line otherwise.
-"""
 
 import argparse
 import datetime
@@ -96,7 +30,6 @@ UTC_OFFSET_RE = re.compile(r"([+-])(\d{2}):?(\d{2})$")
 
 
 def is_utc_field(path):
-    """True when the JSON path names a `*_utc` timestamp field."""
     field = path.rsplit(".", 1)[-1]
     field = re.sub(r"\[.*\]$", "", field)
     return field.endswith("_utc")
@@ -153,10 +86,6 @@ def child_path(path, key):
 
 
 def exceeds_nesting_budget(value):
-    """True when any container nests deeper than MAX_NESTING_DEPTH levels.
-
-    Iterative, so deep or self-referencing input cannot exhaust the stack.
-    """
     pending = [(value, 1)]
     while pending:
         node, level = pending.pop()
@@ -175,7 +104,6 @@ def exceeds_nesting_budget(value):
 
 
 def load_json(text):
-    """Decode JSON without losing duplicate keys, including in nested objects."""
     def unique_objects(value, path):
         if isinstance(value, _ObjectPairs):
             result = {}
@@ -231,12 +159,6 @@ def check_format(value, fmt, path, errors):
 
 
 def check_utc_suffix(value, path, errors):
-    """Require a timezone-aware UTC suffix on `*_utc` fields.
-
-    Accepts `Z` and explicit zero offsets; negative zero normalizes to
-    UTC. Rejects naive timestamps and nonzero offsets with field-level
-    diagnostics that never include the rejected value.
-    """
     if value.endswith("Z"):
         return
     match = UTC_OFFSET_RE.search(value)
@@ -254,13 +176,6 @@ def check_utc_suffix(value, path, errors):
 
 
 def condition_holds(instance, condition, path, errors):
-    """Evaluate the small `if` subschemas this schema file uses.
-
-    Supports `properties` with `const` only. Any other `if` operator is
-    an unsupported condition: record a loud validation error naming the
-    operator (never its value) and treat the condition as not holding,
-    so `then` is skipped but validation still fails.
-    """
     if not isinstance(condition, dict):
         errors.append(
             f"{path}: unsupported condition in if "
@@ -407,7 +322,6 @@ def scan_public_safety(value, path, errors):
 
 
 def validate(record, schema, allow_mock=False):
-    """Return a list of error strings; empty means valid."""
     if exceeds_nesting_budget(record) or exceeds_nesting_budget(schema):
         return [f"$: {NESTING_MESSAGE}"]
     errors = []
@@ -426,14 +340,6 @@ def validate(record, schema, allow_mock=False):
 
 
 def parse_instant(value):
-    """Parse an ISO-8601 timestamp to an aware UTC datetime, or None.
-
-    Returns None for non-strings, unparseable values and timezone-naive
-    values (no suffix). Naive values are incomparable: ordering them
-    against aware bounds would raise, so they fail safely instead.
-    Accepts any explicit offset; zone policy belongs to the separate
-    UTC-representation rule, not to ordering.
-    """
     if not isinstance(value, str):
         return None
     try:
@@ -449,19 +355,10 @@ def parse_instant(value):
 
 
 def has_fractional_seconds(value):
-    """True when the raw timestamp text carries fractional seconds."""
     return isinstance(value, str) and FRACTION_RE.search(value) is not None
 
 
 def check_execution_window(record, errors):
-    """Reject reversed windows and command timings outside the window.
-
-    Requires window end >= start, every command start within [start, end],
-    and every completion (start + duration_ms) within the window end under
-    the module timestamp-precision policy. Reports paths only, never
-    timestamp values. Ignores `deployment.first_readyz_utc`: a deployment
-    may predate command execution.
-    """
     if not isinstance(record, dict):
         return
     window = record.get("window")
@@ -537,11 +434,6 @@ def check_execution_window(record, errors):
 
 
 def check_verdict_consistency(record, errors):
-    """Reject PASS verdicts over runs containing a failed command.
-
-    Reports paths and counts only, never command values, so a failing
-    verdict can never echo a secret-shaped field.
-    """
     if not isinstance(record, dict):
         return
     verdict = record.get("verdict")

@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Offline regressions: no Cargo, network, services, or large fixtures."""
 
 import contextlib
 import errno
@@ -643,7 +642,6 @@ class RetentionTests(unittest.TestCase):
         self.assertEqual((shared / 'keep').read_text(), 'shared')
 
 class SharedPoolRetainTests(unittest.TestCase):
-    """Shared-pool lock-through-mutation retention: exact slot paths only."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('PAPERCLIP_RUN_SCRATCH_DIR'))
@@ -993,23 +991,6 @@ class SharedPoolRetainTests(unittest.TestCase):
         self.assertTrue(by_slot['slot-1']['eligible'])
 
 class RetainIdleStaleAcceptanceTests(unittest.TestCase):
-    """Retain survives long cmdline tokens and reclaims idle_stale slots.
-
-    Incident: the host retain timer exited 75 on every tick because
-    process_references() stat every absolute cmdline token, and headless
-    Chrome rewrites its argv into one long title. os.stat then fails with
-    ENAMETOOLONG, which refused the whole run, so no over-budget slot was
-    ever reclaimed.
-
-    RED (fail before the fix, pass after):
-    - a cmdline token longer than PATH_MAX is kept as a lexical reference
-    - an over-budget in_review slot with idle_stale is reclaimed
-    Guards (green before and after):
-    - PermissionError and other OSErrors on a cmdline stat still refuse
-    - in_review without idle_stale is still skipped
-    - idle_stale with live_run or referenced is still skipped
-    - idle_stale with a held slot lock is still skipped
-    """
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(dir=os.environ.get('PAPERCLIP_RUN_SCRATCH_DIR'))

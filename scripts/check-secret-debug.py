@@ -47,12 +47,6 @@ EXCEPTIONS = {
 
 
 def tuple_variants(body):
-    """Yield (name, payload, offset) for tuple variants in `body`.
-
-    The payload is captured with balanced-paren scanning: a non-greedy
-    regex stops at the first inner `)`, so fields after a parenthesized
-    field (e.g. `Claimed((u64, u64), String)`) would never be checked.
-    """
     for match in TUPLE_VARIANT.finditer(body):
         depth, end = 1, match.end()
         while end < len(body) and depth:
@@ -64,15 +58,6 @@ def tuple_variants(body):
 
 
 def strip_secret_spans(text):
-    """Remove balanced `Secret<...>` spans, leaving any raw types behind.
-
-    A per-field `Secret<` anywhere check is fail-open when a raw type is
-    nested in the same top-level field as a `Secret`: e.g.
-    `(Secret<String>, String)`, `Option<(Secret<String>, String)>` and
-    `fn() -> (Secret<String>, String)` all print the raw element under
-    derived Debug. Stripping the balanced spans (the `>` of a `->`
-    inside the span does not close it) exposes such raw remnants.
-    """
     out, i = [], 0
     while True:
         match = re.search(r"\bSecret\s*<", text[i:])
@@ -116,13 +101,6 @@ def split_top_level(payload):
 
 
 def named_fields(body):
-    """Yield (name, type, offset) for named fields in `body`.
-
-    The type is captured with balanced-bracket scanning: truncating at
-    the first comma (the old `[^,\\n}]+`) hides every raw element after
-    it, e.g. `token: (u64, String)` or `token: (Secret<String>, String)`.
-    Scanning stops at a top-level comma, semicolon, or closing bracket.
-    """
     for match in FIELD.finditer(body):
         depth, end = 0, match.end()
         while end < len(body):
@@ -150,13 +128,6 @@ def blank_literals(source):
 
 
 def violations(source, path="fixture.rs", _stats=None, exceptions=None):
-    """Raw credential fields under derived Debug in one file.
-
-    When `_stats` is given, count each Debug-derived type in
-    `_stats["debug_types"]` and record every exercised exception key in
-    `_stats["used"]`, so the caller can floor coverage and spot stale
-    allowlist entries. `exceptions` overrides EXCEPTIONS (tests only).
-    """
     active = EXCEPTIONS if exceptions is None else exceptions
     clean = blank_literals(source)
     results = []
@@ -201,7 +172,6 @@ def violations(source, path="fixture.rs", _stats=None, exceptions=None):
 
 
 def scan_paths(root):
-    """Crate sources plus top-level src/, mirroring the snowflake gate."""
     paths = []
     if (root / "crates").is_dir():
         paths.extend((root / "crates").glob("*/src/**/*.rs"))
@@ -212,7 +182,6 @@ def scan_paths(root):
 
 def check(root=ROOT, min_files=MIN_SCANNED_FILES,
           min_debug=MIN_DEBUG_DERIVED_TYPES, exceptions=None):
-    """Scan `root` and grade coverage: findings, floors and stale exceptions."""
     active = EXCEPTIONS if exceptions is None else exceptions
     stats = {"debug_types": 0, "used": set()}
     findings = []

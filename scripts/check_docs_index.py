@@ -79,12 +79,6 @@ def check(root=ROOT, large_docs=LARGE_DOCS):
 
 
 def dedupe_text(text):
-    """Canonical index text after a union merge: first occurrence wins.
-
-    Exact-duplicate non-blank lines drop out, blank runs collapse to one
-    blank line, and the result ends with exactly one newline (empty stays
-    empty). Lines are never reordered or rewritten beyond that.
-    """
     seen = set()
     kept = []
     for line in text.splitlines():
@@ -102,12 +96,6 @@ def dedupe_text(text):
 
 
 def dedupe(root=ROOT):
-    """Rewrite docs/README.md under root deduped; return True if it changed.
-
-    A missing (or non-file) index is a no-op, and UnicodeDecodeError
-    propagates without any write, so the caller falls through to the normal
-    fail-closed check report in both cases.
-    """
     index = root / "docs" / "README.md"
     if not index.is_file():
         return False

@@ -1,5 +1,3 @@
-"""Offline regressions for the disposable check service's storage contract."""
-
 import contextlib
 import io
 import json
@@ -44,7 +42,6 @@ WAL_BUDGETS = {
 PROBES = list(zip(POSTGRES_LANES, SCRIPTS)) + [("nextest", NEXTEST_SCRIPT)]
 
 def job_text(job_key):
-    """Raw text of one top-level job block in check.yml."""
     lines = WORKFLOW_TEXT.splitlines(keepends=True)
     start = next(
         i for i, line in enumerate(lines)

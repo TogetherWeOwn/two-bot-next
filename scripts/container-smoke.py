@@ -48,12 +48,6 @@ def require(condition, message):
 
 
 def check_budget(value, flag, cap, cap_label):
-    """Refuse an unusable CLI size budget before any Docker call.
-
-    Raises RuntimeError with a fixed message naming the flag; main()
-    reports it through the FAIL container smoke contract. The supplied
-    value is never echoed.
-    """
     if not 1 <= value <= cap:
         raise RuntimeError(f"refusing: {flag} must be a positive size within {cap_label}")
 
@@ -65,13 +59,6 @@ def docker(*args, timeout=30, check=True, text=True):
 
 
 def inspect_state(name):
-    """The State object of `docker inspect NAME`, or a clean FAIL.
-
-    A non-JSON reply, an empty inspect array or a missing/non-object
-    entry/State is a malformed-probe FAIL naming the inspect check --
-    never an IndexError/KeyError/TypeError traceback, and Docker output
-    is never echoed into the failure.
-    """
     try:
         entries = decode_legacy_json(docker("inspect", name).stdout)
     except ValueError:
@@ -84,7 +71,6 @@ def inspect_state(name):
 
 
 def image_file(container, path):
-    """Return (tar header, bytes) for one regular file, following symlinks."""
     archive = docker("cp", "--follow-link", f"{container}:{path}", "-", timeout=60, text=False).stdout
     with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
         members = tar.getmembers()
@@ -93,7 +79,6 @@ def image_file(container, path):
 
 
 def pid1_uids(name):
-    """Real, effective, saved and filesystem uid of the container's PID 1."""
     pid = inspect_state(name).get("Pid")
     require(isinstance(pid, int) and pid > 0, "container PID 1 has no host process")
     # `docker top` runs ps beside the daemon and keeps only this container's
@@ -113,7 +98,6 @@ def report(message):
 
 
 def report_diagnostic(message):
-    """Diagnostic I/O must not replace the smoke or cleanup failure."""
     try:
         report(message)
     except OSError:
@@ -126,7 +110,6 @@ class CleanupFailure(RuntimeError):
 
 @contextmanager
 def owned_container(name, stage):
-    """Attempt removal even when creation times out or a smoke check fails."""
     primary_failed = False
     try:
         yield
@@ -321,12 +304,6 @@ def smoke(image, image_max_bytes=IMAGE_MAX_BYTES, binary_max_bytes=BINARY_MAX_BY
 
 
 def dry_run_plan(image):
-    """Print the container-mutation plan without touching Docker or the network.
-
-    Static text plus the image under test: no container names, ports or
-    timestamps are generated, so the plan is byte-identical across runs.
-    Size budgets are never enforced here because nothing is measured.
-    """
     print("\n".join((
         "dry-run plan for container smoke (no mutations performed)",
         f"image: {image}",

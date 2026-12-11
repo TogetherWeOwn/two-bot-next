@@ -49,7 +49,6 @@ def real_directory(path):
 
 
 def usage(path):
-    """Allocated blocks, not logical lengths (sparse files do not fake usage)."""
     path = real_directory(path)
     total = 0
     seen = set()
@@ -100,28 +99,12 @@ def load_policy(pool):
 
 
 def workspace_subdir_name(workspace):
-    """Deterministic per-worktree subdir name for a canonical workspace path."""
     canonical = str(workspace)
     digest = hashlib.sha256(canonical.encode('utf-8')).hexdigest()[:32]
     return f'ws-{digest}'
 
 
 def _prepare_worktree_dirs(slot, ws_name):
-    """Ensure slot target/scratch hold only this worktree's subdir.
-
-    Returns the worktree target subdir Path. Evicts other worktrees'
-    subdirs (build output from completed runs; the slot lock proves no
-    live writer) to preserve the slot byte budget. Migrates legacy
-    shared-target layouts (Cargo top-level entries directly under
-    target/) after verifying build-output-only provenance; foreign or
-    mixed contents refuse the slot for Operator inspection.
-
-    Both parents are fully preflighted (layout, symlink, and veto
-    checks) before either is mutated, and each evicted subdir passes
-    the same preservation veto retention uses: a veto-refused slot is
-    left unchanged, never partially evicted. Filesystem errors during
-    eviction refuse the slot so acquire can try the next one.
-    """
     plans = []
     for parent_name, veto_fn in (('target', preservation_veto),
                                  ('scratch', scratch_preservation_veto)):
@@ -185,15 +168,6 @@ def _prepare_worktree_dirs(slot, ws_name):
 
 
 def warn_provisioning_mismatch(pool, policy):
-    """Warn (never refuse) when the policy cannot fit the pool filesystem.
-
-    Startup-only admission check: if floor + all slot budgets or the hard
-    limit exceeds the pool filesystem's total size, the installed numbers
-    assume a larger backing filesystem than exists. Print a structured
-    stderr finding and continue unchanged so degraded pools stay usable
-    until the host is reprovisioned. Must stay out of load_policy: the
-    retain recovery path calls it and must never gain a provisioning gate.
-    """
     fs = os.statvfs(pool)
     size = fs.f_blocks * fs.f_frsize
     floor_plus_budgets = (policy['min_available_bytes']
@@ -281,12 +255,6 @@ def validate_cargo_args(args, workspace):
 
 
 def resolve_cargo(cargo):
-    """Executable Cargo path, resolved before any pool access.
-
-    Agent PATH may lack rustup's bin directory, so a bare name falls back to
-    $CARGO_HOME/bin, then ~/.cargo/bin. A miss is a Refusal: a spawn that
-    cannot exec must never be able to leave a lease behind.
-    """
     found = shutil.which(cargo)
     if found:
         return found
@@ -428,35 +396,6 @@ def run_cargo(pool, args, cargo='cargo', interval=1, _before_stop=None):
 
 
 def process_references(proc_root):
-    """Host PID namespace, including container processes. Denied reads fail closed.
-
-    Returns (references, deleted): live path references plus unlinked/replaced
-    artifact references kept with their deletion marker preserved. A deleted
-    entry under a container spelling cannot be mapped to a host path by
-    lexical match, and its old inode may be gone from the workspace
-    traversal, so callers must never silently treat it as no reference.
-
-    Scans cwd/exe/fd/maps plus cmdline argv tokens. Inodes are compared too,
-    so container mount path spellings need not match the host. cmdline entries
-    that no longer stat, or whose token exceeds PATH_MAX (ENAMETOOLONG),
-    are kept as lexical-only references (dev/ino None); any other denied
-    read aborts the whole scan.
-
-    Deleted entries are (path, device, inode, stat_backed): fd/cwd/exe
-    devices come from stat and compare directly with slot stat devices;
-    maps devices are kernel-printed superblock numbers, which need not equal
-    the stat device for the same file (btrfs per-subvolume anon_dev,
-    pre-6.8 overlayfs), so a maps entry must never prove non-aliasing by
-    device alone -- UNLESS its identity was re-grounded through
-    /proc/PID/map_files/<range> (a symlink to the mapped file itself, whose
-    fstat device/inode compare exactly like fd stat; stat_backed=True). A
-    missing or denied map_files stat keeps the kernel-printed identity
-    (stat_backed=False) instead of refusing the scan.
-    Deleted paths that cannot be regular files at all
-    (is_non_file_reference: SYSV shm segments, /dev/zero, memfd anonymous
-    files, bracketed anonymous kernel mappings such as [aio]/[heap]/[stack])
-    are excludable by identity instead.
-    """
     references = []
     deleted = []
     for entry in Path(proc_root).iterdir():
@@ -600,7 +539,6 @@ NON_FILE_REFERENCE_PREFIXES = ('/SYSV', '/memfd:', 'memfd:',
 
 
 def is_non_file_reference(path):
-    """True when a deleted reference path cannot be a regular file."""
     if (path in NON_FILE_REFERENCE_EXACT
             or path.startswith(NON_FILE_REFERENCE_PREFIXES)):
         return True
@@ -620,10 +558,6 @@ RUSTDOC_STATIC_FILES = ('doc', 'static.files')
 
 
 def _is_rustdoc_static_license(base, target, name, suffix):
-    """True for rustdoc-generated font licences under target doc/static.files/.
-
-    Target-only helper: callers in scratch scans must not use it.
-    """
     if suffix != '.md' or '-license-' not in name.lower():
         return False
     try:
@@ -637,7 +571,6 @@ PROTECTED_DIR_NAMES = frozenset(
 
 
 def _preservation_veto_legacy(target):
-    """Legacy single-target veto: target/ holds Cargo output directly."""
     def unreadable(error):
         raise Refusal(f'incomplete target scan: {error.filename}')
 
@@ -672,19 +605,6 @@ def _preservation_veto_legacy(target):
 
 
 def preservation_veto(target):
-    """Reason a target's contents veto retention, or None when build-output-only.
-
-    Calibrated against real Cargo output: a genuine target holds only
-    debug/release/doc/package/tmp trees at top level. Nested build-script
-    codegen (debug/build/*/out/*.rs) is expected; .rs anywhere else is not
-    Cargo output. rustdoc font licences (doc/static.files/*-LICENSE-*.md)
-    are expected build output; other protected-suffix files veto.
-    Unknown foreign top-level entries fail closed to a veto.
-
-    Per-worktree layout: target/ holds only ws-* subdirs, each
-    holding Cargo output. Each subdir is veto-checked with the legacy
-    rules; mixed worktree/foreign top levels veto.
-    """
     try:
         entries = list(Path(target).iterdir())
     except OSError as error:
@@ -717,7 +637,6 @@ def workspace_inodes(workspace):
 
 
 def _veto_scan_names(base, target, dirs, files, check_top_level, first):
-    """Shared protected-name veto used by target and scratch scans."""
     if first and check_top_level:
         for name in dirs + files:
             if name not in CARGO_TARGET_TOP_LEVEL:
@@ -744,7 +663,6 @@ def _veto_scan_names(base, target, dirs, files, check_top_level, first):
 
 
 def _scratch_preservation_veto_legacy(scratch):
-    """Legacy scratch veto: arbitrary temp names, protected-name backstop."""
     def unreadable(error):
         raise Refusal(f'incomplete scratch scan: {error.filename}')
 
@@ -763,18 +681,6 @@ def _scratch_preservation_veto_legacy(scratch):
 
 
 def scratch_preservation_veto(scratch):
-    """Reason a slot scratch tree vetoes retention, or None.
-
-    Scratch holds cooperative compiler/test temp files with arbitrary names,
-    so unlike target there is no Cargo-defined top-level allowlist: any
-    non-protected entry is treated as regenerable temp output. Protected
-    directory names, protected file stems/suffixes, foreign symlinks and any
-    other top-level foreign material still veto. Heuristics are a backstop
-    veto only; eligibility still needs the attested classification.
-
-    Per-worktree layout: scratch/ holds only ws-* subdirs.
-    Mixed worktree/foreign top levels veto for Operator inspection.
-    """
     try:
         entries = list(Path(scratch).iterdir())
     except OSError as error:
@@ -794,12 +700,6 @@ def scratch_preservation_veto(scratch):
 
 
 def slot_output_inodes(target, scratch):
-    """(dev, ino) identities for every entry under target+scratch.
-
-    Symlinks are reported as a veto string instead of being followed, so the
-    caller skips the slot instead of measuring or deleting through a link.
-    Returns (veto_or_None, nodes).
-    """
     nodes = set()
 
     def unreadable(error):
@@ -820,20 +720,6 @@ def slot_output_inodes(target, scratch):
 
 
 def validate_shared_pool_inventory(pool, policy, inventory, now, max_age):
-    """Validate a shared-pool retain inventory; refuse the whole run on ambiguity.
-
-    Expected shape (caller-supplied, host-scope, fresh):
-      {"version": 1, "complete": True, "process_scope": "host",
-       "captured_at_unix": <unix>,
-       "slots": [{"path": "<pool>/slot-N", "issue_id": "<uuid>",
-                  "status": "done|...", "live_run": bool, "referenced": bool,
-                  "target_provenance": "build_output_only",
-                  "idle_stale": bool (optional)}, ...]}
-    live_run covers running/queued/retry runs; referenced covers all
-    execution/project/shared workspace refs. idle_stale lets a nonterminal
-    row pass the status gate; every other gate is unchanged.
-    Returns (indexed, captured).
-    """
     if (inventory.get('version') != 1 or inventory.get('complete') is not True
             or inventory.get('process_scope') != 'host'):
         raise Refusal('need complete host-scope control-plane inventory')
@@ -905,7 +791,6 @@ def _lock_path_identity(lock_path):
 
 
 def directory_metadata(path):
-    """Capture an existing output root, never invent a replacement's owner/mode."""
     info = path.lstat()
     mode = stat.S_IMODE(info.st_mode)
     if (not stat.S_ISDIR(info.st_mode) or info.st_uid < 0 or info.st_gid < 0
@@ -915,7 +800,6 @@ def directory_metadata(path):
 
 
 def preflight_metadata_restore(metadata):
-    """Reject known ordinary-credential failures, not promise syscall success."""
     uid = os.geteuid()
     if uid == 0:
         return
@@ -934,7 +818,7 @@ def preflight_metadata_restore(metadata):
 
 
 def recreate_output_directory(path, metadata):
-    """Restore ownership before mode (chown can clear setgid), under the slot lock."""
+    """Restore ownership before mode (chown can clear setgid)."""
     path.mkdir(mode=0o700)
     # mkdir applies umask.
     path.chmod(0o700, follow_symlinks=False)
@@ -954,16 +838,6 @@ def recreate_output_directory(path, metadata):
 
 def shared_pool_retain(pool, inventory, proc_root='/proc', now=None, max_age=60,
                        _before_mutation=None):
-    """Reclaim over-budget shared-pool slots with lock held through mutation.
-
-    Distinct from the legacy-worktree audit: exact slot paths only, never
-    /tmp globbing, registries, quotas or policies. For each policy slot the
-    SAME lock fd/inode is held from re-verify through deletion and
-    recreation; the lock file is never replaced and policy.json is never
-    touched. Any doubt skips that slot and keeps its lease. Global ambiguity
-    (bad inventory, unreadable proc scan, replaced pool layout) refuses the
-    whole run with no mutation. Returns a JSON-serializable receipt.
-    """
     pool = real_directory(pool)
     policy = load_policy(pool)
     started = time.monotonic()
@@ -1209,7 +1083,6 @@ def shared_pool_retain(pool, inventory, proc_root='/proc', now=None, max_age=60,
 
 
 def retention_audit(worktrees, inventory, proc_root='/proc', now=None, max_age=60):
-    """Only direct worktree/target candidates. Never cleans shared caches or sources."""
     worktrees = real_directory(worktrees)
     started = time.monotonic()
     now = time.time() if now is None else now
@@ -1433,11 +1306,6 @@ def filesystem_finding(path, backing_path, floor):
 
 
 def retain_with_evidence(pool, inventory, proc_root, evidence):
-    """Prove a new external receipt is writable before any retention mutation.
-
-    This is not the Operator's lease archive or transcript. A prepared record
-    without a final receipt means the outcome is unknown, NOT no mutation.
-    """
     pool = real_directory(pool)
     evidence = Path(os.path.abspath(evidence))
     real_directory(evidence.parent)

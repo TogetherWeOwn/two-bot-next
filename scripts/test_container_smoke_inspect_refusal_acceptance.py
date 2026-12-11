@@ -1,29 +1,3 @@
-"""Protected acceptance: container-smoke refuses malformed inspect output.
-
-The four ``docker inspect`` chains (PID 1 identity, health-wait, health-status
-and shutdown) share classified shape refusals. Non-JSON replies use the
-layered JSON guard; JSON-shaped failures keep the existing per-case vocabulary.
-Missing State fields use the fixed message for the field that call site needs.
-
-The refusal surfaces as ``RuntimeError`` from ``smoke()``/``pid1_uids()`` and
-as ``SystemExit("FAIL container smoke: <reason>")`` from ``main()`` (nonzero
-exit, no traceback, no echo of the daemon reply).
-
-A ``State`` without ``Pid`` keeps ``"container PID 1 has no host process"``.
-A present ``Health: {}`` is not a shape refusal: without a healthy Status it
-must keep waiting and eventually refuse with the documented 30s timeout.
-Anything else (a traceback, parser text, an echoed key) fails.
-
-Passing controls pin the valid-input behavior byte-for-byte (same verdict
-lines, same PID 1 identity, same pre-existing value refusals) so the fix
-cannot trade one refusal for another.
-
-Offline only: ``docker`` and HTTP are mocked; no daemon, no network.
-Builder must not edit this file; build on the pushed head.
-
-Run: PYTHONDONTWRITEBYTECODE=1 python3 -m unittest discover -s scripts -p 'test_container_smoke_inspect_refusal_acceptance.py' -v
-"""
-
 import contextlib
 import importlib.util
 import io
@@ -101,7 +75,6 @@ def parked_body():
     }
 
 def tar_of(path, data, mode=0o644):
-    """The archive ``docker cp CONTAINER:PATH -`` writes for one file."""
     import tarfile
 
     buffer = io.BytesIO()
@@ -112,7 +85,6 @@ def tar_of(path, data, mode=0o644):
     return buffer.getvalue()
 
 class SmokeFixture:
-    """Minimal valid docker surface; inspect replies are scripted."""
 
     def __init__(self, inspect_outputs=(), *, repeat_last_inspect=False):
         self.calls = []
