@@ -16,27 +16,21 @@ Agents may start a release themselves (a manual `nightly`, `stable` or `preview`
 
 ## How a version is decided
 
-The version comes from the tag and is stamped into the build in memory. Nothing is committed before the release. After a stable release, the `finalize` job commits `chore(release): prepare vX.Y.Z` to `main` as the Release App, retrying a rebase up to five times, because `main` moves while the job runs.
+The version comes from the tag and is stamped into the build in memory. Nothing is committed before or after the release: the project lists no version files, so the tag is the version.
 
-Versions are calendar based (`YYYY.MMDD.N`). Package manifests get the same version with the month's leading zero dropped (`2026.0105.0` becomes `2026.105.0`), because semver forbids leading zeros. Keep this format: the existing tags use it.
-
-This project lists no version files, so there is no finalize job: the tag is the version.
+Versions are calendar based (`YYYY.MMDD.N`). Keep this format: the existing tags use it.
 
 ## One-time setup
 
-1. Create a GitHub App with contents write on this repository. Store `RELEASE_APP_ID` and `RELEASE_APP_PRIVATE_KEY` as secrets.
-2. Create an environment named `production` that admits only `main` and `v*` tags. Publishing and production deploys use it.
-3. Register the trusted publisher (OIDC, no stored token) for the registry this project uses, naming workflow `release.yml` and environment `production`.
-4. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
+The workflow uses its own `GITHUB_TOKEN`; it needs no App, environment or registry. Optional: add `DISCORD_RELEASE_WEBHOOK_URL` for announcements.
 
 ## Cutting a stable release
 
-1. Confirm the latest nightly is healthy.
+1. Confirm the latest nightly is healthy and production serves its commit: the `deploy_production` job only checks that and fails otherwise.
 2. Run the workflow with channel `stable` (or push the tag).
-3. Watch `release`, the publish or deploy job, and `finalize`.
+3. Watch `deploy_production` and `release`.
 
 ## Recovering
 
 - A failed publisher is never cancelled by a newer run. Fix the cause and re-run the failed jobs.
 - A release stuck as a draft holds no tag. Delete it and start again.
-- If the finalize push fails five times, make the version bump by hand with `node .github/scripts/set-release-version.cjs X.Y.Z`.

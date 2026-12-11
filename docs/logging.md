@@ -249,7 +249,7 @@ from becoming multiple log lines, but does not redact it.
   (no database connection), graceful shutdown, and actual TCP `/health` +
   `/readyz` request/failure correlation under DEBUG/WARN/ERROR.
   On the controller, use the [Cargo pool](operations/00_development.md#verification-github-actions-first).
-- Hosted `container smoke` job (`ci.yml`, gated on image inputs): reuses the
+- Hosted `container smoke` job (`ci.yml`, runs on every CI run): reuses the
   image it builds from the repository Dockerfile with locked dependencies, runs
   it without token/database/guild bindings, probes local health, sends SIGTERM,
   then parses **every** combined stdout/stderr line. Asserts `gateway_parked`, `http_listening`,

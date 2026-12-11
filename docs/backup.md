@@ -33,7 +33,7 @@ is refused the same way: name the scratch database explicitly.
 
 Use this rehearsal when the proposed production change applies cutover
 migration 0475 to existing event windows. Check exact membership in the
-candidate's [read-only migration plan](runbook.md#production-migration-runner).
+candidate's [read-only migration plan](runbook.md#production-migrations-and-redeploy).
 Reconcile both ledgers on the temporary copy against the pinned candidate
 and pre-change plan. Require a successful 0472 with its source checksum,
 0475 absent before apply and successful with its source checksum afterward,

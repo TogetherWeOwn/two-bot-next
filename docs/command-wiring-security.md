@@ -69,7 +69,7 @@ these boundaries through the shared router, executor and disposable store.
 | RA-02 | Resolve the supplied occurrence through a trusted, guild-scoped event/occurrence binding, not arbitrary caller text. Preserve runtime **Manage Events** authority for every `/attendance` host check-in, including when the actor selects themself, and verify the selected target's current guild membership. Selecting oneself must not create an unprivileged self-check-in path or downgrade `AttendanceProof::HostCheckin`. | Unknown/cross-event occurrences, forged user IDs, cross-guild targets and unauthorized host check-ins create no attendance or audit rows. Explicitly test unauthorized self and on-behalf refusals, and authorized self and on-behalf paths that retain HostCheckin proof. |
 | RA-03 | Bound admissions and storage growth even for valid events: pin per-user rate/cap limits and occurrence bounds, deduplicate retries, and define retention for RSVP and audit rows without deleting required recovery/audit evidence. Keep validation and writes race-safe. | Burst, duplicate and concurrent requests have bounded row counts. Event/occurrence removal or membership loss between lookup and write is refused under the chosen consistency contract; lookup/store errors do not become successful check-ins. |
 
-The current [`event-occurrence` command contract](commands.md#attendance) states
+The current [`event-occurrence` command contract](commands.md) states
 the trusted rule: a bare scheduled-event id binds the event itself, any other
 text must anchor as `{event_id}:{label}`, and bare slugs refuse. The
 [parity contract](parity.md) records the bare-slug refusal as an intentional

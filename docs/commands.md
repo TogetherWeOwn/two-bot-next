@@ -29,10 +29,10 @@ CI runs `python3 scripts/generate_command_reference.py` before test-target
 compilation or all-targets Clippy, then runs read-only reference tests. These are
 Actions steps, not a local verification recipe. Full suites and CI gates stay
 on GitHub Actions under the
-[verification policy](../CONTRIBUTING.md#verification-on-github-actions).
+[verification policy](operations/00_development.md#verification-github-actions-first).
 
 Local execution is allowed only to reproduce one failing test or crate under
-the [focused failure policy](../CONTRIBUTING.md#focused-failure-reproduction-only).
+the [focused failure policy](operations/00_development.md#verification-github-actions-first).
 Any heavy focused build uses the guarded `boat` PATH wrapper, sizing/budget/security
 controls, `--no-env`, a source-only export and verified cleanup. A permitted
 non-heavy controller reproduction/fallback uses the
