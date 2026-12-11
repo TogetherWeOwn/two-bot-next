@@ -30,8 +30,6 @@ mod e2e_matrix_coverage;
 mod epoch_claim_migration_acceptance;
 mod epoch_claim_stale_snapshot_acceptance;
 mod eventsub_duplicate_key_acceptance;
-mod fb_page_events_acceptance;
-mod fb_page_events_webhook_acceptance;
 mod feed_inspect_acceptance;
 mod feeds_http_fuzz;
 mod funnel_native_game_nights;

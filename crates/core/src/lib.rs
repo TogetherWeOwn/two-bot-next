@@ -73,7 +73,6 @@ pub mod eventsub_receiver_config;
 pub mod eventsub_refresh;
 pub mod evidence;
 pub mod expected_joins;
-pub mod fb_page_events;
 pub mod feature_commands;
 pub mod feeds;
 pub mod feeds_connector;
