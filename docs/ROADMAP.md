@@ -33,25 +33,10 @@ not a claim that every related runtime path is complete or enabled.
 
 ### Preview before you act (M2)
 
-The accepted scope is defined in these distinct repository specifications, not
-repeated as a second acceptance checklist here:
-
-- [Lockdown preview](lockdown-preview-spec.md): a private preview and stale-checked,
-  bound confirmation for the invoking channel. Its technical, publication and
-  release gates remain in force; inclusion here does not imply it is active.
-- [Automod verdict preview](automod-preview-spec.md): a private staff preview for
-  synthetic input, without moderation effects or a member-facing testing oracle.
-  Its technical and demand gates remain in force.
-- [Warning history](warning-history-spec.md): a private, bounded, metadata-only
-  staff read for one user in the current guild, with reasons withheld. Intent
-  acceptance is not a historical-data grant or production activation.
-- [Custom-command arguments](custom-command-args-spec.md): one literal, bounded,
-  non-recursive `{args}` substitution with output-safety controls. This is not a
-  general template language or a claim that argument support has shipped.
-
-Each linked specification retains its own scope, acceptance criteria and safety
-conditions. Inclusion here does not satisfy its implementation, privacy,
-publication or release gates.
+Lockdown preview, the automod verdict preview, private warning history and one
+bounded `{args}` substitution in custom commands have merged. Whether a command
+is published is decided by the [command publication guide](command-publish.md),
+not by this page.
 
 ## Deferred direction and non-goals
 

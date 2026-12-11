@@ -1,6 +1,5 @@
-//! Slice-1 contract for the bounded `{args}` substitution
-//! (`docs/custom-command-args-spec.md` §8, render-level cases) plus the
-//! slice-2 run-path vocabulary: capture, publish and corrections.
+//! Contract for the bounded `{args}` substitution (render-level cases) plus
+//! the run-path vocabulary: capture, publish and corrections.
 //!
 //! Offline deterministic fixtures only: synthetic context values, no member
 //! data, no Discord send, no database. Live slash/prefix/preview behavior is

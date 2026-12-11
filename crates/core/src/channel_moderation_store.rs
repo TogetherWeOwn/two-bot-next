@@ -685,8 +685,7 @@ impl ChannelModerationStore {
         Self::record_audit_on(&mut *self.pool.acquire().await?, row).await
     }
 
-    /// Insert-or-nothing variant for the lockdown preview
-    /// (`docs/lockdown-preview-spec.md` section 6): the preview renders and
+    /// Insert-or-nothing variant for the lockdown preview: the preview renders and
     /// arms only when exactly one row is created. An error **or** zero rows
     /// (a redelivered interaction retry under the same `request_id`) refuses
     /// the whole preview with no render and no pending entry.

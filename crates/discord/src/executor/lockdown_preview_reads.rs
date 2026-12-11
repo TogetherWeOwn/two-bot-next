@@ -1,6 +1,4 @@
-//! Executor snapshot + roles reads for `/lockdown-preview`
-//! ([`docs/lockdown-preview-spec.md`](../../../../docs/lockdown-preview-spec.md),
-//! option B, build slice 3).
+//! Executor snapshot + roles reads for `/lockdown-preview`.
 //!
 //! The preview command (later slice) needs, once each: the invoking channel's
 //! document with fully validated `permission_overwrites`, the guild role list,

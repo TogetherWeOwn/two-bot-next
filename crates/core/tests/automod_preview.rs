@@ -1,6 +1,4 @@
-//! Slice-1 acceptance for the read-only automod preview core
-//! (docs/automod-preview-spec.md §8): T1–T6 and the T19 struct shape.
-//! Audit, rate limiting, and reply mapping land in later slices.
+//! Acceptance for the read-only automod preview core.
 
 use std::collections::{HashMap, HashSet};
 

@@ -1,6 +1,5 @@
 //! Pure lockdown-preview planner: snapshot validation, the single-role
-//! projection and the stale-check digest for `/lockdown-preview`
-//! (`docs/lockdown-preview-spec.md` sections 4-5, option B).
+//! projection and the stale-check digest for `/lockdown-preview`.
 //!
 //! This module is framework-free and performs no I/O. The Discord reads that
 //! build a [`PreviewSnapshot`], the ephemeral render, and the confirm path

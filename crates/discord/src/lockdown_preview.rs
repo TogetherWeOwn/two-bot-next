@@ -1,6 +1,5 @@
 //! `/lockdown-preview` slash state: bounded pending store, rate limiter and
-//! ephemeral render (`docs/lockdown-preview-spec.md` sections 3-6, option B,
-//! build slices 4-5).
+//! ephemeral render.
 //!
 //! The preview slash (wired in `channel_moderation.rs`) renders the exact
 //! `@everyone` diff and arms one Confirm button; the Confirm/Cancel component

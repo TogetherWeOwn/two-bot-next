@@ -314,7 +314,7 @@ as dynamic labels.
   replays, retained claims, bypassed and unavailable inspections never count.
   No message text, excerpts or user IDs become labels; unrecognised outcomes
   collapse to `sanction_refused`, never to a new series.
-- `two_bot_automod_previews_total{result,filter,mode}` — [AutoMod preview spec §6](automod-preview-spec.md#6-persistence-audit-and-privacy).
+- `two_bot_automod_previews_total{result,filter,mode}` — one content-free count per `/automod-preview` verdict.
   `matched` uses `bad_words`, `repeated_message`, `mention_spam`, `invite_link`,
   `external_link`, or `attachment_type`, with mode `dry_run` or `enforce`.
   `no_match`, `exempt`, `partial`, and `rate_limited` use `filter=none` and either

@@ -1,4 +1,4 @@
-//! Read-only automod verdict preview (docs/automod-preview-spec.md, slice 1).
+//! Read-only automod verdict preview.
 //!
 //! Answers, for one synthetic message: which single automod filter would
 //! decide it under the given config — or none. First-match order, exemption

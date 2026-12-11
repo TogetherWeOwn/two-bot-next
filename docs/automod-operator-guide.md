@@ -13,8 +13,11 @@ configuration, including a missing Owen id, rather than running
 unmoderated. See the [runtime handoff](automod-runtime.md) for the full
 contract.
 
-See the [staging preview spec and removal rule](automod-preview-spec.md#1-decision-alternatives-and-the-no-build-test)
-for the staff-only `/automod-preview` and when to unpublish it.
+The staff-only `/automod-preview` stays published only while it earns it:
+review its audit counts 30 days after it ships to staging, and unpublish it
+if there were fewer than 10 legitimate uses or any probing pattern. Removal
+is unpublishing one command; its content-free audit rows keep their normal
+retention and erasure treatment.
 
 ## Filters: what trips, in what order
 
@@ -171,7 +174,6 @@ existing staging gates admit the rehearsal in the sole staging writer's
 exclusive window. Synthetic receipts show the contract in CI. The rehearsal
 uses a fresh isolated session with dedicated intents and session resume,
 member intake, enforcement, registry sync and interaction dispatch off.
-See the [protected staging readback](automod-preview-spec.md#protected-staging-readback).
 
 The dormant operator entry checks GitHub's runner metadata against the
 authenticated Actions run before handing the approved serving selection to

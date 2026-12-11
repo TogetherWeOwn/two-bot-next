@@ -42,8 +42,8 @@ AutoMod (`TWO_AUTOMOD=1`) admitting the configured staging guild, the moderation
 router gate (`TWO_MODERATION=1`),
 and a spare slot after the complete registry is assembled. The standalone CLI
 and env-only boot sync cannot see that activation; leave the gateway as the
-registry owner on staging. Follow the [preview spec](automod-preview-spec.md)
-for GET-only acceptance evidence and the removal rule.
+registry owner on staging. The removal rule is in the
+[automod operator guide](automod-operator-guide.md).
 
 ### Game prices
 

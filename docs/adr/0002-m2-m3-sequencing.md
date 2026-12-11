@@ -38,12 +38,9 @@ ad-hoc blockers.
 
 ## Consequences
 
-The M2 items are defined by their accepted specifications:
-
-- W2: [Lockdown preview](../lockdown-preview-spec.md)
-- W3: [Automod verdict preview](../automod-preview-spec.md)
-- W4: [Warning history](../warning-history-spec.md)
-- W5: [Custom-command arguments](../custom-command-args-spec.md)
+The M2 items were W2 lockdown preview, W3 automod verdict preview, W4
+warning history and W5 custom-command arguments. All four have merged; the
+code and its tests are their record.
 
 Reversing this decision needs a dated entry here.
 

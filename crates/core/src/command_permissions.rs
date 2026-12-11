@@ -163,7 +163,7 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 55] = [
         PERM_MANAGE_CHANNELS,
         None,
     ),
-    // Next-only private lockdown preview (`docs/lockdown-preview-spec.md`).
+    // Next-only private lockdown preview.
     // Dark until the publication slice: adjudicated here so the router can
     // refuse without `ManageChannels`, but with no published definition.
     row(
@@ -173,7 +173,7 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 55] = [
         PERM_MANAGE_CHANNELS,
         None,
     ),
-    // Next-only private automod verdict preview (`docs/automod-preview-spec.md`).
+    // Next-only private automod verdict preview.
     // Dark until the publication slice: adjudicated here so the router can
     // refuse without `ManageGuild`, but with no published definition.
     row(51, "automod-preview", BuiltinSlash, PERM_MANAGE_GUILD, None),
