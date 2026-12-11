@@ -450,6 +450,14 @@ class WorkflowRuleTests(unittest.TestCase):
                     if "npm ci" in step.get("run", ""):
                         self.assertIn("--ignore-scripts", step["run"], name)
 
+    def test_music_listener_read_keeps_one_byte_beyond_the_gate_limit(self):
+        gate = (ROOT / "scripts/ci/music_gate.py").read_text(encoding="utf-8")
+        limit = int(re.search(r"^LISTENER_LIMIT = (\d+)$", gate, re.MULTILINE).group(1))
+        run = self.workflows["deploy-music-staging.yml"]["jobs"]["qualify"]["steps"]
+        script = "\n".join(step.get("run", "") for step in run)
+        self.assertIn(f"grep '^{{\"listener\"' | head -c {limit + 1} > \"$scratch/listener\"", script)
+        self.assertIn("set -euo pipefail", script)
+
     def test_release_never_cancels_or_drops_a_queued_release(self):
         concurrency = self.workflows["release.yml"]["concurrency"]
         self.assertEqual(concurrency["cancel-in-progress"], "false")
