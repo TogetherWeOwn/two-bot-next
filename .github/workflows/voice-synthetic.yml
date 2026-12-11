@@ -1,26 +1,7 @@
 name: voice-synthetic
 
-# Live staging voice synthetic (docs/voice-synthetic.md): a dedicated test bot
-# joins the staging "Create a Lobby" creator and scripts/staging_voice_synthetic.py
-# asserts the room lifecycle (template name at create, position below the
-# creator, owner grants, status line, delete after leaving), so no human has to
-# join to verify temp voice. Staging only; the script refuses any other guild.
-#
-# It runs by hand.
-# On pull requests only the offline suite runs, and only when voice inputs
-# change (ci.yml): a PR's code is not on staging yet.
-#
-# Its only binding is the `voice-synthetic` environment secret
-# TWO_VOICE_SYNTHETIC_BOT_TOKEN (main-only deployment branches, no reviewer:
-# the test bot can only join voice and read channels in the staging guild).
-# A missing token fails the run (required by default): an unconfigured voice
-# gate must not read as green. Set the repo variable
-# VOICE_SYNTHETIC_REQUIRED to `false` to restore the old "not configured"
-# notice-and-pass behaviour while the test bot is being provisioned.
 on:
   workflow_call:
-    # The test token crosses the boundary by name. The control token stays in
-    # the separate staging-environment job and never enters the consumer.
     inputs:
       artifact_invocation:
         type: string
@@ -43,16 +24,12 @@ on:
     secrets:
       TWO_VOICE_SYNTHETIC_BOT_TOKEN:
         required: false
-      # The caller must pass this name for the staging Environment to resolve
-      # it in the authorization job; the consumer never references it.
       STAGING_OWNERSHIP_CONTROL_TOKEN:
         required: true
   workflow_dispatch:
 
 permissions: {}
 
-# Standalone owns the global window; a called run must never wait on its
-# parent's lock. Inputs are workflow_call-only and come from deploy outputs.
 concurrency:
   group: ${{ (inputs.deploy_staging_call || inputs.staging_use_expires_at != '') && format('staging-voice-consumer-{0}', github.run_id) || 'staging-lifecycle' }}
   cancel-in-progress: false
@@ -83,7 +60,6 @@ jobs:
         with:
           persist-credentials: false
           fetch-depth: 1
-          # Standalone begin and inherited ready share these local modules.
           sparse-checkout: |
             /wrangler/scripts/staging-use-pipeline.mjs
             /wrangler/scripts/staging-use.mjs
@@ -122,8 +98,6 @@ jobs:
           if-no-files-found: error
           retention-days: 14
 
-  # Called runs never release the parent's grant. The workflow lock covers
-  # standalone begin, consumer and cleanup; native expiry covers runner loss.
   staging-use-release:
     needs: [staging-window, synthetic]
     if: inputs.staging_use_expires_at == '' && !inputs.deploy_staging_call && always() && github.ref == 'refs/heads/main' && needs.staging-window.outputs.expires_at != ''
@@ -165,7 +139,6 @@ jobs:
       contents: read
     if: github.ref == 'refs/heads/main' && (!inputs.deploy_staging_call || github.run_attempt == 1)
     environment: voice-synthetic
-    # Runner routing: see the note on the heavy runner in ci.yml.
     runs-on: ubuntu-latest
     timeout-minutes: 13
     outputs: {exercised: "${{ steps.voice.outputs.exercised }}"}
@@ -179,7 +152,6 @@ jobs:
           set -euo pipefail
           now=$(date +%s)
           printf 'started_at=%s\n' "$now" >> "$GITHUB_OUTPUT"
-          # Leave the optional binding decision to the only step with the token.
           if [ "${VOICE_SYNTHETIC_REQUIRED:-true}" = false ]; then exit 0; fi
           finish=$((now + 632)) # 480 s work, 150 s restoration, 2 s margin.
           if [[ ! "$GRANT_EXPIRES_AT" =~ ^[1-9][0-9]{0,12}$ ]] || (( finish * 1000 >= GRANT_EXPIRES_AT )); then
@@ -214,7 +186,6 @@ jobs:
             echo "::error::TWO_VOICE_SYNTHETIC_BOT_TOKEN missing and the voice gate is required (set VOICE_SYNTHETIC_REQUIRED=false to opt out)"
             exit 1
           fi
-          # Count from the first step of this job and reserve 60 s within its timeout.
           budget=$((VOICE_WORK_SECONDS + 150)) # Hard ceiling; includes Discord restoration.
           reserve_attempt() {
             local now finish

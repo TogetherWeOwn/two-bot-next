@@ -5,9 +5,6 @@ name: Deploy preview
 # redeploys it while the label stays. One preview serves at a time: staging is
 # one Worker, one container and one test guild. Teardown is in
 # deploy-preview-cleanup.yml and never runs PR code.
-#
-# The job runs the PR's own code with the staging credentials. Only people with
-# write access can label, and fork PRs are skipped.
 on:
   pull_request:
     types: [labeled, synchronize, reopened]
@@ -66,8 +63,6 @@ jobs:
 
       - run: npm ci
 
-      # The Durable Object refuses a use window whose SHA differs from its
-      # CONTAINER_RELEASE, so the deploy stamps the PR head there.
       - name: Deploy the PR head to staging
         id: deploy
         uses: cloudflare/wrangler-action@953926a2e2182532811c01a25e53647d93bf07c0 # v4.1.3

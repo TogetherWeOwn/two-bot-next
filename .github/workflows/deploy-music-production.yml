@@ -1,10 +1,3 @@
-# The only deploy path for the TWO Music control Worker; the staging,
-# production and drain actions are specified in docs/production-deploy.md
-# ("TWO Music"). Dispatch from main, one exact SHA, first attempts only. `release`
-# is staging then production in one run, so nothing can replace staging between
-# them; deploy-music-auto.yml dispatches it for a green main push.
-# This workflow never touches two-bot; TWO_MUSIC_ENABLED ships through
-# deploy-production.yml.
 name: deploy-music-production
 run-name: music ${{ inputs.action }} ${{ inputs.sha }}
 
@@ -30,7 +23,6 @@ on:
 
 permissions: {}
 
-# Deployments and drains share one FIFO queue. A catalogue sweep has its own queue.
 concurrency:
   group: ${{ startsWith(inputs.action, 'catalogue-') && 'music-catalogue' || 'deploy-music' }}
   cancel-in-progress: false
@@ -42,9 +34,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
-      contents: read # compare API: ancestry of the SHA on main
-      actions: read # ci.yml runs and the Environment's protection
-      checks: read # `Check` and `worker check` on the SHA
+      contents: read
+      actions: read
+      checks: read
     outputs:
       sha: ${{ steps.guard.outputs.sha }}
       ci_run: ${{ steps.guard.outputs.ci_run }}
@@ -84,7 +76,6 @@ jobs:
               refuse("staging interactions can only be enabled by the staging action")
           if os.environ.get("GITHUB_REF") != "refs/heads/main" or os.environ.get("GITHUB_REF_PROTECTED") != "true":
               refuse("dispatch from protected main only")
-          # A rerun would reuse this guard's verdict after CI may have changed.
           if os.environ.get("GITHUB_RUN_ATTEMPT") != "1":
               refuse("reruns are refused; dispatch a fresh run")
           if not re.fullmatch(r"[0-9a-f]{40}", sha):
@@ -92,8 +83,6 @@ jobs:
           if api(f"repos/{repo}/compare/{sha}...main?per_page=1", "the SHA's ancestry").get("status") not in ("ahead", "identical"):
               refuse(f"{sha} is not on origin/main")
 
-          # Required reviewers, unless the owner's automated approval stands
-          # in for them (as in deploy-production.yml); always main-only.
           for environment in environments:
               settings = api(f"repos/{repo}/environments/{environment}", f"the {environment} Environment")
               reviewers = sum(len(rule.get("reviewers") or []) for rule in settings.get("protection_rules") or []
@@ -104,7 +93,6 @@ jobs:
                   refuse(f"the {environment} Environment must restrict deployments to main")
               policies = api(f"repos/{repo}/environments/{environment}/deployment-branch-policies",
                              f"the {environment} branch policies").get("branch_policies", [])
-              # `staging` also serves PR previews, which run from the PR merge ref.
               allowed = [("branch", "main")]
               extra = [("branch", "refs/pull/*/merge")] if environment == "staging" else []
               found = [(p.get("type", "branch"), p.get("name")) for p in policies]
@@ -115,7 +103,6 @@ jobs:
               with open(os.environ["GITHUB_OUTPUT"], "a") as out:
                   out.write(f"sha={sha}\n")
               sys.exit(0)
-          # The latest push run of ci.yml on the SHA, at its latest attempt.
           runs = api(f"repos/{repo}/actions/workflows/ci.yml/runs?head_sha={sha}&event=push&per_page=100",
                      "ci.yml runs").get("workflow_runs") or []
           runs = [run for run in runs if run.get("head_sha") == sha and run.get("event") == "push"]
@@ -130,8 +117,6 @@ jobs:
           suite, attempt = current.get("check_suite_id"), current.get("run_attempt")
           if type(suite) is not int or type(attempt) is not int or attempt < 1:
               refuse("could not verify the latest ci.yml attempt; failing closed")
-          # Bind each required check to a job of exactly this attempt (as
-          # deploy-production.yml does), so an older attempt's green cannot count.
           jobs = []
           for page in range(1, 11):
               batch = api(f"repos/{repo}/actions/runs/{current['id']}/attempts/{attempt}/jobs?per_page=100&page={page}",
@@ -165,11 +150,11 @@ jobs:
     needs: guard
     if: inputs.action == 'release' || inputs.action == 'staging' || inputs.action == 'catalogue-staging'
     runs-on: ubuntu-latest
-    timeout-minutes: 60 # the staging upload builds the music-worker container image
+    timeout-minutes: 60
     environment: staging
     permissions:
       contents: read
-      actions: read # the pre-upload CI recheck
+      actions: read
     env:
       SHA: ${{ needs.guard.outputs.sha }}
       ACTION: staging
@@ -182,14 +167,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.guard.outputs.sha }}
-          fetch-depth: 0 # `release` compares the SHA with the one production serves
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
-      # Under the queue lock: a drain or a newer release may have landed since the dispatch.
       - name: Refuse a release that would go backwards or undo a drain
         if: inputs.action == 'release'
         env:
@@ -207,7 +190,6 @@ jobs:
         run: |
           test "$GITHUB_RUN_ATTEMPT" = 1
           python3 scripts/music-deploy.py catalogue --env "$TARGET" --sha "$SHA" --repo "$GITHUB_REPOSITORY"
-      # --keep-vars preserves other operator-set staging vars.
       - name: Recheck that the admitted CI attempt is still current and green
         if: ${{ !startsWith(inputs.action, 'catalogue-') }}
         env:
@@ -231,7 +213,6 @@ jobs:
         if: ${{ !startsWith(inputs.action, 'catalogue-') }}
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
-          # Read-only production metadata for `qualify`; the staging deploy token cannot see production.
           PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           MUSIC_LYRICS: ${{ vars.TWO_MUSIC_LYRICS_ENABLED == '1' && '1' || '0' }}
@@ -281,17 +262,16 @@ jobs:
   production:
     name: music ${{ inputs.action == 'release' && 'production' || inputs.action }}
     needs: [guard, staging]
-    # `staging` is skipped for the other actions; a release needs it to succeed.
     if: >-
       !cancelled() && needs.guard.result == 'success' &&
       ((inputs.action == 'release' && needs.staging.result == 'success') || inputs.action == 'production' ||
       inputs.action == 'drain' || inputs.action == 'catalogue-production')
     runs-on: ubuntu-latest
-    timeout-minutes: 30 # the promote check may wait up to ten minutes for the staging player record to settle
+    timeout-minutes: 30
     environment: production
     permissions:
       contents: read
-      actions: read # the staging-first check and the pre-upload CI recheck
+      actions: read
     env:
       SHA: ${{ needs.guard.outputs.sha }}
       ACTION: ${{ inputs.action == 'release' && 'production' || inputs.action }}
@@ -307,7 +287,6 @@ jobs:
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 22
-      # Cloudflare secrets reach only the steps below; install scripts never run.
       - run: npm ci --ignore-scripts
       - name: Verify the served catalogue
         if: startsWith(inputs.action, 'catalogue-')
@@ -335,8 +314,6 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
         run: python3 scripts/music-deploy.py drain --sha "$SHA" --repo "$GITHUB_REPOSITORY"
-      # Drain redeploys the live SHA with an empty pool: renewals are refused
-      # and every identity's container exits (docs/music-voice-node-spike.md).
       - name: Recheck that the admitted CI attempt is still current and green
         if: env.ACTION == 'production'
         env:
@@ -374,7 +351,6 @@ jobs:
           set -euo pipefail
           pool=committed
           if [ "$ACTION" = drain ]; then pool=0; fi
-          # This run's own upload, with the pool it was meant to serve.
           python3 scripts/music-deploy.py live --env production --sha "$SHA" --pool "$pool" \
             --run "music $ACTION run $GITHUB_RUN_ID"
           {
