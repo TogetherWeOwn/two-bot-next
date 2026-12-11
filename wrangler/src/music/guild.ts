@@ -199,7 +199,7 @@ async function gone(response: Response, ...codes: number[]): Promise<boolean> {
     return false;
   }
   try {
-    const { code } = await response.json() as { code?: unknown };
+    const { code } = await response.json() as { code?: unknown }; // unbounded-read-ok: a Discord API 404 error body, expires 2027-06-30
     return typeof code === "number" && codes.includes(code);
   } catch {
     return false;
@@ -1238,7 +1238,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       fail(`${label}_${response.status}`);
     }
     try {
-      return await response.json();
+      return await response.json(); // unbounded-read-ok: a Discord API JSON response, expires 2027-06-30
     } catch {
       fail(`${label}_json`);
     }
