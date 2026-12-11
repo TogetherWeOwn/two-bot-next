@@ -42,7 +42,6 @@ export function stagingVoiceFixturePin(fixture) {
   return { environment, guildId, discordId, channelIds: [source, destination] };
 }
 
-// Compose only approved in-process inputs. The job supplies the lease separately.
 function provideStagingVoiceMoveInputs(options) {
   const { fixture, previousReady, previousOff, webSession, expectedRevision, observer, control, now = Date.now,
     live = false } = options;
@@ -63,15 +62,6 @@ function provideStagingVoiceMoveInputs(options) {
     expectedRevision: { version_id, commit }, observer, control, now, live: live === true };
 }
 
-/**
- * Call between a successful protected `begin` and the parent job's unconditional `finish`.
- * `window` uses the current run ID and numeric attempt, plus the `use` step's
- * `expires_at` (converted to a number), `sha` and `deployment_id` outputs. Pass
- * its unmodified ready receipt as `ready`; the epoch comes from that receipt.
- * Supply the approved ordered fixture and Web `expectedRevision` independently
- * of those Bot outputs. Pass the prior lease receipts and scoped adapters from
- * the protected context. Keep activation and any receipt retention in that job.
- */
 export async function runProtectedStagingVoiceMove(options, runProof = runStagingVoiceMoveProof) {
   if (options?.enabled !== true) return { verdict: "disabled" };
 

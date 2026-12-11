@@ -1,7 +1,7 @@
 import { pipelineUse } from "./staging-use-pipeline.mjs";
 import { isRequestId } from "../src/request-id.ts";
 
-const LEASE_MS = 15 * 60_000; // The protected voice-move workflow's finite window.
+const LEASE_MS = 15 * 60_000;
 const CHECK_MS = 20_000;
 export const READBACK_MAX_AGE_MS = 60_000;
 const GUILD_VOICE = 2;
@@ -63,7 +63,6 @@ function assertFixture(fixture) {
   require(environment === "staging" && snowflake(guildId) && Array.isArray(channelIds)
     && channelIds.length === 2, "fixture_invalid");
   const [source, destination] = channelIds;
-  // The Web staging caller accepts only 17–20 digit member/channel snowflakes.
   require([discordId, source, destination].every((id) => snowflake(id) && id.length >= 17)
     && new Set([guildId, discordId, source, destination]).size === 4, "fixture_invalid");
   return [source, destination];
@@ -109,7 +108,6 @@ function assertPreflight(binding, ready, fixture, evidence, at) {
   return [source, destination];
 }
 
-/** Validate private projections from trusted readbacks without invoking adapters. */
 export function preflightVoiceMoveAcceptance({ enabled = false, lease, ready, fixture, evidence, now = Date.now } = {}) {
   if (enabled !== true) return { verdict: "disabled" };
   try {
@@ -123,7 +121,6 @@ export function preflightVoiceMoveAcceptance({ enabled = false, lease, ready, fi
 }
 
 async function withinLease(lease, now, operation) {
-  // The relay stops forwarding in the final second of the lease.
   const leaseDeadline = lease.expiresAt - 1000;
   const startedAt = now();
   const budget = Math.min(CHECK_MS, leaseDeadline - startedAt);
@@ -150,18 +147,6 @@ async function withinLease(lease, now, operation) {
   }
 }
 
-/**
- * Exercise a previously opened #2427 window. The enclosing protected job must
- * retain ownership of the window and keep its protected finish fallback for
- * runner loss. The pin, including epoch, comes from the protected ready receipt.
- *
- * control uses the staging-use client's projections and bounded deadlines,
- * including during finish. caller binds its one staging session and returns
- * {status, body} for the Bot envelope. observe reads independent staging
- * account/channel facts at each named checkpoint.
- * Both probe adapters must honor the supplied signal. The live transports
- * live in staging-voice-move-live.mjs; these entry points stay mock by default.
- */
 export function runVoiceMoveAcceptance(options) {
   return runAcceptance(options);
 }
@@ -172,7 +157,6 @@ async function runAcceptance({
   const receipt = {
     schema: "two-bot-staging-voice-move-acceptance.v1",
     environment: "staging",
-    // Only the protected live provider binds real Discord and Web transports.
     mode: live === true ? "live" : "mock",
     verdict: "disabled",
     lease: null,
@@ -230,7 +214,6 @@ async function runAcceptance({
       }));
       require(active(current, binding, "assert", now()), "lease_unconfirmed");
       receipt.cleanup.memberDisconnected = null;
-      // The caller gets a destination only. Never accept a member override or retry a move.
       const response = await withinLease(binding, now, (signal) => caller.move({ channelId: target, signal }));
       const { body, status } = response ?? {};
       const id = body?.request_id;
@@ -251,7 +234,6 @@ async function runAcceptance({
       const off = await pipelineUse({ action: "finish", runId, runAttempt, expiresAt, voiceMove: true },
         async (args) => {
           const state = await control(args);
-          // Refuse even before release if the attempt was rebound to another build/epoch.
           if (args.action === "status") require(leaseMatches(state, binding, "status"), "cleanup_unconfirmed");
           return state;
         }, now);
@@ -266,12 +248,6 @@ async function runAcceptance({
   return receipt;
 }
 
-/**
- * Entry for the protected job that owns the active window and its finish fallback.
- * session.readCurrent and session.move use the same existing scoped Web session.
- * readChannels and observe use the independent reader bound to the pinned fixture.
- * Readbacks carry the producers' timestamps. Both readers must honor the signal.
- */
 export function runProtectedVoiceMoveAcceptance({
   enabled = false, lease, ready, fixture, previousReady, previousOff,
   session, readChannels, observe, control, now,
@@ -280,17 +256,11 @@ export function runProtectedVoiceMoveAcceptance({
     () => ({ session, readChannels, observe, previousReady, previousOff }));
 }
 
-/**
- * Compose the protected proof with the staging Web session binder and the
- * independent, fixture-scoped Discord observer. The job still owns its finish fallback.
- * `live` marks the receipt as live evidence and is set only by the live provider.
- */
 export function runStagingVoiceMoveProof({
   enabled = false, lease, ready, fixture, previousReady, previousOff,
   bindSession, webSession, expectedRevision, observer, control, now = Date.now, live = false,
 } = {}) {
   return runAcceptance({ enabled, lease, ready, fixture, control, now }, () => ({
-    // Binding can refuse. Do it inside the runner's same-window finish path.
     session: bindSession({ session: webSession, fixture, expectedRevision }),
     previousReady, previousOff,
     readChannels: (request) => observer.readChannels(request),
@@ -298,7 +268,6 @@ export function runStagingVoiceMoveProof({
       const startedAt = now();
       const state = await observer.observe(request);
       const captured = observedAt(state);
-      // Each checkpoint needs a new guild-voice observation, even if occupancy stayed the same.
       require(state?.channelType === GUILD_VOICE && captured >= startedAt && captured <= now(), "discord_unconfirmed");
       return state;
     },

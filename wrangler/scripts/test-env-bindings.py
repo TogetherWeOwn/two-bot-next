@@ -15,8 +15,6 @@ spec = importlib.util.spec_from_file_location(
 )
 checker = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(checker)
-# Optional operator tuning in the real config must not create duplicate keys
-# in our synthetic fixtures or change the omitted-binding test's meaning.
 def fixture_base(content):
     return re.sub(
         r"^[ \t]*(?:UNREADY_ALERT_FAILURES|OPS_ALERT_WEBHOOK_URL|STAGING_RUNTIME_POLICY)[ \t]*=.*(?:\n|$)",
@@ -115,7 +113,6 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace(f"[{section}]", f'[{section}]\nINTERNAL_ACTIONS_INGRESS = "1"', 1)
                 errors = self.check_config(config)
                 self.assertTrue(any("INTERNAL_ACTIONS_INGRESS is staging-only" in e for e in errors), errors)
-        # Absent from staging is also fine: the route is simply dark.
         self.assertEqual(
             self.check_config(BASE.replace('INTERNAL_ACTIONS_INGRESS = "1"\n', "")), []
         )
@@ -150,7 +147,6 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace(f"[{section}]", f'[{section}]\nEVENTSUB_INGRESS = "1"', 1)
                 errors = self.check_config(config)
                 self.assertTrue(any("EVENTSUB_INGRESS is staging-only" in e for e in errors), errors)
-        # Absent from staging is also fine: the route is simply dark.
         self.assertEqual(
             self.check_config(BASE.replace('EVENTSUB_INGRESS = "1"\n', "")), []
         )
@@ -170,7 +166,6 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace(f"[{section}]", f'[{section}]\nTWO_COMMANDS_PUBLISH_ON_BOOT = "1"', 1)
                 errors = self.check_config(config)
                 self.assertTrue(any("TWO_COMMANDS_PUBLISH_ON_BOOT is staging-only" in e for e in errors), errors)
-        # Absent from staging is also fine: boot publication is simply off.
         self.assertEqual(
             self.check_config(BASE.replace('TWO_COMMANDS_PUBLISH_ON_BOOT = "1"\n', "")), []
         )
@@ -192,7 +187,6 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace(f"[{section}]", f'[{section}]\nTWO_VOICE = "1"', 1)
                 errors = self.check_config(config)
                 self.assertTrue(any("TWO_VOICE is staging-only" in e for e in errors), errors)
-        # Absent from staging is also fine: voice is simply off (rollback).
         self.assertEqual(self.check_config(BASE.replace('TWO_VOICE = "1"\n', "")), [])
 
     def test_voice_gate_value_must_be_exactly_one(self):
@@ -216,8 +210,6 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertTrue(any('must be exactly "1"' in e for e in self.check_config(config)))
 
     def test_music_gate_is_staging_only(self):
-        # Staging placement is accepted; top-level and production are refused.
-        # The spike commits no staging var yet, so the fixture inserts it.
         staging_ok = BASE.replace("[env.staging.vars]", '[env.staging.vars]\nTWO_MUSIC = "1"', 1)
         self.assertEqual(self.check_config(staging_ok), [])
         for section in ["vars", "env.production.vars"]:
@@ -281,8 +273,6 @@ class AlertBindingTests(unittest.TestCase):
                 config = BASE.replace(f"[{section}]", f'[{section}]\nTWO_DEPLOY_ENV = "staging"', 1)
                 errors = self.check_config(config)
                 self.assertTrue(any("TWO_DEPLOY_ENV is staging-only" in e for e in errors), errors)
-        # Absent is fine (the drill then simply cannot arm); any other
-        # spelling is not the fence marker.
         self.assertEqual(self.check_config(BASE.replace('TWO_DEPLOY_ENV = "staging"\n', "")), [])
         for value in ['"production"', '"Staging"', '"staging "', '""', "1"]:
             with self.subTest(value=value):
@@ -333,8 +323,6 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertFalse(any("synthetic-secret" in e for e in errors))
 
     def test_gateway_failure_injection_is_never_a_committed_var(self):
-        # Even staging must not commit it: only the generated per-deploy
-        # config from a manual drill dispatch may carry the switch.
         for section in ["vars", "env.staging.vars", "env.production.vars"]:
             with self.subTest(section=section):
                 config = BASE.replace(
@@ -348,8 +336,6 @@ class AlertBindingTests(unittest.TestCase):
         self.assertEqual(self.check_config(BASE), [])
 
     def test_remediation_fault_switches_are_never_committed_vars(self):
-        # Same generated-only rule as the rollback-drill switch: either
-        # remediation drill switch committed anywhere fails.
         for key in ["TWO_VOICE_STALL_FAULT_INJECTION", "TWO_GATEWAY_UNPAIRED_FAULT_INJECTION"]:
             for section in ["vars", "env.staging.vars", "env.production.vars"]:
                 with self.subTest(key=key, section=section):
@@ -362,9 +348,6 @@ class AlertBindingTests(unittest.TestCase):
         self.assertEqual(self.check_config(BASE), [])
 
     def test_dashboard_secrets_are_never_toml_vars(self):
-        # TOG-22861: the dashboard service-token pair gates human access; a
-        # committed value would hand out that access. Both keys must stay
-        # Worker secrets, like the metrics scrape token.
         for section in ["vars", "env.staging.vars", "env.production.vars"]:
             for key in ["OPS_DASHBOARD_CLIENT_ID", "OPS_DASHBOARD_CLIENT_SECRET"]:
                 with self.subTest(section=section, key=key):
@@ -388,7 +371,6 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertTrue(
                     any("OPS_CONFIG_WRITES_ENABLED is staging-only" in e for e in errors), errors
                 )
-        # Absent from staging is also fine: config writes stay dark.
         self.assertEqual(self.check_config(BASE), [])
 
     def test_ops_config_writes_value_must_be_exactly_one(self):
@@ -416,7 +398,6 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertTrue(
                     any("OPS_KILLSWITCH_ENABLED is staging-only" in e for e in errors), errors
                 )
-        # Absent from staging is also fine: the kill-switch stays dark.
         self.assertEqual(self.check_config(BASE), [])
 
     def test_ops_killswitch_value_must_be_exactly_one(self):
@@ -444,10 +425,6 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertFalse(any("synthetic-secret" in e for e in errors))
 
     def test_mcp_token_is_never_a_toml_var(self):
-        # TOG-29201: MCP_TOKEN is an optional Worker secret;
-        # a plain var in any section must be refused without echoing the
-        # synthetic value, while absence stays valid and introduces no
-        # required binding.
         for section in ["vars", "env.staging.vars", "env.production.vars"]:
             with self.subTest(section=section):
                 config = BASE.replace(
@@ -481,11 +458,6 @@ class AlertBindingTests(unittest.TestCase):
                     self.assertFalse(any("synthetic-secret" in e for e in errors))
 
     def test_eventsub_operator_switch_is_never_a_toml_var(self):
-        # TOG-23364: TWO_EVENTSUB=1 is the Operator's last switch for the
-        # public Twitch ingress; a committed var would turn the route on from
-        # a toml change alone, without the Operator step. TOG-23387: the
-        # private receiver enable, bind and signing secret plus the Twitch
-        # client pair are Operator-set Worker secrets for the same reason.
         for section in ["vars", "env.staging.vars", "env.production.vars"]:
             for key in [
                 "TWO_EVENTSUB",

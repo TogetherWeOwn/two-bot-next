@@ -15,11 +15,6 @@ type Binding = Selection & Readonly<{
   wiring?: Wiring;
 }>;
 
-/** The protected job supplies GitHub-owned metadata and an in-process binding
- * prepared from its approved plan and verified staging fixture. Dispatch input
- * selects the job only. The protected host authenticates the run before any
- * lease or action approval reads and preserves the original lease for recovery.
- */
 export async function runStagingAutomodDispatch(env: DispatchEnv = {}, binding?: Binding) {
   if (env.STAGING_AUTOMOD_REHEARSAL !== "true") return { verdict: "disabled" } as const;
   if (!binding) return { verdict: "failed", code: "host_unavailable" } as const;
@@ -31,8 +26,6 @@ export async function runStagingAutomodDispatch(env: DispatchEnv = {}, binding?:
   return runStagingAutomodInstanceHost(options, { ...host, ...wiring });
 }
 
-/** Assemble a bridge binding from authenticated post-deploy evidence.
- * Keep the client import lazy because the unbound job uses a sparse checkout. */
 export async function bindStagingAutomodDispatch(env: DispatchEnv,
   selection?: Selection & Pick<Wiring, "reservation">,
   ...adapters: [fetcher?: Client[2], readInventory?: Client[3]]): Promise<Binding | undefined> {

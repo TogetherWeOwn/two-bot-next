@@ -20,7 +20,6 @@ type ClientEnv = Readonly<{
   OWNERSHIP_CONTROL_TOKEN?: string;
 }>;
 
-/** Fixed staging Worker. No input, environment variable or argument selects it. */
 export const STAGING_AUTOMOD_BRIDGE_URL = `https://two-bot-next-staging.5150.workers.dev${STAGING_AUTOMOD_PATH}`;
 const RUNS_URL = "https://api.github.com/repos/TogetherWeOwn/two-bot-next/actions/runs/";
 const MAX_TOKEN_LENGTH = 8_192;
@@ -36,12 +35,6 @@ function record(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-/** Bind the protected job to the staging Worker's AutoMod bridge. Every call
- * mints a fresh Actions OIDC token for the fixed audience. The Worker and DO
- * authenticate the bearer and token, and the DO applies its compiled plan.
- * Requires the OIDC request variables and control bearer. An optional scoped
- * GitHub read token authenticates the Actions run lookup and inventory verifier.
- */
 export function bindStagingAutomodInstanceClient(env: ClientEnv, serving: Serving, fetcher: Fetch = fetch,
   readAuthenticatedInventory?: Host["readAuthenticatedInventory"]) {
   const requestUrl = env.ACTIONS_ID_TOKEN_REQUEST_URL, requestToken = env.ACTIONS_ID_TOKEN_REQUEST_TOKEN;
@@ -93,7 +86,6 @@ export function bindStagingAutomodInstanceClient(env: ClientEnv, serving: Servin
     return reply.value;
   }
 
-  // Records returned here are revalidated by the protected job inputs.
   const optional = <T>(value: unknown): T | undefined => {
     if (value === null) return undefined;
     if (!record(value)) throw new Error("AutoMod bridge reply invalid");
@@ -133,8 +125,6 @@ export function bindStagingAutomodInstanceClient(env: ClientEnv, serving: Servin
       }
       return boundedJson(response, MAX_RUN_BYTES, signal);
     },
-    // Local mirror for the job-side admission checks. The DO enforces the
-    // authoritative environment, bearer, build and ownership again.
     readWorker: () => ({ controlBearer, env: { TWO_DEPLOY_ENV: "staging", STAGING_RUNTIME_POLICY: "bounded",
       OWNERSHIP_CONTROL_TOKEN: controlBearer, DISCORD_APPLICATION_ID: STAGING_AUTOMOD_TARGET.applicationId,
       GUILD_ID: STAGING_AUTOMOD_TARGET.guildId, CF_VERSION_METADATA: { id: serving.deploymentId },

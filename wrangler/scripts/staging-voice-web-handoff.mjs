@@ -11,13 +11,6 @@ function sameTransport(scope, webSession) {
   return scope.webSession === webSession && scope.request === webSession.request && scope.move === webSession.move;
 }
 
-/**
- * Capture the authenticated companion match. The scoped adapter keeps the same
- * installed session throughout. After Web Operations restores the disabled
- * baseline, confirmDisabled reads its refusal through that same adapter.
- * Both reads need a caller-supplied deadline. Only the opaque completion is
- * handed to the provider.
- */
 export async function readStagingVoiceWebReady(inputs, options) {
   try {
     const { fixture, expectedRevision, webSession } = inputs;
@@ -56,11 +49,6 @@ export async function readStagingVoiceWebReady(inputs, options) {
   }
 }
 
-/**
- * Web Operations validates smoke, E2E and soak before issuing the protected
- * qualification decision. Match its rollout and sample to the unmodified Web
- * soak receipt, then bind both to the approved revision and session.
- */
 export function stagingVoiceWebHandoffInputs(inputs, evidence) {
   const { qualification, soakReceipt, webHandoff } = evidence ?? {};
   const { fixture, expectedRevision, webSession } = inputs;
@@ -77,8 +65,6 @@ export function stagingVoiceWebHandoffInputs(inputs, evidence) {
   return { ...inputs, fixture: pin, expectedRevision: scope.revision, webSession: scope.transport };
 }
 
-/** Match Web Operations' qualification decision to the unmodified Web soak
- * receipt and both to the independently pinned Web revision. */
 export function stagingVoiceWebQualified(revision, qualification, soakReceipt, now = Date.now) {
   const { commit, version_id: versionId } = revision ?? {};
   if (typeof commit !== "string" || typeof versionId !== "string"

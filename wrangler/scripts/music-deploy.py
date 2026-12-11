@@ -58,10 +58,6 @@ OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
-# Everything that can change what a Music release serves: the Worker source it
-# imports, the Worker configs, and the container image's Rust build (its
-# Dockerfile copies the whole repo, so the music-worker path dependencies count).
-# test-music-deploy.py proves the imports and path dependencies stay covered.
 RELEASE_INPUTS = (
     "wrangler/src/music/", "wrangler/src/request-id.ts", "wrangler/src/worker-request-id.ts",
     "wrangler/src/security-headers.ts", "wrangler/src/music-bridge.ts",
@@ -74,9 +70,7 @@ RELEASE_INPUTS = (
 PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})")
 # A staging player that never started has no VM to stop: its record reads inactive
 # with no start time and no location, and the staging rollout that follows every
-# qualification run leaves exactly that. It counts as exited once it has stayed so
-# longer than a launch can take (the allocator waits up to 45 s); a younger one may
-# still be about to start.
+# qualification run leaves exactly that.
 INACTIVE_SETTLED = timedelta(minutes=10)
 REFUSED_EXIT_EVIDENCE = "a staging music player is active or lacks current exit evidence"
 
@@ -295,7 +289,7 @@ def verify_catalogue(env: str, sha: str, repo: str) -> None:
 def cloudflare_request(path: str, token_variable: str = "CLOUDFLARE_API_TOKEN") -> urllib.request.Request:
     account = os.environ.get("CLOUDFLARE_ACCOUNT_ID", "")
     token = os.environ.get(token_variable, "")
-    # A malformed token could echo into a header error; only a plain token is used.
+    # A malformed token could echo into a header error.
     if not re.fullmatch(r"[0-9a-f]{32}", account) or not re.fullmatch(r"[A-Za-z0-9_-]{20,200}", token):
         raise Refused("Cloudflare account and token are required for deployment readback")
     return urllib.request.Request(f"https://api.cloudflare.com/client/v4/accounts/{account}{path}",
@@ -303,8 +297,7 @@ def cloudflare_request(path: str, token_variable: str = "CLOUDFLARE_API_TOKEN") 
 
 
 # The staging deploy token is scoped to the staging Workers only (#3051), so
-# it cannot read the production scripts. Production metadata checks use their
-# own read-only token.
+# it cannot read the production scripts.
 PRODUCTION_PROBE_TOKEN = "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN"
 
 
@@ -432,8 +425,6 @@ def terminal_record(row: object, actor: str, application: str) -> tuple[str, dat
 
 
 def verify_player_exits_once_settled(namespace: str, application: str, attempts: int = 3) -> None:
-    # The staging rollout right before the promote leaves a fresh inactive record that
-    # passes only after INACTIVE_SETTLED, so wait for exactly that, never for anything else.
     for attempt in range(attempts):
         try:
             return verify_player_exits(namespace, application)
@@ -446,8 +437,6 @@ def verify_player_exits_once_settled(namespace: str, application: str, attempts:
 
 
 def verify_player_exits(namespace: str, application: str) -> None:
-    # MusicBot persists a fence before launch and keeps it after exit. Its DO
-    # inventory prevents a vanished container record from shrinking the roster.
     objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor", "limit")
     known = set()
     seen = set()
@@ -471,8 +460,6 @@ def verify_player_exits(namespace: str, application: str) -> None:
     if not known:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
     for actor in sorted(known):
-        # A direct read covers actors missing from the list and corroborates
-        # the listed stop time when both observations are available.
         latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
         current = terminal_record(latest, actor, application)
         previous = listed.get(actor)
@@ -484,7 +471,6 @@ def verify_player_exits(namespace: str, application: str) -> None:
 
 def production_absent() -> bool:
     """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
-    # A 404 proves nothing in the wrong account: this one must host production two-bot.
     try:
         with _open(settings_request("two-bot-next-production")):
             pass
@@ -492,7 +478,7 @@ def production_absent() -> bool:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
         with _open(settings_request("two-music-production")):
-            return False  # it exists
+            return False
     except urllib.error.HTTPError as error:
         if error.code != 404:
             raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
@@ -515,7 +501,6 @@ def production_pool() -> int | None:
         raise Refused("could not read the production music pool") from error
     result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
     bindings = result.get("bindings") if isinstance(result, dict) else None
-    # The real Worker always binds MUSIC_BOT; an empty answer is no proof of an empty pool.
     if not isinstance(bindings, list) or not any(isinstance(b, dict) and b.get("name") == "MUSIC_BOT" for b in bindings):
         return None
     return live_pool({"resources": {"bindings": bindings}})
@@ -583,8 +568,6 @@ def verify_followups(env: str, sha: str, message: str) -> None:
 def proven(version: dict, actions: set[str], sha: str, repo: str) -> str:
     """The run ID that uploaded `version`, once GitHub confirms that run."""
     action, run_id = uploader(require_tag(version, sha), actions)
-    # The first attempt's own record: only it can upload, and a later (refused)
-    # rerun must not erase a legitimate upload's provenance.
     run = json.loads(subprocess.run(["gh", "api", f"repos/{repo}/actions/runs/{run_id}/attempts/1"],
                                     check=True, capture_output=True, text=True).stdout)
     require_run(run, action, run_id, sha, repo, current=run_id == os.environ.get("GITHUB_RUN_ID"))
@@ -656,9 +639,6 @@ def main(argv: list[str]) -> int:
     args = parser.parse_args(argv)
     try:
         if args.check == "qualify":
-            # The apps are shared: staging may hold only identities production does not serve.
-            # Pool 0 can precede a production container's exit, so with --production-holds 0 only a
-            # production Worker that was never uploaded proves no production identity is live.
             if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") > args.production_holds:
                 raise Refused(f"main commits a production pool above {args.production_holds}")
             if not production_absent():
@@ -670,7 +650,6 @@ def main(argv: list[str]) -> int:
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
         if args.check == "needed":
-            # Unreadable history fails toward shipping; the dispatched runs re-check everything.
             deploy, reason = release_needed(
                 last_release(args.repo), args.sha, is_ancestor,
                 lambda old, new: git_says("diff", "--quiet", old, new, "--", *RELEASE_INPUTS) != 0)
