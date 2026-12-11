@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  EMPTY_STATE, RULES, evaluateMetrics, evaluatePromotionGate, interruptDispatchDrops, packetFilename,
+  EMPTY_STATE, RULES, evaluateMetrics, interruptDispatchDrops, packetFilename,
   parseExposition, ruleFor, runbookUrl, transitionMessages,
   EVENTSUB_RECEIVE_GAP_SAMPLES, VOICE_REST_STUCK_SECONDS, VOICE_REST_STUCK_SAMPLES,
   FEED_FETCH_ERROR_CLASSES, EVENTSUB_CLASSIFIED_KINDS, MODERATION_VERBS,
@@ -115,10 +115,6 @@ test("catalog: rule ids match the Rust evidence list, preserve append positions 
   assert.equal(ruleFor(MODERATION)?.severity, "ticket", "a failed enforcement tickets, never pages");
   assert.equal(ruleFor(STUCK)?.severity, "ticket", "a stuck REST attempt tickets, never pages");
   assert.equal(ruleFor(BACKOFF)?.severity, "ticket", "a shed backoff wait tickets, never pages");
-  // Tickets about domain outcomes must never fail a promotion stage.
-  for (const id of NEW_RULES) {
-    assert.deepEqual(evaluatePromotionGate([id]), { fail: false, reasons: [] }, `${id} stays out of the gate`);
-  }
 });
 
 test("rule label vocabularies match the Rust contracts", () => {

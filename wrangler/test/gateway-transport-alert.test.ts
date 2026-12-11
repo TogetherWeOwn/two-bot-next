@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  EMPTY_STATE, RULES, evaluateMetrics, evaluatePromotionGate, interruptDispatchDrops, packetFilename,
+  EMPTY_STATE, RULES, evaluateMetrics, interruptDispatchDrops, packetFilename,
   parseExposition, ruleFor, transitionMessages,
   GATEWAY_LATENCY_DEAD_SAMPLES, GATEWAY_RECONNECT_FLAP_SAMPLES,
   HANDLER_DURATION_BUCKET_LE, HANDLER_SATURATED_P99_SECONDS, HANDLER_SATURATED_MIN_OBS,
@@ -110,10 +110,6 @@ test("catalog: rule ids match the Rust evidence list in order, with page and tic
   assert.equal(ruleFor(FLAP)?.severity, undefined, "a flapping session pages");
   assert.equal(ruleFor(SATURATED)?.severity, "ticket", "a slow pipeline tickets, never pages");
   assert.equal(ruleFor(SHARE)?.severity, "ticket", "an intermittent job tickets, never pages");
-  // Transport tickets must never fail a promotion stage.
-  for (const id of NEW_RULES) {
-    assert.deepEqual(evaluatePromotionGate([id]), { fail: false, reasons: [] }, `${id} stays out of the gate`);
-  }
 });
 
 test("rule label vocabularies and bounds match the Rust contracts", () => {

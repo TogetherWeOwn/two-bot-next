@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  EMPTY_STATE, RULES, evaluateMetrics, evaluatePromotionGate, packetFilename,
+  EMPTY_STATE, RULES, evaluateMetrics, packetFilename,
   parseExposition, ruleFor, runbookUrl, transitionMessages,
   type MetricsAlertState,
 } from "../src/alert-rules.ts";
@@ -87,8 +87,6 @@ test("audit halt rule is catalogued as a ticket with the shared spelling, valida
   // documents intended-vs-stuck diagnosis and the unhalt procedure).
   const anchors = headingAnchors(readFileSync(new URL("../../docs/runbook.md", import.meta.url), "utf8"));
   assert.ok(anchors.has(rule!.runbook.split("#")[1]!), `missing runbook heading for ${rule!.runbook}`);
-  // A halt ticket is never a promotion rollback trigger.
-  assert.deepEqual(evaluatePromotionGate([KEY]), { fail: false, reasons: [] });
 });
 
 test("sustained halt tickets on the third consecutive engaged sample and notifies once", () => {

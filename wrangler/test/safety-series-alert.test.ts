@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  EMPTY_STATE, RULES, evaluateMetrics, evaluatePromotionGate, packetFilename,
+  EMPTY_STATE, RULES, evaluateMetrics, packetFilename,
   parseExposition, ruleFor, runbookUrl, transitionMessages,
   type MetricsAlertState,
 } from "../src/alert-rules.ts";
@@ -84,10 +84,6 @@ test("catalog: rule ids match the Rust evidence list, preserve append positions 
   assert.equal(ruleFor(RECOVERIES)?.severity, "ticket", "a covered halt tickets, never pages");
   assert.equal(ruleFor(OPENS)?.severity, "ticket", "a breaker trip tickets like its sustained-open sibling");
   assert.equal(ruleFor(PAUSES)?.severity, "ticket", "a Discord global pause tickets, never pages");
-  // Tickets about lifecycle counters must never fail a promotion stage.
-  for (const id of [RETENTION, TIMEOUTS, STUCKS, RECOVERIES, OPENS, PAUSES]) {
-    assert.deepEqual(evaluatePromotionGate([id]), { fail: false, reasons: [] }, `${id} stays out of the gate`);
-  }
 });
 
 test("runbook and metrics docs name each rule, its anchor and its next action", () => {

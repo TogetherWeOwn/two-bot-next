@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import worker, { type Env } from "../src/index.ts";
 import {
-  EMPTY_STATE, JOB_ERROR_CLASSES, JOB_RUNS_JOBS, PROMOTION_ERROR_GATE_RULES, REST_PENDING_STUCK_SAMPLES, REST_REFUSAL_SURGE_MIN, RULES, RUNBOOK_BASE_URL, evaluateMetrics, evaluatePromotionGate, interruptDispatchDrops, packetFilename, parseExposition, ruleFor, runbookUrl, transitionMessages,
+  EMPTY_STATE, JOB_ERROR_CLASSES, JOB_RUNS_JOBS, REST_PENDING_STUCK_SAMPLES, REST_REFUSAL_SURGE_MIN, RULES, RUNBOOK_BASE_URL, evaluateMetrics, interruptDispatchDrops, packetFilename, parseExposition, ruleFor, runbookUrl, transitionMessages,
   type MetricsAlertState,
 } from "../src/alert-rules.ts";
 import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } from "../src/metrics-scrape.ts";
@@ -198,20 +198,6 @@ test("alert messages carry build revision, failure detail and the log-query link
   const fallback = transitionMessages([], ["rest_5xx_rate"])[0]!;
   assert.match(fallback, /Build: unknown/);
   assert.doesNotMatch(fallback, /Failure:/);
-});
-
-test("promotion error gate fails a stage only on a 5xx burst", () => {
-  assert.deepEqual(PROMOTION_ERROR_GATE_RULES, ["rest_5xx_rate"]);
-  // Injected 5xx spike through the real evaluator fails the gate.
-  const first = ev([`two_bot_rest_requests_total{route="other",result="2xx"} 100`, `two_bot_rest_requests_total{route="other",result="5xx"} 0`]);
-  const hot = ev([`two_bot_rest_requests_total{route="other",result="2xx"} 180`, `two_bot_rest_requests_total{route="other",result="5xx"} 20`], first.state);
-  assert.deepEqual(hot.firing, ["rest_5xx_rate"]);
-  assert.deepEqual(evaluatePromotionGate(hot.firing), { fail: true, reasons: ["rest_5xx_rate"] });
-  // 429 backpressure passes: it is not a rollback trigger.
-  assert.deepEqual(evaluatePromotionGate(["rest_429_rate"]), { fail: false, reasons: [] });
-  // Quiet windows and unrelated subjects pass.
-  assert.deepEqual(evaluatePromotionGate([]), { fail: false, reasons: [] });
-  assert.deepEqual(evaluatePromotionGate(["job_stale:rank"]), { fail: false, reasons: [] });
 });
 
 test("db pool saturation needs three consecutive samples", () => {
@@ -1764,18 +1750,6 @@ test("guard health inputs validate as optional-when-present label-free series", 
   assert.equal(parseAlertScrape(valid.replace(`${TOKEN_INVALID} 0`, `${TOKEN_INVALID}{route="other"} 1`)), null,
     "a labeled latch row is not the label-free gauge");
   assert.equal(parseAlertScrape(`${valid}${TOKEN_INVALID} 1\n`), null, "duplicate latch rows are rejected");
-});
-
-test("guard-health pages never fail a promotion stage", () => {
-  // The canary gate stays 5xx-only: token/surge/stuck pages diagnose the
-  // guard, they never roll back a promotion by themselves.
-  for (const rule of [TOKEN_RULE, SURGE_RULE, STUCK_RULE]) {
-    assert.deepEqual(evaluatePromotionGate([rule]), { fail: false, reasons: [] });
-  }
-  assert.deepEqual(
-    evaluatePromotionGate([TOKEN_RULE, SURGE_RULE, STUCK_RULE, "rest_429_rate"]),
-    { fail: false, reasons: [] },
-  );
 });
 
 test("runbook and metrics docs explain the guard-health pages and the paused deferral", () => {

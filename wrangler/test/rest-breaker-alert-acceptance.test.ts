@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  EMPTY_STATE, RULES, evaluateMetrics, evaluatePromotionGate, packetFilename,
+  EMPTY_STATE, RULES, evaluateMetrics, packetFilename,
   parseExposition, ruleFor, transitionMessages,
   type MetricsAlertState,
 } from "../src/alert-rules.ts";
@@ -61,8 +61,6 @@ test("breaker rule has one fixed ticket identity in every catalog", () => {
   assert.deepEqual(RULES.map((r) => r.id),
     [...catalog[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!),
     "Worker RULES and Rust ALERT_RULE_IDS must stay one shared list");
-  // A ticket about local admission must never fail a promotion stage.
-  assert.deepEqual(evaluatePromotionGate([RULE_ID]), { fail: false, reasons: [] });
 });
 
 test("sustained open tickets on the third consecutive valid sample; brief openings stay quiet", () => {

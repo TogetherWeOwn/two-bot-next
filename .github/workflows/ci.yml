@@ -706,7 +706,6 @@ jobs:
             scripts/test-ownership-control-response-validation.mjs \
             scripts/test-ownership-control-response.mjs \
             scripts/test-production-ownership-control.mjs \
-            scripts/test-promotion-gate-intake-cap.mjs \
             scripts/test-slow-burn-decide-intake-cap.mjs
           # A multi-file Node invocation can ignore a missing path.
           for fixture in "$@"; do
