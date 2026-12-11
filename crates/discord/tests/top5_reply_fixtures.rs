@@ -2,7 +2,7 @@
 //!
 //! The staging smoke paths (automated suite + manual top-5 pass) both wait on
 //! staging health, so this pins what they will assert once staging is up —
-//! offline, from `docs/interaction-replies.md` and the router's documented
+//! offline, from the router's documented
 //! refusal copy. No guild, network, or database: synthetic twilight
 //! interactions through the real router and reply builders.
 //!

@@ -351,6 +351,70 @@ definitions and their alert-response sections in
 [the operations runbook](runbook.md#metrics-alerts) and
 [metrics reference](metrics.md#off-container-scrape-and-alert-rules).
 
+## Raid staff-alert delivery (inspection only)
+
+This section describes code paths, not live configuration. It authorizes
+read-only inspection only: no activation, no replay of old alerts, no
+permission, channel, tuning or runtime changes.
+
+- Boot value versus stored override. The Container boots from the forwarded
+  `DISCORD_STAFF_ALERT_CHANNEL_ID` deployment value; the settings store then
+  wins per observation for the hot keys (`StoreSettings::apply_refresh` in
+  `crates/bot/src/raid_runtime.rs`, `SETTING_KEYS`). A stored row moves the next
+  observation after refresh, and deleting the row hands the key back to the
+  boot value. A failed refresh keeps the last outcome, including refusal.
+  Present malformed numbers or staff channels refuse the observation before
+  updating the watch or proposing an alert. `raid_tuning_refused` logs only the
+  key at error level on entry or a changed refused key, not once per join;
+  recovery requires a valid read. Missing/empty/whitespace keys retain defaults
+  and an absent channel remains log-only. The first valid read after start or
+  refusal logs `raid_watch_enabled` with the target in force (reached via
+  `RaidWorker::handle`; `start`/`start_from_env` log nothing) — a quiet guild
+  logs nothing from the raid worker until a join arrives. A channel-only change
+  between valid settings does not log `raid_watch_enabled` again. A hot
+  change to the channel (set, change or delete) is logged separately by the
+  settings poll job within one 15 s poll: `settings_applied` (key names only)
+  plus `setting_changed` with `key=DISCORD_STAFF_ALERT_CHANNEL_ID`,
+  `guild_id`, `from` and `to` (`crates/bot/src/settings_jobs.rs`).
+  Search for that line to see when an override or delete took effect; fall
+  back to the settings-store row for the live value only if the log line is
+  unavailable.
+- Delivery requirements. Every post needs all three: a usable channel value
+  (`RaidSettings::try_from_vars` refuses malformed nonempty channels), a guild text
+  channel the bot can View and Send in (`MemberAccess::load` plus
+  `permits(channel, true)`), and `MentionPolicy::None` with empty allowed
+  mentions — a proposal asking for anything else is refused
+  (`raid_alert_refused`) rather than widened (`RaidDelivery::announce`).
+  No identifier or credential is ever needed to check these: read the log
+  lines, not the values.
+- Evidence map (raid alerts; join risk shares the staff channel and the
+  `Delivery` enum under `join_risk_*` strings). Search logs for these exact
+  strings: `raid_alert` is the log-first proposal (always emitted, even when
+  nothing is posted — an unset staff channel logs only this line and no
+  delivery-status line, `RaidDelivery::announce`);
+  `raid_alert_posted` means `Delivery::Posted`; `raid_alert_undeliverable`
+  means the channel is missing, not text, or View/Send was refused
+  (`Delivery::Undeliverable`); `raid_alert_post_failed` means delivery failed
+  (`Delivery::Failed`: failed bot-identity lookup, failed member/permission
+  read — so an unproven permission reports as post_failed, not
+  undeliverable — the 12 s delivery timeout, or a failed send,
+  `RaidDelivery::post_staff_message` and `post`). Join-risk equivalents are
+  `join_risk_posted`, `join_risk_undeliverable`, `join_risk_post_failed` and
+  `join_risk_refused` (`JoinRiskWorker::handle`). Each ERROR site carries a
+  stable `error_class` matching its message stem, including the log-first
+  `raid_alert` and `join_risk_evidence` proposals. The
+  proposal consumes the cooldown, so a missing channel, a refusal and a
+  failed send are all logged and never retried — do not re-post, replay or
+  "fix" them into a second send.
+- Restart semantics. Restarting clears the volatile `RaidWatch` (window,
+  repeat and cooldown), because one worker owns it in memory. That resets
+  future detection; it does not repair, re-deliver or erase an old alert,
+  whose evidence stays in the logs.
+- Gates stay. Join risk still builds only under exact `TWO_ANTI_NUKE=1` on
+  the staging guild, with dry-run default, armed-only removals and
+  session-mode refusal of armed containment. Nothing
+  here relaxes anti-nuke, staging or session fences.
+
 ## Raid and join-risk queue drops
 
 `two_bot_raid_dropped_joins_total{reason}` and
@@ -373,7 +437,7 @@ failed). Tuning refusals still log ERROR only on state changes. Record bounded
 classes, timestamps and build revision, not member IDs or raw error details.
 No new alert rule, retry, tuning or delivery change is introduced. Do not
 replay joins to repair a missed alert; configuration and restart actions keep
-their existing gates. See [raid delivery boundaries](raid-port.md).
+their existing gates. See [staff-alert delivery](#raid-staff-alert-delivery-inspection-only).
 
 ## Ticket lifecycle signals
 
@@ -384,7 +448,7 @@ successful staff-button claim/close executed through the button path, with
 `two_bot_ticket_lifecycle_total{event,outcome}` counter, then the
 `ticket recovery deferred` / `ticket action incomplete` warns, which cite
 the action, ticket and status. The series, labels and causes are listed in
-[ticket-lifecycle-observability.md](ticket-lifecycle-observability.md). No
+[metrics.md](metrics.md). No
 alert rule consumes this family yet; read the samples directly from the
 container exposition.
 

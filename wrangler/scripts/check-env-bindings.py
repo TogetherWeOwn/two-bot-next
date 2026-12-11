@@ -50,7 +50,7 @@ OPTIONAL_SECRET_BINDINGS = {
     # secrets only; a committed value would hand out dashboard access.
     "OPS_DASHBOARD_CLIENT_ID",
     "OPS_DASHBOARD_CLIENT_SECRET",
-    # TOG-29201: the MCP shared bearer (docs/mcp.md). Optional Worker
+    # TOG-29201: the MCP shared bearer. Optional Worker
     # secret only; a committed var would publish the bearer.
     "MCP_TOKEN",
     "OWNERSHIP_CONTROL_TOKEN",

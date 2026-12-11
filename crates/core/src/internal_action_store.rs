@@ -1,7 +1,7 @@
 //! Durable guards for internal actions; only a new committed claim permits execution.
 //!
 //! Stale/unknown intents are never reclaimed. Reconciliation records a proven
-//! terminal outcome, not a new execution lease. See `docs/internal-action-store.md`.
+//! terminal outcome, not a new execution lease.
 
 use sqlx::{PgPool, Row};
 use std::collections::HashMap;

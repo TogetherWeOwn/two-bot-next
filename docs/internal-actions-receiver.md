@@ -604,8 +604,7 @@ shared Twilight client are not substitutes for that durable gate. A Discord
 429 installs the adapter's cooldown and stores a terminal refusal, never an
 automatic resend. Unknown transport outcomes, cancellation or failed receipt
 finalization retain durable ownership and require reconciliation. Success is
-returned only after the receipt/audit transaction commits. See
-[the executor contract](internal-action-executor.md#single-attempt-and-safe-results).
+returned only after the receipt/audit transaction commits.
 
 A local admission refusal (the guard, or a token lane held by another send)
 proves nothing was sent, so the event claim is released and the same key may

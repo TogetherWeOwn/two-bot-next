@@ -100,7 +100,7 @@ so the line-joined canonical string has exactly one parse.
 | Field | Grammar | Notes |
 | --- | --- | --- |
 | audience | `^[a-z0-9][a-z0-9._:-]{0,127}$` | Comes only from the header. Never derived from `Host`, the URL or a proxy header. |
-| key ID | `^[A-Za-z0-9._-]{1,64}$` | Same shape as the F4 `KeyLabel` ([rejection telemetry](rejection-telemetry.md)). |
+| key ID | `^[A-Za-z0-9._-]{1,64}$` | Same shape as the F4 `KeyLabel` (`crates/core/src/rejection_telemetry.rs`). |
 | caller | `^[A-Za-z0-9._-]{1,128}$` | Same as PR #114's `TWO_INTERNAL_CALLERS` names. Case-sensitive. |
 | issued_at, expires_at | `^[1-9][0-9]{0,14}$` | Canonical decimal, no leading zero or sign, so one value has one byte form. |
 | nonce | `^[0-9a-f]{32}$` | Lowercase only. v1 accepts either case. |
@@ -234,7 +234,7 @@ does for v1 (F8).
   the same slot and gets the stored outcome as a replay, or `in_progress`. It
   never re-executes.
 - **Retention.** Unchanged. Intent slots are not pruned
-  ([internal-action store](internal-action-store.md)). Any future pruning must
+  (`crates/core/src/internal_action_store.rs`). Any future pruning must
   outlast the website's longest retry horizon and needs its own threat-model
   update, because removing a slot can reopen duplication.
 - **Both schemes.** The v1 path must also resolve the principal through the
@@ -341,7 +341,7 @@ Each value is closed and static:
 
 None of them embeds a received value.
 
-**F4 telemetry** ([rejection telemetry](rejection-telemetry.md)):
+**F4 telemetry** (`crates/core/src/rejection_telemetry.rs`):
 - The `RejectionClass` mapping is unchanged.
 - Records gain one closed `scheme` label: `v1`, `v2` or `unsupported`.
 - The existing `key` label rules still apply: a key ID is printed only when the

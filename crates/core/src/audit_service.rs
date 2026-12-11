@@ -1,7 +1,7 @@
 //! Mirror-delivery service for the operational audit sink (TOG-10345).
 //!
-//! Drives an [`AuditMirror`] through the durable [`AuditStore`] protocol from
-//! `docs/audit-store.md` ("Crash and halt protocol"):
+//! Drives an [`AuditMirror`] through the durable [`AuditStore`] crash and halt
+//! protocol:
 //!
 //! 1. Route through the core guild/source/destination policies and `record`
 //!    first — a failed durable write means nothing is ever delivered.

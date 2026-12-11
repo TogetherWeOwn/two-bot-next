@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read-mostly staging smoke run that writes one staging E2E run record (stdlib only).
 
-One run, one record (docs/staging-e2e-run-record.md). The run composes the
+One run, one record (validated by check_run_record). The run composes the
 existing read-only probes into a single fenced pass over the deployed staging
 build and the TWO Staging guild:
 
@@ -54,9 +54,8 @@ import staging_health_contract_probe as health_probe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH_SET = ROOT / "crates/core/tests/fixtures/staging_published_commands.json"
-# The "always" rows of docs/staging-e2e-command-matrix.md: published with no
-# staging env gate, so a missing one is a failure, not an unset flag. The unit
-# tests cross-check this tuple against the matrix doc.
+# The `Always` rows of crates/core/src/e2e_matrix.rs: published with no
+# staging env gate, so a missing one is a failure, not an unset flag.
 CORE_SURFACES = ("rank", "leaderboard", "help", "privacy", "reopen", "welcome-preview", "game-mix")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 BUILD_ID_RE = re.compile(r"([0-9]+)-[0-9]+")

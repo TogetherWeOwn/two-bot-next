@@ -1215,7 +1215,7 @@ impl OnboardingRuntime {
             .count();
         // One reply builder for every outcome: with no reachable room it says
         // the roles were saved and names each pick that has no channel, as the
-        // legacy picker does (docs/onboarding-port.md, runtime contract 5).
+        // legacy picker does.
         let reply = game_picker_reply(&plan, config.guild_id);
         record_game_selection_in_transaction(&mut lock, &guild, &member, &selected, &plan, at)
             .await

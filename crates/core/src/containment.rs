@@ -5,7 +5,7 @@
 //! Inputs are explicit timestamps, claimed evidence, incidents and role snapshots.
 //! This module neither claims durable records nor executes Discord requests;
 //! `containment_store` serializes claims. The future adapter must enforce the
-//! staging/identity fence before executing a plan; see `docs/containment.md`.
+//! staging/identity fence before executing a plan.
 
 use std::collections::HashSet;
 

@@ -283,7 +283,7 @@ entries and draw rounds (`giveaways`, `giveaway_entries`, `giveaway_draws`: 0460
 plus the non-member event instance lifecycle, order and revocation evidence
 (`event_instance_windows`: 0472), plus dormant event attendance storage
 (`event_attendance_windows`, `event_voice_sessions`: 0480).
-The [registry contract](admin-registry.md) adds no table or archive version:
+The admin token registry adds no table or archive version:
 new dumps discover `holder_id` / `holder_kind` dynamically. Populated
 pre-holder archives refuse transactionally on the required authority columns
 instead of inventing holders; older readable archives that omit the table

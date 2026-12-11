@@ -1,6 +1,6 @@
 //! Denied-path probes for the three gated smoke commands.
 //!
-//! Offline pins for run-record rows 6–8 (`docs/smoke-run-record.md`): `/rsvp`
+//! Offline pins for the three denied-path smoke rows: `/rsvp`
 //! with the announcements gate off, `/lfg` without Manage Events (plus the
 //! gate-off variant), and `/ban` without Ban Members (plus the moderation
 //! gate-off variant). Each probe asserts the two properties the live pass

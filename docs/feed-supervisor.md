@@ -2,8 +2,7 @@
 
 How to run feed delivery (`/feed-add`, `/feed-list`, `/feed-remove`,
 `/feed-pause`, `/feed-resume`, `/feed-inspect` plus the managed poller). This is
-the operator view. The port record (`docs/feeds-port.md`) remains the
-domain/store contract; this guide does not restate it.
+the operator view.
 
 Out of scope: code changes and dashboard queries. Cadence hot-reload is
 shipped behavior (see [Fetch cadence](#fetch-cadence)): a stored interval
@@ -23,7 +22,7 @@ available in DMs (`docs/commands.md`):
 | `/feed-resume` | `id` (required string, max 128 chars) | Resumes one paused relay with its history intact. Replies ``Feed relay resumed: `<id>`.``, ``Feed relay is already enabled: `<id>`.``, or `No feed relay with that id.` Catch-up keeps the existing 20-posts-per-pass budget; accepted items are never reposted. |
 | `/feed-inspect` | `id` (required string, max 128 chars) | Ephemeral detail for one saved relay: id, kind, destination, enabled state, redacted source and last attempted poll. Pure read, no audit row. The attempt is attempt evidence only, never a health verdict (`crates/core/src/feeds.rs`). |
 
-Source rules (`crates/core/src/feeds.rs:168-184`, `docs/feeds-port.md`):
+Source rules (`crates/core/src/feeds.rs:168-184`):
 
 - RSS and Twitch sources are HTTPS feed URLs. New HTTPS sources must use
   port 443; existing enabled relays on other ports stay stored but fail
@@ -39,7 +38,7 @@ Source rules (`crates/core/src/feeds.rs:168-184`, `docs/feeds-port.md`):
   the relay). While any delivery is still pending recovery, removal is
   refused and keeps the relay and its ledger; the reply names the stable id
   and the snapshot evidence count — let recovery settle it, then inspect via
-  `/feed-inspect` and remove again (`docs/feeds-port.md`). Do not remove and
+  `/feed-inspect` and remove again. Do not remove and
   re-add a relay to "fix" it unless resetting its delivery history is intended
   — use `/feed-pause` to silence a relay temporarily (history preserved) and
   `/feed-resume` to restore it. Pausing an enabled relay is likewise refused
@@ -76,8 +75,7 @@ Gates (both must hold or the poller parks):
 Per-feed fetch contract (what a "source is down" means): exact User-Agent
 `Owen/1.0 (+https://two.gg)`, 15-second total deadline across
 DNS/redirects/body parsing, 2 MB decompressed ceiling, at most 3 same-host
-HTTPS redirect hops, at most 20 new posts per feed per pass
-(`docs/feeds-port.md`).
+HTTPS redirect hops, at most 20 new posts per feed per pass.
 
 ## Fetch cadence
 

@@ -44,7 +44,7 @@
  *   No cookies, IP, UA, referrer — this code stores, logs or sets nothing
  *   about the visitor. Caller keys stay only in the isolate's rate-limit
  *   buckets. Cloudflare's sampled traces still keep path, UA and coarse
- *   location (docs/redirect-configuration.md).
+ *   location.
  */
 
 export interface Campaign {

@@ -1,8 +1,6 @@
 //! Tests-first contract for the retention runtime, not a retention implementation.
 //!
 //! The missing `retention_jobs` adapter is an intentional unresolved dependency.
-//! See docs/testing/retention-runtime.md for the required adapter surface,
-//! runtime wiring, and the limits of the injected-action scheduler tests.
 
 use std::{
     sync::{

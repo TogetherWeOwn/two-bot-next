@@ -2,7 +2,7 @@
 //!
 //! Authenticate and burn the durable nonce BEFORE calling this module. Caller
 //! identity must be stable across signing-key rotation. Unknown exchanges never
-//! release a slot or silently retry a mutation (docs/internal-action-store.md).
+//! release a slot or silently retry a mutation.
 
 use super::{
     numeric_id, ActionError, ActionExecutor, ErrorCode, GuildAddMemberRequest, MemberError,

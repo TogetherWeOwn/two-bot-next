@@ -125,8 +125,7 @@ LFG Select IDs also use the IN-03 resource-ID bound in both
 `lfg::parse_lfg_select` and `LfgInteractions::execute`, including direct callers.
 `crates/discord/tests/lfg_select_audit_acceptance.rs` covers signup and leave
 refusal before I/O, UTF-16 boundaries, applied-but-unaudited replies and
-request-bound replay. See the [LFG interaction contract](lfg-interaction-contract.md)
-for audit-loss limitations and conservative refusal of unbound legacy receipts.
+request-bound replay.
 
 ## Wiring PR evidence contract
 

@@ -18,7 +18,7 @@
 //!
 //! Warn still passes the bot-hierarchy step: the policy is verb-agnostic, so a
 //! warn against a target at or above Owen's role refuses even though a warning
-//! never calls Discord (see `docs/moderation-hierarchy-order.md`).
+//! never calls Discord.
 //!
 //! Synthetic fixtures only: literal permission bits, synthetic snowflake ids,
 //! in-memory Discord double and store. No Discord, no network, no database,

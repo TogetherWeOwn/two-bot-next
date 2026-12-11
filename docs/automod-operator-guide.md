@@ -10,8 +10,7 @@ that scope. Dry-run is the default; only exact `TWO_AUTOMOD_ENFORCE=1`
 enforces. A deployment value other than `0` or `1` stays dry-run at boot
 and logs one warning. Boot also refuses to start with an invalid automod
 configuration, including a missing Owen id, rather than running
-unmoderated. See the [runtime handoff](automod-runtime.md) for the full
-contract.
+unmoderated.
 
 The staff-only `/automod-preview` stays published only while it earns it:
 review its audit counts 30 days after it ships to staging, and unpublish it
@@ -86,9 +85,7 @@ settle normally with a typed receipt; neither needs reconciliation.
 
 ## Repeat windows and expiry: the operational summary
 
-Full behavior, with the pinned edge cases, is in
-[repeat-window acceptance](automod-repeat-expiry.md). What an operator
-needs:
+What an operator needs:
 
 - The window cutoff is **inclusive**: with count 4 and a 10 s window, the
   fourth copy landing exactly at the edge trips `RepeatedMessage`; 1 ms
@@ -268,7 +265,7 @@ python3 scripts/cargo_cache.py run -- test -p two-bot-core --test automod_repeat
 ```
 
 On the persistent controller, compiling Cargo commands go through the
-cache wrapper from your own workspace (see [build-cache](build-cache.md));
+cache wrapper from your own workspace (see the [Cargo pool](operations/00_development.md#verification-github-actions-first));
 `cargo fmt` does not compile and runs directly. Never point tests at
 staging or production data; the corpus and repeat suites need no database,
 Discord request, network or wall clock.

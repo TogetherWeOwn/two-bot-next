@@ -42,10 +42,10 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CONSTRAINTS = "CONSTRAINTS.md"
 
-# Bounded-subprocess policy (docs/bounded-subprocess-checks.md): every child
-# wait is finite so a stalled child fails closed here instead of hanging
-# until the external CI ceiling. Local Git reads answer in well under a
-# second; 30s bounds the stall without touching valid runs.
+# Bounded-subprocess policy: every child wait is finite so a stalled child
+# fails closed here instead of hanging until the external CI ceiling. Local Git
+# reads answer in well under a second; 30s bounds the stall without touching
+# valid runs.
 GIT_TIMEOUT_SECONDS = 30
 
 # Reuse the coverage gate's exact Git header decoding, including C quotes

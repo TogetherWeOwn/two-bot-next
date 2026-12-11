@@ -107,7 +107,7 @@ READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
 # Only the gateway parks: a 503 is accepted only with it starting or down. A database ping failure or a
-# latched bot token is a fault for this process (docs/runbook.md, docs/rest-guard.md), never parked.
+# latched bot token is a fault for this process (docs/runbook.md), never parked.
 READYZ_PARKED = {"gateway": ("down", "starting")}
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # guild_settings_version_seq (guarded by to_regclass), mirroring the restore

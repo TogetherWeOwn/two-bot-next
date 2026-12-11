@@ -1,7 +1,8 @@
 //! Operator handle for the one-shot force-fresh IDENTIFY directive
-//! (`docs/gateway-recovery.md`). Dry run by default: it prints the guild, the
-//! shard, the checkpoint age and the directive, and writes nothing. `--apply`
-//! arms the directive; the next boot of that guild/shard consumes it.
+//! (`docs/runbook.md`, "Force-fresh IDENTIFY"). Dry run by default: it prints
+//! the guild, the shard, the checkpoint age and the directive, and writes
+//! nothing. `--apply` arms the directive; the next boot of that guild/shard
+//! consumes it.
 //!
 //! Every refusal happens before the database is opened: `--guild` must equal
 //! the configured `GUILD_ID`, and arming the live guild needs

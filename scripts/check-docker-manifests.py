@@ -21,10 +21,10 @@ require = _deps.require
 _copy_parts = _deps._copy_parts
 
 
-# Bounded-subprocess policy (docs/bounded-subprocess-checks.md): every child
-# wait is finite so a stalled child fails closed here instead of hanging
-# until the external CI ceiling. Local Git/metadata probes answer in well
-# under a second; 30s bounds the stall without touching valid runs.
+# Bounded-subprocess policy: every child wait is finite so a stalled child
+# fails closed here instead of hanging until the external CI ceiling. Local
+# Git/metadata probes answer in well under a second; 30s bounds the stall
+# without touching valid runs.
 SUBPROCESS_TIMEOUT_SECONDS = 30
 
 

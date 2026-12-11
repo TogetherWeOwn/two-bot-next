@@ -8763,11 +8763,10 @@ where
                 // Seeding TEST (occupancy-to-join curve): one label-free
                 // counter sample per organic ticketed join. No member,
                 // channel or guild IDs are recorded, and no per-event log
-                // line is emitted: VOICE_STATE_UPDATE is hot per
-                // docs/log-volume-guard.md. Mechanical transitions (the
-                // creator and generator joins and the bot's move echo)
-                // carry no sample but still dispatch their ticket so room
-                // creation is unaffected.
+                // line is emitted: VOICE_STATE_UPDATE is hot. Mechanical
+                // transitions (the creator and generator joins and the
+                // bot's move echo) carry no sample but still dispatch
+                // their ticket so room creation is unaffected.
                 if let Some(occupancy) = occupancy_at_join {
                     metrics::global().voice_join_occupancy(occupancy);
                 }

@@ -58,7 +58,7 @@ Controller commands must use `scripts/cargo_cache.py`; its current command allow
 does not support `cargo fuzz`. A missing/refused pool is not permission to run
 Cargo directly, use an external target, install a replacement cache or remove a
 crash sentinel. Controller validation needs an authorized bounded fuzz execution
-path first; see [the build-cache runbook](../docs/build-cache.md). The commands
+path first; see [the Cargo pool notes](../docs/operations/00_development.md). The commands
 below are for a non-controller machine, not a workaround for that gate.
 
 Run from the repository root. Set `FUZZ_OUTPUT_DIR` to an absolute, writable

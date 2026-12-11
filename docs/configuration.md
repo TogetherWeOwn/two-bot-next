@@ -148,9 +148,7 @@ parsers and existing JSON-to-env rendering (including booleans, integral numbers
 and flat arrays). Stored JSON null is refused; explicit row deletion restores
 boot fallback. Repair invalid values or delete the override. Empty syntax does
 not satisfy mode-required destinations. Syntax proves no channel existence or
-permission and does not change hot wiring or dry-run behavior. See
-[settings actions](internal-action-settings.md#onboarding-destinations) for
-rendering, typed refusal and no-effect guarantees.
+permission and does not change hot wiring or dry-run behavior.
 
 Gateway boot reads process environment only, through a fixed set of loaders:
 `Config::from_env` (`DISCORD_TOKEN`, `DATABASE_URL`, `LISTEN_ADDR`, `GUILD_ID`),

@@ -93,7 +93,7 @@ test("a missing worker emission fails the catalog", () => {
   assert.ok(gaps.some((g) => g.includes("wrangler/src/index.ts")));
 });
 
-const DIAGNOSTIC_DOCS = ["metrics.md", "worker-gateway-failure-alerts.md"] as const;
+const DIAGNOSTIC_DOCS = ["metrics.md"] as const;
 
 /** Anchors of every `startup-diagnostics.md#…` link in a doc's text. */
 function diagnosticAnchors(text: string): string[] {

@@ -1,13 +1,13 @@
 //! Twitch EventSub webhook transport core (pure: no I/O, no clock, no secrets
 //! beyond the opaque [`WebhookSecret`]).
 //!
-//! Transport decision (see `docs/stream-funnel.md`): **webhook**. A webhook
-//! subscription authenticates with an app access token (client-credentials
-//! flow), so there is no user token to store or refresh, and delivery is an
-//! inbound HTTPS push that wakes the sleeping container through the Worker
-//! instead of needing a long-lived outbound socket. WebSocket needs a user
-//! access token and a connection that must outlive container idle; Conduit
-//! adds shard management for no benefit at one broadcaster.
+//! Transport decision: **webhook**. A webhook subscription authenticates with
+//! an app access token (client-credentials flow), so there is no user token to
+//! store or refresh, and delivery is an inbound HTTPS push that wakes the
+//! sleeping container through the Worker instead of needing a long-lived
+//! outbound socket. WebSocket needs a user access token and a connection that
+//! must outlive container idle; Conduit adds shard management for no benefit
+//! at one broadcaster.
 //!
 //! This module is the reviewable decision core for that transport:
 //!

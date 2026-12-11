@@ -1,4 +1,4 @@
-//! Join-burst watch runtime (TOG-10430; decisions in `docs/raid-port.md`).
+//! Join-burst watch runtime (TOG-10430).
 //!
 //! The gateway pipeline hands every non-bot join to [`RaidRuntime`] after the
 //! funnel has recorded it, so an alert problem can never cost the join row it

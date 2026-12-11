@@ -38,7 +38,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `gateway deploy replay committed` | `crates/bot/src/gateway_restart.rs` (`RestartReplay::committed`) | A committed cold RESUMED marker. Carries the deploy ID, session digest, offered and resumed sequences, arrival time in Unix milliseconds, unique replayed dispatch count, missing sequences and whether the subsequent snapshot rebuild calls IDENTIFY. Fixed `msg` is `gateway_deploy_replay` |
 | `gateway reconnect failed; Twilight will retry` | `crates/bot/src/gateway.rs` (`run_shard`) | Transport reconnect attempt failed; Twilight owns the retry |
 | `cold resume committed; requesting voice snapshot via identify` | `crates/bot/src/gateway.rs` (`run_shard`) | Cold voice RESUME committed; reception IDENTIFies for a fresh voice snapshot |
-| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database`, or `commit_unknown` once COMMIT may have been sent); a refresh that changed nothing retries on the next heartbeat ACK, an unknown outcome waits out the five-minute interval, and a restart meanwhile may IDENTIFY fresh ([gateway-recovery](gateway-recovery.md) item 2) |
+| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database`, or `commit_unknown` once COMMIT may have been sent); a refresh that changed nothing retries on the next heartbeat ACK, an unknown outcome waits out the five-minute interval, and a restart meanwhile may IDENTIFY fresh |
 | `gateway shutdown cursor flushed` | `crates/bot/src/gateway.rs` (`commit_shutdown_cursor`) | After a cooperative drain, the newest skipped presence cursor was offered to the checkpoint; `outcome` is `committed`, `unchanged`, `database` or `deadline` and `sequence` is the offered cursor |
 | `gateway ready; checkpoint committed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch committed and shard marked Connected |
 | `gateway leveling dispatch failed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Leveling funnel drain failed inside the checkpoint deadline |
@@ -309,8 +309,7 @@ Recovery completions and the open-path controls-post rollback are not
 instrumented. No member text, channel name, ticket id or error string ever
 becomes a label. No alert rule consumes this family yet; read it alongside
 the `ticket_lifecycle` log lines. Full series, label and cause vocabularies
-live in `docs/ticket-lifecycle-observability.md` and
-`docs/metrics.md`.
+live in `docs/metrics.md` and `crates/core/src/metrics.rs`.
 
 | Series | Meaning |
 | --- | --- |
@@ -731,8 +730,7 @@ this fails.
   `crates/bot/src/server.rs`, `crates/bot/src/shutdown.rs`
 - `crates/bot/src/gateway_metrics.rs`, `crates/core/src/metrics.rs`
 - `crates/bot/src/gateway_failure.rs`, `docs/startup-diagnostics.md`
-- `docs/metrics.md`, `docs/watch-signal-queries.md`,
-  `docs/gateway-recovery.md`
+- `docs/metrics.md`, `docs/watch-signal-queries.md`
 - Job producers: `crates/bot/src/feed_jobs.rs`,
   `crates/bot/src/self_role_handlers.rs`, `crates/bot/src/member_runtime.rs`,
   `crates/bot/src/automod_gateway.rs`

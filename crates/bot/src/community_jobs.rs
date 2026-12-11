@@ -1,4 +1,4 @@
-//! Runtime adapters for the three community jobs (docs/community-jobs.md):
+//! Runtime adapters for the three community jobs:
 //! the hourly presence probe, the Monday 06:15 UTC community scorecard tick,
 //! and the hourly inactivity sweep. Registration honors the legacy env gates:
 //! `TWO_PRESENCE_PROBE` on unless `0`, `TWO_COMMUNITY_SCORECARD` off unless `1`,

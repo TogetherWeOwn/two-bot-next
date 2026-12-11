@@ -26,7 +26,7 @@ use super::custom_commands::{ARGS_OPTION_NAME, MAX_ARGS_UNITS};
 pub const GUILD_COMMAND_LIMIT: usize = 100;
 
 // ---------------------------------------------------------------------------
-// Moderation / automation runtime bounds (parity §1 + docs/property-tests.md).
+// Moderation / automation runtime bounds (parity §1).
 //
 // Builders advertise these minima (tempban/timeout deliberately expose no
 // `max_value` per legacy parity); the runtime validators in

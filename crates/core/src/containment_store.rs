@@ -1,4 +1,4 @@
-//! Durable containment claims (docs/containment.md "Required runtime fences" #4).
+//! Durable containment claims.
 //!
 //! Ports legacy `two-bot` at `d5d1179348feb9157bcac8c875de9399d4f5c76a`:
 //! `src/moderation/containmentStore.ts` (`claimEvent`, `beginIncident`,

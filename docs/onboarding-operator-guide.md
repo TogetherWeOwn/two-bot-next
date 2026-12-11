@@ -1,9 +1,7 @@
 # Onboarding operator guide
 
-How to run, check and triage the member-onboarding flow. This is the
-operations companion to the port record ([onboarding-port.md](onboarding-port.md)),
-which freezes the legacy parity source and the runtime integration contract.
-This guide changes no behavior.
+How to run, check and triage the member-onboarding flow. This guide changes
+no behavior.
 
 ## Gate modes
 

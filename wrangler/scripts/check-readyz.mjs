@@ -7,7 +7,7 @@ import { isDirectInvocation } from "./is-direct-invocation.mjs";
 const STATES = new Set(["ready", "starting", "down"]);
 export const READYZ_REQUIRED = ["process", "gateway", "database", "token_invalid"];
 // Only the gateway parks: a 503 is accepted only with it starting or down. A database ping failure or a
-// latched bot token is a fault for this process (docs/runbook.md, docs/rest-guard.md), never parked.
+// latched bot token is a fault for this process (docs/runbook.md), never parked.
 export const READYZ_PARKED = new Map([["gateway", new Set(["down", "starting"])]]);
 
 const isComponentRow = (row) =>

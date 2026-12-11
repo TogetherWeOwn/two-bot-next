@@ -4,9 +4,9 @@
 //! calls the pure-core reconciler yet (`create_subscription_body`,
 //! `parse_subscriptions`, `reconcile` in `two_bot_core::twitch_eventsub`,
 //! driven over HTTP by `two_bot_core::twitch_helix`). These tests pin the
-//! contract the startup wiring must satisfy; see `docs/stream-funnel.md`
-//! ("Subscription management is pure request building plus a diff ... runs at
-//! boot and after a `revocation`").
+//! contract the startup wiring must satisfy: subscription management is pure
+//! request building plus a diff, and it runs at boot and after a
+//! `revocation`.
 //!
 //! Each test has two halves: a runtime contract proven over a scripted
 //! [`HelixTransport`] (offline: no database, no live Twitch, no prod

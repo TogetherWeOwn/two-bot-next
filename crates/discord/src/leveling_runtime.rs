@@ -38,10 +38,9 @@ use crate::{
 };
 
 /// Stable reason codes for poisoned deferred capture buffers. These literals
-/// are the supervised-failure contract: error Displays, the gateway failure
-/// line and `docs/deferred-capture-poison.md` all carry them verbatim, and
-/// the poison acceptance suite pins them. Never rename one without updating
-/// all three.
+/// are the supervised-failure contract: error Displays and the gateway
+/// failure line both carry them verbatim, and the poison acceptance suite
+/// pins them. Never rename one without updating both.
 pub const DEFERRED_LEVELING_POISONED: &str = "deferred_leveling_poisoned";
 pub const DEFERRED_COMMUNITY_FACTS_POISONED: &str = "deferred_community_facts_poisoned";
 /// Next action for either poisoned buffer: supervisor restart inspection

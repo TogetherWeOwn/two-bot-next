@@ -432,9 +432,8 @@ pub(crate) async fn schedule_remove(
 /// silent. Rows are ordered by (`next_run_at`, `id`). Over-cap guilds page
 /// past the first window: `page` past the first window's packed pages reads
 /// one bounded hidden window (`LIMIT/OFFSET`, still 25 rows) so ids through
-/// the first 50 rows stay discoverable without reopening an unbounded read
-/// (see `docs/schedule-queue-order.md`). A failed
-/// hidden-window or overflow-count read fails closed with
+/// the first 50 rows stay discoverable without reopening an unbounded read. A
+/// failed hidden-window or overflow-count read fails closed with
 /// `STORE_FAILURE_REPLY` instead of reporting a possibly-false out-of-range
 /// page. A failed first, hidden-window, or overflow-count read audits one
 /// `scheduled.list` / `rejected` row like the other store-failure refusals;

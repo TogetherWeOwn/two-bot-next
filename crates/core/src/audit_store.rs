@@ -6,7 +6,7 @@
 //! lease before the row lock is granted, which lets an expired lease validate
 //! pre-lock and mutate post-expiry behind an unchanged locker.
 //! Prepared/accepted deliveries can only be reconciled, never blindly resent.
-//! See `docs/audit-store.md` for the downstream protocol and failure policies.
+//! The downstream protocol lives in `audit_service`.
 
 use sqlx::{postgres::PgRow, PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;

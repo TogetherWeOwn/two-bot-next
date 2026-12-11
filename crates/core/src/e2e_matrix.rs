@@ -17,10 +17,9 @@
 //! the name and intended gate stay pinned by the `voice` section of
 //! `staging_published_commands.json`), DB-backed
 //! custom commands and `!` prefix triggers (dynamic), component/modal
-//! surfaces, and the dropped `/rota-acknowledge` row. The human-readable
-//! rendering lives in `docs/staging-e2e-command-matrix.md`; the
-//! `e2e_matrix_coverage` integration test pins this table against the
-//! registry and the doc, so shipping a command without a matrix row fails CI.
+//! surfaces, and the dropped `/rota-acknowledge` row. The `e2e_matrix_coverage`
+//! integration test pins this table against the registry, so shipping a
+//! command without a matrix row fails CI.
 //!
 //! No guild, no staging secrets, no new credentials: everything here is
 //! compile-time data plus pure registry reads.
@@ -77,9 +76,9 @@ pub struct E2eMatrixRow {
     pub permission_name: &'static str,
     /// Owning [`crate::router::HandlerId`] variant, as written in code.
     pub handler: &'static str,
-    /// Observable success shape the live suite asserts (reply lifecycle from
-    /// `docs/interaction-replies.md`: ACK within the 3 s budget as type 4 or
-    /// type 5 + PATCH original, mentions suppressed, ≤2000 scalars).
+    /// Observable success shape the live suite asserts (reply lifecycle: ACK
+    /// within the 3 s budget as type 4 or type 5 + PATCH original, mentions
+    /// suppressed, ≤2000 scalars).
     pub success_shape: &'static str,
     /// Denial paths the live suite may probe, as router outcomes. Every row
     /// additionally shares: foreign/missing guild → moderation answers

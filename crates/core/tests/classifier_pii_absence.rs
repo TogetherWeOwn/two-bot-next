@@ -1,6 +1,6 @@
 //! Classifier PII-absence acceptance (TOG-12630).
 //!
-//! Contract (`docs/audit-core.md`): classifier output carries IDs, role lists,
+//! Contract: classifier output carries IDs, role lists,
 //! counts and flags — never message bodies, nicknames, usernames or free-form
 //! moderation reasons. `AuditEvent.metadata_json` carries small classifier
 //! context only.

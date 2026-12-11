@@ -1,9 +1,8 @@
 //! Channel lockdown/unlock planner acceptance (TOG-12701).
 //!
-//! Pins the framework-free planner in `two_bot_core::channel_moderation`
-//! (spec: `docs/internal-channel-moderation.md`): purge `1..=100`, slowmode
-//! `0..=21600`, channel-reason gate, lockdown seed / unlock restore, and
-//! fixed result text.
+//! Pins the framework-free planner in `two_bot_core::channel_moderation`:
+//! purge `1..=100`, slowmode `0..=21600`, channel-reason gate, lockdown seed /
+//! unlock restore, and fixed result text.
 //!
 //! All assertions go through the existing public `channel_moderation` API
 //! only. Synthetic fixtures only: no Discord, network, database, or

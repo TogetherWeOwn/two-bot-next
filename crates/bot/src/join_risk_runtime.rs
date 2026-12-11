@@ -1,5 +1,4 @@
-//! Join-risk delivery runtime (decisions in `docs/raid-port.md`
-//! and `docs/containment.md`).
+//! Join-risk delivery runtime.
 //!
 //! The gateway pipeline hands every non-bot join to the [`JoinObserver`] seam
 //! after the funnel has recorded it. The always-on raid watch (R1) owns that

@@ -17,11 +17,10 @@ failures, and the harness must tell them apart by shape alone:
                       with rank None renders "Rank **Unranked** (no XP
                       recorded)").
 
-The contrast shape is the generic handler failure (the reply contract in
-docs/interaction-replies.md: the
-"Something went wrong (ref XXXXXXXX)..." copy): the only text that ever
-carries a bot-side failure outward. Every edge case must classify AWAY from
-it, or a red smoke line is untriagable by shape.
+The contrast shape is the generic handler failure (the "Something went wrong
+(ref XXXXXXXX)..." copy): the only text that ever carries a bot-side failure
+outward. Every edge case must classify AWAY from it, or a red smoke line is
+untriagable by shape.
 
 The fixture pack lives in fixtures/staging_edge_cases.json; this module maps
 one observation to exactly one outcome token. Offline only: no network, no

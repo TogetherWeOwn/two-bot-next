@@ -1,9 +1,8 @@
-//! Runtime wiring for the operational-audit mirror (docs/audit-service.md
-//! "Runtime"). One [`AuditRuntime`] per process owns the single
-//! [`AuditMirrorService`] — store pool, mirror destinations and the persistent
-//! kill switch — and backs both the `audit_retry` supervisor job and
-//! [`AuditRuntime::record`], the entry point for the gateway and moderation
-//! recorders (reached through [`handle`]).
+//! Runtime wiring for the operational-audit mirror. One [`AuditRuntime`] per
+//! process owns the single [`AuditMirrorService`] — store pool, mirror
+//! destinations and the persistent kill switch — and backs both the
+//! `audit_retry` supervisor job and [`AuditRuntime::record`], the entry point
+//! for the gateway and moderation recorders (reached through [`handle`]).
 //!
 //! `audit_retry` runs every 30 s (legacy `audit.retryPending()` sweep): one
 //! `drain_pending` call, which surfaces at most `MAX_PENDING_ROWS` (25) rows.

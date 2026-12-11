@@ -1,4 +1,4 @@
-//! Durable join-risk claims (`docs/raid-port.md` runtime obligations).
+//! Durable join-risk claims.
 //!
 //! Ports legacy `two-bot` at `d5d1179348feb9157bcac8c875de9399d4f5c76a`:
 //! `src/moderation/containmentStore.ts` (`recordJoinRisk`, blob

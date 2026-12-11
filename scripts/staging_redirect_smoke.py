@@ -2,7 +2,7 @@
 """Read-only staging smoke for the go redirect surface (stdlib only).
 
 Three GETs against the staging Worker origin, each traced to a contract line
-in docs/redirect-configuration.md:
+of the redirect Worker (wrangler/src/redirect.ts):
 
   healthz    exact `/healthz` answers 200 `ok` (probe contract: GET/HEAD only).
   reserved   a case alias of the reserved probe answers 404 with no Location
@@ -51,9 +51,9 @@ BODY_CAP = 64 << 10
 TIMEOUT_SECONDS = 10
 FALLBACK_HOST = "https://discord.gg/"
 
-# Fixed body shapes from docs/redirect-configuration.md and
-# wrangler/src/redirect.ts. Responses are classified to one of these tokens;
-# raw bodies never reach the console or the evidence file.
+# Fixed body shapes from wrangler/src/redirect.ts. Responses are classified
+# to one of these tokens; raw bodies never reach the console or the evidence
+# file.
 HEALTHZ_BODY = b"ok\n"
 NOT_FOUND_BODY = b"not found\n"
 MISCONFIGURED_BODY = b"redirect service misconfigured\n"

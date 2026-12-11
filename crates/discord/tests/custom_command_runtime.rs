@@ -549,9 +549,9 @@ async fn collision_and_audit_failure_do_not_mutate_and_publish_failure_is_honest
 
 // Acceptance: a refused slash defer leaves a failed `command.run` row.
 //
-// `docs/custom-commands.md` handoff item 5 requires rendering inside the
-// delivery/audit outcome path so a REST failure leaves a failed
-// `command.run` fact. A defer refused before any Discord-side mutation
+// Rendering must happen inside the delivery/audit outcome path so a REST
+// failure leaves a failed `command.run` fact. A defer refused before any
+// Discord-side mutation
 // (scripted 4xx) is such a failure; an ambiguous defer failure (uncertain
 // wire outcome) must stay unaudited so a later retry cannot double-record.
 

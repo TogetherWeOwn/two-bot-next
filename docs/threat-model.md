@@ -41,8 +41,8 @@ The historical contract has **18 actions**. The current core allowlist has
 records the same 20 actions with `event.read` and the `settings.set`
 compare-and-set (`expected_version`); the core constants above are
 authoritative. The legacy `docs/INTERNAL_ACTIONS.md` is not in this checkout;
-the ported core, [parity inventory](parity.md) and
-[durable-store contract](internal-action-store.md) are the source evidence here.
+the ported core, [parity inventory](parity.md) and the durable store
+(`crates/core/src/internal_action_store.rs`) are the source evidence here.
 
 **Wired receiver executors (merged since the 2026-10-01 baseline).** The
 announcement receiver (#343), the staging-only ingress (#370), `event.read`
@@ -238,7 +238,7 @@ policy; that fence must not be taken from a caller-supplied guild ID.
 | --- | --- | --- | --- |
 | `role.assign` | Grant a configured role to an arbitrary named member; a badly mapped privileged role is escalation | Phase-1 default; validated member snowflake, explicit role-key map (currently no inherited self-role seed). `RoleAssignRequest` (`crates/core/src/internal_actions.rs:1242`) plus `resolved_role_id` pinned in the same intent/audit transaction (`crates/core/src/internal_action_store.rs:92`, `:328`); later audits copy the pin. Map only safe self-assignable roles and confirm member/guild. | No |
 | `guild.add_member` | Join a member to the configured guild with their OAuth capability | `ALLOW_ADD_MEMBER`; member ID/token presence checks, tighter bucket. `GuildAddMemberRequest` keeps the OAuth token a separate transient argument (`crates/core/src/internal_actions.rs:1272`); member mutations are single-attempt with 1.5 s/2.0 s timeouts, no unfollowed-redirect success, and never format token-bearing bodies into errors (`crates/discord/src/internal_exec/member.rs:20-21`). Validate OAuth subject/consent through Discord, never log or cache token. | No |
-| `announcement.post` | Spam, impersonation or mass mentions in mapped channels | Phase-1 default; channel map starts empty; 2,000 UTF-16 units. `AnnouncementExecutor` supports only this verb (`crates/discord/src/internal_actions.rs:150`), sends one 10-second attempt with no status retries, suppresses mentions, returns only scalar IDs, and feeds every 429 into the bot token's shared `CooldownGovernor`, refusing later intents without HTTP while a matching hold is active; a 429 is never resent (`docs/internal-action-executor.md:43-64`). Executor mention suppression must be used on this path. | Yes |
+| `announcement.post` | Spam, impersonation or mass mentions in mapped channels | Phase-1 default; channel map starts empty; 2,000 UTF-16 units. `AnnouncementExecutor` supports only this verb (`crates/discord/src/internal_actions.rs:150`), sends one 10-second attempt with no status retries, suppresses mentions, returns only scalar IDs, and feeds every 429 into the bot token's shared `CooldownGovernor`, refusing later intents without HTTP while a matching hold is active; a 429 is never resent. Executor mention suppression must be used on this path. | Yes |
 | `event.upsert` | Create/edit guild events and associated public content | Phase-1 default; name ≤100, description ≤1,000 UTF-16 units; valid ordered RFC3339 times; exactly one mapped channel or external location. Verify ownership of any existing event mapping. | Yes |
 | `event.cancel` | Cancel a mapped event and disrupt attendance | `ALLOW_EVENT_CANCEL`; verify event/guild mapping and authorized actor rather than accepting any raw event ID. | Yes |
 | `automations.import` | Bulk change automation/role behavior; overwrite can destroy configuration | `ALLOW_AUTOMATIONS`, plus `ALLOW_AUTOMATIONS_OVERWRITE` for destructive mode. Schema/count/role validation and transactional import must be wired; body cap alone is insufficient. | Yes |
@@ -432,7 +432,7 @@ approved version transition.
   hold. The governor refuses rather than queues, so repeated 429s cannot keep an
   operation alive. It is per process and in memory; the receiver must still hand
   the same governor to all callers, guild workers and Discord transports for the
-  token (`docs/internal-action-executor.md:43-64`). In-flight intents are not
+  token. In-flight intents are not
   recalled. Pacing protects upstream quota; it is not action authorization or
   exactly-once. F7's governor and multi-intent 429 acceptance cases landed as
   paused-time fixtures for channel, global and repeated 429s plus the key

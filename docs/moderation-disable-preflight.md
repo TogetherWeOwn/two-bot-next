@@ -99,8 +99,7 @@ Recovery, in order:
      untrusted expiry as owed and non-executable. Separately reconcile that
      original expiry with authoritative intent/acceptance evidence and a
      recorded security disposition; never activate it through a hand-update
-     or assume clearing dispatch uncertainty completes the release. See
-     [the imported-schedule boundary](member-moderation.md#durability).
+     or assume clearing dispatch uncertainty completes the release.
    - Neither is provable, or the evidence cannot identify the exact operation:
      leave the claim/fence and escalate for a recorded security disposition.
      Do not guess.

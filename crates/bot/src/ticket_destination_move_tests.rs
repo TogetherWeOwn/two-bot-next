@@ -1,7 +1,7 @@
 //! Live destination moves apply to newly reserved tickets. A ticket whose
 //! channel was created under previous destinations stays uncertain while the
 //! live category or staff role differs: no state advance, no delete, no
-//! controls. See docs/tickets.md.
+//! controls.
 #![cfg(test)]
 
 use super::*;

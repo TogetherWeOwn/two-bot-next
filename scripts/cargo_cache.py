@@ -29,11 +29,11 @@ GIB = 1024 ** 3
 DEFAULT_POOL = Path('/paperclip/.cache/two-bot-next-bounded')
 TERMINAL = {'done', 'cancelled'}
 
-# Bounded-subprocess policy (docs/bounded-subprocess-checks.md): each
-# retention-audit provenance Git wait is finite and never longer than the
-# remaining receipt freshness allowance, so a stalled child fails closed
-# into candidate ineligibility instead of hanging past the receipt guard.
-# Local Git probes answer in well under a second; 30s bounds the stall.
+# Bounded-subprocess policy: each retention-audit provenance Git wait is finite
+# and never longer than the remaining receipt freshness allowance, so a stalled
+# child fails closed into candidate ineligibility instead of hanging past the
+# receipt guard. Local Git probes answer in well under a second; 30s bounds the
+# stall.
 PROVENANCE_GIT_TIMEOUT_SECONDS = 30
 
 # Per-worktree subdir names under a leased slot: ws-<32 hex>.

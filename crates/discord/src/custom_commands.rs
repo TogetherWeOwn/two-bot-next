@@ -91,9 +91,8 @@ type PublishedCommands = Option<Arc<[two_bot_core::CommandDefinition]>>;
 
 /// Fixed availability copy for a failed definition lookup: generic fixed
 /// text, no command name, error, or transport detail. Pinned by the lookup
-/// outage acceptance suites in both crates and quoted in
-/// `docs/custom-commands.md`; keep every copy identical — a different copy
-/// needs a Test Author correction.
+/// outage acceptance suites in both crates; keep every copy identical — a
+/// different copy needs a Test Author correction.
 const LOOKUP_OUTAGE_REPLY: &str =
     "Custom commands are temporarily unavailable. Please try again shortly.";
 

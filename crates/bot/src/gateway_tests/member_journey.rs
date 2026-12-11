@@ -1,4 +1,4 @@
-//! Hand-computed legacy row contracts: docs/member-journey-parity.md.
+//! Hand-computed legacy row contracts.
 //! This uses the real pipeline and dispatch transaction, never seeded events.
 
 use super::{checkpoint, TestDb, GUILD, RESUME_URL};

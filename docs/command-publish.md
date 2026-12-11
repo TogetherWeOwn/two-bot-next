@@ -273,4 +273,4 @@ python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot commands_cli
 
 If pool admission is unavailable, stop local compilation and use hosted CI;
 never bypass it with direct Cargo or an alternate target directory. See
-[the build-cache runbook](build-cache.md).
+[the Cargo pool](operations/00_development.md#verification-github-actions-first).

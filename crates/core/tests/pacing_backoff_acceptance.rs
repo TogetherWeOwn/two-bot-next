@@ -6,8 +6,7 @@
 //! exponential backoff) and the kick retry budget; legacy `rest.ts` /
 //! `kick.ts`. The retry loops and lane constants themselves live in the
 //! executor (`two-bot-discord`, `PACE_INTERVAL_MS`/`KICK_INTERVAL_MS`); this
-//! suite pins the pure helpers the executor calls. See
-//! `docs/pacing-backoff-acceptance.md`.
+//! suite pins the pure helpers the executor calls.
 
 use two_bot_core::action_outcomes::{
     backoff_ms, classify_kick_status, clear_send_bit, lockdown_overwrite, pace_wait_ms,

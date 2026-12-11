@@ -339,8 +339,7 @@ against production Twitch, and never print a secret value to check one):
   pass. Because the interval is counted from the previous pass's
   completion, the wait can exceed one hour — restart the container to run
   the startup pass sooner.
-  Source: `crates/bot/src/eventsub_reconcile.rs:400-425`,
-  `docs/stream-funnel.md:106-108`.
+  Source: `crates/bot/src/eventsub_reconcile.rs:400-425`.
 
 ## Challenge verification
 

@@ -5,7 +5,7 @@
 //! #20–21 (`/sticky`, `/sticky-remove`) and the §4 automation re-post path;
 //! legacy `onChannelActivity` order claim → post → record → delete previous.
 //! The atomic claim race itself is covered by the ignored live store suite
-//! (`sticky_store_live.rs`); see `docs/sticky-debounce-acceptance.md`.
+//! (`sticky_store_live.rs`).
 
 use two_bot_core::sticky::{
     activity_eligible, claim_blocks, decide_activity, normalize_debounce, repost_due,

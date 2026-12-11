@@ -444,7 +444,7 @@ class AlertBindingTests(unittest.TestCase):
                 self.assertFalse(any("synthetic-secret" in e for e in errors))
 
     def test_mcp_token_is_never_a_toml_var(self):
-        # TOG-29201: MCP_TOKEN is an optional Worker secret (docs/mcp.md);
+        # TOG-29201: MCP_TOKEN is an optional Worker secret;
         # a plain var in any section must be refused without echoing the
         # synthetic value, while absence stays valid and introduces no
         # required binding.

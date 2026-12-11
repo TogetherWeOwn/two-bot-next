@@ -1,4 +1,4 @@
-//! One-shot force-fresh IDENTIFY directive (`docs/gateway-recovery.md`).
+//! One-shot force-fresh IDENTIFY directive.
 use super::*;
 use two_bot_core::gateway_session::BootDirective;
 use two_bot_cutover::gateway_session::ArmOutcome;

@@ -1,5 +1,5 @@
 //! Measure live event-store writers with the synthetic PostgreSQL pipeline.
-//! Use the disposable PostgreSQL fixture in docs/pipeline-benchmark.md.
+//! Use a disposable PostgreSQL database only.
 
 #[path = "../src/gateway_capture.rs"]
 mod gateway_capture;

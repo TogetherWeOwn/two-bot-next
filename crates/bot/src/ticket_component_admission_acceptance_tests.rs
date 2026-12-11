@@ -32,7 +32,7 @@
 //!   confirmations keep their shape; only overload is explained honestly.
 //! - Overload exposes bounded machine-identifiable evidence with no
 //!   member/token labels, documented with code and next action where on-call
-//!   agents look (`docs/tickets.md`). The evidence substring
+//!   agents look. The evidence substring
 //!   [`TICKET_COMPONENT_EVIDENCE_SUBSTRING`] appears in the global metrics
 //!   render after refusals, and [`TICKET_COMPONENT_SATURATION_CODE`] plus a
 //!   next action appear in the ticket runbook.
@@ -40,8 +40,8 @@
 //! The Builder may pick any global bound in `1..=MAX_TICKET_COMPONENT_IN_FLIGHT`,
 //! any per-member bound in `1..=MAX_TICKET_COMPONENT_PER_MEMBER`, and any busy
 //! capacity in `1..=MAX_TICKET_COMPONENT_BUSY_IN_FLIGHT`, and must document
-//! the chosen bounds and overload behavior in production code and
-//! `docs/tickets.md`. Total concurrent reply calls stay within
+//! the chosen bounds and overload behavior in production code. Total
+//! concurrent reply calls stay within
 //! [`MAX_TICKET_COMPONENT_TOTAL_REPLY_IN_FLIGHT`].
 //!
 //! Bounds mirror the shared router: the interaction lane is 16, the busy lane

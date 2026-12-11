@@ -1,5 +1,4 @@
-//! Containment delivery runtime (TOG-10430 R3; decisions in
-//! `docs/containment.md` and `docs/raid-port.md`).
+//! Containment delivery runtime (TOG-10430 R3).
 //!
 //! The gateway pipeline hands destructive-potential audit-log entries to the
 //! [`AuditEntryObserver`] seam with no funnel row. This runtime claims each
@@ -518,8 +517,7 @@ impl<S: CheckedSettingsSource> ContainmentWorker<S> {
     }
 
     /// Plan, execute (armed only) and report one started incident. The state
-    /// follows the `docs/containment.md` decision contract via
-    /// [`quarantine_outcome`]: partial success then failure is uncertain, an
+    /// follows [`quarantine_outcome`]: partial success then failure is uncertain, an
     /// empty successful plan is contained, a first-removal timeout/429/5xx is
     /// uncertain, and definitive rejection with nothing removed is refused. A
     /// latched shutdown between steps interrupts the plan the same way a

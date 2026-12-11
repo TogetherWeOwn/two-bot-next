@@ -4,7 +4,7 @@
 //! only: no database, clock or Discord. `Queue` is a test model of the store's
 //! SQL predicates (`enabled AND next_run_at <= now ORDER BY next_run_at, id`
 //! over TEXT ISO timestamps); every timestamp it compares comes from
-//! `format_iso_ms`. See docs/schedule-queue-order.md.
+//! `format_iso_ms`.
 
 use two_bot_core::scheduled::{
     advance_next_run_iso, advance_next_run_ms, clamp_retry_delay_ms, format_iso_ms, lease_until_ms,

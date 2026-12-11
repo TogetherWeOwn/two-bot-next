@@ -175,8 +175,7 @@ fn recovery_action_token(action: &RecoveryAction) -> Option<&'static str> {
 /// close executed through the button path reports exactly once with a
 /// fixed-vocabulary cause; the purge pass reports separately with its deleted
 /// count. Recovery completions and the open-path controls-post rollback reach
-/// their terminal states without emitting. See
-/// `docs/ticket-lifecycle-observability.md` for the vocabularies.
+/// their terminal states without emitting.
 fn emit_lifecycle(
     event: &'static str,
     outcome: &'static str,

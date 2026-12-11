@@ -47,9 +47,7 @@
 //!   runs fully offline (no `TWO_TEST_DATABASE_URL`, no `TestDatabase`, no
 //!   `sqlx`, no `from_env`), proving no per-message database query.
 //! - Reference truth: `docs/configuration.md` lists the five as live-applied
-//!   (not unwired); `docs/community-jobs.md` documents this file's focused
-//!   offline verification command (discoverable via `docs/README.md`);
-//!   `docs/metrics.md` gains no per-actor labels.
+//!   (not unwired); `docs/metrics.md` gains no per-actor labels.
 //! - AX: stable key IDs through refresh; bounded write refusals that never
 //!   echo submitted values; no snowflake/actor dumps in the reference docs.
 

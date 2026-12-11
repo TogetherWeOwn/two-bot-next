@@ -115,8 +115,8 @@ it runs the gateway/HTTP service; there is **no `serve` or `restart` subcommand*
 Use the top-level help above: backup subcommands do not implement per-command
 `--help`, despite the old comment in `backup_cli.rs`.
 
-For read-only admin change history, see the compact [ops audit contract](ops-control.md)
-(response allowlist, byte/row bounds, refusal actions and offline checks).
+For read-only admin change history, see the `/ops/audit` contract in
+[ops-control.ts](../wrangler/src/ops-control.ts).
 
 ## Is it alive?
 
@@ -206,9 +206,7 @@ read-only `CLOUDFLARE_API_TOKEN` can query without starting the container:
 `python3 scripts/container_stdout_read.py --service <container-application-id>`
 (see [Reading container stdout](startup-diagnostics.md#reading-container-stdout)).
 That script keeps each line's message and a fixed allowlist of fields that excludes
-`voice_event`; it can find a voice line by message, and the
-[staging voice-event verification](staging-voice-event-verification.md) dashboard procedure
-reads the `voice_event` field.
+`voice_event`; it can find a voice line by message but cannot show that field.
 
 Rust uses JSON `tracing` logs, configured by `RUST_LOG`, fallback
 `error,two_bot={LOG_LEVEL:-info}` (dependency crates stay ERROR-only unless
@@ -479,7 +477,7 @@ component separately. That fatal latch refuses all new REST attempts, including
 essential acknowledgements. Once outstanding responses finish and the window
 drains, the breaker closes and this ticket resolves even while the token latch
 stays set and readiness stays **503**. **Ticket resolution is not REST recovery.**
-Follow the [fatal-token procedure](rest-guard.md#fatal-bot-token-and-readiness):
+Follow the fatal-token procedure:
 the authorized credential operator verifies provisioning/token validity, then
 restarts with corrected configuration. Waiting for the window cannot clear
 the token latch; never automatically rotate a token or bypass the guard.
@@ -507,8 +505,7 @@ malformed or failed scrapes hold the page without manufacturing recovery.
 First response: stop retries at once — every retry refuses and burns no
 budget, but it pages the same incident. Read the `discord_token_invalid` log
 line and confirm `/readyz` shows `token_invalid` down via the keepalive
-breakdown. Then follow the [fatal-token
-procedure](rest-guard.md#fatal-bot-token-and-readiness): the authorized
+breakdown. Then follow the fatal-token procedure: the authorized
 credential operator verifies provisioning/token validity under the normal
 credential approval procedure, then restarts with the corrected configuration.
 Never log, swap in an unrelated credential, or automatically rotate a token.
@@ -1558,8 +1555,7 @@ through the existing authorized `/ops/metrics` path and correlate the window
 with `eventsub_receiver` log lines; do not re-post announcements, touch the
 durable ledger, retry sends, or reconcile subscriptions from this alert. No
 broadcaster, body, token or free-text label ever reaches the alert. For delivery
-shape and subscription health, follow the existing [stream funnel](stream-funnel.md#transport-webhook)
-transport/webhook section and the [EventSub operator runbook](eventsub-runbook.md)
+shape and subscription health, follow the [EventSub operator runbook](eventsub-runbook.md)
 (refusal matrix, challenge verification, dark-unless-enabled behavior) through
 their authorized read paths. Record only fixed outcome names and sanitized
 counts, never broadcaster IDs, tokens, bodies or scrape secrets.
@@ -1645,8 +1641,7 @@ Confirm a healthy readable sweep.
 Unhalt only through the existing durable store contract, after the authorized
 operator confirms the hold is no longer needed: `delivery_halt()` reads its
 presence and `disengage_halt()` clears it under the store's existing fence.
-See the [audit control boundary](#containment-kill-switches-and-feature-flags) and
-[audit store protocol](audit-store.md#crash-and-halt-protocol-for-the-service-slice).
+See the [audit control boundary](#containment-kill-switches-and-feature-flags).
 There is **no supported binary audit-halt/unhalt command or operator HTTP
 endpoint** here; do not invent one, issue ad hoc SQL, clear pending/quarantined
 rows, or reset accepted-send evidence. If that execution path is unavailable,
@@ -1916,8 +1911,8 @@ There is no manual breaker reset: do not restart the container to "clear" it —
 a restart only resets the counters and destroys the evidence. As with the
 sustained-open ticket, check `two_bot_rest_guard_token_invalid` separately:
 ticket resolution on a cooled window is not REST recovery while the fatal
-token latch stays set — follow the
-[fatal-token procedure](rest-guard.md#fatal-bot-token-and-readiness).
+token latch stays set — follow the fatal-token procedure under
+[Alert: REST token invalid](#alert-rest-token-invalid).
 
 Escalate when trips repeat across windows after the rolling window should have
 cleared, when invalid requests keep arriving with no suspect deploy (a caller
@@ -2750,19 +2745,16 @@ Caches and open voice durations are not full durable recovery; READY/RESUMED
 clears open voice sessions. There is no operator command to restore them.
 Source: [`gateway.rs`](../crates/bot/src/gateway.rs),
 [`gateway_session.rs`](../crates/core/src/gateway_session.rs),
-[`durable store`](../crates/cutover/src/gateway_session.rs),
-[recovery notes](gateway-recovery.md).
+[`durable store`](../crates/cutover/src/gateway_session.rs).
 
 ### Force-fresh IDENTIFY (first production boot only)
 
 First production boot only: the age policy above alone would RESUME a
 checkpoint up to 15 minutes old, so the first production boot arms a one-shot
-directive to force a fresh IDENTIFY instead. Authority and full contract:
-[Force-fresh IDENTIFY](gateway-recovery.md#force-fresh-identify-first-production-boot).
+directive to force a fresh IDENTIFY instead.
 `TWO_DATABASE_URL` is the bot database the target Container uses; `GUILD_ID`
-is that Container's configured guild, and `--guild` must equal it. Quoted
-verbatim from the authority (only the `two-bot` binary ships in the image;
-run from an operator checkout):
+is that Container's configured guild, and `--guild` must equal it. Run from an
+operator checkout (only the `two-bot` binary ships in the image):
 
 ```sh
 # 1. Dry run (default): prints guild, shard 0, checkpoint age and directive; writes nothing.
@@ -2779,6 +2771,15 @@ directive; the directive never deletes or rewrites `gateway_sessions` — the
 bot's existing discard path clears the checkpoint before IDENTIFY, and the
 next boot after READY has no directive and RESUMEs normally.
 
+Then confirm the first READY: `/readyz` reports the gateway connected, and the
+dry run shows a checkpoint with a small age whose `seq` restarted below the
+value printed in step 1 (a RESUME would continue above it). Residual window:
+the directive is consumed when the boot read commits, so if the process dies
+before the discard and READY commit, a restart within 15 minutes could RESUME
+the old checkpoint. After every armed boot, run the dry run; if the directive
+is consumed but no new READY checkpoint was recorded, arm again before the
+next start.
+
 ## Containment, kill switches and feature flags
 
 **Do not confuse a feature gate with a bot-wide stop control.** Moderation and
@@ -2792,7 +2793,7 @@ do not prove every builtin has a handler. Internal-action HTTP is the
 dark-by-default private announcement receiver (see the Internal actions row).
 There is no settings hot-reload/admin endpoint to recommend; the audit halt
 handle for disposable agent-testdb fixtures is the `audit_switch` operator
-binary ([usage](audit-store.md#operator-handle)). No halt command for a
+binary (usage in `crates/cutover/src/bin/audit_switch.rs`). No halt command for a
 deployed staging/production store is provided. See the
 [incident playbooks](#incident-playbooks) for persistent
 ownership containment, actual degradation and stop boundaries.
@@ -2805,7 +2806,7 @@ tokens, or redeploy with an unreviewed wiring change during this docs procedure.
 
 | Control | Ported contract | Current operational boundary |
 |---|---|---|
-| Audit kill switch | Durable `audit_kill_switch`, singleton `id=1`; `engage_halt(actor_id)` / `disengage_halt()` library methods. Halt blocks queue discovery/claim/preparation, not fact recording or an already prepared/in-flight send. | Store and delivery sweep exist (`crates/bot/src/website_jobs.rs:294` registers `audit_runtime`; `crates/bot/src/audit_runtime.rs:141-159` installs the `audit_retry` sweep). Operator handle for disposable agent-testdb fixtures is the `audit_switch` binary ([usage](audit-store.md#operator-handle)); no command in the bot binary itself, and no halt command for a deployed staging/production store. Durable DB errors propagate; legacy pure-model read-fail-open is **not** send authorization. See [audit store](audit-store.md). |
+| Audit kill switch | Durable `audit_kill_switch`, singleton `id=1`; `engage_halt(actor_id)` / `disengage_halt()` library methods. Halt blocks queue discovery/claim/preparation, not fact recording or an already prepared/in-flight send. | Store and delivery sweep exist (`crates/bot/src/website_jobs.rs:294` registers `audit_runtime`; `crates/bot/src/audit_runtime.rs:141-159` installs the `audit_retry` sweep). Operator handle for disposable agent-testdb fixtures is the `audit_switch` binary; no command in the bot binary itself, and no halt command for a deployed staging/production store. Durable DB errors propagate; legacy pure-model read-fail-open is **not** send authorization. |
 | Automod | Exact `TWO_AUTOMOD=1` enables config. Dry-run by default; exact `TWO_AUTOMOD_ENFORCE=1` selects enforce. | Forwarded and composed into the gateway when activation/configuration permit. Requires valid Owen/protected-role configuration; enforcement can sanction. `TWO_AUTOMOD=1` requests MESSAGE_CONTENT intent. Flags alone do not override identity/permission gates or stop the bot. Filter/effect semantics, repeat expiry, corpus care and triage: [automod operator guide](automod-operator-guide.md). |
 | Moderation | Exact `TWO_MODERATION=1`; enabled config requires `TWO_OWEN_USER_ID`; protected-role policy applies. | Forwarded; channel handlers `/purge`, `/slowmode`, `/lockdown`, `/unlock` are registered and subject to activation and permission checks. Do not infer every member-moderation builtin executes. No config toggle demonstrated as an emergency stop. |
 | Automations/announcements/text | `TWO_AUTOMATIONS=1`, `TWO_ANNOUNCEMENTS=1`; text needs automations **and** `TWO_TEXT_COMMANDS=1`. | Per-feature gates, not operational containment. Verify the affected deployed handler; registry publishing or a periodic job alone does not prove a specific action is active. |
@@ -3196,8 +3197,7 @@ redacted evidence, admission/retry decisions, uncertain effects, lost-event/
 voice-duration limitations, verification and follow-up owner. Separate observed
 facts from inferred cause and from the hypothetical tabletop.
 
-Source: [gateway and durable recovery](gateway-recovery.md),
-[`gateway.rs`](../crates/bot/src/gateway.rs),
+Source: [`gateway.rs`](../crates/bot/src/gateway.rs),
 [`gateway_metrics.rs`](../crates/bot/src/gateway_metrics.rs),
 [`metrics.rs`](../crates/core/src/metrics.rs),
 [`command_runtime.rs` admission wiring](../crates/bot/src/command_runtime.rs),
@@ -3490,7 +3490,7 @@ into this Rust binary without an implemented dispatch path.
 | Redeploy/rollback/Coolify deployment | Replaced by explicit Wrangler environment/version/image procedure. Current production cutover remains separate; no Coolify action is prescribed here. |
 | Backup/restore, off-box storage, timers | Ported CLI/unit templates; [backup.md](backup.md). Only test-container rehearsals authorized here; no assertion timers are installed. |
 | Guild-config snapshot/restore/seal/drift | Ported staging-guarded CLI; not permission to run a real restore or use a live token. |
-| Operational audit kill switch/MAC reasons | Core/store port exists; delivery sweep wired (`crates/bot/src/website_jobs.rs:294`, `crates/bot/src/audit_runtime.rs:141-159`); operator handle for disposable agent-testdb fixtures is the `audit_switch` binary ([usage](audit-store.md#operator-handle)); no halt command for a deployed staging/production store. No fake SQL replacement. |
+| Operational audit kill switch/MAC reasons | Core/store port exists; delivery sweep wired (`crates/bot/src/website_jobs.rs:294`, `crates/bot/src/audit_runtime.rs:141-159`); operator handle for disposable agent-testdb fixtures is the `audit_switch` binary; no halt command for a deployed staging/production store. No fake SQL replacement. |
 | Automod, moderation, feature toggles | Forwarded gates, channel-command handlers and gateway automod are implemented and identity/permission gated. This is not blanket builtin coverage or cutover approval; use the current containment table and verify the deployed writer. |
 | Health/REST rate limits/429 breaker | Liveness/readiness, durable token admission, executor-local pacing and process-wide guard are implemented. They differ from the legacy control topology; no manual reset endpoint. The private announcement receiver has a separate governor; a legacy writer uses its own runbook. |
 | Attribution/scorecard/plan/onboarding/automation reports | Legacy read-only reporting CLIs intentionally dropped by parity decision; core calculations/store presence does not add operator commands. |

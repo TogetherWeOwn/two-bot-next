@@ -7,7 +7,7 @@
 //! reasons). No `src` changes, no Discord, no database, no REST, no timers,
 //! no SQL.
 //!
-//! Pins the `docs/community-snapshot-edges.md` contract on synthetic rosters:
+//! Pins the community snapshot edge contract on synthetic rosters:
 //! - rank-role matching refuses unladdered, partial and duplicate role sets
 //!   (`None`, caller-side [`RankSkip::RankRoleMissing`]) instead of guessing;
 //! - counter readings skip malformed rosters (`None`, never a panic) while

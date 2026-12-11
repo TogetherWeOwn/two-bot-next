@@ -407,11 +407,11 @@ pub fn require_moderation_reason(value: &str) -> Result<String, ReasonError> {
     Ok(reason.to_owned())
 }
 
-/// Cap refusal for bounded numeric inputs (parity §1 +
-/// `docs/property-tests.md`): tempban 60–365d, timeout 60–28d, schedule
-/// 1–525600 / 60–525600 minutes, sticky debounce 1–300 seconds. The builders
-/// advertise the same bounds as the runtime validators. Error text names
-/// the field and both bounds and never echoes the caller-supplied value.
+/// Cap refusal for bounded numeric inputs (parity §1): tempban 60–365d,
+/// timeout 60–28d, schedule 1–525600 / 60–525600 minutes, sticky debounce
+/// 1–300 seconds. The builders advertise the same bounds as the runtime
+/// validators. Error text names the field and both bounds and never echoes
+/// the caller-supplied value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[error("\"{field}\" must be an integer between {min} and {max}")]
 pub struct ModerationCapError {

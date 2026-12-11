@@ -1,8 +1,8 @@
-//! Heartbeat refresh of a quiet guild's checkpoint (`docs/gateway-recovery.md`
-//! item 2). Production deploys on 2026-12-01 both IDENTIFYed fresh: no dispatch
-//! had committed for 15 minutes (presence updates skip the commit), so the boot
-//! policy discarded a session that heartbeats had kept alive. A heartbeat ACK on
-//! a connection Discord accepted now refreshes the durable checkpoint age.
+//! Heartbeat refresh of a quiet guild's checkpoint. Production deploys on
+//! 2026-12-01 both IDENTIFYed fresh: no dispatch had committed for 15 minutes
+//! (presence updates skip the commit), so the boot policy discarded a session
+//! that heartbeats had kept alive. A heartbeat ACK on a connection Discord
+//! accepted now refreshes the durable checkpoint age.
 use super::*;
 use two_bot_core::gateway_session::CHECKPOINT_TOUCH_AFTER_MS;
 

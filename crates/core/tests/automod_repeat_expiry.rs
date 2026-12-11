@@ -8,8 +8,7 @@
 //! bad-word check is observed. `RepeatTracker` exposes no rows, so expiry is
 //! proven by a delayed probe that would trip if a stale row survived, next
 //! to a control where it does. Synthetic fixtures only: no Discord, network,
-//! database, process environment or wall clock. See
-//! `docs/automod-repeat-expiry.md`.
+//! database, process environment or wall clock.
 
 use std::collections::HashMap;
 

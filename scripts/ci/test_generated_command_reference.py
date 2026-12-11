@@ -34,7 +34,6 @@ GENERATOR = "scripts/generate_command_reference.py"
 ORACLES = (
     "crates/core/tests/fixtures/smoke_surface_inventory.json",
     "crates/core/tests/fixtures/staging_published_commands.json",
-    "docs/staging-e2e-command-matrix.md",
 )
 CHECK = "committed_references_match_compiled_metadata"
 

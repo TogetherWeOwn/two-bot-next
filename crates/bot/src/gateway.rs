@@ -573,8 +573,7 @@ fn leveling_poison_failure() -> sqlx::Error {
 /// A poisoned community-facts buffer holds the cursor like any other
 /// pre-commit failure: the buffer never heals in place, so warn-and-continue
 /// would recur forever while silently losing capture. The reason code and
-/// next action match the discord-crate contract verbatim
-/// (`docs/deferred-capture-poison.md`).
+/// next action match the discord-crate contract verbatim.
 fn community_facts_poison_failure() -> sqlx::Error {
     sqlx::Error::InvalidArgument(
         "community facts buffer poisoned (deferred_community_facts_poisoned); supervisor_restart_inspection; checkpoint unchanged"
@@ -648,13 +647,13 @@ fn ingress_capacity_failure() -> sqlx::Error {
 }
 
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
-/// reason reach the surfaced runner error (logs + `operation`). Class
-/// `session` per `docs/log-volume-guard.md`: the runner fails at most a
-/// handful of times per process lifetime. Today every reason is one of six
-/// `&'static str` literals from `dispatch_bounded` (the `JoinError` payload
-/// is discarded there), so the bound is defense in depth: it holds even if a
-/// future supervisor returns a larger payload. Char-boundary truncation keeps
-/// the surfaced string valid UTF-8.
+/// reason reach the surfaced runner error (logs + `operation`). Log-volume
+/// class `session`: the runner fails at most a handful of times per process
+/// lifetime. Today every reason is one of six `&'static str` literals from
+/// `dispatch_bounded` (the `JoinError` payload is discarded there), so the
+/// bound is defense in depth: it holds even if a future supervisor returns a
+/// larger payload. Char-boundary truncation keeps the surfaced string valid
+/// UTF-8.
 const RUNNER_REASON_MAX_CHARS: usize = 512;
 
 fn bounded_runner_reason(reason: &str) -> sqlx::Error {

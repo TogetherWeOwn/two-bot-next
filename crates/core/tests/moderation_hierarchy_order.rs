@@ -1,8 +1,7 @@
 //! Moderation hierarchy refusal-order acceptance (TOG-12626).
 //!
 //! Parity: the moderation policy gate (`assert_moderation_allowed`, legacy
-//! `assertModerationAllowed`; see `docs/parity.md` and
-//! `docs/moderation-hierarchy-order.md`).
+//! `assertModerationAllowed`; see `docs/parity.md`).
 //!
 //! The gate refuses in a fixed order: actor permission first, then — for
 //! member-targeted verbs only — target presence, self-moderation, target

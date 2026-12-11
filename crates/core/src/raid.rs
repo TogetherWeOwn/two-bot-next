@@ -4,7 +4,6 @@
 //! `analytics/raidWatch.ts` and `moderation/{containment,containmentStore}.ts`.
 //! Raid state is deliberately volatile; join-risk counts and persistence claims
 //! must come from a serialized durable store. Neither path mutates members.
-//! See `docs/raid-port.md` for clocks, gates and the unimplemented runtime seams.
 
 use std::collections::HashMap;
 

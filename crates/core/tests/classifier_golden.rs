@@ -1,5 +1,4 @@
 //! Offline classification/attribution corpus executed against pinned legacy code.
-//! See docs/classifier-golden.md for the assertion map and excluded report surfaces.
 
 use std::collections::{HashMap, HashSet};
 

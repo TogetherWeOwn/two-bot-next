@@ -389,7 +389,7 @@ const healthBuckets = new TokenBuckets();
 // authenticated()), and its lockout semantics belong to that fence.
 const metricsAuthBuckets = new TokenBuckets({ capacity: 10, refillPerSecond: 1 });
 // MCP bearer gate (phase 1: shared `mcp:read` bearer; DCR/PKCE is the
-// staging target in docs/mcp.md). Same brute-force shape as the scrape gate:
+// staging target). Same brute-force shape as the scrape gate:
 // budget is taken synchronously before the digest comparison, and an
 // exhausted caller is refused without any comparison.
 const mcpAuthBuckets = new TokenBuckets({ capacity: 10, refillPerSecond: 1 });

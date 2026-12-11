@@ -2,8 +2,7 @@
 //!
 //! Parity: the legacy moderation-audit token + HMAC reason markers
 //! (`moderationAuditToken`, `moderationAuditReason`,
-//! `parseModerationAuditReason`; see `docs/audit-core.md`
-//! `two_bot_core::mac` and `docs/moderation-mac-acceptance.md`).
+//! `parseModerationAuditReason`; see `two_bot_core::mac`).
 //!
 //! Pins, through the existing public `mac` API only: the token is a stable
 //! 32-hex one-way binding of `(guild_id, idempotency_key)`; minting without

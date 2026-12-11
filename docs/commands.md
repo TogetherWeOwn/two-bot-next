@@ -36,7 +36,7 @@ the [focused failure policy](../CONTRIBUTING.md#focused-failure-reproduction-onl
 Any heavy focused build uses the guarded `boat` PATH wrapper, sizing/budget/security
 controls, `--no-env`, a source-only export and verified cleanup. A permitted
 non-heavy controller reproduction/fallback uses the
-[bounded Cargo cache wrapper](build-cache.md); the generator's `--controller`
+[bounded Cargo cache wrapper](operations/00_development.md#verification-github-actions-first); the generator's `--controller`
 option enforces that admission, not permission to mirror CI. Never disable
 controller admission, run a heavy raw-host build, or use a fallback to run a
 full suite/CI mirror. If these limits cannot be met, reproduce on Actions or
@@ -64,6 +64,6 @@ the selected command or guarantee that the caller is authorized to use it.
 In TWO, `/next-event` privately links the first event you can open from the next
 five in the mirror after checking Discord's schedule, membership and channel access.
 
-The [staging E2E matrix](staging-e2e-command-matrix.md) and saved publication JSON
+The staging E2E matrix (`crates/core/src/e2e_matrix.rs`) and saved publication JSON
 fixtures remain independent authored contracts. Neither a generated reference nor
 those offline expectations claim a live staging observation.

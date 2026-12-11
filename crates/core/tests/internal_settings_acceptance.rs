@@ -1,12 +1,11 @@
 //! Settings command parser acceptance (TOG-12699).
 //!
 //! Pure, offline: pins the public `two_bot_core::internal_settings` API only —
-//! no store, no environment, no network. Spec:
-//! `docs/internal-action-settings.md` (`SettingsCommand::parse` validated
-//! settings.get/set shapes; values redacted from Debug; CAS `expected_version`;
-//! wired to the `require_settings_key` / `is_storable_key` guards). Execution,
-//! CAS conflict semantics and storage live in the cutover executor and the
-//! ignored `settings_db` suite; see `docs/internal-settings-acceptance.md`.
+//! no store, no environment, no network. Covered: `SettingsCommand::parse`
+//! validated settings.get/set shapes; values redacted from Debug; CAS
+//! `expected_version`; wired to the `require_settings_key` / `is_storable_key`
+//! guards. Execution, CAS conflict semantics and storage live in the cutover
+//! executor and the ignored `settings_db` suite.
 //!
 //! Every `TWO_*` literal below is already classified in
 //! `wrangler/src/container-env.ts`; the drift test fails on new names.
