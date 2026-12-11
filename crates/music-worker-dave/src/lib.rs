@@ -29,13 +29,10 @@ macro_rules! api {
         impl Api {
             /// Opens the image's pinned libdave: the only library a release build opens.
             unsafe fn load() -> Result<Self, Error> {
-                // SAFETY: the pinned library has this ABI.
                 unsafe { Self::bind(Library::new(LIBDAVE).map_err(|_| Error)?) }
             }
 
             unsafe fn bind(library: Library) -> Result<Self, Error> {
-                // SAFETY: the caller supplies the pinned library or a trusted
-                // test fixture with the same ABI. The library stays loaded.
                 unsafe {
                     $(let $name = *library.get::<$signature>($symbol).map_err(|_| Error)?;)+
                     Ok(Self { _library: library, $($name),+ })
@@ -95,7 +92,6 @@ impl Owned {
 
 impl Drop for Owned {
     fn drop(&mut self) {
-        // SAFETY: the unique handle is paired with its C destructor at creation.
         unsafe { (self.1)(self.ptr()) };
     }
 }
@@ -139,7 +135,6 @@ static API: OnceLock<Option<Api>> = OnceLock::new();
 
 /// Install the discarding log sink once, before any session exists.
 fn quiet(api: Api) -> Api {
-    // SAFETY: the sink matches the callback ABI and outlives the library.
     unsafe { (api.log_sink)(discard_log) };
     api
 }
@@ -205,7 +200,6 @@ impl Session {
         } else {
             self.api.remove
         };
-        // SAFETY: the session is live and the user string lasts through the call.
         unsafe { update(self.session.ptr(), user.as_ptr()) };
         self.check()
     }
@@ -218,7 +212,6 @@ impl Session {
 
     pub fn package(&mut self) -> Result<Vec<u8>, Error> {
         let mut out = Output(ptr::null_mut(), 0, self.api.free);
-        // SAFETY: the session is live and both output slots are writable.
         unsafe { (self.api.package)(self.session.ptr(), &mut out.0, &mut out.1) };
         self.check()?;
         let bytes = out.copy()?;
@@ -231,7 +224,6 @@ impl Session {
 
     pub fn proposals(&mut self, contents: &[u8]) -> Result<Vec<u8>, Error> {
         let mut out = Output(ptr::null_mut(), 0, self.api.free);
-        // SAFETY: input and output slots are valid for this synchronous call.
         unsafe {
             (self.api.proposals)(
                 self.session.ptr(),
@@ -340,7 +332,6 @@ impl Session {
     }
 }
 
-// Release builds never contain the fixture loader, even with every feature on.
 #[cfg(all(any(test, feature = "fixture"), debug_assertions, target_os = "linux"))]
 mod fixture;
 #[cfg(all(feature = "fixture", debug_assertions, target_os = "linux"))]
