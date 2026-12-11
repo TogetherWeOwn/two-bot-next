@@ -2,9 +2,9 @@
 
 ## Using Owen
 
-- [User guide](./user/README.md)
-- [Install](./user/install.md)
-- [FAQ](./user/faq.md)
+- [User guide](user/README.md)
+- [Install](user/install.md)
+- [FAQ](user/faq.md)
 
 ## References
 
@@ -80,7 +80,7 @@
 - [Help](staging-help-embed-smoke.md)
 - [User flow](synthetic-user-flow.md)
 
-## Cutover
+## Rollback and alerts
 
 - [Rollback delta](rollback-delta.md)
 - [Signal queries](watch-signal-queries.md)
@@ -98,7 +98,7 @@
 
 ## Working on two-bot-next
 
-Start with the [development runbook](./operations/00_development.md),
+Start with the [development runbook](operations/00_development.md),
 [contribution policy](../CONTRIBUTING.md), and [trademark policy](../TRADEMARK.md).
 
 Internal docs preserve architectural decisions, trust boundaries, conventions, and cross-cutting
@@ -108,12 +108,12 @@ anything.
 
 ### Internals (in reading order)
 
-- [00 · Glossary](./internals/00_glossary.md)
-- [01 · Architecture](./internals/01_architecture.md)
-- [15 · Testing](./internals/15_testing.md)
-- [17 · Scripts](./internals/17_scripts.md)
+- [00 · Glossary](internals/00_glossary.md)
+- [01 · Architecture](internals/01_architecture.md)
+- [15 · Testing](internals/15_testing.md)
+- [17 · Scripts](internals/17_scripts.md)
 
 ### Runbooks
 
-- [00 · Development and local builds](./operations/00_development.md)
-- [03 · Release](./operations/03_release.md)
+- [00 · Development and local builds](operations/00_development.md)
+- [03 · Release](operations/03_release.md)
