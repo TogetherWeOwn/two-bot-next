@@ -243,5 +243,34 @@ class SmokeRunTests(unittest.TestCase):
                 errors = smoke.validate_record(record)
                 self.assertFalse(sentinel in "\n".join(errors), "returned errors leaked sentinel")
 
+
+class RunRecordValidatorTests(unittest.TestCase):
+    def test_oversized_document_is_refused_before_decoding(self):
+        limit = check_run_record.MAX_DOCUMENT_BYTES
+        with tempfile.TemporaryDirectory(dir=os.getenv("PAPERCLIP_RUN_SCRATCH_DIR")) as tmp:
+            path = Path(tmp) / "record.json"
+            path.write_bytes(b'"' + b"a" * (limit - 1) + b'"')
+            with self.assertRaises(check_run_record.DocumentTooLargeError):
+                check_run_record.load_document(path)
+
+    def test_unsafe_record_reports_only_redacted_safety_hits(self):
+        schema = {"type": "object", "additionalProperties": False,
+                  "properties": {"tester": {"enum": ["a"]}}}
+        record = {"tester": "ghp_" + "SyntheticPayloadNeverEcho42",
+                  "ghp_" + "SyntheticKeyNeverEcho42": 1}
+        errors = check_run_record.validate(record, schema)
+        self.assertTrue(errors)
+        for error in errors:
+            self.assertIn("public-safety scan hit", error)
+        self.assertNotIn("SyntheticKeyNeverEcho42", "\n".join(errors))
+
+    def test_pass_over_a_failed_command_is_rejected_without_echo(self):
+        record = {"verdict": {"disposition": "PASS"},
+                  "commands": [{"command": "SyntheticCommandNeverEcho42", "result": "fail"}]}
+        errors = check_run_record.validate(record, {})
+        self.assertIn("$.verdict.disposition: PASS contradicts", "\n".join(errors))
+        self.assertNotIn("SyntheticCommandNeverEcho42", "\n".join(errors))
+
+
 if __name__ == "__main__":
     unittest.main()
