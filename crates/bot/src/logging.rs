@@ -511,6 +511,28 @@ mod tests {
         assert!(is_request_id(&minted), "missing header must mint an id");
     }
 
+    #[test]
+    fn numeric_correlation_ids_are_logged_as_exact_decimal_strings() {
+        let capture = Capture::default();
+        tracing::subscriber::with_default(capture_subscriber(capture.clone()), || {
+            let span = tracing::info_span!("run", run_id = 18_446_744_073_709_551_615u64);
+            let _entered = span.enter();
+            tracing::warn!(
+                interaction_id = 1_234_567_890_123_456_789u64,
+                guild_id = 9_007_199_254_740_993u64,
+                msg = "fixture_event"
+            );
+        });
+        let line = capture
+            .lines()
+            .into_iter()
+            .find(|line| line["msg"] == "fixture_event")
+            .expect("event captured");
+        assert_eq!(line["interaction_id"], "1234567890123456789");
+        assert_eq!(line["guild_id"], "9007199254740993");
+        assert_eq!(line["run_id"], "18446744073709551615");
+    }
+
     #[tokio::test]
     async fn unsupported_dsn_parameters_cannot_reach_json_logs() {
         use tracing::instrument::WithSubscriber;
