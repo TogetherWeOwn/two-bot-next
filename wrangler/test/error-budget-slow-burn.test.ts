@@ -10,8 +10,7 @@
  * `error_budget_slow_burn` rule with severity "ticket" immediately after
  * `error_budget_fast_burn`, the `ERROR_BUDGET_SLOW_BURN` /
  * `ERROR_BUDGET_SLOW_LONG_SECONDS` / `ERROR_BUDGET_SLOW_SHORT_SECONDS`
- * constants (3 / 7200 / 900, mirroring `SLOW_BURN_*` in
- * crates/bot/src/burn_rate.rs), 2 h ring retention on the existing
+ * constants (3 / 7200 / 900), 2 h ring retention on the existing
  * `errorBudgetBurn` snapshot ring, hold-on-unknown semantics matching the
  * fast rule, and the `runbook.md#alert-error-budget-slow-burn` section, and
  * keep these fixtures green unmodified. Fast-burn paging must not change.

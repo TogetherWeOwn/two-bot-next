@@ -265,7 +265,7 @@ export const ERROR_BUDGET_FAST_MIN_ERRORS = 2;
  * with orders of magnitude to spare.
  */
 export const ERROR_BUDGET_FAST_TOLERANCE = 0.01;
-/** Slow burn: ticket when both the 2 h and 15 min windows burn faster than this. Mirrors `SLOW_BURN_RATE` in `crates/bot/src/burn_rate.rs`. */
+/** Slow burn: ticket when both the 2 h and 15 min windows burn faster than this. */
 export const ERROR_BUDGET_SLOW_BURN = 3;
 /** Long window for the error-budget slow-burn rule, seconds. */
 export const ERROR_BUDGET_SLOW_LONG_SECONDS = 7200;
