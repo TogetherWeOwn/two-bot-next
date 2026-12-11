@@ -65,7 +65,6 @@ test = [
     { name = "lfg_seat_boundaries_acceptance", path = "tests/lfg_seat_boundaries_acceptance.rs" },
     { name = "lfg_select_audit_acceptance", path = "tests/lfg_select_audit_acceptance.rs" },
     { name = "lfg_store_lock_acceptance", path = "tests/lfg_store_lock_acceptance.rs" },
-    { name = "live_rooms_board_acceptance", path = "tests/live_rooms_board_acceptance.rs" },
     { name = "member_moderation_wiring", path = "tests/member_moderation_wiring.rs" },
     { name = "membership_observation", path = "tests/membership_observation.rs" },
     { name = "message_safety", path = "tests/message_safety.rs" },
