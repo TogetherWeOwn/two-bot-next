@@ -1997,4 +1997,53 @@ mod tests {
         assert_eq!(exit, 2);
         clear_stable_code_env();
     }
+
+    fn tampered_snapshot_json() -> String {
+        use two_bot_core::backup::guild_config;
+        let mut snapshot = serde_json::Map::new();
+        snapshot.insert("version".into(), 1.into());
+        snapshot.insert("guildId".into(), guild_config::TWO_STAGING_GUILD_ID.into());
+        snapshot.insert(
+            "applicationId".into(),
+            guild_config::STAGING_BOT_APPLICATION_ID.into(),
+        );
+        snapshot.insert("roles".into(), serde_json::json!([]));
+        let mut sealed = guild_config::seal_snapshot(snapshot);
+        sealed.insert("roles".into(), serde_json::json!([{"name": "planted"}]));
+        serde_json::Value::Object(sealed).to_string()
+    }
+
+    async fn restore_snapshot_file(contents: &[u8]) -> i32 {
+        let _env = STABLE_CODE_ENV_LOCK.lock().await;
+        clear_stable_code_env();
+        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
+        std::env::set_var(
+            "DISCORD_STAGING_GUILD_ID",
+            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
+        );
+        let dir = Credentials::new();
+        let path = dir.0.join("snapshot.json");
+        std::fs::write(&path, contents).unwrap();
+        let args = vec!["--snapshot".to_owned(), path.to_string_lossy().into_owned()];
+        let exit = super::cmd_guild_config_restore(&args).await;
+        clear_stable_code_env();
+        exit
+    }
+
+    #[tokio::test]
+    async fn tampered_snapshot_is_refused_before_any_discord_call() {
+        let exit = restore_snapshot_file(tampered_snapshot_json().as_bytes()).await;
+        assert_eq!(exit, 3, "a tampered seal must refuse with the tamper exit");
+    }
+
+    #[tokio::test]
+    async fn over_cap_snapshot_is_refused_before_parsing() {
+        let mut padded = tampered_snapshot_json().into_bytes();
+        padded.resize(super::MAX_SNAPSHOT_BYTES as usize + 1, b' ');
+        let exit = restore_snapshot_file(&padded).await;
+        assert_eq!(
+            exit, 2,
+            "an over-cap snapshot must never reach the seal check"
+        );
+    }
 }
