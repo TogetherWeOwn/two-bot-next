@@ -391,9 +391,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 EmbedKind::Danger,
             );
         };
-        // A private room whose Discord overwrite no longer denies Connect
-        // (edited by hand, or a crash between the write and its record) is
-        // re-asserted; otherwise a repeat changes nothing.
         let drifted = state.private && !self.live_everyone_denies_connect(channel);
         if (!state.private || drifted) && !can_edit_overwrites(bot_permissions) {
             return (NEEDS_MANAGE_ROLES.to_owned(), EmbedKind::Danger);
@@ -403,8 +400,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return ("This room is already private.".to_owned(), EmbedKind::Ok);
         }
         if !state.private {
-            // The flag and the Join channel follow the Connect write; keep the
-            // owner's name for the channel meanwhile.
             self.privacy.insert(channel, state);
             self.enqueue_everyone_connect(channel, true);
             return (
@@ -439,9 +434,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         bot_permissions: Option<Permissions>,
     ) -> (String, EmbedKind) {
         if !state.private {
-            // A room an `/alwaysprivate` creator made already denies Connect to
-            // @everyone while its stored flag still reads public, so the flag
-            // alone cannot say the room is open: check what Discord holds.
             if !self.live_everyone_denies_connect(channel) {
                 self.privacy.insert(channel, state);
                 return ("This room is already public.".to_owned(), EmbedKind::Ok);
@@ -511,8 +503,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 Ok(())
             }
             Ok(false) => {
-                // Tracked but no database row (deleted out-of-band): never
-                // retry a write that cannot land.
                 self.privacy_dirty.remove(&room);
                 self.record(LifecycleFailure::Persistence {
                     channel_id: Some(room),
@@ -608,7 +598,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             self.queue.mark_succeeded(&action);
             return;
         }
-        // The room channel is gone: reconcile deletes the row, nothing to write.
         let Some(planned) = self.plan_connect_write(room, deny) else {
             self.queue.mark_succeeded(&action);
             return;
@@ -652,8 +641,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err(RoomHttpError::UnknownOutcome) => {
-                // Both writes replace a whole entry and the Join delete treats
-                // a missing channel as done, so a retry is safe.
                 self.mark_failed_observed(
                     action,
                     "Discord privacy write outcome unknown".to_owned(),
@@ -787,12 +774,9 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             state.private && state.join_channel == Some(JoinChannel::Requested)
         });
         if !self.rooms.contains_key(&room) || !planned {
-            // Gone, made public meanwhile, or already created: nothing to do.
             self.queue.mark_succeeded(&action);
             return;
         }
-        // A retry after an unknown outcome adopts the channel the snapshot now
-        // shows instead of creating a second one.
         if action.attempts > 0 {
             if let Some(adopted) = self.adopt_join_channel(room, &name) {
                 self.finish_join_created(action, room, adopted, &name, now_ms, started)
@@ -803,7 +787,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let placement = self.live.read_state().channels.get(&room).map(|channel| {
             (
                 channel.parent_id.map(Id::get),
-                // Directly after the room, in its category.
                 channel
                     .position
                     .and_then(|position| u64::try_from(position.saturating_add(1)).ok()),
@@ -839,8 +822,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err(RoomHttpError::UnknownOutcome) => {
-                // The POST may have landed: retry adopts instead of re-creating.
-                // On the last attempt forget the plan, so `/private` can ask again.
                 if action.attempts.saturating_add(1) >= QUEUE_MAX_ATTEMPTS {
                     self.forget_join_plan(room);
                 }
@@ -912,11 +893,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 }
             }
         }
-        // A channel the room no longer wants (it went public while this was
-        // being created) is deleted before the record is written, so no
-        // untracked Join channel outlives a restart. The record cannot hold its
-        // id (a public room has none), so a delete that fails here falls back
-        // to the queue.
         for id in unwanted {
             if self.delete_join_channel(id).await.is_err() {
                 self.queue.enqueue(
@@ -934,8 +910,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 self.queue.mark_succeeded(&action);
             }
             Err(error) => {
-                // The channel exists: the retry sees the recorded Join channel
-                // and writes only the row, never another POST.
                 self.privacy_store_failed(action, room, error, now_ms, started);
             }
         }

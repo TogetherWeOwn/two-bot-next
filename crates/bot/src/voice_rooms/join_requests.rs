@@ -403,27 +403,20 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 else {
                     continue;
                 };
-                // Unknown identity counts as human; only a known bot is skipped.
                 if state.bot == Some(true) {
                     continue;
                 }
                 present.insert((join, *member));
                 let fresh = match self.join.entries.get(&(join, *member)) {
                     None => true,
-                    // A snapshot rebuild resets every transition to 0: that is
-                    // the same stay, not a new entry.
                     Some(seen) => *seen != state.transition && state.transition != 0,
                 };
                 if fresh {
                     entrants.push((joins[&join], join, *member, state.transition));
                 }
             }
-            // Members who left forget their entry, so coming back counts.
             self.join.entries.retain(|key, _| present.contains(key));
         }
-        // Anyone who left without an answer takes their request with them.
-        // This runs before new raises, so a member who left and came back
-        // between ticks asks again fresh instead of re-finding a dead request.
         self.withdraw_left_join_requests(&joins);
         entrants.sort_unstable();
         for (room, join, member, transition) in entrants {
@@ -466,8 +459,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             let Some(state) = self.privacy.get(&room).cloned() else {
                 continue;
             };
-            // Deny-as-owner is the core's only request removal and carries no
-            // effects; the worker records it as the withdrawal it was.
             if let Ok(plan) =
                 state.decide(state.owner_id, RequestId(request_id), JoinDecision::Deny)
             {
@@ -534,8 +525,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return JoinReply::Refused(ROOM_GONE.to_owned());
         }
         if click.epoch != Some(self.join.epoch) {
-            // Before any state change: an earlier worker's buttons stay dead,
-            // and each side learns why instead of the bare "no longer pending".
             return self.refuse_stale_join(
                 click.room_id,
                 click.request_id,
@@ -577,8 +566,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             && click.decision == JoinDecision::Approve
             && !self.member_in_join(click.room_id, member)
         {
-            // They left before the owner answered: withdraw the request
-            // instead of claiming a move that cannot land.
             match state.decide(
                 state.owner_id,
                 RequestId(click.request_id),
@@ -616,8 +603,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             if !can_edit_overwrites(bot_permissions) {
                 return JoinReply::Refused(NEEDS_MANAGE_ROLES.to_owned());
             }
-            // A vote-kick leaves a member-scoped Connect deny on the room.
-            // Approving would overwrite it, so the owner cannot undo a vote.
             if self.member_denied_connect(click.room_id, member) {
                 return JoinReply::Refused(format!(
                     "<@{member}> was removed from this room by a vote, so I can't let them back \
@@ -724,9 +709,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         because: StaleBecause,
     ) -> JoinReply {
         let owner = self.rooms.get(&room).map(|room| room.owner_id);
-        // After a restart the numeric counter starts over, so the stale id
-        // cannot name the requester: anyone still waiting for this room, or
-        // still sitting in its Join channel, is on the requester side.
         let requester = if matches!(because, StaleBecause::Restarted { .. }) {
             let waiting = self.privacy.get(&room).is_some_and(|state| {
                 state
@@ -792,9 +774,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return JoinReply::Refused(text);
         }
         if Some(actor_id) == requester {
-            // A retired request (transfer, `/public`) leaves nothing to
-            // rejoin for: the member is either still waiting or the room is
-            // public now.
             if matches!(because, StaleBecause::Withdrawn { left: false, .. }) {
                 return JoinReply::Refused(WITHDRAWN_COPY.to_owned());
             }
@@ -825,8 +804,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             }
         };
         let mut next = plan.room;
-        // Renaming the Join channel for the new owner is not this slice's
-        // write: keep recording the name Discord holds.
         next.join_channel = state.join_channel.clone();
         self.privacy.insert(room, next);
         self.enqueue_join_effects(room, &plan.effects);
@@ -852,8 +829,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     );
                 }
                 PrivacyEffect::WithdrawRequest { request } => {
-                    // Retired by the worker (owner transfer, `/public`), not
-                    // by a leave: the stale copy must stay neutral.
                     self.record_join_resolution(
                         room,
                         request.id.0,
@@ -962,7 +937,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         now_ms: u64,
         started: tokio::time::Instant,
     ) {
-        // Answered, withdrawn or forgotten while this waited: post nothing.
         let still_pending = self.privacy.get(&room).is_some_and(|state| {
             state
                 .pending
@@ -997,8 +971,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err(RoomHttpError::UnknownOutcome) => {
-                // The post may have landed. A retry can only add a second set
-                // of buttons for the same request, which answers once.
                 self.mark_failed_observed(
                     action,
                     "Discord join prompt outcome unknown".to_owned(),
@@ -1006,10 +978,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err(error) => {
-                // The owner cannot be asked (the bot cannot post in the room's
-                // chat): do not leave the request pending behind buttons nobody
-                // got. The failure shows in `/setup`; the member can ask again
-                // by coming back.
                 self.drop_unreachable_request(room, request_id);
                 self.complete_error(action, room, error);
             }
@@ -1057,13 +1025,10 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .get(&room)
             .is_some_and(|state| state.private && state.granted.contains(&MemberId(member)));
         if !self.rooms.contains_key(&room) || !granted {
-            // Gone, made public meanwhile or never granted: nothing to write.
             self.queue.mark_succeeded(&action);
             return;
         }
         let Some(snapshot) = self.live.overwrite_snapshot(room) else {
-            // Rate limits do not consume attempts, so attempts == 0 does not
-            // prove the grant was unsent. Only the store can rule out a witness.
             let grants = match self.store.join_grants(self.live.guild_id).await {
                 Ok(grants) => grants,
                 Err(error) => {
@@ -1075,16 +1040,12 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .get(&room)
                 .is_some_and(|members| members.contains(&member))
             {
-                // A witnessed PUT may already have landed: keep the claim and
-                // witness, and retry from fresh overwrite evidence.
                 self.mark_failed_observed(
                     action,
                     "join approval overwrite evidence unavailable".to_owned(),
                     elapsed_ms(now_ms, started),
                 );
             } else {
-                // No witness exists, so forget this unpersisted approval and
-                // let the member request access again once evidence returns.
                 self.unwind_grant(room, member);
                 self.queue.mark_succeeded(&action);
             }
@@ -1098,18 +1059,14 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 (entry.allow, entry.deny)
             });
         if deny.contains(Permissions::CONNECT) {
-            // A vote removed this member after the click: leave the deny alone.
             self.unwind_grant(room, member);
             self.queue.mark_succeeded(&action);
             return;
         }
-        // A pre-existing witness may cover an earlier ambiguous PUT. Only
-        // this call's fresh insert can be unwound by a definitive PUT refusal.
         let mut retain_grant = match self.persist_join_grant(room, member).await {
             Ok(JoinGrantIntent::Fresh) => false,
             Ok(JoinGrantIntent::Retained) => true,
             Ok(JoinGrantIntent::RoomMissing) => {
-                // The room row is gone: nothing can hold the grant.
                 self.unwind_grant(room, member);
                 self.queue.mark_succeeded(&action);
                 return;
@@ -1131,8 +1088,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 .overwrite_guard(room, snapshot.generation, snapshot.overwrites.clone());
         let result = match self.http.put_overwrite(room, grant, guard).await {
             Ok(()) => {
-                // Even if newer evidence prevents projection, the PUT landed:
-                // retain its durable witness, but do not move on stale evidence.
                 retain_grant = true;
                 if self.live.advance_overwrites(
                     room,
@@ -1143,8 +1098,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     match self.move_in_from_join(room, member).await {
                         Ok(JoinMoveOutcome::Moved) => Ok(()),
                         Ok(JoinMoveOutcome::NobodyLeft) => {
-                            // The grant landed but they left before the move:
-                            // the press claimed movement, so say what happened.
                             self.follow_up_join_left(room, member).await;
                             Ok(())
                         }
@@ -1169,7 +1122,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err((_, RoomHttpError::UnknownOutcome)) => {
-                // The grant is a whole-entry PUT and the move is idempotent.
                 self.mark_failed_observed(
                     action,
                     "Discord join approval outcome unknown".to_owned(),
@@ -1177,10 +1129,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err((write, error)) => {
-                // A fresh intent whose PUT was refused can be forgotten. A
-                // retained witness cannot: this refusal says nothing about an
-                // earlier attempt. A successful PUT also stays recorded when
-                // only the move failed, so `/public` can take the access back.
                 if !retain_grant {
                     match self.retire_join_grant(room, member).await {
                         Ok(()) => self.unwind_grant(room, member),
@@ -1197,9 +1145,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                     }
                 }
                 if write == ApprovalWrite::Move {
-                    // The press claimed movement and the grant stands: the
-                    // owner gets the refusal plus the recovery, on top of the
-                    // `/setup` failure line below.
                     self.follow_up_join_move_refused(room, member).await;
                 }
                 self.complete_error(action, room, error);
@@ -1278,8 +1223,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             .await
         {
             Ok(()) => Ok(JoinMoveOutcome::Moved),
-            // Left the Join channel since the grant landed, or is not in voice
-            // at all: they hold the access and can connect themselves.
             Err(RoomHttpError::Cancelled | RoomHttpError::NotFound)
             | Err(RoomHttpError::Rejected { code: 40032, .. }) => Ok(JoinMoveOutcome::NobodyLeft),
             Err(error) => Err(error),
@@ -1358,7 +1301,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         now_ms: u64,
         started: tokio::time::Instant,
     ) {
-        // Approved again since (the room went private again): keep the access.
         let regranted = self
             .privacy
             .get(&room)
@@ -1368,7 +1310,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return;
         }
         let Some(snapshot) = self.live.overwrite_snapshot(room) else {
-            // Keep the witness and retry from fresh authoritative evidence.
             self.mark_failed_observed(
                 action,
                 "join revoke overwrite evidence unavailable".to_owned(),
@@ -1380,8 +1321,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             overwrite.kind == PermissionOverwriteType::Member && overwrite.id.get() == member
         });
         let Some(existing) = existing else {
-            // Nothing to take back: Discord holds no overwrite, so the
-            // witness can retire.
             match self.retire_join_grant(room, member).await {
                 Ok(()) => {
                     self.queue.mark_succeeded(&action);
@@ -1449,7 +1388,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
                 );
             }
             Err(RoomHttpError::Cancelled) => {
-                // The snapshot went stale; replan the revoke on the next attempt.
                 self.mark_failed_observed(
                     action,
                     "join revoke planned from stale overwrites".to_owned(),

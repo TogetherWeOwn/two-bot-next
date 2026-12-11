@@ -71,8 +71,6 @@ impl BeaconDelivery<'_> {
             .await
         {
             Ok(message) => {
-                // The caller still needs the real receipt if storage is briefly
-                // unavailable. A restart can recover the pending nonce.
                 let _ = store::record_message(self.pool, self.guild, id, message.message_id).await;
                 Publication::Confirmed(message)
             }
@@ -110,7 +108,6 @@ impl BeaconDelivery<'_> {
                     }
                     message.message_id = id;
                 }
-                // Timeout or unreadable history preserves the reservation.
                 Ok(None) if edit.nonce_grace_elapsed => {}
                 _ => return Settlement::Retry,
             }
