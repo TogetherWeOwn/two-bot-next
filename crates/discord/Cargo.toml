@@ -86,7 +86,6 @@ test = [
     { name = "rsvp_runtime", path = "tests/rsvp_runtime.rs" },
     { name = "s2_prototype", path = "tests/s2_prototype.rs" },
     { name = "self_roles_rest", path = "tests/self_roles_rest.rs" },
-    { name = "starboard_reaction_events", path = "tests/starboard_reaction_events.rs" },
     { name = "ticket_creation_receipt_acceptance", path = "tests/ticket_creation_receipt_acceptance.rs" },
     { name = "ticket_executor", path = "tests/ticket_executor.rs" },
 ]

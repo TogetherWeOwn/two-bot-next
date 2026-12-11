@@ -1,11 +1,9 @@
 //! Twilight adapter seam for two-bot-next (ADR 0001).
 //!
-//! Converts twilight gateway dispatches into framework-free
-//! [`two_bot_core::CoreEvent`]s. The bot crate owns the shard and the cache;
-//! this crate owns the *translation*, so S3+ handler logic stays testable
-//! without a gateway connection.
+//! The bot crate owns the shard and the cache; this crate owns the Discord
+//! REST and gateway adapters, so handler logic stays testable without a
+//! gateway connection.
 
-pub mod adapter;
 pub mod audit_mirror;
 #[cfg(feature = "db")]
 mod automation_admission;
@@ -89,7 +87,6 @@ pub use leveling_runtime::{
     LevelingRuntimeError, OrderedLevelingPipeline, RulesAcceptedWrite,
 };
 
-pub use adapter::event_to_core;
 pub use executor::{
     is_definitive_rejection, lockdown_masks, pace_delay_ms, paced_step, throw_for_status,
     timeout_until_iso, unlock_masks, ActionExecutor, ChannelCall, ChannelCallOutcome,

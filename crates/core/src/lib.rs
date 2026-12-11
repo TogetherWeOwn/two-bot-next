@@ -67,7 +67,6 @@ pub mod error_chain;
 #[cfg(feature = "db")]
 pub mod event_reminder_store;
 pub mod event_social;
-pub mod events;
 pub mod eventsub_delivery_config;
 pub mod eventsub_receiver_config;
 pub mod eventsub_refresh;
@@ -290,7 +289,6 @@ pub use custom_commands::{
     MAX_COMMAND_NAME_CHARS, MAX_DESCRIPTION_CHARS, MAX_RENDERED_CHARS, MAX_TEMPLATE_CHARS,
     MAX_TEXT_TRIGGER_CHARS, TEMPLATE_PLACEHOLDERS,
 };
-pub use events::{CoreEvent, VoiceSessionDelta};
 pub use evidence::{
     build_soak_ledger, evidence_packet_filename, family_of, parse_expected_actions,
     parse_sanitized_rows, Disposition, EventFamily, EvidenceLedger, ExpectedAction, ExpectedInput,
