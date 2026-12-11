@@ -290,6 +290,52 @@ fn literal_role_member_and_everyone_overwrite_sets_are_idempotent_and_order_inde
     assert_eq!(mapped.counts.operations, 0);
 }
 
+#[test]
+fn a_recreated_private_category_is_never_public_at_creation() {
+    let mut source = snapshot();
+    let mut private = category("cat1", "Staff", 2);
+    private["permission_overwrites"] =
+        json!([{"id": "1545644954272137297", "type": 0, "allow": "0", "deny": "1024"}]);
+    source["channels"].as_array_mut().unwrap().push(private);
+    let plan = plan_restore(&source, &snapshot()).unwrap();
+    let create = plan
+        .operations
+        .iter()
+        .find(|op| op.method == "POST" && op.body["name"] == "Staff")
+        .expect("missing category is created");
+    assert_eq!(
+        create.body["permission_overwrites"],
+        json!([{"id": "1545644954272137297", "type": 0, "allow": "0", "deny": "1024"}])
+    );
+}
+
+#[test]
+fn renamed_and_swapped_emojis_patch_their_surviving_ids() {
+    let emoji =
+        |id: &str, name: &str| json!({"id": id, "name": name, "managed": false, "roles": []});
+    let mut source = snapshot();
+    source["emojis"] = json!([
+        emoji("e1", "smile"),
+        emoji("e2", "wave"),
+        emoji("e3", "frown")
+    ]);
+    let mut live = snapshot();
+    live["emojis"] = json!([
+        emoji("e1", "wave"),
+        emoji("e2", "smile"),
+        emoji("e3", "grin")
+    ]);
+    let plan = plan_restore(&source, &live).unwrap();
+    assert_eq!(
+        paths(&plan),
+        [
+            "/guilds/1545644954272137297/emojis/e1",
+            "/guilds/1545644954272137297/emojis/e2",
+            "/guilds/1545644954272137297/emojis/e3"
+        ]
+    );
+}
+
 #[tokio::test]
 async fn existing_and_new_role_positions_at_or_above_bot_are_refused() {
     for (new_role, position) in [(false, 10), (false, 11), (true, 10), (true, 11)] {
