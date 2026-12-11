@@ -85,23 +85,17 @@ from script_intake import (
     unique_object as _unique_json_object,
 )
 
-# Pinned identity guards. Sources: crates/core/src/backup/guild_config.rs
-# (TWO staging guild id, staging bot application id) and
-# crates/cutover/src/lib.rs (live guild id). No snowflake may be added here
-# without updating those authorities first.
 STAGING_GUILD_ID = "1545644954272137297"
 LIVE_GUILD_ID = "326474832151838730"
 STAGING_APPLICATION_ID = "1469137636663758888"
 
 API = "https://discord.com/api/v10"
 CONTROL_COMMAND = "rank"
-# Freeze-receipt publish order for the pending voice registration.
 VOICE_COMMANDS = (
     "create", "setup", "ping", "invite", "textchannels", "access",
     "reclaim", "transfer", "logging", "export", "import", "position",
     "group", "inheritpermissions", "defaultlimit", "alwaysprivate", "kick",
 )
-# Newer room controls present in the current source; reported separately.
 EXTENDED_COMMANDS = ("name", "private", "public", "limit", "unlimit")
 
 BODY_CAP = 64 << 10
@@ -111,18 +105,12 @@ WORKER_USER_AGENT = "two-bot-next-staging-rollout/1.0"
 STAGING_HOST = re.compile(r"two-bot-next-staging\.[a-z0-9-]+\.workers\.dev")
 MOCK_TRANSPORT = "mock-local-fixtures"
 
-# Per-surface allowlist for the Worker seam: required process/gateway plus
-# legitimate optional database/token_invalid from the container's full
-# breakdown. Anything else is refused with fixed vocabulary naming no
-# component data.
 WORKER_REQUIRED_COMPONENTS = ("process", "gateway")
 WORKER_ALLOWED_COMPONENTS = frozenset({"process", "gateway", "database", "token_invalid"})
 
-# Pending-registration marker carried on SKIP verdicts (fixed vocabulary).
 AWAITING_REGISTRATION = "awaiting voice command registration"
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -145,7 +133,7 @@ def _reject_duplicate_keys(pairs):
 @dataclass(frozen=True)
 class Result:
     name: str
-    verdict: str  # "pass", "skip" or "fail"
+    verdict: str
     reason: str
     command_id: str | None = None
     version: str | None = None
@@ -259,9 +247,6 @@ def check_identity(fetch_fn):
     return me["id"]
 
 
-# Fixed vocabulary for the one registry outcome that is a SKIP for voice
-# surfaces: the list entry is absent (registration pending). Every other
-# FAIL (no id, disagreeing resource, wrong guild scope) is a real defect.
 NOT_REGISTERED = "not registered in the staging guild"
 
 # Discord snowflakes are unsigned 64-bit ids sent as decimal strings.
@@ -324,7 +309,6 @@ def read_command(fetch_fn, app_id, guild_id, name, command_id):
         return (Result(name, "fail", "command resource " + fault,
                        command_id=command_id),
                 None)
-    # The detail version is admitted on its own; drift from the list is allowed.
     version = detail["version"]
     return (Result(name, "pass",
                    f"registered in the staging guild (version {version})",
@@ -458,10 +442,7 @@ def lifecycle_probes(details_by_name, present_names):
     def registered(name):
         return name in present_names
 
-    # A present-but-unreadable command (registry FAIL above) fails its
-    # lifecycle probes too: scaffolding is not ready until the registry is.
     unreadable = "is registered but its resource did not read clean; see the registry phase"
-    # 1. creator-channel create: needs /create with its required name option.
     if not registered("create"):
         probes.append(Result("creator-create", "skip",
                              f"/create {AWAITING_REGISTRATION}; full smoke reruns on arrival"))
@@ -476,8 +457,6 @@ def lifecycle_probes(details_by_name, present_names):
             probes.append(Result("creator-create", "fail",
                                  "/create registered without its required name option"))
 
-    # 2. join/move: gateway voice-state, needs a second human account; the
-    # harness attests scaffolding readiness once /create exists.
     if not registered("create"):
         probes.append(Result("join-move", "skip",
                              f"/create {AWAITING_REGISTRATION}; join/move needs a second human account"))
@@ -487,10 +466,6 @@ def lifecycle_probes(details_by_name, present_names):
         probes.append(Result("join-move", "pass",
                              "scaffolding ready (/create present); live join/move needs a second human account"))
 
-    # 3. kick vote-ballot: needs /kick in either known shape. Moderation's
-    # /kick (required `target`) wins the first-wins merge, so the registered
-    # command is moderation's whenever moderation publishes; the voice ballot
-    # then runs only after an eligible moderation refusal (router-first).
     if not registered("kick"):
         probes.append(Result("kick-ballot", "skip",
                              f"/kick {AWAITING_REGISTRATION}; ballot scaffolding reruns on arrival"))
@@ -509,7 +484,6 @@ def lifecycle_probes(details_by_name, present_names):
             probes.append(Result("kick-ballot", "fail",
                                  "/kick registered with neither the voice nor the moderation shape"))
 
-    # 4. room cleanup: empty-room reconcile once rooms exist; needs /create.
     if not registered("create"):
         probes.append(Result("room-cleanup", "skip",
                              f"/create {AWAITING_REGISTRATION}; empty-room reconcile reruns on arrival"))
@@ -586,8 +560,6 @@ def run(guild_id, token, fetch_fn, worker_url=None, worker_fetch=None):
                     "worker": worker_info}, worker_results
     else:
         worker_results = [Result("worker", "skip", "no staging Worker URL given; registry-only run")]
-    # The mock transport carries no credential; every live path requires one,
-    # even when tests inject a fake fetch (mirrors the automation read smoke).
     if token != "mock":
         try:
             require_token(token)
@@ -599,8 +571,6 @@ def run(guild_id, token, fetch_fn, worker_url=None, worker_fetch=None):
         entries = get_json(fetch, f"{API}/applications/{app_id}/guilds/{guild}/commands")
         if not isinstance(entries, list):
             raise SmokeError("command list answered 200 without a list")
-        # Admit every target before the first resource read: one malformed or
-        # ambiguous entry means the list itself is not trusted for any URL.
         targets = (CONTROL_COMMAND, *VOICE_COMMANDS, *EXTENDED_COMMANDS)
         admitted = [admit_entry(guild, entries, name) for name in targets]
         trusted = all(command_id is not None or reason == NOT_REGISTERED
@@ -620,8 +590,6 @@ def run(guild_id, token, fetch_fn, worker_url=None, worker_fetch=None):
                 result, detail = read_command(fetch, app_id, guild, name, command_id)
             if result.reason != NOT_REGISTERED:
                 present_names.add(name)
-            # Voice surfaces are pending registration: only the absent entry
-            # is a SKIP. A present-but-wrong registration stays a FAIL.
             if (result.verdict == "fail" and name != CONTROL_COMMAND
                     and result.reason == NOT_REGISTERED):
                 result = Result(name, "skip", f"{result.reason} ({AWAITING_REGISTRATION})")
@@ -705,7 +673,6 @@ def evaluate_naming_observations(occupied, empty, readbacks):
 
 
 def run_naming_observations(source, evidence):
-    # Keep the original observations when the requested receipt path aliases them.
     try:
         same_path = os.path.realpath(source) == os.path.realpath(evidence)
         if not same_path:
@@ -779,8 +746,6 @@ def main(argv=None, fetch_fn=None, worker_fetch=None):
         return run_naming_observations(args.naming_observations, args.evidence)
     token = os.environ.get("DISCORD_STAGING_BOT_TOKEN", "")
     if args.mock:
-        # Mock mode is fully offline: --staging-url is ignored so the
-        # evidence label never covers live Worker GETs.
         fetch = fetch_fn if fetch_fn is not None else fixture_fetch()
         origin, results = run(args.guild_id or STAGING_GUILD_ID, "mock", fetch,
                               None, None)
@@ -799,7 +764,6 @@ def main(argv=None, fetch_fn=None, worker_fetch=None):
     failed = sum(r.verdict == "fail" for r in results)
     print(f"staging voice smoke: {passed} pass, {skipped} skip, {failed} fail ({transport})")
     if origin is None:
-        # Fence, credential or endpoint refusal: nothing to attest.
         fence = any(r.name in ("guild-fence", "worker-origin") for r in results)
         return 2 if fence else 1
     worker_url = None if args.mock else (args.staging_url or None)

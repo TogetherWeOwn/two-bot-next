@@ -52,7 +52,6 @@ def json_body(value, status=200):
 
 class SmokeRunTests(unittest.TestCase):
     def setUp(self):
-        # Any real HTTP is a test failure: the run only gets fake fetches here.
         for opener in (smoke.health_probe.urllib.request.OpenerDirector,):
             guard = mock.patch.object(opener, "open",
                                       side_effect=AssertionError("network access in a unit test"))
@@ -113,8 +112,6 @@ class SmokeRunTests(unittest.TestCase):
     def rows(self, record):
         return {row["name"]: row for row in record["commands"]}
 
-    # -- fences: nothing is sent --------------------------------------------
-
     def assert_no_request(self):
         self.assertEqual(self.health_requested, [])
         self.assertEqual(self.discord_requested, [])
@@ -146,8 +143,6 @@ class SmokeRunTests(unittest.TestCase):
                                       discord_fetch=self.discord_fetch())
                 self.assertEqual(code, 2)
                 self.assert_no_request()
-
-    # -- healthy staging -----------------------------------------------------
 
     def test_malformed_remote_pair_cannot_supply_record_identity(self):
         for revision, build_id in ((SHA, "9" * 5000 + "-1"),
@@ -181,8 +176,6 @@ class SmokeRunTests(unittest.TestCase):
         self.assertNotIn(TOKEN, out)
         self.assertNotIn(TOKEN, json.dumps(record))
 
-    # -- failures are loud ---------------------------------------------------
-
     def test_parked_container_is_a_failure_not_a_pass(self):
         parked = dict(READY, components=[["process", "ready"], ["gateway", "down"],
                                          ["database", "ready"], ["token_invalid", "ready"]])
@@ -192,8 +185,6 @@ class SmokeRunTests(unittest.TestCase):
         self.assertEqual(self.rows(self.written())["GET /readyz"]["result"], "fail")
 
     def test_mismatched_revision_never_borrows_the_serving_builds_run_id(self):
-        # The readyz build id is the run that deployed the serving revision.
-        # Pairing it with a different expected revision would misattribute the run.
         code, out = self.drive(extra=("--expected-sha", OTHER_SHA))
         self.assertEqual(code, 1)
         self.assertFalse(self.record.exists())
@@ -224,8 +215,6 @@ class SmokeRunTests(unittest.TestCase):
         self.assertEqual(row["failure_signature"], smoke.SIGNATURE_DISCORD)
         self.assertEqual(self.discord_requested, [f"{API}/users/@me"])
 
-    # -- record boundaries ---------------------------------------------------
-
     def test_token_never_reaches_output_or_record(self):
         discord = self.discord_fetch(identity=(401, TOKEN.encode()))
         for case in (self.discord_fetch(), discord):
@@ -255,8 +244,6 @@ class SmokeRunTests(unittest.TestCase):
                 ]), smoke.Run(), smoke.utc(), smoke.utc())
                 errors = smoke.validate_record(record)
                 self.assertFalse(sentinel in "\n".join(errors), "returned errors leaked sentinel")
-
-    # -- drift guards --------------------------------------------------------
 
 if __name__ == "__main__":
     unittest.main()

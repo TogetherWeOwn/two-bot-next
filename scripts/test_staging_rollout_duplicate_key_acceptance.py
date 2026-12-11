@@ -49,7 +49,6 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
     def assert_refused(self, body_bytes):
         self.assertIn(SENTINEL, body_bytes.decode("utf-8", "replace"),
                       "each duplicate fixture must carry the sentinel for the no-echo pin")
-        # Sanity: bare loads succeeds, proving the only defect is the duplicate.
         parsed = json.loads(body_bytes)
         self.assertIsInstance(parsed, dict)
         with self.assertRaises(GateError) as caught:
@@ -73,8 +72,6 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
             self.assertNotIn(SENTINEL, blob)
         finally:
             patcher.stop()
-
-    # -- controls: valid bodies keep byte-identical proofs -------------------
 
     def test_decode_valid_envelope_is_byte_identical(self):
         body = b'{"success": true, "result": [{"id": "x"}]}'
@@ -119,14 +116,11 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
         finally:
             patcher.stop()
 
-    # -- direct decode: top-level duplicates ---------------------------------
-
     def test_decode_top_level_conflicting_both_orders_refused(self):
         for first, second in (("1", "2"), ("2", "1")):
             with self.subTest(first=first, second=second):
                 body = ('{"a": %s, "a": %s, "probe": "%s"}' % (
                     first, second, SENTINEL)).encode()
-                # Bare loads grades the survivor.
                 self.assertEqual(json.loads(body)["a"], int(second))
                 self.assert_refused(body)
 
@@ -143,8 +137,6 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
                 body = body.encode()
                 self.assertEqual(json.loads(body)["success"], second == "true")
                 self.assert_refused(body)
-
-    # -- direct decode: nested duplicates ------------------------------------
 
     def test_decode_nested_conflicting_refused(self):
         body = ('{"success": true, "result": {"name": "a", "name": "b"}, '
@@ -167,8 +159,6 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
         self.assertEqual(survivor, NAMESPACE)
         self.assert_refused(body)
 
-    # -- identity proof: duplicate name/id/namespace refuse ------------------
-
     def test_application_duplicate_name_refused(self):
         cases = [
             (SENTINEL, APPLICATION, "survivor valid, current code proves identity"),
@@ -182,11 +172,9 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
                        '"comment": "%s"}') % (
                            APPLICATION_ID, first, second, NAMESPACE, SENTINEL)
                 body = ('{"success": true, "result": [%s]}' % app).encode()
-                # Bare-loads sanity documents the last-wins grading.
                 survivor = json.loads(body)["result"][0]["name"]
                 self.assertEqual(survivor, second)
                 self.assert_api_refused(body)
-                # And the application seam never proves from the refused body.
                 client, patcher = api_client_with(body)
                 try:
                     with self.assertRaises(GateError) as caught:
@@ -224,8 +212,6 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
                 self.assertEqual(survivor, second)
                 self.assert_api_refused(body)
 
-    # -- rollout reads: duplicate row keys refuse ----------------------------
-
     def test_rollouts_duplicate_row_id_refused(self):
         row_id = "rollout-dup-1"
         for first, second in ((SENTINEL, row_id), (row_id, SENTINEL),
@@ -247,14 +233,11 @@ class RolloutDuplicateKeyAcceptanceTests(unittest.TestCase):
             with self.subTest(raw=raw[:48]):
                 self.assert_api_refused(raw.encode())
 
-    # -- end-to-end: refused bodies prove nothing ----------------------------
-
     def test_refused_envelope_grades_no_identity_proof(self):
         app = ('{"id": "%s", "name": "%s", "name": "%s", '
                '"durable_objects": {"namespace_id": "%s"}}') % (
                    APPLICATION_ID, SENTINEL, APPLICATION, NAMESPACE)
         body = ('{"success": true, "result": [%s]}' % app).encode()
-        # Last-wins today: the valid survivor proves identity.
         bare = json.loads(body)["result"][0]
         self.assertEqual(bare["name"], APPLICATION)
         client, patcher = api_client_with(body)

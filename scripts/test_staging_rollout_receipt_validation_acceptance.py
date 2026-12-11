@@ -43,13 +43,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling module under test (no linter runs on scripts/).
 import staging_rollout as rollout
 import worker_container_rollback as rollback
 
-# Fixed refusal vocabulary for a malformed local baseline receipt. The builder
-# adds this token; today no baseline shape check exists.
 BASELINE_CODE = "invalid_baseline_receipt"
 
 STARTED = 1_800_000_000.0
@@ -153,11 +149,6 @@ class OfflineTestCase(unittest.TestCase):
 
 class StringRolloutIdsTests(OfflineTestCase):
     def test_string_rollout_ids_refuses_instead_of_substring_match(self):
-        # A hand-edited receipt with a string `rollout_ids` flips
-        # `identifier(...) in baseline["rollout_ids"]` from list- to
-        # substring-membership. "rollout" is a substring of the stored
-        # string, so today the new row is silently skipped as "already
-        # seen" and select_rollout returns None.
         baseline = valid_baseline()
         baseline["rollout_ids"] = OLD_ROLLOUT
         row = new_row("rollout")
@@ -296,9 +287,6 @@ class ReceiptModeBaselineTests(OfflineTestCase):
                 self.assertFalse(Path(self.args.evidence).exists())
 
     def test_receipt_mode_malformed_json_stays_invalid_json(self):
-        # Control within the RED class: undecodable receipts keep their
-        # existing code; the new baseline code is for decodable-but-wrong
-        # shapes only.
         Path(self.args.receipt).write_text("{not json")
         with self.assertRaises(rollout.GateError) as caught:
             rollout.receipt(self.args)
@@ -342,9 +330,6 @@ class ValidBaselineControls(OfflineTestCase):
         )
 
     def test_provenance_receipt_still_validates_every_member(self):
-        # Contrast control: the rollback receipt this work mirrors already
-        # refuses each mistyped member with fixed vocabulary. The staging
-        # baseline must match that posture.
         good = {
             "worker": "two-bot-next-staging",
             "application": "two-bot-next-twobotcontainer-staging",
@@ -369,9 +354,6 @@ class ValidBaselineControls(OfflineTestCase):
                 self.assertEqual(str(caught.exception), code)
 
 
-# Removing deploy-ID validation, accepting non-string/malformed deploy IDs,
-# checking only populated rollout lists, or checking after Docker/API access
-# must fail these tests. Expected values are independent literal fixtures.
 MISTYPED_DEPLOY_IDS = (
     None, True, False, 20261021, 1.5,
     ["2026.10.21.1+aaaaaaa"], {"id": "2026.10.21.1+aaaaaaa"},

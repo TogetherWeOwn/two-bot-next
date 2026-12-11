@@ -54,14 +54,11 @@ import staging_health_contract_probe as health_probe  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[1]
 PUBLISH_SET = ROOT / "crates/core/tests/fixtures/staging_published_commands.json"
-# The `Always` rows of crates/core/src/e2e_matrix.rs: published with no
-# staging env gate, so a missing one is a failure, not an unset flag.
 CORE_SURFACES = ("rank", "leaderboard", "help", "privacy", "reopen", "welcome-preview", "game-mix")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 BUILD_ID_RE = re.compile(r"([0-9]+)-[0-9]+")
 RUN_ID_RE = re.compile(r"[0-9]+")
 
-# Opaque failure-signature IDs (docs/staging-slash-smoke.md "Failure signatures").
 SIGNATURE_HEALTH = "SMOKE-HEALTH-FAIL"
 SIGNATURE_READYZ = "SMOKE-READYZ-NOT-READY"
 SIGNATURE_CHECKPOINT_READ = "SMOKE-READYZ-CHECKPOINT-READ-FAILED"
@@ -78,7 +75,7 @@ class Refused(Exception):
 @dataclass
 class Row:
     name: str
-    result: str  # pass | fail | skipped
+    result: str
     expected: str
     actual: str
     started: str
@@ -113,8 +110,6 @@ def utc(timestamp=None):
 
 def fences(args, token):
     """Every refusal, evaluated before the first request. Returns the origin."""
-    # The guild fence runs first: the live guild must refuse even when other
-    # configuration is also missing, and without any request.
     try:
         discord_read.guild_fence(args.guild_id)
         discord_read.require_token(token)
@@ -256,8 +251,6 @@ def build_record(args, run, started, ended):
         return None
     deploy_run = args.deploy_run_id
     if not deploy_run and revision == run.build_revision:
-        # The build id names the run that deployed the serving build, so it
-        # only answers for the recorded revision when that is the serving one.
         match = BUILD_ID_RE.fullmatch(run.build_id or "")
         deploy_run = match.group(1) if match else None
     if deploy_run is None:

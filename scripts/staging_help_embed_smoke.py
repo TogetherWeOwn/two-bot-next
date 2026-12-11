@@ -72,19 +72,11 @@ TEXT_CHANNEL_TYPES = (0, 5)
 TEXT_ONLY_FOOTER_KEYS = ("rsvp_ok", "rsvp_error", "voice_ok", "voice_warn", "voice_error")
 EMBED_KEYS = ("help", "help_topic", "help_warn", "help_error",
               "announcement", "echo", *TEXT_ONLY_FOOTER_KEYS)
-# The product applications a test-bot token must never turn out to be:
-# staging product bot (the shared fence value), live bot and the superseded
-# staging bot (public ids from two_bot_core::backup::guild_config).
 PRODUCT_APPLICATION_IDS = (
     fenced.STAGING_APPLICATION_ID,
     "1539711683898118154",
     "1537629682449649724",
 )
-# Reconciliation pages newest-first through the range newer than the
-# pre-post anchor. Reaching the anchor — or a short page at the start of
-# the channel — proves the whole range was inspected; a full page proves
-# nothing, so traversal continues with a `before` cursor and gives up
-# (no-retry exit 3) past this many pages.
 RECONCILE_PAGE_SIZE = 10
 RECONCILE_MAX_PAGES = 10
 
@@ -106,7 +98,7 @@ class UncertainOutcome(SmokeFail):
 @dataclass
 class Row:
     name: str
-    result: str  # pass | fail
+    result: str
     actual: str
     message_id: str | None = None
     duration_ms: int = 0
@@ -266,7 +258,6 @@ def call_json(transport, method, path, payload=None, expect=(200,)):
         raise fail(f"discord answered {status}, expected {'/'.join(map(str, expect))}")
     if not body:
         return None
-    # An unreadable POST answer hides whether the message committed.
     fail = UncertainOutcome if method == "POST" else SmokeFail
     if len(body) > BODY_CAP:
         raise fail("discord answered over the body cap")
@@ -451,9 +442,6 @@ def smoke_one(transport, row_name, embed, expected, application_id, channel_id):
     except UncertainOutcome as error:
         failure = str(error)
         if message_id is None:
-            # The post may have committed unseen. Reconcile against the
-            # anchor before this row may fail retryably; if removal cannot
-            # be established, this is the no-retry cleanup class (exit 3).
             try:
                 removed = reconcile_uncertain_post(
                     transport, channel_id, application_id, anchor_id)

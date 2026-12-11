@@ -66,8 +66,6 @@ ENVIRONMENT = {
     "CLOUDFLARE_API_TOKEN": SENTINEL,
 }
 
-# Deliberately different paths in the default, staging and production containers.
-# The file need not exist at the resolved image/main paths: prepare only rewrites them.
 CONFIG = '''name = "two-bot-next"
 main = "src/index.ts"
 [[containers]]
@@ -254,7 +252,6 @@ def verify_client():
 
 class OfflineTestCase(unittest.TestCase):
     def setUp(self):
-        # Fail loudly if a new test accidentally tries real HTTP or Docker.
         opener = Mock()
         opener.open.side_effect = AssertionError("live HTTP forbidden in offline tests")
         self.enterContext(patch.object(rollout, "no_redirect_opener", return_value=opener))
@@ -317,7 +314,6 @@ class DeployReceiptTests(OfflineTestCase):
                                  rollout.deploy_version, records, STARTED)
 
     def test_wrangler_action_version_probe_is_accepted_beside_the_deploy_session(self):
-        # wrangler-action runs `wrangler --version` first; Wrangler records that too.
         for flag in ("--version", "-v"):
             with self.subTest(flag=flag):
                 probe = {"type": "wrangler-session", "version": 1,
@@ -363,8 +359,6 @@ class DeployReceiptTests(OfflineTestCase):
             self.assertNotIn(private, caught.exception.detail)
 
     def test_diagnostic_names_session_class_counts(self):
-        # An unrecognized session (e.g. another Wrangler command at the pinned
-        # version) must show up as `other` so the failing sub-check is named.
         records = real_shape_receipts()
         records[1]["command_line_args"] = ["secret", "put", "X"]
         with self.assertRaises(rollout.GateError) as caught:
@@ -493,7 +487,6 @@ class RolloutSelectionTests(OfflineTestCase):
         row = completed_row()
         row["id"] = OLD_ROLLOUT
         self.assertIsNone(rollout.select_rollout([row], baseline(), IMAGE))
-        # Baseline rows need not have current timestamps or target shape.
         self.assertIsNone(rollout.select_rollout([{"id": OLD_ROLLOUT}], baseline(), IMAGE))
 
     def test_exact_new_row_selected_alongside_baseline(self):
@@ -834,9 +827,6 @@ class ClientSanitizationTests(OfflineTestCase):
         self.assertEqual([call.args[0] for call in sleep.call_args_list], [0.25, 0.5])
 
     def test_authenticated_api_backoff_is_clamped_to_the_deadline(self):
-        # Near the deadline the retry sleep must be clamped to the remaining
-        # budget, so the next attempt observes the expired deadline and the
-        # gate reports rollout_timeout, never an unclamped sleep past it.
         now = [100.0]
         sleeps = []
 
@@ -958,9 +948,6 @@ class DeploymentWiringTests(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "Node runtime not installed")
     def test_takeover_pin_env_reaches_control_client_cli(self):
-        # CLI-level: the script runs with the pin env set and the mapping at
-        # ownership-control.mjs:163 passes it through. Preflight needs a valid
-        # URL/token but no network, so it proves the env is accepted end to end.
         import json
         import subprocess
         root = Path(__file__).resolve().parent.parent
@@ -1018,7 +1005,6 @@ class OrchestrationTests(OfflineTestCase):
 
     def write_deploy_output(self, records=None):
         records = receipts() if records is None else records
-        # Verify's NDJSON reader must tolerate blank lines, not stale extra sessions.
         Path(self.args.output).write_text("\n" + "\n\n".join(json.dumps(row) for row in records) + "\n")
 
     def assert_no_secret_saved_or_printed(self):
@@ -1153,7 +1139,6 @@ class OrchestrationTests(OfflineTestCase):
             generated["env"]["staging"]["vars"],
             {"TWO_DEPLOY_ENV": "staging", rollout.GATEWAY_FAIL_INJECTION_VAR: "1", rollout.CONTAINER_RELEASE_VAR: REVISION},
         )
-        # Production, top level and the checked-in source stay untouched.
         self.assertEqual(generated["env"]["production"]["vars"], {"PRESERVED": "production-fixture"})
         self.assertNotIn("vars", {k: v for k, v in generated.items() if k == "vars"})
         self.assertEqual(self.config.read_text(), config)
@@ -1170,18 +1155,14 @@ class OrchestrationTests(OfflineTestCase):
                 config["env"]["production"]["vars"] = production_vars
             return config
 
-        # Disabled is a strict no-op on a clean config.
         clean = cfg(staging_vars={"TWO_DEPLOY_ENV": "staging"})
         rollout.apply_gateway_fail_injection(clean, False)
         self.assertEqual(clean["env"]["staging"]["vars"], {"TWO_DEPLOY_ENV": "staging"})
-        # Enabled without the exact staging marker refuses (production shape).
         for staging_vars in (None, {}, {"TWO_DEPLOY_ENV": "production"}, {"TWO_DEPLOY_ENV": "staging "}):
             with self.subTest(staging_vars=staging_vars):
                 with self.assertRaises(rollout.GateError) as caught:
                     rollout.apply_gateway_fail_injection(cfg(staging_vars=staging_vars), True)
                 self.assertEqual(str(caught.exception), "gateway_fail_injection_fence_missing")
-        # A source config already carrying the switch refuses even disabled,
-        # wherever it hides; the marker outside staging refuses too.
         for kwargs, code in [
             ({"staging_vars": {rollout.GATEWAY_FAIL_INJECTION_VAR: "1"}},
              "gateway_fail_injection_in_source_config"),
@@ -1208,11 +1189,9 @@ class OrchestrationTests(OfflineTestCase):
                 config["env"]["production"]["vars"] = production_vars
             return config
 
-        # Disabled is a strict no-op on a clean config.
         clean = cfg(staging_vars={"TWO_DEPLOY_ENV": "staging"})
         rollout.apply_remediation_fault_injection(clean, False, False)
         self.assertEqual(clean["env"]["staging"]["vars"], {"TWO_DEPLOY_ENV": "staging"})
-        # Each drill arms independently on the generated staging vars only.
         voice = cfg(staging_vars={"TWO_DEPLOY_ENV": "staging"})
         rollout.apply_remediation_fault_injection(voice, True, False)
         self.assertEqual(voice["env"]["staging"]["vars"],
@@ -1223,14 +1202,11 @@ class OrchestrationTests(OfflineTestCase):
                          {"TWO_DEPLOY_ENV": "staging",
                           rollout.VOICE_STALL_FAULT_VAR: "1",
                           rollout.UNPAIRED_FAULT_VAR: "1"})
-        # Enabled without the exact staging marker refuses.
         for staging_vars in (None, {}, {"TWO_DEPLOY_ENV": "production"}):
             with self.subTest(staging_vars=staging_vars):
                 with self.assertRaises(rollout.GateError) as caught:
                     rollout.apply_remediation_fault_injection(cfg(staging_vars=staging_vars), True, False)
                 self.assertEqual(str(caught.exception), "remediation_fault_fence_missing")
-        # A source config already carrying either switch refuses even
-        # disabled, wherever it hides.
         for kwargs in [
             {"staging_vars": {rollout.VOICE_STALL_FAULT_VAR: "1"}},
             {"production_vars": {rollout.UNPAIRED_FAULT_VAR: "1"}},
@@ -1242,7 +1218,6 @@ class OrchestrationTests(OfflineTestCase):
                 self.assertEqual(str(caught.exception), "remediation_fault_in_source_config")
 
     def test_main_prepare_uses_default_fixture_config_and_generated_paths(self):
-        # argparse's first/default config and output paths, not the repository's config.
         default_config = self.root / "wrangler.toml"
         default_config.write_text(CONFIG)
         client = FakeClient({APP_PATH: [[app(OLD_IMAGE)]], ROWS_PATH: [[old_row()]]})
@@ -1295,7 +1270,6 @@ class OrchestrationTests(OfflineTestCase):
         self.assertEqual(json.loads(Path(self.args.receipt).read_text()), baseline())
 
     def test_prepare_rejects_serving_sha_mismatch_before_provider_reads(self):
-        # The deploy ID matches the workflow SHA, so falling back would accept it.
         for source in ("f" * 40, ""):
             with self.subTest(source=source), patch.dict(os.environ, {"STAGING_SOURCE_SHA": source}):
                 client = FakeClient({APP_PATH: [[app(OLD_IMAGE)]], ROWS_PATH: [[old_row()]]})
@@ -1309,8 +1283,6 @@ class OrchestrationTests(OfflineTestCase):
             self.assert_gate("invalid_build_identity", self.prepare_baseline)
         for deploy_id in ("bad-id", "2026.10.21.1+fffffff", ""):
             with self.subTest(deploy_id=deploy_id):
-                # A malformed ID, an ID naming another commit, and a missing
-                # ID all refuse before anything is snapshotted or rendered.
                 with patch.dict(os.environ, {"DEPLOY_ID": deploy_id}):
                     self.assert_gate("invalid_build_identity", self.prepare_baseline)
         for config, code in [(CONFIG.replace('name = "two-bot-next"', 'name = "other"'),
@@ -1366,8 +1338,6 @@ class OrchestrationTests(OfflineTestCase):
         done["health"]["instances"].update(active=0)
         client.api_routes[DETAIL_PATH] = [pending, done]
         client.api_routes[APP_PATH] = [[app(OLD_IMAGE)]]
-        # The grant saw a stopped singleton. A pending-rollout alarm can still
-        # start the prior build before any acceptance probe runs.
         status, headers, body = ready_response()
         old = {**json.loads(body), "build_revision": "f" * 40}
         alarm_start = self.clock.sleep
@@ -1421,7 +1391,6 @@ class OrchestrationTests(OfflineTestCase):
                 counts.update(active=0, healthy=0)
                 if counter != "zero":
                     counts[counter] = 1
-                # First opening read, first final recheck, then a healthy retry.
                 client.api_routes[DETAIL_PATH] = [completed_row(), transient, completed_row(), completed_row()]
                 client.deadline = self.clock.now + 20
 
@@ -1824,14 +1793,11 @@ class OrchestrationTests(OfflineTestCase):
         self.assert_no_secret_saved_or_printed()
 
     def fresh_baseline(self):
-        # `prepare` refuses a stale deploy output, so loops reset the fixtures.
         Path(self.args.output).unlink(missing_ok=True)
         self.prepare_baseline()
         self.write_deploy_output()
 
     def test_final_reread_accepts_counters_that_wobble_between_completed_shapes(self):
-        # A pre-stop convergence sample cannot make a post-stop lagging row
-        # pass on its own. Both directions still accept two exact lag passes.
         for first, final in [(lag_row(), completed_row()), (completed_row(), lag_row())]:
             with self.subTest(first=first["health"]):
                 self.fresh_baseline()
@@ -1898,7 +1864,6 @@ class OrchestrationTests(OfflineTestCase):
         self.prepare_baseline()
         self.write_deploy_output()
         client = verify_client()
-        # An otherwise exact, completed image from a baseline ID must never pass.
         old = completed_row()
         old["id"] = OLD_ROLLOUT
         client.api_routes[ROWS_PATH] = [[old]]
@@ -1921,7 +1886,6 @@ class OrchestrationTests(OfflineTestCase):
         churned["deployments"][0]["versions"] = [{"version_id": OLD_VERSION, "percentage": 100}]
         client.api_routes[DEPLOYMENTS_PATH] = [deployment(), churned]
         self.assert_gate("worker_version_not_active", rollout.verify, self.args, client)
-        # Failed on the second poll, long before the faked 110s deadline.
         self.assertEqual(self.clock.sleeps, [5])
         self.assert_no_evidence()
         self.assert_no_secret_saved_or_printed()
@@ -2129,8 +2093,6 @@ class OrchestrationTests(OfflineTestCase):
                 self.assert_no_evidence()
 
     def test_readiness_token_still_recognises_defensive_epoch_conflict(self):
-        # Parser-level only: the live client drops 409 bodies (pinned above),
-        # so this token never prints end to end; it stays recognised here.
         self.assertEqual(
             rollout.readiness_token(
                 {"error": "ownership_fenced", "reason": "epoch_conflict"}),
@@ -2468,7 +2430,7 @@ class OrchestrationTests(OfflineTestCase):
                                   "application_identity_drift")]:
             with self.subTest(key=key):
                 client = verify_client()
-                client.deadline = 400  # long enough to exhaust the stale-image tolerance
+                client.deadline = 400
                 changed = app()
                 changed[key] = value
                 client.api_routes[APP_PATH] = [[changed]]
@@ -2487,7 +2449,6 @@ class OrchestrationTests(OfflineTestCase):
         evidence = json.loads(Path(self.args.evidence).read_text())
         self.assertEqual(evidence["image"], IMAGE)
         self.assertNotIn("active_lag", evidence)
-        # The exact healthy runtime is authoritative even while the listing lags.
         self.assertEqual(self.clock.sleeps, [])
         self.assertTrue(evidence["application_listing_lag"])
         self.assert_no_secret_saved_or_printed()
@@ -2523,8 +2484,6 @@ class OrchestrationTests(OfflineTestCase):
         self.assert_no_secret_saved_or_printed()
 
     def test_listing_lag_beyond_the_former_twelve_poll_cap_still_passes(self):
-        # Observed in CI: the listing trails a deploy by more than 12 polls while
-        # the container already serves the exact build (TOG-15905).
         self.assertGreater(rollout.APPLICATION_IMAGE_STALE_POLLS, 12)
         self.prepare_baseline()
         self.write_deploy_output()
@@ -2574,7 +2533,7 @@ class OrchestrationTests(OfflineTestCase):
         stale = app()
         stale["configuration"] = {"image": OLD_IMAGE}
         client.api_routes[APP_PATH] = [[stale]]
-        client.deadline = 100 + 5 * 3  # the deadline ends it before the tolerance runs out
+        client.deadline = 100 + 5 * 3
         error = self.drift_error(client)
         self.assertEqual(error.detail, "listing_image=baseline later_rollouts=0")
         self.assertIn("application_image=stale", client.observation)
@@ -2582,9 +2541,6 @@ class OrchestrationTests(OfflineTestCase):
         self.assert_no_evidence()
 
     def test_real_deadline_ends_a_persistent_stale_listing_as_drift_with_its_diagnostic(self):
-        # Reviewer probe: each poll costs ~11s (5s sleep + control-plane reads), so
-        # 24 stale polls (~264s) outlast what is left of the real 300s deadline once
-        # the rollout completes; the diagnostic must still be printed.
         clock = self.clock
 
         class Slow(FakeClient):
@@ -2604,7 +2560,7 @@ class OrchestrationTests(OfflineTestCase):
         pending["status"] = "progressing"
         pending["health"] = {"instances": {"active": 0, "healthy": 0, "failed": 0, "starting": 1,
                                            "scheduling": 0}}
-        client.api_routes[DETAIL_PATH] = [pending] * 4 + [completed_row()]  # completes ~45s in
+        client.api_routes[DETAIL_PATH] = [pending] * 4 + [completed_row()]
         stale = app()
         stale["configuration"] = {"image": OLD_IMAGE}
         client.api_routes[APP_PATH] = [[stale]]
@@ -2612,7 +2568,7 @@ class OrchestrationTests(OfflineTestCase):
         self.assertEqual(error.detail, "listing_image=baseline later_rollouts=0")
         self.assertIn("application_image=stale polls=", client.observation)
         stale_polls = int(re.search(r"application_image=stale polls=(\d+)", client.observation).group(1))
-        self.assertLess(stale_polls, rollout.APPLICATION_IMAGE_STALE_POLLS)  # the deadline, not the cap
+        self.assertLess(stale_polls, rollout.APPLICATION_IMAGE_STALE_POLLS)
         self.assertLessEqual(clock.now, 100 + 300 + rollout.IMAGE_DRIFT_DIAGNOSTIC_SECONDS + 11)
         self.assert_no_evidence()
 
@@ -2683,7 +2639,6 @@ class OrchestrationTests(OfflineTestCase):
 
         client = rollout.Client(ACCOUNT, SENTINEL, deadline=clock.now + 300)
         client.opener = Opener()
-        # Exercise real HTTP deadline clamping without invoking the stop subprocess.
         client.stop_staging = Mock()
         return client, timeouts
 
@@ -2712,10 +2667,6 @@ class OrchestrationTests(OfflineTestCase):
                 expiring_reads.update(url for url, timeout in timeouts if timeout <= 2)
                 self.assert_no_evidence()
                 self.assert_no_secret_saved_or_printed()
-        # Offsets 5..6.5s expire before the pinned rollout is established,
-        # so there is no drift candidate yet. The deadline-clamped transport
-        # retry turns those expiring reads into rollout_timeout once the
-        # budget is spent; pin that instead of leaving the band unasserted.
         for offset in (5.0, 5.5, 6.0, 6.5):
             with self.subTest(offset=offset):
                 client, timeouts, error = self.gate_error_at_deadline_offset(offset)
@@ -2755,9 +2706,6 @@ class OrchestrationTests(OfflineTestCase):
         self.assert_no_evidence()
 
     def test_stale_cap_keeps_rollout_timeout_when_a_gateway_failure_is_named(self):
-        # Past the stale-poll cap, a named gateway failure must keep the
-        # rollout_timeout class the rollback keys on; the cap may only
-        # classify drift when no gateway failure is in the observation.
         self.prepare_baseline()
         self.write_deploy_output()
         client = verify_client()
@@ -2794,8 +2742,6 @@ class OrchestrationTests(OfflineTestCase):
             (503, headers, self.readyz_body(None, components=[["process", "ready"], ["gateway", "down"]]))]
 
     def drift_error(self, client):
-        # Listing drift is an error only when the exact deployed build is not
-        # actually ready; a healthy exact build is accepted despite stale listing.
         if isinstance(client, FakeClient):
             self.make_unready(client)
         with self.assertRaises(rollout.GateError) as caught:
@@ -3037,7 +2983,6 @@ class OrchestrationTests(OfflineTestCase):
                 client.api_routes[path] = [rollout.GateError("api_http_failure")]
                 self.assert_gate("api_http_failure", rollout.verify, self.args, client)
                 self.assert_no_evidence()
-        # A failure of the final read must not be ignored after successful probes.
         client = verify_client()
         client.api_routes[DETAIL_PATH] = [completed_row(), rollout.GateError("api_transport_failure")]
         self.assert_gate("api_transport_failure", rollout.verify, self.args, client)
@@ -3091,8 +3036,6 @@ class OrchestrationTests(OfflineTestCase):
             "sessions deploy=1,probe=0,other=1; v1/wrangler-4.142.0 v1/wrangler-4.168.0",
         ])
         self.assert_no_evidence()
-        # The caller-owned NDJSON input legitimately holds the sentinel; only
-        # printed output and generated files are checked.
         self.assertNotIn(SENTINEL, self.stdout.getvalue() + self.stderr.getvalue())
         for path in [self.args.receipt, self.args.deploy_config]:
             self.assertNotIn(SENTINEL, Path(path).read_text())
@@ -3133,7 +3076,6 @@ class OrchestrationTests(OfflineTestCase):
             self.assertEqual(rollout.main(), 1)
         self.assertIn("staging rollout gate failed: invalid_json", self.stdout.getvalue())
         self.assertNotIn(SENTINEL, self.stdout.getvalue() + self.stderr.getvalue())
-        # The raw input remains caller-owned; no generated file may copy it.
         self.assertFalse(Path(self.args.evidence).exists())
         for path in [self.args.receipt, self.args.deploy_config]:
             self.assertNotIn(SENTINEL, Path(path).read_text())

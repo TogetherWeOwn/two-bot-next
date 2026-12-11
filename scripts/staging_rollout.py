@@ -38,36 +38,9 @@ MAX_BODY = 2 * 1024 * 1024
 # Cloudflare rejects the default "Python-urllib/x.y" agent at the edge with 403 (error 1010),
 # so an explicit agent is required for the gate to see the Worker at all.
 USER_AGENT = "two-bot-next-staging-rollout/1.0"
-# Consecutive fully-passing verify passes required before a completed rollout
-# whose only deviation is a `LAG_COUNTS` instance-counter shape is accepted. Each pass re-checks every identity and
-# runtime probe; any non-passing poll resets the streak.
 ACTIVE_LAG_CONFIRMATIONS = 2
-# Polls tolerated while a completed rollout's target image is not yet reflected
-# by the application listing. The listing is read separately from the rollout
-# record and can trail it right after a deploy. A mismatch is accepted only when
-# the pinned rollout plus exact-build /readyz and /health probes prove the new
-# build is serving; otherwise persistent staleness fails as drift. A poll cycle
-# runs about 11s in CI (5s sleep plus the control-plane reads), so 24 polls is
-# roughly 4.5 minutes. Stale polls only count once the rollout completes while
-# the verify deadline runs from the start; either the poll cap or the deadline
-# ends a mismatch that never clears (see `IMAGE_DRIFT_DIAGNOSTIC_SECONDS`).
-# Twelve (about 2.5 minutes) sat in the middle
-# of the observed lag: on 10-05..10-07 completed verify steps ran up to 192s while
-# eight runs with a healthy, exact-build container failed at 129-186s.
 APPLICATION_IMAGE_STALE_POLLS = 24
-# Extra time after the verify deadline for the control-plane read behind the
-# drift diagnostic, including when an in-flight poll read reaches the deadline.
-# It cannot accept a rollout; it only labels the failure.
 IMAGE_DRIFT_DIAGNOSTIC_SECONDS = 15
-# Fence and unavailability reasons /readyz can actually return
-# (wrangler/src/ownership.ts OwnershipRefused reasons surfaced as the 503
-# `reason`, plus the container probe's 500 `error_class`). `deployment_id_missing`
-# is the outer Worker version-identity fence (index.ts /readyz forward);
-# `operation_failed` is refused()'s fallback for non-OwnershipRefused errors.
-# `epoch_conflict` is defensive only: the fence answers it with 409 on the
-# control path, and Client.request keeps only /readyz JSON 500/503 bodies, so a
-# live 409 arrives bodyless and carries no token. The parser still recognises
-# it wherever a report reaches it, per this slice's fixed set.
 READINESS_TOKENS = frozenset({
     "ownership_fenced", "not_owner", "container_unavailable", "epoch_conflict",
     "shutdown_unconfirmed", "storage_unavailable", "storage_invalid",
@@ -81,7 +54,6 @@ UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 IMAGE = rf"registry\.cloudflare\.com/[^/@\s]+/{APPLICATION}@sha256:[0-9a-f]{{64}}"
 
 
-# CPython's old default recursion limit, which bounded the C JSON decoder.
 MAX_JSON_DEPTH = 1000
 
 
@@ -144,7 +116,6 @@ class Client:
         self.base = f"https://api.cloudflare.com/client/v4/accounts/{account}"
         self.token = token
         self.deadline = deadline
-        # Last allowlisted state seen by verify; printed only on rollout_timeout.
         self.observation = None
         self.zero_instance_polls = 0
         self.zero_instance_first = None
@@ -180,8 +151,6 @@ class Client:
                 require(len(body) <= MAX_BODY, "response_too_large")
                 return response.status, response.headers, body
         except HTTPError as error:
-            # Preserve the distinct verdict for redirects that urllib could
-            # otherwise follow. Missing or unsupported targets remain HTTP errors.
             if (error.code in (301, 302, 303, 307, 308)
                     and error.url == request.full_url and error.headers is not None
                     and ("location" in error.headers or "uri" in error.headers)):
@@ -190,8 +159,6 @@ class Client:
             # Even Cloudflare's error envelope may include configuration values.
             if authenticated:
                 raise GateError("api_http_failure") from None
-            # Readiness diagnostics may inspect only JSON 500/503 bodies; the
-            # allowlisted token parser below prevents upstream text from logging.
             headers = error.headers if error.headers is not None else {}
             media = (headers.get("content-type") or "").split(";")[0].strip().lower()
             if url.endswith("/readyz") and error.code in (500, 503) and media == "application/json":
@@ -240,8 +207,6 @@ def decode(body):
     try:
         return _loads_bounded(body, object_pairs_hook=_reject_duplicate_keys)
     except (ValueError, UnicodeError, RecursionError):
-        # Excessively nested input exhausts the decoder's recursion budget
-        # below MAX_BODY; classify it as invalid_json like any malformed body.
         raise GateError("invalid_json") from None
 
 
@@ -276,9 +241,6 @@ def command_line(row):
 
 
 def wrangler_sessions(records):
-    # Wrangler appends one session record per invocation, and wrangler-action
-    # probes `wrangler --version` before it deploys. Accept those probes, but
-    # only from the pinned version, and demand exactly one deploy invocation.
     sessions = [row for row in records if row.get("type") == "wrangler-session"]
     require(all(row.get("version") == 1 and row.get("wrangler_version") == WRANGLER
                 for row in sessions), "wrong_wrangler_receipt")
@@ -311,7 +273,6 @@ def receipt_shape(records):
     Never includes `command_line_args`, log paths, timestamps, IDs or any other value.
     """
     def field(value):
-        # bool is an int subclass; only plain small integers and version-like strings print.
         if type(value) is int and 0 <= value <= 9999 or isinstance(value, str) and SAFE_FIELD.fullmatch(value):
             return str(value)
         return "invalid"
@@ -332,8 +293,6 @@ def receipt_shape(records):
 
 
 def deploy_version(records, started):
-    # The session rule itself lives in `wrangler_sessions()` (kept verbatim);
-    # failures are re-raised with the allowlisted receipt shape attached.
     detail = receipt_shape(records)
     try:
         wrangler_sessions(records)
@@ -381,7 +340,6 @@ def docker_image(version, revision, build_id, deploy_id):
     pattern = rf"registry\.cloudflare\.com/[^/@\s]+/{APPLICATION}:{version.split('-')[0]}"
     matches = [tag for tag in tags if re.fullmatch(pattern, tag)]
     require(len(matches) == 1, "image_tag_missing_or_ambiguous")
-    # Inspect only the three non-secret labels and RepoDigests, never Config.Env.
     format_string = ('{"revision":{{json (index .Config.Labels "org.opencontainers.image.revision")}},'
                      '"build_id":{{json (index .Config.Labels "com.togetherweown.build-id")}},'
                      '"deploy_id":{{json (index .Config.Labels "com.togetherweown.deploy-id")}},'
@@ -409,11 +367,6 @@ def validate_baseline(baseline):
     started = baseline.get("started")
     require(isinstance(started, (int, float)) and not isinstance(started, bool),
             "invalid_baseline_receipt")
-    # `prepare` writes `started=time.time()`, always finite and positive. A
-    # hand-edited zero/negative value would accept pre-baseline rollouts as
-    # new; NaN/inf would fail later under a misleading stale token. Only
-    # floats take the finiteness check: math.isfinite() raises OverflowError
-    # on ints beyond the float range instead of returning False.
     require(started > 0 and (isinstance(started, int) or math.isfinite(started)),
             "invalid_baseline_receipt")
     for member in ("application_id", "namespace_id"):
@@ -549,7 +502,6 @@ def active_worker(client, version):
 def runtime_ready(status, headers, body, version, revision, build_id, deploy_id):
     if status != 200:
         return False
-    # Unknown/mismatched identities never pass, even for a healthy old process.
     require(headers.get("x-two-worker-version") == version, "serving_worker_mismatch")
     report = mapping(decode(body))
     require(report.get("build_revision") == revision and report.get("build_id") == build_id
@@ -564,7 +516,6 @@ def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, 
                           rollout_observed_at, sample_received_at):
     """Retain only bounded identities, never probe text or configurations."""
     sidecar = Path(args.evidence).with_suffix(".readyz-mismatch.json")
-    # Replacing a directory symlink could break paths to both inputs.
     if sidecar.is_symlink():
         raise ValueError("mismatch evidence destination is a symlink")
     if sidecar.exists() and any(sidecar.samefile(path) for path in (args.receipt, args.output)):
@@ -587,7 +538,6 @@ def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, 
     try:
         report = mapping(decode(body))
     except GateError:
-        # The Worker identity check can fail before the gate reads the body.
         report = dict.fromkeys(("build_revision", "build_id", "deploy_id"), None)
     compiled_fields = {
         "build_revision": ("revision", is_build_revision_shape),
@@ -600,23 +550,21 @@ def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, 
         expected[key] = field(baseline[baseline_key], valid)
         observed[key] = field(report.get(key, missing), lambda value: value == UNSTAMPED or valid(value))
 
-    target_version = pinned["target_version"]  # already checked as a nonnegative int
+    target_version = pinned["target_version"]
     record = {
         "error": code, "readyz_status": 200, "sample_received_at_utc": utc(sample_received_at),
         "run_id": field(os.environ.get("GITHUB_RUN_ID", missing), re.compile(r"[1-9][0-9]{0,19}").fullmatch),
         "run_attempt": field(os.environ.get("GITHUB_RUN_ATTEMPT", missing),
                              re.compile(r"[1-9][0-9]{0,19}").fullmatch),
-        # Match the existing Worker/Rust correlation ID contract; do not mint one.
         "request_id": singleton_header("x-request-id", re.compile(r"[0-9A-HJKMNP-TV-Z]{26}").fullmatch),
         "expected": expected, "observed": observed,
         "control_plane": {
-            "rollout_id": pinned["id"],  # already shape- and length-checked
+            "rollout_id": pinned["id"],
             "rollout_completed_observed_at_utc": utc(rollout_observed_at),
             "target_version": target_version if target_version < 2**64 else "invalid",
-            "target_image_digest": image.rsplit("@", 1)[1],  # checked by docker_image and the rollout gate
+            "target_image_digest": image.rsplit("@", 1)[1],
         },
     }
-    # Stage privately on the same filesystem; publish only a complete record.
     with tempfile.TemporaryDirectory(dir=sidecar.parent, prefix=".readyz-mismatch-") as temporary:
         staged = Path(temporary) / "record.json"
         save(staged, record)
@@ -624,7 +572,6 @@ def save_forward_mismatch(args, code, headers, body, version, baseline, pinned, 
 
 
 def rollout_observation(row):
-    # Fixed vocabulary and integers only; configurations never reach the log.
     status = row.get("status")
     parts = [f"rollout={status if status in ('pending', 'progressing', 'completed') else 'unknown'}"]
     health = row.get("health")
@@ -647,8 +594,6 @@ def completed_zero_instance_rollout(row):
 
 
 def gateway_failure(report):
-    # The bot's fixed phase/class for a failed gateway task, as `phase:class`;
-    # anything that is not two strict tokens is dropped, never echoed.
     failure = report.get("gateway_failure")
     if not isinstance(failure, dict):
         return None
@@ -659,8 +604,6 @@ def gateway_failure(report):
 
 
 def runtime_observation(status, headers, body, version, revision, build_id, deploy_id):
-    # Only component names/states that fit a strict token are echoed; the probe
-    # body and headers are service output and are otherwise discarded.
     parts = [f"readyz={status}"]
     try:
         report = mapping(decode(body))
@@ -741,9 +684,6 @@ def zero_instance_readiness_observation(status, headers, report, version, revisi
 
 
 def summary_observation(diagnostic):
-    # The first/last summary keeps status, identity, components and token; the
-    # per-poll gateway_failure stays on the live observation only, so a failure
-    # seen on an early poll cannot look current after a later poll cleared it.
     return " ".join(part for part in (diagnostic or "").split(" ")
                     if not part.startswith("gateway_failure="))
 
@@ -763,8 +703,6 @@ def record_zero_instance_timeout(client, row, verification_started):
 
 
 def unconverged_readiness(client, url, version, revision, build_id, deploy_id, zero_instances):
-    # Best effort from the existing readiness probe; logs contain only status,
-    # identity class and fixed tokens, never upstream text or identifiers.
     status, headers, body = client.request(url + "/readyz")
     status_code = status if type(status) is int and 0 <= status <= 599 else "unknown"
     try:
@@ -786,7 +724,6 @@ def unconverged_readiness(client, url, version, revision, build_id, deploy_id, z
 
 def staging_url():
     url = os.environ.get("STAGING_URL", "").rstrip("/")
-    # Staging deploy job only; no production fallback or credentialed URLs.
     require(re.fullmatch(r"https://two-bot-next-staging\.[a-z0-9-]+\.workers\.dev", url),
             "invalid_staging_url")
     return url
@@ -798,9 +735,6 @@ def save(path, value):
 
 DEPLOY_ENV_VAR = "TWO_DEPLOY_ENV"
 GATEWAY_FAIL_INJECTION_VAR = "TWO_GATEWAY_READINESS_FAIL_INJECTION"
-# Worker-edge span lines log this SHA as `release` (same commit as the
-# container image). Generated-only: a committed value would go stale, so the
-# committed TOML must never carry it (like the drill switch above).
 CONTAINER_RELEASE_VAR = "CONTAINER_RELEASE"
 VOICE_STALL_FAULT_VAR = "TWO_VOICE_STALL_FAULT_INJECTION"
 UNPAIRED_FAULT_VAR = "TWO_GATEWAY_UNPAIRED_FAULT_INJECTION"
@@ -881,9 +815,6 @@ def prepare(args, client):
     require(re.fullmatch(r"[0-9a-f]{40}", revision) and re.fullmatch(r"[0-9]+-[0-9]+", build_id)
             and is_deploy_id_shape(deploy_id),
             "invalid_build_identity")
-    # The stamped ID must name this revision: an ID computed for another SHA
-    # (a wiring mistake between the compute and prepare steps) refuses here,
-    # not after the deploy, when the serving report cannot match it.
     require(parse_deploy_id(deploy_id)[2] == revision[:7], "invalid_build_identity")
     started = time.time()
     app = application(client)
@@ -912,17 +843,10 @@ def prepare(args, client):
         containers[0]["image_build_context"] = str(context)
         del containers[0]["image_vars"]
     containers[0]["rollout_kind"] = "full_auto"
-    # The Worker edge has no container probe, so edge span lines would log the
-    # visible `unknown` bucket; stamping the same commit here lets them carry
-    # the real release like the DO-side alert lines do.
     staging_vars = staging.setdefault("vars", {})
     require(isinstance(staging_vars, dict), "wrong_staging_config")
     staging_vars[CONTAINER_RELEASE_VAR] = revision
-    # Rollback drill only: the dispatch-only workflow input reaches the
-    # deployed build solely as this flag on the generated staging config.
     apply_gateway_fail_injection(config, bool(getattr(args, "inject_gateway_failure", False)))
-    # Remediation drills only: the dispatch-only workflow inputs reach the
-    # deployed build solely as these flags on the generated staging config.
     apply_remediation_fault_injection(config, bool(getattr(args, "inject_voice_stall", False)),
                                       bool(getattr(args, "inject_unpaired_disconnect", False)))
     save(args.deploy_config, config)
@@ -930,7 +854,6 @@ def prepare(args, client):
                         "namespace_id": app["durable_objects"]["namespace_id"],
                         "rollout_ids": [row["id"] for row in rows],
                         "revision": revision, "build_id": build_id, "deploy_id": deploy_id})
-    # This path must be fresh: Wrangler appends NDJSON across sessions.
     require(not Path(args.output).exists(), "deploy_output_not_fresh")
     print("staging rollout baseline recorded")
 
@@ -941,9 +864,6 @@ def read_records(path):
 
 def receipt(args, client=None):
     """Network-free: accept the Wrangler deploy receipt before ownership moves."""
-    # Decoded-but-wrong shapes (a JSON list, null, a string) refuse with the
-    # single baseline token; undecodable input still raises `invalid_json`
-    # from `decode` first.
     baseline = validate_baseline(decode(Path(args.receipt).read_bytes()))
     version = deploy_version(read_records(args.output), baseline["started"])
     save(args.evidence, {"worker_version": version})
@@ -1044,9 +964,6 @@ def verify(args, client):
             client.observation = rollout_observation(row)
             if not (complete or lag):
                 drift_candidate = False
-                # An out-of-band Worker version (secret put outside the deploy)
-                # invalidates the ownership record, so this rollout can never
-                # converge: fail fast instead of burning the verify budget.
                 deadline_aware_read(
                     client, lambda: active_worker(client, version), app, row, image,
                     drift_candidate, verification_started)
@@ -1057,16 +974,9 @@ def verify(args, client):
                 client.observation += f" application_image=stale polls={image_stale}"
             else:
                 image_stale = 0
-            # The application listing is eventually consistent and can remain on
-            # its baseline image after the rollout and serving process converge.
-            # The pinned rollout plus exact-build /readyz and /health probes are
-            # the acceptance evidence; keep polling those while the listing lags.
             if complete or lag:
                 rollout_observed_at = time.time()
                 active_worker(client, version)
-            # Shape/identity were validated above. Stop even with zero instances:
-            # counters can lag, and an alarm can start the old process after grant.
-            # Keep the finite grant, so rollback can still run if the stop fails.
             stopped_this_poll = row["status"] == "completed" and not stopped_after_completion
             if stopped_this_poll:
                 client.stop_staging(url, version, baseline["revision"])
@@ -1090,7 +1000,6 @@ def verify(args, client):
                             save_forward_mismatch(args, str(error), headers, body, version, baseline,
                                                   pinned, image, rollout_observed_at, sample_received_at)
                         except Exception:
-                            # The optional sidecar must not replace the gate's verdict.
                             print("staging rollout readiness mismatch evidence could not be written")
                     raise
                 if ready:
@@ -1099,8 +1008,6 @@ def verify(args, client):
                     if stale:
                         client.observation += f" application_image=stale polls={image_stale}"
                     if health == 200 and health_headers.get("x-two-worker-version") == version:
-                        # Re-read control plane after the runtime probes; neither
-                        # Worker activation nor container rollout is transactional.
                         deadline_aware_read(
                             client, lambda: active_worker(client, version), app, row, image,
                             drift_candidate, verification_started)
@@ -1108,16 +1015,10 @@ def verify(args, client):
                             client, lambda: client.api(f"/containers/applications/{app['id']}/rollouts/{pinned['id']}"),
                             app, row, image, drift_candidate, verification_started)
                         require(mapping(final).get("id") == pinned["id"], "rollout_identity_drift")
-                        # The instance counters can wobble between the `converged`
-                        # and lag shapes while the exact build keeps serving, so
-                        # either completed shape passes the re-read; identity,
-                        # steps and failed/starting/scheduling stay exact.
                         final_complete = converged(final, image, pinned["target_version"])
                         if not final_complete and not active_lag(final, image, pinned["target_version"]):
                             shape = _rollout_shape(final, image, pinned["target_version"])
                             counts, progress_ok = shape if shape else ({}, False)
-                            # A stop deliberately drops the singleton. Retry only
-                            # its zero/starting shapes; never accept them as ready.
                             require(progress_ok and counts["healthy"] == counts["failed"] == 0
                                     and counts["active"] <= 1
                                     and counts["starting"] + counts["scheduling"] <= 1,
@@ -1132,7 +1033,6 @@ def verify(args, client):
                             time.sleep(max(0, min(5, client.deadline - time.monotonic())))
                             continue
                         if stopped_this_poll and not final_complete:
-                            # The pre-stop counters cannot skip lag confirmation.
                             complete, lag = False, True
                         final_app = deadline_aware_read(
                             client, lambda: application(client), app, final, image,
@@ -1184,11 +1084,9 @@ def verify(args, client):
                             return
                         lag_streak += 1
                         passed = True
-        # Warming is allowed, but never acceptance evidence; discard the body.
         deadline_aware_read(
             client, lambda: client.request(url + "/health"), app, row, image, drift_candidate,
             verification_started)
-        # Only once this build's rollout exists: before that nothing of ours runs.
         if pinned is not None and not probed:
             readiness = deadline_aware_read(
                 client, lambda: unconverged_readiness(
@@ -1212,10 +1110,6 @@ def verify(args, client):
         if not passed:
             lag_streak = 0
         time.sleep(max(0, min(5, client.deadline - time.monotonic())))
-    # The deadline ran out while the listing still trailed a completed rollout:
-    # that is the drift, not a bare timeout, so report it with its diagnostic.
-    # A gateway failure named in the last observation keeps `rollout_timeout`,
-    # because the rollback triggers key on that class plus the named failure.
     if image_stale and "gateway_failure=" not in (client.observation or ""):
         client.deadline = time.monotonic() + IMAGE_DRIFT_DIAGNOSTIC_SECONDS
         raise GateError("application_image_drift", image_drift_detail(client, app, row, image))
@@ -1255,7 +1149,6 @@ def main():
     client = None
     try:
         deadline = time.monotonic() + args.verify_timeout_seconds if args.mode == "verify" else None
-        # `receipt` only reads the local Wrangler NDJSON; it needs no Cloudflare credentials.
         client = None if args.mode == "receipt" else Client(
             os.environ.get("CLOUDFLARE_ACCOUNT_ID"), os.environ.get("CLOUDFLARE_API_TOKEN"), deadline)
         {"prepare": prepare, "receipt": receipt, "verify": verify}[args.mode](args, client)
@@ -1268,7 +1161,6 @@ def main():
                   f"{client.observation}")
         return 1
     except Exception:
-        # No traceback: filesystem, SDK receipt and JSON errors may carry data.
         print("staging rollout gate failed: invalid_local_receipt")
         return 1
     return 0

@@ -51,17 +51,12 @@ BODY_CAP = 64 << 10
 TIMEOUT_SECONDS = 10
 FALLBACK_HOST = "https://discord.gg/"
 
-# Fixed body shapes from wrangler/src/redirect.ts. Responses are classified
-# to one of these tokens; raw bodies never reach the console or the evidence
-# file.
 HEALTHZ_BODY = b"ok\n"
 NOT_FOUND_BODY = b"not found\n"
 MISCONFIGURED_BODY = b"redirect service misconfigured\n"
 UNAVAILABLE_BODY = b"temporarily unavailable\n"
 BAD_CAMPAIGN_BODY = b"misconfigured campaign\n"
 
-# Fixed over-cap diagnostic, shared with scripts/staging_probe.py: names the
-# cap, echoes no body or header bytes, and is identical across probes.
 OVER_CAP_MESSAGE = "response body over the size cap"
 
 
@@ -191,10 +186,6 @@ def check_healthz(origin, fetch_fn):
 
 
 def check_reserved(origin, fetch_fn):
-    # A case alias: reserved before configuration, lookup, throttle and clicks.
-    # The contract pins 404 with no redirect target, not the byte shape: the
-    # Worker-level guard answers `not found`, while redirect.ts answers
-    # `not found\n`. Both are the documented 404-with-no-lookup.
     try:
         status, headers, body = fetch_fn(origin + "/HEALTHZ")
     except (OSError, http.client.HTTPException) as error:

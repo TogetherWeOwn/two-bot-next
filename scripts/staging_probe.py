@@ -51,42 +51,25 @@ from script_intake import (
     unique_object as _unique_json_object,
 )
 
-# Exact hosts only. The staging Worker is `two-bot-next-staging` (wrangler
-# `--env staging`) on the account's workers.dev subdomain.
 STAGING_HOSTS = frozenset({"two-bot-next-staging.5150.workers.dev"})
-# Refused even if someone adds them to STAGING_HOSTS: the redirect domain and
-# the Worker names wrangler deploys for the default and `--env production`
-# environments, on any workers.dev subdomain.
 PRODUCTION_DOMAIN = "two.gg"
 PRODUCTION_WORKER_NAMES = frozenset({"two-bot-next", "two-bot-next-production"})
 
 USER_AGENT = "two-bot-next-staging-probe/1 (TOG-12197; read-only)"
 MAX_BODY_BYTES = 64 * 1024
-# Per-request timeout cap: --timeout must be finite and within (0, 60].
-# 60 s is 3x the 20 s default and covers the slowest healthy staging
-# surface; anything larger is a misconfiguration, not a slower check.
 TIMEOUT_MAX_SECONDS = 60.0
 
 VERSION_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-# Mirrors wrangler/src/redirect.ts INVITE_CODE.
 INVITE_CODE = re.compile(r"[A-Za-z0-9-]{1,64}")
 INVITE_URL = re.compile(r"https://discord\.gg/([A-Za-z0-9-]{1,64})")
 COMPONENT_STATES = frozenset({"ready", "starting", "down"})
 REQUIRED_COMPONENTS = ("process", "gateway")
-# Per-surface allowlist: required process/gateway plus legitimate optional
-# database/token_invalid from the container's full breakdown. Anything else
-# is refused with fixed vocabulary naming no component data.
 ALLOWED_COMPONENTS = frozenset({"process", "gateway", "database", "token_invalid"})
 
-# Aliases and subpaths of the reserved internal slugs (redirect.ts
-# RESERVED_SLUGS). Each must 404 with no Location: never a campaign lookup,
-# never a redirect, never a click.
 HEALTHZ_ALIASES = ("/healthz/", "//healthz", "/HEALTHZ", "/%68ealthz", "/%2fhealthz", "/healthz/x")
 METRICS_ALIASES = ("/metrics", "/metrics/", "//metrics", "/Metrics", "/%6detrics", "/metrics/x")
 OPS_METRICS_PATH = "/ops/metrics"
 
-# Internal error text that must never reach a public response. Reports name the
-# pattern only, never the matched text (it could carry config or secrets).
 INTERNAL_ERROR_PATTERNS = {
     "js_error": re.compile(r"\b(?:Type|Reference|Syntax|Range)Error\b"),
     "stack_frame": re.compile(r"\bat \S+ \(|\.(?:ts|js|mjs|rs):\d+"),
@@ -205,27 +188,20 @@ class Probe:
         try:
             reply = self._fetch(method, path)
         except BodyTooLarge:
-            # Fixed refusal: no body, headers, URL or exception text echoed.
             self.requests.append({"method": method, "path": path, "status": None,
                                   "error": "BodyTooLarge"})
             self.fail(f"{method} {path}: answered over the body cap")
             return None
         except (OSError, http.client.HTTPException) as exc:
-            # Type only: exception text can echo hosts, headers or bodies.
             self.requests.append({"method": method, "path": path, "status": None, "error": type(exc).__name__})
             self.fail(f"{method} {path}: no response ({type(exc).__name__})")
             return None
         if len(reply.body.encode("utf-8")) > MAX_BODY_BYTES:
-            # Injected-transport oversize (test doubles bypass make_fetch):
-            # refuse before parsing, without echoing body/headers or recording
-            # a Location value, and without adding to the error-text scan.
             self.requests.append({"method": method, "path": path, "status": reply.status})
             self.fail(f"{method} {path}: answered over the body cap")
             return None
         entry: dict[str, object] = {"method": method, "path": path, "status": reply.status}
         if "location" in reply.headers:
-            # Presence only: a raw Location can carry credentials or control
-            # characters, so it never enters the report.
             entry["location_present"] = True
         self.requests.append(entry)
         self._seen.append((method, path, reply))
@@ -302,8 +278,6 @@ def probe_readyz(p: Probe, require_ready: bool) -> None:
     if not well_formed:
         p.fail("GET /readyz: body is not a JSON component breakdown")
         return
-    # Reject duplicates before any readiness math: last-wins would let a
-    # later ready mask an earlier down.
     names = [name for name, _ in components]
     if len(set(names)) != len(names):
         p.fail("GET /readyz: repeats a component name")
@@ -351,7 +325,6 @@ def probe_fallback(p: Probe, unknown_slug: str, expect_code: str | None) -> None
         if root.status == 302 and match:
             fallback = location
             p.observed["fallback"] = "configured"
-            # Shape token only: the raw invite target never enters the report.
             p.observed["fallback_location"] = "discord_invite"
             p.expect(
                 "no-store" in root.headers.get("cache-control", ""),
@@ -371,8 +344,6 @@ def probe_fallback(p: Probe, unknown_slug: str, expect_code: str | None) -> None
         elif unknown.status == 302 and fallback is not None and location == fallback:
             p.observed["unknown_slug"] = "fallback"
         else:
-            # Names the check and status only: the raw target never enters
-            # the failure text.
             p.fail(
                 f"HEAD {unknown_path}: expected 404 or 302 to the configured fallback, "
                 f"got {unknown.status}"

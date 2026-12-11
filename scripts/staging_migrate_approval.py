@@ -20,7 +20,7 @@ APP_ID, APP_BOT_ID = 4685085, 319968614
 ENVIRONMENT = "staging-migrate-apply"
 POLICY = f"environments/{ENVIRONMENT}"
 APPROVE = "approve-staging-migration sha256:"
-MAX_REVIEW_AGE = timedelta(hours=23, minutes=30)  # Leave the 30-minute apply job its full window.
+MAX_REVIEW_AGE = timedelta(hours=23, minutes=30)
 MAX_RESPONSE = 128 * 1024
 
 
