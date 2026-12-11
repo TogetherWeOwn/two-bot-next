@@ -9,6 +9,7 @@ mkdir -p "$marker_dir"
 rm -f "$marker_dir/setup-done" "$marker_dir/setup-failed"
 echo "$$" >"$marker_dir/setup-running"
 
+# A cancelled or crashed setup must still leave a marker, or agents would wait forever.
 finish() {
   local code=$?
   trap - EXIT
@@ -30,10 +31,13 @@ if [ -z "${T3CODE_PROJECT_ROOT:-}" ]; then
   exit 1
 fi
 
+# Install exactly what the lockfile says; a stale lockfile must fail, not be rewritten.
 cd "$worktree"
 git config core.hooksPath .githooks
 { cargo fetch --locked && npm ci --prefix wrangler; } 2>&1 | tee "$log"
 
+# Worktrees link main-checkout env files; replace only symlinks so real files always survive.
+# The list starts with one file and grows with the project.
 # shellcheck disable=SC2043
 for file in .env; do
   source_file="$T3CODE_PROJECT_ROOT/$file"

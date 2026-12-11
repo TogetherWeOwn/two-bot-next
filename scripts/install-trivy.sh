@@ -24,7 +24,8 @@ cleanup() {
 trap cleanup EXIT
 
 printf 'Downloading Trivy %s from %s\n' "$version" "$url"
-# -q disables runner curlrc overrides.
+# -q disables runner curlrc overrides. Bound the whole retry sequence as well
+# as each attempt; diagnostics never print signed redirect URLs or response bodies.
 if timeout --kill-after=5s 360s curl -q --fail --silent --show-error --location \
   --proto '=https' --proto-redir '=https' --max-redirs 3 \
   --connect-timeout 10 --max-time 120 --retry 2 --retry-all-errors \

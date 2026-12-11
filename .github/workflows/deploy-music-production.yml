@@ -117,6 +117,8 @@ jobs:
           suite, attempt = current.get("check_suite_id"), current.get("run_attempt")
           if type(suite) is not int or type(attempt) is not int or attempt < 1:
               refuse("could not verify the latest ci.yml attempt; failing closed")
+          # Bind each required check to a job of exactly this attempt, so an older
+          # attempt's green cannot count.
           jobs = []
           for page in range(1, 11):
               batch = api(f"repos/{repo}/actions/runs/{current['id']}/attempts/{attempt}/jobs?per_page=100&page={page}",
