@@ -63,8 +63,6 @@ HELLO_MSG = "gateway hello was malformed"
 DISPATCH_MSG = "gateway dispatch was malformed"
 
 SENTINEL = "SENTINEL_WIRE_BYTES_must_not_echo"
-# Fake token, never sent (the gateway is stubbed). Lowercase fixed messages
-# stay intact under main()'s token scrub because this has no lowercase overlap.
 FAKE_TOKEN = "TOK"
 
 def frame(opcode, payload, fin=True):

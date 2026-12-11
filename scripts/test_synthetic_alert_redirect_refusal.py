@@ -87,9 +87,8 @@ class FakeTransport:
     """Replaces http.client connections; records every attempted destination."""
 
     def __init__(self, script):
-        # script: list of (status, headers, body) returned in request order.
         self.script = list(script)
-        self.requests = []  # (scheme, host, method, selector, body, timeout)
+        self.requests = []
 
     def connection_class(self, scheme):
         transport = self
@@ -152,8 +151,6 @@ class RedirectRefusalTests(unittest.TestCase):
             return alert.post(ENV, "staging", "alert", "content")
 
     def redirect_transport(self, status, location):
-        # A followed redirect would land on a scripted 204: exactly the false
-        # "delivered" outcome these tests exist to forbid.
         return FakeTransport([
             (status, headers_for(Location=location), BODY_SENTINEL.encode()),
             (204, headers_for(), b""),

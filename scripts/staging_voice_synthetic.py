@@ -95,12 +95,11 @@ from staging_voice_smoke import (
 
 STAGING_GUILD_ID = "1545644954272137297"
 LIVE_GUILD_ID = "326474832151838730"
-# Staging "Create a Lobby" creator (the only creator; "Join to Create" is retired).
 STAGING_CREATOR_ID = "1546211378430345286"
 STAGING_HOST = re.compile(r"two-bot-next-staging\.[a-z0-9-]+\.workers\.dev")
 API = "https://discord.com/api/v10"
 GATEWAY = "gateway.discord.gg"
-INTENTS = 1 | (1 << 7)  # GUILDS | GUILD_VOICE_STATES (no privileged intents)
+INTENTS = 1 | (1 << 7)
 VIEW, CONNECT, MANAGE = 1 << 10, 1 << 20, 1 << 4
 MANAGE_ROLES, ADMINISTRATOR = 1 << 28, 1 << 3
 OWNER_BITS = VIEW | CONNECT | MANAGE
@@ -111,39 +110,14 @@ OCCUPIED_NAME = "Synthetic lobby occupied"
 EMPTY_NAME = "Synthetic lobby empty"
 RENAME_COOLDOWN_SECONDS = 300
 RENAME_READBACK_MS = 5_000
-# Marker appended to the staging creator's name for the rename case. The run
-# restores the original name in a finally block; a name already carrying the
-# marker means a previous run did not restore, and the rename is skipped.
 RENAME_MARKER = " (synthetic)"
 
-# Fixed vocabulary for an attempted user_limit write without a verified
-# read-back (lost/ambiguous probe response, failed read, mismatch, or a
-# non-2xx status other than 403/429). The limit check FAILs with this reason
-# even when the bounded cleanup restores the original value, so an uncertain
-# write never reads as green. A verified cleanup names the room, the original
-# value and `re-run`; a failed/unverified cleanup names the room, the
-# original value, `restore` and `manually`.
 LIMIT_UNCERTAIN = "room user_limit write was not verified"
 
-# Body-cap refusal contract (same shape as staging_probe.py MAX_BODY_BYTES and
-# the contract probe BODY_CAP): every response read takes at most
-# MAX_BODY_BYTES+1 bytes so a hidden suffix is detected. Any body longer than
-# MAX_BODY_BYTES (64 KiB) is refused before decoding/parsing with a fixed
-# message; exact-cap valid input passes, and the extra byte never reaches a
-# successful JSON path. Refusals never echo the body, headers, URL or parse
-# exceptions.
 MAX_BODY_BYTES = 64 * 1024
 BODY_CAP = MAX_BODY_BYTES
-# /ops/metrics only: the exposition outgrows the REST cap and the Worker serves
-# up to 128 KiB (MAX_METRICS_BODY_BYTES in wrangler/src/index.ts).
 METRICS_BODY_BYTES = 128 * 1024
 
-# Timing-input bound (seconds). Every synthetic deadline is a live gateway
-# wait, and the workflow budget is one run. Cap CLI timing inputs at 600 s.
-# A larger deadline only probes a run the workflow would kill first, and a
-# non-finite one (NaN/inf) would hang or skip the wait silently. All four
-# timing inputs (flag and env-var sourced) go through timing_seconds, which
-# refuses anything outside (0, TIMING_CAP_SECONDS] before any live call.
 TIMING_CAP_SECONDS = 600.0
 TIMING_REFUSAL = ("timing input must be a finite number of seconds above 0 "
                   f"and at most {TIMING_CAP_SECONDS:g}")
@@ -222,7 +196,7 @@ def _connect(destination, timeout, source_address=None):
             sock.settimeout(timeout)
             if source_address is not None:
                 sock.bind(source_address)
-            sock.connect(address)  # Numeric sockaddr; TLS still uses the hostname.
+            sock.connect(address)
             return sock
         except BaseException as exc:
             if sock is not None:
@@ -254,10 +228,6 @@ def _open_no_redirect(req, timeout):
     opener = no_redirect_opener(https_handler=_BoundedHTTPSHandler())
     return opener.open(req, timeout=timeout)
 
-
-# --------------------------------------------------------------------------
-# Pure verdict logic (offline-testable)
-# --------------------------------------------------------------------------
 
 def check(name, ok, detail, skip=False):
     return {"check": name, "verdict": "SKIP" if skip else ("PASS" if ok else "FAIL"), "detail": detail}
@@ -314,13 +284,6 @@ def privacy_facts(channel, roles, member, guild_id, product_bot_id, guild_owner_
                 if int(o.get("type", -1)) == 0 and str(o.get("id")) == str(guild_id)]
     everyone_allow = int(everyone[0].get("allow") or 0) if len(everyone) == 1 else 0
     everyone_deny = int(everyone[0].get("deny") or 0) if len(everyone) == 1 else 0
-    # Public is the absence of the private marker: `/private` denies Connect
-    # to @everyone and `/public` only removes that deny
-    # (everyone_connect_overwrite in
-    # crates/bot/src/voice_rooms/private_runtime.rs), while a new room
-    # inherits its source channel's overwrites, which commonly allow
-    # Connect explicitly. An allow therefore stays public; only a deny
-    # (or a malformed duplicate @everyone entry) breaks the baseline.
     public_baseline = len(everyone) <= 1 and not (everyone_deny & CONNECT)
     no_member_grant = not any(
         int(o.get("type", -1)) == 1 and int(o.get("allow") or 0) & MANAGE_ROLES
@@ -329,9 +292,6 @@ def privacy_facts(channel, roles, member, guild_id, product_bot_id, guild_owner_
     product_permissions = effective_permissions(
         guild_id, product_bot_id, product_member_roles, roles, overwrites,
         guild_owner_id=guild_owner_id)
-    # Mirrors can_edit_overwrites in
-    # crates/bot/src/voice_rooms/private_runtime.rs: rewriting the @everyone
-    # overwrite needs VIEW_CHANNEL|MANAGE_ROLES, not Manage Roles alone.
     product_can_edit = (product_permissions & (VIEW | MANAGE_ROLES)) == (VIEW | MANAGE_ROLES)
     role_by_id = {str(role.get("id")): role for role in roles}
     product_role_names = [role_by_id[role_id].get("name", role_id)
@@ -407,9 +367,6 @@ def evaluate(obs):
     order = [c["id"] for c in voice_order(obs.get("channels", []), creator.get("parent_id"))]
     live = set(order)
     before_block = [r for r in creator_block(obs.get("channels_before", []), creator) if r != room_id]
-    # A snapshotted predecessor the empty-room sweep deleted mid-run is not a
-    # misplacement: the expected slot follows the predecessors still present
-    # when the room's position is read, and the detail names the swept ones.
     block = [r for r in before_block if r in live]
     after = block[-1] if block else creator["id"]
     ok = room_id in order and after in order and order.index(room_id) == order.index(after) + 1
@@ -638,10 +595,6 @@ def metrics_snapshot(staging_url, token):
     return parse_received(text), parse_refusals(text)
 
 
-# --------------------------------------------------------------------------
-# Minimal RFC 6455 client (text frames, fragmentation, ping/pong, close)
-# --------------------------------------------------------------------------
-
 class WebSocket:
     def __init__(self, host, path, timeout=30):
         raw = _connect((host, 443), timeout)
@@ -652,9 +605,6 @@ class WebSocket:
         self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {host}\r\nUpgrade: websocket\r\n"
                            f"Connection: Upgrade\r\nSec-WebSocket-Key: {key}\r\n"
                            "Sec-WebSocket-Version: 13\r\n\r\n").encode())
-        # Suffix-checked and byte-capped: the terminator can only complete at
-        # the end of a byte-at-a-time read, so endswith keeps a hostile
-        # header linear instead of rescanning the whole head per byte.
         head = bytearray()
         while not head.endswith(b"\r\n\r\n"):
             chunk = self.sock.recv(1)
@@ -750,10 +700,6 @@ class WebSocket:
         except OSError:
             pass
 
-
-# --------------------------------------------------------------------------
-# Live run
-# --------------------------------------------------------------------------
 
 def rest(token, path, timeout=20):
     req = urllib.request.Request(f"{API}{path}", headers={
@@ -919,7 +865,6 @@ def _call_before(deadline, operation, *args):
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         _raise_deadline()
-    # Span the whole operation, not just one gateway read or HTTP recv.
     try:
         signal.setitimer(signal.ITIMER_REAL, remaining)
         result = operation(*args)
@@ -933,7 +878,6 @@ def _call_before(deadline, operation, *args):
 def run_live(args, token):
     if "VOICE_WORK_SECONDS" not in os.environ:
         return _exercise(args, token, rest)
-    # The timed workflow owns ITIMER_REAL on the Linux CLI's main thread.
     previous = signal.signal(signal.SIGALRM, _raise_deadline)
     try:
         return _exercise(args, token, rest)
@@ -1012,7 +956,6 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
             move(destination)
             pump(ready, deadline)
         finally:
-            # The return echo bounds dispatches buffered during the empty GET.
             if index == 2 and (interrupted or not echoed):
                 readbacks[1] = None
                 obs["rename_latency_ms"][0] = None
@@ -1028,9 +971,6 @@ def observe_room_names(obs, session, guild, room_id, mark, move, pump, read_room
         obs["rename_latency_ms"][index - 1] = elapsed_ms
         return sent
 
-    # Creation already carries the occupied name and spends no rename budget.
-    # The leave request precedes the first possible dispatch and therefore
-    # anchors a conservative lower bound on eligibility for the return.
     left = transition(1, None, EMPTY_NAME, 0)
     if left is not None and readbacks[1] and readbacks[1]["name"] == EMPTY_NAME:
         transition(2, room_id, OCCUPIED_NAME, left + RENAME_COOLDOWN_SECONDS)
@@ -1048,8 +988,6 @@ def _exercise(args, token, restore_read):
         return _call_before(deadline, operation, *args)
 
     def cleanup(seconds, operation, *args):
-        # At most one 5 s disconnect and five 20 s REST calls (room and
-        # creator), independent of the work cutoff and within the 150 s reserve.
         end = time.monotonic() + seconds if math.isfinite(deadline) else math.inf
         return _call_before(end, operation, *args)
 
@@ -1057,7 +995,7 @@ def _exercise(args, token, restore_read):
         return work(restore_read, token, path)
 
     def patch_probe(key, path, payload):
-        obs[key] = True  # Mark before sending: a timed-out write may have landed.
+        obs[key] = True
         return rest_patch(token, path, payload)
 
     def pump(until, until_at):
@@ -1087,16 +1025,10 @@ def _exercise(args, token, restore_read):
         obs["me"] = s.me
         creator = rest(token, f"/channels/{args.creator}")
         obs["creator"] = creator
-        # Rename case: a renamed creator must still move joins into new rooms
-        # (a stale creator view refused them until restart). The original name
-        # is restored in the finally block; residue from a previous run skips
-        # the rename but still runs the lifecycle checks.
         original_name = creator.get("name", "")
         obs["rename_original"] = original_name
         obs["rename_applied"] = obs["rename_restored"] = False
         obs["rename_forbidden"] = obs["rename_rate_limited"] = False
-        # Set before the PATCH: a request Discord applies but whose response
-        # is lost (timeout, failed read-back) must still be restored.
         obs["rename_attempted"] = False
         temp_name = (original_name + RENAME_MARKER)[:100] or "Create a Lobby" + RENAME_MARKER
         if RENAME_MARKER in original_name:
@@ -1128,16 +1060,12 @@ def _exercise(args, token, restore_read):
         obs["channels_before"] = rest(token, f"/guilds/{args.guild}/channels")
         pre_existing_ids = {c.get("id") for c in obs["channels_before"]
                             if isinstance(c.get("id"), str)}
-        joined = True  # A timed-out gateway send may have landed.
+        joined = True
         work(s.voice, args.guild, args.creator)
         mark = len(s.events)
         parent = creator.get("parent_id")
 
         def created_room(after, expected_id):
-            # The room the bot created for us: the same-window CHANNEL_CREATE
-            # that corroborates our own move destination (same id, configured
-            # guild, voice type, creator's category). A first-arriving
-            # unrelated CREATE never authorizes a probe.
             return next((e["d"] for e in s.events[after:]
                          if e["t"] == "CHANNEL_CREATE"
                          and e["d"].get("id") == expected_id
@@ -1153,8 +1081,6 @@ def _exercise(args, token, restore_read):
 
         moved = pump(landed(()), time.monotonic() + args.create_within)
         obs["moved_to"] = moved["d"]["channel_id"] if moved else None
-        # Let the status line, any follow-up writes and a late CREATE land
-        # before correlating: the create can arrive before or after our move.
         pump(lambda e: False, time.monotonic() + args.settle)
         moved_to = obs["moved_to"]
         if moved_to is None or moved_to == args.creator or moved_to in pre_existing_ids:
@@ -1180,9 +1106,6 @@ def _exercise(args, token, restore_read):
             # was lost after creation); a limit 429 is allowed to SKIP.
             obs["limit_forbidden"] = obs["limit_rate_limited"] = False
             obs["limit_set_ok"] = obs["limit_restored"] = False
-            # Set before the probe PATCH: a request Discord applies but whose
-            # response is lost (timeout, failed read-back, mismatch) must still
-            # be restored, like the creator rename above.
             obs["limit_attempted"] = False
             try:
                 seen = rest(token, f"/channels/{room_id}")
@@ -1191,11 +1114,6 @@ def _exercise(args, token, restore_read):
                 obs["limit_initial"], obs["limit_probed"] = initial, probed
 
                 def restore_uncertain_limit():
-                    # Bounded, exception-safe cleanup for an attempted write
-                    # without a verified read-back: at most one restore PATCH
-                    # to the original value plus one verification read. The
-                    # limit check still FAILs with the fixed reason, so an
-                    # uncertain write never reads as green.
                     verified = False
                     try:
                         back, _ = cleanup(20, rest_patch, token, f"/channels/{room_id}",
@@ -1284,9 +1202,6 @@ def _exercise(args, token, restore_read):
                     f"{type(exc).__name__} reading room privacy facts; could not verify "
                     f"the product bot's staging role ({STAGING_PRODUCT_BOT_ID}) "
                     "effective Manage Roles")
-            # Name-panel render: read the room's name after the rename and
-            # limit round-trips. No write: the /name panel's Current-name line
-            # shows whatever this GET returns.
             try:
                 obs["panel_name"] = rest(token, f"/channels/{room_id}").get("name")
             except Exception as exc:
@@ -1296,13 +1211,6 @@ def _exercise(args, token, restore_read):
                 observe_room_names(obs, s, args.guild, room_id, mark,
                                    lambda channel: work(s.voice, args.guild, channel), pump,
                                    lambda: rest(token, f"/channels/{room_id}"))
-            # Hop from our own room straight back into the creator: a member
-            # doing this must get a new room, not stay in the lobby. The hop
-            # counts only when the landing channel is corroborated by a
-            # same-window CHANNEL_CREATE for that id (neither the creator,
-            # the first room, nor a pre-existing channel); a foreign-guild
-            # update, a move into a pre-existing room or an unrelated channel
-            # without a CREATE never counts.
             rejoin_mark = len(s.events)
             work(s.voice, args.guild, args.creator)
             again = pump(landed((room_id,)), time.monotonic() + args.create_within)
@@ -1310,8 +1218,6 @@ def _exercise(args, token, restore_read):
                 not again or any(naming_interrupted(e, args.guild, room_id, s.me)
                                  for e in s.events[rejoin_mark:])
             ):
-                # Check dispatches buffered during the final REST read before
-                # accepting its occupancy witness. The rejoin echo bounds them.
                 obs["room_naming"]["readbacks"][2] = None
                 obs["rename_latency_ms"][1] = None
                 obs["room_naming_note"] = "gateway could not confirm final room occupancy"
@@ -1321,8 +1227,6 @@ def _exercise(args, token, restore_read):
                     or rejoin_to == room_id or rejoin_to in pre_existing_ids):
                 obs["rejoin_room_id"] = None
             else:
-                # Provisional: the delete wait below collects a late CREATE,
-                # and the verdict is finalized after it.
                 obs["rejoin_room_id"] = rejoin_to
         rooms = [r for r in (room_id, obs.get("rejoin_room_id")) if r]
         work(s.voice, args.guild, None)
@@ -1352,9 +1256,6 @@ def _exercise(args, token, restore_read):
                 cleanup(5, s.voice, args.guild, None)
             except (OSError, DeadlineExceeded):
                 pass
-        # Restore whenever a rename was attempted and the live name differs
-        # from the original: the PATCH may have applied while its response
-        # was lost, which the old applied-only gate left as residue.
         if obs.get("rename_attempted") and not obs.get("rename_forbidden"):
             try:
                 path = f"/channels/{args.creator}"
@@ -1450,7 +1351,7 @@ def main(argv=None):
     try:
         obs = run_live(args, token)
         checks = evaluate(obs)
-    except Exception as exc:  # report, never leak the token
+    except Exception as exc:
         checks = [check("run", False, f"{type(exc).__name__}: {str(exc).replace(token, '***')}")]
         obs = {}
     for c in checks:

@@ -24,8 +24,6 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 alert = importlib.import_module("synthetic_alert")
 
 EXPECTED_STDERR = "synthetic_alert: evidence refused: duplicate JSON object key"
-# Accepted seam shapes at load_evidence: the wrapped AlertError, or the raw
-# hook ValueError when the builder converts it in post_event instead.
 EXPECTED_ALERT = "evidence refused: duplicate JSON object key"
 EXPECTED_RAW = "duplicate JSON object key"
 SENTINEL = "hostile-dupkey-evidence-sentinel"

@@ -77,9 +77,8 @@ class FakeTransport:
     """Replaces http.client connections; records every attempted destination."""
 
     def __init__(self, script):
-        # script: list of (status, headers, body) returned in request order.
         self.script = list(script)
-        self.requests = []  # (scheme, host, method, selector, body, timeout)
+        self.requests = []
 
     def connection_class(self, scheme):
         transport = self
@@ -133,16 +132,12 @@ class RedirectRefusalTests(unittest.TestCase):
             return func(*args, **kwargs)
 
     def redirect_transport(self, status, location, follow_body=b'{"id": "5001"}'):
-        # A followed redirect would land on a scripted 200: exactly the false
-        # "successful read" outcome these tests exist to forbid.
         return FakeTransport([
             (status, headers_for(Location=location), BODY_SENTINEL.encode()),
             (200, headers_for(), follow_body),
         ])
 
     def assert_no_leak(self, text, location=EVIL):
-        # Refusal messages carry a status only: never the token, the
-        # redirect target, or the response body.
         for sentinel in (TOKEN_SENTINEL, location, BODY_SENTINEL):
             self.assertNotIn(sentinel, text)
 

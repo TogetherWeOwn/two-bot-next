@@ -65,9 +65,6 @@ def summarize(evidence):
     checks = evidence.get("checks")
     if not isinstance(checks, list) or not checks:
         return "probe failed"
-    # Evidence-derived names pass through printable(), like the revision
-    # fields below: a crafted check name with control characters is dropped
-    # (fail-closed to "probe failed") instead of reaching the issue text.
     failed = [c for c in checks
               if isinstance(c, dict) and c.get("verdict") == "fail"
               and isinstance(c.get("check"), str)
@@ -140,8 +137,6 @@ def _decide(env, environment):
     """(event, history_known) for the decide step; see decide_event."""
     current = env.get("PROBE_OUTCOME")
     if current not in ("success", "failure"):
-        # No sample means no history read: report unknown so the JSON
-        # receipt never claims incident history was verified.
         return None, False
     try:
         previous = previous_probe_outcomes(env, environment)
@@ -150,10 +145,6 @@ def _decide(env, environment):
             print(f"synthetic_alert: warning: {error}; healthy probe remains green",
                   file=sys.stderr)
             return None, False
-        # Fail open on a real probe failure without history: alert now so a
-        # missing incident is never silent. If the history error landed on
-        # the first failure of an incident this duplicates the alert on the
-        # next failure; that duplicate is intentional versus a lost incident.
         print(f"synthetic_alert: warning: {error}; sending failure alert without history",
               file=sys.stderr)
         return "alert", False
@@ -174,9 +165,6 @@ def write_decision(environment, event, history_known, no_sample):
     run_id = os.environ.get("GITHUB_RUN_ID") or os.environ.get("RUN_ID", "")
     if not re.fullmatch(r"[1-9][0-9]{0,18}", run_id):
         run_id = "unknown"
-    # A missing probe sample reads no history, so it is unknown even if a
-    # caller passes history_known true; its next_action stays none because
-    # there is no incident history to inspect, only a missing sample.
     known = history_known and not no_sample
     print(json.dumps({
         "schema_version": 1,
@@ -304,10 +292,6 @@ def main(argv=None):
     if args.dry_run:
         return dry_run_plan(args.env, args.evidence)
     if args.decide_only:
-        # Decide step: compute the transition, never post.
-        # A missing/skipped probe is not a sample: write the empty event that
-        # keeps the post step skipped, then fail the step so a zero-sample
-        # run never reads as a healthy pass.
         event, history_known = _decide(os.environ, args.env)
         no_sample = os.environ.get("PROBE_OUTCOME") not in ("success", "failure")
         if event is None and no_sample:
@@ -318,26 +302,14 @@ def main(argv=None):
         if no_sample:
             return 1
         if not history_known and os.environ.get("PROBE_OUTCOME") == "success":
-            # Record "history unknown" explicitly in this run's step
-            # conclusions: a failed decide step keeps later reconstruction
-            # from reading this healthy sample's skipped post as a
-            # known-closed checkpoint. The empty event above already keeps
-            # the post step skipped. On a failed probe the step must stay
-            # green so the fail-open alert still posts.
             print("synthetic_alert: history unknown on a healthy probe; "
                   "failing the decide step to record it", file=sys.stderr)
             return 1
         return 0
     if args.post_only:
-        # Post step: deliver the decided event without re-reading history, so
-        # a no-op is a skipped step (never success) and only success delivery
-        # closes an incident in history.
         event = os.environ.get("ALERT_EVENT") or ""
         return post_event(os.environ, args.env, args.evidence, event)
     current = os.environ.get("PROBE_OUTCOME")
-    # A missing/skipped probe (for example, an unset optional target binding)
-    # is not a sample and must not create an alert or recovery transition;
-    # fail closed so a zero-sample run never reads as a healthy pass.
     if current not in ("success", "failure"):
         print("synthetic_alert: no probe sample; failing closed", file=sys.stderr)
         return 1

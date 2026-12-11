@@ -46,7 +46,6 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 alert = importlib.import_module("synthetic_alert")
 
-# Obviously fake token; never a real credential.
 TOKEN = "dry-run-plan-token-not-a-secret"
 TOKEN_FRAGMENT = "dry-run-plan-token"
 

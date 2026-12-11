@@ -13,7 +13,6 @@ from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
-# Captured before any test patches urlopen, for the real-_get fixtures.
 _REAL_URLOPEN = urllib.request.urlopen
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -39,8 +38,6 @@ class SyntheticAlertTests(unittest.TestCase):
                                   side_effect=AssertionError("network access in a unit test"))
         guard.start()
         self.addCleanup(guard.stop)
-        # Decide fixtures model a clean issue tracker; the reconcile read has
-        # its own test below.
         self.reconcile = mock.patch.object(alert, "open_issue_without_incident", return_value=False)
         self.reconcile.start()
         self.addCleanup(mock.patch.stopall)
@@ -73,9 +70,6 @@ class SyntheticAlertTests(unittest.TestCase):
         self.assertIn("healthy again", recovery)
 
     def test_history_error_on_green_keeps_incident_open(self):
-        # A history-read error on the first green run after an incident must
-        # not close the incident: decide returns no event (green stays green)
-        # and the next green run with good history still owes the recovery.
         with mock.patch.object(alert, "previous_probe_outcomes",
                                side_effect=history.HistoryError("history unavailable")):
             self.assertIsNone(alert.decide_event({**self.base_env(), "PROBE_OUTCOME": "success",
@@ -236,14 +230,11 @@ class MalformedHistoryAcceptanceTests(unittest.TestCase):
                 "external transport or posting is forbidden in decide-only fixtures"))
             guard.start()
             self.addCleanup(guard.stop)
-        # No incident issue is open in these fixtures (reconcile is tested
-        # with SyntheticAlertTests).
         reconcile = mock.patch.object(alert, "open_issue_without_incident", return_value=False)
         reconcile.start()
         self.addCleanup(reconcile.stop)
 
     def env(self, current="failure"):
-        # No real credential is needed to decide an event.
         return {"GITHUB_TOKEN": "offline-test-value", "GITHUB_REPOSITORY": "owner/repo",
                 "GITHUB_RUN_ID": "999", "RUN_ID": "999", "FORCE_FAIL": "false",
                 "PROBE_OUTCOME": current, "GITHUB_OUTPUT": str(self.output)}
@@ -352,8 +343,6 @@ class MalformedHistoryAcceptanceTests(unittest.TestCase):
                     target = target["steps"][("probe", "decide", "alert").index(location)]
                 target["name"] = value
                 cases.append((f"{location}-malformed-name-{index}", self.run_page(), jobs))
-        # Identical duplicates are still ambiguous; a conflicting second match
-        # must not be ignored just because a plausible first match was found.
         for location in ("job", "probe", "decide", "alert"):
             for conflicting in (False, True):
                 for reverse in (False, True):
@@ -382,7 +371,6 @@ class MalformedHistoryAcceptanceTests(unittest.TestCase):
         def get(path, _token):
             calls.append(path)
             if "/actions/workflows/" in path:
-                # A malformed full first page must not be silently skipped.
                 page = int(parse_qs(urlparse(path).query).get("page", ["1"])[0])
                 return copy.deepcopy(runs if page == 1 else {"total_count": 2, "workflow_runs": []})
             if not re.search(r"/actions/runs/(100|99)/jobs\?", path):
@@ -430,8 +418,6 @@ class MalformedHistoryAcceptanceTests(unittest.TestCase):
         return code, stdout, stderr, self.output.read_text()
 
     def test_every_malformed_case_preserves_failed_and_healthy_decide_policy(self):
-        # Running the actual entry point catches raw exceptions that bypass the
-        # HistoryError policy, not merely parsers that reject a fixture in isolation.
         for environment in ("staging", "prod"):
             for label, runs, jobs in self.malformed_cases(environment):
                 for current, want_code, want_event in (("failure", 0, "event=alert\n"),

@@ -27,7 +27,6 @@ class AdmissionBoundaryTests(unittest.TestCase):
         def get(path, _token):
             self.assertNotIn("/jobs?", path)
             calls.append(path)
-            # Stop a broken implementation without hanging the offline test.
             self.assertLessEqual(len(calls), 4, "filtered rows escaped the scan budget")
             page = int(parse_qs(urlparse(path).query)["page"][0])
             return {"total_count": 100, "workflow_runs": [
@@ -44,9 +43,6 @@ class AdmissionBoundaryTests(unittest.TestCase):
         self.assertLessEqual(len(calls), 4)
 
     def test_page_budget_with_healthy_samples_stays_unknown_below_scan_bound(self):
-        # The settle-closed branch requires scanned >= MAX_HISTORY_RUNS: a
-        # page budget hit with fewer scanned runs is unknown history even
-        # when every collected sample is healthy with a skipped post.
         jobs_calls = []
 
         def healthy_skipped_jobs():
@@ -74,15 +70,9 @@ class AdmissionBoundaryTests(unittest.TestCase):
                 history.previous_probe_outcomes(
                     {"GITHUB_TOKEN": "fixture", "GITHUB_REPOSITORY": "owner/repo",
                      "GITHUB_RUN_ID": "999"}, "staging")
-        # One schedule sample per page over the 4-page budget: 4 scanned
-        # samples below the bound of 5, so the settle branch must not fire.
         self.assertEqual(len(jobs_calls), 4)
 
     def test_cross_page_run_number_overlap_refuses_before_page_two_jobs(self):
-        # Later pages must contain older run numbers: page 2 reuses no id or
-        # number, but one number is newer than the page-1 minimum, so the
-        # ordering clause (not the duplicate checks) must refuse admission
-        # before any page-2 jobs fetch.
         jobs_runs = []
 
         def row(run_id, number):
@@ -138,8 +128,6 @@ class AdmissionBoundaryTests(unittest.TestCase):
             self.assertEqual(receipt["run_id"], "123" if run_id == "123" else "unknown")
             self.assertEqual(receipt["code"], "no_probe_sample")
             self.assertIsNone(receipt["event"])
-            # No sample reads no history: the receipt must not claim it did,
-            # while next_action stays none (nothing to inspect).
             self.assertIs(receipt["history_known"], False)
             self.assertEqual(receipt["next_action"], "none")
             self.assertEqual(len(out.getvalue().splitlines()), 1)

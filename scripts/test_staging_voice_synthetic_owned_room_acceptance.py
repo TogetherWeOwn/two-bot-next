@@ -77,7 +77,7 @@ OTHER_GUILD = "9999"
 TEMPLATE_NAME = "\U0001f344 Synthetic’s workshop"
 ORIGINAL_NAME = "Create a Lobby"
 TEMP_NAME = ORIGINAL_NAME + synth.RENAME_MARKER
-RESIDUE_NAME = TEMP_NAME  # a previous run's unrestored temp name: rename skipped
+RESIDUE_NAME = TEMP_NAME
 
 LIMIT_UNCERTAIN = "room user_limit write was not verified"
 INITIAL_LIMIT = 0

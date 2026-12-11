@@ -75,9 +75,8 @@ class FakeTransport:
     """Replaces http.client connections; records every attempted destination."""
 
     def __init__(self, script):
-        # script: list of (status, headers, body) returned in request order.
         self.script = list(script)
-        self.requests = []  # (scheme, host, method, selector, headers, timeout)
+        self.requests = []
 
     def connection_class(self, scheme):
         transport = self
@@ -137,9 +136,6 @@ class HistoryRedirectRefusalTests(unittest.TestCase):
             return history._get(path, token)
 
     def redirect_transport(self, status, location):
-        # A followed redirect would land on a scripted 200 with valid JSON:
-        # exactly the false "known history" outcome these tests exist to
-        # forbid.
         return FakeTransport([
             (status, headers_for(Location=location), BODY_SENTINEL.encode()),
             (200, headers_for(Content_Type="application/json"),
