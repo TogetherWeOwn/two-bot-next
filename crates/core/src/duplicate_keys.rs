@@ -122,7 +122,6 @@ mod tests {
             "true",
             "null",
             "{}",
-            // The same key in sibling objects is not a repeat.
             r#"{"a":{"x":1},"b":{"x":2}}"#,
             r#"[{"x":1},{"x":1}]"#,
         ] {

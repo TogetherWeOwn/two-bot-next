@@ -206,8 +206,6 @@ fn game_activity_report_value(
         b.total_play_ms
             .cmp(&a.total_play_ms)
             .then_with(|| b.in_voice_ms.cmp(&a.in_voice_ms))
-            // `Option<&str>` order is `None` before any `Some`, then
-            // lexicographic: untitled first among full ties, titles asc.
             .then_with(|| a.game.as_deref().cmp(&b.game.as_deref()))
             .then_with(|| b.session_count.cmp(&a.session_count))
     });
@@ -261,9 +259,6 @@ pub fn render_game_activity_discord_report(guild_id: u64, rows: &[GuildGameAggre
     if crate::message_safety::text_len(&content) <= crate::message_safety::CONTENT_LIMIT {
         return content;
     }
-    // Bound labels BEFORE serializing, never clip the finished JSON. Ten
-    // 24-unit labels (even all escaped quotes/backslashes), three 64-bit
-    // numbers per row, a u64 guild id and both notes fit below 2000 units.
     if let Some(rendered) = report["rows"].as_array_mut() {
         for row in rendered {
             if let Some(game) = row["game"].as_str() {
@@ -368,8 +363,6 @@ fn sorted_scoped_rows<'a>(
         primary_b
             .cmp(&primary_a)
             .then_with(|| secondary_b.cmp(&secondary_a))
-            // `Option<&str>` order is `None` before any `Some`, then
-            // lexicographic: untitled first among full ties, titles asc.
             .then_with(|| a.game.as_deref().cmp(&b.game.as_deref()))
             .then_with(|| b.session_count.cmp(&a.session_count))
     });
@@ -429,8 +422,6 @@ pub fn render_game_activity_discord_browse(
         .take(GAME_MIX_PAGE_ROWS)
         .copied()
         .collect();
-    // Bound labels BEFORE serializing, shrinking the cap until the whole
-    // reply (header, rows, notes) fits; ten minimal rows always fit.
     for cap in [None, Some(24), Some(16), Some(10), Some(6)] {
         let content = browse_page_text(&guild_id, &page_rows, total, page, sort, format, cap);
         if crate::message_safety::text_len(&content) <= crate::message_safety::CONTENT_LIMIT {
@@ -511,9 +502,6 @@ fn browse_page_text(
                 text.push_str("\nNo game activity recorded for this guild yet.");
             }
             for (row, label) in page_rows.iter().zip(&labels) {
-                // Inline-code the member-controlled label so Markdown in it
-                // (for example a masked link) renders inert; `discord_label`
-                // already mapped any backtick in it, so it cannot close this.
                 text.push_str(&format!(
                     "\n- `{label}` — play {} · in voice {} · {} sessions",
                     format_duration_ms(row.total_play_ms),
@@ -722,14 +710,11 @@ pub fn sessionize(
 
     for delta in ordered {
         let Some((game, is_streaming)) = session_game(delta) else {
-            // A non-playing delta closes only its own member's interval.
             if let Some(open) = open_by_user.remove(&delta.user_key) {
                 finish_open(open, voices, &mut out);
             }
             continue;
         };
-        // Merge only with this member's own previous observation: another
-        // member's interleaving deltas must not break contiguity.
         let can_merge = match open_by_user.get(&delta.user_key) {
             Some(open) => {
                 open.game == game
@@ -862,9 +847,6 @@ mod tests {
 
     #[test]
     fn interleaved_members_keep_their_own_sessions() {
-        // Two members each play Apex for 20 minutes, updates every 5 minutes
-        // offset by 1 minute. Per-user sessionization must yield 2 sessions
-        // totalling ~40 minutes, not 10 singletons totalling 10 minutes.
         let t0 = 1_750_000_000_000i64;
         let mut deltas = Vec::new();
         for step in 0..5 {
@@ -890,8 +872,6 @@ mod tests {
 
     #[test]
     fn in_voice_ms_counts_overlap_not_whole_span() {
-        // 30-minute session sharing 1 minute with a voice span must report
-        // 1 minute in-voice, not the whole 30-minute span.
         let t0 = 1_750_000_000_000i64;
         let deltas = vec![
             user_delta("user-1", t0, "Apex"),

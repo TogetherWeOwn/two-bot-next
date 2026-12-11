@@ -865,16 +865,10 @@ fn detect_copy_paste(
         };
         groups.entry((actor, channel)).or_default().push((ms, len));
     }
-    // The reported counts are these same counters: `eligible` is every
-    // eligible human message; `with_input` reuses `with_length` (usable
-    // unsigned-integer `contentLength` after the actor/channel gates).
     let coverage = DetectorInputCoverage {
         eligible,
         with_input: with_length,
     };
-    // Fail closed on sparse coverage, not only on none: when most eligible
-    // messages carry no length, the few that do are not a representative
-    // sample and no verdict (clean or flagged) is honest.
     if messages > 0 && with_length * 2 < messages {
         quality.push("copy_paste:insufficient_data".to_owned());
         return coverage;
@@ -1044,8 +1038,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         });
     }
 
-    // Coverage validation (legacy `validateCoverage`, error order preserved:
-    // the fixture compares `ingestionErrors` element-wise).
     let mut ingestion_errors: Vec<String> = Vec::new();
     let covered: HashMap<&str, &StreamCoverage> = inputs
         .coverage
@@ -1086,8 +1078,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         if f.row.event_type != "voice_session_ended" {
             return true;
         }
-        // Legacy coverage exempts missing/null durations even though missing
-        // durations are excluded by the voice-activity calculation.
         !f.meta.contains_key("durationSeconds")
             || f.meta.get("durationSeconds") == Some(&serde_json::Value::Null)
             || voice_duration_seconds(&f.meta).is_some_and(|d| d.is_finite() && d >= 0.0)
@@ -1096,7 +1086,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         ingestion_errors.push("invalid_voice_duration".to_owned());
     }
 
-    // Reconciliation (legacy `reconcile`): per-type rows plus `total`.
     let mut reconciliation: BTreeMap<String, ReconciliationBucket> = BTreeMap::new();
     for f in &facts {
         for key in [f.row.event_type.as_str(), "total"] {
@@ -1129,8 +1118,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         "incomplete"
     };
 
-    // Exclusion census (legacy `exclusionCounts`): every type × every bucket,
-    // zeros included.
     let mut exclusion_counts: BTreeMap<String, BTreeMap<String, u64>> = BTreeMap::new();
     for t in COMMUNITY_FACT_TYPES {
         let mut row = BTreeMap::new();
@@ -1151,9 +1138,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         .filter(|f| f.classification == "eligible_human")
         .collect();
 
-    // Deduplicated voice seconds per actor (legacy `unionVoiceSeconds`):
-    // encounter order preserved (insertion-ordered merge, no float-order drift).
-    // Linear: an actor-to-index map replaces the per-fact linear scan.
     let mut voice_intervals: Vec<(String, Vec<(i64, i64)>)> = Vec::new();
     let mut voice_index: HashMap<&str, usize> = HashMap::new();
     for f in &facts {
@@ -1165,9 +1149,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         }
         let start = meta_str(&f.meta, "startedAt").and_then(|s| parse_iso_millis(&s));
         let end = parse_iso_millis(&f.row.occurred_at);
-        // `Number(null) === 0`: explicit null passes the finiteness checks
-        // and the interval still merges; missing/NaN/non-finite/negative
-        // durations are dropped.
         let duration = voice_duration_seconds(&f.meta);
         let (Some(start), Some(end), Some(duration)) = (start, end, duration) else {
             continue;
@@ -1207,7 +1188,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         voice_seconds.push((actor, seconds));
     }
 
-    // Weekly-active humans: one message or 600 deduplicated voice seconds.
     let mut active: HashSet<&str> = HashSet::new();
     for f in &eligible {
         if f.row.event_type == "message_created" {
@@ -1232,8 +1212,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         .copied()
         .collect();
 
-    // Attendance: verified proofs only, deduped by occurrence:actor
-    // (legacy `attendance`; `rsvp` proof never counts).
     let mut participations: HashSet<String> = HashSet::new();
     let mut attendance_humans: HashSet<&str> = HashSet::new();
     for f in &facts {
@@ -1254,8 +1232,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         attendance_humans.insert(actor);
     }
 
-    // Bot noise over human spaces (legacy: automated bot/webhook/staff
-    // messages with `channelClass == 'human'`).
     let automated_messages = facts
         .iter()
         .filter(|f| {
@@ -1279,15 +1255,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
     };
     let bot_alert = bot_ratio.is_some_and(|r| r >= BOT_NOISE_THRESHOLD);
 
-    // First-human-reply clock (legacy `firstHumanReply`).
-    // Honest timestamps: a join, rules-accepted, own message, or reply whose
-    // `occurred_at` fails `parse_iso_millis` is excluded, never defaulted to
-    // epoch, zero, or the start time. Any exclusion sets
-    // `invalid_timestamp_dropped` for the quality note below. A join whose
-    // actor has any malformed rules-accepted clock is excluded entirely rather
-    // than falling back to the join clock. Linear: per-actor indexes plus a
-    // global time order with O(1) next-different-actor jumps replace the two
-    // per-join linear scans. Stable sorts preserve encounter order for ties.
     let mut invalid_timestamp_dropped = false;
     let mut accepted: HashMap<&str, i64> = HashMap::new();
     let mut bad_rules_actors: HashSet<&str> = HashSet::new();
@@ -1337,16 +1304,12 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         }
     }
     channel_messages.sort_by_key(|(_, ms)| *ms);
-    // Per-actor time lists in global order for O(log k) first-own lookup.
     let mut own_index: HashMap<&str, Vec<(i64, usize)>> = HashMap::new();
     for (pos, (fact, ms)) in channel_messages.iter().enumerate() {
         if let Some(actor) = fact.row.actor_id.as_deref() {
             own_index.entry(actor).or_default().push((*ms, pos));
         }
     }
-    // Global time order with O(1) next-different-actor jumps: `next_diff[i]`
-    // is the first position after `i` with a different actor, or `None` when
-    // the suffix is all the same actor.
     let mut next_diff: Vec<Option<usize>> = vec![None; channel_messages.len()];
     for i in (0..channel_messages.len().saturating_sub(1)).rev() {
         let actor_i = channel_messages[i]
@@ -1368,8 +1331,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         }
     }
     let global_times: Vec<i64> = channel_messages.iter().map(|(_, ms)| *ms).collect();
-    // Valid reply sample: joins with parseable clocks whose actor has no
-    // malformed rules-accepted clock.
     let mut reply_joins: Vec<(&str, i64)> = Vec::with_capacity(joins.len());
     for join in &joins {
         let actor = join.row.actor_id.as_deref().unwrap_or_default();
@@ -1446,7 +1407,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         pending_count: pending,
     };
 
-    // Evidence: eligible message/join/attendance actors + 600s voice actors.
     let mut humans: HashSet<&str> = HashSet::new();
     for f in &facts {
         if f.classification != "eligible_human"
@@ -1470,7 +1430,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         "sufficient"
     };
 
-    // Intervention selection (legacy `selectIntervention`).
     let selected = if coverage_state == "incomplete" {
         (
             "INGESTION_INCOMPLETE",
@@ -1530,10 +1489,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
 
     let complete = coverage_state == "complete";
 
-    // Anti-gaming observe-only layer (AC3/AC4): the event-time season scope, the
-    // season transition watermarks, and the abuse detectors. Detectors run
-    // only under complete coverage (fail-closed); voice-AFK without occupancy
-    // data yields `insufficient_data`, never a verdict.
     let (abuse_flags, abuse_candidates, mut abuse_data_quality, detector_inputs) = if complete {
         detect_abuse(&facts)
     } else {
@@ -1547,10 +1502,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
     if complete && invalid_timestamp_dropped {
         abuse_data_quality.push("first_reply:invalid_timestamp".to_owned());
     }
-    // Event-time season (AC3): the scorecard stays in its week's season even
-    // when rebuilt after a quarter change. Watermarks fire only when the week
-    // start itself is a season boundary: seasons start Monday 00:00 UTC, so
-    // the instant before a boundary week still belongs to the old season.
     let season_id = super::leveling::season_id_for_ms(week_start_ms);
     let season_watermarks = if super::leveling::season_id_for_ms(week_start_ms)
         != super::leveling::season_id_for_ms(week_start_ms.saturating_sub(1))
@@ -1610,8 +1561,6 @@ pub fn build_scorecard(inputs: ScorecardInputs) -> Result<ScorecardOutcome, Scor
         season_watermarks,
     };
 
-    // Threshold alerts (legacy): HOLD and insufficient-evidence never notify;
-    // bot-noise pins the 0.20 line into the dedupe key, others use `contract`.
     let alert_key = if recommendations_enabled
         && !["HOLD", "none_insufficient_evidence"].contains(&scorecard.intervention.code.as_str())
     {
@@ -1669,16 +1618,13 @@ mod tests {
 
     #[test]
     fn tick_fires_each_monday_exactly_once() {
-        // Week boundary: Sunday night never fires, Monday 06:15 fires once.
         assert_eq!(scorecard_tick(ms("2026-09-06T23:59:00.000Z"), None), None);
         let monday = ms("2026-09-07T06:15:00.000Z");
         assert_eq!(scorecard_tick(monday, None), Some("2026-09-07".to_owned()));
-        // Same Monday, later tick: already attempted, no second fire.
         assert_eq!(
             scorecard_tick(ms("2026-09-07T06:45:00.000Z"), Some("2026-09-07")),
             None
         );
-        // Next Monday fires again under its own key.
         assert_eq!(
             scorecard_tick(ms("2026-09-14T06:15:00.000Z"), Some("2026-09-07")),
             Some("2026-09-14".to_owned())
@@ -1699,7 +1645,6 @@ mod tests {
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect(),
         );
-        // A bot posting through a webhook is one bot bucket, not two.
         let both = ClassifyInput {
             webhook_id: Some("w".to_owned()),
             ..input("x", true)
@@ -1794,7 +1739,6 @@ mod tests {
 
     #[test]
     fn incomplete_coverage_fails_closed_with_null_numerators() {
-        // A process started mid-week cannot cover the whole closed week.
         let mut partial = cover();
         partial[0].covered_from = "2026-09-03T00:00:00.000Z".to_owned();
         let mut inp = inputs(vec![]);
@@ -1936,8 +1880,6 @@ mod tests {
 
     #[test]
     fn kill_switch_disables_recommendations_after_two_corrections() {
-        // Incomplete ingestion plus two operator corrections: HOLD-equivalent
-        // INGESTION_INCOMPLETE with recommendations off.
         let mut inp = inputs(vec![]);
         inp.coverage = vec![];
         inp.correction_cycles = 2;
@@ -1951,11 +1893,6 @@ mod tests {
 
     #[test]
     fn copy_paste_sparse_lengths_stay_insufficient_data() {
-        // Mixed coverage: most eligible messages carry no length and only a
-        // few do (the bot-mention shape a deployment without MESSAGE_CONTENT
-        // would produce if mentions were measured). Even though the five
-        // length-carrying messages would flag on their own, the detector
-        // must report insufficient data and no verdict.
         let rows: Vec<FactRow> = (0..15)
             .map(|i| FactRow {
                 id: i + 1,

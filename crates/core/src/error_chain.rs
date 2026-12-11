@@ -208,7 +208,6 @@ pub fn db_cause(error: &sqlx::Error) -> &'static str {
             ErrorKind::NotNullViolation => "not_null_violation",
             ErrorKind::CheckViolation => "check_violation",
             ErrorKind::ExclusionViolation => "exclusion_violation",
-            // `ErrorKind::Other` and any future kind: never the code/message.
             _ => "database",
         },
         sqlx::Error::PoolTimedOut => "pool_timeout",

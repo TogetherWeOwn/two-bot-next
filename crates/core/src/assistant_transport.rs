@@ -698,8 +698,6 @@ mod tests {
 
     #[test]
     fn debug_never_exposes_endpoint_or_bodies() {
-        // Config refuses query credentials; keep an admitted path sentinel
-        // and exercise query redaction on the raw request/response types too.
         let endpoint = "https://assistant.example.com/hunter2-path";
         let validated = AssistantTransportConfig::from_assistant_config(
             &assistant_config(endpoint).expect("fixture endpoint must parse"),

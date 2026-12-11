@@ -281,8 +281,6 @@ fn truncate_discord_content(content: &str) -> String {
     format!("{}...", utf16_prefix(content, 1_996))
 }
 
-// JS string limits count UTF-16 units. Never slice a Rust string at a byte
-// offset: even the static separator is non-ASCII, and metadata may be Unicode.
 fn utf16_prefix(value: &str, limit: usize) -> String {
     crate::message_safety::truncate(value, limit)
 }
@@ -354,9 +352,6 @@ pub fn route_for_sink(
     else {
         return SinkRoute::StoreOnly;
     };
-    // Legacy: `requestedChannelId && options.guildId &&
-    // event.guildId === options.guildId`. Mirrors stay disabled unless events
-    // are constrained to one configured guild.
     if mirror_guild_id.is_some_and(|g| !g.is_empty() && g == event.guild_id) {
         SinkRoute::Mirror {
             mirror_channel_id: requested.to_owned(),
@@ -463,30 +458,24 @@ mod tests {
             "guild-1".to_owned(),
             "AT".to_owned(),
         );
-        // Same guild: mirrors.
         assert_eq!(
             route_for_sink(&event, &channels, &configured, Some("guild-1"), true),
             SinkRoute::Mirror {
                 mirror_channel_id: "audit-ch".to_owned()
             }
         );
-        // Different guild: wrong-guild, even though a channel is configured.
         assert_eq!(
             route_for_sink(&event, &channels, &configured, Some("other"), true),
             SinkRoute::WrongGuild {
                 requested_channel_id: "audit-ch".to_owned()
             }
         );
-        // No guild fence: mirrors disabled (legacy `mirrors are disabled
-        // unless events are constrained to one configured guild`).
         assert_eq!(
             route_for_sink(&event, &channels, &configured, None, true),
             SinkRoute::WrongGuild {
                 requested_channel_id: "audit-ch".to_owned()
             }
         );
-        // Source is a mirror channel: tamper loop, never mirrored — but the
-        // durable write result is preserved.
         event.source_channel_id = Some("audit-ch".to_owned());
         assert_eq!(
             route_for_sink(&event, &channels, &configured, Some("guild-1"), true),
@@ -496,7 +485,6 @@ mod tests {
             route_for_sink(&event, &channels, &configured, Some("guild-1"), false),
             SinkRoute::TamperLoop { stored: false }
         );
-        // Unconfigured family: store only.
         let bare = AuditEvent::new(
             "e2".to_owned(),
             AuditKind::VoiceJoin,
@@ -517,7 +505,6 @@ mod tests {
 
     #[test]
     fn kill_switch_matches_legacy_transitions() {
-        // Boot clear: silent.
         let d = KillSwitchSnapshot {
             observed_halted: None,
             halted: false,
@@ -532,7 +519,6 @@ mod tests {
                 observed_halted: Some(false)
             }
         );
-        // Boot halted: engaged, once.
         let d = KillSwitchSnapshot {
             observed_halted: None,
             halted: true,
@@ -540,7 +526,6 @@ mod tests {
         }
         .decide();
         assert_eq!(d.log, Some(KillSwitchLog::Engaged));
-        // Steady state: silent.
         let d = KillSwitchSnapshot {
             observed_halted: Some(true),
             halted: true,
@@ -548,7 +533,6 @@ mod tests {
         }
         .decide();
         assert_eq!(d.log, None);
-        // Transitions log.
         let d = KillSwitchSnapshot {
             observed_halted: Some(true),
             halted: false,
@@ -556,7 +540,6 @@ mod tests {
         }
         .decide();
         assert_eq!(d.log, Some(KillSwitchLog::Disengaged));
-        // Read failure fails open with its own line, observation unchanged.
         let d = KillSwitchSnapshot {
             observed_halted: Some(true),
             halted: true,

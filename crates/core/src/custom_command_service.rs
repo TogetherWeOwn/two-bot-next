@@ -50,15 +50,10 @@ pub async fn put(
     let mut tx = pool.begin().await?;
     store::lock_command_capacity(&mut tx, guild).await?;
     let existing = store::get_command(&mut *tx, guild, &input.name).await?;
-    // The additive voice surface must not strand a pre-existing saved myroom.
-    // Same-name maintenance cannot create a collision; voice slash dispatch
-    // still takes precedence when enabled. Fresh writes stay reserved.
     if existing.is_some() && KEPT_ON_MAINTENANCE.contains(&input.name.as_str()) {
         builtins.remove(input.name.as_str());
     }
     let rows = store::list_commands(&mut *tx, guild).await?;
-    // Capacity counts publication slots, not the wider write-reservation set:
-    // `templateassistant` and dark names block writes but occupy no slot.
     let validation = validate_put_input(input, &builtins).and_then(|()| {
         check_capacity(
             rows.len(),
@@ -147,8 +142,6 @@ pub async fn clone_command(
         text_trigger: None,
         enabled: source.enabled,
     };
-    // An old writer may not honor the guild lock. Never fall back to the put
-    // upsert when it wins the destination key after our absent-name check.
     if !store::create_command(&mut *tx, &row, actor, at).await? {
         return Err(ServiceError::DestinationExists);
     }
@@ -247,9 +240,6 @@ pub async fn set_enabled(
         ));
     }
     if request.enabled {
-        // Resuming republishes the definition, so the stored row must still
-        // pass the write rules. Pausing only removes it from the set and
-        // needs no content check. Refusals stay zero-write: no audit fact.
         let mut reserved = reserved_command_names();
         if KEPT_ON_MAINTENANCE.contains(&row.name.as_str()) {
             reserved.remove(row.name.as_str());
@@ -272,7 +262,6 @@ pub async fn set_enabled(
         Some(row),
         request.enabled,
     );
-    // The guards above prove a real flip, which always audits.
     let audit = decision.audit.as_ref().expect("changed toggle audits");
     store::audit(&mut *tx, audit, request.audit_id, request.at).await?;
     tx.commit().await?;
@@ -313,9 +302,6 @@ pub async fn edit(
     let mut tx = pool.begin().await?;
     store::lock_command_capacity(&mut tx, request.guild).await?;
     let existing = store::get_command(&mut *tx, request.guild, request.name).await?;
-    // The additive voice surface must not strand a pre-existing saved myroom.
-    // Same-name maintenance cannot create a collision; voice slash dispatch
-    // still takes precedence when enabled. Fresh writes stay reserved.
     let mut reserved = reserved_command_names();
     if existing.is_some() && KEPT_ON_MAINTENANCE.contains(&request.name) {
         reserved.remove(request.name);
@@ -349,7 +335,6 @@ pub async fn edit(
         }
     }
     store::update_command_fields(&mut *tx, &merged, request.actor, request.at).await?;
-    // The guards above prove a real change, which always audits.
     let audit = decision.audit.as_ref().expect("changed edit audits");
     store::audit(&mut *tx, audit, request.audit_id, request.at).await?;
     tx.commit().await?;
@@ -412,8 +397,6 @@ pub async fn import(
     let diff = match diff_import(&existing, parsed, &builtins, parsed.overwrite) {
         Ok(diff) => diff,
         Err(err) => {
-            // Nothing is written; the rejection fact must survive the
-            // rollback, so it commits on its own connection.
             tx.rollback().await?;
             let record = AuditRecord {
                 guild_id: guild.to_owned(),
@@ -432,8 +415,6 @@ pub async fn import(
     };
     let planned: HashSet<usize> = diff.accepted_entry_indices.iter().copied().collect();
     let preexisting: HashSet<&str> = existing.iter().map(|row| row.name.as_str()).collect();
-    // Enabled flags as the sequential legacy loop would see them: stored rows
-    // first, then earlier rows of this same import.
     let mut enabled: HashMap<&str, bool> = existing
         .iter()
         .map(|row| (row.name.as_str(), row.enabled))
@@ -443,8 +424,6 @@ pub async fn import(
     let mut imported = 0usize;
     for (index, entry) in parsed.entries.iter().enumerate() {
         let name: &str = &entry.name;
-        // Audit identity follows the original parsed occurrence, including
-        // rejections, rather than renumbering only the accepted entries.
         let occurrence = occurrences.get(name).copied().unwrap_or(0);
         occurrences.insert(name, occurrence + 1);
         if !planned.contains(&index) {
@@ -459,8 +438,6 @@ pub async fn import(
             text_trigger: entry.text_trigger.clone(),
             enabled: live,
         };
-        // `created_by`/`created_at` only matter for fresh rows; the upsert
-        // preserves them on conflict.
         store::put_command(&mut *tx, &row, actor, actor, at, at).await?;
         enabled.insert(name, live);
         let created = !seen.contains(name) && !preexisting.contains(name);
@@ -492,8 +469,6 @@ pub async fn import(
             "imported:{imported},skipped:{skipped},conflicts:{}",
             conflicts.len()
         ),
-        // Conflict names replay verbatim (see the `import` docs): a JSON
-        // array, never message content, so names with separators survive.
         reason: Some(serde_json::to_string(&conflicts).unwrap_or_else(|_| "[]".to_owned())),
     };
     store::audit(&mut *tx, &summary, &format!("{audit_id}#summary"), at).await?;

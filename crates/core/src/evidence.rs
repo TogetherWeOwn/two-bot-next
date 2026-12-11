@@ -385,7 +385,6 @@ impl EvidenceLedger {
                     && action.event_type.is_none_or(|kind| r.event_type == kind)
             };
             let mut best: Option<usize> = None;
-            // Pass 1: exact key hint, without overriding the event-kind pin.
             if let Some(hint) = action.key_hint.as_deref() {
                 best = self
                     .receipts
@@ -393,7 +392,6 @@ impl EvidenceLedger {
                     .enumerate()
                     .position(|(i, r)| !claimed.contains(&i) && r.key == hint && compatible(r));
             }
-            // Pass 2: nearest same-family receipt inside the window.
             if best.is_none() {
                 let expected_ms = parse_iso_millis(&action.expected_at);
                 let mut best_dist = i64::MAX;
@@ -423,8 +421,6 @@ impl EvidenceLedger {
                 Some(i) => {
                     claimed.insert(i);
                     let r = &self.receipts[i];
-                    // Same-key twins are one redelivery set: claim them all, and
-                    // a committed write anywhere in the set wins over duplicates.
                     let mut committed = r.inserted;
                     let received_at = r.received_at.clone();
                     let key = r.key.clone();
@@ -612,9 +608,6 @@ pub fn parse_expected_actions(json: &str) -> Result<Vec<ExpectedInput>, String> 
     Ok(items)
 }
 
-// Parse the entire boundary string, then format the parsed instant so the
-// legacy matcher receives at most nanosecond precision. No parser details or
-// untrusted strings may reach diagnostics.
 fn canonical_utc_timestamp(value: &str) -> Option<String> {
     let format = time::format_description::well_known::Rfc3339;
     let at = time::OffsetDateTime::parse(value, &format).ok()?;
@@ -687,8 +680,6 @@ pub fn build_soak_ledger(
             family: item.family,
             event_type: item.event_type,
             expected_at: item.expected_at.clone(),
-            // No key material: only a receipt of the witnessed event kind can
-            // match inside the window. Sibling milestones stay collateral.
             key_hint: None,
         });
         if let Some(disposition) = item.disposition {
@@ -699,7 +690,6 @@ pub fn build_soak_ledger(
     for (ordinal, event_type, recorded_at) in rows {
         ledger.record_store_receipt(format!("r{ordinal}"), event_type, recorded_at, true);
     }
-    // Propagate the workflow's own overflow flag with no new receipts.
     ledger.ingest(Vec::new(), truncated);
     Ok(ledger)
 }
@@ -792,8 +782,6 @@ impl<S: FunnelStore> FunnelStore for ReceiptingStore<S> {
         self.inner.has_event(guild_id, member_id, event_type)
     }
 
-    // Forwarded explicitly: the trait default is a no-op, which would silently
-    // drop invite snapshots when wrapping a durable store.
     fn stage_invite_snapshot(&self, snapshot: crate::gateway_funnel::InviteSnapshotWrite) {
         self.inner.stage_invite_snapshot(snapshot);
     }

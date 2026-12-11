@@ -155,7 +155,6 @@ pub async fn run_sweep_budgeted(
     if budget.max_pages == 0 {
         return Err(zero_page_budget());
     }
-    // Validate the supplied time even when resuming, as for a fresh pass.
     let fresh = SweepCursor::new(now, days)?;
     let mut progress = resume.unwrap_or(fresh);
     let (outcome, completed) = run_sweep_inner(pool, None, &mut progress, Some(budget)).await?;
@@ -175,11 +174,7 @@ async fn run_sweep_inner(
     if budget.is_some_and(|budget| budget.max_pages == 0) {
         return Err(zero_page_budget());
     }
-    // Keep cutoff and event timestamps fixed across passes.
     let (now_ms, days) = (progress.now_ms, progress.days);
-    // The cutoff is computed in Rust (legacy `Date.now() - days * 86_400_000`)
-    // and binds as one ISO timestamp: no interval arithmetic in SQL, and the
-    // same millisecond feeds both the query and the outcome stamp.
     let cutoff_ms = super::inactivity::inactivity_cutoff_ms(now_ms, days);
     let cutoff = super::funnel::format_iso_millis(cutoff_ms);
     /// One sweep row: guild, member, last-seen, flagged-at, bot flag.
@@ -196,25 +191,9 @@ async fn run_sweep_inner(
     fn epoch_millis(dt: &sqlx::types::time::OffsetDateTime) -> i64 {
         dt.unix_timestamp() * 1000 + i64::from(dt.millisecond())
     }
-    // Progress is structural, not observational: pages advance a composite
-    // `(guild_id, member_id)` cursor along PRIMARY KEY order, so each page is
-    // disjoint from every earlier page by construction. Rows that stay
-    // eligible after being visited — a full page whose events already exist
-    // but whose projections lag, or a page MemberJoin reopens by clearing
-    // `inactive_flagged_at` — can never pin the window or hide the writable
-    // tail behind them: the cursor has already moved past their keys. A page
-    // therefore ends the sweep only when it comes back empty or short, never
-    // because its rows were seen before.
     let mut written: Vec<(String, String)> = Vec::with_capacity(SWEEP_PAGE_ROWS);
     let mut outcome = InactivityOutcome { flagged: vec![] };
     let deadline_reached = || budget.is_some_and(|budget| Instant::now() >= budget.deadline);
-    // Keyset paging seeks strictly past the last safe key instead of using
-    // OFFSET (an offset would skip members the earlier pages just flagged).
-    // `$3` is false before progress exists, when `$4`/`$5` are empty and
-    // ignored. Suppressed members are excluded here, not only at the per-write
-    // gate: they never leave the eligible set, so without the exclusion a
-    // suppressed prefix would fill whole pages. The per-write check handles
-    // opt-outs that land between the select and the write.
     macro_rules! select_members {
         ($guild_filter:literal) => {
             concat!(
@@ -291,8 +270,6 @@ async fn run_sweep_inner(
         outcome.flagged.extend(page.flagged);
         let mut previous_key = None;
         for flagged in &outcome.flagged[page_start..] {
-            // Reaching the next candidate proves the previous transaction
-            // committed or rolled back, including every early `continue`.
             if let Some(key) = previous_key.take() {
                 progress.cursor = Some(key);
             }
@@ -306,22 +283,9 @@ async fn run_sweep_inner(
                 &flagged.occurred_at,
             );
             let mut tx = pool.begin().await?;
-            // Serialize with concurrent opt-outs so a sweep that selected the
-            // member before the opt-out cannot write after the purge. Lock order
-            // matches `opt_out_member`'s sorted order; ROW EXCLUSIVE never blocks
-            // other writers. The select already excludes suppressed members;
-            // this is the TOCTOU gate for opt-outs landing between the select
-            // and the write: a suppressed pair is skipped, since the flag event
-            // would otherwise recreate per-user data the purge just removed.
             sqlx::query("LOCK TABLE events, members, privacy_opt_outs IN ROW EXCLUSIVE MODE")
                 .execute(&mut *tx)
                 .await?;
-            // Revalidate the initial SELECT's eligibility atomically with the
-            // write: the member may have become active, left, become a bot, or
-            // been flagged by a concurrent sweep after selection. `FOR UPDATE`
-            // pins the row so a concurrent winner commits first and this
-            // transaction observes its flag stamp; a stale candidate rolls back
-            // with no event, no flag mutation, and no outcome entry.
             type FreshRow = (
                 Option<sqlx::types::time::OffsetDateTime>,
                 Option<sqlx::types::time::OffsetDateTime>,
@@ -389,11 +353,6 @@ async fn run_sweep_inner(
             .await?
                 > 0
             {
-                // Already flagged in an earlier sweep: the outcome still reports
-                // the member, but there is no new write to gate. The lagging
-                // projection is deliberately left alone — repairing it here
-                // would rewrite another sweep's outcome — and the keyset
-                // cursor advances past such pages regardless of write outcome.
                 written.push((flagged.guild_id.clone(), flagged.member_id.clone()));
             }
             tx.commit().await?;
@@ -403,8 +362,6 @@ async fn run_sweep_inner(
             break true;
         }
     };
-    // Linear membership: one set build, one O(1) probe per outcome, and the
-    // probes borrow, so the filter clones nothing per item.
     let written_set: HashSet<(&str, &str)> = written
         .iter()
         .map(|(guild_id, member_id)| (guild_id.as_str(), member_id.as_str()))
@@ -436,9 +393,6 @@ mod tests {
         url: &str,
     ) -> Result<(Pool<Postgres>, String), sqlx::Error> {
         let options: PgConnectOptions = url.parse()?;
-        // No DATABASE_URL or inherited credentials: tests accept only the
-        // approved agent container or the ephemeral Postgres service in
-        // GitHub Actions (see the `agent-testdb` service).
         let host = options.get_host();
         assert!(
             host == "agent-testdb"
@@ -451,8 +405,6 @@ mod tests {
             "agent_test",
             "test-container-only user"
         );
-        // No shared fixed-name fixtures: each invocation owns its schema,
-        // including concurrent invocations of the same test in other processes.
         static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -468,7 +420,6 @@ mod tests {
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        // SAFETY: only the guarded identifier interpolates; values bind.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -477,11 +428,6 @@ mod tests {
             .max_connections(3)
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await?;
-        // The sweep reads/writes the S6-owned funnel tables; this test needs
-        // 0001 only (0310/0311 are unrelated). `members.is_bot` defaults
-        // FALSE per 0001, matching legacy. The sweep's suppression gate
-        // needs the opt-out table too (suppression-only, like other
-        // lifecycle writers); no rows are seeded unless a test inserts one.
         sqlx::raw_sql(include_str!("../../cutover/migrations/0001_funnel.sql"))
             .execute(&pool)
             .await?;
@@ -510,7 +456,6 @@ mod tests {
 
     async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
         assert!(is_test_schema_name(schema));
-        // SAFETY: guarded by `is_test_schema_name` (see `test_pool`).
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(pool)
             .await
@@ -588,8 +533,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["quiet"]
         );
-        // The event row exists with the legacy repeatable key shape; the
-        // projection stamps `inactive_flagged_at`.
         let events: Vec<(String,)> = sqlx::query_as(
             "SELECT idempotency_key FROM events WHERE event_type = 'member_inactive'",
         )
@@ -605,10 +548,6 @@ mod tests {
         .await
         .expect("flag timestamp");
         assert_eq!(flagged_at.0.as_deref(), Some("2026-09-07T00:00:00.000Z"));
-        // Second sweep: no double-flag, no new rows. Read-only apart from the
-        // first flag — and no message, DM, or ping is ever emitted (the
-        // outcome type carries no notification surface; assert the events
-        // table holds exactly the one flag row).
         let second = run_sweep(&pool, "2026-09-07T01:00:00.000Z", 14)
             .await
             .expect("second sweep");
@@ -630,9 +569,6 @@ mod tests {
             eprintln!("skipping inactivity_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // Nobody is quiet: one recently active member and one bot. The legacy
-        // `flagInactive` still selects zero rows and writes zero events — an
-        // empty window is a successful no-op, not an error.
         seed_member(
             &pool,
             "active",

@@ -803,8 +803,6 @@ pub async fn admit_entry(
     {
         return Ok(EntryAdmission::Closed);
     }
-    // Role ids originate as typed, nonzero Discord Role options. Deserialize
-    // the exact stored schema; never trust component-supplied requirements.
     let requirements: crate::giveaway::GiveawayRequirements =
         serde_json::from_value(row.requirements_json.clone())
             .map_err(|_| sqlx::Error::Protocol("invalid giveaway requirements".into()))?;
@@ -827,8 +825,6 @@ pub async fn admit_entry(
     if exists {
         return Ok(EntryAdmission::AlreadyEntered);
     }
-    // A second, durable budget fences independent runtimes and restarts. Take
-    // it after the giveaway lock consistently; no path takes these in reverse.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("giveaway-entry:{guild_id}:{user_id}"))
         .execute(&mut *tx)
@@ -1069,9 +1065,6 @@ async fn surface_audit(
     outcome: &str,
 ) -> Result<(), sqlx::Error> {
     let mut id = format!("{action}:{}:{}", row.guild_id, row.id);
-    // These transitions may legitimately recur, even at the same timestamp.
-    // A per-write suffix is not a durable interaction replay key. Keep create
-    // and cancel identities unchanged, and never suppress an audit conflict.
     if matches!(
         action,
         "giveaway.pause" | "giveaway.resume" | "giveaway.extend"

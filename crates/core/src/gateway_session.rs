@@ -165,8 +165,6 @@ pub fn boot_decision_with_policy(
     let (action, resume_endpoint_policy_refused) = match (directive, saved) {
         (BootDirective::ForceIdentify, _) => (DiscardAndIdentify, false),
         (BootDirective::None, None) => (Identify, false),
-        // An empty endpoint may already have been normalized during persistence.
-        // Missing, stale and future-dated checkpoints cannot establish a refusal.
         (BootDirective::None, Some(saved))
             if saved.session_id.is_empty()
                 || saved.resume_url.is_empty()

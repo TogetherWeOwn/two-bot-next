@@ -25,8 +25,6 @@ use crate::{
     Snowflake,
 };
 
-// --- store seam ---------------------------------------------------------------
-
 /// What `record` reports: whether the row was new (idempotency-key winner).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RecordOutcome {
@@ -150,8 +148,6 @@ impl FunnelStore for MemStore {
         at: &str,
         _family: AnalyticsCategory,
     ) {
-        // In-memory replay double: no guild settings row exists here, so the
-        // family gate lives at the durable commit, not in this map.
         let mut inner = self.inner.lock().expect("store lock");
         let entry = inner.activity.entry((guild_id, member_id)).or_default();
         if entry.is_empty() || entry.as_str() < at {
@@ -182,8 +178,6 @@ impl FunnelStore for MemStore {
         for rung in MESSAGE_RUNGS {
             match filled.get(&rung) {
                 None => {
-                    // Redelivery guard: same instant as the rung below is the
-                    // same message, not a new one.
                     if below.is_some_and(|b| at <= b) {
                         return None;
                     }
@@ -253,8 +247,6 @@ impl crate::membership::MembershipStore for MemStore {
         RecordOutcome { inserted: true }
     }
 }
-
-// --- collaborator seams (S4/S5 own the implementations) ------------------------
 
 /// Leveling award outcome: whether a level was crossed and the new level.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -429,8 +421,6 @@ impl FactsSink for NoopFacts {
     fn record_voice_ended(&self, _fact: VoiceEndedFact<'_>) {}
 }
 
-// --- inputs --------------------------------------------------------------------
-
 /// Join attribution input (invite tracker / expected-joins resolved upstream).
 #[derive(Debug, Clone)]
 pub struct JoinInput {
@@ -550,8 +540,6 @@ impl HandlerOutcome {
         }
     }
 }
-
-// --- handlers -------------------------------------------------------------------
 
 /// Render a `voice_session_end` metadata blob in legacy byte order
 /// (`startKnown`, `startedAt`, `durationSeconds`). Values serialize via serde;
@@ -719,11 +707,6 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
             }
         }
 
-        // One message fills at most one rung: the lowest empty one. The loop
-        // is for the two-process race — the bot and the website can both read
-        // the same empty rung, and the idempotency key lets exactly one have
-        // it. It cannot spin: every iteration either fills a rung or finds the
-        // ladder full.
         for _ in 0..MESSAGE_RUNGS.len() {
             let Some(rung) = self.store.next_message_rung(i.guild_id, i.member_id, &at) else {
                 return HandlerOutcome {
@@ -873,8 +856,6 @@ impl<S: FunnelStore, L: LevelingHook, F: FactsSink> FunnelHandlers<S, L, F> {
                 }
             }
         }
-        // Leaving at T proves presence up to T: recency moves to the stamped
-        // time, never raw garbage (which would throw on timestamptz).
         self.store.touch_activity(
             i.guild_id,
             i.member_id,
@@ -1024,8 +1005,6 @@ mod tests {
 
     #[test]
     fn bot_join_is_captured_but_never_funnel_counted() {
-        // Bots are captured in facts but write no funnel row: the fact fires
-        // first and the bot gate returns before `store.record`.
         let (h, spy) = spied();
         let out = h.on_join(JoinInput {
             is_bot: true,
@@ -1081,7 +1060,6 @@ mod tests {
                 None,
             ]
         );
-        // Bots, webhooks, staff automation, capture-only: recency-only, no rung.
         for variant in [
             MessageInput {
                 is_bot: true,
@@ -1126,7 +1104,6 @@ mod tests {
             first.event.map(|e| e.event_type),
             Some(EventType::FirstMessage)
         );
-        // Same instant redelivery: no second rung.
         let dup = h.on_message(MessageInput {
             guild_id: G,
             member_id: M,
@@ -1173,7 +1150,6 @@ mod tests {
             channel_id: 11,
             occurred_at: Some(at.to_owned()),
         });
-        // Same-tick end(A)+start(B) share the instant but not the key.
         let starts = h
             .store
             .rows()
@@ -1263,7 +1239,6 @@ mod tests {
             .collect();
         assert_eq!(ends.len(), 1, "exactly one end row");
         let end = &ends[0];
-        // Credited to the session's channel, not the leave frame's.
         assert_eq!(end.source, "channel:10");
         assert_ne!(end.occurred_at, "garbage", "garbage is never stored");
         let stamped = parse_iso_millis(&end.occurred_at).expect("stamp parses");
@@ -1294,7 +1269,6 @@ mod tests {
             xp.voice.lock().expect("voice awards").is_empty(),
             "no duration, no XP"
         );
-        // Recency moves to the stamped time, never the garbage.
         assert_eq!(h.store.activity(G, M), Some(end.occurred_at.clone()));
     }
 
@@ -1345,8 +1319,6 @@ mod tests {
             Some(EventType::MemberLeave)
         );
         assert_eq!(h.voice_sessions.lock().expect("lock").open_count(), 0);
-        // Idempotent: second leave writes the row again (repeatable key) but
-        // finds no session to close.
         h.on_leave(
             G,
             M,

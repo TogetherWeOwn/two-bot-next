@@ -42,7 +42,6 @@ pub enum PreviewRateDecision {
 
 #[derive(Debug, Default)]
 struct ActorBucket {
-    // Nanosecond ticks since the limiter was created.
     last_admit: Option<u128>,
     hour: VecDeque<u128>,
     day: VecDeque<u128>,

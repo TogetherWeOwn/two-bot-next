@@ -99,17 +99,10 @@ impl GatewayFunnelBuffer {
 
 impl FunnelStore for GatewayFunnelBuffer {
     fn stage_invite_snapshot(&self, mut snapshot: InviteSnapshotWrite) {
-        // Clamp before the counterpart match: the queued `StoreAll` tail this
-        // replaces was already clamped at ingest, so an unclamped staged copy
-        // would miss the match and write twice. Silent: the ingest warn above
-        // already named this code.
         for state in &mut snapshot.states {
             state.uses = crate::invites::saturate_invite_uses(state.uses);
         }
         let mut pending = self.pending.lock().expect("funnel buffer");
-        // The persistent tracker has just staged this same mutation through
-        // InviteSnapshotStore. Replace only that matching tail with the receipt-
-        // stamped form, not unrelated/directly staged snapshot writes.
         let counterpart = if snapshot.replace_all {
             let live: HashSet<String> = snapshot.states.iter().map(|s| s.code.clone()).collect();
             matches!(pending.snapshots.as_slice(), [..,
@@ -202,9 +195,6 @@ impl InviteSnapshotStore for GatewayFunnelBuffer {
     }
 
     fn store_all(&self, guild_id: Snowflake, states: &[InviteState]) {
-        // Discord counters are `u64`; the column is INTEGER. Clamp at ingest
-        // so the queued flush can never poison the dispatch transaction, and
-        // warn once per saturated code (identifiers only, never the counter).
         let mut states = states.to_vec();
         for state in &mut states {
             let uses = crate::invites::saturate_invite_uses(state.uses);

@@ -442,17 +442,12 @@ impl RepeatTracker {
             keep,
         );
         if observation != RepeatObservation::Create {
-            // REST may return a future revision while older CREATEs are queued.
-            // Inspect edits against CREATE history without replacing a row or
-            // inserting one that could evict history needed by that batch.
             return probe.window_matches(self.rows.get(&key).map_or(&[], Vec::as_slice));
         }
         let rows = self.rows.entry(key).or_default();
         if rows.iter().any(|row| {
             row.message_id == message.message_id && row.at_ms > message.observed_timestamp_ms
         }) {
-            // An older CREATE cannot replace a newer retained observation
-            // of the same message.
             return probe.window_matches(rows);
         }
         rows.retain(|row| row.message_id != message.message_id && row.at_ms >= cutoff);
@@ -462,8 +457,6 @@ impl RepeatTracker {
             digest,
             at_ms: message.observed_timestamp_ms,
         });
-        // Retain the newest CREATE observations by message clock, not arrival
-        // order, after evaluating this message's bounded interval.
         rows.sort_by_key(|row| row.at_ms);
         if rows.len() > keep {
             rows.drain(..rows.len() - keep);
@@ -1066,13 +1059,11 @@ mod tests {
             check("this is spamword here", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Substring of a longer word does not match.
         assert_eq!(check("this is spamwordish", &policy), None);
         assert_eq!(
             check("as spamword!", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Evasion: zero-width joiners and spaces between letters still match.
         assert_eq!(
             check("s\u{200B}p\u{200C}am\u{200D}word", &policy),
             Some(AutomodFilter::BadWords)
@@ -1081,12 +1072,10 @@ mod tests {
             check("s p a m w o r d", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Full-width input normalizes before matching.
         assert_eq!(
             check("ＳＰＡＭＷＯＲＤ", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Clean text passes all filters.
         assert_eq!(check("hello world, good game tonight", &policy), None);
     }
 
@@ -1100,17 +1089,14 @@ mod tests {
         assert_eq!(match_automod(&msg, &policy, &mut repeats), None);
         msg.message_id = "100000000000000002".to_owned();
         assert_eq!(match_automod(&msg, &policy, &mut repeats), None);
-        // Third identical message trips the default count of 3.
         msg.message_id = "100000000000000003".to_owned();
         assert_eq!(
             match_automod(&msg, &policy, &mut repeats),
             Some(AutomodFilter::RepeatedMessage)
         );
-        // Different text does not trip.
         let mut other = message("entirely different words");
         other.message_id = "100000000000000004".to_owned();
         assert_eq!(match_automod(&other, &policy, &mut repeats), None);
-        // Outside the 30s window the streak resets.
         msg.message_id = "100000000000000005".to_owned();
         msg.observed_timestamp_ms = 1_000_000 + 31_000;
         assert_eq!(match_automod(&msg, &policy, &mut repeats), None);
@@ -1143,8 +1129,6 @@ mod tests {
             check("see discord.com/invite/xyz789 ok", &policy),
             Some(AutomodFilter::InviteLink)
         );
-        // A bare `discord.gg` with no invite code is not an invite — but the
-        // bare-domain rule still flags it as an external link (legacy parity).
         assert_eq!(
             check("plain discord.gg with no code", &policy),
             Some(AutomodFilter::ExternalLink)
@@ -1164,7 +1148,6 @@ mod tests {
             check("visit https://evil.example.com now", &policy),
             Some(AutomodFilter::ExternalLink)
         );
-        // Bare domains count; dotted filenames do not.
         assert_eq!(
             check("see evil.example.com ok", &policy),
             Some(AutomodFilter::ExternalLink)
@@ -1397,10 +1380,8 @@ mod tests {
 
     #[test]
     fn export_validation_accepts_empty_and_refuses_non_arrays() {
-        // An empty guild export is usable: zero rules, no problems.
         let rules = validate_automod_rules(&serde_json::json!([])).expect("empty is valid");
         assert!(rules.is_empty());
-        // `null` and scalar payloads are refused, not treated as zero rules.
         for payload in [
             serde_json::json!(null),
             serde_json::json!("rules"),
@@ -1431,10 +1412,8 @@ mod tests {
         ]);
         let first = validate_automod_rules(&payload).expect("valid");
         assert_eq!(first.len(), 2);
-        // The extra fields pass through: the raw rule is unchanged.
         assert_eq!(first[0].raw, payload[0]);
         assert_eq!(first[1].raw, payload[1]);
-        // Repeated validation is identical — the validator is a pure check.
         let second = validate_automod_rules(&payload).expect("valid again");
         assert_eq!(first, second);
     }

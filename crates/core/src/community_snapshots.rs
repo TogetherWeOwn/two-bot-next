@@ -604,22 +604,18 @@ mod tests {
             matched.iter().map(|r| r.key).collect::<Vec<_>>(),
             RankKey::ALL
         );
-        // Case-insensitive names still match (Discord names vary).
         let upper: Vec<(String, String)> = roles
             .iter()
             .map(|(id, name)| (id.clone(), name.to_uppercase()))
             .collect();
         assert!(match_rank_roles(&upper).is_some());
-        // Missing rung → whole ladder unusable.
         assert!(match_rank_roles(&roles[..4]).is_none());
-        // Duplicate name → ambiguous, unusable.
         let mut dup = roles.clone();
         dup.push((
             "role-duplicate".to_owned(),
             RankKey::Prospect.label().to_owned(),
         ));
         assert!(match_rank_roles(&dup).is_none());
-        // Empty guild → unusable.
         assert!(match_rank_roles(&[]).is_none());
     }
 
@@ -663,10 +659,6 @@ mod tests {
 
     #[test]
     fn rank_heal_plan_skips_bots_raid_blank_and_unranked() {
-        // A fully non-cumulative roster still yields nothing for members the
-        // snapshot itself excludes: healing a raid account or a bot would
-        // touch members outside the published denominator. `raid_window()`
-        // excludes only "raid".
         let plan = plan_rank_heal(
             &[
                 member("bot", &[RankKey::Legend], true),
@@ -687,7 +679,6 @@ mod tests {
             "{plan:?}"
         );
         assert_eq!(plan.len(), 4, "{plan:?}");
-        // A roster of only excluded members leaves nothing healable.
         let excluded = plan_rank_heal(
             &[member("raid", &[RankKey::Legend], false)],
             &ladder(),
@@ -712,7 +703,6 @@ mod tests {
             &[],
         )
         .is_none());
-        // Wrong ladder shape builds nothing.
         assert!(
             build_community_snapshot(&[member("human", &[], false)], &ladder()[..4], &[],)
                 .is_none()
@@ -747,12 +737,8 @@ mod tests {
 
     #[test]
     fn nested_ladder_never_overcounts_humans() {
-        // The rank-tick invariant (legacy `ranked > human` refusal): a nested
-        // ladder assigns each member one highest rank, so the sum cannot
-        // exceed the denominator.
         let snapshot = build_community_snapshot(
             &[
-                // Each holder carries every rung up to their highest (nested).
                 member("a", &[RankKey::Prospect, RankKey::Member], false),
                 member(
                     "b",

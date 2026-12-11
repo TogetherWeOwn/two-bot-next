@@ -271,20 +271,15 @@ mod tests {
     fn quiet_members_flagged_active_ones_not() {
         let now = ms("2026-09-07T00:00:00.000Z");
         let cutoff = inactivity_cutoff_ms(now, 14);
-        // Seen 15 days ago: flag.
         assert!(should_flag(
             &candidate("quiet", Some(now - 15 * DAY), None),
             cutoff
         ));
-        // Seen exactly at the cutoff: `<` is strict, no flag.
         assert!(!should_flag(&candidate("edge", Some(cutoff), None), cutoff));
-        // Seen yesterday: no flag.
         assert!(!should_flag(
             &candidate("active", Some(now - DAY), None),
             cutoff
         ));
-        // Never seen at all (neither activity nor join): SQL NULL logic
-        // excludes the row, and so do we.
         assert!(!should_flag(&candidate("ghost", None, None), cutoff));
     }
 
@@ -298,12 +293,10 @@ mod tests {
         let mut left = candidate("left", Some(now - 30 * DAY), None);
         left.has_left = true;
         assert!(!should_flag(&left, cutoff));
-        // Flagged after the cutoff: the same quiet spell, no double-flag.
         assert!(!should_flag(
             &candidate("again", Some(now - 30 * DAY), Some(now - DAY)),
             cutoff
         ));
-        // Flagged before the cutoff: a new quiet spell, flag again.
         assert!(should_flag(
             &candidate("spell", Some(now - 30 * DAY), Some(cutoff - 1)),
             cutoff
@@ -344,8 +337,6 @@ mod tests {
 
     #[test]
     fn reengagement_csv_matches_selector_row_for_row() {
-        // The CSV renders exactly the selector's flagged set, in order: the
-        // acceptance row-for-row check.
         let now = ms("2026-09-07T00:00:00.000Z");
         let rows = vec![
             snowflake_candidate("100000000000000001", now - 20 * DAY),
@@ -375,7 +366,6 @@ mod tests {
                 ]
             );
         }
-        // Round-trip: the CSV parses back to the selector's rows exactly.
         assert_eq!(parse_reengagement_csv(&csv).unwrap(), outcome.flagged);
     }
 
@@ -396,7 +386,6 @@ mod tests {
         .is_err());
         assert!(!is_snowflake_like("guild-a"));
         assert!(is_snowflake_like("100000000000000010"));
-        // Render fails closed on a non-snowflake ID instead of emitting it.
         let bad = InactivityOutcome {
             flagged: vec![FlaggedMember {
                 guild_id: "guild-a".to_owned(),

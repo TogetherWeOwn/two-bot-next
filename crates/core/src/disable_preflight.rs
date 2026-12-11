@@ -405,7 +405,6 @@ mod tests {
                 automations: true,
             }
         );
-        // Anything but exactly "1" is off; a malformed companion never flips it.
         assert!(!DisableGates::from_map(&vars(&[("TWO_MODERATION", "true")])).moderation);
         assert!(!DisableGates::from_map(&vars(&[("TWO_MODERATION", "")])).moderation);
     }

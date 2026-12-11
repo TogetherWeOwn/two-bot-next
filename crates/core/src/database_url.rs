@@ -370,10 +370,6 @@ mod tests {
 
     #[test]
     fn planetscale_production_shapes_validate() {
-        // Synthetic PlanetScale production shapes: dotted `{role}.{branch_id}`
-        // logins on the direct `*.pg.psdb.cloud:5432` and
-        // `*.horizon.psdb.cloud:5432` endpoints with allowlisted keys only.
-        // Synthetic hostnames: no real cluster id, host or credential.
         for raw in [
             "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require",
             "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=verify-full",
@@ -389,8 +385,6 @@ mod tests {
     #[test]
     fn restore_refuses_live_valued_target_despite_spelling_variants() {
         let live = "postgres://restore-probe:fixture-live@127.0.0.1:1/two_prod";
-        // Exact equality, scheme alias, and every spelling that still names
-        // the same database refuse.
         for candidate in [
             live.to_owned(),
             "postgresql://restore-probe:fixture-live@127.0.0.1:1/two_prod".to_owned(),
@@ -403,7 +397,6 @@ mod tests {
                 "{candidate}"
             );
         }
-        // A genuinely distinct scratch target proceeds.
         assert!(!restore_target_is_live(
             "postgres://restore-probe:fixture-scratch@127.0.0.1:2/scratch_db",
             Some(live)
@@ -412,12 +405,10 @@ mod tests {
 
     #[test]
     fn restore_normalizes_host_case_default_port_and_query_overrides() {
-        // Host case folds; an explicit default port equals an omitted one.
         assert!(restore_target_is_live(
             "postgres://u:p@DB-HOST:5432/app",
             Some("postgres://u:p@db-host/app")
         ));
-        // A different port or database is a different target.
         assert!(!restore_target_is_live(
             "postgres://u:p@db-host:5433/app",
             Some("postgres://u:p@db-host/app")
@@ -426,13 +417,10 @@ mod tests {
             "postgres://u:p@db-host/app2",
             Some("postgres://u:p@db-host/app")
         ));
-        // Database names stay case-sensitive.
         assert!(!restore_target_is_live(
             "postgres://u:p@db-host/APP",
             Some("postgres://u:p@db-host/app")
         ));
-        // libpq query overrides cannot smuggle the live target past the
-        // comparison: host/dbname/port keys fold into the identity.
         assert!(restore_target_is_live(
             "postgres://u:p@decoy-host/decoy?host=db-host&dbname=app",
             Some("postgres://u:p@db-host/app")
@@ -441,7 +429,6 @@ mod tests {
             "postgres://u:p@db-host:9999/app?port=5432",
             Some("postgres://u:p@db-host/app")
         ));
-        // An unparseable port override is ignored, not fatal.
         assert!(!restore_target_is_live(
             "postgres://u:p@db-host:9999/app?port=not-a-port",
             Some("postgres://u:p@db-host/app")
@@ -462,8 +449,6 @@ mod tests {
             "postgres://u:p@db-host",
             Some("postgres://u:p@other/scratch_db")
         ));
-        // A live URL that names no database cannot be proven different from
-        // the candidate either.
         assert!(restore_target_is_live(
             "postgres://u:p@db-host/scratch_db",
             Some("postgres://u:p@db-host")
@@ -484,18 +469,15 @@ mod tests {
         ] {
             let candidate = format!("postgres://u:p@scratch-host:5432/{name}");
             assert!(restore_target_is_live(&candidate, None), "{candidate}");
-            // Markers also fire when a live URL is set but differs.
             assert!(
                 restore_target_is_live(&candidate, Some("postgres://u:p@other/db")),
                 "{candidate}"
             );
         }
-        // The repo's own scratch shapes stay restorable without a live URL.
         for name in ["postgres", "two_next_restore_drill", "scratch_db", "db"] {
             let candidate = format!("postgres://u:p@scratch-host:5432/{name}");
             assert!(!restore_target_is_live(&candidate, None), "{candidate}");
         }
-        // Near-markers are not markers: exact match only.
         assert!(!restore_target_is_live("postgres://u:p@h/reproduce", None));
     }
 
@@ -544,7 +526,6 @@ mod tests {
         ];
         for raw in &cases {
             let first = validate(raw);
-            // Determinism: repeated parses agree, so no hidden state escapes.
             assert_eq!(
                 validate(raw),
                 first,
@@ -557,9 +538,6 @@ mod tests {
                         message == INVALID_URL || message == UNSUPPORTED_PARAM,
                         "validate escaped a non-fixed error string"
                     );
-                    // Failing input is never echoed: sentinel bytes from the
-                    // hostile matrix must not appear in the fixed refusal, and
-                    // refusals stay single-line.
                     assert!(!message.contains("fixture"));
                     assert!(!message.contains("SENTINEL"));
                     assert!(!message.contains('\r'));
@@ -568,8 +546,6 @@ mod tests {
                 }
             }
         }
-        // Valid secrets in supported positions still validate: the hold is
-        // about error text, not about refusing credentials themselves.
         assert!(validate("postgres://user:fixture-secret@agent-testdb/db?sslmode=require").is_ok());
         // Unsupported refuses before SQLx can WARN-log key and value: the
         // refusal is the fixed pre-parse string, never a driver message.

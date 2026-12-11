@@ -92,9 +92,6 @@ impl EventsubReceiverConfig {
             )
         })?;
 
-        // Optional arming for no-restart rotation: absent keeps the legacy
-        // startup-secret behavior, but a present-but-short key refuses
-        // startup rather than silently running unrefreshable.
         let reload_key = match lookup("TWO_EVENTSUB_RELOAD_KEY") {
             Err(env::VarError::NotPresent) => None,
             Ok(value) if value.len() >= MIN_KEY_SECRET_LEN => Some(Secret::new(value.into_bytes())),

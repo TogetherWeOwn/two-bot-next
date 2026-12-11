@@ -73,7 +73,6 @@ pub const ACQUIRE_TIMEOUT_SECS: u64 = 10;
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<crate::database_tls::TlsPolicy, sqlx::Error> {
     let value = std::env::var_os(crate::database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     crate::database_tls::TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))
 }
@@ -110,12 +109,8 @@ impl ChannelModerationStore {
         }
         crate::database_url::validate(url)
             .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-        // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-        // class before SQLx parses the URL (see `docs/database-tls.md`).
         crate::database_tls::enforce(url, tls)
             .map_err(|message| sqlx::Error::InvalidArgument(message.to_owned()))?;
-        // Passfile diagnostics stay suppressed during the synchronous parse, but a
-        // well-formed entry still supplies the password (see `database_url`).
         let mut options =
             crate::database_tls::apply(crate::database_url::connect_options(url)?, tls);
         options = options.options([("statement_timeout", format!("{}ms", STATEMENT_TIMEOUT_MS))]);
@@ -331,8 +326,6 @@ impl ChannelModerationStore {
         .fetch_optional(&self.pool)
         .await?;
         let Some(row) = row else {
-            // Deleted between our INSERT losing and this SELECT — a failed
-            // attempt releasing its claim. Still running; the caller retries.
             return Ok(ChannelClaim::InFlight);
         };
         let state: String = row.get("state");
@@ -342,7 +335,6 @@ impl ChannelModerationStore {
             return Ok(ChannelClaim::Mismatch);
         }
         if state == "done" && outcome.as_deref() == Some("operator_released") {
-            // The original hash is erased, so this key cannot be proven identical.
             return Ok(ChannelClaim::Mismatch);
         }
         let stored_hash: String = row.get("request_hash");
@@ -648,11 +640,6 @@ impl ChannelModerationStore {
     /// A timeout or ambiguous failure must retain the claim to prevent replay.
     /// Returns false for stale tickets or completed claims.
     pub async fn release(&self, ticket: &ChannelClaimTicket) -> Result<bool, sqlx::Error> {
-        // The shared execution fence references the idempotency ledger, so a
-        // proven-safe release must retire the lane before its ledger row.
-        // Deleting the ledger first violates
-        // moderation_channel_executions_guild_id_idempotency_key_fkey and
-        // would orphan the lane, blocking a same-channel retry.
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "DELETE FROM moderation_channel_executions
@@ -782,7 +769,6 @@ mod tests {
     impl TestStore {
         async fn cleanup(self) {
             self.store.pool.close().await;
-            // Schema identifiers contain only the fixed prefix and local digits.
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DROP SCHEMA {} CASCADE",
                 self.schema
@@ -794,13 +780,6 @@ mod tests {
         }
     }
 
-    // Deliberately reject arbitrary URLs before opening any connection. Only
-    // the mandated empty-password test service (or its CI counterpart) is
-    // allowed, plus the workspace bootstrap database used by the check.yml
-    // coverage sweep: the store always connects to `agent_test` with an
-    // isolated schema, so the bootstrap URL never changes where data lands.
-    // Accepting it here keeps the sweep green instead of emitting expected
-    // guard panics that flake detection misattributes as test flakes.
     fn test_database_url_allowed(url: &str, github_actions: bool) -> bool {
         url == "postgres://agent_test@agent-testdb:5432/agent_test"
             || url == "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
@@ -820,7 +799,6 @@ mod tests {
             std::env::var_os("PGOPTIONS").is_none(),
             "PGOPTIONS is not allowed in isolated tests"
         );
-        // Do not consult .pgpass or inherit a password, host, role, or TLS key.
         let host = if url.contains("@127.0.0.1:") {
             "127.0.0.1"
         } else {
@@ -846,7 +824,6 @@ mod tests {
         static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let sequence = NEXT_SCHEMA.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let schema = format!("cm_test_{}_{}_{}", std::process::id(), nonce, sequence);
-        // No external input participates in this generated SQL identifier.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await
@@ -928,7 +905,6 @@ mod tests {
         assert!(store.claim_channel(&first, "c1").await.unwrap());
         assert!(!store.claim_channel(&second, "c1").await.unwrap());
         assert!(store.claim_channel(&second, "c2").await.unwrap());
-        // Ambiguity simply retains first's claim/lane: a new key cannot act.
         assert!(!store.claim_channel(&second, "c1").await.unwrap());
         assert!(store.release(&first).await.unwrap());
         assert!(!store.claim_channel(&first, "c1").await.unwrap());
@@ -987,7 +963,6 @@ mod tests {
             .execute(store.pool())
             .await
             .unwrap();
-        // Retry only finalization with the original ticket, not the effect.
         assert!(store.finish(&winner, &row, "saved", None).await.unwrap());
         assert!(store.claim_channel(&rival, "c1").await.unwrap());
         store.cleanup().await;
@@ -1108,7 +1083,6 @@ mod tests {
         assert_eq!(rec.prior_deny, "8192");
         assert!(rec.prior_exists);
         assert!(!rec.recovery_generation.is_empty());
-        // Unlock restores exactly what was stored.
         let got = store.get_lockdown(channel).await.expect("reads");
         assert_eq!(got, Some(rec.clone()));
         assert_eq!(
@@ -1124,7 +1098,6 @@ mod tests {
                 deny: "8192".to_owned(),
             })
         );
-        // Only after the restore lands does the caller clear.
         assert!(store
             .clear_lockdown(channel, &rec.recovery_generation)
             .await
@@ -1140,9 +1113,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn repeated_lockdown_preserves_first_masks() {
-        // While the live send deny remains set, a repeated lockdown refreshes
-        // the reason but never replaces the original pre-lock masks with the
-        // already-locked masks.
         let store = test_store().await;
         let channel = "t-lock-repeat";
         let first = store
@@ -1176,8 +1146,6 @@ mod tests {
         assert_eq!(second.prior_allow, "1024");
         assert_eq!(second.prior_deny, "8192");
         assert_eq!(second.reason, "second");
-        // A repeated lockdown preserves the original recovery generation
-        // alongside the original seed; cleanup fences on it.
         assert!(!first.recovery_generation.is_empty());
         assert_eq!(second.recovery_generation, first.recovery_generation);
         assert!(store
@@ -1206,7 +1174,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // An external edit removed the send deny and the entire overwrite.
         let next = store
             .record_lockdown(
                 channel,
@@ -1241,11 +1208,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn delayed_unlock_cleanup_cannot_delete_a_later_lockdown() {
-        // Two unlock requests with distinct idempotency keys both read the
-        // same first-cycle recovery state. The second unlock's delayed
-        // cleanup must not delete the new lockdown recorded after the first
-        // unlock cleared its own generation. No Discord call is involved:
-        // both first-cycle restorations are treated as already successful.
         let store = test_store().await;
         let channel = "t-lock-stale-cleanup";
         let time = "2026-09-30T00:00:00.000Z";
@@ -1263,8 +1225,6 @@ mod tests {
             )
             .await
             .expect("records first cycle");
-        // Distinct request keys are both granted; claim tokens fence only
-        // the request ledger, not this channel's recovery row.
         for key in ["t-unlock-a", "t-unlock-b"] {
             assert!(
                 matches!(
@@ -1289,7 +1249,6 @@ mod tests {
             .expect("first cycle present");
         assert_eq!(stale_a, first);
         assert_eq!(stale_b, first);
-        // The first unlock restores its own generation and clears it.
         let current = crate::channel_moderation::EveryoneOverwrite {
             allow: "1024".to_owned(),
             deny: "10240".to_owned(),
@@ -1320,8 +1279,6 @@ mod tests {
             second.recovery_generation, first.recovery_generation,
             "a new lockdown cycle mints a new recovery generation"
         );
-        // The delayed second cleanup restores only the old record, so it
-        // reports stale and the new cycle's seed survives.
         assert!(!store
             .clear_lockdown(channel, &stale_b.recovery_generation)
             .await
@@ -1351,9 +1308,6 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn retried_cleanup_after_recreation_reports_stale() {
-        // A cleanup whose earlier result was lost must not delete a
-        // recreated row even when the masks are identical: generations
-        // differ, so the retry no-ops and the live seed survives.
         let store = test_store().await;
         let channel = "t-lock-retry-cleanup";
         let seed = super::super::channel_moderation::LockdownSeed {
@@ -1378,7 +1332,6 @@ mod tests {
             second.recovery_generation, first.recovery_generation,
             "recreation mints a new recovery generation"
         );
-        // The lost-result retry of the first cleanup reports stale.
         assert!(!store
             .clear_lockdown(channel, &first.recovery_generation)
             .await
@@ -1387,7 +1340,6 @@ mod tests {
             store.get_lockdown(channel).await.expect("reads"),
             Some(second.clone())
         );
-        // A wrong generation on a live row deletes nothing either.
         assert!(!store
             .clear_lockdown(channel, "no-such-generation")
             .await
@@ -1420,7 +1372,6 @@ mod tests {
                 .await
                 .expect("claims"),
         );
-        // Same key, same content, still uncertain: in-flight, not a replay.
         assert_eq!(
             store
                 .claim(
@@ -1443,7 +1394,6 @@ mod tests {
             )
             .await
             .expect("completes"));
-        // Completed key replays the stored result instead of acting again.
         assert_eq!(
             store
                 .claim(
@@ -1460,7 +1410,6 @@ mod tests {
                 result_json: r#"{"outcome":"locked_down"}"#.to_owned(),
             }
         );
-        // Same key, different content: caller bug, refused as mismatch.
         assert_eq!(
             store
                 .claim(
@@ -1568,7 +1517,6 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        // A proven no-op may release; the retry receives a fresh generation.
         assert!(store.release(&first).await.unwrap());
         let second = winning_ticket(
             store
@@ -1600,7 +1548,6 @@ mod tests {
                 .unwrap(),
         );
         assert_ne!(first.claim_token, second.claim_token);
-        // Delayed release AND completion from A must leave B in flight.
         assert!(!store.release(&first).await.unwrap());
         assert!(!store.complete(&first, "stale", "{}", time).await.unwrap());
         assert_eq!(
@@ -1614,7 +1561,6 @@ mod tests {
             .complete(&second, "purged", r#"{"affected":3}"#, time)
             .await
             .unwrap());
-        // Completed results are immutable, even for the current ticket.
         assert!(!store
             .complete(&second, "changed", "{}", time)
             .await
@@ -1671,7 +1617,6 @@ mod tests {
         let claim = ticket(&store, "upgrade").await;
         let row = finish_row("upgrade", "locked_down");
         assert!(store.finish(&claim, &row, "saved", None).await.unwrap());
-        // Reconstruct the original 0120 column types only in this isolated schema.
         sqlx::raw_sql(
             "ALTER TABLE moderation_audit ALTER COLUMN created_at TYPE TEXT USING created_at::text;
              ALTER TABLE moderation_idempotency ALTER COLUMN claimed_at TYPE TEXT USING claimed_at::text;
@@ -1708,8 +1653,6 @@ mod tests {
     #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn shared_ledger_accepts_channel_and_member_timestamp_bindings() {
         let store = test_store().await;
-        // The member slice uses these exact shared timestamp types and SQL
-        // shapes (0110/0112). This is a schema contract, not a member-runtime test.
         let types: Vec<String> = sqlx::query_scalar(
             "SELECT data_type FROM information_schema.columns
              WHERE table_schema = current_schema() AND
@@ -1744,7 +1687,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(count, 2);
-        // Repeat-safe when member migration has already converted the shared columns.
         sqlx::raw_sql(include_str!(
             "../../cutover/migrations/0124_channel_shared_timestamps.sql"
         ))
@@ -1760,7 +1702,6 @@ mod tests {
         let store = test_store().await;
         let row = audit_row("audit-once", "moderation.lockdown", "locked_down");
         store.record_audit(&row).await.expect("writes");
-        // A retry replays; the audit write is DO NOTHING on request_id.
         let mut changed = row.clone();
         changed.outcome = "tampered".to_owned();
         store.record_audit(&changed).await.expect("no-ops");

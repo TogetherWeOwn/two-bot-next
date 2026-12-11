@@ -179,7 +179,6 @@ impl VoiceBoundary {
                 from_channel_id: from,
                 to_channel_id: to,
             }),
-            // Same channel on both sides: not a boundary.
             (Some(_), Some(_)) => None,
         }
     }
@@ -301,7 +300,6 @@ pub fn classify_member_update(
         occurred_at.to_owned(),
     );
     event.target_id = Some(member_id.to_string());
-    // Same key order as the digest body (legacy object literal order).
     event.metadata_json = delta.digest_body();
     Some(event)
 }
@@ -631,7 +629,6 @@ mod tests {
                 to_channel_id: 11
             })
         );
-        // Mute/deafen/camera frames: same channel is not a boundary.
         assert_eq!(VoiceBoundary::classify(Some(10), Some(10)), None);
         assert_eq!(VoiceBoundary::classify(None, None), None);
     }
@@ -677,7 +674,6 @@ mod tests {
     #[test]
     fn uncorrelated_moderation_row_matches_legacy() {
         let secret = moderation_test_vectors().remove(0).secret;
-        // No secret: marker cannot verify, row stays a plain discord-audit row.
         let entry = RawAuditLogEntry {
             action_id: 20,
             log_entry_id: "222".to_owned(),
@@ -698,7 +694,6 @@ mod tests {
         assert!(event.metadata_json.contains("\"count\":5"));
         assert!(!event.metadata_json.contains("moderation_service"));
 
-        // Marker names another bot: uncorrelated even with the secret.
         let reason = moderation_audit_reason(
             Some(&secret),
             GUILD,
@@ -722,7 +717,6 @@ mod tests {
             classify_moderation_audit(&other_bot, GUILD, Some(ACTOR), Some(&secret)).expect("row");
         assert_eq!(event.entry_id, format!("discord-audit:{GUILD}:223"));
 
-        // Channel-targeted correlated action: target moves to the channel row.
         let reason = moderation_audit_reason(
             Some(&secret),
             GUILD,
@@ -753,7 +747,6 @@ mod tests {
         assert!(event.metadata_json.contains("\"outcome\":\"purged\""));
         assert!(event.metadata_json.contains("\"affected\":25"));
 
-        // Unknown audit-log action: no row.
         let unknown = RawAuditLogEntry {
             action_id: 1,
             ..purge

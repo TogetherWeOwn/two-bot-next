@@ -89,9 +89,6 @@ pub struct E2eMatrixRow {
     pub denials: &'static [&'static str],
 }
 
-// Eight fields because one row is one contract line; splitting the struct
-// would split the coverage test's field-by-field pins. Same precedent as the
-// other multi-field row builders in this repo.
 #[allow(clippy::too_many_arguments)]
 const fn row(
     command: &'static str,
@@ -114,13 +111,6 @@ const fn row(
         denials,
     }
 }
-
-// Denial-path vocab (router outcomes + policy/validation):
-// - `Gate:<REFUSAL>` — feature gate off while the command is still routed.
-// - `Perm:<REFUSAL>` — invoking-member bits fail the permission row.
-// - `Policy:MemberModeration` — target presence, self-target, owner/Owen/bot/
-//   staff protection, bot hierarchy, actor hierarchy, in that order.
-// - `Valid:<FIELD>:<BOUNDS>` — option validation before any side effect.
 
 /// The 46-row contract in publish order (core, scorecard, automation,
 /// announcement, moderation). The coverage test asserts this is exactly the

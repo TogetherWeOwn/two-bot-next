@@ -119,7 +119,6 @@ pub fn assert_activation_permitted(
 mod tests {
     use super::*;
 
-    // Written out so a mutation to an identity constant cannot move expectations.
     const STAGING_GUILD: &str = "1545644954272137297";
     const STAGING_APP: &str = "1469137636663758888";
     const LIVE_GUILD: &str = "326474832151838730";
@@ -177,8 +176,6 @@ mod tests {
 
     #[test]
     fn live_pair_refuses_uncleared_tickets() {
-        // The tickets slice joined after the fence; live denial is the
-        // shipped default until the allowlist is deliberately widened.
         assert_eq!(
             assert_activation_permitted(Some(LIVE_GUILD), Some(LIVE_APP), LiveCapability::Tickets),
             Err(ActivationRefusal::NotClearedForLive)

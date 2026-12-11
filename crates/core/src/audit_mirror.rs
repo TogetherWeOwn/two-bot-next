@@ -370,24 +370,20 @@ mod tests {
         let marked = format!("audit-event:{ENTRY}; · something happened");
         let page = vec![
             msg("300", BOT, "unrelated line"),
-            msg("250", "555", &marked), // right marker, wrong author
-            msg("200", BOT, "audit-event:other; · x"), // wrong marker
-            msg("150", BOT, &marked),   // matches, below boundary
-            msg("120", BOT, &marked),   // matches, below boundary
+            msg("250", "555", &marked),
+            msg("200", BOT, "audit-event:other; · x"),
+            msg("150", BOT, &marked),
+            msg("120", BOT, &marked),
         ];
-        // No boundary: newest bot-authored marked message wins.
         assert_eq!(
             find_mirror_in_page(&page, ENTRY, BOT, None),
             Some("150".to_owned())
         );
-        // Boundary excludes the hits; nothing at/above 160 carries the marker.
         assert_eq!(find_mirror_in_page(&page, ENTRY, BOT, Some("160")), None);
-        // Boundary admits only the newest marker.
         assert_eq!(
             find_mirror_in_page(&page, ENTRY, BOT, Some("130")),
             Some("150".to_owned())
         );
-        // Boundary equal to the match's id still admits it.
         assert_eq!(
             find_mirror_in_page(&page, ENTRY, BOT, Some("150")),
             Some("150".to_owned())

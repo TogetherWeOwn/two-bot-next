@@ -64,8 +64,6 @@ async fn http_connector_dials_the_pinned_socket_not_dns() {
 #[test]
 fn malformed_policy_headers_fail_closed_through_the_production_gate() {
     use http::HeaderValue;
-    // What `from_hyper` stores for `Content-Encoding: gzi\xffp` and
-    // `Content-Type: text/\xffhtml` on the wire.
     let lossy_encoding =
         String::from_utf8_lossy(HeaderValue::from_bytes(b"gzi\xffp").unwrap().as_bytes())
             .into_owned();
@@ -98,7 +96,6 @@ fn malformed_policy_headers_fail_closed_through_the_production_gate() {
         content_codings(&response).is_err(),
         "malformed content-encoding must not read as identity"
     );
-    // Opaque headers are untouched by the policy gate.
     assert_eq!(response.header("x-opaque"), Some("untouched"));
 }
 
@@ -130,7 +127,6 @@ async fn expired_deadline_refuses_decode_instead_of_succeeding() {
         "decode past the budget must be a deadline, got {err:?}"
     );
 
-    // A live budget still decodes.
     let live = FetchDeadline::new(Duration::from_secs(30));
     live.check().expect("fresh budget is live");
     let mut enc = GzEncoder::new(Vec::new(), Compression::fast());

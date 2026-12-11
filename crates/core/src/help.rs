@@ -217,8 +217,6 @@ const HELP_GROUPS: &[HelpGroup] = &[
         ],
         anchor: Some("textchannels"),
     },
-    // `/templateassistant` stays out until its slice lands with a handler;
-    // the slice restores the name and the "and assistant" title.
     HelpGroup {
         title: "Voice room settings",
         requires: Some("Manage Server"),
@@ -303,9 +301,6 @@ pub fn help_catalog(defs: &[CommandDefinition]) -> HelpCatalog<'_> {
             notes,
         });
     }
-    // DB custom rows publish alongside the builtins; anything else ungrouped
-    // (a future builtin this table predates) still renders rather than
-    // vanishing from discovery.
     let mut custom = Vec::new();
     for def in defs {
         if !rendered.contains(def.name.as_str()) {
@@ -327,17 +322,6 @@ pub fn help_catalog(defs: &[CommandDefinition]) -> HelpCatalog<'_> {
             "This is the last confirmed command list. Your picker hides gated commands you cannot use.",
     }
 }
-
-// ---------------------------------------------------------------------------
-// Confirmed-publication command detail (`/help command:name`).
-//
-// The renderer below is definition-driven: every description, option,
-// constraint, choice, subcommand path and permission sentence comes from the
-// single confirmed definition the caller passes in. There is no per-command
-// duplicate source and nothing is guessed: an omitted `required` flag reads
-// as optional, an unknown option type says so with its wire integer, and
-// unknown permission bits keep their decimal bitfield.
-// ---------------------------------------------------------------------------
 
 /// UTF-16 budget for one detail reply: the embed description ceiling minus
 /// room for the truncation notice.
@@ -568,8 +552,6 @@ impl Detail {
 
     fn finish(mut self) -> String {
         if self.truncated {
-            // Cut back to a line boundary so the notice never continues a
-            // half-word.
             if let Some(pos) = self.text.rfind('\n') {
                 self.text.truncate(pos + 1);
             }
@@ -670,7 +652,6 @@ fn push_usage(detail: &mut Detail, def: &CommandDefinition) {
         );
     }
     if !leaves.is_empty() {
-        // Discord forbids mixing, but a defensive fixture still renders.
         detail.push(&format!("- /{name}{}\n", usage_suffix(&leaves)));
     }
     if omitted > 0 {
@@ -857,7 +838,6 @@ impl CommandDefinition {
             let mut lines = 0usize;
             let mut omitted = 0usize;
             if chain.len() > NESTING_CAP {
-                // The whole-command render never lists below this depth.
                 omitted += nested.len();
             } else {
                 for child in &nested {

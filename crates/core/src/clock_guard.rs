@@ -159,14 +159,11 @@ mod tests {
                 high_water_ms: 10_000,
             }
         );
-        // The refusal does not move the mark.
         assert_eq!(guard.high_water_ms(), Some(10_000));
     }
 
     #[test]
     fn restored_mark_refuses_earlier_clock() {
-        // A new process with an earlier clock and the persisted mark refuses
-        // old captures instead of treating its first read as new.
         let mut guard = ClockGuard::restore(50_000);
         assert_eq!(guard.high_water_ms(), Some(50_000));
         let err = guard
@@ -179,7 +176,6 @@ mod tests {
                 high_water_ms: 50_000,
             }
         );
-        // A clock at/above the restored mark resumes normally.
         assert_eq!(guard.evaluate(50_000), Ok(50_000));
         assert_eq!(guard.evaluate(60_000), Ok(60_000));
     }

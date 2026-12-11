@@ -17,14 +17,8 @@ pub const DEFAULT_CONTAINMENT_MAX_AGE_MS: i64 = 120_000;
 pub const DEFAULT_CONTAINMENT_HEAT_THRESHOLD: u64 = 5;
 pub const CONTAINMENT_FUTURE_SKEW_MS: i64 = 5_000;
 
-pub const DANGEROUS_PERMISSIONS: u64 = (1 << 1) // KickMembers
-    | (1 << 2) // BanMembers
-    | (1 << 3) // Administrator
-    | (1 << 4) // ManageChannels
-    | (1 << 5) // ManageGuild
-    | (1 << 27) // ManageWebhooks
-    | (1 << 28) // ManageRoles
-    | (1 << 40); // ModerateMembers
+pub const DANGEROUS_PERMISSIONS: u64 =
+    (1 << 1) | (1 << 2) | (1 << 3) | (1 << 4) | (1 << 5) | (1 << 27) | (1 << 28) | (1 << 40);
 
 /// Always-logged staff-alert event names (parity §8).
 ///
