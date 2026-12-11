@@ -17,7 +17,6 @@
 - [Settings](configuration.md)
 - [Parity ledger](parity.md)
 - [Containment](containment.md)
-- [Prototype](s2-prototype.md)
 - [Baseline](b1-baseline.md)
 - [Process](process-history-contract.md)
 - [MCP](mcp.md)
@@ -25,8 +24,6 @@
 
 ## Operations
 
-- [Handoff](handoff.md)
-- [Status](plans/current-state-2026-11.md)
 - [Runbook](runbook.md)
 - [Observability](runbook-observability.md)
 - [Metrics](metrics.md)
@@ -37,17 +34,13 @@
 - [Capture](deferred-capture-poison.md)
 - [Backups](backup.md)
 - [Backfill](backfill-runbook.md)
-- [Statbot](statbot.md)
 - [Deploy preflight](preflight.md)
 - [Deploy](production-deploy.md)
 - [Releases](releases.md)
-- [Promote](gradual-promote-caller.md)
 - [Logging](logging.md)
 - [Log volume](log-volume-guard.md)
 - [Event catalog](observability-event-catalog.md)
-- [Pool gauge](pool-gauge-ownership.md)
 - [Ops dashboard](ops-dashboard.md)
-- [Keepalive](keepalive-gap-detector.md)
 - [Gateway alerts](worker-gateway-failure-alerts.md)
 - [Sub health](eventsub-subscription-health-queries.md)
 - [Oct 1 tabletop](incident-tabletop-2026-10-01.md)
@@ -85,7 +78,6 @@
 ## Commands and moderation
 
 - [Publication](command-publish.md)
-- [Restoration](command-restoration.md)
 - [Reply lifecycle](interaction-replies.md)
 - [Prefix gates](prefix-gate-matrix.md)
 - [Actor admission](automation-admission.md)
@@ -188,7 +180,6 @@
 - [Room spec](voice-rooms.md)
 - [Presets proposal](voice-presets-spec.md)
 - [Prefix seam](router-voice-prefix.md)
-- [Create plan](voice-room-creation-plan.md)
 - [Create admission](voice-create-admission-core.md)
 - [Ownership](voice-ownership-core.md)
 - [Room controls](voice-room-controls-core.md)
@@ -224,7 +215,6 @@
 - [Rename pipeline](voice-rename-pipeline.md)
 - [Ping/invite](voice-utilities-core.md)
 - [Presence facts](voice-presence.md)
-- [Occupancy](voice-occupancy-curve.md)
 - [Delete guards](voice-delete-guards.md)
 - [Health contract](voice-health-contract.md)
 - [Config codec](voice-config-codec.md)
@@ -235,8 +225,6 @@
 - [Cutover rehearsal](voice-cutover-rehearsal.md)
 - [Rollbacks](voice-cutover-rollback-triggers.md)
 - [Rollback drill](voice-rollback-trigger-drill.md)
-- [Freeze](voice-t5-freeze-readback-receipt.md)
-- [Publish diff](voice/publish-diff-record-template.md)
 - [Music spike](music-voice-node-spike.md)
 
 ## Staging
@@ -246,13 +234,10 @@
 - [Soak gates](soak-entry-gates.md)
 - [Evidence](evidence-route.md)
 - [Joins](expected-joins-acceptance.md)
-- [Attendance](attendance.md)
 - [E2E matrix](staging-e2e-command-matrix.md)
 - [E2E log](staging-e2e-run-record.md)
 - [Health](staging-health-contract-probe.md)
 - [Claim](staging-migrate-claim.md)
-- [0481 recovery](staging-0481-recovery.md)
-- [PRE hosting](pre-hosting.md)
 - [Slash smoke](staging-slash-smoke.md)
 - [Help](staging-help-embed-smoke.md)
 - [Voice](staging-voice-event-verification.md)
@@ -274,7 +259,6 @@
 - [Forward sequence](cutover-sequence.md)
 - [Takeover](cutover-production-takeover-design.md)
 - [Migration ledger](cutover-migration-ledger.md)
-- [Image inventory](cutover-image-inventory.md)
 - [T0 input pack](cutover-t0-input-pack.md)
 - [Freeze drill](cutover-freeze-drill.md)
 - [Rollback one-pager](cutover-rollback-onepager.md)
@@ -287,7 +271,6 @@
 - [Watch ack owners](watch-ack-owners.md)
 - [Watch escalation](watch-escalation-path.md)
 - [External uptime](watch-external-uptime.md)
-- [Watch record form](watch-run-record.md)
 - [Signal queries](watch-signal-queries.md)
 - [Signal dry run](watch-signal-dry-run.md)
 - [Error-budget alerts](error-budget-alerts.md)
@@ -304,11 +287,9 @@
 - [Properties](property-tests.md)
 - [Pipeline](pipeline-benchmark.md)
 - [Unwrap backlog](unwrap-backlog.md)
-- [Distroless](distroless-evaluation.md)
 - [Threat model](threat-model.md)
 - [Wiring gates](command-wiring-security.md)
 - [Rejection telemetry](rejection-telemetry.md)
-
 
 ---
 

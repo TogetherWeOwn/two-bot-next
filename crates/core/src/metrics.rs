@@ -214,8 +214,7 @@ pub const VOICE_RECONCILE_ACTIONS: &[&str] = &[
 /// Occupancy-at-join buckets for `two_bot_voice_join_occupancy_total`
 /// (seeding TEST): joins by humans already present in the target channel when
 /// the join arrived, capped at `7+`. Fixed vocabulary, no channel/member/time
-/// labels: per-channel/hour curves are sliced downstream from log timestamps
-/// (see `docs/voice-occupancy-curve.md`).
+/// labels: per-channel/hour curves are sliced downstream from log timestamps.
 pub const VOICE_JOIN_OCCUPANCY_BUCKETS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7+"];
 /// Dead-lettered queue actions by bounded family (TOG-13543). Companion
 /// grants/revokes share `companion`; all unknown shapes share `other`.

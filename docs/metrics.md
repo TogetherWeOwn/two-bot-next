@@ -423,7 +423,7 @@ as dynamic labels.
   (creator/generator target or previous channel) are not samples, while
   session-lobby and permanent protected-channel joins still sample. No member,
   channel or time labels and no per-event log line; hourly curves use
-  `increase(...[1h])` (see `docs/voice-occupancy-curve.md`).
+  `increase(...[1h])`.
 - `two_bot_db_errors_total{op}` — `op` is `admission` or `other`. Recorded
   by `Metrics::db_error`; send-admission SQL (admit/extend/complete storage
   failures) reports as `admission`, and failed voice actor store loads

@@ -511,18 +511,6 @@ claim them as shipped acceptance:
   secret, else a recorded skip. Production has no drill input, guard binding
   or rehearsal flag. The [on-demand staging proof](production-deploy.md)
   exercises automatic rollback on staging only; a failed proof opens an incident.
-- The shared central gradual-promotion action promotes 5-50-100% with
-  per-stage health gates and automatic rollback to the recorded pre-promote
-  version. The caller contract is implemented (`bin/smoke.mjs`, contract-tested
-  against a loopback stub with live staging probes without an override only;
-  override probes of a non-owner version return 503 `ownership_fenced` on this
-  singleton Worker and cannot pass as a canary; passive proof caller in
-  `.github/workflows/gradual-promote-proof.yml`
-  with every error-rate input explicit — see `docs/gradual-promote-caller.md`),
-  but no gradual traffic rollout has run here yet: the proof workflow refuses
-  before any Cloudflare call until its isolated synthetic fixture lands, and
-  production has no gradual caller. Do not treat the existing gated readiness
-  check plus manual rollback as proof of a gradual traffic rollout here.
 
 ## Promotion gate failure codes
 

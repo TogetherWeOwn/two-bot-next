@@ -3,9 +3,9 @@
 //! mock Discord double in `common`, with RSS/CPU sampled from `/proc`.
 //!
 //! Gate: process RSS < 200 MiB confirms the `lite` Container placement, else
-//! `basic`. The measured numbers are printed by this test and recorded in
-//! `docs/s2-prototype.md`; the test itself asserts the functional behaviour
-//! (connects, registers, answers) so CI stays deterministic across hosts.
+//! `basic`. The measured numbers are printed by this test; the test itself
+//! asserts the functional behaviour (connects, registers, answers) so CI stays
+//! deterministic across hosts.
 //!
 //! Dev-only: never ships in the release binary.
 

@@ -69,7 +69,7 @@ Inspected repository head: `89b26ae050ffba9fb409622ffd54d31cdc79e7fc`.
   Manage Channels + View Channel preflight, `perm_denied` when it fails, one staff
   alert per episode. `0455_event_voice_channels.sql` claims a unique row before any
   Discord call and marks a vanished channel `orphaned`; its reconcile never
-  deletes. [Creation receipts](voice-room-creation-plan.md) treat a bodyless or
+  deletes. Creation receipts treat a bodyless or
   contradictory 2xx as `UnknownOutcome`: no repost, reservation held.
 - [Permission health](voice-permission-health-core.md) already resolves effective
   permissions per level (guild, category overwrite, channel overwrite).
