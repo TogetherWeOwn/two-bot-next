@@ -3404,9 +3404,27 @@ mod tests {
             .iter()
             .map(|(command, _, _)| command.as_str())
             .collect();
-        for name in crate::custom_commands::publishable_builtin_names() {
-            assert!(commands.contains(name.as_str()), "{name} missing on boot");
-        }
+        // The exact published set: nothing missing, nothing extra.
+        let mut expected: std::collections::BTreeSet<String> =
+            crate::custom_commands::reserved_command_names()
+                .into_iter()
+                .chain(crate::custom_commands::publishable_builtin_names())
+                .collect();
+        expected.extend(
+            [
+                crate::commands::GAME_PRICE_COMMAND,
+                crate::guild_event_tools::COMMAND,
+                crate::lfg_list::PILOT_COMMAND,
+                "music",
+                "stats",
+                "mod-preflight",
+            ]
+            .map(str::to_owned),
+        );
+        expected.insert("other".to_owned());
+        let rendered: std::collections::BTreeSet<String> =
+            commands.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(rendered, expected);
         assert!(commands.contains("other"));
         assert_eq!(series.len(), commands.len() * INTERACTION_OUTCOMES.len());
         assert!(series.iter().all(|(_, _, count)| *count == 0));
