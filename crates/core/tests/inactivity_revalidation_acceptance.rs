@@ -57,9 +57,6 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         Err(_) => panic!("TWO_TEST_DATABASE_URL must be Unicode"),
     };
     let options: PgConnectOptions = url.parse()?;
-    // No inherited credentials: only the approved agent test container or
-    // the ephemeral Postgres service in GitHub Actions (same guard as the
-    // inactivity store unit tests).
     let host = options.get_host();
     assert!(
         host == "agent-testdb"
@@ -71,8 +68,6 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         "agent_test",
         "test-container-only user"
     );
-    // Each test owns its schema, including concurrent invocations in other
-    // processes, so the `events` relation the fixture locks is private.
     static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -88,13 +83,10 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         .max_connections(1)
         .connect_with(options.clone())
         .await?;
-    // Only the guarded identifier interpolates; values bind.
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;
     admin.close().await;
-    // Connections: the sweep's select and per-member transactions, the
-    // fixture blocker transaction, and lock-state probes.
     let pool = PgPoolOptions::new()
         .max_connections(6)
         .connect_with(options.options([("search_path", schema.as_str())]))
@@ -127,7 +119,6 @@ fn is_test_schema_name(schema: &str) -> bool {
 
 async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
     assert!(is_test_schema_name(schema));
-    // Guarded by `is_test_schema_name` (see `test_pool`).
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(pool)
         .await
@@ -263,7 +254,6 @@ async fn member_flagged_after_selection_is_not_flagged_again() {
         return;
     };
     seed_quiet_member(&pool, STALE).await;
-    // Another actor flags the same quiet spell after our sweep selected.
     let outcome_ids = run_paused_sweep(
         &pool,
         Some(&format!(
@@ -290,9 +280,6 @@ async fn member_flagged_after_selection_is_not_flagged_again() {
 
 #[tokio::test]
 async fn member_who_opted_out_after_selection_is_not_flagged() {
-    // Privacy suppression is rechecked inside the per-member transaction
-    // today; this control pins that it stays effective through the
-    // revalidation change.
     let Some((pool, schema)) = test_pool("inact_reval_optout")
         .await
         .expect("test database setup")
@@ -318,10 +305,6 @@ async fn member_who_opted_out_after_selection_is_not_flagged() {
 
 #[tokio::test]
 async fn still_quiet_member_is_flagged_when_nothing_changes() {
-    // Control: the blocker itself changes nothing, so the paused sweep
-    // must produce exactly the unpaused contract — one event, the flag
-    // stamp at sweep time, and the member in the outcome. A same-outcome
-    // re-run at the same sweep time then stays idempotent.
     let Some((pool, schema)) = test_pool("inact_reval_control")
         .await
         .expect("test database setup")

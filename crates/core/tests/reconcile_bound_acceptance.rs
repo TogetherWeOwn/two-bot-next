@@ -42,8 +42,6 @@ const VOICE_CH: &str = "2222";
 const MOD_CH: &str = "3333";
 const BOT: &str = "9999";
 
-// ---------------------------------------------------------------- TestDb --
-
 struct TestDb {
     admin: PgPool,
     pool: PgPool,
@@ -84,7 +82,6 @@ impl TestDb {
         let options = options.application_name(&schema);
         let pool = Self::connect(&options, &schema).await?;
         sqlx::raw_sql(MIGRATION).execute(&pool).await?;
-        // Expected-schema fixture only; this is not shipped-migration proof.
         sqlx::query("ALTER TABLE operational_audit_log ADD COLUMN IF NOT EXISTS delivery_reconcile_before TEXT NULL")
             .execute(&pool).await?;
         Ok(Self {
@@ -132,8 +129,6 @@ impl TestDb {
         Ok(())
     }
 }
-
-// ---------------------------------------------------------- ScriptMirror --
 
 type PostResult = Result<String, MirrorError>;
 type DocResult = Result<MirrorChannel, MirrorError>;
@@ -237,8 +232,6 @@ impl AuditMirror for ScriptMirror {
     }
 }
 
-// ---------------------------------------------------------------- shared --
-
 fn event(entry: &str) -> AuditEvent {
     let mut e = AuditEvent::new(
         entry.to_owned(),
@@ -305,8 +298,6 @@ async fn drive_to_ambiguous(
     Ok(mirror.reads())
 }
 
-// ----------------------------------------------------------------- tests --
-
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI Postgres service"]
 async fn marker_within_bound_still_reconciles() -> TestResult {
@@ -334,10 +325,6 @@ async fn marker_within_bound_still_reconciles() -> TestResult {
     assert_eq!(mirror.post_count(), 1);
     db.finish().await
 }
-
-// Durable-cursor acceptance. These tests use only existing service/store APIs
-// and SQL observations, so missing persistence is a behavioral RED, not a
-// reference to an unimplemented Rust field. The ALTER above is fixture-local.
 
 #[derive(Clone)]
 enum CursorRead {
@@ -440,9 +427,6 @@ impl AuditMirror for CursorMirror {
         match override_read {
             Some(CursorRead::Reply(reply)) => return reply,
             Some(CursorRead::ExpireDeadline(elapsed)) => {
-                // A stale std::Instant loop retries the already timed-out page.
-                // Make that regression a finite behavioral failure, not a spin
-                // until wall time catches up with the controlled Tokio clock.
                 self.override_read(
                     before,
                     CursorRead::Reply(Err(MirrorError::Uncertain(
@@ -530,9 +514,6 @@ async fn time_bound_saves_only_pages_completed_before_deadline() -> TestResult {
     let mirror = CursorMirror::default();
     cursor_seed(&db, entry, &mirror).await?;
     mirror.install(40, Some(&event(entry)));
-    // Reaching page 3 proves pages 1 and 2 were validated and renewed. Only
-    // then advance the scan's default 30-second clock beyond its deadline;
-    // no short absolute deadline races claim/halt/renew database latency.
     mirror.override_read(
         Some("899801"),
         CursorRead::ExpireDeadline(Duration::from_secs(31)),
@@ -590,8 +571,6 @@ async fn cursor_write_cannot_outlive_lease_generation_or_new_acceptance() -> Tes
         );
         let entered = Arc::new(tokio::sync::Notify::new());
         let release = Arc::new(tokio::sync::Notify::new());
-        // Pause the final page, after the pass has accumulated real progress
-        // but before the bound's cursor+release transaction can commit it.
         mirror.override_read(
             Some("898401"),
             CursorRead::Pause(entered.clone(), release.clone()),

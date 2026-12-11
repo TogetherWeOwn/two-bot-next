@@ -118,8 +118,6 @@ fn source_length_bound_matches_published_byte_limit_before_trimming() {
     assert!(validate_source(&at_limit).is_ok());
     assert!(normalize_source(FeedKind::Twitch, &at_limit).is_ok());
 
-    // Multibyte input counts bytes, not characters: this path is exactly
-    // 2048 UTF-16 units but over the byte ceiling, so it is refused.
     let unicode_path = format!(
         "{base}{}",
         "😀".repeat((MAX_FEED_SOURCE_BYTES - base.len()) / 2)
@@ -153,7 +151,6 @@ fn dns_results_are_all_or_nothing_and_socket_targets_are_pinned() {
     assert_eq!(plan.addresses()[0].port(), 443);
     assert!(PublicRequest::prepare(url.clone(), &[]).is_err());
     assert!(PublicRequest::prepare(url.clone(), &[ip("8.8.8.8"), ip("10.0.0.1")]).is_err());
-    // A new DNS lookup at a redirect/request boundary refuses a rebound host.
     assert!(PublicRequest::prepare(url, &[ip("127.0.0.1")]).is_err());
     assert_eq!(plan.addresses()[0].ip(), ip("8.8.8.8"));
     let literal = validate_source("https://8.8.8.8/feed").unwrap();
@@ -236,12 +233,9 @@ fn content_type_validates_media_type_not_parameters() {
             "rejected {valid}"
         );
     }
-    // Missing header stays lenient.
     assert!(validate_content_type(None).is_ok());
     assert!(validate_content_type(Some("")).is_ok());
     assert!(validate_content_type(Some("   ")).is_ok());
-    // An unrelated type must not pass because a parameter contains a magic
-    // substring; the media type alone decides, before any body parsing.
     for hostile in [
         "text/html; foo=atom",
         "text/html; foo=x-rss+xml",
@@ -296,7 +290,6 @@ fn youtube_atom_fixture_chooses_alternate_not_self_link() {
 
 #[test]
 fn atom_link_resolution_matches_legacy_resolve_link() {
-    // A mailto alternate must not shadow the HTTPS alternate that follows it.
     let xml = "<feed><entry><id>x</id><title>t</title>\
         <link rel=\"alternate\" href=\"mailto:owner@example.org\"/>\
         <link rel=\"alternate\" href=\"https://example.org/post\"/>\
@@ -305,9 +298,6 @@ fn atom_link_resolution_matches_legacy_resolve_link() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].url, "https://example.org/post");
 
-    // An attribute-bearing link without href contributes nothing (legacy
-    // only consults record.href, never the text body); resolution falls
-    // through to the bare text link.
     let xml = "<feed><entry><id>x</id><title>t</title>\
         <link rel=\"alternate\" type=\"text/html\">https://example.org/shadowed</link>\
         <link>https://example.org/plain</link>\
@@ -316,8 +306,6 @@ fn atom_link_resolution_matches_legacy_resolve_link() {
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].url, "https://example.org/plain");
 
-    // An empty href is ignored (legacy filters falsy hrefs before
-    // considering hrefs[0]), so the nonempty candidates decide.
     let xml = "<feed><entry><id>x</id><title>t</title>\
         <link rel=\"alternate\" href=\"\"/>\
         <link rel=\"alternate\" href=\"javascript:alert(1)\"/>\
@@ -330,9 +318,6 @@ fn atom_link_resolution_matches_legacy_resolve_link() {
 
 #[test]
 fn structured_guid_falls_through_to_id_like_legacy_text_value() {
-    // Legacy textValue only reads the record's own #text: nested markup in
-    // <guid> contributes its content but never shadows own text, so a
-    // mixed guid keeps "prepost" and falls through only when fully empty.
     let xml = "<rss><channel><item>\
         <guid><value>nested</value></guid><link>https://example.org/post</link>\
         </item></channel></rss>";
@@ -346,7 +331,6 @@ fn structured_guid_falls_through_to_id_like_legacy_text_value() {
     let items = parse_xml_feed(xml).unwrap();
     assert_eq!(items.len(), 1);
     assert_eq!(items[0].key, "prepost");
-    // Sanity: a plain-text guid still wins over id and link.
     let xml_plain = "<rss><channel><item>\
         <guid>guid-key</guid><id>id-key</id>\
         <link>https://example.org/post</link>\
@@ -356,12 +340,6 @@ fn structured_guid_falls_through_to_id_like_legacy_text_value() {
 
 #[test]
 fn numeric_references_keep_legacy_identity_for_delivery_dedupe() {
-    // Legacy parses with processEntities:false and only expands the five
-    // named escapes afterwards, so `<guid>post&#49;</guid>` keeps the raw
-    // `post&#49;` key (sha256 0a1314…). Decoding it to `post1` (0c99c0…)
-    // would bypass restored delivery dedupe and repost. Numeric and hex
-    // references survive everywhere; chained named escapes still decode
-    // exactly like legacy decodeXml (a&amp;lt;b -> a<b).
     let xml = "<rss><channel><item>\
         <guid>post&#49;</guid><title>a&amp;lt;b</title>\
         <link>https://example.org/?a=1&amp;b=2</link>\
@@ -375,8 +353,6 @@ fn numeric_references_keep_legacy_identity_for_delivery_dedupe() {
         item_key(&items[0]).unwrap(),
         "0a13142831f76095730df8bee6c6961d78aa5e86b67f41e20dc5b95eb030040e"
     );
-    // A restored legacy ledger row with this hash must match the fresh
-    // parse, so recovery reconciles instead of reposting.
     let legacy = FeedItem {
         key: "post&#49;".into(),
         title: "a<b".into(),
@@ -388,7 +364,6 @@ fn numeric_references_keep_legacy_identity_for_delivery_dedupe() {
         delivery_nonce("feed-1", &item_key(&items[0]).unwrap()),
         delivery_nonce("feed-1", &item_key(&legacy).unwrap())
     );
-    // Hex references and CDATA bodies also pass through untouched.
     let xml = "<rss><channel><item>\
         <guid>&#x41;&#65;</guid><title><![CDATA[cd&#50;]]></title>\
         <link>https://example.org/post</link>\
@@ -401,10 +376,6 @@ fn numeric_references_keep_legacy_identity_for_delivery_dedupe() {
 
 #[test]
 fn prefixed_extension_fields_do_not_shadow_core_guid() {
-    // Legacy fast-xml-parser keeps the `vendor:` prefix on property names,
-    // so `row.guid` never sees `<vendor:guid>`. Selecting by local name
-    // would hash `extension-key` instead of `real-key` and miss the
-    // restored delivered row.
     let xml = "<rss xmlns:vendor=\"urn:vendor\"><channel><item>\
         <vendor:guid>extension-key</vendor:guid><guid>real-key</guid>\
         <link>https://example.org/post</link>\
@@ -693,8 +664,3 @@ fn feed_add_rejects_long_sources_and_nonstandard_ports() {
         );
     }
 }
-
-// ---------------------------------------------------------------------------
-// Paged feed-list replies (builder coverage for the composed reply seam;
-// whole-row packing itself is pinned by feed_list_pages_acceptance.rs)
-// ---------------------------------------------------------------------------

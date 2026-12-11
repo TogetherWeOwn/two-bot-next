@@ -141,9 +141,6 @@ fn policy_denied_copy(action: ModerationAction) -> String {
 
 #[test]
 fn role_matrix_matches_permission_gates() {
-    // Documents the intended matrix so the two enforcement tests below pin it:
-    // admins hold every member-moderation bit, moderators kick/timeout/warn,
-    // helpers timeout/warn, members invoke nothing.
     let expectations: [(ModerationAction, [bool; 4]); 5] = [
         (ModerationAction::Ban, [true, false, false, false]),
         (ModerationAction::TempBan, [true, false, false, false]),
@@ -204,9 +201,6 @@ fn policy_allows_or_refuses_per_role_with_legacy_copy() {
 
 #[test]
 fn owen_target_stays_protected_for_every_role_and_action() {
-    // Owen parity core: even a fully-permissioned admin cannot moderate Owen
-    // (by configured id or by the bot's own id); the denied copy names the
-    // protection rather than leaking hierarchy or permission internals.
     let policy = policy();
     for action in member_actions() {
         for target_id in [OWEN_ID, BOT_ID] {

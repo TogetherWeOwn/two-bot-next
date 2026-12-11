@@ -27,11 +27,6 @@ fn record_all(
     tele.record(rejection, now_ms)
 }
 
-// ---------------------------------------------------------------------------
-// Marker fixtures: hostile caller-controlled text that must never reach a
-// record. Tokens, bodies, SQL and paths.
-// ---------------------------------------------------------------------------
-
 const TOKEN_MARKERS: &[&str] = &[
     "sha256=deadbeef0123456789abcdef0123456789abcdef0123456789abcdef",
     "Bearer secret-caller-token",
@@ -115,10 +110,7 @@ fn markers_never_escape_into_records() {
         let text = hostile.string(marker);
         let now_ms = (round / 500) as u64 * DEFAULT_WINDOW_MS;
 
-        // Hostile key id through the real constructor: configured ids come
-        // from the operator's ring, so only "web" is ever configured here.
         let key = KeyLabel::new(&text, text == "web");
-        // Hostile bodies through the real extractor.
         let body = format!(r#"{{"action":"{text}","token":"{marker}"}}"#);
         let action = ActionLabel::from_body(body.as_bytes());
         let code = match round % 12 {

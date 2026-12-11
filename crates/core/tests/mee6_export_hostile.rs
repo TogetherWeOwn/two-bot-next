@@ -73,10 +73,6 @@ fn nest_objects(depth: usize, leaf: Value) -> Value {
     value
 }
 
-// ---------------------------------------------------------------------
-// Accept shapes: green today, must stay green.
-// ---------------------------------------------------------------------
-
 #[test]
 fn accept_known_spellings_all_combinations() {
     for name_key in ["command", "name"] {
@@ -95,18 +91,14 @@ fn accept_known_spellings_all_combinations() {
 
 #[test]
 fn accept_description_variants_as_today() {
-    // Present string description is kept.
     assert_eq!(
         parse_mee6_entry(&json!({"command": "faq", "response": "a", "description": "about"})),
         expected("faq", "about", "a")
     );
-    // Empty string description stays empty.
     assert_eq!(
         parse_mee6_entry(&json!({"command": "faq", "response": "a", "description": ""})),
         expected("faq", "", "a")
     );
-    // Missing, null, and non-string descriptions default to empty
-    // (translation substitutes the standard default downstream).
     for description in [
         json!(null),
         json!(7),
@@ -123,10 +115,6 @@ fn accept_description_variants_as_today() {
         );
     }
 }
-
-// ---------------------------------------------------------------------
-// Already fail-closed today: regression pins, green throughout.
-// ---------------------------------------------------------------------
 
 #[test]
 fn reject_non_object_entries() {
@@ -216,7 +204,6 @@ fn reject_deeply_nested_required_field_values() {
         })),
         None
     );
-    // The whole entry wrapped in layers is not a command-shaped object.
     assert_eq!(
         parse_mee6_entry(&nest_arrays(64, json!({"command": "faq", "response": "a"}))),
         None
@@ -230,11 +217,6 @@ fn reject_deeply_nested_required_field_values() {
     );
 }
 
-// ---------------------------------------------------------------------
-// RED: each test below fails today (parser returns Some) and must pass
-// after the hardening fix, without editing this file.
-// ---------------------------------------------------------------------
-
 #[test]
 fn reject_extra_unknown_fields() {
     for value in [
@@ -243,8 +225,6 @@ fn reject_extra_unknown_fields() {
         json!({"command": "faq", "response": "a", "extra": "x"}),
         json!({"name": "faq", "message": "a", "guild_id": "123"}),
         json!({"command": "faq", "content": "a", "description": "d", "aliases": []}),
-        // A lookalike key next to the real spelling is an extra field,
-        // not a harmless duplicate.
         json!({"command": "faq", "Command": "evil", "response": "a"}),
         json!({"command": "faq", "command ": "evil", "response": "a"}),
         json!({"command": "faq", "response": "a", "Response": "evil"}),
@@ -305,22 +285,18 @@ fn reject_huge_strings() {
 #[test]
 fn reject_no_row_content_echo() {
     let marker = "HOSTILE-MARKER-7f3a9c";
-    // Marker in a huge response.
     assert_none_no_echo(
         &json!({"command": "faq", "response": format!("{marker}{}", "x".repeat(HUGE))}),
         marker,
     );
-    // Marker in an extra field.
     assert_none_no_echo(
         &json!({"command": "faq", "response": "a", "note": marker}),
         marker,
     );
-    // Marker in the losing half of a duplicate-spelling row.
     assert_none_no_echo(
         &json!({"command": "faq", "name": marker, "response": "a"}),
         marker,
     );
-    // Marker as a deeply nested extra-field leaf.
     assert_none_no_echo(
         &json!({
             "command": "faq",

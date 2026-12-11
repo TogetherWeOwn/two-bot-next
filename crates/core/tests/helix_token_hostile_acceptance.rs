@@ -84,8 +84,6 @@ fn assert_bad_response(body: &Value, label: &str) {
     }
 }
 
-// --- Valid behavior stays byte-identical ---------------------------------
-
 #[test]
 fn valid_token_response_parses_to_same_token_and_expiry() {
     let token = parse_token_response(&valid_body(), NOW_MS).expect("valid body must parse");
@@ -113,8 +111,6 @@ fn secret_hygiene_keeps_token_material_out_of_formatting() {
     }
     assert_eq!(token.token.expose(), &material, "expose stays explicit");
 }
-
-// --- Hostile corpus: every case refused, nothing echoed -------------------
 
 #[test]
 fn non_object_bodies_are_refused() {
@@ -201,8 +197,6 @@ fn wrong_typed_expires_in_is_refused_without_coercion() {
 
 #[test]
 fn expiry_overflow_never_wraps_or_panics() {
-    // Valid positive expiry plus a clock near i64::MAX: refuse or
-    // saturate, but never wrap to an expiry in the past (and no panic).
     let body = json!({"access_token": valid_token(), "expires_in": 3600});
     let now = i64::MAX - 1_000;
     match parse_token_response(&body, now) {
@@ -218,8 +212,6 @@ fn expiry_overflow_never_wraps_or_panics() {
 
 #[test]
 fn refusal_never_echoes_a_valid_token_from_the_same_body() {
-    // The token is well-formed but the expiry is hostile: the error must
-    // still not carry the (real, usable) token material anywhere.
     let material = format!("{SENTINEL}-{}", "e".repeat(24));
     let body = json!({"access_token": material, "expires_in": -5});
     match parse_token_response(&body, NOW_MS) {

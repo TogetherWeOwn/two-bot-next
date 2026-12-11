@@ -1,5 +1,3 @@
-// Add new integration suites here so Cargo links them into the shared harness.
-// To select a suite, pass its suites::<module>:: prefix to libtest.
 mod admin_registry_repair_acceptance;
 mod admin_token_registry_acceptance;
 mod anchor_event;

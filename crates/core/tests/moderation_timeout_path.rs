@@ -326,8 +326,6 @@ async fn timeout_refused_execution_audits_without_discord_or_a_claim() {
     assert_eq!(store.audits()[0].outcome, "denied");
     assert_eq!(store.audits()[0].actor_id, ACTOR_ID);
 
-    // The refusal happened before any claim, so the same key succeeds once
-    // the caller presents the required permission.
     exec.actor.permissions = PERM_MODERATE_MEMBERS;
     let res = svc.execute(&exec).await.expect("retry after fix");
     assert_eq!(res.outcome, MemberOutcome::TimedOut);
@@ -380,8 +378,6 @@ async fn timeout_execute_emits_discord_call_and_audit_shape() {
         serde_json::from_str(&row.metadata_json).expect("metadata is JSON");
     assert_eq!(metadata, serde_json::json!({"duration_seconds": 3600}));
 
-    // A retry replays the stored outcome: no second Discord call, no second
-    // audit row.
     let replayed = svc
         .execute(&execution("req-timeout"))
         .await
@@ -405,8 +401,6 @@ async fn timeout_rejected_discord_audits_failure_and_releases_key() {
         err,
         MemberError::Discord(DiscordError::Rejected(_))
     ));
-    // The rejected attempt is audited as a bound `failed` row under a
-    // suffixed request id, so it can never mask the accepted retry's row.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
@@ -419,8 +413,6 @@ async fn timeout_rejected_discord_audits_failure_and_releases_key() {
     assert!(!res.replayed);
     assert_eq!(res.outcome, MemberOutcome::TimedOut);
     assert_eq!(discord.call_count("timeout"), 2);
-    // The failed row survives the retry untouched and the accepted retry
-    // adds its own plain-request-id success row.
     let audits = store.audits();
     assert_eq!(audits.len(), 2);
     assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
@@ -439,8 +431,6 @@ async fn timeout_uncertain_failure_audits_once_and_keeps_claim() {
     let exec = execution("req-timeout-uncertain");
     let err = svc.execute(&exec).await.expect_err("must fail");
     assert_eq!(err, MemberError::Discord(DiscordError::Timeout));
-    // The uncertain attempt leaves one bound `in_progress` row; the claim
-    // stays fenced, so the retry refuses without a second row.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_bound_failure_audit(&audits[0], &exec, "in_progress", "discord");

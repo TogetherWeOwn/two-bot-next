@@ -46,9 +46,6 @@ fn config_and_direct_fields_redact_entire_urls() {
 
 #[test]
 fn s3_target_and_signed_request_hide_keys_and_authorization() {
-    // Userinfo endpoints are refused before signing; redaction of the refused
-    // form is pinned by `invalid_s3_endpoint_never_echoes_its_credential`.
-    // Signing redaction therefore uses a structurally valid endpoint.
     let target = s3::S3Target {
         endpoint: Secret::new("https://s3.invalid/private".to_owned()),
         region: "auto".to_owned(),
@@ -83,8 +80,6 @@ fn s3_target_and_signed_request_hide_keys_and_authorization() {
     assert_redacted(&request.headers, &secrets);
     assert_redacted(&request.url, &secrets);
     assert!(auth.contains("Credential=fixture-access-id/"));
-    // A userinfo-bearing target still redacts wholesale in Debug, even though
-    // it can never reach signing.
     let userinfo_target = s3::S3Target {
         endpoint: Secret::new(
             "https://fixture-user:fixture-password@s3.invalid/private".to_owned(),
@@ -294,7 +289,6 @@ fn http_rejects_userinfo_before_hyper_can_log_it() {
                 .unwrap_err();
             assert!(matches!(error, HttpError::InvalidUrl { .. }));
             assert_redacted(&error, &["fixture-uri-user", "fixture-uri-password"]);
-            // No request may reach the listener, not even one with userinfo stripped.
             assert!(
                 tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
                     .await
@@ -337,7 +331,6 @@ fn successful_http_debug_logs_hide_webhook_path_query_and_authorization() {
                     .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
                     .await
                     .unwrap();
-                // Keep alive until the request future completes and returns to its pool.
                 let _ = socket.read(&mut buf).await;
             });
             let response = two_bot_core::backup::http::get(
@@ -455,9 +448,6 @@ fn channel_store_tls_refusals_never_echo_urls_or_reach_logs() {
 
 #[test]
 fn status_detail_echoing_a_webhook_url_is_redacted_wholesale() {
-    // A remote body can echo the request URL (webhook token plus query) or
-    // an Authorization value back at us; the `detail` field must redact the
-    // echo wholesale rather than truncate around it.
     let error = HttpError::Status {
         url: "https://discord.invalid/api/webhooks/1/unrelated"
             .to_owned()

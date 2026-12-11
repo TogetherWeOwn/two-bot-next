@@ -154,7 +154,6 @@ async fn handler_ack_and_timer_never_double_ack() {
 
 // Use one subscriber for this test binary: thread-local subscribers can race
 // global callsite interest updates from concurrently executing handler tests.
-// Only capture/clear is serialized; other tests may also append fixture logs.
 static LOG_CAPTURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Default)]
@@ -206,12 +205,10 @@ fn reference(content: &str) -> &str {
     let after_prefix = content
         .strip_prefix("Something went wrong (ref ")
         .expect("generic failure prefix");
-    // Format: `(ref XXXXXXXX). Please try again …` — the id ends at `)`.
     let end = after_prefix.find(')').expect("reference closing paren");
     let id = &after_prefix[..end];
     assert_eq!(id.len(), 8);
     assert!(id.chars().all(|c| c.is_ascii_hexdigit()));
-    // Retry hint is part of the contract: the user gets a next step.
     assert!(
         after_prefix[end..].contains("Please try again"),
         "generic failure names the retry: {content}"
@@ -260,7 +257,6 @@ async fn panics_in_future_creation_and_polling_are_isolated_and_redacted() {
     })
     .await
     .unwrap();
-    // A subsequent interaction still runs on the same runtime.
     run_handler(&transport, ReplyPolicy::default(), false, |_| async {
         Ok::<_, &str>(reply("healthy", false))
     })

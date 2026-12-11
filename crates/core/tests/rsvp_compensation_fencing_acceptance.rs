@@ -251,7 +251,6 @@ async fn audit_delete_failure_rolls_back_first_write_compensation() {
         "the audit row survives the split"
     );
 
-    // Success control: without the fault the same compensation removes both.
     remove_audit_delete_fault(db.pool()).await;
     compensate_rsvp_write(db.pool(), GUILD, EVENT, user, at, "fence-atomic-a", None)
         .await

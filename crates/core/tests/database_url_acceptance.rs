@@ -8,8 +8,6 @@ use tracing_subscriber::layer::{Context, SubscriberExt};
 use tracing_subscriber::Layer;
 use two_bot_core::database_url::{connect_options, validate};
 
-// Count events, never visit their fields: even the negative control retains no
-// URL, key, value, message text, or remote-controlled label.
 struct EventCount(Arc<AtomicUsize>);
 
 impl<S: Subscriber> Layer<S> for EventCount {

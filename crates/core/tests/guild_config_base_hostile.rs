@@ -28,9 +28,6 @@ fn assert_refused(raw: &str) -> GuildConfigApiError {
             panic!("hostile base must be refused: {raw:?} was accepted as {accepted:?}")
         }
         Err(error) => {
-            // A refusal must never fall back to the production default, and
-            // must not echo the submitted value back in either rendering.
-            // (Empty/whitespace submissions carry nothing that could echo.)
             if !raw.trim().is_empty() {
                 assert!(
                     !error.to_string().contains(raw),
@@ -45,10 +42,6 @@ fn assert_refused(raw: &str) -> GuildConfigApiError {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// Green path: the loopback allow-matrix and the production default.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn allow_and_refuse_hold_under_both_seam_names() {
@@ -72,15 +65,9 @@ fn allow_and_refuse_hold_under_both_seam_names() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Red path: every hostile class is refused.
-// ---------------------------------------------------------------------------
-
 const OFF_LOOPBACK: &[&str] = &[
     "https://evil.example.com",
     "https://example.com",
-    // The real Discord hosts are for the None default, never for an
-    // explicit test-seam override.
     "https://discord.com",
     "https://discord.com/api/v10",
     "https://cdn.discordapp.com",
@@ -88,13 +75,11 @@ const OFF_LOOPBACK: &[&str] = &[
     "http://192.168.1.10:9000",
     "http://10.0.0.5:9000",
     "http://172.16.0.5:9000",
-    // Cloud metadata and other special-use targets are not loopback.
     "http://169.254.169.254",
     "http://169.254.169.254:9000",
     "http://[fe80::1]:9000",
     "http://[2001:db8::1]:9000",
     "http://[::ffff:8.8.8.8]:9000",
-    // Unspecified addresses are not in the allow-matrix either.
     "http://0.0.0.0:9000",
     "http://[::]:9000",
 ];
@@ -106,14 +91,8 @@ fn plain_off_loopback_hosts_are_refused() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Refusal contract: fixed vocabulary, no submitted-value echo.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn refusals_never_echo_host_userinfo_query_or_fragment_markers() {
-    // Every distinguishing token contains "marker"; no refusal rendering
-    // may contain any of them, the raw URL, or its credentials.
     let cases = [
         "https://marker-user:marker-password@marker-host.invalid:8443",
         "http://marker-user:marker-password@localhost:9000",

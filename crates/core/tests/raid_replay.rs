@@ -39,7 +39,6 @@ fn scan(joins: &[HistoricalJoin], options: RaidScanOptions) -> Vec<RaidAlert> {
 
 #[test]
 fn a_long_raid_alerts_on_a_cooldown_not_once_per_account() {
-    // The 2025-07-06 shape: 1,015 accounts over 56 minutes, ~18 a minute.
     let joins = burst("2025-07-06T20:31:00Z", 1015, 56.0 * 60.0 / 1015.0, "m");
     let alerts = scan(
         &joins,
@@ -59,7 +58,6 @@ fn a_long_raid_alerts_on_a_cooldown_not_once_per_account() {
 
 #[test]
 fn both_small_raids_are_caught_on_the_fifth_account() {
-    // 2025-09-12: 15 accounts in 6 seconds. 2025-12-15: 15 in 11 seconds.
     let raids = [
         ("2025-09-12T17:42:59Z", 6_u64),
         ("2025-12-15T21:16:49Z", 11),
@@ -75,8 +73,6 @@ fn both_small_raids_are_caught_on_the_fifth_account() {
         assert!(!alerts[0].repeat);
     }
 
-    // One replay over both: the cooldown has long expired, so each raid still
-    // alerts once; the second is `repeat` because this watch alerted before.
     let mut both = Vec::new();
     for (prefix, (start, span)) in ["a", "b"].into_iter().zip(raids) {
         both.extend(burst(start, 15, span as f64 / 15.0, prefix));
@@ -89,7 +85,6 @@ fn both_small_raids_are_caught_on_the_fifth_account() {
 
 #[test]
 fn the_busiest_genuine_month_would_not_have_alerted() {
-    // 2023-04: 7 real joins in a month; even on one evening, minutes apart.
     let joins = burst("2023-04-14T19:00:00Z", 7, 8.0 * 60.0, "m");
     assert!(scan(&joins, RaidScanOptions::default()).is_empty());
 }
@@ -120,8 +115,6 @@ fn invalid_rfc3339_timestamps_are_skipped() {
 
 #[test]
 fn guild_state_is_separate() {
-    // The same member IDs and instants in two guilds: each guild alerts as a
-    // first burst; dedupe and cooldown never cross guilds.
     let mut joins = Vec::new();
     for i in 0..5 {
         let at = format!("2026-01-01T10:00:0{i}Z");

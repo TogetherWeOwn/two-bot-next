@@ -140,14 +140,9 @@ async fn stale_after_newer_writes_nothing() {
     replace_events(db.pool(), GUILD, T2, &newer)
         .await
         .expect("newer snapshot commits");
-    // Pin the contract to another guild AFTER the newer commit (which re-pins
-    // to its own guild), so ANY write by the stale tick — rows, epoch, or
-    // contract pin — is observable.
     write_counter(db.pool(), OTHER_GUILD, T0, 7)
         .await
         .expect("pin contract to other guild");
-    // The stale fetch carries a never-before-seen id: the resurrection case
-    // the row-only guards cannot stop.
     let stale = vec![
         event("event-1", "Sunday Squad"),
         event("event-9", "Ghost Revival"),
@@ -179,9 +174,6 @@ async fn stale_after_newer_writes_nothing() {
 
 #[tokio::test]
 async fn first_write_without_claim_row_commits() {
-    // Genesis: no claim row exists yet, so the gate must insert rather than
-    // treat zero matched rows as stale. Guards the builder's first-write
-    // path against the naive zero-rows-means-stale reading.
     let Some(db) = connect("genesis").await else {
         return;
     };

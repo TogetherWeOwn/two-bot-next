@@ -40,7 +40,6 @@ use two_bot_core::game_activity::{
     ActivityType, GuildGameAggregate, PresenceDelta, VoiceSpan,
 };
 
-// Fixed clock so interval math is deterministic across runs.
 const T0: i64 = 1_750_000_000_000;
 const MIN: i64 = 60_000;
 
@@ -175,8 +174,6 @@ fn aggregates_are_guild_level_only_never_per_member() {
     assert_eq!(row.guild_id, "guild-1");
     assert_eq!(row.game.as_deref(), Some("Apex Legends"));
     assert!(row.total_play_ms > 0);
-    // Per-user sessionization: user-1's two deltas merge into one interval
-    // and user-2's delta is a singleton, so two sessions total.
     assert_eq!(row.session_count, 2);
     let debug = format!("{row:?}");
     assert!(
@@ -190,11 +187,8 @@ fn aggregates_are_guild_level_only_never_per_member() {
     );
 }
 
-// --- TOG-23408 wiring contract: sanitize + bounds --------------------------
-
 #[test]
 fn stream_url_allowlist_covers_subdomains_schemes_and_lookalikes() {
-    // Allowed: exact hosts, subdomains, http + https, any case.
     for url in [
         "https://twitch.tv/someone",
         "http://twitch.tv/someone",
@@ -223,7 +217,6 @@ fn stream_url_allowlist_covers_subdomains_schemes_and_lookalikes() {
             "sanitize must keep allowlisted URL: {url}"
         );
     }
-    // Rejected: other hosts, lookalikes, wrong scheme, non-URL text.
     for url in [
         "https://evil.example/stream",
         "https://twitch.evil.example/x",
@@ -253,12 +246,6 @@ fn stream_url_allowlist_covers_subdomains_schemes_and_lookalikes() {
         );
     }
 }
-
-// --- TOG-23408 wiring contract: voice overlap in millis --------------------
-// Voice spans come from `voice.handle_received` (join/leave + Discord
-// `self_stream`). Overlap is the summed intersection with the session span
-// for the same member only, merged so overlapping spans count once,
-// half-open (a span ending exactly at session start contributes zero).
 
 fn member_voice(user: &str, join_ms: i64, leave_ms: i64, self_stream: bool) -> VoiceSpan {
     VoiceSpan {
@@ -293,7 +280,6 @@ fn voice_overlapping_spans_count_union_once_and_boundary_is_zero() {
         15 * MIN,
         "union 5..20 counts once as 15 minutes"
     );
-    // Half-open: a span ending exactly at session start contributes zero.
     let boundary = vec![member_voice("user-1", T0 - 10 * MIN, T0, false)];
     let sessions = sessionize(&deltas, &boundary, 60 * MIN);
     assert_eq!(
@@ -310,27 +296,19 @@ fn voice_overlap_is_same_member_only_and_self_stream_needs_overlap() {
         observed_at_ms: T0,
         activities: vec![playing("Apex")],
     }];
-    // Another member's overlapping span contributes nothing.
     let stranger = vec![member_voice("user-2", T0 - MIN, T0 + MIN, false)];
     let sessions = sessionize(&deltas, &stranger, 15 * MIN);
     assert_eq!(sessions[0].in_voice_ms, 0);
     assert!(!sessions[0].in_voice);
-    // `self_stream` with no shared time still contributes nothing: the flag
-    // never creates overlap on its own.
     let disjoint_stream = vec![member_voice("user-1", T0 + 60 * MIN, T0 + 70 * MIN, true)];
     let sessions = sessionize(&deltas, &disjoint_stream, 15 * MIN);
     assert_eq!(sessions[0].in_voice_ms, 0);
     assert!(!sessions[0].in_voice);
-    // `self_stream` overlapping the session contributes like any span.
     let overlapping_stream = vec![member_voice("user-1", T0 - MIN, T0 + MIN, true)];
     let sessions = sessionize(&deltas, &overlapping_stream, 15 * MIN);
     assert!(sessions[0].in_voice_ms > 0);
     assert!(sessions[0].in_voice);
 }
-
-// --- TOG-23408 wiring contract: guild aggregates only ----------------------
-
-// --- TOG-23408 wiring contract: sessionization edges -----------------------
 
 #[test]
 fn other_members_non_playing_delta_closes_only_its_own_interval() {

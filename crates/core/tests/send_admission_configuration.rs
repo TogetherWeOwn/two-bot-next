@@ -14,7 +14,6 @@ fn admission_options_reject_unsupported_queries_before_dependency_logging() {
             "fixture-query-key=fixture-query-secret&sslmode=invalid",
         ] {
             let url = format!("postgres://fixture:fixture-password@127.0.0.1:1/fixture?{query}");
-            // No separate validate call: the options API itself owns the guard.
             let error = two_bot_core::database_url::connect_options(&url).unwrap_err();
             assert_eq!(error.to_string(), "unsupported database URL parameter");
             let mut source: Option<&(dyn std::error::Error + 'static)> = Some(&error);
@@ -44,8 +43,6 @@ fn admission_passfile_and_lazy_pool_probe_child() {
             "postgres://fixture-user@127.0.0.1:1/fixture?sslmode=disable",
         )
         .unwrap();
-        // Only synthetic credentials exist in this env-cleared child. Prove a
-        // well-formed entry still supplies the password; never print options.
         assert!(format!("{options:?}").contains("password: Some(\"fixture-valid-passfile\")"));
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()

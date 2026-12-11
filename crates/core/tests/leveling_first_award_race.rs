@@ -71,7 +71,6 @@ async fn wait_for_waiters(pool: &sqlx::PgPool, expected: i64) -> StoreResult<()>
 async fn concurrent_first_voice_awards_never_exceed_daily_cap() -> StoreResult<()> {
     let fixture = database().await;
     let pool = fixture.pool().clone();
-    // No seed: the member starts with no `member_levels` row.
     let empty: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM member_levels WHERE guild_id = $1 AND member_id = $2",
     )
@@ -81,10 +80,6 @@ async fn concurrent_first_voice_awards_never_exceed_daily_cap() -> StoreResult<(
     .await?;
     assert_eq!(empty, 0, "first-award fixture must start with no row");
 
-    // Hold the per-member advisory lock so both racers queue on it before
-    // either can read eligibility. Their event instants are 61 s apart, so
-    // each can satisfy the cooldown on its own merits; only the 120 XP
-    // daily cap separates them.
     let mut lock_tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1 || ':' || $2, 0))")
         .bind(GUILD)
@@ -93,7 +88,6 @@ async fn concurrent_first_voice_awards_never_exceed_daily_cap() -> StoreResult<(
         .await?;
 
     let mut tasks = tokio::task::JoinSet::new();
-    // 30 minutes × 5 XP/min = 150 base, capped to the 120 XP daily cap.
     for index in [0_i64, 1] {
         let pool = pool.clone();
         let instant = at(index * 61);

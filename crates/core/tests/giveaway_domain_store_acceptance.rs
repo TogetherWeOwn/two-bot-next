@@ -91,27 +91,11 @@ const MOD: &str = "100000000000000099";
 const ENDS_AT: &str = "2026-11-01T00:00:00.000Z";
 const STAMP: &str = "2026-10-21T00:00:00.000Z";
 
-// ---------------------------------------------------------------------------
-// Reference replay contract (executable spec; the builder reproduces these).
-// ---------------------------------------------------------------------------
-
 /// Reference reroll-kind shapes: NULL for the first draw, `full`, or
 /// `single:<winner user id>`.
 fn reroll_kind_single(user_id: &str) -> String {
     format!("single:{user_id}")
 }
-
-// ---------------------------------------------------------------------------
-// Offline file probes (migration chains, module registration).
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Executable-spec controls (pass before and after; the builder reproduces them).
-// ---------------------------------------------------------------------------
-
-// ---------------------------------------------------------------------------
-// Disposable-database contract (skips vacuously without TWO_TEST_DATABASE_URL).
-// ---------------------------------------------------------------------------
 
 async fn connect(test: &str) -> Option<TestDatabase> {
     match std::env::var("TWO_TEST_DATABASE_URL") {
@@ -310,8 +294,6 @@ async fn giveaway_entry_pk_collapses_double_entry() -> Result<(), sqlx::Error> {
     insert_giveaway(&pool, GUILD, GIVEAWAY).await;
     let entrant = VECTOR_ELIGIBLE[0];
     insert_entry(&pool, GUILD, GIVEAWAY, entrant).await;
-    // A double-click / double POST is a second plain insert of the same key:
-    // the PK refuses it, so the store's upsert has exactly one row to find.
     let duplicate = sqlx::query(
         "INSERT INTO giveaway_entries (guild_id, giveaway_id, user_id, weight, entered_at)
          VALUES ($1, $2, $3, 1, $4::timestamptz)",
@@ -332,7 +314,6 @@ async fn giveaway_entry_pk_collapses_double_entry() -> Result<(), sqlx::Error> {
     .fetch_one(&pool)
     .await?;
     assert_eq!(count, 1, "one row per entrant");
-    // A second entrant is unaffected by the first entrant's key.
     insert_entry(&pool, GUILD, GIVEAWAY, VECTOR_ELIGIBLE[1]).await;
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM giveaway_entries WHERE guild_id = $1 AND giveaway_id = $2",
@@ -365,17 +346,11 @@ async fn giveaway_draw_pk_forbids_double_draw_of_same_round() -> Result<(), sqlx
         &first_winners,
     )
     .await;
-    // Two workers racing the same round collide on the draw PK: the second
-    // draw of the same round is impossible even if both pass the lease. The
-    // winner_ids cast follows the live storage type so the PK refusal is
-    // asserted on both TEXT and native-JSON storage.
     let winners_cast = if is_json_column(&pool, "giveaway_draws", "winner_ids").await {
         "$6::jsonb"
     } else {
         "$6"
     };
-    // Audit for the AssertSqlSafe wrap below: the only interpolation is the
-    // static cast fragment chosen above — no test input reaches SQL text.
     let raced = sqlx::query(sqlx::AssertSqlSafe(format!(
         "INSERT INTO giveaway_draws
            (guild_id, giveaway_id, draw_no, drawn_at, eligible_count,
@@ -392,7 +367,6 @@ async fn giveaway_draw_pk_forbids_double_draw_of_same_round() -> Result<(), sqlx
     .await
     .expect_err("second draw of round 0 must fail");
     assert_sqlstate(&raced, "23505");
-    // Rerolls insert new rounds, never update: full then single.
     let reroll_winners = serde_json::to_string(&VECTOR_REROLL_WINNERS).expect("winners JSON");
     insert_draw(
         &pool,
@@ -423,7 +397,6 @@ async fn giveaway_draw_pk_forbids_double_draw_of_same_round() -> Result<(), sqlx
     .fetch_one(&pool)
     .await?;
     assert_eq!(count, 3, "first draw plus two reroll rows");
-    // The first draw row is intact with its replay inputs.
     let stored: (String, String, String) =
         if is_json_column(&pool, "giveaway_draws", "winner_ids").await {
             sqlx::query_as(

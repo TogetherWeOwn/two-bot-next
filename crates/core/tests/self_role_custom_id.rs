@@ -52,12 +52,8 @@ fn hostile_battery_never_panics_and_only_valid_parses() {
         "two:self-role:UPPER:lower",
     ];
     for input in hostile {
-        // Every hostile fixture is outside the panel namespace or violates
-        // `valid_key`: rejection (`None`) is the only acceptable outcome.
-        // The call itself is the no-panic proof.
         assert_eq!(parse_self_role_custom_id(input), None, "{input:?}");
     }
-    // Determinism: hostile inputs parse the same way twice.
     for input in [
         "two:self-role:games:chess",
         "two:self-role:a:b:c",

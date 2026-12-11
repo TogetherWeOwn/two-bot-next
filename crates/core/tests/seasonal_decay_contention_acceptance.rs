@@ -51,7 +51,6 @@ async fn seed(pool: &PgPool, index: usize, xp: i64, weeks: i32, at: &str) {
 }
 
 async fn worker_pool(db: &TestDatabase, name: &str) -> (PgPool, i32) {
-    // The observed PID and the production worker must use the same session.
     let options = db
         .pool()
         .connect_options()
@@ -98,13 +97,11 @@ async fn rendezvous(pool: &PgPool, blocker: i32, name: &str) -> String {
 
 async fn no_op_prefix_award(target: usize) {
     let db = database().await;
-    seed(db.pool(), 0, 1000, 0, TICK).await; // active
+    seed(db.pool(), 0, 1000, 0, TICK).await;
 
-    // Both old targets independently pass a watermark-0 age cutoff (36d).
-    // Only the watermark excludes member 1; only zero XP excludes member 2.
-    seed(db.pool(), 1, 900, 1, OLD).await; // already decayed at this tick
-    seed(db.pool(), 2, 0, 0, OLD).await; // no XP to decay
-    seed(db.pool(), 3, 1000, 0, OLD).await; // eligible suffix / rendezvous
+    seed(db.pool(), 1, 900, 1, OLD).await;
+    seed(db.pool(), 2, 0, 0, OLD).await;
+    seed(db.pool(), 3, 1000, 0, OLD).await;
     let (decay_pool, decay_pid) = worker_pool(&db, "review-decay-prefix").await;
     let (award_pool, _) = worker_pool(&db, "review-award-prefix").await;
     let mut held = db.pool().begin().await.unwrap();
@@ -125,9 +122,6 @@ async fn no_op_prefix_award(target: usize) {
             store::award_message(&pool, GUILD, &member(target), TICK, None, None, false).await
         })
     };
-    // Either the real award completes while decay is parked, or PostgreSQL
-    // proves it is blocked on decay's unchanged prefix. Time only bounds a
-    // failed rendezvous, not a performance threshold used as the oracle.
     let early = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             tokio::select! {
@@ -140,8 +134,6 @@ async fn no_op_prefix_award(target: usize) {
         }
     })
     .await;
-    // Release even on the blocked mutant or a bounded rendezvous failure.
-    // Join both workers and explicitly close the fixture before asserting.
     held.rollback().await.unwrap();
     let (completed_early, blocked_query, award) = match early {
         Ok(Ok(result)) => (true, None, result),
@@ -203,7 +195,7 @@ async fn no_op_prefix_award(target: usize) {
     assert_eq!(decayed.unwrap().unwrap(), 1);
     let mut expected_prefix = vec![(1000, 0), (900, 1), (0, 0)];
     expected_prefix[target].0 += 15;
-    expected_prefix[target].1 = 0; // A real award resets the inactivity watermark.
+    expected_prefix[target].1 = 0;
     assert_eq!(
         prefix, expected_prefix,
         "no stale decay overwrites a live award"
@@ -243,9 +235,6 @@ async fn no_op_prefix_does_not_block_an_old_zero_xp_member_award() {
 async fn award_versus_decay(voice: bool) {
     let db = database().await;
     seed(db.pool(), 0, 1000, 0, OLD).await;
-    // Award owns the seasonal row lock, then parks before commit. A correct
-    // decay must read under that lock and recheck the fresh watermark after
-    // award commits. Without the read lock it computes 900 from stale 1000.
     sqlx::query(
         "CREATE FUNCTION pause_live_award() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN

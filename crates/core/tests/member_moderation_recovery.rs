@@ -98,7 +98,6 @@ async fn uncertain_ban_fences_old_expiry_until_explicit_reconciliation() {
         let req = execution(action, "uncertain");
         assert!(svc.execute(&req).await.is_err());
         assert_eq!(discord.call_count("ban"), 2);
-        // Simulate authoritative proof of refusal, not an age-based guess.
         store
             .reject_ban_attempt(
                 GUILD,

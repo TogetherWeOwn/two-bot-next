@@ -14,7 +14,6 @@ const AT: &str = "2026-08-24T00:00:00.000Z";
 const LATER: &str = "2026-08-25T00:00:00.000Z";
 const BASE: &str = include_str!("../../cutover/migrations/0001_funnel.sql");
 const MIGRATION: &str = include_str!("../../cutover/migrations/0190_onboarding.sql");
-// The onboarding writers consult the opt-out suppression table.
 const PRIVACY: &str = include_str!("../../cutover/migrations/0433_privacy_opt_out.sql");
 
 async fn isolated_pool(schema: &str) -> PgPool {
@@ -39,8 +38,6 @@ async fn isolated_pool(schema: &str) -> PgPool {
         .expect("agent-testdb: expected agent_test with empty password")
 }
 
-// No transport: records only the plain-data effects handed to the shared
-// executor. Tests cannot send a DM, touch a live guild or change real roles.
 #[derive(Clone, Default)]
 struct MockDiscord(Arc<Mutex<Vec<WelcomeEffect>>>);
 
@@ -68,7 +65,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
         .await
         .expect("agent-testdb");
     for schema in [&schema_a, &schema_b] {
-        // Identifiers contain only this fixed prefix, numeric clock and a/b.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&mut admin)
             .await
@@ -77,8 +73,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
     let a = isolated_pool(&schema_a).await;
     let b = isolated_pool(&schema_b).await;
 
-    // Two simultaneously-present schemas expose database-wide constraint-name
-    // guards. Apply twice too: migration is safe to replay in either schema.
     for pool in [&a, &b] {
         sqlx::raw_sql(BASE).execute(pool).await.unwrap();
         sqlx::raw_sql(MIGRATION).execute(pool).await.unwrap();
@@ -156,8 +150,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
         serde_json::json!({"picks": ["find-players"], "channels": ["10"], "unavailable": []})
     );
 
-    // Independent pools stand in for two gateway handlers/processes. The
-    // check/send/record interval must be serialized, not just the row insert.
     let second_process = isolated_pool(&schema_a).await;
     for mode in [
         OnboardingMode::Legacy,
@@ -186,7 +178,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
                         SUNDAY_SQUAD,
                         false,
                     ));
-                    // Widen the race: another handler can run before recording.
                     tokio::task::yield_now().await;
                     assert!(guard.record_sent("3", AT).await.unwrap());
                 }
@@ -199,8 +190,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
         assert!(begin_prompt(&a, "mock", &member).await.unwrap().is_none());
     }
 
-    // A rejected send never writes a successful-prompt marker, and the lock
-    // rolls back when its guard is dropped; a subsequent event can retry.
     let failed_send = begin_prompt(&a, "mock", "retry").await.unwrap().unwrap();
     drop(failed_send);
     let retry = begin_prompt(&second_process, "mock", "retry")
@@ -209,8 +198,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
         .unwrap();
     assert!(retry.record_sent("3", AT).await.unwrap());
 
-    // Session welcomes run under dry run; game/anchor welcomes do not consume
-    // the durable guard when their plain-data outcome is a skip.
     let dry_mock = MockDiscord::default();
     for mode in [
         OnboardingMode::Legacy,
@@ -242,7 +229,6 @@ async fn onboarding_migration_store_and_mock_delivery() {
     second_process.close().await;
     a.close().await;
     b.close().await;
-    // Only this test's uniquely named schemas. No objects in public are used.
     for schema in [&schema_a, &schema_b] {
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(&mut admin)
@@ -270,7 +256,6 @@ async fn suppressed_pair_gets_no_welcome_and_writes_no_rows() {
     let mut admin = PgConnection::connect(TEST_DATABASE)
         .await
         .expect("agent-testdb");
-    // Identifiers contain only this fixed prefix and the numeric clock.
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&mut admin)
         .await
@@ -283,7 +268,6 @@ async fn suppressed_pair_gets_no_welcome_and_writes_no_rows() {
         .execute(&pool)
         .await
         .unwrap();
-    // No welcome is sent: the guard never arrives, so no per-user row exists.
     assert!(begin_prompt(&pool, "1", "2").await.unwrap().is_none());
     assert!(!record_prompted(&pool, "1", "2", "3", AT).await.unwrap());
     assert!(
@@ -297,7 +281,6 @@ async fn suppressed_pair_gets_no_welcome_and_writes_no_rows() {
             .await
             .unwrap();
     assert_eq!(rows, 0, "no per-user rows for the suppressed pair");
-    // The other member is unaffected.
     assert!(record_prompted(&pool, "1", "3", "3", AT).await.unwrap());
     pool.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))

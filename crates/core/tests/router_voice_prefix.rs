@@ -94,12 +94,8 @@ fn malformed_voice_shapes_are_unknown_never_panic() {
         "two:voice:name-modal:0".to_owned(),
         "two:voice:kick-yes:-1".to_owned(),
         long,
-        // Adversarial length far past Discord's limit: the router does plain
-        // prefix matching and must not panic on any input length.
         format!("two:voice:{}", "x".repeat(500)),
     ];
-    // Every malformed shape decodes to `None`, so routing `Unknown` agrees
-    // with the codec rather than masking a parse gap.
     for id in &malformed {
         assert_eq!(parse_voice_custom_id(id), None, "{id}");
     }

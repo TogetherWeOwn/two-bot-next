@@ -63,10 +63,6 @@ fn expected_season_for_week(week_start: &str) -> String {
 
 #[test]
 fn seasonal_leaderboard_defaults_to_current_season() {
-    // SPEC AC3: `/leaderboard` defaults to current-season XP (same 1-25 clamp,
-    // same top-10 public shape); lifetime stays behind an explicit flag owned
-    // by a later slice. The season scope is an explicit argument derived from
-    // the boundary week start so the test never depends on the wall clock.
     let expected = expected_season_for_week(BOUNDARY_WEEK_START);
     assert_eq!(
         expected, "2026-Q4",

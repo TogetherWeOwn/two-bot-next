@@ -16,7 +16,6 @@ fn assert_edges(
     min: i64,
     max: i64,
 ) {
-    // Inclusive edges accept.
     for n in [min, min + 1, max - 1, max] {
         let value = json!(n);
         assert_eq!(
@@ -25,7 +24,6 @@ fn assert_edges(
             "inclusive value {n} in [{min}, {max}] must accept"
         );
     }
-    // Adjacent outsiders refuse.
     for n in [min - 1, max + 1] {
         let value = json!(n);
         assert!(
@@ -41,12 +39,10 @@ fn assert_refuses_missing_and_non_integer(
     min: i64,
     max: i64,
 ) {
-    // Missing refuses.
     let err = validate(None).expect_err("missing field must refuse");
     assert_eq!(err.field, field);
     assert_eq!((err.min, err.max), (min, max));
 
-    // Non-integer JSON refuses: string, float, bool, null, array, object.
     for invalid in [
         json!("not-a-number"),
         json!(1.5),
@@ -61,7 +57,6 @@ fn assert_refuses_missing_and_non_integer(
         );
     }
 
-    // Wire strings never coerce the way legacy `Number()` did.
     let coerced = json!(min.to_string());
     assert!(
         validate(Some(&coerced)).is_err(),
@@ -75,7 +70,6 @@ fn assert_error_names_bound_without_echo(
     min: i64,
     max: i64,
 ) {
-    // A hostile payload must not be reflected in the error text.
     let hostile = json!("evil-input-987654321");
     let err = validate(Some(&hostile)).expect_err("hostile input must refuse");
     let text = err.to_string();
@@ -89,8 +83,6 @@ fn assert_error_names_bound_without_echo(
         "error must not echo user input: {text}"
     );
 
-    // Same rule for an out-of-range integer: bounds named, input echoed nowhere
-    // beyond the bound digits themselves.
     let over = json!(max + 1);
     let err = validate(Some(&over)).expect_err("max+1 must refuse");
     let text = err.to_string();

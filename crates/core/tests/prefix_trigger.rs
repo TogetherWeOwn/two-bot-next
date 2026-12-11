@@ -30,16 +30,13 @@ fn builtin_names() -> HashSet<String> {
 #[test]
 fn parity_row_23_parse_and_reject_table() {
     let builtins = builtin_names();
-    // (input, expected bare name)
     let cases: &[(&str, Option<&str>)] = &[
-        // Happy path: first token only, `!` stripped.
         ("!faq", Some("faq")),
         ("!faq extra words stay out", Some("faq")),
         ("!has space", Some("has")),
         ("!0", Some("0")),
         ("!-a_9", Some("-a_9")),
         ("!a-b_c9", Some("a-b_c9")),
-        // Trailing whitespace ends the word; only the first token counts.
         ("!faq  ", Some("faq")),
         ("!faq\nmore", Some("faq")),
         ("!faq\tmore", Some("faq")),
@@ -49,17 +46,14 @@ fn parity_row_23_parse_and_reject_table() {
         ("!faq\u{202f}", Some("faq")),
         ("!faq\u{3000}x", Some("faq")),
         ("!faq\u{feff}x", Some("faq")),
-        // Case folds like JS `toLowerCase` before the shape check.
         ("!FAQ", Some("faq")),
         ("!Faq-Bot_2", Some("faq-bot_2")),
         // U+212A KELVIN SIGN folds to ASCII `k`.
         ("!\u{212A}eep", Some("keep")),
-        // Legacy requires `!` as the very first character.
         ("  !faq  ", None),
         ("\t!faq\nmore", None),
         ("\u{a0}!faq", None),
         ("\u{3000}!faq", None),
-        // Not a trigger.
         ("", None),
         ("   ", None),
         ("faq", None),
@@ -70,24 +64,20 @@ fn parity_row_23_parse_and_reject_table() {
         ("!faq!", None),
         ("!café", None),
         ("!CAFÉ", None),
-        // Full-width exclamation (U+FF01) is not the ASCII `!` prefix.
         ("\u{ff01}faq", None),
         // ZWSP is not JS `\s`; NEL (U+0085) is not JS `\s` either.
         ("!faq\u{200b}more", None),
         ("!faq\u{85}x", None),
         ("!\u{a0}faq", None),
-        // Builtin slash names are excluded even with the gate on.
         ("!rank", None),
         ("!ban", None),
         ("!command", None),
         ("!rsvp-attendance", None),
         ("!feed-add", None),
         ("!slowmode", None),
-        // ... and after the case fold.
         ("!Rank", None),
         ("!BAN", None),
         ("!\u{212A}ick", None),
-        // Near-misses of builtins still parse.
         ("!rank2", Some("rank2")),
         ("!bans", Some("bans")),
     ];
@@ -110,7 +100,6 @@ fn gate_off_rejects_everything() {
             "gate off rejects {text:?}"
         );
     }
-    // ... including with an empty builtin set.
     assert_eq!(parse_prefix_trigger("!faq", false, &HashSet::new()), None);
 }
 

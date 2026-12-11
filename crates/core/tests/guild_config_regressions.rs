@@ -164,7 +164,6 @@ async fn write(
             .unwrap();
         merge(target, &body);
     }
-    // Minimal synthetic resource receipt; target/delta assertions inspect writes.
     response(json!({"id": "1"}))
 }
 

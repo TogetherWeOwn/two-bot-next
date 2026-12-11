@@ -145,9 +145,6 @@ fn kick_with_the_bit_routes_to_member_moderation() {
 
 #[test]
 fn kick_without_the_bit_refuses_with_actionable_copy() {
-    // No bits, helper bits (Moderate Members only — the timeout/warn bit is
-    // not the kick bit), and missing bits (DM-style) all refuse; the copy
-    // names the Discord permission and who grants it, never an internal id.
     for permissions in [Some(0), Some(PERM_MODERATE_MEMBERS), None] {
         let outcome = router().route_slash(&SlashContext {
             name: "kick",
@@ -198,7 +195,6 @@ async fn kick_executor_refuses_missing_permission_with_legacy_copy() {
 
 #[tokio::test]
 async fn kick_hierarchy_denials_name_the_rank_with_exact_copy() {
-    // Bot side fails: Owen's own role does not clear the target.
     let discord = MockMemberDiscord::new();
     let store = MemMemberStore::new();
     let svc = service_with(discord.clone(), store.clone());
@@ -211,7 +207,6 @@ async fn kick_hierarchy_denials_name_the_rank_with_exact_copy() {
     assert_eq!(err, MemberError::Policy(PolicyError::BotHierarchy));
     assert_eq!(err.to_string(), BOT_HIERARCHY_COPY);
 
-    // Actor side fails: the invoker's role does not clear the target.
     let mut exec = kick_execution();
     exec.target
         .as_mut()
@@ -224,7 +219,6 @@ async fn kick_hierarchy_denials_name_the_rank_with_exact_copy() {
     assert_eq!(err, MemberError::Policy(PolicyError::ActorHierarchy));
     assert_eq!(err.to_string(), ACTOR_HIERARCHY_COPY);
 
-    // Both sides fail at once: the bot refusal wins (policy order).
     let mut exec = kick_execution();
     exec.bot_highest_role_position = 10;
     exec.target
@@ -238,7 +232,6 @@ async fn kick_hierarchy_denials_name_the_rank_with_exact_copy() {
     assert_eq!(err, MemberError::Policy(PolicyError::BotHierarchy));
     assert_eq!(err.to_string(), BOT_HIERARCHY_COPY);
 
-    // Repeated policy refusals never mutate and share one denied audit row.
     assert_eq!(discord.call_count("kick"), 0);
     assert_policy_denial(&store);
 }
@@ -253,8 +246,6 @@ async fn kick_same_key_retry_replays_without_second_discord_call() {
     assert_eq!(first.outcome, MemberOutcome::Kicked);
     assert!(!first.replayed);
 
-    // Same request retried under the same key: the stored outcome replays,
-    // Discord sees no second DELETE and the ledger keeps its single row.
     let second = svc.execute(&exec).await.expect("retry replays");
     assert_eq!(second.outcome, MemberOutcome::Kicked);
     assert!(second.replayed);

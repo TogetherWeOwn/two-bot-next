@@ -5,7 +5,6 @@
 
 use two_bot_core::scheduled::validate_schedule_at;
 
-// 2026-01-01T00:00:00.000Z; expectations are hand-calculated Unix milliseconds.
 const NOW: u64 = 1_767_225_600_000;
 
 #[test]

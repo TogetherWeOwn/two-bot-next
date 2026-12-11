@@ -155,8 +155,6 @@ fn assert_refused(error: &HelixError, label: &str) -> String {
 
 #[tokio::test]
 async fn duplicate_on_second_page_refuses_without_partial_success() {
-    // A refused later page fails the whole listing: reconcile never plans
-    // from a truncated page prefix.
     let page_one = format!(
         r#"{{"data":[{}],"pagination":{{"cursor":"c1"}}}}"#,
         entry("sub-1")
@@ -212,8 +210,6 @@ async fn valid_listings_behave_byte_identically() {
         }]
     );
 
-    // A malformed envelope keeps its existing non-duplicate error: refusal
-    // never swallows a shape error.
     let (mut client, _) = client_for(vec![
         token_answer(),
         ScriptTransport::ok_raw(br#"{"data":{"leak":1}}"#.to_vec()),

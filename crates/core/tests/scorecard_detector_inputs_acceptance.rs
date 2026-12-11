@@ -158,11 +158,6 @@ fn zero_detector_inputs() -> Value {
 
 #[test]
 fn incomplete_coverage_week_emits_zero_shape_and_no_flags() {
-    // Facts that would fire both burst (31 messages inside 10 minutes)
-    // and copy_paste (31 same-length messages in one channel inside an
-    // hour) if the detectors ran. One stream's coverage is missing, so
-    // the week is incomplete: the pinned shape is present with zeros
-    // and fail-closed behavior is unchanged (no flags at all).
     let facts: Vec<FactRow> = (0..31)
         .map(|i| eligible_message(i + 1, i * 15, Some("40")))
         .collect();

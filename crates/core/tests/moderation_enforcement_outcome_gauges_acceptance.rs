@@ -52,9 +52,6 @@ fn hostile_labels_collapse_without_new_series_or_secret_capture() {
     let baseline_ban_other = count_for(&metrics.render(None), "ban", "other");
     let baseline_unlock_other = count_for(&metrics.render(None), "unlock", "other");
 
-    // Unbounded inputs that must never become labels: snowflake user ids,
-    // free-form reason/message text, secrets/tokens, and label-injection
-    // payloads with quotes, braces, commas, and newlines.
     let hostile_verbs = [
         "111111111111111111",
         "general",
@@ -79,17 +76,14 @@ fn hostile_labels_collapse_without_new_series_or_secret_capture() {
     for outcome in hostile_outcomes {
         metrics.moderation_enforcement("ban", outcome);
     }
-    // Hostile pairs on both axes at once.
     metrics.moderation_enforcement("999999999999999999", "some reason text");
 
     let text = metrics.render(None);
-    // No new series: unknown labels collapse into the trailing slots.
     assert_eq!(
         enforcement_lines(&text).len(),
         before,
         "hostile labels must not create new series"
     );
-    // Nothing hostile leaks into exposition.
     for leaked in [
         "111111111111111111",
         "being rude",
@@ -104,10 +98,6 @@ fn hostile_labels_collapse_without_new_series_or_secret_capture() {
             "hostile payload leaked into exposition: {leaked:?}"
         );
     }
-    // Collapse destinations: unknown verbs land on the trailing verb slot,
-    // unknown outcomes on the trailing outcome slot. The dual-hostile pair
-    // lands on exactly one cell (unlock/other), so the single-axis counts
-    // exclude it.
     let expected_unlock_success = baseline_unlock_success + hostile_verbs.len() as u64;
     assert_eq!(
         count_for(&text, "unlock", "success"),
