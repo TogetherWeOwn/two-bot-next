@@ -764,6 +764,39 @@ class RollbackRunTests(unittest.TestCase):
                          [("status", None), ("fence", 9), ("status", None), ("takeover", 9)])
         self.assertEqual(calls[-1][2], GOOD_VERSION)
 
+    def test_fenced_owner_that_is_still_running_blocks_the_restore(self):
+        for variant in ("production", "staging"):
+            with self.subTest(variant=variant):
+                routes, _ = self.routes()
+                calls = []
+
+                def control(action, epoch=None, expected_deployment=None):
+                    calls.append(action)
+                    return {"owner": {"phase": "fenced", "epoch": 9, "deploymentId": None},
+                            "running": True}
+
+                rb, client, _ = make_rollback(routes, control=control, variant=variant)
+                with self.assertRaisesRegex(base.GateError, "^owner_stop_unconfirmed$"):
+                    rb.run(GOOD_VERSION, good_image())
+                self.assertEqual(calls, ["status"])
+                self.assertEqual([call for call in client.calls if call[0] == "POST"], [])
+
+    def test_fenced_owner_that_is_stopped_proceeds_without_a_second_fence(self):
+        routes, _ = self.routes()
+        calls = []
+
+        def control(action, epoch=None, expected_deployment=None):
+            calls.append(action)
+            if action == "status":
+                return {"owner": {"phase": "fenced", "epoch": 9, "deploymentId": None},
+                        "running": False}
+            return {"owner": {"phase": "active", "epoch": 10, "deploymentId": expected_deployment},
+                    "deploymentId": expected_deployment}
+
+        rb, _, _ = make_rollback(routes, control=control, variant="production")
+        rb.take_over_fence_first()
+        self.assertEqual(calls, ["status"])
+
     def test_failed_restore_leaves_fixed_vocabulary_only(self):
         routes, _ = self.routes()
         routes[(f"GET", f"/containers/applications/{APP_ID}/rollouts/r-new")] = \

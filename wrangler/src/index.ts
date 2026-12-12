@@ -753,7 +753,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           return;
         }
         try {
-          await this.destroyInactive();
+          await this.destroyUnverified(error);
           if (use?.purpose === AUTOMOD_STAGING_PURPOSE && use.phase === "preparing") {
             await this.scheduleStagingExpiry(Math.max(Date.now(), use.expiresAt), AUTOMOD_STAGING_PURPOSE);
           }
@@ -1081,7 +1081,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         await this.ownership.require(this.id());
       } catch (error) {
         if (!(error instanceof OwnershipRefused)) throw error;
-        await this.destroyInactive();
+        await this.destroyUnverified(error);
         return;
       }
       if (this.recoveryFailed) {
@@ -1164,6 +1164,14 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     await this.gated(async () => {
       if (!await this.confirmedTeardownHold()) await this.stopStagingUse();
     });
+  }
+
+  /** Stop the container for an owner we could not verify. An unreadable record is not a denial: keep a keepalive so a later tick re-verifies ownership. */
+  private async destroyUnverified(refusal: unknown): Promise<void> {
+    const transient = refusal instanceof OwnershipRefused && refusal.reason === "storage_unavailable" && !this.boundedStaging();
+    const [pending] = transient ? await this.listSchedules<KeepalivePayload>("keepalive") : [];
+    await this.destroyInactive();
+    if (pending?.payload) await this.schedule(this.keepaliveSeconds(), "keepalive", pending.payload, true);
   }
 
   private async destroyInactive(): Promise<void> {
@@ -2099,8 +2107,11 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         await this.exportCommandAnalytics(turnStartedAt);
       });
     } catch (error) {
-      if (error instanceof OwnershipRefused) refused(error);
-      else throw error;
+      if (!(error instanceof OwnershipRefused)) throw error;
+      refused(error);
+      if (error.reason === "storage_unavailable" && !this.boundedStaging()) {
+        await this.schedule(this.keepaliveSeconds(), "keepalive", payload, true);
+      }
     } finally {
       this.keepaliveRunning = false;
     }

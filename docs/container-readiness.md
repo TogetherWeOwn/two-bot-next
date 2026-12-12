@@ -28,6 +28,12 @@ still return the Container's own status/body. The coalesced arming attempt is
 released so later requests or startup can retry. This log is a monitoring outage
 signal, not a readiness sample or proof that a successor has been scheduled.
 
+An unreadable ownership record (`storage_unavailable`) fails closed: the tick
+does not probe and an unverified reattached process is stopped. Unlike a
+denial (`not_owner`, `stale_keepalive`, a fence), it keeps one keepalive
+task, so the next tick re-verifies ownership and restarts monitoring once
+storage recovers.
+
 ### Threshold and notifications
 
 - `KEEPALIVE_SECONDS` defaults to 60. Without tuning, the alert threshold is

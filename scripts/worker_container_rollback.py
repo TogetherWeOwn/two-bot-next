@@ -715,6 +715,9 @@ class Rollback:
             require(type(epoch) is int, "owner_epoch_missing")
             self.control("fence", epoch)
             self.stamp("fenced")
+        else:
+            # A parked owner only proves revocation; a failed native shutdown leaves it running.
+            require(state.get("running") is False, "owner_stop_unconfirmed")
 
 
 def check_url(variant, url):

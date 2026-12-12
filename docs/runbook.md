@@ -2428,7 +2428,10 @@ deploy path mints a new version id, so the verify gate is unaffected.
 Durable revocation is written before awaited native destruction;
 `running=false` is required before active release. A crash, storage-write failure
 or unconfirmed shutdown leaves denial; do not assume a 503 stopped the old
-process. Preserve maintenance until teardown is confirmed. 401/auth failure is
+process. Preserve maintenance until teardown is confirmed: the automatic
+rollback fails with `owner_stop_unconfirmed` when the parked owner still
+reports `running`, and a fence is confirmed only by its own POST answer, never
+by a retry that finds another actor's active owner. 401/auth failure is
 a stop, 409 requires state reconciliation, and 503 is never permission to clear
 storage/alarms. No operation clears SDK state or changes guild/database bindings.
 The deployment-takeover client re-reads the fresh epoch on every retry, so reads
