@@ -718,8 +718,9 @@ Creator joins are burning the 99.5%-moved-within-5 s error budget faster than
 refusal, failed move and slow (>5 s) move is burn. Each window needs at least
 10 genuine joins and two bad moves; one event alone cannot page or ticket.
 Receive counters lag one scrape so an in-flight move can complete. After startup
-or restart, a window stays inactive until its full history is available; a
-counter reset rebuilds the ring instead of firing.
+or restart, or after a scrape gap, a window stays inactive until a sample lies
+within 10 minutes of its start; a gap holds a firing alert instead of resolving
+it, and a counter reset rebuilds the ring instead of firing.
 
 First response: confirm the spike is joins, not moves, via the authorized
 `/ops/metrics` scrape — compare `joins_received` growth against

@@ -84,7 +84,9 @@ test("every consumed series rejects nonfinite, negative, fractional and nonnumer
       ? ["NaN", "+Inf", "-Inf", "Infinity", "1e999", "-1", "0x10", "garbage", "1e20"]
       : name === "two_bot_gateway_latency_seconds"
         ? ["+Inf", "-Inf", "Infinity", "1e999", "-1", "0x10", "garbage", "1e20"]
-        : ["NaN", "+Inf", "-Inf", "Infinity", "1e999", "-1", "0.5", "0x10", "garbage", "1e20"];
+        : ["NaN", "+Inf", "-Inf", "Infinity", "1e999", "-1", "0.5", "0x10", "garbage", "1e20",
+          // Number() would round these onto valid counts: 1, 3 and a signed zero.
+          "0.99999999999999999", "2.99999999999999999", "-1e-400"];
     for (const value of values) {
       const bad = [...lines];
       bad[index] = bad[index]!.replace(/ 0$/, ` ${value}`);
