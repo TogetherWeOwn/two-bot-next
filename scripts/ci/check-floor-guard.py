@@ -19,7 +19,9 @@ Contract (reference: constraint-driven-development floor-guard):
   the onboarding and gateway test lanes run the ignored DB scenarios.
   check-test-inventory.py requires a CI lane to run each such target.
 - Assertions are counted across the whole diff: a moved assertion passes, a
-  dropped one without a replacement fails.
+  dropped one without a replacement fails. A whole-line comment is never an
+  assertion, on either side of the diff, so deleting or adding prose that says
+  "assert" or "should" changes nothing.
 
 Rust attributes only take effect at line start, so the gate honours them
 there; prose mentions and fixture strings elsewhere never match. Inline
@@ -102,6 +104,18 @@ ASSERTS = re.compile(
     r"\bdebug_assert(?:_\w+)?\s*!|\bassert(_\w+)?!?|\bexpect\s*\(|\bshould\b"
 )
 SECTION = re.compile(r"^##\s+(.+?)\s*$")
+
+# Whole-line comments by file type. A diff hunk shows no context, so block
+# comment bodies are recognised only by their leading `*`. Code after a
+# closing `*/` on the same line is still code.
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
+SLASH_COMMENT = re.compile(r"^\s*(?://|/\*|\*(?:\s|/|$))")
+HASH_COMMENT = re.compile(r"^\s*#")
+DASH_COMMENT = re.compile(r"^\s*--")
+SLASH_SUFFIXES = (
+    ".rs", ".go", ".js", ".jsx", ".mjs", ".cjs", ".ts", ".tsx", ".mts", ".cts",
+)
+HASH_SUFFIXES = (".py", ".sh", ".bash", ".yml", ".yaml", ".toml")
 
 
 def _is_markdown(path):
@@ -404,8 +418,27 @@ def _is_silenced(line):
     )
 
 
+def _code(path, line):
+    """The line without its leading comment; empty for a comment-only line."""
+    if path.endswith(SLASH_SUFFIXES):
+        line = BLOCK_COMMENT.sub(" ", line)
+        if not SLASH_COMMENT.match(line):
+            return line
+        _, closer, rest = line.partition("*/")
+        return rest if closer and not line.lstrip().startswith("//") else ""
+    if path.endswith(HASH_SUFFIXES):
+        return "" if HASH_COMMENT.match(line) else line
+    if path.endswith(".sql"):
+        return "" if DASH_COMMENT.match(line) else line
+    return line
+
+
 def _is_assertion(path, line):
-    return bool(not _is_markdown(path) and TEST_PATH.search(path) and ASSERTS.search(line))
+    return bool(
+        not _is_markdown(path)
+        and TEST_PATH.search(path)
+        and ASSERTS.search(_code(path, line))
+    )
 
 
 def scan(added, removed, deleted, exceptions=(), today=None):
