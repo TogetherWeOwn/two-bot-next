@@ -30,7 +30,7 @@ test("Worker source reads bodies through a capped reader", () => {
   });
   assert.deepEqual(findings, [], [
     "Read the body with a byte cap instead: `readBody` (src/internal-actions.ts) for an incoming",
-    "request, a capped stream read like `readBoundedText` (src/mcp.ts) for an upstream response.",
+    "request, a capped stream read like `readBoundedText` (src/stream-read.ts) for an upstream response.",
     "A read that must stay whole takes `// unbounded-read-ok: <reason>, expires YYYY-MM-DD` on its line.",
   ].join(" "));
 });

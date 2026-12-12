@@ -628,3 +628,173 @@ test("an identity's icons come only from its own application's inventory", () =>
   assert.deepEqual(emojiInventory(env, 3), {});
   assert.deepEqual(emojiInventory(env, 4), {});
 });
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+const EVERYONE = { id: GUILD, permissions: READABLE };
+const sized = (shape: Record<string, unknown>, bytes: number) => {
+  const base = JSON.stringify({ ...shape, pad: "" }).length;
+  return JSON.stringify({ ...shape, pad: "a".repeat(bytes - base) });
+};
+const metered = (total: number, chunk = 64 * KIB) => {
+  const seen = { pulled: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (seen.pulled >= total) return controller.close();
+      const size = Math.min(chunk, total - seen.pulled);
+      seen.pulled += size;
+      controller.enqueue(new Uint8Array(size).fill(0x78));
+    },
+  });
+  return { seen, body };
+};
+
+// A cleanup that fails past its first day logs the fixed reason at once, so a test can read why it failed.
+async function failedReason(t: TestContext, reply: Reply) {
+  const errors: { reason: string }[] = [];
+  t.mock.method(console, "error", (line: unknown) => String(line).includes("music_card_cleanup_exhausted") && errors.push(JSON.parse(String(line))));
+  const run = setup(t, reply);
+  await run.ended();
+  run.time.now += DAY;
+  await run.fire();
+  return { ...run, reason: errors[0]?.reason };
+}
+
+test("cleanup reads a maximum guild, channel and member and a typical 100-message history page", async (t) => {
+  const roles = Array.from({ length: 249 }, (_, index) => ({ id: sf(1000 + index), name: "é".repeat(100), permissions: READABLE, position: index,
+    icon: "i".repeat(32), tags: { bot_id: ID } }));
+  const emojis = Array.from({ length: 500 }, (_, index) => ({ id: sf(5000 + index), name: "e".repeat(32), roles: [ID, ID], animated: index % 2 === 0,
+    user: { id: ID, username: "u".repeat(32), global_name: "é".repeat(32), avatar: "a".repeat(32) } }));
+  const guild = { owner_id: OTHER_BOT, roles: [EVERYONE, ...roles], emojis };
+  const overwrites = Array.from({ length: 100 }, (_, index) => ({ id: sf(100 + index), type: index % 2, allow: READABLE, deny: "0" }));
+  const filler = Array.from({ length: 99 }, (_, index) => ({ id: sf(100 + index), channel_id: CHANNEL, author: { id: "500000000000000001" },
+    content: "x".repeat(1000), embeds: [{ type: "rich", title: "t".repeat(70), description: "d".repeat(300), url: `https://example.com/${"p".repeat(100)}` }] }));
+  const page = [...filler.slice(0, 50), card(sf(7), BOT, MARKER), ...filler.slice(50)];
+  const member = { roles: Array.from({ length: 250 }, (_, index) => sf(2000 + index)) };
+  assert.ok(JSON.stringify(guild).length > 150 * KIB && JSON.stringify(guild).length < MIB / 2, "the guild fixture is near the real maximum");
+  assert.ok(JSON.stringify(page).length > 100 * KIB && JSON.stringify(page).length < MIB / 2);
+  const { calls, fire, cards, ended } = setup(t, discord((call) => {
+    if (call.path === `/guilds/${GUILD}`) return Response.json(guild);
+    if (call.path === `/guilds/${GUILD}/members/${BOT}`) return Response.json(member);
+    if (call.path === `/channels/${CHANNEL}`) return Response.json({ guild_id: GUILD, permission_overwrites: overwrites });
+    if (history(call)) return Response.json(page);
+  }));
+  await ended();
+  await fire();
+  assert.deepEqual(deletes(calls), [sf(7)]);
+  assert.equal(cards()[0]!.failures, 0);
+});
+
+test("a Discord read of exactly 1 MiB is accepted", async (t) => {
+  const { calls, fire, cards, ended } = setup(t, discord((call) => {
+    if (call.path === `/guilds/${GUILD}`) return new Response(sized({ owner_id: OTHER_BOT, roles: [EVERYONE] }, MIB));
+    if (history(call)) return Response.json([]);
+  }));
+  await ended();
+  await fire();
+  assert.equal(cards()[0]!.failures, 0);
+  assert.ok(calls.some(history), "the scan went on past the guild read");
+});
+
+test("a Discord read one byte past 1 MiB fails as guild_size and stops the scan", async (t) => {
+  const over = await failedReason(t, discord((call) => (call.path === `/guilds/${GUILD}` ? new Response(sized({ owner_id: OTHER_BOT, roles: [EVERYONE] }, MIB + 1)) : undefined)));
+  assert.equal(over.reason, "guild_size");
+  assert.equal(over.cards()[0]!.failures, 1);
+  assert.deepEqual(over.calls.filter(history), []);
+});
+
+test("an oversized 200 body is cancelled shortly past the limit, whatever length it declares", async (t) => {
+  const stream = metered(256 * MIB);
+  const { reason, cards } = await failedReason(t, discord((call) => (call.path === `/guilds/${GUILD}`
+    ? new Response(stream.body, { headers: { "content-length": "999" } }) : undefined)));
+  assert.equal(reason, "guild_size");
+  assert.equal(cards()[0]!.failures, 1);
+  assert.ok(stream.seen.pulled > MIB && stream.seen.pulled <= MIB + 256 * KIB, `pulled ${stream.seen.pulled} bytes`);
+});
+
+test("multibyte text split across chunk edges is read intact", async (t) => {
+  const bytes = new TextEncoder().encode(JSON.stringify({ owner_id: OTHER_BOT, roles: [EVERYONE], note: "é€😀".repeat(500) }));
+  const body = () => new ReadableStream<Uint8Array>({ start(controller) {
+    for (let at = 0; at < bytes.length; at += 7) controller.enqueue(bytes.slice(at, at + 7));
+    controller.close();
+  } });
+  const { calls, fire, cards, ended } = setup(t, discord((call) => {
+    if (call.path === `/guilds/${GUILD}`) return new Response(body());
+    if (history(call)) return Response.json([]);
+  }));
+  await ended();
+  await fire();
+  assert.equal(cards()[0]!.failures, 0);
+  assert.ok(calls.some(history), "the scan went on past the guild read");
+});
+
+test("an empty 200 body is a JSON failure, not a size failure", async (t) => {
+  const { reason, cards } = await failedReason(t, discord((call) => (call.path === `/guilds/${GUILD}` ? new Response(null, { status: 200 }) : undefined)));
+  assert.equal(reason, "guild_json");
+  assert.equal(cards()[0]!.failures, 1);
+});
+
+test("a 404 body past 4 KiB is not trusted as gone, and one of exactly 4 KiB still is", async (t) => {
+  const unknown = { code: 10003, message: "Unknown Channel" };
+  const over = await failedReason(t, discord((call) => (call.path === `/channels/${CHANNEL}`
+    ? new Response(sized(unknown, 4 * KIB + 1), { status: 404 }) : undefined)));
+  assert.equal(over.reason, "channel_404");
+  assert.equal(over.cards().length, 1, "the card is kept for a retry");
+  assert.equal(over.cards()[0]!.failures, 1);
+
+  const at = setup(t, discord((call) => (call.path === `/channels/${CHANNEL}` ? new Response(sized(unknown, 4 * KIB), { status: 404 }) : undefined)));
+  await at.ended();
+  await at.fire();
+  assert.deepEqual(at.cards(), [], "a whole 404 at the limit still retires the card");
+});
+
+test("an oversized 404 stream is cancelled shortly past 4 KiB", async (t) => {
+  const stream = metered(256 * MIB, 4 * KIB);
+  const { reason } = await failedReason(t, discord((call) => (call.path === `/channels/${CHANNEL}` ? new Response(stream.body, { status: 404 }) : undefined)));
+  assert.equal(reason, "channel_404");
+  assert.ok(stream.seen.pulled <= 16 * KIB, `pulled ${stream.seen.pulled} bytes`);
+});
+
+// Discord-shaped worst realistic page: Nitro-length multibyte replies that each carry their referenced message.
+const reply = (index: number, content = "你".repeat(4000)) => ({
+  id: sf(100 + index), channel_id: CHANNEL, author: { id: "500000000000000001" }, content,
+  referenced_message: { id: sf(index), channel_id: CHANNEL, author: { id: "500000000000000002" }, content },
+});
+const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+// A 100-message page of exactly `size` bytes, padded in its last message.
+const pageOf = (size: number, first: unknown[] = []) => {
+  const page = [...first, ...Array.from({ length: 100 - first.length }, (_, index) => reply(index + 1, "x"))];
+  page[99] = { ...(page[99] as object), content: "x".repeat(size - bytes(page) + 1) };
+  assert.equal(bytes(page), size);
+  return page;
+};
+
+test("a legitimate history page of several MiB is read and its card deleted", async (t) => {
+  const page = [...Array.from({ length: 49 }, (_, index) => reply(index + 1)), card(sf(7), BOT, MARKER),
+    ...Array.from({ length: 50 }, (_, index) => reply(index + 50))];
+  assert.ok(bytes(page) > 2 * MIB && bytes(page) < 4 * MIB, `the fixture is ${bytes(page)} bytes`);
+  const { calls, fire, cards, ended } = setup(t, discord((call) => (history(call) ? Response.json(page) : undefined)));
+  await ended();
+  await fire();
+  assert.deepEqual(deletes(calls), [sf(7)]);
+  assert.equal(cards()[0]!.failures, 0);
+});
+
+test("a history page is read at exactly 8 MiB and refused as history_size one byte past", async (t) => {
+  const at = pageOf(8 * MIB, [card(sf(7), BOT, MARKER)]);
+  const ok = setup(t, discord((call) => (history(call) ? new Response(JSON.stringify(at)) : undefined)));
+  await ok.ended();
+  await ok.fire();
+  assert.deepEqual(deletes(ok.calls), [sf(7)]);
+
+  const over = await failedReason(t, discord((call) => (history(call) ? new Response(JSON.stringify(pageOf(8 * MIB + 1))) : undefined)));
+  assert.equal(over.reason, "history_size");
+  assert.deepEqual(deletes(over.calls), []);
+});
+
+test("a history page past 8 MiB is cancelled shortly past the cap", async (t) => {
+  const stream = metered(256 * MIB);
+  const { reason } = await failedReason(t, discord((call) => (history(call) ? new Response(stream.body) : undefined)));
+  assert.equal(reason, "history_size");
+  assert.ok(stream.seen.pulled > 8 * MIB && stream.seen.pulled <= 8 * MIB + 256 * KIB, `pulled ${stream.seen.pulled} bytes`);
+});

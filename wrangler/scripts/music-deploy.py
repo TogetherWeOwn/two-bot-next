@@ -60,7 +60,7 @@ CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
 RELEASE_INPUTS = (
     "wrangler/src/music/", "wrangler/src/request-id.ts", "wrangler/src/worker-request-id.ts",
-    "wrangler/src/security-headers.ts", "wrangler/src/music-bridge.ts",
+    "wrangler/src/security-headers.ts", "wrangler/src/stream-read.ts", "wrangler/src/music-bridge.ts",
     "wrangler/music.wrangler.toml", "wrangler/music-followups.wrangler.toml",
     "wrangler/package.json", "wrangler/package-lock.json",
     "crates/music-worker/", "crates/music-core/", "crates/music-nntune/", "crates/music-worker-dave/",
