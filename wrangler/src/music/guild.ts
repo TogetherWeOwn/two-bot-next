@@ -161,6 +161,8 @@ async function discord(token: string, path: string, method = "GET"): Promise<Res
 
 const ERROR_BODY_BYTES = 4 * 1024;
 const READ_BYTES = 1024 * 1024;
+// One history page is up to 100 messages, each with a reply and mentions: a legitimate page runs to several MiB.
+const HISTORY_BYTES = 8 * 1024 * 1024;
 const GONE = Symbol("gone");
 const UNKNOWN_CHANNEL = 10003;
 const UNKNOWN_MESSAGE = 10008;
@@ -1028,7 +1030,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         if (!await gone(response, UNKNOWN_MESSAGE, UNKNOWN_CHANNEL)) fail(`delete_${response.status}`);
       };
       if (card.message) {
-        const message = await this.#read(token, `/channels/${card.channel}/messages/${card.message}`, "message", UNKNOWN_MESSAGE, UNKNOWN_CHANNEL);
+        const message = await this.#read(token, `/channels/${card.channel}/messages/${card.message}`, "message", [UNKNOWN_MESSAGE, UNKNOWN_CHANNEL]);
         if (message !== GONE && ours(message as Record<string, unknown>)) await remove(card.message);
         this.sql.exec("UPDATE cards SET message = NULL, due = ? WHERE marker = ?", now, card.marker);
         return;
@@ -1043,7 +1045,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         return readable === true;
       };
       if (card.cursor === null && !await proven()) return this.#retire(card.marker);
-      const page = await this.#read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", UNKNOWN_CHANNEL);
+      const page = await this.#read(token, `/channels/${card.channel}/messages?limit=100&after=${after}`, "history", [UNKNOWN_CHANNEL], HISTORY_BYTES);
       if (page === GONE) return this.#retire(card.marker);
       if (!Array.isArray(page) || page.length > 100) fail("history_shape");
       const ids = page.map((message) => String(message?.id));
@@ -1081,14 +1083,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     }
   }
 
-  async #read(token: string, path: string, label: string, ...gones: number[]): Promise<unknown> {
+  async #read(token: string, path: string, label: string, gones: number[] = [], limit = READ_BYTES): Promise<unknown> {
     const response = await discord(token, path);
     if (response.status !== 200) {
       if (response.status === 429) await rateLimited(label, response);
       if (await gone(response, ...gones)) return GONE;
       fail(`${label}_${response.status}`);
     }
-    const body = await readBoundedText(response, READ_BYTES).catch(() => fail(`${label}_json`));
+    const body = await readBoundedText(response, limit).catch(() => fail(`${label}_json`));
     if (body === null) fail(`${label}_size`);
     try {
       return JSON.parse(body);
@@ -1099,7 +1101,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
 
   async #canReadHistory(token: string, self: string, channel: string): Promise<boolean | null> {
     const { guild } = this.sql.exec<{ guild: string }>("SELECT guild FROM meta").one();
-    const read = await this.#read(token, `/channels/${channel}`, "channel", UNKNOWN_CHANNEL);
+    const read = await this.#read(token, `/channels/${channel}`, "channel", [UNKNOWN_CHANNEL]);
     if (read === GONE) return null;
     const target = read as Record<string, unknown>;
     const server = await this.#read(token, `/guilds/${guild}`, "guild") as Record<string, unknown>;
