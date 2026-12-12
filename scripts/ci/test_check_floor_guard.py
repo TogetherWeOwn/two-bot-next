@@ -135,6 +135,46 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("assertion-removed", errors[0])
 
+    def test_deleted_comments_mentioning_assertions_are_not_losses(self):
+        for path, line in (
+            ("crates/core/tests/store.rs", "    // assert the row survives, it should not move"),
+            ("crates/core/src/store_tests.rs", "/// Asserts the cursor should advance."),
+            ("crates/core/src/store_tests.rs", "     * assert_eq! is checked below"),
+            ("crates/core/tests/fixtures/seed.sql", "-- roundtrip asserts archive coverage"),
+            ("scripts/ci/test_thing.py", "    # assertion lives in the helper"),
+            ("wrangler/test/job.test.ts", "  // assert.ok is called by the helper"),
+        ):
+            with self.subTest(path=path):
+                self.assertEqual(gate.scan([], [(path, line)], []), [])
+
+    def test_added_comment_does_not_offset_a_dropped_assertion(self):
+        errors = gate.scan(
+            added("crates/core/tests/store.rs", "// assert_eq!(got, want);"),
+            [("crates/core/tests/store.rs", "    assert_eq!(got, want);")],
+            [],
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("assertion-removed", errors[0])
+
+    def test_assertion_with_trailing_comment_still_counts(self):
+        errors = gate.scan(
+            [],
+            [("crates/core/tests/store.rs", "    assert!(ok); // keep")],
+            [],
+        )
+        self.assertEqual(len(errors), 1)
+        self.assertIn("assertion-removed", errors[0])
+
+    def test_comment_prefix_only_counts_for_its_own_language(self):
+        for path, line in (
+            ("crates/core/tests/store.rs", "-- assert_eq!(got, want);"),
+            ("scripts/ci/test_thing.py", "// assert got == want"),
+            ("wrangler/test/job.test.ts", "# assert.ok(ready)"),
+        ):
+            with self.subTest(path=path):
+                errors = gate.scan([], [(path, line)], [])
+                self.assertEqual(len(errors), 1, errors)
+
     def test_expired_exception_no_longer_covers_its_waiver(self):
         errors = gate.scan(
             added(SUPPORT_PATH, "#![allow(dead_code)]"),
