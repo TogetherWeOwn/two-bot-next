@@ -14,6 +14,7 @@ import { SNOWFLAKE } from "./discord-ids.ts";
 import { notifyOps } from "./ops-alert.ts";
 import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyRequest, historySongs } from "./history.ts";
+import { readBoundedText } from "../mcp.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
 
@@ -158,6 +159,8 @@ async function discord(token: string, path: string, method = "GET"): Promise<Res
   });
 }
 
+const ERROR_BODY_BYTES = 4 * 1024;
+const READ_BYTES = 1024 * 1024;
 const GONE = Symbol("gone");
 const UNKNOWN_CHANNEL = 10003;
 const UNKNOWN_MESSAGE = 10008;
@@ -168,7 +171,9 @@ async function gone(response: Response, ...codes: number[]): Promise<boolean> {
     return false;
   }
   try {
-    const { code } = await response.json() as { code?: unknown }; // unbounded-read-ok: a Discord API 404 error body, expires 2027-06-30
+    const body = await readBoundedText(response, ERROR_BODY_BYTES);
+    if (body === null) return false;
+    const { code } = JSON.parse(body) as { code?: unknown };
     return typeof code === "number" && codes.includes(code);
   } catch {
     return false;
@@ -1083,8 +1088,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       if (await gone(response, ...gones)) return GONE;
       fail(`${label}_${response.status}`);
     }
+    const body = await readBoundedText(response, READ_BYTES).catch(() => fail(`${label}_json`));
+    if (body === null) fail(`${label}_size`);
     try {
-      return await response.json(); // unbounded-read-ok: a Discord API JSON response, expires 2027-06-30
+      return JSON.parse(body);
     } catch {
       fail(`${label}_json`);
     }

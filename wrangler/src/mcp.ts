@@ -96,7 +96,7 @@ function releaseReader(reader: ReadableStreamDefaultReader<Uint8Array>): void {
   }
 }
 
-async function readBoundedText(
+export async function readBoundedText(
   response: Response,
   limit: number,
   signal?: AbortSignal,
