@@ -2081,8 +2081,10 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
             failedStep: probe.failure?.failedStep,
             errorCode: probe.failure?.errorCode,
           };
-          await this.recordReadiness(schedule.taskId, status, notifications, context);
-          await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
+          // A retried task was already sampled: its metrics must not advance streaks twice.
+          if (await this.recordReadiness(schedule.taskId, status, notifications, context)) {
+            await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
+          }
         } finally {
           let successor = false;
           if (admitted) {
@@ -2115,7 +2117,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     return Math.max(1, Math.ceil(DEFAULT_UNREADY_SECONDS / this.keepaliveSeconds()));
   }
 
-  private async recordReadiness(taskId: string, status: number | null, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
+  private async recordReadiness(taskId: string, status: number | null, notifications: KeepaliveNotification[], context?: AlertContext): Promise<boolean> {
     const now = Date.now();
     const ready = status !== null && status >= 200 && status < 300;
     const threshold = this.unreadyAlertFailures();
@@ -2124,7 +2126,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     // protect this transition from interleaving read/modify/write calls.
     // https://developers.cloudflare.com/durable-objects/api/sqlite-storage-api/#access-storage
     const previous = await this.ctx.storage.get<ReadinessState>(READINESS_KEY);
-    if (previous?.lastTaskId === taskId) return;
+    if (previous?.lastTaskId === taskId) return false;
     const failures = ready ? 0 : (previous?.failures ?? 0) + 1;
     let event: ReadinessEvent | undefined;
     if (ready && previous?.alerted) {
@@ -2141,7 +2143,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       lastStatus: status,
     };
     await this.ctx.storage.put(READINESS_KEY, state);
-    if (!event) return;
+    if (!event) return true;
 
     console.warn(JSON.stringify({
       event,
@@ -2165,6 +2167,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         ? `two-bot-next: Container /readyz has repeatedly failed. Check the gateway connection and Worker logs.${suffix}`
         : `two-bot-next: Container /readyz is ready again. The unready incident has recovered.${suffix}`,
     });
+    return true;
   }
 
   private async evaluateMetricsAlerts(notifications: KeepaliveNotification[], context?: AlertContext, gatewayReady?: boolean): Promise<void> {

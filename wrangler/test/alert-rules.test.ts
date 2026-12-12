@@ -276,21 +276,27 @@ function joinLines(received: number, duplicate: number, fast: number): string[] 
 }
 const evAt = (lines: string[], prev: MetricsAlertState, now: number) =>
   evaluateMetrics(parseExposition(body(lines)), prev, now);
+// Repeat one scrape every five minutes strictly between two sample times, so a baseline always sits near each window edge.
+function idleJoins(state: MetricsAlertState, lines: string[], from: number, to: number): MetricsAlertState {
+  let next = state;
+  for (let now = from + 300; now < to; now += 300) next = evAt(lines, next, now).state;
+  return next;
+}
 
 test("voice join fast burn pages on a 1 h spike while the diluted 6 h window stays silent", () => {
   let state = evAt(joinLines(0, 0, 0), EMPTY_STATE, -21600).state;
-  state = evAt(joinLines(0, 0, 0), state, -300).state;
-  state = evAt(joinLines(0, 0, 0), state, 0).state;
+  state = idleJoins(state, joinLines(0, 0, 0), -21600, 17700);
   state = evAt(joinLines(10000, 100, 9801), state, 17700).state;
   state = evAt(joinLines(10000, 100, 9801), state, 18000).state;
   assert.deepEqual(evAt(joinLines(10000, 100, 9801), state, 18000).firing, []);
+  state = idleJoins(state, joinLines(10000, 100, 9801), 18000, 21000);
   state = evAt(joinLines(10800, 108, 10434), state, 21000).state;
   state = evAt(joinLines(10900, 109, 10513), state, 21300).state;
   const spiking = evAt(joinLines(11000, 110, 10593), state, 21600);
   assert.deepEqual(spiking.firing, ["voice_join_fast_burn"]);
   assert.equal(ruleFor("voice_join_fast_burn")?.severity, undefined, "fast burn pages");
   assert.ok(!spiking.firing.includes("voice_join_slow_burn"));
-  const recovered = evAt(joinLines(21000, 210, 20493), spiking.state, 25200);
+  const recovered = evAt(joinLines(21000, 210, 20493), idleJoins(spiking.state, joinLines(11000, 110, 10593), 21600, 25200), 25200);
   assert.deepEqual(recovered.firing, []);
 });
 
@@ -352,6 +358,7 @@ test("voice join burn stays silent on healthy traffic, quiet windows and benign 
   floor = evAt(joinLines(0, 0, 0), floor, -18300).state;
   floor = evAt(joinLines(0, 0, 0), floor, -300).state;
   floor = evAt(joinLines(0, 0, 0), floor, 0).state;
+  floor = idleJoins(floor, joinLines(0, 0, 0), 0, 3300);
   const atFloor = evAt(joinLines(10, 0, 0), floor, 3300);
   assert.deepEqual(evAt(joinLines(20, 0, 0), atFloor.state, 3600).firing, ["voice_join_fast_burn", "voice_join_slow_burn"]);
 });
@@ -432,6 +439,43 @@ test("voice join burn rebuilds on restart and holds through malformed scrapes", 
   }
   const recovered = evAt(joinLines(36100, 0, 35490), recoveredState, 21660);
   assert.deepEqual(recovered.firing, []);
+});
+
+// Quiet history with one sample a minute, from just over six hours back to `lastQuietMinute`.
+function quietJoinHistory(lastQuietMinute: number): MetricsAlertState {
+  let state = EMPTY_STATE;
+  for (let minute = -362; minute <= lastQuietMinute; minute++) {
+    state = evAt(joinLines(0, 0, 0), state, minute * 60).state;
+  }
+  return state;
+}
+
+// Every join since the last quiet sample was slow: 100 arrive, none moved fast. The second
+// scrape is needed because the receive side lags one scrape.
+const burningJoins = (quiet: MetricsAlertState) =>
+  evAt(joinLines(100, 0, 0), evAt(joinLines(100, 0, 0), quiet, -30).state, 0);
+
+test("voice join burn ignores a baseline left behind by a scrape gap", () => {
+  const afterGap = burningJoins(quietJoinHistory(-60));
+  assert.deepEqual(afterGap.firing, [], "an hour-old sample is not the five-minute or 30-minute baseline");
+  assert.equal(afterGap.joinSlowCovered, false);
+  const continuous = burningJoins(quietJoinHistory(-1));
+  assert.deepEqual(continuous.firing, ["voice_join_fast_burn", "voice_join_slow_burn"]);
+  assert.equal(continuous.joinSlowCovered, true);
+});
+
+test("voice join burn holds a firing alert through a scrape gap instead of reversing it", () => {
+  const firing = burningJoins(quietJoinHistory(-1));
+  assert.deepEqual(firing.firing, ["voice_join_fast_burn", "voice_join_slow_burn"]);
+  const gap = evAt(joinLines(100, 0, 0), firing.state, 50 * 60);
+  assert.deepEqual(gap.firing, ["voice_join_fast_burn", "voice_join_slow_burn"]);
+  let state = gap.state;
+  let settled = gap;
+  for (let minute = 51; minute <= 90; minute++) {
+    settled = evAt(joinLines(100, 0, 0), state, minute * 60);
+    state = settled.state;
+  }
+  assert.deepEqual(settled.firing, [], "coverage returns and the finished burn resolves");
 });
 
 test("gateway missed events fire on any increase, never on the first sample or a reset", () => {
@@ -1054,6 +1098,7 @@ test("every fired packet carries a runbook deep link that resolves in checked-in
   let burn = evaluateMetrics(parseExposition(body(joinLines(0, 0, 0))), EMPTY_STATE, burnBase - 18300);
   burn = evaluateMetrics(parseExposition(body(joinLines(0, 0, 0))), burn.state, burnBase - 300);
   burn = evaluateMetrics(parseExposition(body(joinLines(0, 0, 0))), burn.state, burnBase);
+  burn = { ...burn, state: idleJoins(burn.state, joinLines(0, 0, 0), burnBase, burnBase + 3300) };
   burn = evaluateMetrics(parseExposition(body(joinLines(900, 9, 720))), burn.state, burnBase + 3300);
   burn = evaluateMetrics(parseExposition(body(joinLines(1000, 10, 800))), burn.state, burnBase + 3600);
   firing.push(...burn.firing);

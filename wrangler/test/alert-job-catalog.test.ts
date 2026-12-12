@@ -74,11 +74,19 @@ function rustCadenceSeconds(): Map<string, number> {
   const schedule = /\nfn website_tick_schedules\([\s\S]*?\n\}/.exec(websiteJobsRs);
   assert.ok(names && schedule && /\.zip\(website_tick_schedules\(/.test(websiteJobsRs),
     "website_jobs.rs: NAMES/website_tick_schedules registration not found");
-  const webNames = [...names[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+  // NAMES pairs with the schedule by position, so read every entry in order, constants included.
+  const webNames = names[1]!.split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => {
+    const quoted = /^"([^"]+)"$/.exec(entry);
+    if (quoted) return quoted[1]!;
+    const module = /^crate::(\w+)::NAME$/.exec(entry);
+    assert.ok(module, `website_jobs.rs: unsupported NAMES entry ${entry}`);
+    return directJobNames(read(`crates/bot/src/${module[1]}.rs`), `${module[1]}.rs`)[0]!;
+  });
   const webKinds = [...schedule[0]!.matchAll(/\(\s*Kind::(\w+),/g)].map((m) => m[1]!);
-  assert.equal(webNames.length, webKinds.length, "website_jobs.rs: NAMES and kinds differ in length");
+  assert.deepEqual(webNames.slice(webKinds.length), ["settings"],
+    "website_jobs.rs: the entry past the schedules must be the separately registered settings poll");
   const webArms = cadenceArms(websiteJobsRs, "website_jobs.rs");
-  webNames.forEach((name, i) => pairs.push([name, webKinds[i]!, webArms]));
+  webKinds.forEach((kind, i) => pairs.push([webNames[i]!, kind, webArms]));
 
   const communityArms = cadenceArms(communityJobsRs, "community_jobs.rs");
   const tuples = [...communityJobsRs.matchAll(/\(\s*"([a-z_]+)",\s*Kind::(\w+),/g)];
@@ -109,12 +117,14 @@ function directJobNames(source: string, file: string): string[] {
   const arrays = new Map([...source.matchAll(/\bconst ([A-Z_]+): \[&str; \d+\] = \[([^\]]*)\];/g)]
     .map((m) => [m[1]!, m[2]!.split(",").map((s) => s.trim()).filter(Boolean)]));
   const bodies = source.replace(/->\s*Job\s*\{/g, "");
+  const aliases = new Map([...source.matchAll(/\bconst ([A-Z_]+): &str = ([A-Z_]+\[\d+\]);/g)]
+    .map((m) => [m[1]!, m[2]!]));
   const producers = [...bodies.matchAll(/\bJob\s*\{\s*name:\s*("[^"]+"|[A-Z_]+(?:\[\d+\])?)\s*,/g)];
   assert.ok(producers.length > 0, `${file}: no direct Job producers found`);
   assert.equal(producers.length, [...bodies.matchAll(/\bJob\s*\{/g)].length,
     `${file}: unsupported Job producer; extend the catalog parser`);
   return producers.map((m) => {
-    const raw = m[1]!;
+    const raw = aliases.get(m[1]!) ?? m[1]!;
     if (raw.startsWith('"')) return raw.slice(1, -1);
     const indexed = /^([A-Z_]+)\[(\d+)\]$/.exec(raw);
     if (indexed) {
@@ -224,6 +234,18 @@ test("unban sweep and automod expiry producers retain their real cadence and exp
     assert.ok(UNKNOWN_STALE_JOBS.get(job)?.trim(), `${job}: missing reasoned unknown-stale entry`);
     assert.ok(!Object.hasOwn(JOB_INTERVAL_SECONDS, job));
     assert.ok(!TICKER_STALE_JOBS.includes(job));
+  }
+});
+
+test("fixed producers register their own job labels", () => {
+  const owners: Record<string, string[]> = {
+    "settings_jobs.rs": ["settings"],
+    "audit_runtime.rs": ["audit_retry"],
+    "scheduled_jobs.rs": ["scheduled_messages"],
+    "steam_jobs.rs": ["steam_import"],
+  };
+  for (const [file, labels] of Object.entries(owners)) {
+    assert.deepEqual(directJobNames(read(`crates/bot/src/${file}`), file), labels, file);
   }
 });
 

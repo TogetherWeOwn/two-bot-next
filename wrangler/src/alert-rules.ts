@@ -566,6 +566,9 @@ interface JoinBurnResult {
   slow: boolean;
   held: boolean;
   slowCovered: boolean;
+  // A window with no baseline near its boundary has no evidence; a firing alert keeps its state.
+  fastUncovered: boolean;
+  slowUncovered: boolean;
   ring: JoinBurnSnapshot[];
 }
 
@@ -575,19 +578,21 @@ function joinBurnEvaluation(samples: Sample[], ring: JoinBurnSnapshot[], nowSeco
   const duplicate = exactSeries(gauge("two_bot_voice_join_refused_total"), { reason: "duplicate" });
   const fastMoves = exactSeries(gauge("two_bot_voice_join_to_move_seconds_bucket"), { le: "5" });
   if (received === undefined || duplicate === undefined || fastMoves === undefined) {
-    return { fast: false, slow: false, held: true, slowCovered: false, ring };
+    return { fast: false, slow: false, held: true, slowCovered: false, fastUncovered: false, slowUncovered: false, ring };
   }
   const snapshot: JoinBurnSnapshot = { t: nowSeconds, received, duplicate, fastMoves };
   const last = ring[ring.length - 1];
   if (last !== undefined && (received < last.received || duplicate < last.duplicate || fastMoves < last.fastMoves)) {
-    return { fast: false, slow: false, held: false, slowCovered: false, ring: [snapshot] };
+    return { fast: false, slow: false, held: false, slowCovered: false, fastUncovered: false, slowUncovered: false, ring: [snapshot] };
   }
   const cutoff = nowSeconds - JOIN_SLOW_LONG_SECONDS - JOIN_BURN_HISTORY_MARGIN_SECONDS;
   const next = [...ring.filter((s) => s.t > cutoff && s.t <= nowSeconds), snapshot];
   const end = ring[ring.length - 1] ?? snapshot;
+  // A baseline older than the margin stands for a gap, not for the window boundary.
   const baselineAtOrBefore = (time: number, ceiling: number): JoinBurnSnapshot | undefined => {
     const eligible = next.filter((s) => s.t <= time && s.t <= ceiling);
-    return eligible[eligible.length - 1];
+    const base = eligible[eligible.length - 1];
+    return base !== undefined && time - base.t <= JOIN_BURN_HISTORY_MARGIN_SECONDS ? base : undefined;
   };
   const burn = (windowSeconds: number): number | undefined => {
     const receivedBase = baselineAtOrBefore(end.t - windowSeconds, end.t);
@@ -610,11 +615,14 @@ function joinBurnEvaluation(samples: Sample[], ring: JoinBurnSnapshot[], nowSeco
   const covers = (windowSeconds: number): boolean =>
     baselineAtOrBefore(end.t - windowSeconds, end.t) !== undefined
     && baselineAtOrBefore(nowSeconds - windowSeconds, nowSeconds) !== undefined;
+  const slowCovered = covers(JOIN_SLOW_LONG_SECONDS) && covers(JOIN_SLOW_SHORT_SECONDS);
   return {
     fast: fastLong !== undefined && fastShort !== undefined && fastLong > JOIN_FAST_BURN && fastShort > JOIN_FAST_BURN,
     slow: slowLong !== undefined && slowShort !== undefined && slowLong > JOIN_SLOW_BURN && slowShort > JOIN_SLOW_BURN,
     held: false,
-    slowCovered: covers(JOIN_SLOW_LONG_SECONDS) && covers(JOIN_SLOW_SHORT_SECONDS),
+    slowCovered,
+    fastUncovered: !(covers(JOIN_FAST_LONG_SECONDS) && covers(JOIN_FAST_SHORT_SECONDS)),
+    slowUncovered: !slowCovered,
     ring: next,
   };
 }
@@ -921,9 +929,9 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
 
   const joinBurn = joinBurnEvaluation(samples, prev.joinBurn ?? [], nowSeconds);
   if (joinBurn.fast) firing.push("voice_join_fast_burn");
-  else if (prev.firing.includes("voice_join_fast_burn") && joinBurn.held) firing.push("voice_join_fast_burn");
+  else if (prev.firing.includes("voice_join_fast_burn") && (joinBurn.held || joinBurn.fastUncovered)) firing.push("voice_join_fast_burn");
   if (joinBurn.slow) firing.push("voice_join_slow_burn");
-  else if (prev.firing.includes("voice_join_slow_burn") && joinBurn.held) firing.push("voice_join_slow_burn");
+  else if (prev.firing.includes("voice_join_slow_burn") && (joinBurn.held || joinBurn.slowUncovered)) firing.push("voice_join_slow_burn");
 
   const creatorMapGeneration = exactSeries(gauge("two_bot_voice_creator_map_generation"), {});
   const creatorMapAge = exactSeries(gauge("two_bot_voice_creator_map_age_seconds"), {});

@@ -796,7 +796,8 @@ without resolving active tickets (a failed scrape invalidates all dispatch
 baselines and breaks the lag streak).
 The validator requires every always-emitted series consumed by the rules,
 including all current label combinations from `crates/core/src/metrics.rs`,
-with finite nonnegative integer inputs (pool-configured is 0 or 1). Additional
+with finite nonnegative integer inputs written as exact integers, so a token
+that only rounds to one is refused (pool-configured is 0 or 1). Additional
 series are accepted, including new label values with the same consumed schema;
 unrelated `NaN` latency and histogram `+Inf` remain valid Prometheus values.
 A complete valid scrape still persists state before notifying. This validation

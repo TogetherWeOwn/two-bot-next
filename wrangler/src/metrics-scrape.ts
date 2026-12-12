@@ -150,7 +150,6 @@ export function parseAlertScrape(text: string): Sample[] | null {
       offset = LABEL.lastIndex;
     }
     const valueText = match[3]!;
-    if (name === "two_bot_rest_requests_total" && !nonnegativeIntegerToken(valueText)) return null;
     const value = valueText === "+Inf" || valueText === "Inf" ? Infinity : valueText === "-Inf" ? -Infinity : Number(valueText);
     const key = identity(name, labels);
     if (seen.has(key)) return null;
@@ -165,6 +164,7 @@ export function parseAlertScrape(text: string): Sample[] | null {
           || !(Number.isNaN(value) || (Number.isFinite(value) && value >= 0 && value <= 18446744073709551615))) return null;
       } else if (Object.keys(labels).length !== Object.keys(axes).length
         || Object.keys(axes).some((axis) => !labels[axis])
+        || !nonnegativeIntegerToken(valueText)
         || !Number.isFinite(value) || !Number.isInteger(value) || value < 0 || value > 18446744073709551615
         || ((name === "two_bot_db_pool_configured" || name === "two_bot_audit_delivery_halt" || name === "two_bot_rest_guard_breaker_open" || name === "two_bot_voice_worker_halted" || name === "two_bot_rest_guard_token_invalid") && value !== 0 && value !== 1)) return null;
       if (name === "two_bot_internal_actions_total" && labels["family"]! in Object.prototype) return null;

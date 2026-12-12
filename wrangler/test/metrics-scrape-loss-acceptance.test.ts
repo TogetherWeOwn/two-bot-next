@@ -185,6 +185,18 @@ test("scrape loss: one failed scrape stays quiet, the third consecutive failure 
   h.assertNoBodyEcho();
 });
 
+test("scrape loss: a retried keepalive task counts as one sample", async (t) => {
+  const h = await harness(t);
+  h.setMetrics(NON_OK);
+  await h.bot.onStart();
+  const [task] = await h.bot.listSchedules<{ startedAt: number }>("keepalive");
+  assert.ok(task, "keepalive armed before tick");
+  for (let attempt = 0; attempt < 3; attempt++) await h.bot.keepalive(task.payload!, task);
+  assert.deepEqual(h.posts, [], "three attempts of one task are one failed scrape");
+  const stored = h.values.get("two-bot:metrics-scrape-loss") as { streak: number } | undefined;
+  assert.equal(stored?.streak, 1);
+});
+
 test("scrape loss: repeated failures after firing emit no duplicate ticket", async (t) => {
   const h = await harness(t);
   h.setMetrics(NON_OK);
