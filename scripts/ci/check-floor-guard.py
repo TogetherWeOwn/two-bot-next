@@ -106,7 +106,9 @@ ASSERTS = re.compile(
 SECTION = re.compile(r"^##\s+(.+?)\s*$")
 
 # Whole-line comments by file type. A diff hunk shows no context, so block
-# comment bodies are recognised only by their leading `*`.
+# comment bodies are recognised only by their leading `*`. Code after a
+# closing `*/` on the same line is still code.
+BLOCK_COMMENT = re.compile(r"/\*.*?\*/")
 SLASH_COMMENT = re.compile(r"^\s*(?://|/\*|\*(?:\s|/|$))")
 HASH_COMMENT = re.compile(r"^\s*#")
 DASH_COMMENT = re.compile(r"^\s*--")
@@ -416,22 +418,26 @@ def _is_silenced(line):
     )
 
 
-def _is_comment(path, line):
+def _code(path, line):
+    """The line without its leading comment; empty for a comment-only line."""
     if path.endswith(SLASH_SUFFIXES):
-        return bool(SLASH_COMMENT.match(line))
+        line = BLOCK_COMMENT.sub(" ", line)
+        if not SLASH_COMMENT.match(line):
+            return line
+        _, closer, rest = line.partition("*/")
+        return rest if closer and not line.lstrip().startswith("//") else ""
     if path.endswith(HASH_SUFFIXES):
-        return bool(HASH_COMMENT.match(line))
+        return "" if HASH_COMMENT.match(line) else line
     if path.endswith(".sql"):
-        return bool(DASH_COMMENT.match(line))
-    return False
+        return "" if DASH_COMMENT.match(line) else line
+    return line
 
 
 def _is_assertion(path, line):
     return bool(
         not _is_markdown(path)
         and TEST_PATH.search(path)
-        and not _is_comment(path, line)
-        and ASSERTS.search(line)
+        and ASSERTS.search(_code(path, line))
     )
 
 

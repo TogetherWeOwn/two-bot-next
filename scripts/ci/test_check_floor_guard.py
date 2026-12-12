@@ -165,6 +165,24 @@ class ScanTests(unittest.TestCase):
         self.assertEqual(len(errors), 1)
         self.assertIn("assertion-removed", errors[0])
 
+    def test_code_after_a_block_comment_still_counts(self):
+        for line in (
+            "    /* invariant */ assert_eq!(got, want);",
+            "     */ assert!(ok);",
+            "     * trailing text */ assert!(ok);",
+        ):
+            with self.subTest(line=line):
+                errors = gate.scan([], [("crates/core/tests/store.rs", line)], [])
+                self.assertEqual(len(errors), 1, errors)
+        self.assertEqual(
+            gate.scan(
+                added("crates/core/tests/store.rs", "/* invariant */ assert_eq!(got, want);"),
+                [("crates/core/tests/store.rs", "assert_eq!(got, want);")],
+                [],
+            ),
+            [],
+        )
+
     def test_comment_prefix_only_counts_for_its_own_language(self):
         for path, line in (
             ("crates/core/tests/store.rs", "-- assert_eq!(got, want);"),
