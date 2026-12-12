@@ -14,7 +14,7 @@ import { SNOWFLAKE } from "./discord-ids.ts";
 import { notifyOps } from "./ops-alert.ts";
 import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyRequest, historySongs } from "./history.ts";
-import { readBoundedText } from "../mcp.ts";
+import { readBoundedText } from "../stream-read.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
 
