@@ -5092,3 +5092,81 @@ test("AutoMod bridge: the runner client reaches the in-process instance with a f
   assert.equal(minted.size, 0);
   assert.deepEqual(h.starts, []);
 });
+
+for (const fault of ["alarm tick", "reattachment"] as const) {
+  test(`a transient ownership read failure at the ${fault} keeps the keepalive chain`, async (t) => {
+    t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+    const env = { ...WORKER_ENV, TWO_DEPLOY_ENV: "production" };
+    let h = await harness(t, env);
+    await tickKeepalive(h.bot);
+    assert.equal(h.pending().length, 1);
+    h.runtime.running = false; // The process exited while its alarm was armed.
+    const get = h.ctx.storage.get;
+    let failures = 0;
+    const failOwnerReadOnce = () => t.mock.method(h.ctx.storage, "get", async (key: string) => {
+      if (key === OWNER_KEY && failures++ === 0) throw new Error("synthetic read interruption");
+      return get(key);
+    });
+    if (fault === "reattachment") {
+      h = await harness(t, env, { values: h.values, readError: true }, h.database);
+    } else {
+      failOwnerReadOnce();
+      t.mock.timers.tick(60_000);
+      await h.bot.alarm();
+    }
+    assert.ok(h.logs.some((line) => line.includes("storage_unavailable")));
+    assert.equal(h.starts.length, fault === "alarm tick" ? 1 : 0, "no probe or start while ownership is unverified (the 1 is the earlier healthy start)");
+    assert.equal(h.pending().length, 1, "the retry must survive the failed read");
+    assert.ok(h.alarms.at(-1), "an alarm must be armed for the retry");
+
+    // Storage recovered: the retained task verifies ownership and restarts monitoring.
+    if (fault === "reattachment") (h.ctx.storage as { get: unknown }).get = async (key: string) => h.values.get(key);
+    t.mock.timers.tick(120_000);
+    await h.bot.alarm();
+    assert.equal(h.pending().length, 1);
+    assert.equal(h.runtime.running, true);
+  });
+}
+
+test("an authoritative ownership denial still ends the keepalive chain", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const h = await harness(t, { ...WORKER_ENV, TWO_DEPLOY_ENV: "production" });
+  await tickKeepalive(h.bot);
+  h.values.set(OWNER_KEY, { ...ACTIVE_OWNER, phase: "fenced", deploymentId: null, epoch: 2, oldEpoch: 1 });
+  t.mock.timers.tick(60_000);
+  await h.bot.alarm();
+  assert.deepEqual(h.pending(), []);
+});
+
+test("a transient ownership read failure at the native backstop keeps the keepalive chain", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const h = await harness(t, { ...WORKER_ENV, TWO_DEPLOY_ENV: "production" }, { running: true });
+  await h.bot.alarm();
+  assert.equal(h.pending().length, 1);
+  const get = h.ctx.storage.get;
+  let failed = false;
+  t.mock.method(h.ctx.storage, "get", async (key: string) => {
+    if (key === OWNER_KEY && !failed) { failed = true; throw new Error("synthetic read interruption"); }
+    return get(key);
+  });
+  await h.bot.alarm();
+  assert.equal(failed, true);
+  assert.equal(h.runtime.running, false, "an unverified owner never keeps a running process");
+  assert.equal(h.pending().length, 1);
+  assert.ok(h.alarms.at(-1));
+});
+
+test("an unconfirmed stop after an unreadable owner record still keeps the keepalive task", async (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 1_800_000_000_000 });
+  const h = await harness(t, { ...WORKER_ENV, TWO_DEPLOY_ENV: "production" }, { running: true, stopError: true });
+  await h.bot.alarm();
+  assert.equal(h.pending().length, 1);
+  const get = h.ctx.storage.get;
+  let failed = false;
+  t.mock.method(h.ctx.storage, "get", async (key: string) => {
+    if (key === OWNER_KEY && !failed) { failed = true; throw new Error("synthetic read interruption"); }
+    return get(key);
+  });
+  await assert.rejects(h.bot.alarm(), /container alarm recovery failed/);
+  assert.equal(h.pending().length, 1, "the retry must survive an unconfirmed stop");
+});

@@ -349,3 +349,41 @@ test("recognized refusal reasons print as themselves and anything else prints as
   }
   assert.match(await refusal("not json"), /reason=unrecognized attempts=1 /);
 });
+
+test("a fence is never confirmed by a competing takeover at the posted epoch", async () => {
+  const calls: string[] = [];
+  const active = (epoch: number) => ({ deploymentId: "B", owner: { epoch, deploymentId: "B", phase: "active" }, running: false });
+  await assert.rejects(control({ ...args, expectedDeploymentId: undefined, action: "fence", expectedEpoch: 1, takeoverRetryDelayMs: 5 },
+    async (_url, init) => {
+      calls.push(init.method!);
+      if (calls.length === 2) return new Response(JSON.stringify({ error: "ownership_fenced", reason: "storage_unavailable" }), { status: 503 });
+      return Response.json(active(calls.length === 1 ? 1 : 2));
+    }, async () => {}), /not confirmed/);
+  assert.deepEqual(calls, ["GET", "POST", "GET"]);
+});
+
+test("a fence whose POST wrote nothing is re-posted at the unchanged epoch", async () => {
+  const calls: string[] = [];
+  const result = await control({ ...args, expectedDeploymentId: undefined, action: "fence", expectedEpoch: 1, takeoverRetryDelayMs: 5 },
+    async (_url, init) => {
+      calls.push(init.method!);
+      if (calls.length === 2) return new Response(JSON.stringify({ error: "ownership_fenced", reason: "storage_unavailable" }), { status: 503 });
+      if (init.method === "POST") {
+        return Response.json({ deploymentId: "B", running: false, owner: { epoch: 2, deploymentId: null, phase: "fenced" } });
+      }
+      return Response.json({ deploymentId: "B", owner: { epoch: 1, deploymentId: "B", phase: "active" }, running: false });
+    }, async () => {});
+  assert.equal(result.owner.phase, "fenced");
+  assert.deepEqual(calls, ["GET", "POST", "GET", "POST"]);
+});
+
+test("a fence whose first read failed never re-posts at a competing owner's epoch", async () => {
+  const calls: string[] = [];
+  await assert.rejects(control({ ...args, expectedDeploymentId: undefined, action: "fence", expectedEpoch: 1, takeoverRetryDelayMs: 5 },
+    async (_url, init) => {
+      calls.push(init.method!);
+      if (calls.length === 1) return new Response(JSON.stringify({ error: "ownership_fenced", reason: "storage_unavailable" }), { status: 503 });
+      return Response.json({ deploymentId: "B", owner: { epoch: 2, deploymentId: "B", phase: "active" }, running: false });
+    }, async () => {}), /not confirmed/);
+  assert.deepEqual(calls, ["GET", "GET"]);
+});

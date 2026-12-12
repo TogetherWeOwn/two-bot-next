@@ -248,7 +248,12 @@ export async function control({ action, url, productionUrl = process.env.PRODUCT
     if (current.owner?.phase !== "active" && !releaseFence) {
       throw new ControlError("Singleton is intentionally fenced or uninitialized; explicit production release required");
     }
-    if (postedEpoch !== undefined && current.owner?.phase === "active" && current.owner.epoch === postedEpoch &&
+    // A fence is only ever confirmed by the POST answer. A retry may re-post only while the owner is still at the
+    // epoch the caller read; any other owner (including a competing takeover at the next epoch) is not ours to fence.
+    if (action === "fence" && !first && current.owner?.epoch !== expectedEpoch) {
+      throw new ControlError("Ownership transition not confirmed; ownership changed during the fence; preserve maintenance");
+    }
+    if (action === "takeover" && postedEpoch !== undefined && current.owner?.phase === "active" && current.owner.epoch === postedEpoch &&
         current.owner.deploymentId === current.deploymentId) {
       if (current.running) throw new ControlError("Ownership transition not confirmed; preserve maintenance");
       return current;
