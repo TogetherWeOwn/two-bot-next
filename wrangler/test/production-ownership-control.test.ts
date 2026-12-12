@@ -376,3 +376,14 @@ test("a fence whose POST wrote nothing is re-posted at the unchanged epoch", asy
   assert.equal(result.owner.phase, "fenced");
   assert.deepEqual(calls, ["GET", "POST", "GET", "POST"]);
 });
+
+test("a fence whose first read failed never re-posts at a competing owner's epoch", async () => {
+  const calls: string[] = [];
+  await assert.rejects(control({ ...args, expectedDeploymentId: undefined, action: "fence", expectedEpoch: 1, takeoverRetryDelayMs: 5 },
+    async (_url, init) => {
+      calls.push(init.method!);
+      if (calls.length === 1) return new Response(JSON.stringify({ error: "ownership_fenced", reason: "storage_unavailable" }), { status: 503 });
+      return Response.json({ deploymentId: "B", owner: { epoch: 2, deploymentId: "B", phase: "active" }, running: false });
+    }, async () => {}), /not confirmed/);
+  assert.deepEqual(calls, ["GET", "GET"]);
+});

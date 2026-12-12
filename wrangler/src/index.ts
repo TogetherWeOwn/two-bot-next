@@ -1170,8 +1170,12 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   private async destroyUnverified(refusal: unknown): Promise<void> {
     const transient = refusal instanceof OwnershipRefused && refusal.reason === "storage_unavailable" && !this.boundedStaging();
     const [pending] = transient ? await this.listSchedules<KeepalivePayload>("keepalive") : [];
-    await this.destroyInactive();
-    if (pending?.payload) await this.schedule(this.keepaliveSeconds(), "keepalive", pending.payload, true);
+    try {
+      await this.destroyInactive();
+    } finally {
+      // Every tick re-checks ownership before it probes, so the task is safe to keep even when the stop is unconfirmed.
+      if (pending?.payload) await this.schedule(this.keepaliveSeconds(), "keepalive", pending.payload, true);
+    }
   }
 
   private async destroyInactive(): Promise<void> {
