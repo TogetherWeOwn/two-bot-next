@@ -1780,6 +1780,8 @@ impl MusicControl for SlowThenFast {
 
 #[tokio::test]
 async fn a_newer_autocomplete_replaces_the_search_still_running() {
+    let logs = crate::tuning_test_support::Capture::default();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
     let music = Arc::new(SlowThenFast(Notify::new(), Mutex::default()));
     let commands = MusicCommands {
         replies: Arc::new(Replies::default()),
@@ -1790,28 +1792,37 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
         let play = json!({"name": "play", "type": 1, "options": [option]});
         let mut at = interaction(4, "10", "music", play);
         at.id = twilight_model::id::Id::new(at.id.get() + id);
-        Event::InteractionCreate(Box::new(InteractionCreate(at)))
+        (
+            at.id.to_string(),
+            Event::InteractionCreate(Box::new(InteractionCreate(at))),
+        )
     };
-    commands.observe(&typed("slow", 1), &cache(Some(20)));
-    while music.1.lock().unwrap().is_empty() {
-        tokio::task::yield_now().await;
-    }
-    assert_eq!(commands.jobs.available_permits(), JOBS - 1);
-    commands.observe(&typed("slower", 2), &cache(Some(20)));
-    assert_eq!(
-        commands.jobs.available_permits(),
-        JOBS - 1,
-        "one slot per member"
-    );
-    let command = commands.jobs.try_acquire_many(7);
-    assert!(
-        command.is_ok(),
-        "every slot but the member's stays free for commands"
-    );
-    drop(command);
-    while commands.jobs.available_permits() < JOBS {
-        tokio::task::yield_now().await;
-    }
+    let (older, first) = typed("slow", 1);
+    let (newer, second) = typed("slower", 2);
+    tokio::time::timeout(Duration::from_secs(3), async {
+        commands.observe(&first, &cache(Some(20)));
+        while music.1.lock().unwrap().is_empty() {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(commands.jobs.available_permits(), JOBS - 1);
+        commands.observe(&second, &cache(Some(20)));
+        assert_eq!(
+            commands.jobs.available_permits(),
+            JOBS - 1,
+            "one slot per member"
+        );
+        let command = commands.jobs.try_acquire_many(7);
+        assert!(
+            command.is_ok(),
+            "every slot but the member's stays free for commands"
+        );
+        drop(command);
+        while commands.jobs.available_permits() < JOBS {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("autocomplete finishes and releases its permit");
     let replies = commands.replies.0.lock().unwrap();
     let [reply] = replies.as_slice() else {
         panic!("the newest keystroke gets one reply, got {}", replies.len());
@@ -1820,6 +1831,42 @@ async fn a_newer_autocomplete_replaces_the_search_still_running() {
     assert_eq!(choices.len(), 1);
     assert_eq!(music.1.lock().unwrap().as_slice(), ["slow", "slower"]);
     assert!(commands.busy.lock().unwrap().is_empty());
+    let records = logs.records();
+    let [replaced, reply, released] = records.as_slice() else {
+        panic!(
+            "expected exactly three autocomplete records, got {}",
+            records.len()
+        );
+    };
+    assert_eq!(replaced.fields["msg"], "music_play_autocomplete_replaced");
+    assert_eq!(replaced.fields["previous_interaction_id"], older);
+    assert_eq!(replaced.fields["search_in_flight"], "true");
+    assert_eq!(reply.fields["msg"], "music_play_autocomplete_reply");
+    assert_eq!(reply.fields["outcome"], "delivered");
+    assert_eq!(reply.fields["choice_count"], "1");
+    assert_eq!(released.fields["msg"], "music_play_autocomplete_released");
+    for record in &records {
+        assert_eq!(record.fields["interaction_id"], newer);
+        assert!(!record.fields.contains_key("member_id") && !record.fields.contains_key("user_id"));
+    }
+    let text = format!("{records:?}");
+    assert!(!text.contains("slow") && !text.contains("token"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn play_autocomplete_reports_a_reply_timeout_without_logging_other_suggestions() {
+    let logs = crate::tuning_test_support::Capture::default();
+    let _guard = tracing::subscriber::set_default(logs.subscriber());
+    for name in ["play", "play-next", "remove-favorite"] {
+        let song = json!({"name": "song", "type": 3, "value": "private", "focused": true});
+        let sub = json!({"name": name, "type": 1, "options": [song]});
+        answer(Arc::new(Fake::default()), gate(), (Some(20), 4), sub).await;
+    }
+    let records = logs.records();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].fields["msg"], "music_play_autocomplete_reply");
+    assert_eq!(records[0].fields["outcome"], "timeout");
+    assert!(!format!("{records:?}").contains("private"));
 }
 
 /// Records staff changes and answers with fixed settings.

@@ -6,6 +6,7 @@
 //! internet.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{future::Future, pin::Pin};
@@ -853,9 +854,19 @@ impl MusicControl for SignedMusic {
     }
 }
 
+struct PlayAutocomplete {
+    id: u64,
+    searching: AtomicBool,
+}
+
+enum Suggestion {
+    Play(Arc<PlayAutocomplete>),
+    PlayNext,
+    RemoveFavorite,
+}
+
 enum Job {
-    /// Autocomplete text, and whether songs NNTune lacks are offered as requests.
-    Suggest(Option<String>, bool),
+    Suggest(Option<String>, Suggestion),
     Run(Option<Invocation>, Control),
     /// A staff change, or `None` when the member lacks Manage Server.
     Configure(Option<Setting>),
@@ -879,6 +890,7 @@ type Busy = Arc<Mutex<HashMap<(u64, bool), Flight>>>;
 
 /// A running answer and the slot it holds; the slot frees when the entry goes.
 struct Flight {
+    play: Option<Arc<PlayAutocomplete>>,
     task: tokio::task::AbortHandle,
     permit: tokio::sync::OwnedSemaphorePermit,
 }
@@ -894,7 +906,14 @@ impl Drop for InFlight {
             .get(&self.1)
             .is_some_and(|flight| flight.task.id() == self.2)
         {
-            busy.remove(&self.1);
+            let play = busy.remove(&self.1).and_then(|flight| flight.play);
+            drop(busy);
+            if let Some(play) = play {
+                tracing::info!(
+                    msg = "music_play_autocomplete_released",
+                    interaction_id = play.id
+                );
+            }
         }
     }
 }
@@ -963,12 +982,27 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
             return;
         };
         let suggest = matches!(job, Job::Suggest(..));
+        let play = match &job {
+            Job::Suggest(_, Suggestion::Play(play)) => Some(Arc::clone(play)),
+            _ => None,
+        };
         let key = (member.get(), !suggest);
         let mut busy = self.busy.lock().unwrap_or_else(PoisonError::into_inner);
         let jobs = Arc::clone(&self.jobs);
         let permit = match busy.remove(&key) {
             Some(old) if suggest => {
+                let previous = old
+                    .play
+                    .map(|p| (p.id, p.searching.load(Ordering::Relaxed)));
                 old.task.abort();
+                if let (Some((previous, search_in_flight)), Some(current)) = (previous, &play) {
+                    tracing::info!(
+                        msg = "music_play_autocomplete_replaced",
+                        previous_interaction_id = %previous,
+                        interaction_id = current.id,
+                        search_in_flight,
+                    );
+                }
                 old.permit
             }
             Some(old) => {
@@ -998,6 +1032,7 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         busy.insert(
             key,
             Flight {
+                play,
                 task: task.abort_handle(),
                 permit,
             },
@@ -1073,13 +1108,21 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                 Some(Value::Focused(text, CommandOptionType::String))
                     if matches!(sub.name.as_str(), "play" | "play-next") =>
                 {
-                    Some(Job::Suggest(in_voice.then(|| text.clone()), true))
+                    let kind = if sub.name == "play" {
+                        Suggestion::Play(Arc::new(PlayAutocomplete {
+                            id: interaction.id.get(),
+                            searching: AtomicBool::new(false),
+                        }))
+                    } else {
+                        Suggestion::PlayNext
+                    };
+                    Some(Job::Suggest(in_voice.then(|| text.clone()), kind))
                 }
                 Some(Value::Focused(text, CommandOptionType::String))
                     if sub.name == "remove-favorite" =>
                 {
                     interaction.member.as_ref()?.user.as_ref()?;
-                    Some(Job::Suggest(Some(text.clone()), false))
+                    Some(Job::Suggest(Some(text.clone()), Suggestion::RemoveFavorite))
                 }
                 _ => None,
             };
@@ -1182,7 +1225,8 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
         job: Job,
     ) {
         let job = match job {
-            Job::Suggest(text, requestable) => {
+            Job::Suggest(text, kind) => {
+                let requestable = !matches!(kind, Suggestion::RemoveFavorite);
                 let now = tokio::time::Instant::now();
                 let deadline = now + window_left(interaction.id.get(), SystemTime::now());
                 let search = deadline
@@ -1191,16 +1235,23 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                     .min(now + SUGGEST);
                 let songs = match text {
                     Some(text) if search > now => {
-                        tokio::time::timeout_at(search, music.search(&text, search))
-                            .await
-                            .map_or_else(|_| Vec::new(), Result::unwrap_or_default)
+                        let pending = music.search(&text, search);
+                        if let Suggestion::Play(play) = &kind {
+                            play.searching.store(true, Ordering::Relaxed);
+                        }
+                        let result = tokio::time::timeout_at(search, pending).await;
+                        if let Suggestion::Play(play) = &kind {
+                            play.searching.store(false, Ordering::Relaxed);
+                        }
+                        result.map_or_else(|_| Vec::new(), Result::unwrap_or_default)
                     }
                     _ => Vec::new(),
                 };
                 let choices = songs
                     .into_iter()
                     .filter_map(|song| choice(song, requestable))
-                    .collect();
+                    .collect::<Vec<_>>();
+                let choice_count = choices.len();
                 let response = InteractionResponse {
                     kind: InteractionResponseType::ApplicationCommandAutocompleteResult,
                     data: Some(InteractionResponseData {
@@ -1208,9 +1259,23 @@ impl<R: MusicReplies + 'static> MusicCommands<R> {
                         ..Default::default()
                     }),
                 };
-                if tokio::time::Instant::now() < deadline {
+                let outcome = if tokio::time::Instant::now() < deadline {
                     let reply = replies.respond(&interaction, response);
-                    let _ = tokio::time::timeout_at(deadline, reply).await;
+                    match tokio::time::timeout_at(deadline, reply).await {
+                        Ok(Ok(())) => "delivered",
+                        Ok(Err(_)) => "failed",
+                        Err(_) => "timeout",
+                    }
+                } else {
+                    "expired"
+                };
+                if let Suggestion::Play(play) = kind {
+                    tracing::info!(
+                        msg = "music_play_autocomplete_reply",
+                        interaction_id = play.id,
+                        choice_count,
+                        outcome,
+                    );
                 }
                 return;
             }
