@@ -7189,6 +7189,11 @@ mod game_price_two_examples {
 
     /// One member's `/game-price`, from the interaction to the edited reply.
     async fn ask(title: &str, offer: Option<&str>, update: usize) -> String {
+        ask_with(true, title, offer, update).await
+    }
+
+    /// `labelled: false` is production today: no edition or platform label source yet.
+    async fn ask_with(labelled: bool, title: &str, offer: Option<&str>, update: usize) -> String {
         let examples = parse(EXAMPLES);
         let labels = examples["match"]
             .as_array()
@@ -7202,6 +7207,7 @@ mod game_price_two_examples {
                 };
                 (offer_key(case), labels)
             })
+            .filter(|_| labelled)
             .collect();
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let runtime = runtime_without_db(gates(false, false), false, origin);
@@ -7250,6 +7256,23 @@ mod game_price_two_examples {
             );
             assert!(reply.starts_with(&want), "case {}: {reply}", case["case"]);
         }
+    }
+
+    #[tokio::test]
+    async fn unlabelled_steam_offer_reads_pc_and_other_stores_stay_unspecified() {
+        let steam = ask_with(false, "Kestrel Run", Some("steam:9900001"), 0).await;
+        assert!(
+            steam.starts_with("**US price (USD): edition not specified, PC**\n$24.00 at [Steam]("),
+            "{steam}"
+        );
+        let xbox = ask_with(false, "Drift Vale", Some("xbox:9NDRIFTVALEB"), 0).await;
+        assert!(
+            xbox.starts_with(
+                "**US price (USD): edition not specified, platform not specified**\n\
+                 $24.00 at [Microsoft Store]("
+            ),
+            "{xbox}"
+        );
     }
 
     #[tokio::test]

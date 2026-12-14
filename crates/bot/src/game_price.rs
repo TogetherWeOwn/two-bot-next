@@ -468,7 +468,13 @@ impl Prices {
                 || "edition not specified".into(),
                 |edition| format!("{edition} edition"),
             );
-        let platform = labels.map_or("platform not specified", |labels| &labels.platform);
+        // Every Steam offer is a PC offer, as TWO Web and the shared examples show it.
+        let unlabelled = if offer.store == "steam" {
+            "PC"
+        } else {
+            "platform not specified"
+        };
+        let platform = labels.map_or(unlabelled, |labels| &labels.platform);
         let heading = format!("**US price (USD): {edition}, {platform}**");
         let store = offer.store_link()?;
         let checked = offer
