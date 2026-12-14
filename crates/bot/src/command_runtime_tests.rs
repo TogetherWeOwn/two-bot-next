@@ -7213,7 +7213,7 @@ mod game_price_two_examples {
     ) -> String {
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let runtime = runtime_without_db(gates(false, false), false, origin);
-        runtime.enable_game_price(PriceLookup::offline(answer, Default::default()));
+        runtime.enable_game_price(PriceLookup::offline(answer));
         // Discord accepting the registry is what hands `/game-price` to the runtime.
         runtime.publish_registry(Some(1111)).await;
         let string = |value: &str| CommandOptionValue::String(value.to_owned());
