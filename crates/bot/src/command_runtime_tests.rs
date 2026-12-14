@@ -7106,7 +7106,7 @@ mod game_price_two_examples {
     use super::*;
     use serde_json::{json, Value};
     use sha2::{Digest, Sha256};
-    use two_bot::game_price::{OfferLabels, PriceLookup};
+    use two_bot::game_price::PriceLookup;
 
     const EXAMPLES: &str = include_str!("../tests/fixtures/two/examples.json");
     const RECORDED: &str = include_str!("../tests/fixtures/two/bot_price_replies.json");
@@ -7129,8 +7129,9 @@ mod game_price_two_examples {
     }
 
     /// The Game Data API's search and US prices routes. Each game's lowest summary spans
-    /// all of its offers, as the API's does. `update` picks the Steam alert observation.
-    fn api(examples: &Value, update: usize, uri: &str) -> Option<String> {
+    /// all of its offers, as the API's does. `update` picks the Steam alert observation;
+    /// `labelled` sends each offer's `edition` and `platform`, as a legacy response does not.
+    fn api(examples: &Value, labelled: bool, update: usize, uri: &str) -> Option<String> {
         if uri.contains("/v1/games?q=") {
             let games: Vec<Value> = examples["games"]
                 .as_array()?
@@ -7165,9 +7166,15 @@ mod game_price_two_examples {
                 let price = (!expected["finalMinor"].is_null()).then(
                     || json!({"currency": case["currency"], "finalMinor": expected["finalMinor"]}),
                 );
-                json!({"region": case["region"], "store": case["store"], "productId": product,
-                    "storeName": name, "storeUrl": url, "status": expected["status"],
-                    "price": price, "checkedAt": expected["checkedAt"]})
+                let mut offer = json!({"region": case["region"], "store": case["store"],
+                    "productId": product, "storeName": name, "storeUrl": url,
+                    "status": expected["status"], "price": price,
+                    "checkedAt": expected["checkedAt"]});
+                if labelled {
+                    offer["edition"] = case["edition"].clone();
+                    offer["platform"] = case["platform"].clone();
+                }
+                offer
             })
             .collect();
         let lowest = offers
@@ -7192,29 +7199,21 @@ mod game_price_two_examples {
         ask_with(true, title, offer, update).await
     }
 
-    /// `labelled: false` is production today: no edition or platform label source yet.
+    /// `labelled: false` is a legacy response, without edition or platform.
     async fn ask_with(labelled: bool, title: &str, offer: Option<&str>, update: usize) -> String {
         let examples = parse(EXAMPLES);
-        let labels = examples["match"]
-            .as_array()
-            .expect("cases")
-            .iter()
-            .chain([&examples["alert"]])
-            .map(|case| {
-                let labels = OfferLabels {
-                    edition: case["edition"].as_str().map(str::to_owned),
-                    platform: text(&case["platform"]).to_owned(),
-                };
-                (offer_key(case), labels)
-            })
-            .filter(|_| labelled)
-            .collect();
+        let answer = move |uri: &str| api(&examples, labelled, update, uri);
+        ask_api(title, offer, answer).await
+    }
+
+    async fn ask_api(
+        title: &str,
+        offer: Option<&str>,
+        answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
+    ) -> String {
         let (mock, origin) = MockRest::start(Vec::new()).await;
         let runtime = runtime_without_db(gates(false, false), false, origin);
-        runtime.enable_game_price(PriceLookup::offline(
-            move |uri| api(&examples, update, uri),
-            labels,
-        ));
+        runtime.enable_game_price(PriceLookup::offline(answer, Default::default()));
         // Discord accepting the registry is what hands `/game-price` to the runtime.
         runtime.publish_registry(Some(1111)).await;
         let string = |value: &str| CommandOptionValue::String(value.to_owned());
@@ -7277,7 +7276,7 @@ mod game_price_two_examples {
 
     #[tokio::test]
     async fn steam_alert_missing_app_and_lowest_price_lookups() {
-        const HEADING: &str = "**US price (USD): edition not specified, pc**\n";
+        const HEADING: &str = "**US price (USD): edition not specified, PC**\n";
         const UNLISTED: &str = "**US price (USD)**\nPrice unavailable for this offer.";
         for (update, price) in [(0, "$24.00"), (1, "$20.00")] {
             let reply = ask("Kestrel Run", Some("steam:9900001"), update).await;
@@ -7308,5 +7307,63 @@ mod game_price_two_examples {
             ask("Drift Vale", Some("9NDRIFTVALEB"), 0).await,
             "Enter the offer as store:product-id, for example steam:620."
         );
+    }
+
+    #[tokio::test]
+    async fn labels_come_only_from_the_exact_offer_and_are_never_guessed() {
+        // Case B's offer with the given label fields, behind two decoys that share its
+        // product ID in another region and another store.
+        async fn heading(fields: Value) -> String {
+            let examples = parse(EXAMPLES);
+            let reply = ask_api("Drift Vale", Some("xbox:9NDRIFTVALEB"), move |uri| {
+                let mut body = parse(&api(&examples, false, 0, uri)?);
+                let Some(offers) = body["data"].get_mut("offers").and_then(Value::as_array_mut)
+                else {
+                    return Some(body.to_string());
+                };
+                if let Some(at) = offers.iter().position(|o| o["productId"] == "9NDRIFTVALEB") {
+                    for (key, value) in fields.as_object()? {
+                        offers[at][key] = value.clone();
+                    }
+                    for (key, value) in [("region", "gb"), ("store", "steam")] {
+                        let mut decoy = offers[at].clone();
+                        decoy[key] = json!(value);
+                        decoy["edition"] = json!("decoy");
+                        decoy["platform"] = json!("decoy");
+                        offers.insert(0, decoy);
+                    }
+                }
+                Some(body.to_string())
+            })
+            .await;
+            let (heading, rest) = reply.split_once('\n').expect("heading");
+            assert!(rest.starts_with("$24.00 at [Microsoft Store]("), "{reply}");
+            heading.to_owned()
+        }
+        for (fields, want) in [
+            (json!({}), "edition not specified, platform not specified"),
+            (
+                json!({"edition": null, "platform": null}),
+                "edition not specified, platform not specified",
+            ),
+            (
+                json!({"edition": "deluxe"}),
+                "deluxe edition, platform not specified",
+            ),
+            (
+                json!({"platform": "console"}),
+                "edition not specified, console",
+            ),
+            (
+                json!({"edition": "", "platform": "**@everyone**"}),
+                "edition not specified, platform not specified",
+            ),
+        ] {
+            assert_eq!(
+                heading(fields.clone()).await,
+                format!("**US price (USD): {want}**"),
+                "{fields}"
+            );
+        }
     }
 }
