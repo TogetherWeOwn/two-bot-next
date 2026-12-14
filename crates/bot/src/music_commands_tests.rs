@@ -2230,3 +2230,26 @@ async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
     let at = Invocation::default();
     assert_eq!(live_play(&music, at, MBID, false).await, LIVE_UNAVAILABLE);
 }
+
+#[tokio::test]
+async fn a_denied_start_tells_the_member_why_and_is_not_an_outage() {
+    for control in [
+        Control::Play(MBID.into()),
+        Control::PlayNext(MBID.into()),
+        Control::LivePlay(MBID.into(), false),
+    ] {
+        let (music, _) = serve("403 Forbidden", String::new()).await;
+        let at = Invocation::default();
+        let text = execute(&music, at, control, &mut Extras::default()).await;
+        assert_eq!(
+            text,
+            "You need to be in the voice channel and have permission to use music there."
+        );
+    }
+    let (music, _) = serve("403 Forbidden", String::new()).await;
+    let text = queue_playlist(&music, &Invocation::default(), vec![MBID.into()]).await;
+    assert_eq!(
+        text,
+        "You need to be in the voice channel and have permission to use music there."
+    );
+}

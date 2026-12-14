@@ -169,6 +169,8 @@ pub enum Control {
 pub enum Reply {
     Done,
     PoolBusy,
+    /// The member is not in the voice channel, or may not use music there.
+    NotPermitted,
     AlreadyQueued,
     LiveStarted,
     /// NNTune could not confirm a source for the song.
@@ -819,6 +821,7 @@ impl MusicControl for SignedMusic {
                     .ok_or(ControlError::Unavailable)?;
                 match response.status() {
                     hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
+                    hyper::StatusCode::FORBIDDEN if play => Ok(Reply::NotPermitted),
                     hyper::StatusCode::OK if play => {
                         let limit = [
                             PLAY_POOL_BUSY,
@@ -1407,6 +1410,7 @@ async fn queue_playlist(music: &dyn MusicControl, at: &Invocation, tracks: Vec<S
             Ok(Ok(Reply::PoolBusy)) if queued == 0 => {
                 return "All music slots are busy. Try again in a moment.".into()
             }
+            Ok(Ok(Reply::NotPermitted)) if queued == 0 => return NOT_PERMITTED.into(),
             _ => break,
         }
     }
@@ -1629,6 +1633,7 @@ async fn live_play(music: &dyn MusicControl, at: Invocation, mbid: &str, next: b
         Ok(Reply::NotAvailable) => "That song isn't available.".to_owned(),
         Ok(Reply::RequestLimit) => "Live plays are used up for now. Try again later.".to_owned(),
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
+        Ok(Reply::NotPermitted) => NOT_PERMITTED.to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         _ => unconfirmed(LIVE_UNAVAILABLE).to_owned(),
     }
@@ -1798,6 +1803,7 @@ async fn execute(
             None => done.to_owned(),
         },
         Ok(Reply::PoolBusy) => "All music slots are busy. Try again in a moment.".to_owned(),
+        Ok(Reply::NotPermitted) => NOT_PERMITTED.to_owned(),
         Ok(Reply::AlreadyQueued) => "Already in your queue".to_owned(),
         Ok(Reply::NowPlaying(None) | Reply::Timestamp(None)) => "Nothing is playing.".to_owned(),
         Ok(Reply::Timestamp(Some(time))) => {
@@ -1910,6 +1916,8 @@ const SUGGEST: Duration = Duration::from_millis(1_800);
 
 const UNAVAILABLE: &str = "Music isn't available right now. Try again later.";
 const NOT_IN_VOICE: &str = "Please join a voice channel first.";
+const NOT_PERMITTED: &str =
+    "You need to be in the voice channel and have permission to use music there.";
 /// Green and orange of the reply embeds.
 const ADDED_COLOR: u32 = 0x00_FF_00;
 const NOT_FOUND_COLOR: u32 = 0xFF_B5_3F;

@@ -1,6 +1,6 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, START_CHECK_MS, UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
@@ -10,6 +10,7 @@ import { cardEnv, cardUpdate } from "./card.ts";
 import type { HistorySong } from "./history.ts";
 import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
+import { musicRefusal } from "./permissions.ts";
 
 const SESSION = "session";
 const NOTHING_PLAYING = "Nothing is playing.";
@@ -277,6 +278,10 @@ export class MusicBot extends Container<MusicEnv> {
     if (!live(await MusicBot.#session(bot))) return reject(409);
     const left = expires - Date.now();
     if (left <= 0) return reject(408);
+    if (command.action === "enqueue" || command.action === "join") {
+      const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(left, START_CHECK_MS)));
+      if (refused) return reject(refused);
+    }
     const read = AbortSignal.timeout(Math.min(left, 3_000));
     const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
       headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
