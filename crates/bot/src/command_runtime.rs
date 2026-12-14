@@ -1782,14 +1782,16 @@ impl CommandRuntime {
         };
         if handler == HandlerId::GamePrice {
             let received = Some(receipt.received_at);
-            let Some(title) = game_price_title(interaction) else {
+            let Some((title, offer)) = game_price_options(interaction) else {
                 self.answer(interaction, ephemeral("Enter a full game title."), received)
                     .await;
                 return;
             };
             if let Some(lookup) = self.game_price.get() {
                 if self.defer(interaction, &name, received).await {
-                    let reply = lookup.reply(title, two_bot_core::metrics::global()).await;
+                    let reply = lookup
+                        .reply(title, offer, two_bot_core::metrics::global())
+                        .await;
                     self.finish(interaction, reply).await;
                 }
             }
@@ -3502,20 +3504,29 @@ pub(crate) fn feed_list_page_request(interaction: &Interaction) -> FeedListPage 
     }
 }
 
-fn game_price_title(interaction: &Interaction) -> Option<&str> {
+/// The required `title` and the optional `offer`.
+fn game_price_options(interaction: &Interaction) -> Option<(&str, Option<&str>)> {
     let Some(InteractionData::ApplicationCommand(data)) = &interaction.data else {
         return None;
     };
     if data.kind != twilight_model::application::command::CommandType::ChatInput {
         return None;
     }
-    let [option] = data.options.as_slice() else {
-        return None;
-    };
-    match (option.name.as_str(), &option.value) {
-        ("title", CommandOptionValue::String(title)) => Some(title),
-        _ => None,
+    let (mut title, mut offer) = (None, None);
+    for option in &data.options {
+        let slot = match option.name.as_str() {
+            "title" => &mut title,
+            "offer" => &mut offer,
+            _ => return None,
+        };
+        let CommandOptionValue::String(value) = &option.value else {
+            return None;
+        };
+        if slot.replace(value.as_str()).is_some() {
+            return None;
+        }
     }
+    Some((title?, offer))
 }
 
 /// Strict `/game-mix` browse selectors, decoded before any storage read.

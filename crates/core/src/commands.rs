@@ -294,14 +294,19 @@ pub fn game_price_command() -> CommandDefinition {
         GAME_PRICE_COMMAND,
         "Look up current US prices and the recorded all-time low",
     )
-    .options(vec![CommandOption::new(
-        "title",
-        "Full game title",
-        CommandOptionType::String,
-    )
-    .required()
-    .min_length(1)
-    .max_length(GAME_PRICE_TITLE_LIMIT)])
+    .options(vec![
+        CommandOption::new("title", "Full game title", CommandOptionType::String)
+            .required()
+            .min_length(1)
+            .max_length(GAME_PRICE_TITLE_LIMIT),
+        CommandOption::new(
+            "offer",
+            "Price one store offer instead, as store:product-id (for example steam:620)",
+            CommandOptionType::String,
+        )
+        .min_length(3)
+        .max_length(80),
+    ])
 }
 
 /// Published only while the bot-crate music handler is wired.
