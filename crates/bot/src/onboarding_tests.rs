@@ -15,6 +15,8 @@ mod presubmit_clarity_acceptance;
 mod reopen_identity_review_acceptance;
 #[path = "onboarding_reopen_picker_acceptance_tests.rs"]
 mod reopen_picker_acceptance;
+#[path = "onboarding_skip_rejoin_tests.rs"]
+mod skip_rejoin;
 #[path = "onboarding_skip_welcome_acceptance_tests.rs"]
 mod skip_welcome_acceptance;
 #[path = "welcome_preview_acceptance_tests.rs"]
@@ -1586,6 +1588,10 @@ async fn onboarding_runtime_goodbye_clear_failure_posts_nothing_and_retries() {
         let runtime = runtime(&db.pool, &mock, &vars("session", false));
         runtime.handle(welcome(44), NOW).await.unwrap();
         assert_eq!(posts(&mock).len(), 1, "the welcome posted");
+        runtime
+            .handle(component(SESSION_SELECT_ID, &["find-players"]), NOW)
+            .await
+            .unwrap();
         sqlx::raw_sql(
             "CREATE FUNCTION reject_clear() RETURNS trigger LANGUAGE plpgsql AS \
              $$ BEGIN RAISE EXCEPTION 'forced clear failure'; END; $$; \
@@ -1630,6 +1636,16 @@ async fn onboarding_runtime_goodbye_releases_guard_even_when_goodbye_posting_is_
             let runtime = runtime(&db.pool, &mock, &vars(mode, dry_run));
             runtime.handle(welcome(member), NOW).await.unwrap();
             assert_eq!(posts(&mock).len(), 1, "{mode} dry_run={dry_run}: welcomed");
+            // The member answered the welcome; a skipper keeps the guard.
+            two_bot_core::onboarding_store::record_game_selected(
+                &db.pool,
+                "22",
+                &member.to_string(),
+                &["shooters".to_owned()],
+                &two_bot_core::funnel::format_iso_millis(NOW),
+            )
+            .await
+            .unwrap();
             runtime.handle(goodbye_for(member), NOW + 1).await.unwrap();
             assert_eq!(
                 posts(&mock).len(),

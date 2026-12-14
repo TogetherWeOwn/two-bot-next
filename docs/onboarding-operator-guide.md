@@ -124,7 +124,7 @@ makes no role or channel changes.
 ## Prompt decisions
 
 `decide_prompt` (`crates/core/src/onboarding.rs:157`) runs in legacy check
-order: bots first, then the rules gate, then the guard that lasts one stay (a processed goodbye clears it, so a rejoin is welcomed again).
+order: bots first, then the rules gate, then the prompt guard. A processed goodbye clears the guard only for a member who answered the welcome (a game or session pick), so they are welcomed again when they rejoin. A member who skipped the welcome keeps the guard and is not mentioned again; `/reopen` and the start button still open the picker.
 
 | Inputs | Decision |
 |---|---|

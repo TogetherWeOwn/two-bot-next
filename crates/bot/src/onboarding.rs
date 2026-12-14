@@ -84,7 +84,7 @@ pub enum OnboardingJob {
         bot: bool,
         joined_at_ms: Option<i64>,
         /// Who left, so the completed goodbye can release their prompt guard
-        /// and a rejoin is welcomed again. `None` for payloads captured
+        /// (only if they answered the welcome) and a rejoin is welcomed again. `None` for payloads captured
         /// before the clearing path existed (serde leaves a missing `Option`
         /// as `None`): the goodbye still posts, only the clearing is skipped.
         member_id: Option<u64>,

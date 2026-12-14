@@ -1,6 +1,7 @@
 //! Onboarding persistence over the legacy funnel `events` table.
-//! The prompt marker is a per-stay guard: [`clear_onboarding_prompt`] releases
-//! it when a member's goodbye is processed.
+//! The prompt marker is a per-stay guard for members who answered the welcome:
+//! [`clear_onboarding_prompt`] releases it when their goodbye is processed. A
+//! member who skipped the welcome keeps it, so a rejoin is not welcomed again.
 //!
 //! Use [`begin_prompt`] before executing a welcome. The transaction-scoped
 //! member lock serializes join/gate-clear redeliveries, then checks the durable
@@ -14,7 +15,7 @@ use sqlx::{PgConnection, Pool, Postgres, Transaction};
 use super::onboarding::{
     channel_routed_row, funnel_idempotency_key, game_selected_row, prompted_row,
     session_routed_row, FunnelRow, GameSelection, SessionPlan, EVENT_CHANNEL_ROUTED,
-    EVENT_GAME_ROLES_SELECTED, EVENT_ONBOARDING_PROMPTED,
+    EVENT_GAME_ROLES_SELECTED, EVENT_ONBOARDING_PROMPTED, SOURCE_SESSION_PICKER,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -164,24 +165,38 @@ pub async fn begin_prompt(
     }))
 }
 
-/// Release one member's prompt guard after their leave was processed, so a
-/// rejoin is welcomed again. Returns whether a marker was removed. A single
-/// atomic DELETE: job order comes from the worker queue, and a suppressed
-/// pair never holds a row, so a concurrent opt-out can only turn this into a
-/// no-op. The next welcome re-runs the full [`begin_prompt`] gate
-/// (suppression, then the marker), so clearing never welcomes someone who
-/// opted out.
+/// Release one member's prompt guard after their leave was processed, but only
+/// when they answered the welcome during that stay: a game pick or a session
+/// pick recorded at or after the marker. A member who skipped the optional
+/// welcome keeps the marker, so a rejoin is not mentioned again; `/reopen` and
+/// the start button still open the picker on request. Returns whether a
+/// marker was removed. A single atomic DELETE: job order comes from the
+/// worker queue, and a suppressed pair never holds a row, so a concurrent
+/// opt-out can only turn this into a no-op. The next welcome re-runs the full
+/// [`begin_prompt`] gate (suppression, then the marker), so clearing never
+/// welcomes someone who opted out.
 pub async fn clear_onboarding_prompt(
     pool: &Pool<Postgres>,
     guild_id: &str,
     member_id: &str,
 ) -> Result<bool, OnboardingStoreError> {
+    // The anchor welcome's own `channel_routed` row (source `picker`) is not an
+    // answer, so routed rows count only from the session picker.
     let removed = sqlx::query(
-        "DELETE FROM events WHERE guild_id = $1 AND member_id = $2 AND event_type = $3",
+        "DELETE FROM events prompt
+         WHERE prompt.guild_id = $1 AND prompt.member_id = $2 AND prompt.event_type = $3
+           AND EXISTS (
+             SELECT 1 FROM events answer
+             WHERE answer.guild_id = prompt.guild_id AND answer.member_id = prompt.member_id
+               AND answer.occurred_at >= prompt.occurred_at
+               AND (answer.event_type = $4 OR (answer.event_type = $5 AND answer.source = $6)))",
     )
     .bind(guild_id)
     .bind(member_id)
     .bind(EVENT_ONBOARDING_PROMPTED)
+    .bind(EVENT_GAME_ROLES_SELECTED)
+    .bind(EVENT_CHANNEL_ROUTED)
+    .bind(SOURCE_SESSION_PICKER)
     .execute(pool)
     .await?
     .rows_affected();
