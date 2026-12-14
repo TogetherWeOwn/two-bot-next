@@ -15,6 +15,8 @@ mod presubmit_clarity_acceptance;
 mod reopen_identity_review_acceptance;
 #[path = "onboarding_reopen_picker_acceptance_tests.rs"]
 mod reopen_picker_acceptance;
+#[path = "onboarding_skip_welcome_acceptance_tests.rs"]
+mod skip_welcome_acceptance;
 #[path = "welcome_preview_acceptance_tests.rs"]
 mod welcome_preview_acceptance;
 #[path = "welcome_preview_delivery_tests.rs"]
@@ -148,6 +150,8 @@ impl TestSchema {
 #[derive(Default)]
 struct DiscordState {
     roles: HashSet<String>,
+    /// The member has not accepted the server rules yet.
+    pending: bool,
     dark_primary: bool,
     /// Deny the member the game hub forum, the fallback of every pick.
     dark_hub: bool,
@@ -185,7 +189,7 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
                         return ScriptedResponse::status(403);
                     }
                 }
-                ScriptedResponse::json(200, json!({"user":{"id":id},"roles":if id == "999" { vec![] } else { state.roles.iter().cloned().collect::<Vec<_>>() }}))
+                ScriptedResponse::json(200, json!({"user":{"id":id},"pending":id != "999" && state.pending,"roles":if id == "999" { vec![] } else { state.roles.iter().cloned().collect::<Vec<_>>() }}))
             }
             ("GET", path) if path.starts_with("/channels/") => {
                 let id = path.strip_prefix("/channels/").unwrap();
@@ -201,10 +205,16 @@ async fn discord(state: Arc<Mutex<DiscordState>>) -> MockRest {
                         {"id":"22","type":0,"allow":"0","deny":"1024"},
                         {"id":GAME_PICKS[0].role_id,"type":0,"allow":"1024","deny":"0"}
                     ])
+                } else if matches!(id, "18" | "19") {
+                    // Restricted text and voice rooms: only role 77 may enter.
+                    json!([
+                        {"id":"22","type":0,"allow":"0","deny":"1024"},
+                        {"id":"77","type":0,"allow":"1024","deny":"0"}
+                    ])
                 } else if id == "17" {
                     json!([{"id":"999","type":1,"allow":"0","deny":"2048"}])
                 } else { json!([]) };
-                ScriptedResponse::json(200, json!({"id":id,"guild_id":if id == "15" { "23" } else { "22" }, "type":if id == GAME_HUB_CHANNEL_ID { 15 } else if id == "16" { 1 } else if matches!(id, "11" | "14") { 2 } else { 0 },"permission_overwrites":overwrites}))
+                ScriptedResponse::json(200, json!({"id":id,"guild_id":if id == "15" { "23" } else { "22" }, "type":if id == GAME_HUB_CHANNEL_ID { 15 } else if id == "16" { 1 } else if matches!(id, "11" | "14" | "19") { 2 } else { 0 },"permission_overwrites":overwrites}))
             }
             ("PUT" | "DELETE", path) if path.contains("/roles/") => {
                 if state.reject_roles { return ScriptedResponse::status(403); }
