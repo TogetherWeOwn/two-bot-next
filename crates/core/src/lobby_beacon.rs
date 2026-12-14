@@ -127,6 +127,8 @@ pub struct Beacon {
     pub peak: usize,
     pub sparked: bool,
     pub closed: Option<Duration>,
+    /// The room's member limit; at capacity the card stops offering a seat.
+    pub capacity: Option<usize>,
     name: String,
     game: Option<String>,
     note: Option<String>,
@@ -150,6 +152,7 @@ impl Beacon {
             peak: 1,
             sparked: false,
             closed: None,
+            capacity: None,
             overlap: HashMap::new(),
             last_attempt: now,
             published: String::new(),
@@ -209,7 +212,9 @@ impl Beacon {
                 self.channel, self.peak
             );
         }
-        let status = if self.sparked {
+        let status = if self.capacity.is_some_and(|limit| self.humans >= limit) {
+            format!("Full · {} in voice", self.humans)
+        } else if self.sparked {
             format!("Room Sparked! · {} in voice", self.humans)
         } else if self.humans > 1 {
             format!("Open Lobby · {} in voice", self.humans)
