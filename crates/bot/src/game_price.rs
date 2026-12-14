@@ -15,6 +15,7 @@ use hyper_util::{
     rt::TokioExecutor,
 };
 use serde::Deserialize;
+use time::format_description::well_known::Rfc3339;
 use tokio::{
     sync::Mutex,
     time::{timeout, Instant},
@@ -324,6 +325,37 @@ struct Offer {
     product_id: String,
     store_name: String,
     store_url: String,
+    #[serde(default)]
+    status: Option<String>,
+    #[serde(default)]
+    price: Option<OfferPrice>,
+    #[serde(default)]
+    checked_at: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct OfferPrice {
+    currency: String,
+    final_minor: u64,
+}
+
+/// One offer a member picked. The price response carries no edition or platform, so those
+/// labels come from the same catalog selection as the store and product ID.
+pub struct OfferSelection<'a> {
+    pub store: &'a str,
+    pub product_id: &'a str,
+    pub edition: &'a str,
+    pub platform: &'a str,
+}
+
+/// Reply for one selected US offer in a `GET /v1/games/{id}/prices?region=us` body. It reads
+/// only that offer, never the game-wide summary, which can name another edition's price.
+pub fn selected_offer_reply(body: &[u8], selection: &OfferSelection) -> String {
+    serde_json::from_slice::<Data<Prices>>(body)
+        .map_err(|_| Failure::Unavailable)
+        .and_then(|prices| prices.data.selected(selection))
+        .unwrap_or_else(|error| error.message().into())
 }
 
 fn safe_link(raw: &str) -> Option<Url> {
@@ -338,32 +370,69 @@ fn safe_link(raw: &str) -> Option<Url> {
     .then_some(url)
 }
 
-impl Prices {
-    fn amount(&self, value: &Amount) -> Result<String, Failure> {
-        let matching_offer = |o: &&Offer| {
-            o.region == "us" && o.store == value.store && o.product_id == value.product_id
-        };
-        let offer = self
-            .offers
-            .iter()
-            .find(matching_offer)
-            .ok_or(Failure::Unavailable)?;
-        if safe_link(&offer.store_url).is_none()
-            || !(1..=64).contains(&offer.store_name.len())
-            || !offer
+fn usd(cents: u64) -> String {
+    format!("${}.{:02}", cents / 100, cents % 100)
+}
+
+impl Offer {
+    fn store_link(&self) -> Result<String, Failure> {
+        if safe_link(&self.store_url).is_none()
+            || !(1..=64).contains(&self.store_name.len())
+            || !self
                 .store_name
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || " .&'-".contains(c))
         {
             return Err(Failure::Unavailable);
         }
-        let cents = value.final_minor;
+        Ok(format!("[{}]({})", self.store_name, self.store_url))
+    }
+}
+
+impl Prices {
+    fn offer(&self, store: &str, product_id: &str) -> Option<&Offer> {
+        self.offers
+            .iter()
+            .find(|o| o.region == "us" && o.store == store && o.product_id == product_id)
+    }
+
+    fn selected(&self, selection: &OfferSelection) -> Answer {
+        let heading = format!(
+            "**US price (USD): {} edition, {}**",
+            selection.edition, selection.platform
+        );
+        let Some(offer) = self.offer(selection.store, selection.product_id) else {
+            return Ok(format!("{heading}\nPrice unavailable for this offer."));
+        };
+        let store = offer.store_link()?;
+        let checked = offer
+            .checked_at
+            .as_deref()
+            .and_then(|at| time::OffsetDateTime::parse(at, &Rfc3339).ok())
+            .map(|at| format!(" Checked <t:{}:f>.", at.unix_timestamp()))
+            .unwrap_or_default();
+        let price = offer.price.as_ref().filter(|price| price.currency == "USD");
+        let line = match (offer.status.as_deref(), price) {
+            (Some("stale"), _) => {
+                format!("Expired: the last price at {store} is no longer current.")
+            }
+            (Some("priced"), Some(price)) if price.final_minor == 0 => {
+                format!("Free now: $0.00 at {store}.")
+            }
+            (Some("priced"), Some(price)) => format!("{} at {store}.", usd(price.final_minor)),
+            _ => format!("Price unavailable at {store}."),
+        };
+        Ok(format!("{heading}\n{line}{checked}"))
+    }
+
+    fn amount(&self, value: &Amount) -> Result<String, Failure> {
+        let offer = self
+            .offer(&value.store, &value.product_id)
+            .ok_or(Failure::Unavailable)?;
         Ok(format!(
-            "${}.{:02} at [{}]({})",
-            cents / 100,
-            cents % 100,
-            offer.store_name,
-            offer.store_url
+            "{} at {}",
+            usd(value.final_minor),
+            offer.store_link()?
         ))
     }
 

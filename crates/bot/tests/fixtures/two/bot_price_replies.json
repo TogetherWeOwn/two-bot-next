@@ -1,0 +1,102 @@
+[
+  {
+    "case": "A",
+    "input": {
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "store": "xbox",
+      "productId": "9NDRIFTVALEA",
+      "region": "us",
+      "edition": "standard",
+      "platform": "pc",
+      "observedAt": "2026-12-01T12:00:00.000Z"
+    },
+    "expected": {
+      "state": "free",
+      "status": "priced",
+      "finalMinor": 0,
+      "checkedAt": "2026-12-01T12:00:00.000Z",
+      "expiresAt": "2026-12-01T13:00:00.000Z"
+    },
+    "reply": "**US price (USD): standard edition, pc**\nFree now: $0.00 at [Microsoft Store](https://www.microsoft.com/store/productId/9NDRIFTVALEA). Checked <t:1796126400:f>."
+  },
+  {
+    "case": "B",
+    "input": {
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "store": "xbox",
+      "productId": "9NDRIFTVALEB",
+      "region": "us",
+      "edition": "deluxe",
+      "platform": "pc",
+      "observedAt": "2026-12-01T12:00:00.000Z"
+    },
+    "expected": {
+      "state": "priced",
+      "status": "priced",
+      "finalMinor": 2400,
+      "checkedAt": "2026-12-01T12:00:00.000Z",
+      "expiresAt": "2026-12-01T13:00:00.000Z"
+    },
+    "reply": "**US price (USD): deluxe edition, pc**\n$24.00 at [Microsoft Store](https://www.microsoft.com/store/productId/9NDRIFTVALEB). Checked <t:1796126400:f>."
+  },
+  {
+    "case": "C",
+    "input": {
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "store": "xbox",
+      "productId": "9NDRIFTVALEC",
+      "region": "us",
+      "edition": "standard",
+      "platform": "console",
+      "observedAt": "2026-12-01T12:00:00.000Z"
+    },
+    "expected": {
+      "state": "missing",
+      "status": "no_price",
+      "finalMinor": null,
+      "checkedAt": "2026-12-01T12:00:00.000Z",
+      "expiresAt": "2026-12-04T12:00:00.001Z"
+    },
+    "reply": "**US price (USD): standard edition, console**\nPrice unavailable at [Microsoft Store](https://www.microsoft.com/store/productId/9NDRIFTVALEC). Checked <t:1796126400:f>."
+  },
+  {
+    "case": "D",
+    "input": {
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "store": "xbox",
+      "productId": "9NDRIFTVALED",
+      "region": "us",
+      "edition": "deluxe",
+      "platform": "console",
+      "observedAt": "2026-12-01T12:00:00.000Z"
+    },
+    "expected": {
+      "state": "expired",
+      "status": "stale",
+      "finalMinor": null,
+      "checkedAt": "2026-12-01T11:00:00.000Z",
+      "expiresAt": "2026-12-01T11:59:00.000Z"
+    },
+    "reply": "**US price (USD): deluxe edition, console**\nExpired: the last price at [Microsoft Store](https://www.microsoft.com/store/productId/9NDRIFTVALED) is no longer current. Checked <t:1796122800:f>."
+  },
+  {
+    "case": "E",
+    "input": {
+      "gameId": "a1000000-0000-4000-8000-000000000002",
+      "store": "xbox",
+      "productId": "9NNAMESAKEE0",
+      "region": "us",
+      "edition": "standard",
+      "platform": "pc",
+      "observedAt": "2026-12-01T12:00:00.000Z"
+    },
+    "expected": {
+      "state": "priced",
+      "status": "priced",
+      "finalMinor": 900,
+      "checkedAt": "2026-12-01T12:00:00.000Z",
+      "expiresAt": "2026-12-01T13:00:00.000Z"
+    },
+    "reply": "**US price (USD): standard edition, pc**\n$9.00 at [Microsoft Store](https://www.microsoft.com/store/productId/9NNAMESAKEE0). Checked <t:1796126400:f>."
+  }
+]

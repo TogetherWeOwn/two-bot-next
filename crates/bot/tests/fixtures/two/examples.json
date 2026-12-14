@@ -1,0 +1,186 @@
+{
+  "about": "Invented TWO rehearsal examples (portfolio 0.7, A1). Every game, identifier, price and time is synthetic. No member data.",
+  "observedAt": "2026-12-01T12:00:00.000Z",
+  "games": [
+    { "id": "a1000000-0000-4000-8000-000000000001", "slug": "drift-vale", "name": "Drift Vale" },
+    { "id": "a1000000-0000-4000-8000-000000000002", "slug": "drift-vale-2", "name": "Drift Vale" },
+    { "id": "a1000000-0000-4000-8000-000000000003", "slug": "kestrel-run", "name": "Kestrel Run" }
+  ],
+  "match": [
+    {
+      "case": "A",
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "edition": "standard",
+      "platform": "pc",
+      "store": "xbox",
+      "productId": "9NDRIFTVALEA",
+      "region": "us",
+      "currency": "USD",
+      "observedAt": "2026-12-01T12:00:00.000Z",
+      "quote": {
+        "status": "priced",
+        "initialMinor": 0,
+        "finalMinor": 0,
+        "changedAt": "2026-12-01T12:00:00.000Z",
+        "saleEndsAt": "2026-12-01T13:00:00.000Z"
+      },
+      "expected": {
+        "state": "free",
+        "status": "priced",
+        "finalMinor": 0,
+        "checkedAt": "2026-12-01T12:00:00.000Z",
+        "expiresAt": "2026-12-01T13:00:00.000Z"
+      }
+    },
+    {
+      "case": "B",
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "edition": "deluxe",
+      "platform": "pc",
+      "store": "xbox",
+      "productId": "9NDRIFTVALEB",
+      "region": "us",
+      "currency": "USD",
+      "observedAt": "2026-12-01T12:00:00.000Z",
+      "quote": {
+        "status": "priced",
+        "initialMinor": 2400,
+        "finalMinor": 2400,
+        "changedAt": "2026-12-01T12:00:00.000Z",
+        "saleEndsAt": "2026-12-01T13:00:00.000Z"
+      },
+      "expected": {
+        "state": "priced",
+        "status": "priced",
+        "finalMinor": 2400,
+        "checkedAt": "2026-12-01T12:00:00.000Z",
+        "expiresAt": "2026-12-01T13:00:00.000Z"
+      }
+    },
+    {
+      "case": "C",
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "edition": "standard",
+      "platform": "console",
+      "store": "xbox",
+      "productId": "9NDRIFTVALEC",
+      "region": "us",
+      "currency": "USD",
+      "observedAt": "2026-12-01T12:00:00.000Z",
+      "quote": {
+        "status": "no_price",
+        "initialMinor": null,
+        "finalMinor": null,
+        "changedAt": "2026-12-01T12:00:00.000Z",
+        "saleEndsAt": null
+      },
+      "expected": {
+        "state": "missing",
+        "status": "no_price",
+        "finalMinor": null,
+        "checkedAt": "2026-12-01T12:00:00.000Z",
+        "expiresAt": "2026-12-04T12:00:00.001Z"
+      }
+    },
+    {
+      "case": "D",
+      "gameId": "a1000000-0000-4000-8000-000000000001",
+      "edition": "deluxe",
+      "platform": "console",
+      "store": "xbox",
+      "productId": "9NDRIFTVALED",
+      "region": "us",
+      "currency": "USD",
+      "observedAt": "2026-12-01T12:00:00.000Z",
+      "quote": {
+        "status": "priced",
+        "initialMinor": 1500,
+        "finalMinor": 1500,
+        "changedAt": "2026-12-01T11:00:00.000Z",
+        "saleEndsAt": "2026-12-01T11:59:00.000Z"
+      },
+      "expected": {
+        "state": "expired",
+        "status": "stale",
+        "finalMinor": null,
+        "checkedAt": "2026-12-01T11:00:00.000Z",
+        "expiresAt": "2026-12-01T11:59:00.000Z"
+      }
+    },
+    {
+      "case": "E",
+      "gameId": "a1000000-0000-4000-8000-000000000002",
+      "edition": "standard",
+      "platform": "pc",
+      "store": "xbox",
+      "productId": "9NNAMESAKEE0",
+      "region": "us",
+      "currency": "USD",
+      "observedAt": "2026-12-01T12:00:00.000Z",
+      "quote": {
+        "status": "priced",
+        "initialMinor": 900,
+        "finalMinor": 900,
+        "changedAt": "2026-12-01T12:00:00.000Z",
+        "saleEndsAt": "2026-12-01T13:00:00.000Z"
+      },
+      "expected": {
+        "state": "priced",
+        "status": "priced",
+        "finalMinor": 900,
+        "checkedAt": "2026-12-01T12:00:00.000Z",
+        "expiresAt": "2026-12-01T13:00:00.000Z"
+      }
+    }
+  ],
+  "alert": {
+    "gameId": "a1000000-0000-4000-8000-000000000003",
+    "edition": null,
+    "platform": "pc",
+    "store": "steam",
+    "productId": "9900001",
+    "region": "us",
+    "currency": "USD",
+    "thresholdMinor": 2000,
+    "updates": [
+      {
+        "observedAt": "2026-12-01T09:00:00.000Z",
+        "quote": { "status": "priced", "initialMinor": 2400, "finalMinor": 2400 },
+        "expected": {
+          "state": "priced",
+          "status": "priced",
+          "finalMinor": 2400,
+          "checkedAt": "2026-12-01T09:00:00.000Z",
+          "expiresAt": "2026-12-04T09:00:00.001Z"
+        }
+      },
+      {
+        "observedAt": "2026-12-01T12:00:00.000Z",
+        "quote": { "status": "priced", "initialMinor": 2400, "finalMinor": 2000 },
+        "expected": {
+          "state": "priced",
+          "status": "priced",
+          "finalMinor": 2000,
+          "checkedAt": "2026-12-01T12:00:00.000Z",
+          "expiresAt": "2026-12-04T12:00:00.001Z"
+        }
+      }
+    ]
+  },
+  "missingAppId": {
+    "gameId": null,
+    "edition": null,
+    "platform": "pc",
+    "store": "steam",
+    "productId": "9900002",
+    "region": "us",
+    "currency": "USD",
+    "observedAt": "2026-12-01T12:00:00.000Z",
+    "expected": {
+      "state": "missing",
+      "catalog": { "status": 404, "error": "game_not_found" },
+      "price": { "status": 404, "error": "not_tracked" },
+      "expiresAt": null
+    }
+  }
+}
