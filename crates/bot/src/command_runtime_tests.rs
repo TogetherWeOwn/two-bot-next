@@ -7100,3 +7100,190 @@ async fn moderation_recent_unavailable_shows_its_reference_and_a_refusal_does_no
     assert!(!reply.is_empty() && !reply.contains("Ref:"), "{reply}");
     assert_eq!(completed["outcome"], "ok");
 }
+
+/// `/game-price` over the shared TWO examples (test/fixtures/two, consumed unchanged).
+mod game_price_two_examples {
+    use super::*;
+    use serde_json::{json, Value};
+    use sha2::{Digest, Sha256};
+    use two_bot::game_price::{OfferLabels, PriceLookup};
+
+    const EXAMPLES: &str = include_str!("../tests/fixtures/two/examples.json");
+    const RECORDED: &str = include_str!("../tests/fixtures/two/bot_price_replies.json");
+
+    fn parse(text: &str) -> Value {
+        serde_json::from_str(text).expect("fixture")
+    }
+
+    fn text(value: &Value) -> &str {
+        value.as_str().expect("string field")
+    }
+
+    fn offer_key(case: &Value) -> String {
+        format!("{}:{}", text(&case["store"]), text(&case["productId"]))
+    }
+
+    fn game<'a>(examples: &'a Value, id: &Value) -> &'a Value {
+        let games = examples["games"].as_array().expect("games");
+        games.iter().find(|game| game["id"] == *id).expect("game")
+    }
+
+    /// The Game Data API's search and US prices routes. Each game's lowest summary spans
+    /// all of its offers, as the API's does. `update` picks the Steam alert observation.
+    fn api(examples: &Value, update: usize, uri: &str) -> Option<String> {
+        if uri.contains("/v1/games?q=") {
+            let games: Vec<Value> = examples["games"]
+                .as_array()?
+                .iter()
+                .map(|game| json!({"id": game["id"], "display": {"name": game["name"]}}))
+                .collect();
+            return Some(json!({ "data": games }).to_string());
+        }
+        let id = uri
+            .split("/v1/games/")
+            .nth(1)?
+            .strip_suffix("/prices?region=us")?;
+        let alert = &examples["alert"];
+        let rows = examples["match"]
+            .as_array()?
+            .iter()
+            .map(|case| (case, &case["expected"]))
+            .chain([(alert, &alert["updates"][update]["expected"])])
+            .filter(|(case, _)| case["gameId"] == id);
+        let offers: Vec<Value> = rows
+            .map(|(case, expected)| {
+                let product = case["productId"].as_str().unwrap_or_default();
+                let (name, url) = if case["store"] == "steam" {
+                    (
+                        "Steam",
+                        format!("https://store.steampowered.com/app/{product}/"),
+                    )
+                } else {
+                    let url = format!("https://www.microsoft.com/store/productId/{product}");
+                    ("Microsoft Store", url)
+                };
+                let price = (!expected["finalMinor"].is_null()).then(
+                    || json!({"currency": case["currency"], "finalMinor": expected["finalMinor"]}),
+                );
+                json!({"region": case["region"], "store": case["store"], "productId": product,
+                    "storeName": name, "storeUrl": url, "status": expected["status"],
+                    "price": price, "checkedAt": expected["checkedAt"]})
+            })
+            .collect();
+        let lowest = offers
+            .iter()
+            .filter(|offer| !offer["price"].is_null())
+            .min_by_key(|offer| offer["price"]["finalMinor"].as_u64())
+            .map(|offer| {
+                json!({"store": offer["store"], "productId": offer["productId"],
+                    "finalMinor": offer["price"]["finalMinor"]})
+            });
+        let slug = text(&game(examples, &json!(id))["slug"]);
+        Some(
+            json!({"data": {"id": id, "igdb_url": format!("https://www.igdb.com/games/{slug}"),
+                "offers": offers, "summary": [{"region": "us", "currency": "USD",
+                    "exponent": 2, "lowest": lowest, "historicalLow": null}]}})
+            .to_string(),
+        )
+    }
+
+    /// One member's `/game-price`, from the interaction to the edited reply.
+    async fn ask(title: &str, offer: Option<&str>, update: usize) -> String {
+        let examples = parse(EXAMPLES);
+        let labels = examples["match"]
+            .as_array()
+            .expect("cases")
+            .iter()
+            .chain([&examples["alert"]])
+            .map(|case| {
+                let labels = OfferLabels {
+                    edition: case["edition"].as_str().map(str::to_owned),
+                    platform: text(&case["platform"]).to_owned(),
+                };
+                (offer_key(case), labels)
+            })
+            .collect();
+        let (mock, origin) = MockRest::start(Vec::new()).await;
+        let runtime = runtime_without_db(gates(false, false), false, origin);
+        runtime.enable_game_price(PriceLookup::offline(
+            move |uri| api(&examples, update, uri),
+            labels,
+        ));
+        // Discord accepting the registry is what hands `/game-price` to the runtime.
+        runtime.publish_registry(Some(1111)).await;
+        let string = |value: &str| CommandOptionValue::String(value.to_owned());
+        let mut options = vec![option("title", string(title))];
+        options.extend(offer.map(|offer| option("offer", string(offer))));
+        runtime
+            .on_interaction(&slash("game-price", Some(5), options))
+            .await;
+        let requests = mock.requests();
+        let edit = requests
+            .iter()
+            .find(|r| r.method == "PATCH")
+            .expect("reply");
+        let reply: Value = serde_json::from_slice(&edit.body).expect("reply body");
+        mock.shutdown().await;
+        reply["content"].as_str().expect("content").to_owned()
+    }
+
+    #[tokio::test]
+    async fn each_selected_offer_replies_with_its_own_game_labels_and_quote() {
+        assert_eq!(
+            hex::encode(Sha256::digest(EXAMPLES)),
+            "59bb2644f7a861d9b9148bcdb1e227284059ead0cde04d91d82841a0b299fede",
+            "A1 examples are consumed unchanged"
+        );
+        let examples = parse(EXAMPLES);
+        let recorded = parse(RECORDED);
+        let cases = examples["match"].as_array().expect("cases");
+        assert_eq!(recorded.as_array().expect("recorded").len(), cases.len());
+        for (case, recorded) in cases.iter().zip(recorded.as_array().expect("recorded")) {
+            assert_eq!(recorded["case"], case["case"]);
+            // Cases A-D and E share a title; only the offer says which game is meant.
+            let game = game(&examples, &case["gameId"]);
+            let reply = ask(text(&game["name"]), Some(&offer_key(case)), 0).await;
+            let want = format!(
+                "{}\n[View on IGDB.com](https://www.igdb.com/games/{})\n",
+                text(&recorded["reply"]),
+                text(&game["slug"])
+            );
+            assert!(reply.starts_with(&want), "case {}: {reply}", case["case"]);
+        }
+    }
+
+    #[tokio::test]
+    async fn steam_alert_missing_app_and_lowest_price_lookups() {
+        const HEADING: &str = "**US price (USD): edition not specified, pc**\n";
+        const UNLISTED: &str = "**US price (USD)**\nPrice unavailable for this offer.";
+        for (update, price) in [(0, "$24.00"), (1, "$20.00")] {
+            let reply = ask("Kestrel Run", Some("steam:9900001"), update).await;
+            assert!(
+                reply.starts_with(&format!("{HEADING}{price} at [Steam](")),
+                "{reply}"
+            );
+        }
+        // An unknown app ID, and another game's offer, never borrow a price.
+        for (title, offer) in [
+            ("Kestrel Run", "steam:9900002"),
+            ("Kestrel Run", "xbox:9NDRIFTVALEB"),
+        ] {
+            let reply = ask(title, Some(offer), 0).await;
+            assert!(reply.starts_with(UNLISTED), "{reply}");
+            assert!(!reply.contains('$'), "{reply}");
+        }
+
+        let lowest = ask("Kestrel Run", None, 0).await;
+        assert!(
+            lowest.starts_with("**US prices (USD)**\nCurrent lowest price: $24.00 at [Steam]("),
+            "{lowest}"
+        );
+        assert!(ask("Drift Vale", None, 0)
+            .await
+            .starts_with("No unique game matched."));
+        assert_eq!(
+            ask("Drift Vale", Some("9NDRIFTVALEB"), 0).await,
+            "Enter the offer as store:product-id, for example steam:620."
+        );
+    }
+}

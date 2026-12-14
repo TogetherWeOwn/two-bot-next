@@ -52,6 +52,13 @@ US price and recorded all-time low in USD. Each figure credits the store and
 links to its product page. The reply includes a game’s IGDB link when supplied.
 Each successful reply also links to the Game Data API quickstart with the same
 `utm_campaign=discord_game_price` tag for everyone.
+
+`offer:<store>:<product-id>` (for example `steam:620`) prices that one store
+offer instead of the lowest one. The title can then be shared by several games:
+the reply comes from the one that lists the offer. The Game Data API carries no
+edition or platform for an offer, so the reply says "edition not specified,
+platform not specified".
+
 The only outbound lookup inputs are the title, resolved catalog ID and US region.
 Successful and definitive no-match lookups are cached for 60 seconds. The
 Container handles at most one uncached lookup every three seconds.
