@@ -7325,8 +7325,9 @@ mod game_price_two_examples {
                     for (key, value) in fields.as_object()? {
                         offers[at][key] = value.clone();
                     }
+                    let target = offers[at].clone();
                     for (key, value) in [("region", "gb"), ("store", "steam")] {
-                        let mut decoy = offers[at].clone();
+                        let mut decoy = target.clone();
                         decoy[key] = json!(value);
                         decoy["edition"] = json!("decoy");
                         decoy["platform"] = json!("decoy");
