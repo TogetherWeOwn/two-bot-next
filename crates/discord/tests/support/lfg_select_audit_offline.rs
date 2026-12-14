@@ -79,6 +79,27 @@ impl PgPool {
         }
     }
 
+    /// Seed one post with a single `player` role of `slots` places, held by `members`.
+    pub fn seed_group(&self, post: LfgPost, slots: u8, members: &[&str]) {
+        let mut state = self.0.lock().expect("fixture state");
+        state.roles.push(LfgRole {
+            lfg_id: post.id.clone(),
+            role_key: "player".into(),
+            label: "Player".into(),
+            slots,
+            position: 0,
+        });
+        for user in members {
+            state.signups.push(LfgSignup {
+                lfg_id: post.id.clone(),
+                user_id: (*user).into(),
+                role_key: "player".into(),
+                joined_at: post.created_at.clone(),
+            });
+        }
+        state.posts.push(post);
+    }
+
     pub fn seed_signup(&self, id: &str, user: &str, role: &str) {
         self.0
             .lock()
@@ -110,6 +131,18 @@ impl PgPool {
             .iter()
             .find(|row| row.lfg_id == post && row.user_id == user)
             .map(|row| row.role_key.clone())
+    }
+
+    /// Members holding a place in `post`, in join order.
+    pub fn members(&self, post: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("fixture state")
+            .signups
+            .iter()
+            .filter(|row| row.lfg_id == post)
+            .map(|row| row.user_id.clone())
+            .collect()
     }
 
     pub fn audits(&self) -> Vec<RsvpAudit> {
@@ -523,11 +556,13 @@ pub mod lfg_store {
     }
 
     pub async fn clear_lfg_close_refresh(
-        _pool: &PgPool,
+        pool: &PgPool,
         _guild_id: &str,
         _id: &str,
     ) -> Result<(), Error> {
-        panic!("close repair is outside this offline acceptance slice")
+        let mut state = pool.0.lock().expect("fixture state");
+        state.trace.push("store.clear_close_refresh");
+        Ok(())
     }
 
     pub async fn defer_lfg_close_refresh(

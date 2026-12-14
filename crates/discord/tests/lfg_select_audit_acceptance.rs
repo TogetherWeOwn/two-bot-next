@@ -355,3 +355,450 @@ async fn identical_redelivery_after_leave_does_not_resurrect_signup() {
         1
     );
 }
+
+/// W3's Friday return visits to Drift Vale, run through the real service. Every
+/// case resets to Tuesday's group (Alex and Jo) closed by its host, plus a
+/// private-channel group and a namesake game's group that Alex must never land
+/// in. Group ids match W3's walkthrough; every account is invented. Friday
+/// start times are relative to the wall clock because the service reads it.
+mod friday {
+    use super::*;
+    use lfg::{LfgPost, LfgStatus};
+    use real_core::lfg_list;
+    use serde_json::json;
+    use time::{Duration, OffsetDateTime};
+
+    const GUILD: &str = "900000000000000001";
+    const PUBLIC: &str = "900000000000000002";
+    const PRIVATE: &str = "900000000000000003";
+    const HOST: &str = "900000000000000010";
+    const ALEX: &str = "900000000000000011";
+    const JO: &str = "900000000000000012";
+    const SAM: &str = "900000000000000015";
+    const PAT: &str = "900000000000000016";
+    const TUESDAY: &str = "lfg-w3-tue";
+    const FRI_JO: &str = "lfg-w3-fri-jo";
+    const FRI_SAM: &str = "lfg-w3-fri-sam";
+    const DECOYS: [&str; 2] = ["lfg-w3-fri-private", "lfg-w3-fri-namesake"];
+
+    struct World {
+        pool: PgPool,
+        service: LfgInteractions,
+        executor: ActionExecutor,
+        now: OffsetDateTime,
+        attempts: Vec<serde_json::Value>,
+    }
+
+    fn post(
+        id: &str,
+        channel: &str,
+        message: &str,
+        title: &str,
+        starts_at: String,
+        host: &str,
+    ) -> LfgPost {
+        LfgPost {
+            id: id.into(),
+            guild_id: GUILD.into(),
+            channel_id: channel.into(),
+            message_id: Some(message.into()),
+            title: title.into(),
+            starts_at,
+            status: LfgStatus::Open,
+            created_by: host.into(),
+            created_at: "2026-12-08T12:00:00.000Z".into(),
+            closed_at: None,
+        }
+    }
+
+    fn hours_from(now: OffsetDateTime, hours: i64) -> String {
+        lfg::iso_millis_utc(now + Duration::hours(hours))
+    }
+
+    impl World {
+        async fn reset() -> Self {
+            let pool = PgPool::fixture();
+            let now = OffsetDateTime::now_utc();
+            let tuesday = "2026-12-08T20:00:00.000Z".to_owned();
+            pool.seed_group(
+                post(
+                    TUESDAY,
+                    PUBLIC,
+                    "900000000000000040",
+                    "Drift Vale Tuesday run",
+                    tuesday,
+                    HOST,
+                ),
+                2,
+                &[ALEX, JO],
+            );
+            pool.seed_group(
+                post(
+                    DECOYS[0],
+                    PRIVATE,
+                    "900000000000000041",
+                    "Drift Vale invite-only warmup",
+                    hours_from(now, 1),
+                    HOST,
+                ),
+                4,
+                &[HOST],
+            );
+            pool.seed_group(
+                post(
+                    DECOYS[1],
+                    PUBLIC,
+                    "900000000000000042",
+                    "Drift Vale (namesake) Friday",
+                    hours_from(now, 1),
+                    HOST,
+                ),
+                4,
+                &[HOST],
+            );
+            let mut world = Self {
+                service: LfgInteractions::new(pool.clone()),
+                pool,
+                executor: ActionExecutor::default(),
+                now,
+                attempts: Vec::new(),
+            };
+            assert_eq!(world.act(HOST, TUESDAY, "close", 1).await, "LFG closed.");
+            world.attempts.clear();
+            world
+        }
+
+        async fn act(
+            &mut self,
+            actor: &str,
+            group: &str,
+            action: &str,
+            interaction: u64,
+        ) -> String {
+            let request = match action {
+                "join" => signup(group, "player"),
+                "close" => LfgRequest::Close {
+                    post_id: group.into(),
+                },
+                _ => unreachable!("unknown Friday action"),
+            };
+            let reply = match run(
+                &self.service,
+                &self.executor,
+                request,
+                GUILD,
+                actor,
+                interaction,
+            )
+            .await
+            {
+                Ok(reply) => reply,
+                Err(error) => error.to_string(),
+            };
+            self.attempts
+                .push(json!({"actor": actor, "group": group, "action": action, "reply": reply}));
+            reply
+        }
+
+        fn status(&self, id: &str) -> LfgStatus {
+            self.pool
+                .snapshot()
+                .posts
+                .iter()
+                .find(|post| post.id == id)
+                .expect("seeded post")
+                .status
+        }
+
+        fn alex_groups(&self) -> Vec<String> {
+            self.pool
+                .snapshot()
+                .posts
+                .iter()
+                .map(|post| post.id.clone())
+                .filter(|id| self.pool.members(id).iter().any(|member| member == ALEX))
+                .collect()
+        }
+
+        /// What `/lfg-find` shows in the public channel: its open posts, no members.
+        fn find_page(&self) -> String {
+            let open: Vec<_> = self
+                .pool
+                .snapshot()
+                .posts
+                .into_iter()
+                .filter(|post| post.channel_id == PUBLIC && post.status == LfgStatus::Open)
+                .map(|post| lfg_list::ListPost {
+                    starts_at: OffsetDateTime::parse(
+                        &post.starts_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()
+                    .map(OffsetDateTime::unix_timestamp),
+                    created_at: OffsetDateTime::parse(
+                        &post.created_at,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .expect("created"),
+                    id: post.id,
+                    title: post.title,
+                    message_id: post.message_id.expect("message"),
+                })
+                .collect();
+            lfg_list::render_page_for(
+                lfg_list::PILOT_COMMAND,
+                GUILD,
+                PUBLIC,
+                &open,
+                false,
+                self.now.unix_timestamp(),
+                true,
+            )
+            .expect("find page")
+        }
+
+        /// The invariants every case keeps, then the saved record.
+        fn finish(&self, case: &str, expected: &str, group: Option<&str>, alex_in: &[&str]) {
+            assert_eq!(
+                self.status(TUESDAY),
+                LfgStatus::Closed,
+                "{case}: Tuesday reopened"
+            );
+            assert_eq!(
+                self.pool.members(TUESDAY),
+                [ALEX, JO],
+                "{case}: Tuesday's places changed"
+            );
+            for decoy in DECOYS {
+                assert_eq!(
+                    self.pool.members(decoy),
+                    [HOST],
+                    "{case}: a decoy group changed"
+                );
+            }
+            let mut want: Vec<_> = [TUESDAY]
+                .iter()
+                .chain(alex_in)
+                .map(|id| (*id).to_owned())
+                .collect();
+            want.sort();
+            let mut got = self.alex_groups();
+            got.sort();
+            assert_eq!(got, want, "{case}: Alex holds a wrong or extra place");
+            let find = self.find_page();
+            for attempt in &self.attempts {
+                let reply = attempt["reply"].as_str().expect("reply");
+                assert!(
+                    !reply.contains("9000000000000000"),
+                    "{case}: a reply names an account"
+                );
+            }
+            assert!(
+                !find.contains("<@") && !find.contains(DECOYS[0]) && !find.contains(TUESDAY),
+                "{case}: /lfg-find shows members, a private or closed group"
+            );
+            let places = |id: &str| {
+                format!(
+                    "{} taken, {:?}",
+                    self.pool.members(id).len(),
+                    self.status(id)
+                )
+            };
+            let post = group.and_then(|id| {
+                let message = self
+                    .pool
+                    .snapshot()
+                    .posts
+                    .into_iter()
+                    .find(|post| post.id == id)?
+                    .message_id?;
+                self.executor
+                    .edits()
+                    .into_iter()
+                    .rev()
+                    .find(|edit| edit.message == message)
+                    .map(|edit| edit.content)
+            });
+            let record = json!({
+                "case": case,
+                "expected": expected,
+                "group": group,
+                "attempts": self.attempts,
+                "alex_holds_places_in": got,
+                "places": group.map(places),
+                "tuesday": places(TUESDAY),
+                "public_post_after": post,
+                "lfg_find_public_channel": find,
+            });
+            println!("B2CASE {record}");
+        }
+    }
+
+    #[tokio::test]
+    async fn jo_has_a_new_open_group_and_alex_joins_once() {
+        let mut world = World::reset().await;
+        world.pool.seed_group(
+            post(
+                FRI_JO,
+                PUBLIC,
+                "900000000000000050",
+                "Drift Vale Friday run",
+                hours_from(world.now, 2),
+                JO,
+            ),
+            4,
+            &[JO],
+        );
+        assert_eq!(
+            world.pool.members(FRI_JO),
+            [JO],
+            "Alex's Tuesday place carried forward"
+        );
+        assert_eq!(world.act(ALEX, FRI_JO, "join", 10).await, "LFG joined.");
+        assert_eq!(world.pool.members(FRI_JO), [JO, ALEX]);
+        world.finish(
+            "jo-open",
+            "Let Alex join the new group once.",
+            Some(FRI_JO),
+            &[FRI_JO],
+        );
+    }
+
+    #[tokio::test]
+    async fn sam_has_a_new_open_group_and_alex_joins_the_same_way() {
+        let mut world = World::reset().await;
+        world.pool.seed_group(
+            post(
+                FRI_SAM,
+                PUBLIC,
+                "900000000000000060",
+                "Drift Vale late crew",
+                hours_from(world.now, 3),
+                SAM,
+            ),
+            3,
+            &[SAM],
+        );
+        assert_eq!(world.act(ALEX, FRI_SAM, "join", 10).await, "LFG joined.");
+        assert_eq!(world.pool.members(FRI_SAM), [SAM, ALEX]);
+        world.finish(
+            "sam-open",
+            "Let Alex join under the same conditions.",
+            Some(FRI_SAM),
+            &[FRI_SAM],
+        );
+    }
+
+    #[tokio::test]
+    async fn the_group_fills_before_alex_joins_and_the_extra_join_is_declined() {
+        let mut world = World::reset().await;
+        world.pool.seed_group(
+            post(
+                FRI_JO,
+                PUBLIC,
+                "900000000000000050",
+                "Drift Vale Friday run",
+                hours_from(world.now, 2),
+                JO,
+            ),
+            2,
+            &[JO],
+        );
+        assert_eq!(
+            world.pool.members(FRI_JO).len(),
+            1,
+            "Alex opens the post with one place left"
+        );
+        assert_eq!(world.act(PAT, FRI_JO, "join", 10).await, "LFG joined.");
+        assert_eq!(world.act(ALEX, FRI_JO, "join", 11).await, "LFG full.");
+        assert_eq!(
+            world.pool.members(FRI_JO),
+            [JO, PAT],
+            "the full group took an extra place"
+        );
+        world.finish("fills", "Decline the extra join.", Some(FRI_JO), &[]);
+    }
+
+    #[tokio::test]
+    async fn revisiting_tuesday_keeps_it_closed_with_no_place_carried_forward() {
+        let mut world = World::reset().await;
+        // Tuesday's start has passed, so the start check refuses before the closed check.
+        let reply = world.act(ALEX, TUESDAY, "join", 10).await;
+        assert!(reply.starts_with("This LFG has already started"), "{reply}");
+        assert_eq!(
+            world.act(HOST, TUESDAY, "close", 11).await,
+            "LFG was already closed or missing."
+        );
+        let tuesday = world
+            .executor
+            .edits()
+            .into_iter()
+            .rev()
+            .find(|edit| edit.message == "900000000000000040")
+            .expect("Tuesday refreshed");
+        assert!(
+            tuesday.content.contains("Closed"),
+            "Tuesday's post no longer says closed"
+        );
+        world.finish(
+            "tuesday-link",
+            "Keep the old group closed.",
+            Some(TUESDAY),
+            &[],
+        );
+    }
+
+    #[tokio::test]
+    async fn the_only_friday_session_is_cancelled_and_entry_is_denied() {
+        let mut world = World::reset().await;
+        world.pool.seed_group(
+            post(
+                FRI_JO,
+                PUBLIC,
+                "900000000000000050",
+                "Drift Vale Friday run",
+                hours_from(world.now, 2),
+                JO,
+            ),
+            4,
+            &[JO],
+        );
+        assert_eq!(world.act(JO, FRI_JO, "close", 10).await, "LFG closed.");
+        assert_eq!(world.act(ALEX, FRI_JO, "join", 11).await, "LFG closed.");
+        assert_eq!(world.pool.members(FRI_JO), [JO]);
+        world.finish(
+            "cancelled",
+            "Deny entry. P2a stays open.",
+            Some(FRI_JO),
+            &[],
+        );
+    }
+
+    /// W3's literal Friday start (2026-12-11T20:00Z) has passed by the wall clock
+    /// the service reads, so the group no longer admits anyone.
+    #[tokio::test]
+    async fn a_friday_group_that_has_started_takes_no_place() {
+        let mut world = World::reset().await;
+        world.pool.seed_group(
+            post(
+                FRI_JO,
+                PUBLIC,
+                "900000000000000050",
+                "Drift Vale Friday run",
+                "2026-12-11T20:00:00.000Z".into(),
+                JO,
+            ),
+            4,
+            &[JO],
+        );
+        let reply = world.act(ALEX, FRI_JO, "join", 10).await;
+        assert!(reply.starts_with("This LFG has already started"), "{reply}");
+        assert_eq!(world.pool.members(FRI_JO), [JO]);
+        world.finish(
+            "started (W3 literal time)",
+            "No place after the start (web: start must be after the visit).",
+            Some(FRI_JO),
+            &[],
+        );
+    }
+}
