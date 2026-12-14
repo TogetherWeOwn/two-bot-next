@@ -821,7 +821,11 @@ impl MusicControl for SignedMusic {
                     .ok_or(ControlError::Unavailable)?;
                 match response.status() {
                     hyper::StatusCode::NO_CONTENT => Ok(Reply::Done),
-                    hyper::StatusCode::FORBIDDEN if play => Ok(Reply::NotPermitted),
+                    hyper::StatusCode::FORBIDDEN
+                        if play || matches!(control, Control::Resume | Control::Previous) =>
+                    {
+                        Ok(Reply::NotPermitted)
+                    }
                     hyper::StatusCode::OK if play => {
                         let limit = [
                             PLAY_POOL_BUSY,

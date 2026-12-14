@@ -2232,11 +2232,13 @@ async fn a_live_play_the_worker_cannot_start_tells_the_member_to_try_again() {
 }
 
 #[tokio::test]
-async fn a_denied_start_tells_the_member_why_and_is_not_an_outage() {
+async fn a_denied_start_or_restart_tells_the_member_why_and_is_not_an_outage() {
     for control in [
         Control::Play(MBID.into()),
         Control::PlayNext(MBID.into()),
         Control::LivePlay(MBID.into(), false),
+        Control::Resume,
+        Control::Previous,
     ] {
         let (music, _) = serve("403 Forbidden", String::new()).await;
         let at = Invocation::default();

@@ -3,7 +3,7 @@ import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import { emojiInventory } from "../src/music/card.ts";
 import emojis from "../src/music/emojis.json" with { type: "json" };
-import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, notPermitted, SETTLED_MS, STAFF_ONLY, type MusicEnv } from "../src/music/guild.ts";
+import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, notPermitted, SETTLED_MS, STAFF_ONLY, UNAVAILABLE, type MusicEnv } from "../src/music/guild.ts";
 import { deny, discordAnswer } from "./fixtures/music-discord.ts";
 
 const GUILD = "100000000000000001";
@@ -158,6 +158,36 @@ test("an ended card keeps its buttons and restores once, only for a member in vo
   assert.deepEqual(await press("restore"), { message: `Restored 1 song in <#${CHANNEL}>.` });
   assert.deepEqual(enqueued, [SONG]);
   assert.equal(await press("restore"), ENDED);
+});
+
+test("a staff Start Autoplay whose Join fails leaves the server's autoplay setting as it was", async (t) => {
+  const USER = "500000000000000001", MANAGE_GUILD = String(1n << 5n);
+  let joined = 403;
+  const { music, time } = setup(t, ({ method, path }) => {
+    if (method === "PATCH") return Response.json(card(ID, BOT, MARKER));
+    return discordAnswer(`https://discord.com/api/v10${path}`, { guild: GUILD, voice: { [USER]: CHANNEL } }) ?? new Response(null, { status: 500 });
+  }, undefined, {
+    NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    MUSIC_BOT: { getByName: () => ({ join: async () => joined }) },
+  });
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardSettled(1, 1, MARKER, ID);
+  const body = { components: [{ type: 2, custom_id: `twm:${MARKER}:4:autoplay` }] };
+  assert.equal((await music.publishCard(1, 1, { marker: MARKER, create: false, body, fallback: null, restore: [] })).status, 204);
+  await music.release(1, 1);
+  let presses = 0;
+  const press = () => music.press({ id: String(++presses), until: time.now + MINUTE, identity: 1, guild: GUILD,
+    channel: CHANNEL, message: ID, user: USER, roles: [], permissions: MANAGE_GUILD, customId: `twm:${MARKER}:4:autoplay` });
+  // The player answers 403 when the member moved away or lost permission, 503 when Discord could not confirm.
+  for (const [failure, status] of [["moved", 403], ["denied", 403], ["Discord down", 503]] as const) {
+    joined = status;
+    assert.equal(await press(), UNAVAILABLE, failure);
+    assert.equal((await music.settings()).autoplay_mode, "off", failure);
+  }
+  joined = 204;
+  assert.deepEqual(await press(), { message: `Autoplay is on: playing members' favorites in <#${CHANNEL}>.` });
+  assert.equal((await music.settings()).autoplay_mode, "radio");
 });
 
 test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {

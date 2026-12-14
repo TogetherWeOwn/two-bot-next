@@ -278,10 +278,6 @@ export class MusicBot extends Container<MusicEnv> {
     if (!live(await MusicBot.#session(bot))) return reject(409);
     const left = expires - Date.now();
     if (left <= 0) return reject(408);
-    if (command.action === "enqueue" || command.action === "join") {
-      const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(left, START_CHECK_MS)));
-      if (refused) return reject(refused);
-    }
     const read = AbortSignal.timeout(Math.min(left, 3_000));
     const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
       headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
@@ -291,6 +287,13 @@ export class MusicBot extends Container<MusicEnv> {
     if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
+    // These start or restart audio. Pause, skip and stop stay open so any member in the room can always quiet it.
+    if (["enqueue", "join", "resume", "previous"].includes(command.action)) {
+      const remaining = expires - Date.now();
+      if (remaining <= 0) return reject(408);
+      const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(remaining, START_CHECK_MS)));
+      if (refused) return reject(refused);
+    }
     const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
     return MusicBot.#sendCommand(bot, room, body, expires);
   }

@@ -547,6 +547,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const managing = action === "reverse_queue" || action === "clear_queue" || action === "clear_history";
     const history = () => this.#openHistory(press, epoch, current.expires!, isLiveCard);
     if (action === "history") return history();
+    if (action === "play" || action === "previous") {
+      const refused = await musicRefusal(token, guild, channel, user, AbortSignal.timeout(START_CHECK_MS));
+      if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
+    }
     if (!managing) {
       const result = await this.#bot(identity).press(epoch, press, Math.min(press.until, current.expires!));
       return result !== NEEDS_HISTORY ? result : this.env.MUSIC_HISTORY === "1" ? history() : null;
@@ -614,12 +618,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
     let done: string | undefined;
     let refusal = UNAVAILABLE;
+    let autoplayWas: AutoplayMode | undefined;
     try {
       await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
       const grant = await this.lease(press.guild, channel);
       if ("busy" in grant) refusal = BUSY;
       else {
-        if (action === "autoplay") await this.updateSettings(press.guild, { autoplay_mode: "radio" });
+        if (action === "autoplay") {
+          autoplayWas = (await this.settings()).autoplay_mode;
+          await this.updateSettings(press.guild, { autoplay_mode: "radio" });
+        }
         const room = { guild: press.guild, channel, ...grant }, expires = Date.now() + ENDED_PRESS_MS;
         const bot = this.#bot(grant.identity);
         if (action !== "restore") {
@@ -638,6 +646,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         }
       }
     } catch { }
+    if (!done && autoplayWas) await this.updateSettings(press.guild, { autoplay_mode: autoplayWas }).catch(() => {});
     if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
     else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
     await this.#arm();
@@ -742,7 +751,9 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
       // Refuse before a player, a saved queue or a live request is spent. MusicBot asks again once the player is up.
-      if (live || !this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length) {
+      const playing = () => this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
+      const checked = live || !playing();
+      if (checked) {
         const refused = await this.#startRefusal(guild, channel, member, expires);
         if (refused) return reply(refused);
       }
@@ -763,6 +774,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       await this.#restoreFirst(channel, expires - ENQUEUE_RESERVE_MS);
+      if (!checked && !playing()) {
+        const refused = await this.#startRefusal(guild, channel, member, expires);
+        if (refused) return reply(refused);
+      }
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
       if ("busy" in grant) {

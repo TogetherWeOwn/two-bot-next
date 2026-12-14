@@ -9,7 +9,7 @@ import { type Discord, discordAnswer } from "./music-discord.ts";
 const KEY = Buffer.alloc(32, 7);
 
 /** A synthetic player container: one room's queue and the commands it took. */
-type Player = { channel: string; epoch: number; key: string; queue: string[]; paused: boolean; commands: string[] };
+type Player = { channel: string; epoch: number; key: string; marker: string; queue: string[]; played: string[]; paused: boolean; commands: string[] };
 
 /**
  * The real GuildMusic and one real MusicBot per identity, over a synthetic Discord, NNTune catalogue and player containers.
@@ -21,16 +21,19 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
   t.mock.method(Date, "now", () => time.now);
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const hooks: { starting?: (() => void) | undefined } = {};
+  const hooks: { starting?: (() => void) | undefined; reading?: (() => Promise<void>) | undefined;
+    discord?: ((path: string) => void) | undefined } = {};
   const reads: string[] = [];
   const launches: string[] = [];
   const players = new Map<number, Player>();
   t.mock.method(globalThis, "fetch", async (input: string | URL) => {
+    hooks.discord?.(new URL(input).pathname);
     const answer = discordAnswer(input, discord);
     if (answer) return answer;
     const { origin, pathname } = new URL(input);
     if (origin !== "https://api.nntune.com") throw Error(`unexpected request to ${origin}`);
     reads.push(pathname);
+    await hooks.reading?.();
     const mbid = pathname.split("/").at(-1)!;
     return samples.includes(mbid) ? Response.json({ mbid, title: `Sample ${mbid.at(-1)}`, artist: "Fixture", duration_ms: 60_000 })
       : new Response(null, { status: 404 });
@@ -42,11 +45,13 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     if (command.action === "status") {
       return Response.json({ current: player.queue[0] ?? null, upcoming: player.queue.slice(1), requesters: [], opened_ms: time.now });
     }
-    player.commands.push(command.action);
-    if (command.action === "enqueue") player.queue.push(command.recording_mbid);
-    if (command.action === "pause") player.paused = true;
-    if (command.action === "resume") player.paused = false;
-    if (command.action === "skip") player.queue.shift();
+    const action = command.action === "card" ? command.button : command.action;
+    player.commands.push(command.action === "card" ? `card ${action}` : action);
+    if (action === "enqueue") player.queue.push(command.recording_mbid);
+    if (action === "pause") player.paused = true;
+    if (action === "resume" || action === "play") player.paused = false;
+    if (action === "skip") player.played.push(...player.queue.splice(0, 1));
+    if (action === "previous") player.queue.unshift(...player.played.splice(-1));
     if (command.action === "stop") {
       player.queue = [];
       stopped();
@@ -78,7 +83,8 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
       startAndWaitForPorts: async ({ startOptions: { envVars } }: { startOptions: { envVars: Record<string, string> } }) => {
         const channel = envVars.MUSIC_CHANNEL_ID!;
         launches.push(channel);
-        players.set(identity, { channel, epoch: Number(envVars.MUSIC_EPOCH), key: envVars.MUSIC_HEARTBEAT_KEY!, queue: [], paused: false, commands: [] });
+        players.set(identity, { channel, epoch: Number(envVars.MUSIC_EPOCH), key: envVars.MUSIC_HEARTBEAT_KEY!, marker: envVars.MUSIC_CARD_MARKER!,
+          queue: [], played: [], paused: false, commands: [] });
         container.running = true;
         hooks.starting?.();
       },
@@ -86,7 +92,8 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
     return { bot, exit };
   };
 
-  const tokens = Object.fromEntries(Array.from({ length: pool }, (_, index) => [`MUSIC_BOT_TOKEN_${index + 1}`, `token-${index + 1}`]));
+  const tokens = Object.fromEntries(Array.from({ length: pool }, (_, index) => [
+    [`MUSIC_BOT_TOKEN_${index + 1}`, `token-${index + 1}`], [`MUSIC_BOT_APP_${index + 1}`, `70000000000000000${index + 1}`]]).flat());
   const storage = {
     sql: { exec: (query: string, ...args: (string | number | null)[]) => {
       const rows = db.prepare(query).all(...args);
@@ -121,12 +128,21 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
       headers: { "x-music-timestamp": String(at), "x-music-nonce": nonce.toString("hex"), "x-music-signature": mac.digest("hex") } }));
     return response.status === 200 ? (await response.json() as { kind: string }).kind : response.status;
   };
+  let presses = 0;
   return {
     time, hooks, reads, launches, bots,
     /** `/music play` from `member`, signed as two-bot signs it: the answer's kind, or its status without one. */
     play: (member_id: string, channel_id: string, recording_mbid: string, extra: object = {}) =>
       send(PLAY_ROUTE, 45_000, { channel_id, member_id, recording_mbid, ...extra }),
     command: (member_id: string, channel_id: string, action: string) => send(SESSION_ROUTE, 8_000, { channel_id, member_id, action }),
+    /** `member` presses `button` on the now-playing card of the player in `channel`. */
+    press: async (user: string, channel: string, button: string) => {
+      const [identity, player] = [...players].find(([, player]) => player.channel === channel)!;
+      const message = `80000000000000000${identity}`;
+      if (await music.cardBegin(identity, player.epoch, player.marker)) await music.cardSettled(identity, player.epoch, player.marker, message);
+      return music.press({ id: String(++presses), until: time.now + 10_000, identity, guild, channel, message, user, roles: [], permissions: "0",
+        customId: `twm:${player.marker}:1:${button}` });
+    },
     /** Every live player by room: its identity, lease epoch, queue (current first) and pause. */
     rooms: () => Object.fromEntries([...players].map(([identity, { channel, epoch, queue, paused }]) =>
       [channel, { identity, epoch, queue: [...queue], paused }])),

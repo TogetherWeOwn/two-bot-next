@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { allow, deny, type Discord } from "./fixtures/music-discord.ts";
 import { musicRooms } from "./fixtures/music-rooms.ts";
+import { notPermitted, UNAVAILABLE } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const [LOUNGE, TEMPORARY, RESTRICTED, OUTSIDE] = ["200000000000000001", "200000000000000002", "200000000000000003", "900000000000000001"];
 const [MEMBER, OTHER] = ["500000000000000001", "500000000000000002"];
+const THIRD = "500000000000000003";
 const REGULAR = "600000000000000001";
 const sample = (n: number) => `10000000-0000-4000-8000-00000000000${n}`;
 const [ONE, TWO, THREE, MISSING] = [sample(1), sample(2), sample(3), sample(9)];
@@ -61,7 +63,6 @@ test("a start that waits is denied once the member moves away or loses permissio
 });
 
 test("two rooms keep their own audio, controls and players, and a full pool moves neither", async (t) => {
-  const THIRD = "500000000000000003";
   const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY, [THIRD]: RESTRICTED });
   discord.roles = { [THIRD]: [REGULAR] };
   const sim = musicRooms(t, discord, SAMPLES);
@@ -87,7 +88,6 @@ test("two rooms keep their own audio, controls and players, and a full pool move
 });
 
 test("a missing track, a disconnect and an old command stay in their own room", async (t) => {
-  const THIRD = "500000000000000003";
   const discord = server({ [MEMBER]: LOUNGE, [OTHER]: TEMPORARY, [THIRD]: RESTRICTED });
   discord.roles = { [THIRD]: [REGULAR] };
   const sim = musicRooms(t, discord, SAMPLES);
@@ -116,4 +116,54 @@ test("a missing track, a disconnect and an old command stay in their own room", 
     assert.deepEqual(reused[TEMPORARY], before[TEMPORARY]);
     assert.equal(await sim.command(member, room, "stop"), 204);
   }
+});
+
+const denied = (discord: Discord) => { discord.overwrites![LOUNGE] = [deny(MEMBER, 1, 1n << 31n)]; };
+const down = (discord: Discord) => { discord.down = true; };
+
+test("a start whose room's player ends during the track lookup takes no replacement player unless it may start", async (t) => {
+  for (const [name, change, refusal] of [["denied", denied, 403], ["Discord down", down, 503]] as const) {
+    await t.test(name, async (t) => {
+      const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE, [THIRD]: TEMPORARY });
+      const sim = musicRooms(t, discord, SAMPLES, 1);
+      assert.equal(await sim.play(OTHER, LOUNGE, ONE), 204);
+      change(discord);
+      sim.hooks.reading = async () => {
+        sim.hooks.reading = undefined;
+        await sim.bots.get(1)!.exit(0);
+      };
+      assert.equal(await sim.play(MEMBER, LOUNGE, TWO), refusal);
+      assert.deepEqual([sim.launches, sim.leases()], [[LOUNGE], []], "the refused start launched no replacement");
+      discord.down = false;
+      assert.equal(await sim.play(THIRD, TEMPORARY, THREE), 204, "the player is still free for a permitted room");
+    });
+  }
+});
+
+test("resume, previous and the card's play start audio only for a member who may use music there; pause and skip stay open", async (t) => {
+  for (const [name, change, status, reply] of [["denied", denied, 403, notPermitted(LOUNGE)], ["Discord down", down, 503, UNAVAILABLE]] as const) {
+    await t.test(name, async (t) => {
+      const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE });
+      const sim = musicRooms(t, discord, SAMPLES);
+      assert.equal(await sim.play(OTHER, LOUNGE, ONE), 204);
+      change(discord);
+      assert.equal(await sim.command(MEMBER, LOUNGE, "pause"), 204);
+      assert.equal(await sim.command(MEMBER, LOUNGE, "resume"), status);
+      assert.equal(await sim.press(MEMBER, LOUNGE, "play"), reply);
+      assert.deepEqual(sim.hears(MEMBER), [], "still paused");
+      assert.equal(await sim.command(MEMBER, LOUNGE, "skip"), 204);
+      assert.equal(await sim.command(MEMBER, LOUNGE, "previous"), status);
+      assert.equal(await sim.press(MEMBER, LOUNGE, "previous"), reply);
+      assert.deepEqual([sim.hears(MEMBER), sim.commands(LOUNGE)], [[], ["enqueue", "pause", "skip"]], "still silent");
+    });
+  }
+});
+
+test("permission revoked while the player reads the member's voice state refuses the enqueue", async (t) => {
+  const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE });
+  const sim = musicRooms(t, discord, SAMPLES);
+  assert.equal(await sim.play(OTHER, LOUNGE, ONE), 204);
+  sim.hooks.discord = (path) => { if (path.endsWith(`/voice-states/${MEMBER}`)) denied(discord); };
+  assert.equal(await sim.play(MEMBER, LOUNGE, TWO), 403);
+  assert.deepEqual(sim.rooms()[LOUNGE]!.queue, [ONE]);
 });
