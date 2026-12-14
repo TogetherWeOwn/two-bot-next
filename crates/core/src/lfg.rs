@@ -436,8 +436,12 @@ pub fn role_fill(signups: &[LfgSignup], role_key: &str) -> usize {
     signups.iter().filter(|s| s.role_key == role_key).count()
 }
 
-fn has_space(role: &LfgRole, signups: &[LfgSignup]) -> bool {
-    role_fill(signups, &role.role_key) < usize::from(role.slots)
+/// Every role has as many signups as places.
+fn group_full(roles: &[LfgRole], signups: &[LfgSignup]) -> bool {
+    !roles.is_empty()
+        && roles
+            .iter()
+            .all(|role| role_fill(signups, &role.role_key) >= usize::from(role.slots))
 }
 
 /// Cap UTF-16 length like legacy without splitting a Unicode scalar.
@@ -546,8 +550,7 @@ fn lfg_body_text(post: &LfgPost, roles: &[LfgRole], signups: &[LfgSignup]) -> St
     let unix_secs = time::OffsetDateTime::parse(&post.starts_at, &Rfc3339)
         .map(|dt| dt.unix_timestamp())
         .unwrap_or(0);
-    let full = !roles.is_empty() && roles.iter().all(|role| !has_space(role, signups));
-    let state = if post.status == LfgStatus::Open && full {
+    let state = if post.status == LfgStatus::Open && group_full(roles, signups) {
         "Full"
     } else {
         post.status.display()
@@ -579,9 +582,9 @@ pub struct LfgSelectOption {
     pub value: String,
 }
 
-/// Select options for an open post: one per role with a free place
-/// (`label (n/slots)`, capped at 100 chars like legacy) plus the leave entry,
-/// so a full group offers no seat. Closed posts render no
+/// Select options for an open post: one per role (`label (n/slots)`, capped
+/// at 100 chars like legacy) plus the leave entry. A group with every role
+/// full offers only the leave entry, so it offers no seat. Closed posts render no
 /// components (legacy `components = []`), so this returns empty.
 #[must_use]
 pub fn lfg_select_options(
@@ -592,9 +595,13 @@ pub fn lfg_select_options(
     if status != LfgStatus::Open {
         return Vec::new();
     }
-    let mut options: Vec<LfgSelectOption> = roles
+    let offered = if group_full(roles, signups) {
+        &[][..]
+    } else {
+        roles
+    };
+    let mut options: Vec<LfgSelectOption> = offered
         .iter()
-        .filter(|role| has_space(role, signups))
         .map(|role| {
             let label = truncate_utf16(
                 &format!(
@@ -1009,7 +1016,7 @@ mod tests {
         };
         let seeking_one = [signup("1", "tank")];
         assert!(lfg_content(&post, &roles, &seeking_one).starts_with("**Friday raid** — Open"));
-        assert_eq!(offered(&seeking_one), ["dps", LFG_LEAVE_VALUE]);
+        assert_eq!(offered(&seeking_one), ["tank", "dps", LFG_LEAVE_VALUE]);
 
         let full = [signup("1", "tank"), signup("2", "dps")];
         assert!(lfg_content(&post, &roles, &full).starts_with("**Friday raid** — Full"));
