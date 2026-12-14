@@ -145,17 +145,9 @@ impl Gda for OfflineGda {
     }
 }
 
-/// Edition and platform of one store offer. The price response carries neither.
-pub struct OfferLabels {
-    pub edition: Option<String>,
-    pub platform: String,
-}
-
 /// Process-wide lookup budget and short-lived response cache shared by all guild requests.
 pub struct PriceLookup {
     gda: Box<dyn Gda>,
-    /// Keyed by `store:product-id`.
-    labels: HashMap<String, OfferLabels>,
     cache: Mutex<Cache>,
     in_flight: Mutex<()>,
 }
@@ -198,7 +190,6 @@ impl PriceLookup {
     fn new(gda: Box<dyn Gda>) -> Self {
         Self {
             gda,
-            labels: HashMap::new(),
             cache: Mutex::default(),
             in_flight: Mutex::default(),
         }
@@ -206,13 +197,8 @@ impl PriceLookup {
 
     /// Command tests only: `answer` stands in for the Game Data API, by request URI.
     #[doc(hidden)]
-    pub fn offline(
-        answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static,
-        labels: HashMap<String, OfferLabels>,
-    ) -> Self {
-        let mut lookup = Self::new(Box::new(OfflineGda(Box::new(answer))));
-        lookup.labels = labels;
-        lookup
+    pub fn offline(answer: impl Fn(&str) -> Option<String> + Send + Sync + 'static) -> Self {
+        Self::new(Box::new(OfflineGda(Box::new(answer))))
     }
 
     /// Answer a title lookup with currency and store attribution. `offer` (`store:product-id`)
@@ -341,8 +327,7 @@ impl PriceLookup {
         for game in &exact {
             let prices = self.prices(&game.id).await?;
             if let Some(offer) = prices.offer(store, product_id) {
-                let labels = self.labels.get(&format!("{store}:{product_id}"));
-                return prices.selected(offer, labels).map_err(Into::into);
+                return prices.selected(offer).map_err(Into::into);
             }
         }
         Ok("**US price (USD)**\nPrice unavailable for this offer.".into())
@@ -409,6 +394,10 @@ struct Offer {
     store_name: String,
     store_url: String,
     #[serde(default)]
+    edition: Option<String>,
+    #[serde(default)]
+    platform: Option<String>,
+    #[serde(default)]
     status: Option<String>,
     #[serde(default)]
     price: Option<OfferPrice>,
@@ -439,6 +428,16 @@ fn usd(cents: u64) -> String {
     format!("${}.{:02}", cents / 100, cents % 100)
 }
 
+/// An offer's edition or platform, if it is plain enough to put in a reply.
+fn label(raw: Option<&str>) -> Option<&str> {
+    raw.filter(|label| {
+        (1..=32).contains(&label.len())
+            && label
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || " -".contains(c))
+    })
+}
+
 impl Offer {
     fn store_link(&self) -> Result<String, Failure> {
         if safe_link(&self.store_url).is_none()
@@ -461,20 +460,17 @@ impl Prices {
             .find(|o| o.region == "us" && o.store == store && o.product_id == product_id)
     }
 
-    fn selected(&self, offer: &Offer, labels: Option<&OfferLabels>) -> Answer {
-        let edition = labels
-            .and_then(|labels| labels.edition.as_deref())
-            .map_or_else(
-                || "edition not specified".into(),
-                |edition| format!("{edition} edition"),
-            );
-        // Every Steam offer is a PC offer, as TWO Web and the shared examples show it.
-        let unlabelled = if offer.store == "steam" {
-            "PC"
-        } else {
-            "platform not specified"
+    fn selected(&self, offer: &Offer) -> Answer {
+        let edition = label(offer.edition.as_deref()).map_or_else(
+            || "edition not specified".into(),
+            |edition| format!("{edition} edition"),
+        );
+        // Every Steam offer is a PC offer, as TWO Web shows it.
+        let platform = match label(offer.platform.as_deref()) {
+            None | Some("pc") if offer.store == "steam" => "PC",
+            Some(platform) => platform,
+            None => "platform not specified",
         };
-        let platform = labels.map_or(unlabelled, |labels| &labels.platform);
         let heading = format!("**US price (USD): {edition}, {platform}**");
         let store = offer.store_link()?;
         let checked = offer

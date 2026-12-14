@@ -55,9 +55,10 @@ Each successful reply also links to the Game Data API quickstart with the same
 
 `offer:<store>:<product-id>` (for example `steam:620`) prices that one store
 offer instead of the lowest one. The title can then be shared by several games:
-the reply comes from the one that lists the offer. The Game Data API carries no
-edition or platform for an offer, so the reply says "edition not specified".
-A Steam offer reads "PC"; any other store says "platform not specified".
+the reply comes from the one that lists the offer. The edition and platform
+come from that offer in the Game Data API's price response. Where it has none,
+the reply says "edition not specified" and "platform not specified", except
+that a Steam offer reads "PC".
 
 The only outbound lookup inputs are the title, resolved catalog ID and US region.
 Successful and definitive no-match lookups are cached for 60 seconds. The
