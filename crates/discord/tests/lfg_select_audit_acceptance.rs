@@ -557,8 +557,8 @@ mod friday {
             .expect("find page")
         }
 
-        /// The invariants every case keeps, then the saved record.
-        fn finish(&self, case: &str, expected: &str, group: Option<&str>, alex_in: &[&str]) {
+        /// The invariants every case keeps.
+        fn finish(&self, case: &str, alex_in: &[&str]) {
             assert_eq!(
                 self.status(TUESDAY),
                 LfgStatus::Closed,
@@ -597,40 +597,6 @@ mod friday {
                 !find.contains("<@") && !find.contains(DECOYS[0]) && !find.contains(TUESDAY),
                 "{case}: /lfg-find shows members, a private or closed group"
             );
-            let places = |id: &str| {
-                format!(
-                    "{} taken, {:?}",
-                    self.pool.members(id).len(),
-                    self.status(id)
-                )
-            };
-            let post = group.and_then(|id| {
-                let message = self
-                    .pool
-                    .snapshot()
-                    .posts
-                    .into_iter()
-                    .find(|post| post.id == id)?
-                    .message_id?;
-                self.executor
-                    .edits()
-                    .into_iter()
-                    .rev()
-                    .find(|edit| edit.message == message)
-                    .map(|edit| edit.content)
-            });
-            let record = json!({
-                "case": case,
-                "expected": expected,
-                "group": group,
-                "attempts": self.attempts,
-                "alex_holds_places_in": got,
-                "places": group.map(places),
-                "tuesday": places(TUESDAY),
-                "public_post_after": post,
-                "lfg_find_public_channel": find,
-            });
-            println!("B2CASE {record}");
         }
     }
 
@@ -656,12 +622,7 @@ mod friday {
         );
         assert_eq!(world.act(ALEX, FRI_JO, "join", 10).await, "LFG joined.");
         assert_eq!(world.pool.members(FRI_JO), [JO, ALEX]);
-        world.finish(
-            "jo-open",
-            "Let Alex join the new group once.",
-            Some(FRI_JO),
-            &[FRI_JO],
-        );
+        world.finish("jo-open", &[FRI_JO]);
     }
 
     #[tokio::test]
@@ -681,12 +642,7 @@ mod friday {
         );
         assert_eq!(world.act(ALEX, FRI_SAM, "join", 10).await, "LFG joined.");
         assert_eq!(world.pool.members(FRI_SAM), [SAM, ALEX]);
-        world.finish(
-            "sam-open",
-            "Let Alex join under the same conditions.",
-            Some(FRI_SAM),
-            &[FRI_SAM],
-        );
+        world.finish("sam-open", &[FRI_SAM]);
     }
 
     #[tokio::test]
@@ -716,7 +672,7 @@ mod friday {
             [JO, PAT],
             "the full group took an extra place"
         );
-        world.finish("fills", "Decline the extra join.", Some(FRI_JO), &[]);
+        world.finish("fills", &[]);
     }
 
     #[tokio::test]
@@ -740,12 +696,7 @@ mod friday {
             tuesday.content.contains("Closed"),
             "Tuesday's post no longer says closed"
         );
-        world.finish(
-            "tuesday-link",
-            "Keep the old group closed.",
-            Some(TUESDAY),
-            &[],
-        );
+        world.finish("tuesday-link", &[]);
     }
 
     #[tokio::test]
@@ -766,12 +717,7 @@ mod friday {
         assert_eq!(world.act(JO, FRI_JO, "close", 10).await, "LFG closed.");
         assert_eq!(world.act(ALEX, FRI_JO, "join", 11).await, "LFG closed.");
         assert_eq!(world.pool.members(FRI_JO), [JO]);
-        world.finish(
-            "cancelled",
-            "Deny entry. P2a stays open.",
-            Some(FRI_JO),
-            &[],
-        );
+        world.finish("cancelled", &[]);
     }
 
     /// W3's literal Friday start (2026-12-11T20:00Z) has passed by the wall clock
@@ -794,11 +740,6 @@ mod friday {
         let reply = world.act(ALEX, FRI_JO, "join", 10).await;
         assert!(reply.starts_with("This LFG has already started"), "{reply}");
         assert_eq!(world.pool.members(FRI_JO), [JO]);
-        world.finish(
-            "started (W3 literal time)",
-            "No place after the start (web: start must be after the visit).",
-            Some(FRI_JO),
-            &[],
-        );
+        world.finish("started (W3 literal time)", &[]);
     }
 }
