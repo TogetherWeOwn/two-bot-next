@@ -6,14 +6,20 @@ Commands in the room. The output holds counts only: no room, role or member iden
 member overwrites are never read.
 
 For each bit an ordinary member lacks, the count says whether the room's @everyone overwrite
-denies it (explicit) or the server's @everyone role never grants it (base). Each role a member
-can hold (bot roles excluded) is also applied on top of @everyone, the way Discord combines
-them, to count rooms a role opens and rooms whose holders lose music.
+denies it (explicit) or the server's @everyone role never grants it (base). Every role a member
+can hold is then applied alone on top of @everyone, the way Discord combines them, to count rooms
+that role opens or closes (effective access). Only bot roles (tags.bot_id) are left out: managed
+integration, subscriber and booster roles belong to members. Raw role overwrite denies are counted
+separately, whether or not they change anyone's access.
+
+Missing @everyone, an empty or malformed role or channel list, no voice rooms or an overwrite for
+an unknown role fails the audit instead of reporting a clean server.
 
 With AUDIT_MAPPING_KEY (64 hex) and AUDIT_MAPPING_PATH set, the audit also writes one row per
 exception room, keyed by HMAC-SHA256(key, room ID) instead of the ID. Only a holder of the key
 can match rows to rooms: `music_room_audit.py reconcile <mapping>` with the key in
-AUDIT_MAPPING_KEY and the room IDs they can see on stdin.
+AUDIT_MAPPING_KEY and the room IDs they can see on stdin. Reconciliation fails unless every row
+matches exactly one of those IDs; its errors give counts, never an ID or digest.
 """
 import hashlib
 import hmac
@@ -33,6 +39,7 @@ VOICE_TYPES = (2, 13)
 READ_LIMIT = 4 * 1024 * 1024
 KEY = re.compile(r"[0-9a-f]{64}")
 SNOWFLAKE = re.compile(r"[1-9][0-9]{16,19}")
+ID = re.compile(r"[0-9]+")
 
 
 def effective(guild_id, base, held, overwrites):
@@ -55,42 +62,102 @@ def missing(permissions):
     return [name for name, bit in BITS.items() if not permissions & bit]
 
 
-def classify(guild_id, roles, room):
-    everyone = int(next(role["permissions"] for role in roles if role["id"] == guild_id))
-    overwrites = [overwrite for overwrite in room.get("permission_overwrites") or [] if int(overwrite["type"]) == 0]
+class Incomplete(ValueError):
+    """Data the audit cannot trust. The message names no room, role or member."""
+
+
+def need(condition, message):
+    if not condition:
+        raise Incomplete(message)
+
+
+def is_id(value):
+    return isinstance(value, str) and ID.fullmatch(value) is not None
+
+
+def bits(value, what):
+    need(is_id(value), f"{what} has no permission string")
+    return int(value)
+
+
+def parse_roles(guild_id, roles):
+    """@everyone's permissions, {role ID: permissions} for roles a member can hold, and the bot role IDs."""
+    need(isinstance(roles, list) and roles, "the role list is empty or malformed")
+    everyone, member, bots, seen = None, {}, set(), set()
+    for role in roles:
+        need(isinstance(role, dict) and is_id(role.get("id")), "a role has no ID")
+        need(role["id"] not in seen, "a role ID repeats")
+        seen.add(role["id"])
+        permissions = bits(role.get("permissions"), "a role")
+        tags = role.get("tags") or {}
+        need(isinstance(tags, dict), "a role has malformed tags")
+        if role["id"] == guild_id:
+            everyone = permissions
+        elif "bot_id" in tags:
+            bots.add(role["id"])
+        else:
+            member[role["id"]] = permissions
+    need(everyone is not None, "the @everyone role is missing")
+    return everyone, member, bots
+
+
+def role_overwrites(room, known_roles):
+    overwrites = room.get("permission_overwrites")
+    need(isinstance(overwrites, list), "a voice room has no overwrite list")
+    targets = set()
+    for overwrite in overwrites:
+        need(isinstance(overwrite, dict) and is_id(overwrite.get("id")) and type(overwrite.get("type")) is int
+             and overwrite["type"] in (0, 1), "an overwrite is malformed")
+        bits(overwrite.get("allow"), "an overwrite")
+        bits(overwrite.get("deny"), "an overwrite")
+        need((overwrite["type"], overwrite["id"]) not in targets, "an overwrite repeats")
+        targets.add((overwrite["type"], overwrite["id"]))
+        need(overwrite["type"] == 1 or overwrite["id"] in known_roles, "a role overwrite targets an unknown role")
+    return [overwrite for overwrite in overwrites if overwrite["type"] == 0]
+
+
+def classify(guild_id, everyone, member_roles, overwrites):
     everyone_overwrite = next((overwrite for overwrite in overwrites if overwrite["id"] == guild_id), None)
     lacks = missing(effective(guild_id, everyone, set(), overwrites))
     explicit = [name for name in lacks if everyone_overwrite and int(everyone_overwrite["deny"]) & BITS[name]]
-    member_roles = [role for role in roles if role["id"] != guild_id and not role.get("managed")]
-    with_role = [missing(effective(guild_id, everyone | int(role["permissions"]), {role["id"]}, overwrites)) for role in member_roles]
+    with_role = [missing(effective(guild_id, everyone | permissions, {role}, overwrites)) for role, permissions in member_roles.items()]
     return {
         "lacks": lacks,
         "explicit_deny": explicit,
         "base_missing": [name for name in lacks if name not in explicit],
-        "role_deny": [name for name, bit in BITS.items()
-                      if any(overwrite["id"] != guild_id and int(overwrite["deny"]) & bit for overwrite in overwrites)],
-        "opened_by_roles": sum(1 for gaps in with_role if lacks and not gaps),
-        "closed_to_roles": sum(1 for gaps in with_role if not lacks and gaps),
+        "raw_role_deny": [name for name, bit in BITS.items()
+                          if any(overwrite["id"] in member_roles and int(overwrite["deny"]) & bit for overwrite in overwrites)],
+        "roles_that_open": sum(1 for gaps in with_role if lacks and not gaps),
+        "roles_that_close": sum(1 for gaps in with_role if not lacks and gaps),
     }
 
 
 def audit(guild_id, roles, channels, key=None):
-    rooms = [channel for channel in channels if channel.get("type") in VOICE_TYPES]
+    need(is_id(guild_id), "the server ID is malformed")
+    everyone, member_roles, bot_roles = parse_roles(guild_id, roles)
+    need(isinstance(channels, list), "the channel list is malformed")
+    for channel in channels:
+        need(isinstance(channel, dict) and is_id(channel.get("id")) and type(channel.get("type")) is int, "a channel is malformed")
+    need(len({channel["id"] for channel in channels}) == len(channels), "a channel ID repeats")
+    rooms = [channel for channel in channels if channel["type"] in VOICE_TYPES]
+    need(rooms, "no voice rooms")
+    known_roles = {guild_id, *member_roles, *bot_roles}
     per_bit = lambda: dict.fromkeys(BITS, 0)
-    counts = {"voice_rooms": len(rooms), "ordinary_member_cannot_start_music": 0, "ordinary_member_lacks": per_bit(),
+    counts = {"voice_rooms": len(rooms), "member_roles": len(member_roles), "bot_roles_left_out": len(bot_roles),
+              "ordinary_member_cannot_start_music": 0, "ordinary_member_lacks": per_bit(),
               "lacks_by_explicit_everyone_deny": per_bit(), "lacks_by_base_permission": per_bit(),
-              "rooms_with_a_role_deny": per_bit(), "rooms_a_role_opens": 0, "rooms_closed_to_a_role": 0}
+              "raw_role_overwrite_denies": per_bit(), "effective_rooms_a_role_opens": 0, "effective_rooms_closed_to_a_role": 0}
     rows = []
     for room in rooms:
-        found = classify(guild_id, roles, room)
+        found = classify(guild_id, everyone, member_roles, role_overwrites(room, known_roles))
         counts["ordinary_member_cannot_start_music"] += bool(found["lacks"])
         for field, total in (("lacks", "ordinary_member_lacks"), ("explicit_deny", "lacks_by_explicit_everyone_deny"),
-                             ("base_missing", "lacks_by_base_permission"), ("role_deny", "rooms_with_a_role_deny")):
+                             ("base_missing", "lacks_by_base_permission"), ("raw_role_deny", "raw_role_overwrite_denies")):
             for name in found[field]:
                 counts[total][name] += 1
-        counts["rooms_a_role_opens"] += bool(found["opened_by_roles"])
-        counts["rooms_closed_to_a_role"] += bool(found["closed_to_roles"])
-        if key and (found["lacks"] or found["role_deny"] or found["closed_to_roles"]):
+        counts["effective_rooms_a_role_opens"] += bool(found["roles_that_open"])
+        counts["effective_rooms_closed_to_a_role"] += bool(found["roles_that_close"])
+        if key and (found["lacks"] or found["raw_role_deny"] or found["roles_that_close"]):
             rows.append({"room": digest(key, room["id"]), **found})
     return counts, sorted(rows, key=lambda row: row["room"])
 
@@ -99,10 +166,20 @@ def digest(key, room_id):
     return hmac.new(bytes.fromhex(key), room_id.encode(), hashlib.sha256).hexdigest()
 
 
-def reconcile(key, rows, room_ids):
-    """The rows a key holder can name: each matching room ID with its row."""
+def reconcile(key, rows, lines):
+    """Each mapping row with the one room ID it matches. Fails unless every row matches exactly one ID."""
+    need(isinstance(key, str) and KEY.fullmatch(key), "the key is not 64 hex characters")
+    need(isinstance(rows, list) and all(isinstance(row, dict) and isinstance(row.get("room"), str)
+                                        and KEY.fullmatch(row["room"]) for row in rows), "the mapping is malformed")
     by_digest = {row["room"]: row for row in rows}
-    return [{**by_digest[digest(key, room_id)], "room": room_id} for room_id in room_ids if digest(key, room_id) in by_digest]
+    need(len(by_digest) == len(rows), f"{len(rows) - len(by_digest)} mapping rows repeat")
+    ids = [line.strip() for line in lines if line.strip()]
+    malformed = sum(1 for room_id in ids if not SNOWFLAKE.fullmatch(room_id))
+    need(not malformed, f"{malformed} input lines are not room IDs")
+    need(len(set(ids)) == len(ids), f"{len(ids) - len(set(ids))} room IDs repeat")
+    named = [{**by_digest[found], "room": room_id} for room_id in ids if (found := digest(key, room_id)) in by_digest]
+    need(len(named) == len(rows), f"{len(rows) - len(named)} of {len(rows)} mapping rows match no room ID")
+    return named
 
 
 def read(opener, token, path):
@@ -120,9 +197,13 @@ def main():
     if len(sys.argv) == 3 and sys.argv[1] == "reconcile":
         if not KEY.fullmatch(key):
             sys.exit("AUDIT_MAPPING_KEY must be 64 hex characters")
-        rows = decode_json(Path(sys.argv[2]).read_text())
-        ids = [line.strip() for line in sys.stdin if SNOWFLAKE.fullmatch(line.strip())]
-        print(json.dumps(reconcile(key, rows, ids), indent=2, sort_keys=True))
+        try:
+            named = reconcile(key, decode_json(Path(sys.argv[2]).read_text()), sys.stdin)
+        except Incomplete as error:
+            sys.exit(f"reconcile failed: {error}")
+        except Exception as error:
+            sys.exit(f"reconcile failed: {type(error).__name__}")
+        print(json.dumps(named, indent=2, sort_keys=True))
         return
     token, guild_id = os.environ.get("AUDIT_BOT_TOKEN", ""), os.environ.get("AUDIT_GUILD_ID", "")
     mapping = os.environ.get("AUDIT_MAPPING_PATH", "")
@@ -134,6 +215,8 @@ def main():
     try:
         counts, rows = audit(guild_id, read(opener, token, f"/guilds/{guild_id}/roles"),
                              read(opener, token, f"/guilds/{guild_id}/channels"), key or None)
+    except Incomplete as error:
+        sys.exit(f"audit failed: {error}")
     except Exception as error:
         sys.exit(f"audit failed: {type(error).__name__}")
     if mapping:
