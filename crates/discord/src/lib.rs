@@ -81,8 +81,8 @@ pub mod warning_history;
 
 #[cfg(feature = "db")]
 pub use leveling_runtime::{
-    AwardRequest, CommunityFactsError, DeferredCommunityFacts, LevelingRuntime,
-    LevelingRuntimeError, OrderedLevelingPipeline, RulesAcceptedWrite,
+    AwardRequest, CommunityFactsError, DeferredCommunityFacts, LevelRolesChoice, LevelingRuntime,
+    LevelingRuntimeError, OrderedLevelingPipeline, RoleApplicationError, RulesAcceptedWrite,
 };
 
 pub use executor::{

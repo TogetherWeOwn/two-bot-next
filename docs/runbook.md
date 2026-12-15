@@ -1367,7 +1367,7 @@ redeploy.
 `two_bot_dispatch_drops_total{lane}` grew in three consecutive completed
 keepalive sample windows after a baseline. `dispatch_drops:<lane>` is a
 **ticket, not a page**, for each of the fixed `messages`, `interactions`,
-`registry`, `privileged`, `busy` and `reactions` lanes. A large single burst
+`registry`, `privileged`, `busy`, `reactions` and `level_roles` lanes. A large single burst
 stays silent. Dispatch admission refused local work; this is **not proof of
 gateway packet loss** or a sequence gap. The `reactions` counter also includes
 per-member fairness refusals while lane slots remain free, so it can point at

@@ -185,14 +185,17 @@ pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 /// hold the permission; open interactions never enter it, so a burst of them
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
 /// `REACTIONS` keeps self-role reaction bursts off the message lane, so neither
-/// burst can discard the other's automations.
-pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 1, 8, 8, 8];
+/// burst can discard the other's automations. `LEVEL_ROLES` brings members'
+/// level roles back to their saved choice, so a member-update burst never
+/// takes capacity from replies or reactions.
+pub(crate) const DISPATCH_LIMITS: [usize; 7] = [16, 16, 1, 8, 8, 8, 2];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;
 pub(crate) const LANE_PRIVILEGED: usize = 3;
 pub(crate) const LANE_BUSY: usize = 4;
 pub(crate) const LANE_REACTIONS: usize = 5;
+const LANE_LEVEL_ROLES: usize = 6;
 
 const _: () = assert!(
     PER_USER_IN_FLIGHT < DISPATCH_LIMITS[LANE_REACTIONS],
@@ -777,6 +780,7 @@ impl CommandRuntime {
         received: Instant,
         observed_at: &str,
     ) -> bool {
+        self.dispatch_level_roles(event);
         if self.dispatch_help(event, received) {
             return true;
         }
@@ -827,6 +831,39 @@ impl CommandRuntime {
             _ => {}
         }
         self.dispatch_event(event, None, Some((received, observed_at)))
+    }
+
+    /// Bring level roles back to members' saved choices: for one member when
+    /// Discord reports their roles changed (a role write can land after its
+    /// request timed out), and for every member with a choice once READY.
+    fn dispatch_level_roles(self: &Arc<Self>, event: &Event) {
+        let leveling = self.leveling.clone();
+        match event {
+            Event::MemberUpdate(update)
+                if update.guild_id.get() == self.guild_id && !update.user.bot =>
+            {
+                let member = update.user.id.get();
+                let roles: Vec<String> = update.roles.iter().map(ToString::to_string).collect();
+                self.spawn(LANE_LEVEL_ROLES, async move {
+                    if let Err(error) = leveling.reconcile_level_roles(member, Some(&roles)).await {
+                        warn!(
+                            reason = crate::privacy_command::role_application_class(&error),
+                            "level role reconcile failed"
+                        );
+                    }
+                });
+            }
+            Event::Ready(_) => {
+                self.spawn(LANE_LEVEL_ROLES, async move {
+                    match leveling.reconcile_saved_choices().await {
+                        Ok(0) => {}
+                        Ok(failed) => warn!(failed, "level role sweep left members unreconciled"),
+                        Err(_) => warn!("level role sweep could not read saved choices"),
+                    }
+                });
+            }
+            _ => {}
+        }
     }
 
     #[cfg(test)]
@@ -1906,6 +1943,7 @@ impl CommandRuntime {
                 crate::privacy_command::privacy_command(
                     &self.pool,
                     &self.executor,
+                    &self.leveling,
                     interaction,
                     voice.as_deref(),
                 )

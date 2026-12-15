@@ -242,6 +242,16 @@ pub fn expected_registry() -> Value {
                 CommandOptionType::SubCommand,
             ),
             CommandOption::new(
+                "level-roles-opt-in",
+                "Get level roles as you level up in this server.",
+                CommandOptionType::SubCommand,
+            ),
+            CommandOption::new(
+                "level-roles-opt-out",
+                "Stop getting level roles and remove the ones you have in this server.",
+                CommandOptionType::SubCommand,
+            ),
+            CommandOption::new(
                 "deletion-status",
                 "Show the status of your deletion request.",
                 CommandOptionType::SubCommand,

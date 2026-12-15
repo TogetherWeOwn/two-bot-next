@@ -779,6 +779,31 @@ pub fn plan_reward_roles(
     })
 }
 
+/// Audit reason when a member turns level roles off.
+pub const WITHDRAW_AUDIT_REASON: &str = "TWO leveling: member turned off level roles";
+
+/// Plan for a member who turned level roles off: revoke every ladder role
+/// they hold and grant nothing. Roles outside the ladder are never touched.
+pub fn plan_reward_withdrawal(
+    rewards: &[LevelRoleReward],
+    member_role_ids: &[String],
+) -> Result<RewardRolePlan, RewardPlanError> {
+    let mut revoke: Vec<String> = member_role_ids
+        .iter()
+        .filter(|id| rewards.iter().any(|reward| &reward.role_id == *id))
+        .cloned()
+        .collect();
+    revoke.sort();
+    revoke.dedup();
+    check_role_write_cap("revoke", &revoke)?;
+    Ok(RewardRolePlan {
+        grant: Vec::new(),
+        revoke_reason: (!revoke.is_empty()).then(|| WITHDRAW_AUDIT_REASON.to_owned()),
+        revoke,
+        grant_reason: WITHDRAW_AUDIT_REASON.to_owned(),
+    })
+}
+
 /// Validate a custom-command name (legacy `NAME_PATTERN = /^[a-z0-9_-]{1,32}$/`).
 #[must_use]
 pub fn valid_command_name(name: &str) -> bool {

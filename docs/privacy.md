@@ -190,6 +190,12 @@ With no row a member gets no new level role and keeps any role they already hold
 deletes the row. A release older than migration 0509 grants level roles on every level-up, so a
 release that lets members choose must ship after one that enforces the choice: an automatic rollback
 then restores an image that still honors every saved choice.
+`/privacy level-roles-opt-in` saves `opted_in` true and grants the earned rungs;
+`/privacy level-roles-opt-out` saves false and removes the ladder roles the member holds. `/privacy status`
+shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up,
+choice and member update from Discord, and once after the gateway is ready, so a role write that lands
+late, even after a timeout, is undone. Each run holds the member's level role lock
+(`lock_member_level_roles`) and reads the choice inside it; a new writer of level roles must do the same.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.

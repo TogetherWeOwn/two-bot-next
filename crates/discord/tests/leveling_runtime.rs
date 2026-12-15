@@ -7,7 +7,7 @@ mod common;
 mod deferred_capture_compat;
 use deferred_capture_compat::Healthy;
 
-use common::{MockRest, ScriptedResponse};
+use common::{MockRest, ResponseGate, ScriptedResponse};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -924,34 +924,127 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
     db.close().await;
 }
 
-/// Discord for one member: their roles, and role writes that change them.
+/// Discord for one member: their roles, a bot that may manage the ladder,
+/// and the ladder roles below it. Role writes change the member's roles.
 async fn role_discord(held: Arc<std::sync::Mutex<Vec<String>>>) -> MockRest {
-    MockRest::with_responder(move |request| {
+    role_discord_with(held, None).await
+}
+
+/// What mock Discord does to the first request matching `method` and `path`.
+#[derive(Clone)]
+enum Step {
+    /// Hold the response; a held role write lands only on [`Step::land`].
+    Hold(Arc<ResponseGate>),
+    /// Refuse it with this status, changing nothing.
+    Fail(u16),
+}
+
+#[derive(Clone)]
+struct Scripted {
+    method: &'static str,
+    path: String,
+    step: Step,
+    used: Arc<std::sync::atomic::AtomicBool>,
+    late: Arc<std::sync::Mutex<Option<(String, String)>>>,
+}
+
+impl Scripted {
+    fn new(method: &'static str, path: String, step: Step) -> Self {
+        Self {
+            method,
+            path,
+            step,
+            used: Arc::default(),
+            late: Arc::default(),
+        }
+    }
+    fn gate(&self) -> Arc<ResponseGate> {
+        match &self.step {
+            Step::Hold(gate) => Arc::clone(gate),
+            Step::Fail(_) => panic!("only a held step has a gate"),
+        }
+    }
+    /// Apply the held write to the member's roles, then release its response.
+    fn land(&self, held: &std::sync::Mutex<Vec<String>>) {
+        if let Some((method, role)) = self.late.lock().unwrap().take() {
+            write_role(&mut held.lock().unwrap(), &method, role);
+        }
+        self.gate().release();
+    }
+}
+
+fn write_role(held: &mut Vec<String>, method: &str, role: String) {
+    held.retain(|id| *id != role);
+    if method == "PUT" {
+        held.push(role);
+    }
+}
+
+async fn role_discord_with(
+    held: Arc<std::sync::Mutex<Vec<String>>>,
+    scripted: Option<Scripted>,
+) -> MockRest {
+    const BOT: &str = "999";
+    const BOT_ROLE: &str = "900";
+    MockRest::with_gated_responder(move |request| {
         let path = request
             .path
             .strip_prefix("/api/v10")
             .unwrap_or(&request.path);
         let member_path = format!("/guilds/{GUILD}/members/{MEMBER}");
+        let step = scripted
+            .as_ref()
+            .filter(|s| s.method == request.method && s.path == path)
+            .filter(|s| !s.used.swap(true, std::sync::atomic::Ordering::SeqCst));
+        if let Some(Scripted {
+            step: Step::Fail(status),
+            ..
+        }) = step
+        {
+            return (ScriptedResponse::status(*status), None);
+        }
+        let gate = step.map(Scripted::gate);
         let mut held = held.lock().unwrap();
-        match (request.method.as_str(), path) {
+        let response = match (request.method.as_str(), path) {
             ("GET", path) if path == member_path => {
                 ScriptedResponse::json(200, json!({"user":user(MEMBER),"roles":*held}))
             }
+            ("GET", "/users/@me") => ScriptedResponse::json(200, json!({"id":BOT})),
+            ("GET", path) if path == format!("/guilds/{GUILD}/members/{BOT}") => {
+                ScriptedResponse::json(200, json!({"user":{"id":BOT},"roles":[BOT_ROLE]}))
+            }
+            ("GET", path) if path == format!("/guilds/{GUILD}/roles") => ScriptedResponse::json(
+                200,
+                json!([
+                    {"id":GUILD.to_string(),"managed":false,"position":0,"permissions":"0"},
+                    {"id":BOT_ROLE,"managed":false,"position":10,"permissions":"268435456"},
+                    {"id":ROLE,"managed":false,"position":1,"permissions":"0"},
+                    {"id":ROLE_TWO,"managed":false,"position":2,"permissions":"0"},
+                    {"id":UNRELATED,"managed":false,"position":3,"permissions":"0"},
+                ]),
+            ),
             (method @ ("PUT" | "DELETE"), path)
                 if path.starts_with(&format!("{member_path}/roles/")) =>
             {
                 let role = path.rsplit('/').next().unwrap_or_default().to_owned();
-                held.retain(|id| *id != role);
-                if method == "PUT" {
-                    held.push(role);
+                match &step {
+                    Some(held_write) => {
+                        *held_write.late.lock().unwrap() = Some((method.to_owned(), role))
+                    }
+                    None => write_role(&mut held, method, role),
                 }
                 ScriptedResponse::status(204)
             }
             _ => ScriptedResponse::status(500),
-        }
+        };
+        (response, gate)
     })
     .await
 }
+
+const ROLE_TWO: &str = "200000000000000002";
+/// A role that is not on the ladder: nothing here may touch it.
+const UNRELATED: &str = "200000000000000009";
 
 fn muted_voice(channel: Option<u64>) -> Event {
     let mut event = voice(channel);
@@ -982,6 +1075,397 @@ async fn quiet_voice_day(pipeline: &OrderedLevelingPipeline<MemStore>, day: i64)
         .unwrap()
         .first()
         .is_some_and(|award| award.leveled_up)
+}
+
+/// Level reward roles are the member's choice. Quiet voice alone never
+/// assigns one; opting in grants what the level earned; withdrawing removes
+/// them; after leaving and rejoining, quiet voice still assigns nothing
+/// until the member opts in again. Session mode only saves the choice.
+#[tokio::test(flavor = "current_thread")]
+async fn level_roles_are_opt_in_and_withdrawal_removes_them() {
+    if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP level role opt-in: TWO_TEST_DATABASE_URL is not set");
+        return;
+    }
+    let role_writes = |mock: &MockRest| {
+        mock.requests()
+            .into_iter()
+            .filter(|request| request.path.contains("/roles/") && request.method != "GET")
+            .map(|request| {
+                format!(
+                    "{} {}",
+                    request.method,
+                    request.path.rsplit('/').next().unwrap_or_default()
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    for mode in [
+        OnboardingMode::Legacy,
+        OnboardingMode::Anchor,
+        OnboardingMode::Session,
+    ] {
+        let writes = mode != OnboardingMode::Session;
+        let db = TestDb::new().await;
+        db.seed(0).await;
+        store::replace_role_rewards(
+            &db.pool,
+            &GUILD.to_string(),
+            &[
+                LevelRoleReward {
+                    level: 1,
+                    role_id: ROLE.into(),
+                },
+                LevelRoleReward {
+                    level: 2,
+                    role_id: ROLE_TWO.into(),
+                },
+            ],
+        )
+        .await
+        .unwrap();
+        let held = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let mock = role_discord(Arc::clone(&held)).await;
+        let leveling = runtime(db.pool.clone(), &mock, mode);
+        let pipeline = OrderedLevelingPipeline::new(MemStore::new(), Some(leveling.clone()));
+        let roles = || held.lock().unwrap().clone();
+        let opted_in = || async { chosen(&db.pool).await == Some(true) };
+
+        assert!(
+            quiet_voice_day(&pipeline, 0).await,
+            "{mode:?}: 20 muted minutes reach level 1"
+        );
+        assert!(!opted_in().await, "{mode:?}: default off");
+        assert_eq!(
+            role_writes(&mock),
+            Vec::<String>::new(),
+            "{mode:?}: quiet voice assigns no role"
+        );
+        eprintln!(
+            "level roles | {mode:?} | muted voice 20 min, no opt-in | level 1, role writes 0"
+        );
+
+        let choice = leveling.set_level_roles_choice(MEMBER, true).await.unwrap();
+        assert!(opted_in().await);
+        let granted = if writes {
+            vec![ROLE.to_owned()]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            (choice.roles_written, choice.changed_roles.clone()),
+            (writes, granted.clone())
+        );
+        assert_eq!(
+            roles(),
+            granted,
+            "{mode:?}: opting in grants the earned rung"
+        );
+        let again = leveling.set_level_roles_choice(MEMBER, true).await.unwrap();
+        assert!(
+            again.changed_roles.is_empty(),
+            "{mode:?}: opting in twice changes nothing"
+        );
+        eprintln!(
+            "level roles | {mode:?} | opt in at level 1 | granted {:?}",
+            choice.changed_roles
+        );
+
+        let withdrawn = leveling
+            .set_level_roles_choice(MEMBER, false)
+            .await
+            .unwrap();
+        assert!(!opted_in().await);
+        assert_eq!(
+            withdrawn.changed_roles, granted,
+            "{mode:?}: withdrawal removes it"
+        );
+        assert!(
+            roles().is_empty(),
+            "{mode:?}: no level role after withdrawal"
+        );
+        eprintln!(
+            "level roles | {mode:?} | withdraw | removed {:?}",
+            withdrawn.changed_roles
+        );
+
+        held.lock().unwrap().clear();
+        let before = role_writes(&mock).len();
+        assert!(!quiet_voice_day(&pipeline, 1).await);
+        assert!(
+            quiet_voice_day(&pipeline, 2).await,
+            "{mode:?}: rejoined member reaches level 2"
+        );
+        assert_eq!(
+            role_writes(&mock).len(),
+            before,
+            "{mode:?}: rejoin plus quiet voice assigns nothing"
+        );
+        eprintln!("level roles | {mode:?} | leave, rejoin, muted voice to level 2 | role writes 0");
+
+        let back = leveling.set_level_roles_choice(MEMBER, true).await.unwrap();
+        let both = if writes {
+            vec![ROLE.to_owned(), ROLE_TWO.to_owned()]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            back.changed_roles, both,
+            "{mode:?}: opting in again grants both rungs"
+        );
+        eprintln!(
+            "level roles | {mode:?} | opt in again at level 2 | granted {:?}",
+            back.changed_roles
+        );
+        if !writes {
+            assert!(
+                mock.requests().is_empty(),
+                "session mode writes and reads no roles"
+            );
+        }
+        mock.shutdown().await;
+        db.close().await;
+    }
+}
+
+/// The member's saved level role choice.
+async fn chosen(pool: &PgPool) -> Option<bool> {
+    store::level_role_choice(pool, &GUILD.to_string(), &MEMBER.to_string())
+        .await
+        .unwrap()
+}
+
+/// Wait until a session in this test database waits on an advisory lock.
+async fn waiting_on_lock(pool: &PgPool) {
+    loop {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_locks l JOIN pg_database d ON d.oid = l.database
+              WHERE l.locktype = 'advisory' AND NOT l.granted AND d.datname = current_database()",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        if waiting > 0 {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+}
+
+/// Run `competitor` while `held`'s request waits in mock Discord. The held
+/// request lands once the competitor has finished, or once it waits on the
+/// member's level role lock (it cannot finish until the held side does).
+async fn overlap<T>(
+    pool: &PgPool,
+    roles: &std::sync::Mutex<Vec<String>>,
+    held: &Scripted,
+    competitor: impl std::future::Future<Output = T>,
+) -> T {
+    held.gate().wait_for_request().await;
+    let mut competitor = std::pin::pin!(competitor);
+    let finished = tokio::select! {
+        out = &mut competitor => Some(out),
+        () = waiting_on_lock(pool) => None,
+    };
+    held.land(roles);
+    match finished {
+        Some(out) => out,
+        None => competitor.await,
+    }
+}
+
+/// A member's level role choice wins over every overlapping role write.
+/// Each case holds one Discord request of the first writer and runs the
+/// second writer on a separate runtime with its own pool and HTTP client.
+/// At the end the member holds a ladder role exactly when they chose level
+/// roles, the unrelated role is untouched, and both writers reported success.
+/// Then a refused role write reports failure, keeps the choice, and a retry
+/// finishes it.
+#[tokio::test(flavor = "current_thread")]
+async fn level_role_choice_wins_over_overlapping_role_writes() {
+    if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP level role overlap: TWO_TEST_DATABASE_URL is not set");
+        return;
+    }
+    #[derive(Clone, Copy, Debug)]
+    enum First {
+        LevelUp,
+        OptIn,
+        OptOut,
+    }
+    let member_path = format!("/guilds/{GUILD}/members/{MEMBER}");
+    let role_path = format!("{member_path}/roles/{ROLE}");
+    // (case, first writer, its held request, the second writer's choice)
+    let cases = [
+        (
+            "level-up read the opt-in; opt-out lands before its grant",
+            First::LevelUp,
+            "GET",
+            member_path.clone(),
+            false,
+        ),
+        (
+            "level-up grant still in flight when opt-out runs",
+            First::LevelUp,
+            "PUT",
+            role_path.clone(),
+            false,
+        ),
+        (
+            "opt-in grant in flight when opt-out runs",
+            First::OptIn,
+            "PUT",
+            role_path.clone(),
+            false,
+        ),
+        (
+            "opt-out removal in flight when opt-in runs",
+            First::OptOut,
+            "DELETE",
+            role_path.clone(),
+            true,
+        ),
+    ];
+    let mut failures = Vec::new();
+    for (case, first, method, path, second_opts_in) in cases {
+        let db = TestDb::new().await;
+        db.seed(if matches!(first, First::LevelUp) {
+            0
+        } else {
+            100
+        })
+        .await;
+        let start = match first {
+            First::LevelUp => {
+                db.opt_in().await;
+                vec![UNRELATED.to_owned()]
+            }
+            First::OptIn => vec![UNRELATED.to_owned()],
+            First::OptOut => {
+                db.opt_in().await;
+                vec![UNRELATED.to_owned(), ROLE.to_owned()]
+            }
+        };
+        let roles = Arc::new(std::sync::Mutex::new(start));
+        let held = Scripted::new(method, path, Step::Hold(Arc::default()));
+        let mock = role_discord_with(Arc::clone(&roles), Some(held.clone())).await;
+        let worker_a = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy);
+        let pool_b = PgPool::connect_with((*db.pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let worker_b = runtime(pool_b.clone(), &mock, OnboardingMode::Legacy);
+        let pipeline = OrderedLevelingPipeline::new(MemStore::new(), Some(worker_a.clone()));
+
+        let first_writer = async {
+            match first {
+                First::LevelUp => {
+                    assert!(quiet_voice_day(&pipeline, 0).await, "{case}: level 1");
+                    Ok(Vec::new())
+                }
+                First::OptIn => worker_a
+                    .set_level_roles_choice(MEMBER, true)
+                    .await
+                    .map(|c| c.changed_roles),
+                First::OptOut => worker_a
+                    .set_level_roles_choice(MEMBER, false)
+                    .await
+                    .map(|c| c.changed_roles),
+            }
+        };
+        let second_writer = worker_b.set_level_roles_choice(MEMBER, second_opts_in);
+        let (first_out, second_out) =
+            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+                tokio::join!(
+                    first_writer,
+                    overlap(&db.pool, &roles, &held, second_writer)
+                )
+            })
+            .await
+            .expect("overlap finishes");
+
+        let chosen = chosen(&db.pool).await == Some(true);
+        let mut end = roles.lock().unwrap().clone();
+        end.sort();
+        let expected = if chosen {
+            vec![ROLE.to_owned(), UNRELATED.to_owned()]
+        } else {
+            vec![UNRELATED.to_owned()]
+        };
+        eprintln!(
+            "level role overlap | {case} | first {first_out:?} | second {:?} | choice {} | roles {end:?}",
+            second_out.as_ref().map(|c| c.changed_roles.clone()),
+            if chosen { "on" } else { "off" }
+        );
+        let checks = [
+            (first_out.is_ok(), "first writer succeeded"),
+            (second_out.is_ok(), "second writer succeeded"),
+            (chosen == second_opts_in, "the later choice stands"),
+            (end == expected, "roles match the member's choice"),
+            (
+                mock.requests()
+                    .iter()
+                    .all(|r| r.method == "GET" || !r.path.ends_with(UNRELATED)),
+                "the unrelated role is never written",
+            ),
+        ];
+        failures.extend(
+            checks
+                .into_iter()
+                .filter(|(ok, _)| !ok)
+                .map(|(_, check)| format!("{case}: {check}")),
+        );
+        pool_b.close().await;
+        mock.shutdown().await;
+        db.close().await;
+    }
+    assert!(failures.is_empty(), "{failures:#?}");
+
+    // A refused role write is reported, keeps the choice, and a retry finishes it.
+    for opts_in in [false, true] {
+        let db = TestDb::new().await;
+        db.seed(100).await;
+        let start = if opts_in {
+            vec![UNRELATED.to_owned()]
+        } else {
+            db.opt_in().await;
+            vec![UNRELATED.to_owned(), ROLE.to_owned()]
+        };
+        let roles = Arc::new(std::sync::Mutex::new(start.clone()));
+        let method = if opts_in { "PUT" } else { "DELETE" };
+        let refused = Scripted::new(
+            method,
+            format!("/guilds/{GUILD}/members/{MEMBER}/roles/{ROLE}"),
+            Step::Fail(403),
+        );
+        let mock = role_discord_with(Arc::clone(&roles), Some(refused)).await;
+        let leveling = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy);
+        let error = leveling
+            .set_level_roles_choice(MEMBER, opts_in)
+            .await
+            .expect_err("a refused role write is not success");
+        let chosen = chosen(&db.pool).await == Some(true);
+        assert_eq!(chosen, opts_in, "the choice is kept when Discord refuses");
+        assert_eq!(*roles.lock().unwrap(), start, "a refusal changes no role");
+        let retry = leveling
+            .set_level_roles_choice(MEMBER, opts_in)
+            .await
+            .expect("the retry finishes it");
+        assert_eq!(retry.changed_roles, vec![ROLE.to_owned()]);
+        let mut end = roles.lock().unwrap().clone();
+        end.sort();
+        let expected = if opts_in {
+            vec![ROLE.to_owned(), UNRELATED.to_owned()]
+        } else {
+            vec![UNRELATED.to_owned()]
+        };
+        assert_eq!(end, expected);
+        eprintln!(
+            "level role overlap | {method} refused, then retried | first {error} | retry {:?} | roles {end:?}",
+            retry.changed_roles
+        );
+        mock.shutdown().await;
+        db.close().await;
+    }
 }
 
 /// Level reward roles are the member's choice. Twenty muted voice minutes
@@ -1034,12 +1518,227 @@ async fn level_roles_go_only_to_members_who_chose_them() {
             assert_eq!(roles, expected, "{mode:?} {choice:?}");
             if !granted {
                 assert!(
-                    mock.requests().is_empty(),
-                    "{mode:?} {choice:?}: no Discord request"
+                    mock.requests().iter().all(|r| r.method == "GET"),
+                    "{mode:?} {choice:?}: no role write"
                 );
             }
             mock.shutdown().await;
             db.close().await;
         }
+    }
+}
+
+/// A runtime whose Discord requests give up after `timeout`.
+fn runtime_with_timeout(
+    pool: PgPool,
+    mock: &MockRest,
+    timeout: std::time::Duration,
+) -> LevelingRuntime {
+    LevelingRuntime::new(
+        pool,
+        Arc::new(
+            ActionExecutor::with_proxy_and_moderation_timeout(
+                "mock-only-token".into(),
+                Some(mock.origin()),
+                timeout,
+            )
+            .unwrap(),
+        ),
+        GUILD,
+        OnboardingGates {
+            mode: OnboardingMode::Legacy,
+            dry_run: false,
+        },
+    )
+}
+
+/// A role write whose request timed out can still land in Discord, after the
+/// member has changed their mind. The command that timed out reports failure;
+/// the later choice is acknowledged; when Discord reports the late write in a
+/// member update, the member's roles return to that later choice. The same
+/// holds in reverse, and after a restart the ready sweep finishes the job.
+#[tokio::test(flavor = "current_thread")]
+async fn level_role_choice_survives_late_discord_writes_and_restart() {
+    if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP level role late writes: TWO_TEST_DATABASE_URL is not set");
+        return;
+    }
+    let role_path = format!("/guilds/{GUILD}/members/{MEMBER}/roles/{ROLE}");
+    // (case, write that times out and lands late, first choice, later choice)
+    let cases = [
+        (
+            "grant lands after its timeout and a withdrawal",
+            "PUT",
+            true,
+            false,
+        ),
+        (
+            "removal lands after its timeout and an opt-in",
+            "DELETE",
+            false,
+            true,
+        ),
+    ];
+    for (case, method, first, later) in cases {
+        let db = TestDb::new().await;
+        db.seed(100).await;
+        let start = if first {
+            vec![UNRELATED.to_owned()]
+        } else {
+            db.opt_in().await;
+            vec![UNRELATED.to_owned(), ROLE.to_owned()]
+        };
+        let roles = Arc::new(std::sync::Mutex::new(start.clone()));
+        let late = Scripted::new(method, role_path.clone(), Step::Hold(Arc::default()));
+        let mock = role_discord_with(Arc::clone(&roles), Some(late.clone())).await;
+        let leveling = runtime_with_timeout(
+            db.pool.clone(),
+            &mock,
+            std::time::Duration::from_millis(300),
+        );
+
+        let timed_out = leveling.set_level_roles_choice(MEMBER, first).await;
+        late.gate().wait_for_request().await;
+        let acknowledged = leveling.set_level_roles_choice(MEMBER, later).await;
+        late.land(&roles);
+        let after_late_write = roles.lock().unwrap().clone();
+        let reported = leveling
+            .reconcile_level_roles(MEMBER, Some(&after_late_write))
+            .await;
+        let mut end = roles.lock().unwrap().clone();
+        end.sort();
+        let expected = if later {
+            vec![ROLE.to_owned(), UNRELATED.to_owned()]
+        } else {
+            vec![UNRELATED.to_owned()]
+        };
+        eprintln!(
+            "level role late write | {case} | timed out {:?} | acknowledged {:?} | after late write {after_late_write:?} | member update {:?} | roles {end:?}",
+            timed_out.as_ref().map(|c| c.changed_roles.clone()).map_err(|e| e.to_string()),
+            acknowledged.as_ref().map(|c| c.changed_roles.clone()),
+            reported.as_ref().map(|c| c.changed_roles.clone()),
+        );
+        assert!(
+            timed_out.is_err(),
+            "{case}: a timed-out write is not success"
+        );
+        let acknowledged = acknowledged.expect("the later choice is acknowledged");
+        assert_eq!(acknowledged.in_effect, Some(later), "{case}");
+        assert!(
+            acknowledged.changed_roles.is_empty(),
+            "{case}: nothing to change yet"
+        );
+        assert_ne!(
+            after_late_write.contains(&ROLE.to_owned()),
+            later,
+            "{case}: the late write undid the acknowledged choice"
+        );
+        assert_eq!(
+            reported.expect("member update reconciles").changed_roles,
+            vec![ROLE.to_owned()],
+            "{case}"
+        );
+        assert_eq!(chosen(&db.pool).await, Some(later), "{case}");
+        assert_eq!(end, expected, "{case}: roles follow the later choice");
+        mock.shutdown().await;
+        db.close().await;
+    }
+
+    // After a restart nothing replays the member update: the ready sweep
+    // reconciles every saved choice and leaves members who never chose alone.
+    for (choice, start, expected) in [
+        (Some(false), vec![ROLE, UNRELATED], vec![UNRELATED]),
+        (Some(true), vec![UNRELATED], vec![ROLE, UNRELATED]),
+        (None, vec![ROLE, UNRELATED], vec![ROLE, UNRELATED]),
+    ] {
+        let db = TestDb::new().await;
+        db.seed(100).await;
+        if let Some(opted_in) = choice {
+            store::set_level_role_choice(
+                &db.pool,
+                &GUILD.to_string(),
+                &MEMBER.to_string(),
+                opted_in,
+            )
+            .await
+            .unwrap();
+        }
+        let roles = Arc::new(std::sync::Mutex::new(
+            start.iter().map(|r| r.to_string()).collect::<Vec<_>>(),
+        ));
+        let mock = role_discord(Arc::clone(&roles)).await;
+        let restarted = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy);
+        let failed = restarted.reconcile_saved_choices().await.unwrap();
+        let mut end = roles.lock().unwrap().clone();
+        end.sort();
+        eprintln!(
+            "level role late write | restart sweep, choice {choice:?} | roles {start:?} -> {end:?} | failed {failed}"
+        );
+        assert_eq!(failed, 0);
+        assert_eq!(end, expected, "restart sweep with choice {choice:?}");
+        if choice.is_none() {
+            assert!(
+                mock.requests().is_empty(),
+                "a member who never chose is not read"
+            );
+        }
+        mock.shutdown().await;
+        db.close().await;
+    }
+}
+
+/// Level role writers never need a second pool connection while holding
+/// one, so a small pool under concurrent choices and level-ups cannot
+/// starve itself; every call finishes and the roles match the final choice.
+#[tokio::test(flavor = "current_thread")]
+async fn level_role_writes_finish_on_a_small_pool_under_contention() {
+    if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP level role pool: TWO_TEST_DATABASE_URL is not set");
+        return;
+    }
+    for max in [1_u32, 2] {
+        let db = TestDb::new().await;
+        db.seed(0).await;
+        db.opt_in().await;
+        let small = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(max)
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect_with((*db.pool.connect_options()).clone())
+            .await
+            .unwrap();
+        let roles = Arc::new(std::sync::Mutex::new(vec![UNRELATED.to_owned()]));
+        let mock = role_discord(Arc::clone(&roles)).await;
+        let leveling = runtime(small.clone(), &mock, OnboardingMode::Legacy);
+        let pipeline = OrderedLevelingPipeline::new(MemStore::new(), Some(leveling.clone()));
+        let choices = (0..8).map(|i| leveling.set_level_roles_choice(MEMBER, i % 2 == 1));
+        let (results, leveled) = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            tokio::join!(
+                futures_util::future::join_all(choices),
+                quiet_voice_day(&pipeline, 0)
+            )
+        })
+        .await
+        .expect("no writer waits forever");
+        let failed: Vec<String> = results
+            .iter()
+            .filter_map(|r| r.as_ref().err().map(ToString::to_string))
+            .collect();
+        let chosen = chosen(&db.pool).await;
+        let mut end = roles.lock().unwrap().clone();
+        end.sort();
+        eprintln!(
+            "level role pool | max_connections {max} | 8 choices + level-up | failed {} {failed:?} | leveled {leveled} | choice {chosen:?} | roles {end:?}",
+            failed.len()
+        );
+        assert!(failed.is_empty(), "max {max}: {failed:?}");
+        let expected = if chosen == Some(true) {
+            vec![ROLE.to_owned(), UNRELATED.to_owned()]
+        } else {
+            vec![UNRELATED.to_owned()]
+        };
+        assert_eq!(end, expected, "max {max}: roles match the final choice");
+        small.close().await;
+        mock.shutdown().await;
+        db.close().await;
     }
 }

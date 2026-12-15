@@ -1166,6 +1166,50 @@ pub async fn set_level_role_choice(
     Ok(result.rows_affected() == 1)
 }
 
+/// The member's current level from their stored XP (0 with no row).
+pub async fn member_level(
+    db: impl sqlx::PgExecutor<'_>,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<u64, sqlx::Error> {
+    let xp: Option<i64> =
+        sqlx::query_scalar("SELECT xp FROM member_levels WHERE guild_id = $1 AND member_id = $2")
+            .bind(guild_id)
+            .bind(member_id)
+            .fetch_optional(db)
+            .await?;
+    Ok(level_for_xp(xp.unwrap_or(0).max(0) as u64))
+}
+
+/// Members of the guild with a saved level role choice.
+pub async fn level_role_choosers(
+    pool: &PgPool,
+    guild_id: &str,
+) -> Result<Vec<String>, LevelingStoreError> {
+    Ok(sqlx::query_scalar(
+        "SELECT member_id FROM member_level_role_choices WHERE guild_id = $1 ORDER BY member_id",
+    )
+    .bind(guild_id)
+    .fetch_all(pool)
+    .await?)
+}
+
+/// Serialize one member's level role writes across processes. The writer
+/// holds the returned transaction until its Discord writes finish and reads
+/// the member's choice through it, so no two writers act on one member at once.
+pub async fn lock_member_level_roles(
+    pool: &PgPool,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut lock = pool.begin().await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("{guild_id}:{member_id}:level_roles"))
+        .execute(&mut *lock)
+        .await?;
+    Ok(lock)
+}
+
 /// Stored reward ladder, ascending by level (legacy `roleRewards`).
 pub async fn role_rewards(
     pool: &PgPool,

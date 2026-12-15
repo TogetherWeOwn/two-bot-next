@@ -2042,6 +2042,36 @@ impl ActionExecutor {
         plan: &two_bot_core::leveling::RewardRolePlan,
         revoke_fence: Option<StagingRevokeFence>,
     ) -> Result<RewardRoleReport, DiscordError> {
+        let revoke_allowed = revoke_fence.is_some_and(|fence| fence.allows(guild_id));
+        self.apply_reward_plan(guild_id, member_id, plan, revoke_allowed)
+            .await
+    }
+
+    /// Remove the ladder roles a member holds because they turned level roles
+    /// off. Their own request is the authority, so this runs in any guild; it
+    /// never grants, and it keeps the Manage Roles and hierarchy preflight.
+    pub async fn execute_reward_withdrawal(
+        &self,
+        guild_id: u64,
+        member_id: u64,
+        plan: &two_bot_core::leveling::RewardRolePlan,
+    ) -> Result<RewardRoleReport, DiscordError> {
+        if !plan.grant.is_empty() {
+            return Err(DiscordError::Rejected(
+                "a level role withdrawal never grants".into(),
+            ));
+        }
+        self.apply_reward_plan(guild_id, member_id, plan, true)
+            .await
+    }
+
+    async fn apply_reward_plan(
+        &self,
+        guild_id: u64,
+        member_id: u64,
+        plan: &two_bot_core::leveling::RewardRolePlan,
+        revoke_allowed: bool,
+    ) -> Result<RewardRoleReport, DiscordError> {
         let guild = snowflake(&guild_id.to_string())?;
         let member = snowflake(&member_id.to_string())?;
         let grants: Vec<Id<RoleMarker>> = plan
@@ -2058,7 +2088,7 @@ impl ActionExecutor {
         let revoke_reason = if revokes.is_empty() {
             None
         } else {
-            if !revoke_fence.is_some_and(|fence| fence.allows(guild_id)) {
+            if !revoke_allowed {
                 return Err(DiscordError::Rejected(
                     "level role revocation is staging-only".into(),
                 ));

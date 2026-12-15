@@ -25,6 +25,7 @@ use twilight_model::application::interaction::{
     application_command::{CommandDataOption, CommandOptionValue},
     Interaction,
 };
+use two_bot_core::leveling_store::level_role_choice;
 use two_bot_core::voice_seeding_store::{leaderboard_opted_out, set_leaderboard_opt_out};
 use two_bot_cutover::{
     db::CutoverDb,
@@ -32,7 +33,7 @@ use two_bot_cutover::{
         analytics_settings, is_opted_out, opt_back_in, opt_out_member_with_cooldown, OptOutOutcome,
     },
 };
-use two_bot_discord::ActionExecutor;
+use two_bot_discord::{ActionExecutor, LevelRolesChoice, LevelingRuntime, RoleApplicationError};
 
 use crate::command_runtime::actor_id;
 use crate::db_log::{db_class, discord_class};
@@ -49,7 +50,7 @@ const GUILD_ONLY_REPLY: &str = "This command only works in a server.";
 
 const UNKNOWN_MEMBER_REPLY: &str = "Could not identify you for this server; try again.";
 
-const USAGE_REPLY: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy leaderboard-opt-out`, `/privacy leaderboard-opt-in`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
+const USAGE_REPLY: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy leaderboard-opt-out`, `/privacy leaderboard-opt-in`, `/privacy level-roles-opt-in`, `/privacy level-roles-opt-out`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
 
 /// Purge cooldown for member self-serve: a pair with a purge receipt younger
 /// than this window gets the cooldown reply instead of a fresh locking
@@ -100,6 +101,8 @@ pub(crate) enum PrivacyAction {
     OptIn,
     LeaderboardOptOut,
     LeaderboardOptIn,
+    LevelRolesOptIn,
+    LevelRolesOptOut,
     Status,
     DeletionRequest,
     DeletionStatus,
@@ -160,6 +163,8 @@ pub(crate) fn privacy_action(interaction: &Interaction) -> PrivacyAction {
         "opt-in" if children.is_empty() => PrivacyAction::OptIn,
         "leaderboard-opt-out" if children.is_empty() => PrivacyAction::LeaderboardOptOut,
         "leaderboard-opt-in" if children.is_empty() => PrivacyAction::LeaderboardOptIn,
+        "level-roles-opt-in" if children.is_empty() => PrivacyAction::LevelRolesOptIn,
+        "level-roles-opt-out" if children.is_empty() => PrivacyAction::LevelRolesOptOut,
         "status" if children.is_empty() => PrivacyAction::Status,
         "delete" if children.is_empty() => PrivacyAction::DeletionRequest,
         "deletion-status" if nested_request_id(children).is_some() => PrivacyAction::DeletionStatus,
@@ -207,6 +212,29 @@ async fn finish(executor: &ActionExecutor, interaction: &Interaction, content: i
     }
 }
 
+fn level_roles_reply(opted_in: bool, choice: &LevelRolesChoice) -> &'static str {
+    if choice.in_effect != Some(opted_in) {
+        return "Your level role choice changed again before this finished. Use `/privacy status` to see it.";
+    }
+    match (opted_in, choice.roles_written, choice.changed_roles.is_empty()) {
+        (true, false, _) => "Level roles are on for you in this server. This server is not giving out level roles right now.",
+        (true, true, true) => "Level roles are on for you in this server. You will get a level role when you reach a level that has one.",
+        (true, true, false) => "Level roles are on for you in this server. You now have the level roles your level has earned.",
+        (false, false, _) => "Level roles are off for you in this server. Roles you already have were not changed.",
+        (false, true, true) => "Level roles are off for you in this server. You had no level roles to remove.",
+        (false, true, false) => "Level roles are off for you in this server. Your level roles were removed.",
+    }
+}
+
+pub(crate) fn role_application_class(error: &RoleApplicationError) -> &'static str {
+    match error {
+        RoleApplicationError::Store(_) => "store",
+        RoleApplicationError::Discord(_) => "discord",
+        RoleApplicationError::Plan(_) => "plan",
+        RoleApplicationError::Refused { .. } => "refused",
+    }
+}
+
 fn on_off(enabled: bool) -> &'static str {
     if enabled {
         "on"
@@ -221,6 +249,7 @@ fn on_off(enabled: bool) -> &'static str {
 pub(crate) async fn privacy_command(
     pool: &Pool<Postgres>,
     executor: &ActionExecutor,
+    leveling: &LevelingRuntime,
     interaction: &Interaction,
     dismiss: Option<&crate::command_runtime::DismissMemberBeacon>,
 ) {
@@ -247,6 +276,21 @@ pub(crate) async fn privacy_command(
                     two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "leaderboard privacy update failed");
                     STORE_FAILURE_REPLY
+                }
+            };
+            finish(executor, interaction, reply).await;
+        }
+        action @ (PrivacyAction::LevelRolesOptIn | PrivacyAction::LevelRolesOptOut) => {
+            let opted_in = action == PrivacyAction::LevelRolesOptIn;
+            let reply = match leveling.set_level_roles_choice(member_id, opted_in).await {
+                Ok(choice) => level_roles_reply(opted_in, &choice),
+                Err(err) => {
+                    two_bot_core::interaction_scope::record_failure("privacy_store");
+                    tracing::warn!(
+                        reason = role_application_class(&err),
+                        "level role choice failed"
+                    );
+                    "Your level role choice may not be fully applied; run the command again."
                 }
             };
             finish(executor, interaction, reply).await;
@@ -300,13 +344,19 @@ pub(crate) async fn privacy_command(
             }
         },
         PrivacyAction::Status => {
-            let (suppressed, switches, leaderboard_hidden) = tokio::join!(
+            let (suppressed, switches, leaderboard_hidden, level_roles) = tokio::join!(
                 is_opted_out(&db, &guild_id, &member),
                 analytics_settings(&db, &guild_id),
                 leaderboard_opted_out(pool, guild, member_id),
+                level_role_choice(pool, &guild_id, &member),
             );
-            match (suppressed, switches, leaderboard_hidden) {
-                (Ok(suppressed), Ok((presence, activity, voice)), Ok(leaderboard_hidden)) => {
+            match (suppressed, switches, leaderboard_hidden, level_roles) {
+                (
+                    Ok(suppressed),
+                    Ok((presence, activity, voice)),
+                    Ok(leaderboard_hidden),
+                    Ok(level_roles),
+                ) => {
                     let leaderboard = if leaderboard_hidden {
                         "hidden"
                     } else {
@@ -324,16 +374,21 @@ pub(crate) async fn privacy_command(
                             "Analytics for you in this server: {}. \
                              Server switches: presence {}, activity {}, voice {}. \
                              {ANALYTICS_SCOPE_NOTICE}\n\
-                             Your saved leaderboard setting is {leaderboard} for this server. {sparks}",
+                             Your saved leaderboard setting is {leaderboard} for this server. {sparks}\n\
+                             Level roles are {} for you in this server.",
                             if suppressed { "opted out" } else { "on" },
                             on_off(presence),
                             on_off(activity),
                             on_off(voice),
+                            on_off(level_roles == Some(true)),
                         ),
                     )
                     .await;
                 }
-                (Err(err), _, _) | (_, Err(err), _) | (_, _, Err(err)) => {
+                (Err(err), _, _, _)
+                | (_, Err(err), _, _)
+                | (_, _, Err(err), _)
+                | (_, _, _, Err(err)) => {
                     two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "privacy status failed");
                     finish(executor, interaction, STORE_FAILURE_REPLY).await;
@@ -508,6 +563,15 @@ mod tests {
         });
         let executor = ActionExecutor::with_proxy("mock-only-token".into(), Some(origin))
             .expect("mock executor");
+        let leveling = LevelingRuntime::new(
+            db.pool().clone(),
+            Arc::new(executor.clone()),
+            GUILD,
+            two_bot_core::OnboardingGates {
+                mode: two_bot_core::OnboardingMode::Legacy,
+                dry_run: false,
+            },
+        );
         let interaction = |tap: u64, action: &str| {
             let mut invocation = crate::command_runtime_tests::slash(
                 "privacy",
@@ -530,11 +594,12 @@ mod tests {
         for tap in 0..8 {
             let db = db.clone();
             let executor = executor.clone();
+            let leveling = leveling.clone();
             let barrier = Arc::clone(&barrier);
             let invocation = interaction(tap, "opt-out");
             taps.push(tokio::spawn(async move {
                 barrier.wait().await;
-                privacy_command(db.pool(), &executor, &invocation, None).await;
+                privacy_command(db.pool(), &executor, &leveling, &invocation, None).await;
             }));
         }
         for tap in taps {
@@ -567,8 +632,22 @@ mod tests {
             .await
             .expect("suppressed"));
 
-        privacy_command(db.pool(), &executor, &interaction(8, "opt-in"), None).await;
-        privacy_command(db.pool(), &executor, &interaction(9, "opt-out"), None).await;
+        privacy_command(
+            db.pool(),
+            &executor,
+            &leveling,
+            &interaction(8, "opt-in"),
+            None,
+        )
+        .await;
+        privacy_command(
+            db.pool(),
+            &executor,
+            &leveling,
+            &interaction(9, "opt-out"),
+            None,
+        )
+        .await;
         assert!(!is_opted_out(&db, &guild, &member)
             .await
             .expect("re-enabled"));
@@ -613,8 +692,22 @@ mod tests {
                     "allowed",
                 ),
             ] {
-                privacy_command(db.pool(), &executor, &interaction(tap, action), None).await;
-                privacy_command(db.pool(), &executor, &interaction(tap + 1, "status"), None).await;
+                privacy_command(
+                    db.pool(),
+                    &executor,
+                    &leveling,
+                    &interaction(tap, action),
+                    None,
+                )
+                .await;
+                privacy_command(
+                    db.pool(),
+                    &executor,
+                    &leveling,
+                    &interaction(tap + 1, "status"),
+                    None,
+                )
+                .await;
                 {
                     let replies = replies.lock().expect("leaderboard replies");
                     assert!(replies[tap as usize].contains(action_reply));
@@ -641,6 +734,44 @@ mod tests {
                 );
                 tap += 2;
             }
+        }
+        for (action, action_reply, saved) in [
+            (
+                "level-roles-opt-in",
+                "Level roles are on for you in this server.",
+                "on",
+            ),
+            (
+                "level-roles-opt-out",
+                "Level roles are off for you in this server.",
+                "off",
+            ),
+        ] {
+            privacy_command(
+                db.pool(),
+                &executor,
+                &leveling,
+                &interaction(tap, action),
+                None,
+            )
+            .await;
+            privacy_command(
+                db.pool(),
+                &executor,
+                &leveling,
+                &interaction(tap + 1, "status"),
+                None,
+            )
+            .await;
+            let replies = replies.lock().expect("level role replies");
+            assert!(
+                replies[tap as usize].starts_with(action_reply),
+                "{}",
+                replies[tap as usize]
+            );
+            assert!(replies[tap as usize + 1]
+                .contains(&format!("Level roles are {saved} for you in this server.")));
+            tap += 2;
         }
         for (guild, member) in other_pairs {
             assert!(leaderboard_opted_out(db.pool(), guild, member)

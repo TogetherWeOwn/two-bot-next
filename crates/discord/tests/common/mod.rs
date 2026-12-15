@@ -638,6 +638,16 @@ impl MockRest {
         .await
     }
 
+    /// [`Self::with_responder`] that may hold any response on a gate.
+    pub async fn with_gated_responder(
+        responder: impl Fn(&RestRequest) -> (ScriptedResponse, Option<Arc<ResponseGate>>)
+            + Send
+            + Sync
+            + 'static,
+    ) -> Self {
+        Self::serve(Arc::new(responder), Some(Duration::ZERO), None).await
+    }
+
     async fn serve(
         responder: RestResponder,
         body_delay: Option<Duration>,
