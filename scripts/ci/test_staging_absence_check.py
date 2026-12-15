@@ -1,12 +1,10 @@
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timedelta, timezone
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
 import os
 from pathlib import Path
 import tempfile
-import threading
 import unittest
 from unittest.mock import patch
 from urllib.parse import unquote, urlsplit
@@ -19,10 +17,11 @@ ROOT = gate.ROOT
 WORKFLOWS = {path.name: yaml.safe_load(path.read_text()) for path in (ROOT / ".github/workflows").glob("*.yml")}
 NAME = "staging-absence-check.yml"
 SHA = "a" * 40
-HOME, GONE, REAL = "923456789012345601", "923456789012345602", "923456789012345699"
-TOKEN, PASSWORD = "synthetic-token", "synthetic-password"
+HOME, GONE = "923456789012345601", "923456789012345602"
+TOKEN, PASSWORD, LANE_PASSWORD = "synthetic-token", "synthetic-password", "synthetic-lane-secret"
 URL = f"postgres://plan.branch1:{PASSWORD}@db.staging.example:5432/synthetic?sslmode=verify-full"
-ENV = {"STAGING_ABSENCE_DATABASE_URL": URL, "STAGING_ABSENCE_DISCORD_TOKEN": TOKEN,
+LANE = URL.replace("plan.", "lane.").replace(PASSWORD, LANE_PASSWORD)
+ENV = {"STAGING_ABSENCE_DATABASE_URL": URL, "STAGING_ABSENCE_LANE_DATABASE_URL": LANE, "STAGING_ABSENCE_DISCORD_TOKEN": TOKEN,
        "STAGING_ABSENCE_SERVERS": f"{HOME},{GONE}", "GITHUB_SHA": SHA, "GITHUB_RUN_ATTEMPT": "1"}
 CLEAR = ("staging absence check: no missed server removal found in this one reading. "
          "Member deletion requests were not checked. This is not clearance.\n")
@@ -46,24 +45,9 @@ def received(pipe):
         os.close(pipe)
 
 
-def check(env=ENV, body=None, code=0, main=SHA, login="t", servers=(HOME,), status=200):
-    """The public output and exit of one check, and what each child and Discord received."""
-    asked = []
-
-    class Discord(BaseHTTPRequestHandler):
-        def do_GET(self):
-            asked.append((self.path, self.headers["Authorization"]))
-            answer = json.dumps([{"id": server} for server in servers]).encode()
-            self.send_response(status)
-            self.send_header("Content-Length", str(len(answer)))
-            self.end_headers()
-            self.wfile.write(answer)
-
-        def log_message(self, *_):
-            pass
-
-    with tempfile.TemporaryDirectory() as directory, ThreadingHTTPServer(("127.0.0.1", 0), Discord) as discord:
-        threading.Thread(target=discord.serve_forever, args=(0.01,), daemon=True).start()
+def check(env=ENV, body=None, code=0, main=SHA, login="t"):
+    """The public output and exit of one check, and what each child received."""
+    with tempfile.TemporaryDirectory() as directory:
         root = Path(directory)
         (root / "wrangler").mkdir()
         (root / "wrangler/wrangler.toml").write_text((ROOT / "wrangler/wrangler.toml").read_text())
@@ -83,34 +67,33 @@ def check(env=ENV, body=None, code=0, main=SHA, login="t", servers=(HOME,), stat
                             f'exit {code if child.startswith("target") else 0}\n')
             path.chmod(0o755)
         printed = io.StringIO()
-        with patch.multiple(gate, ROOT=root, DISCORD=f"http://127.0.0.1:{discord.server_port}",
-                            STAGING_TARGET=gate.target_of("db.staging.example", 5432, "synthetic", "branch1")), \
+        with patch.multiple(gate, ROOT=root, STAGING_TARGET=gate.target_of("db.staging.example", 5432, "synthetic", "branch1")), \
                 patch.dict("os.environ", {"PATH": f"{root}:/usr/bin:/bin", **env}), \
                 redirect_stdout(printed), redirect_stderr(printed):
             exit_code = gate.main(["check"], env)
-        discord.shutdown()
         told = {name: received(pipe) for name, pipe in pipes.items()}
         seen = {child: (told[child, "env"], told[child, "args"]) for child in outputs if told[child, "env"]}
-    return exit_code, printed.getvalue(), seen, asked
+    return exit_code, printed.getvalue(), seen
 
 
 class CheckTests(unittest.TestCase):
     def refuses(self, word, **case):
-        code, printed, seen, _ = check(**case)
+        code, printed, seen = check(**case)
         self.assertEqual((code, printed), (1, f"staging absence check: refused ({word})\n"))
         return seen
 
     def test_an_explicit_clear_passes_and_each_child_sees_only_its_own_secret(self):
-        code, printed, seen, asked = check()
+        code, printed, seen = check()
         self.assertEqual((code, printed), (0, CLEAR))
-        self.assertEqual(asked, [("/users/@me/guilds?limit=200", f"Bot {TOKEN}")])
-        holds = {child: (PASSWORD in env, TOKEN in env) for child, (env, _) in seen.items()}
-        self.assertEqual(holds, {"git": (False, False), "psql": (True, False), "target/debug/staging-migrate": (True, True)})
+        holds = {child: tuple(secret in env for secret in (PASSWORD, LANE_PASSWORD, TOKEN, GONE)) for child, (env, _) in seen.items()}
+        self.assertEqual(holds, {"git": (False,) * 4, "psql": (True, False, False, False), "target/debug/staging-migrate": (True,) * 4})
         for child in ("psql", "target/debug/staging-migrate"):
             self.assertIn("PGOPTIONS=-c default_transaction_read_only=on\n", seen[child][0])
         arguments = seen["target/debug/staging-migrate"][1]
         self.assertTrue(arguments.startswith(f"--target staging --absent-servers --source-sha {SHA} "))
         self.assertNotIn("--apply", arguments)
+        for secret in (PASSWORD, LANE_PASSWORD, TOKEN, HOME, GONE):
+            self.assertNotIn(secret, "".join(given for _, given in seen.values()))
 
     def test_missing_or_malformed_settings_start_nothing(self):
         for name in ENV:
@@ -131,38 +114,36 @@ class CheckTests(unittest.TestCase):
                     f"{URL}#x", URL.replace(f":{PASSWORD}", ""), URL.replace(PASSWORD, ""),
                     *(f"{URL}&{more}" for more in ("", "sslmode=verify-full", "sslmode=disable", "user=other.branch1", "password=other", "host=other.example",
                                                    "hostaddr=203.0.113.7", "port=6432", "dbname=other", "sslrootcert=/tmp/ca.pem", "%75ser=other.branch1"))):
-            with self.subTest(url):
-                self.assertEqual(self.refuses("malformed_input", env=ENV | {"STAGING_ABSENCE_DATABASE_URL": url}), {})
+            for name in ("STAGING_ABSENCE_DATABASE_URL", "STAGING_ABSENCE_LANE_DATABASE_URL"):
+                with self.subTest(name, url=url):
+                    self.assertEqual(self.refuses("malformed_input", env=ENV | {name: url}), {})
 
     def test_the_command_gets_the_login_that_was_checked(self):
         for stored in (URL, URL.replace("postgres:", "postgresql:").replace(":5432", ""), URL.replace("plan.", "pl%40n%2F.").replace(PASSWORD, "p%40ss:%2F%3Fuser=other%23@x")):
             with self.subTest(stored):
-                code, printed, seen, _ = check(env=ENV | {"STAGING_ABSENCE_DATABASE_URL": stored})
+                code, printed, seen = check(env=ENV | {"STAGING_ABSENCE_DATABASE_URL": stored})
                 self.assertEqual((code, printed), (0, CLEAR))
                 psql, command = (dict(line.split("=", 1) for line in seen[child][0].splitlines()) for child in ("psql", "target/debug/staging-migrate"))
                 url = urlsplit(command["TWO_BOT_STAGING_PLAN_DATABASE_URL"])
                 self.assertEqual((unquote(url.username), unquote(url.password), url.hostname, str(url.port), url.path[1:], url.query),
                                  tuple(psql[name] for name in ("PGUSER", "PGPASSWORD", "PGHOST", "PGPORT", "PGDATABASE")) + (f"sslmode={psql['PGSSLMODE']}",))
+                self.assertEqual(command["TWO_DATABASE_URL"], LANE.replace("postgres:", "postgresql:"))
+                self.assertEqual(command["STAGING_ABSENCE_SERVERS"], f"{HOME},{GONE}")
 
     def test_another_database_is_refused_before_any_connection(self):
         for old, new in (("db.staging", "db.production"), ("5432", "6432"), ("/synthetic", "/two_bot"), ("branch1", "branch2")):
             with self.subTest(new):
-                self.assertEqual(self.refuses("wrong_target", env=ENV | {"STAGING_ABSENCE_DATABASE_URL": URL.replace(old, new)}), {})
+                for name in ("STAGING_ABSENCE_DATABASE_URL", "STAGING_ABSENCE_LANE_DATABASE_URL"):
+                    self.assertEqual(self.refuses("wrong_target", env=ENV | {name: ENV[name].replace(old, new)}), {})
 
     def test_the_check_is_off_until_a_reviewed_target_is_committed(self):
         with patch.object(gate, "STAGING_TARGET", ""), redirect_stdout(io.StringIO()) as printed:
             self.assertEqual(gate.main(["check"], ENV), 1)
         self.assertIn("(target_not_pinned)", printed.getvalue())
 
-    def test_a_full_page_of_servers_is_refused_because_it_may_hide_others(self):
-        servers = [str(int(HOME) + offset) for offset in range(200)]
-        self.refuses("not_synthetic", env=ENV | {"STAGING_ABSENCE_SERVERS": ",".join(servers)}, servers=servers)
-
-    def test_a_stale_revision_rerun_writable_login_or_real_server_never_reaches_the_command(self):
+    def test_a_stale_revision_rerun_or_writable_login_never_reaches_the_command(self):
         for word, case in (("stale_revision", {"main": "b" * 40}), ("dispatch_again", {"env": ENV | {"GITHUB_RUN_ATTEMPT": "2"}}),
-                           ("login_not_read_only", {"login": "f"}), ("login_not_read_only", {"login": ""}),
-                           ("not_synthetic", {"servers": (HOME, REAL)}),
-                           *(("server_list_unavailable", {"status": status}) for status in (302, 401, 429, 503))):
+                           ("login_not_read_only", {"login": "f"}), ("login_not_read_only", {"login": ""})):
             with self.subTest(word, case=case):
                 self.assertNotIn("target/debug/staging-migrate", self.refuses(word, **case))
 
@@ -171,7 +152,7 @@ class CheckTests(unittest.TestCase):
         no_access = {"runtime_group_now": False, "runtime_group_since": None, "migration_started_at": None}
         whole = json.dumps(report())
         for word, case in (
-            ("read_failed", {"code": 1}), ("read_failed", {"code": 2}),
+            ("read_failed", {"code": 1}), ("read_failed", {"code": 2}), ("not_synthetic", {"code": 3}),
             ("open", {"body": report(state="open", findings=["absent_not_queued"])}),
             ("open", {"body": report(state="open", findings=["absent_queued"], reasons=["membership_unavailable"])}),
             ("unverified", {"body": report(state="unverified", reasons=["partial_membership"])}),
@@ -303,6 +284,7 @@ class WorkflowTests(unittest.TestCase):
         for part in (guard, read, *guard["steps"], *read["steps"]):
             self.assertFalse({"if", "continue-on-error"} & set(part))
         self.assertEqual([step for step in read["steps"] if "secrets." in json.dumps(step)], read["steps"][-1:])
+        self.assertEqual(read["steps"][-1]["env"], {name: f"${{{{ secrets.{name} }}}}" for name in ENV if name.startswith("STAGING_")})
         self.assertEqual({step["uses"].split("@")[0] for job in (guard, read) for step in job["steps"] if "uses" in step}, {"actions/checkout"})
 
 

@@ -44,14 +44,15 @@
 //! `two_bot_cutover::staging_migrate::run_deletion_status`. Never send its
 //! stdout to a log of this public repository.
 //!
-//! `--absent-servers --application-id <bot id>` uses the same binding and the
-//! bot's DISCORD_TOKEN, and only reads both. See docs/runbook.md, "Data kept for
-//! servers the bot left".
-//! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout).
+//! `--absent-servers --application-id <bot id>` uses the same binding, on staging
+//! only. It also needs the bot's DISCORD_TOKEN, the bot's send lane in
+//! TWO_DATABASE_URL and the declared servers in STAGING_ABSENCE_SERVERS. See
+//! docs/runbook.md, "Data kept for servers the bot left".
+//! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout),
+//! 3 `--absent-servers` met a server that is not declared.
 
 #![allow(clippy::print_stdout)]
 
-use two_bot_cutover::rest::RestClient;
 use two_bot_cutover::staging_migrate::{
     run, run_absent_servers, run_deletion_status, run_release_classification, run_release_inverse,
     Request, RunError, Target, PLAN_URL_ENV, PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
@@ -187,8 +188,7 @@ fn real_main() -> i32 {
             return run_deletion_status(&req).await;
         }
         if absent_servers {
-            let rest = bot_rest()?;
-            return run_absent_servers(&req, &rest, &get("--application-id")).await;
+            return run_absent_servers(&req, &get("--application-id")).await;
         }
         match (classify, values.get("--inverse-attendance-fence-sha256")) {
             (true, _) => run_release_classification(&req).await,
@@ -206,27 +206,11 @@ fn real_main() -> i32 {
             eprintln!("staging-migrate failed: {m}");
             1
         }
+        Err(undeclared @ RunError::Undeclared) => {
+            eprintln!("staging-migrate {undeclared}");
+            3
+        }
     }
-}
-
-/// The bot's own token. Only a loopback mock may stand in for Discord.
-fn bot_rest() -> Result<RestClient, RunError> {
-    let Some(token) = std::env::var("DISCORD_TOKEN")
-        .ok()
-        .filter(|token| !token.is_empty())
-    else {
-        return Err(RunError::Refused("DISCORD_TOKEN is required".to_owned()));
-    };
-    let base = std::env::var("DISCORD_API_BASE").ok();
-    if base.as_deref().is_some_and(|base| {
-        base.strip_prefix("http://127.0.0.1:")
-            .is_none_or(|port| port.parse::<u16>().is_err())
-    }) {
-        return Err(RunError::Refused(
-            "DISCORD_API_BASE must be loopback".to_owned(),
-        ));
-    }
-    Ok(RestClient::with_proxy(token, base))
 }
 
 fn refused(message: &str) -> i32 {

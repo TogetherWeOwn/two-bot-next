@@ -15,7 +15,10 @@
 
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -2580,6 +2583,11 @@ struct Discord {
     direct: Vec<(u64, (u16, &'static str))>,
     list_fails: bool,
     list_repeats: bool,
+    /// Every path asked for.
+    asked: Arc<Mutex<Vec<String>>>,
+    /// A server leaves once the list is answered (`true`), and is back when it
+    /// is asked about itself (`false`).
+    moves: Option<Arc<dyn Fn(bool) + Send + Sync>>,
 }
 
 impl Discord {
@@ -2590,6 +2598,9 @@ impl Discord {
         }
         if let Some((_, id)) = path.split_once("/guilds/") {
             let id: u64 = id.parse().expect("server id");
+            if let Some(moves) = self.moves.as_ref().filter(|_| id == GONE) {
+                moves(false);
+            }
             if let Some((_, (status, body))) = self.direct.iter().find(|(server, _)| *server == id)
             {
                 return (*status, (*body).to_owned());
@@ -2620,23 +2631,47 @@ impl Discord {
             .take(200)
             .map(server)
             .collect();
+        if let Some(moves) = &self.moves {
+            moves(true);
+        }
         (200, json!(page).to_string())
+    }
+
+    /// The path of one GET, once its headers are complete. `None` when they never are
+    /// within 8 KiB, or the client stops sending.
+    fn path(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok()?;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+            request.extend_from_slice(&chunk[..read]);
+            if request.len() > 8192 {
+                return None;
+            }
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let mut line = request.split(' ');
+        assert_eq!(line.next(), Some("GET"), "the check only reads");
+        line.next().map(str::to_owned)
     }
 
     /// Serve until the test process ends.
     fn serve(self) -> String {
-        use std::io::{Read, Write};
+        use std::io::Write;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
         let base = format!("http://{}", listener.local_addr().expect("address"));
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { break };
-                let mut buffer = [0u8; 8192];
-                let read = stream.read(&mut buffer).unwrap_or(0);
-                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
-                let mut line = request.split(' ');
-                assert_eq!(line.next(), Some("GET"), "the check only reads");
-                let (status, body) = self.answer(line.next().unwrap_or_default());
+                let Some(path) = Self::path(&mut stream) else {
+                    continue;
+                };
+                self.asked.lock().expect("asked").push(path.clone());
+                let (status, body) = self.answer(&path);
                 let _ = write!(
                     stream,
                     "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -2646,6 +2681,44 @@ impl Discord {
         });
         base
     }
+}
+
+#[test]
+fn the_discord_stand_in_waits_for_whole_headers() {
+    use std::io::{Read, Write};
+    let discord = Discord::default();
+    let asked = Arc::clone(&discord.asked);
+    let base = discord.serve();
+    let send = |parts: &[&[u8]]| {
+        let mut stream =
+            std::net::TcpStream::connect(base.trim_start_matches("http://")).expect("connect");
+        stream.set_nodelay(true).expect("nodelay");
+        for part in parts {
+            // The stand-in may hang up on a request that is too long.
+            let _ = stream.write_all(part);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    };
+    let whole = send(&[
+        b"GET /api/v10/users/",
+        b"@me HTTP/1.1\r\nhost: x\r",
+        b"\n\r",
+        b"\n",
+    ]);
+    assert!(whole.contains(BOT), "{whole}");
+    let long = [b'a'; 9000];
+    assert_eq!(
+        send(&[
+            b"GET /api/v10/users/@me HTTP/1.1\r\nx: ",
+            &long,
+            b"\r\n\r\n"
+        ]),
+        ""
+    );
+    assert_eq!(*asked.lock().expect("asked"), ["/api/v10/users/@me"]);
 }
 
 /// A removal while the bot was down leaves no log line and no queue row. The
@@ -2688,7 +2761,16 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
         )
         .execute(&admin)
         .await?;
-        let run = |discord: Discord, application: &'static str| {
+        // The bot's send lane, through a login that can do nothing else.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "GRANT SELECT, INSERT, UPDATE ON discord_send_admission TO {}",
+            fx.outsider
+        )))
+        .execute(&admin)
+        .await?;
+        let declared: Vec<String> = (1..=200).chain([GONE, ACTIVE]).map(|id: u64| id.to_string()).collect();
+        let declared = declared.join(",");
+        let run_with = |discord: Discord, application: &'static str, change: &[(&str, &str)]| {
             let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"));
             command
                 .args([
@@ -2716,8 +2798,11 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
                     "TWO_BOT_STAGING_PLAN_DATABASE_URL",
                     fx.url(&fx.rologin, &fx.database),
                 )
+                .env("TWO_DATABASE_URL", fx.url(&fx.outsider, &fx.database))
+                .env("STAGING_ABSENCE_SERVERS", &declared)
                 .env("DISCORD_TOKEN", "synthetic-token")
-                .env("DISCORD_API_BASE", discord.serve());
+                .env("DISCORD_API_BASE", discord.serve())
+                .envs(change.iter().copied());
             async move {
                 let out = command.output().await.expect("spawn staging-migrate");
                 let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
@@ -2731,6 +2816,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
                 (out.status.code(), stdout, stderr)
             }
         };
+        let run = |discord: Discord, application: &'static str| run_with(discord, application, &[]);
         let check = |discord: Discord| {
             let reading = run(discord, BOT);
             async move {
@@ -2777,6 +2863,107 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
              VALUES (repeat('a', 64), repeat('b', 64), 'settings.get', repeat('c', 64), 'in_flight')",
         )
         .await?;
+        // Every request went through the lane, one at a time, and gave it back.
+        let lane = || {
+            sqlx::query_as::<_, (i64, bool)>(
+                "SELECT generation, in_flight FROM discord_send_admission",
+            )
+            .fetch_all(&admin)
+        };
+        let asked = Arc::clone(&joined.asked);
+        assert_eq!(verdict(&check(joined.clone()).await), clear);
+        let requests = asked.lock().expect("asked").len() as i64;
+        assert_eq!((requests, lane().await?), (3, vec![(3, false)]));
+
+        // Without that lane, on that database and through that login alone, or
+        // without the servers it may ask about, it asks nothing at all.
+        asked.lock().expect("asked").clear();
+        let other_database = fx.url(&fx.outsider, "agent_test");
+        let (reader, migrator) = (
+            fx.url(&fx.rologin, &fx.database),
+            fx.url(&fx.mlogin, &fx.database),
+        );
+        for (change, why) in [
+            (("TWO_DATABASE_URL", ""), "TWO_DATABASE_URL is required"),
+            (
+                ("TWO_DATABASE_URL", other_database.as_str()),
+                "must name the database that is read",
+            ),
+            (("TWO_DATABASE_URL", reader.as_str()), "send lane only"),
+            (("TWO_DATABASE_URL", migrator.as_str()), "send lane only"),
+            (("STAGING_ABSENCE_SERVERS", ""), "STAGING_ABSENCE_SERVERS"),
+            (("STAGING_ABSENCE_SERVERS", "1,every"), "STAGING_ABSENCE_SERVERS"),
+        ] {
+            let (code, stdout, stderr) = run_with(joined.clone(), BOT, &[change]).await;
+            assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+            assert!(stderr.contains(why), "{stderr}");
+        }
+        for (grant_more, take_back) in [
+            ("GRANT SELECT ON member_levels TO", "REVOKE SELECT ON member_levels FROM"),
+            ("GRANT SELECT (member_id) ON member_levels TO", "REVOKE SELECT (member_id) ON member_levels FROM"),
+            ("GRANT DELETE ON discord_send_admission TO", "REVOKE DELETE ON discord_send_admission FROM"),
+            ("REVOKE UPDATE ON discord_send_admission FROM", "GRANT UPDATE ON discord_send_admission TO"),
+        ] {
+            let change = |sql: &str| sqlx::AssertSqlSafe(format!("{sql} {}", fx.outsider));
+            sqlx::raw_sql(change(grant_more)).execute(&admin).await?;
+            let (code, stdout, stderr) = run(joined.clone(), BOT).await;
+            assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+            assert!(stderr.contains("send lane only"), "{stderr}");
+            sqlx::raw_sql(change(take_back)).execute(&admin).await?;
+        }
+        assert!(asked.lock().expect("asked").is_empty());
+        // Production is refused although everything else would let it be read.
+        let production = tokio::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"))
+            .args(["--target", "production", "--absent-servers", "--source-sha", SHA])
+            .args(["--production-host", &fx.host, "--production-database", &fx.database])
+            .args(["--recovery-evidence-ref", "fixture", "--acl-plan-ref", "fixture"])
+            .args(["--application-id", BOT])
+            .env("TWO_DATABASE_TLS", "local-only")
+            .env("TWO_BOT_PRODUCTION_PLAN_DATABASE_URL", fx.url(&fx.rologin, &fx.database))
+            .env("TWO_DATABASE_URL", fx.url(&fx.outsider, &fx.database))
+            .env("STAGING_ABSENCE_SERVERS", &declared)
+            .env("DISCORD_TOKEN", "synthetic-token")
+            .env("DISCORD_API_BASE", joined.clone().serve())
+            .output()
+            .await?;
+        let why = String::from_utf8_lossy(&production.stderr).into_owned();
+        assert_eq!((production.status.code(), production.stdout.len()), (Some(2), 0), "{why}");
+        assert!(why.contains("reads staging only"), "{why}");
+        assert!(asked.lock().expect("asked").is_empty());
+        // The bot holds the lane, or Discord told it to wait.
+        for (hold, release) in [
+            ("UPDATE discord_send_admission SET in_flight = true, in_flight_since_ms = extract(epoch FROM now()) * 1000",
+             "UPDATE discord_send_admission SET in_flight = false"),
+            ("UPDATE discord_send_admission SET hold_until_ms = extract(epoch FROM now()) * 1000 + 600000",
+             "UPDATE discord_send_admission SET hold_until_ms = 0"),
+        ] {
+            grant(hold).await?;
+            assert_eq!(
+                verdict(&check(joined.clone()).await),
+                unverified("membership_unavailable")
+            );
+            grant(release).await?;
+        }
+        assert!(asked.lock().expect("asked").is_empty());
+
+        // An undeclared server ends the check before any server is asked about: the
+        // bot is in it, or only the database knows it. The first one ends it before
+        // the database is read.
+        seed(GONE, "1 hour").await?;
+        let active = ACTIVE.to_string();
+        let gone = fx.url("nobody", &fx.database);
+        for (listed, change) in [
+            (vec![GONE, ACTIVE], vec![("STAGING_ABSENCE_SERVERS", active.as_str()), ("TWO_BOT_STAGING_PLAN_DATABASE_URL", gone.as_str())]),
+            (vec![ACTIVE], vec![("STAGING_ABSENCE_SERVERS", active.as_str())]),
+        ] {
+            let discord = Discord { listed, ..Discord::default() };
+            let asked = Arc::clone(&discord.asked);
+            let (code, stdout, stderr) = run_with(discord, BOT, &change).await;
+            assert_eq!((code, stdout.as_str()), (Some(3), ""), "{stderr}");
+            assert!(asked.lock().expect("asked").iter().all(|path| !path.contains("/guilds/")));
+        }
+        grant("DELETE FROM member_levels WHERE guild_id = '900000000000000007'").await?;
+
         let many = Discord {
             listed: (1..=200).chain([ACTIVE]).collect(),
             ..Discord::default()
@@ -2911,6 +3098,39 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
             verdict(&check(rejoined.clone()).await),
             json!(["open", ["member_queued"], []])
         );
+        // It leaves after the list is read and is back before it is asked about. The
+        // bot queued and cancelled its purge in between, so the reading that fell
+        // there shows a purge that no longer waits.
+        grant("DELETE FROM retention_guild_purge_queue").await?;
+        let handle = tokio::runtime::Handle::current();
+        let (queue, seen) = (admin.clone(), Arc::new(Mutex::new(Vec::new())));
+        let moves = Arc::clone(&seen);
+        let handled = Discord {
+            moves: Some(Arc::new(move |left| {
+                handle.block_on(async {
+                    if left {
+                        handle_guild_delete(&queue, &GONE.to_string(), None).await.expect("queue");
+                    } else {
+                        cancel_guild_purge(&queue, &GONE.to_string()).await.expect("cancel");
+                    }
+                });
+                moves.lock().expect("moves").push(left);
+            })),
+            ..rejoined.clone()
+        };
+        assert_eq!(
+            verdict(&check(handled).await),
+            json!(["open", ["member_queued"], []])
+        );
+        // The bot was down for both, so nothing shows it. `clear` cannot rule it out.
+        let moves = Arc::clone(&seen);
+        let unseen = Discord {
+            moves: Some(Arc::new(move |left| moves.lock().expect("moves").push(left))),
+            ..rejoined.clone()
+        };
+        assert_eq!(verdict(&check(unseen).await), clear);
+        assert_eq!(*seen.lock().expect("moves"), [true, false, true, false]);
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
         // An unreadable queue must not read as an empty one.
         grant("REVOKE SELECT ON retention_guild_purge_queue FROM two_bot_migrator_ro").await?;
         refused(rejoined.clone(), "[cause=42501]").await;

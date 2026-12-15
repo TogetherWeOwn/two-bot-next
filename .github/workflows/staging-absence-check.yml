@@ -36,7 +36,7 @@ jobs:
 
   check:
     needs: guard
-    # Never a migration plan Environment: this is the only job that holds both a database login and a Discord token.
+    # Never a migration plan Environment: this is the only job that holds both database logins and a Discord token.
     environment: staging-absence-check
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -56,6 +56,7 @@ jobs:
       - name: Look once for missed server removals only
         env:
           STAGING_ABSENCE_DATABASE_URL: ${{ secrets.STAGING_ABSENCE_DATABASE_URL }}
+          STAGING_ABSENCE_LANE_DATABASE_URL: ${{ secrets.STAGING_ABSENCE_LANE_DATABASE_URL }}
           STAGING_ABSENCE_DISCORD_TOKEN: ${{ secrets.STAGING_ABSENCE_DISCORD_TOKEN }}
           STAGING_ABSENCE_SERVERS: ${{ secrets.STAGING_ABSENCE_SERVERS }}
         run: python3 -I scripts/ci/staging_absence_check.py check

@@ -3,11 +3,11 @@
 
 `guard` runs without secrets: the dispatch must be current main, and the Environment must need the
 approval of someone who did not start the run. `check` runs inside that Environment. Before the command
-may read, the login must point at the pinned staging database and pass sql/verify_read_only_login.sql,
-and the bot may be in declared synthetic test servers only. Both programs that open the database get the
-same login and start in read-only transactions. A clear command reading means every server whose data a
-purge would delete is one the bot is in, so it is also a declared one. It does not cover member deletion
-requests, so success never clears anything on its own.
+may read, both logins must point at the pinned staging database, and the one that reads it must pass
+sql/verify_read_only_login.sql. Both programs that use that login start in read-only transactions. Only the
+command talks to Discord, through the bot's send lane and a second login that can do nothing else. It stops
+at a server that is not declared, whether the bot is in it or the database holds its data. A clear reading
+does not cover member deletion requests, so success never clears anything on its own.
 
 Logs of this repository are public. The only output is one fixed line: nothing the database, Discord
 or the command said is ever printed, errors included. Exit 0 means what FOUND_NONE says and no more.
@@ -20,15 +20,13 @@ import re
 import subprocess
 import sys
 import tomllib
-from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlsplit
-import urllib.request
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
 from production_ownership_status import REPO, github_get, verify_dispatch
 from runtime_database_access import target_of
-from script_intake import decode_json, no_redirect_opener, read_with_overflow
+from script_intake import decode_json
 from staging_rollout import GateError, decode, mapping, number, sequence
 
 ENVIRONMENT = "staging-absence-check"
@@ -37,12 +35,10 @@ ENVIRONMENT = "staging-absence-check"
 STAGING_TARGET = ""
 FOUND_NONE = ("no missed server removal found in this one reading. "
               "Member deletion requests were not checked. This is not clearance.")
-DISCORD = "https://discord.com/api/v10"
-MAX_SERVERS = 200
 MAX_BYTES = 256 * 1024
 SKEW = timedelta(minutes=1)
 # Each transaction of psql and of the command starts read-only, whatever the login could do. The login check
-# refuses when the server did not apply this.
+# refuses when the server did not apply this. The command turns it off for its send lane login alone.
 READ_ONLY = {"PGOPTIONS": "-c default_transaction_read_only=on"}
 SNOWFLAKE = re.compile(r"[1-9][0-9]{16,19}")
 REPORT = {"report", "target", "source_sha", "as_of", "state", "findings", "kept_after_purge", "queue_access", "reasons"}
@@ -81,21 +77,21 @@ def guard(env):
             and independent(rules), "environment_not_protected")
 
 
-def run(args, word, env=None, timeout=60):
-    """The output of one child that sees only `env`. Its errors are dropped unread."""
+def run(args, word, env=None, timeout=60, words=None):
+    """The output of one child that sees only `env`. Its errors are dropped unread. `words` names some of its exits."""
     try:
         done = subprocess.run(args, cwd=ROOT, env={"PATH": os.environ["PATH"], **(env or {})}, timeout=timeout,
                               stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     except (OSError, subprocess.SubprocessError):
         raise Refused(word) from None
-    require(done.returncode == 0, word)
+    require(done.returncode == 0, (words or {}).get(done.returncode, word))
     return done.stdout
 
 
 def staging_database(url):
-    """The pinned staging login as libpq settings and as a URL, and its branch.
+    """One login to the pinned staging database as libpq settings and as a URL, and its branch.
 
-    Both programs get the login from the parts read here and never from the secret itself. A query can name another
+    Both programs get a login from the parts read here and never from the secret itself. A query can name another
     login, host, database or option, and the two programs would not read it alike, so only sslmode may be there.
     """
     try:
@@ -111,23 +107,6 @@ def staging_database(url):
     login, secret, name = (quote(part, safe="") for part in (user, password, database))
     return ({"PGHOST": host, "PGPORT": str(port), "PGDATABASE": database, "PGUSER": user, "PGPASSWORD": password, "PGSSLMODE": "verify-full"},
             f"postgresql://{login}:{secret}@{host}:{port}/{name}?sslmode=verify-full", branch)
-
-
-def bot_servers(token):
-    request = urllib.request.Request(f"{DISCORD}/users/@me/guilds?limit={MAX_SERVERS}", headers={
-        "Authorization": f"Bot {token}", "User-Agent": "two-bot-next staging absence check"})
-    try:
-        with no_redirect_opener().open(request, timeout=30) as response:
-            body = read_with_overflow(response, MAX_BYTES)
-        require(response.status == 200 and len(body) <= MAX_BYTES, "server_list_unavailable")
-        servers = [server["id"] for server in decode_json(body)]
-    except HTTPError as error:
-        error.close()
-        raise Refused("server_list_unavailable") from None
-    except (OSError, ValueError, TypeError, KeyError, RecursionError):
-        raise Refused("server_list_unavailable") from None
-    require(len(servers) < MAX_SERVERS, "not_synthetic")
-    return servers
 
 
 def moment(raw):
@@ -164,12 +143,12 @@ def judge(raw, sha, started, finished):
 
 
 def check(env):
-    stored, token, declared = (env.get(f"STAGING_ABSENCE_{name}", "") for name in ("DATABASE_URL", "DISCORD_TOKEN", "SERVERS"))
+    stored, lane, token, declared = (env.get(f"STAGING_ABSENCE_{name}", "") for name in ("DATABASE_URL", "LANE_DATABASE_URL", "DISCORD_TOKEN", "SERVERS"))
     sha = env.get("GITHUB_SHA", "")
-    require(stored and token and declared and sha, "missing_input")
-    synthetic = declared.split(",")
-    require(all(map(SNOWFLAKE.fullmatch, synthetic)) and token.isascii() and token.isprintable(), "malformed_input")
+    require(stored and lane and token and declared and sha, "missing_input")
+    require(all(map(SNOWFLAKE.fullmatch, declared.split(","))) and token.isascii() and token.isprintable(), "malformed_input")
     database, url, branch = staging_database(stored)
+    _, lane_url, _ = staging_database(lane)
     application = tomllib.loads((ROOT / "wrangler/wrangler.toml").read_text())["env"]["staging"]["vars"]["DISCORD_APPLICATION_ID"]
 
     # A re-run can skip the guard job. A new dispatch cannot.
@@ -179,14 +158,14 @@ def check(env):
     read_only = run(["psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1", "-f", "sql/verify_read_only_login.sql"],
                     "login_unavailable", {"PGSSLROOTCERT": "system", "PGCONNECT_TIMEOUT": "10", **READ_ONLY, **database})
     require(read_only == b"t\n", "login_not_read_only")
-    require(set(bot_servers(token)) <= set(synthetic), "not_synthetic")
 
     started = datetime.now(timezone.utc)
     raw = run(["target/debug/staging-migrate", "--target", "staging", "--absent-servers", "--source-sha", sha,
                "--application-id", application, "--staging-host", database["PGHOST"],
                "--staging-database", database["PGDATABASE"], "--staging-branch-id", branch,
                "--recovery-evidence-ref", ENVIRONMENT, "--acl-plan-ref", ENVIRONMENT],
-              "read_failed", {"TWO_BOT_STAGING_PLAN_DATABASE_URL": url, "DISCORD_TOKEN": token, **READ_ONLY}, timeout=600)
+              "read_failed", {"TWO_BOT_STAGING_PLAN_DATABASE_URL": url, "TWO_DATABASE_URL": lane_url, "DISCORD_TOKEN": token,
+                              "STAGING_ABSENCE_SERVERS": declared, **READ_ONLY}, timeout=600, words={3: "not_synthetic"})
     judge(raw, sha, started, datetime.now(timezone.utc))
 
 

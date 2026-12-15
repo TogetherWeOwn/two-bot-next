@@ -6,22 +6,28 @@
 //! rows a purge would delete, and the purge queue. It says nothing about when a
 //! server left or whether one left and rejoined. The report names no server and
 //! holds no count.
+//!
+//! The three are not read at one moment: first Discord's list, then one database
+//! snapshot, then one direct read per server, all within [`MAX_AGE`]. A server
+//! that leaves after the list and is back before its direct read looks like one
+//! that never left. So `clear` never shows that membership was unbroken.
 
 use super::{
-    connect,
+    check_binding_shape, connect,
     deletion_status::{snapshot, unreadable},
-    refuse, tls_policy_from_env, validate_request, verify_target, Request, RunError,
+    refuse, tls_policy_from_env, validate_request, verify_target, Request, RunError, Target,
     READ_ONLY_ROLE,
 };
-use crate::rest::RestClient;
+use crate::rest::{admission_connect_options, admission_pool, RestClient};
 use crate::retention::{guild_purge_predicate, guild_purge_tables};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{postgres::PgConnectOptions, PgConnection, PgPool};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{atomic::AtomicUsize, Arc};
 use std::time::{Duration, Instant};
+use two_bot_core::{database_tls::TlsPolicy, send_admission::PgSendAdmission};
 
 const QUEUE: &str = "retention_guild_purge_queue";
 const PAGE: usize = 200;
@@ -96,6 +102,9 @@ SELECT pg_is_in_recovery() AS replica,
                      'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') END
         FROM dated) AS runtime_group_since";
 
+/// Whether a login can use the bot's send lane and nothing else.
+const LANE_LOGIN: &str = include_str!("../../../sql/verify_send_admission_login.sql");
+
 #[derive(sqlx::FromRow)]
 struct Access {
     replica: bool,
@@ -126,16 +135,94 @@ struct Database {
 }
 
 /// Read once. `application_id` pins the bot whose membership this token shows.
-pub async fn run_absent_servers(
-    req: &Request,
-    rest: &RestClient,
-    application_id: &str,
-) -> Result<Value, RunError> {
+pub async fn run_absent_servers(req: &Request, application_id: &str) -> Result<Value, RunError> {
+    if req.target != Target::Staging {
+        return refuse("the absent server check reads staging only");
+    }
     if req.apply {
         return refuse("the absent server check only reads; it never runs with --apply");
     }
     validate_request(req)?;
-    let options = verify_target(req, tls_policy_from_env()?)?;
+    let tls = tls_policy_from_env()?;
+    let options = verify_target(req, tls)?;
+    let declared = declared_servers()?;
+    let (rest, lane) = discord(req, &options, tls).await?;
+    let result = look(req, options, &rest, application_id, &declared).await;
+    lane.close().await;
+    result
+}
+
+/// The servers this run may ask Discord about.
+fn declared_servers() -> Result<BTreeSet<u64>, RunError> {
+    let raw = std::env::var("STAGING_ABSENCE_SERVERS").unwrap_or_default();
+    match raw.split(',').map(server_id).collect() {
+        Some(declared) => Ok(declared),
+        None => refuse("STAGING_ABSENCE_SERVERS must list the ids of the declared servers"),
+    }
+}
+
+fn server_id(raw: &str) -> Option<u64> {
+    let id: u64 = raw.parse().ok()?;
+    (id > 0 && id.to_string() == raw).then_some(id)
+}
+
+/// Discord through the lane the bot itself sends through, in the database that is
+/// read. The lane needs a write, so it has its own login that can do only that.
+async fn discord(
+    req: &Request,
+    reading: &PgConnectOptions,
+    tls: TlsPolicy,
+) -> Result<(RestClient, PgPool), RunError> {
+    let set = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+    let Some(token) = set("DISCORD_TOKEN") else {
+        return refuse("DISCORD_TOKEN is required");
+    };
+    let base = std::env::var("DISCORD_API_BASE").ok();
+    // Only a loopback stand-in may take Discord's place.
+    if base.as_deref().is_some_and(|base| {
+        base.strip_prefix("http://127.0.0.1:")
+            .is_none_or(|port| port.parse::<u16>().is_err())
+    }) {
+        return refuse("DISCORD_API_BASE must be loopback");
+    }
+    let Some(url) = set("TWO_DATABASE_URL") else {
+        return refuse("TWO_DATABASE_URL is required: Discord is read through the bot's send lane");
+    };
+    let options =
+        admission_connect_options(&url, tls).map_err(|m| RunError::Refused(m.to_owned()))?;
+    let place = |options: &PgConnectOptions| {
+        let host = options.get_host().to_ascii_lowercase();
+        (host, options.get_database().map(str::to_owned))
+    };
+    if place(&options) != place(reading) {
+        return refuse("TWO_DATABASE_URL must name the database that is read");
+    }
+    check_binding_shape(req, &options)?;
+    // Added last, so it wins over an environment that starts every session read-only.
+    let options = options.options([("default_transaction_read_only", "off")]);
+    let unavailable = || RunError::Refused("the send lane is unavailable".to_owned());
+    let pool = admission_pool(options).await.map_err(|_| unavailable())?;
+    let narrow: Option<bool> = sqlx::query_scalar(LANE_LOGIN)
+        .fetch_one(&pool)
+        .await
+        .map_err(|_| unavailable())?;
+    if narrow != Some(true) {
+        return refuse("the TWO_DATABASE_URL login must be able to use the send lane only");
+    }
+    let gate = PgSendAdmission::new(pool.clone(), &token).map_err(|_| unavailable())?;
+    Ok((
+        RestClient::with_admission(token, base, Arc::new(gate)),
+        pool,
+    ))
+}
+
+async fn look(
+    req: &Request,
+    options: PgConnectOptions,
+    rest: &RestClient,
+    application_id: &str,
+    declared: &BTreeSet<u64>,
+) -> Result<Value, RunError> {
     let started = Instant::now();
     let mut reasons = BTreeSet::new();
     let listed = match listed(rest, application_id).await? {
@@ -145,12 +232,26 @@ pub async fn run_absent_servers(
             None
         }
     };
+    if listed
+        .iter()
+        .flatten()
+        .any(|server| !declared.contains(server))
+    {
+        return Err(RunError::Undeclared);
+    }
     // Added last, so it wins over the URL, the environment and the login's own setting.
     let options = options.options([("default_transaction_read_only", "on")]);
     let pool = connect(options, READ_ONLY_ROLE, Arc::new(AtomicUsize::new(0))).await?;
     let database = read(&pool).await;
     pool.close().await;
     let database = database?;
+    if database
+        .servers
+        .keys()
+        .any(|server| !declared.contains(server))
+    {
+        return Err(RunError::Undeclared);
+    }
 
     let mut joined = BTreeMap::new();
     if database.servers.len() > MAX_SERVERS {
@@ -308,11 +409,7 @@ async fn read(pool: &PgPool) -> Result<Database, RunError> {
     let mut malformed = false;
     let mut found: BTreeMap<u64, Held> = BTreeMap::new();
     for (relation, guild) in rows {
-        let Some(server) = guild
-            .parse()
-            .ok()
-            .filter(|id: &u64| *id > 0 && id.to_string() == guild)
-        else {
+        let Some(server) = server_id(&guild) else {
             malformed = true;
             continue;
         };
