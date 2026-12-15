@@ -22,6 +22,9 @@ const MUSIC_BITS = { view_channel: 1n << 10n, connect: 1n << 20n, use_applicatio
 const KEY = /^[a-f0-9]{64}$/;
 const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
 const ID = /^[1-9][0-9]{0,19}$/;
+/** A Discord ID: digits without a leading zero, below 2^64. A snowflake is also 17 to 20 digits long. */
+const id = (value: unknown): value is string => typeof value === "string" && ID.test(value) && BigInt(value) < 1n << 64n;
+const snowflake = (value: unknown): value is string => id(value) && SNOWFLAKE.test(value);
 const BITS = /^[0-9]+$/;
 const NONCE = /^[a-f0-9]{32}$/;
 // The music source accepts only nntune.com origins; this one is answered in-process and never resolved.
@@ -221,13 +224,13 @@ const ACTIONS = ["play", "resume", "previous", "pause", "skip", "stop"];
 async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   const key = env.MUSIC_SMOKE_AUTH ?? "", guild = env.MUSIC_GUILD_ID ?? "";
   const expires = Number(env.MUSIC_SMOKE_EXPIRES_AT ?? "");
-  if (!KEY.test(key) || !SNOWFLAKE.test(guild) || !(Date.now() < expires)) return new Response(null, { status: 404 });
+  if (!KEY.test(key) || !snowflake(guild) || !(Date.now() < expires)) return new Response(null, { status: 404 });
   const supplied = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (!supplied || !crypto.subtle.timingSafeEqual(utf8.encode(supplied), utf8.encode(key))) return new Response(null, { status: 401 });
   let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown };
   try { input = await request.json(); } catch { return new Response(null, { status: 400 }); }
   const { channel_id, member_id, action, nonce } = input;
-  if (typeof channel_id !== "string" || !SNOWFLAKE.test(channel_id) || typeof member_id !== "string" || !SNOWFLAKE.test(member_id)
+  if (!snowflake(channel_id) || !snowflake(member_id)
     || typeof action !== "string" || !ACTIONS.includes(action) || typeof nonce !== "string" || !NONCE.test(nonce)) {
     return new Response(null, { status: 400 });
   }
@@ -261,8 +264,7 @@ function evidence(raw: Read[], guild: string, room: string, member: string) {
       : read === "channel" ? (target === room ? "room" : "other") : read === "guild" ? (target === guild ? "fixture" : "other") : "other";
     if (read !== "voice") return { by, read, as, status, about };
     // A 200 places the member only when it names them, this guild and a room ID; anything less or contradictory is unknown.
-    const channel = status === 200 && body?.user_id === member && body.guild_id === guild && typeof body.channel_id === "string"
-      && SNOWFLAKE.test(body.channel_id)
+    const channel = status === 200 && body?.user_id === member && body.guild_id === guild && snowflake(body.channel_id)
       ? body.channel_id : undefined;
     const saw = channel === room ? "target" : channel ? "elsewhere" : status === 404 && body?.code === 10065 ? "none" : "unknown";
     return { by, read, as, status, about, saw };
@@ -290,7 +292,6 @@ type PermissionData = { owner: string; roles: Map<string, bigint>; overwrites: O
  */
 function permissionData(channel: Record<string, unknown>, server: Record<string, unknown>, held: Record<string, unknown>,
   guild: string, room: string, member: string): PermissionData | null {
-  const id = (value: unknown): value is string => typeof value === "string" && ID.test(value) && BigInt(value) < 1n << 64n;
   const bits = (value: unknown): value is string => typeof value === "string" && BITS.test(value);
   const { permission_overwrites: overwrites } = channel;
   if (channel.id !== room || channel.guild_id !== guild || ![2, 13].includes(channel.type as number) || !Array.isArray(overwrites)

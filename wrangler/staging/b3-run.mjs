@@ -83,7 +83,8 @@ export function outcome(answer, deny = 0n, revision = "candidate") {
   if (status === 403 && received.length === 0 && byPlayer && voice.saw === "target" && checked && !failed && permissions && deny) {
     const expected = Object.entries(BIT_NAMES).filter(([, bit]) => deny & bit).map(([name]) => name);
     const applied = isBits(permissions.overwrite) && (BigInt(permissions.overwrite.deny) & deny) === deny;
-    if (applied && permissions.missing.join() === expected.join()) return "refused";
+    // Element by element: join() would read a nested list as the names it holds.
+    if (applied && permissions.missing.length === expected.length && expected.every((name, at) => permissions.missing[at] === name)) return "refused";
   }
   if (status === 403 && received.length === 0 && byPlayer && (voice.saw === "elsewhere" || voice.saw === "none") && after.length === 0) return "absent";
   if (status === 200 && kind === "pool_busy" && received.length === 0) return "busy";
@@ -101,7 +102,8 @@ async function presence(discord, member, room) {
   }
 }
 
-const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
+/** A Discord snowflake: 17 to 20 digits without a leading zero, below 2^64. */
+const snowflake = (value) => typeof value === "string" && /^[1-9][0-9]{16,19}$/.test(value) && BigInt(value) < 1n << 64n;
 const BITS = /^[0-9]+$/;
 const isBitString = (value) => typeof value === "string" && BITS.test(value);
 /** An overwrite's allow and deny, exactly: two permission strings and nothing else. */
@@ -144,7 +146,7 @@ export async function restore({ discord, journal, fixture }) {
     const saved = await journal.read();
     if (saved === null) return true;
     const { room, member, original } = saved;
-    if (!SNOWFLAKE.test(fixture.room ?? "") || room !== fixture.room || !SNOWFLAKE.test(fixture.member ?? "")
+    if (!snowflake(fixture.room) || room !== fixture.room || !snowflake(fixture.member)
       || member !== fixture.member || !(original === null || isBits(original))) {
       return false;
     }
@@ -261,7 +263,7 @@ export function discordClient(token, guild) {
       const response = await api(`/guilds/${guild}/voice-states/${member}`);
       if (response.status === 404 && (await response.json().catch(() => null))?.code === 10065) return null;
       const state = await json(response);
-      if (state?.user_id !== member || state.guild_id !== guild || !SNOWFLAKE.test(state.channel_id ?? "")) throw new Fault("incomplete voice state");
+      if (state?.user_id !== member || state.guild_id !== guild || !snowflake(state.channel_id)) throw new Fault("incomplete voice state");
       return state.channel_id;
     },
   };
@@ -277,7 +279,7 @@ export async function main(mode, env = process.env) {
   const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = env;
   // A parse error quotes the text it failed on, which holds IDs: a malformed fixture is a configuration error, said plainly.
   const fixture = (() => { try { return JSON.parse(B3_FIXTURE ?? "null"); } catch { return null; } })();
-  if (!ADMIN_TOKEN || !B3_JOURNAL || !SNOWFLAKE.test(fixture?.guild ?? "") || !SNOWFLAKE.test(fixture.room ?? "")) {
+  if (!ADMIN_TOKEN || !B3_JOURNAL || !snowflake(fixture?.guild) || !snowflake(fixture.room)) {
     console.error("b3: incomplete configuration");
     return 2;
   }
@@ -288,7 +290,7 @@ export async function main(mode, env = process.env) {
     return restored ? 0 : 1;
   }
   if (!PROBE_URL?.startsWith("https://") || !/^[a-f0-9]{64}$/.test(PROBE_KEY ?? "") || (B3_REVISION !== "baseline" && B3_REVISION !== "candidate")
-    || !["room", "other", "member", "absent"].every((key) => SNOWFLAKE.test(fixture[key] ?? ""))) {
+    || !["room", "other", "member", "absent"].every((key) => snowflake(fixture[key]))) {
     console.error("b3: incomplete configuration");
     return 2;
   }

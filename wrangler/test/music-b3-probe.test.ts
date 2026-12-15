@@ -18,6 +18,8 @@ const MUSIC = String((1n << 10n) | (1n << 20n) | (1n << 31n));
 // An overwrite the fixture member already holds (Send Messages): every path must leave it exactly as it was.
 const EXISTING = { type: 1, allow: String(1n << 11n), deny: "0" };
 const IDS = [GUILD, ROOM, OTHER, MEMBER, ABSENT];
+// One past Discord's largest ID, which is 2^64 - 1.
+const PAST_LAST_ID = String(1n << 64n), LAST_ID = String((1n << 64n) - 1n);
 // #3423 adds permissions.ts; without it this checkout serves the baseline's music source.
 const SERVED = existsSync(new URL("../src/music/permissions.ts", import.meta.url)) ? "candidate" : "baseline";
 const REVISION = (process.env.B3_REVISION ?? SERVED) as "baseline" | "candidate";
@@ -273,6 +275,8 @@ test("a refusal counts only with every read successful, by the player identity, 
     ["the overwrite denies another bit", (a) => { a.permissions!.overwrite = { allow: "0", deny: String(1n << 20n) }; }],
     ["the player received the command", (a) => { a.received = ["enqueue"]; }],
     ["no voice read at all", (a) => { a.reads.shift(); }],
+    ["each missing bit in its own list", (a) => { a.permissions!.missing = [["use_application_commands"]] as never; }],
+    ["the missing bits nested in a list", (a) => { a.permissions!.missing = [["use_application_commands", "connect"]] as never; }],
     ["the voice read failed yet places the caller in the room", (a) => { a.reads[0]!.status = 503; }],
     ["a read status that is not an HTTP status", (a) => { a.reads[1]!.status = Number(ROOM); }],
     ["missing bits as a string", (a) => { (a.permissions as { missing: unknown }).missing = "use_application_commands"; }],
@@ -285,6 +289,15 @@ test("a refusal counts only with every read successful, by the player identity, 
     assert.equal(outcome(answer, APP), "unproven", label);
   }
   assert.equal(outcome(refusal(), 1n << 20n), "unproven", "a refusal for a bit the case did not deny");
+  // Every denial case the run makes: its own missing bit counts, the same bit in a nested list never does.
+  for (const [name, bit] of [["view_channel", 1n << 10n], ["connect", 1n << 20n], ["use_application_commands", APP]] as const) {
+    for (const action of ["play", "resume", "previous"]) {
+      const denial = { ...refusal(), action, permissions: { missing: [name] as unknown[], overwrite: { allow: "2048", deny: String(bit) } } };
+      assert.equal(outcome(denial as never, bit), "refused", `${action}, ${name} denied`);
+      denial.permissions.missing = [[name]];
+      assert.equal(outcome(denial as never, bit), "unproven", `${action}, ${name} denied, nested`);
+    }
+  }
 });
 
 test("a start counts on the candidate only with every permission read and no missing bit; the baseline reads none", () => {
@@ -486,6 +499,7 @@ test("a voice answer without this member, this guild and a room ID is unknown to
     ["a channel_id that is no ID", { user_id: "ID", guild_id: GUILD, channel_id: "lobby" }],
     ["another user", { user_id: "500000000000000009", guild_id: GUILD, channel_id: OTHER }], ["no user_id", { guild_id: GUILD, channel_id: OTHER }],
     ["another guild", { user_id: "ID", guild_id: "100000000000000009", channel_id: OTHER }], ["no guild_id", { user_id: "ID", channel_id: OTHER }],
+    ["a channel_id past Discord's largest ID", { user_id: "ID", guild_id: GUILD, channel_id: PAST_LAST_ID }],
   ];
   const answer = (body: unknown, id: string) => Response.json(JSON.parse(JSON.stringify(body).replace('"ID"', `"${id}"`)));
   for (const [label, body] of partial) {
@@ -505,6 +519,10 @@ test("a voice answer without this member, this guild and a room ID is unknown to
       existing(runner);
     }
   }
+  // Discord's largest ID is still a room: the player places the member elsewhere, which proves absence.
+  const largest = staging(t);
+  largest.faults.read = (path) => path === `/guilds/${GUILD}/voice-states/${ABSENT}` ? answer({ user_id: "ID", guild_id: GUILD, channel_id: LAST_ID }, ABSENT) : undefined;
+  assert.deepEqual((await runCases({ ...largest, revision: REVISION })).filter((receipt) => receipt.ok === false), []);
 });
 
 test("restore writes nothing for a malformed or wrong-target snapshot, or a room without whole permission data", async (t) => {
@@ -706,6 +724,9 @@ test("what the commands print, which the workflow copies into its summary and lo
   assert.match(printed.join("\n"), /"error": "the call failed"/);
   existing(run);
   assert.equal(await main("restore", { ...env, B3_FIXTURE: `{"guild":"${GUILD}","room":${ROOM}x}` }), 2, "a malformed fixture is a configuration error");
+  for (const key of ["guild", "room", "other", "member", "absent"]) {
+    assert.equal(await main("run", { ...env, B3_FIXTURE: JSON.stringify({ ...run.fixture, [key]: PAST_LAST_ID }) }), 2, `a fixture ${key} past Discord's largest ID`);
+  }
   for (const id of IDS) assert.ok(!printed.join("\n").includes(id), "no ID in anything printed");
 });
 
@@ -716,6 +737,7 @@ test("the probe answers only an authorized, unexpired POST and isolates the musi
   assert.equal((await run.call(body, { method: "GET" })).status, 404);
   assert.equal((await run.call(body, { path: "/interactions" })).status, 404);
   assert.equal((await run.call({ ...body, action: "join" })).status, 400);
+  assert.equal((await run.call({ ...body, channel_id: PAST_LAST_ID })).status, 400, "a room past Discord's largest ID");
   assert.equal((await run.call({ ...body, nonce: undefined })).status, 400, "an answer can be tied to its call only by a nonce");
   assert.equal((await staging(t, { expires: Date.now() - 1 }).call(body)).status, 404);
   const isolated = probeEnv(run.env as never) as Record<string, unknown>;
