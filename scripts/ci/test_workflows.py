@@ -541,6 +541,8 @@ class WorkflowRuleTests(unittest.TestCase):
         self.assertEqual(disarm["if"], "always() && steps.armed.outputs.uploaded == 'true'")
         self.assertIn("--config music.wrangler.toml --env staging", disarm["run"])
         self.assertIn("--pool 0", disarm["run"])
+        self.assertIn("node staging/b3-run.mjs restore", disarm["run"])
+        self.assertNotIn("DELETE", disarm["run"], "cleanup restores the journaled snapshot, never an unconditional delete")
 
     def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
         jobs = self.workflows["staging-migrate.yml"]["jobs"]

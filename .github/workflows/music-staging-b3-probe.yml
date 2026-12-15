@@ -3,8 +3,9 @@ run-name: music B3 probe ${{ inputs.revision }} from ${{ github.sha }}
 
 # Direct test calls, not slash commands: deploys one reviewed revision of the music Worker
 # (wrangler/staging/b3-candidates.json) to two-music-staging behind wrangler/staging/b3-probe.ts,
-# runs the B3 permission cases from TWO Staging with the S2 player identity's real Discord
-# reads, then re-uploads main disarmed.
+# whose player container is synthetic (no process, no audio). It runs the B3 cases from TWO Staging
+# with the S2 player identity's real Discord reads, S3 sitting in the fixture room as the member and
+# S2 as a member in no voice channel, then restores the fixture room and re-uploads main disarmed.
 on:
   workflow_dispatch:
     inputs:
@@ -131,32 +132,26 @@ jobs:
             if (( try >= 12 )); then echo "::error::the listener never joined the fixture room"; exit 1; fi
             sleep 5
           done
-          B3_FIXTURE=$(jq -nc --arg room "$ROOM" --arg other "$OTHER" --arg member "$member" '{room: $room, other: $other, member: $member}') \
-            PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION GUILD_ID=$MUSIC_GUILD_ID \
-            node staging/b3-run.mjs > "$scratch/receipts" && verdict=0 || verdict=$?
+          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" --arg other "$OTHER" --arg member "$member" --arg absent "$player" \
+            '{guild: $guild, room: $room, other: $other, member: $member, absent: $absent}') \
+            PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
+            node staging/b3-run.mjs run > "$scratch/receipts" && verdict=0 || verdict=$?
           { echo '```json'; cat "$scratch/receipts"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$verdict"
-      - name: Re-upload main disarmed, clear the overwrite and verify the served pool
+      - name: Restore the fixture room, re-upload main disarmed and verify the served pool
         if: always() && steps.armed.outputs.uploaded == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
-          LISTENER_TOKEN: ${{ secrets.MUSIC_STAGING_S3_TOKEN }}
           ADMIN_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
-          ROOM: ${{ inputs.channel_id }}
+          MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
         run: |
           set -euo pipefail
-          # The case runner clears its overwrite after every case; this covers a run cut off mid-case.
-          member=$(printf 'header = "Authorization: Bot %s"\n' "$LISTENER_TOKEN" | \
-            curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -r '.id') || member=
-          cleared=000
-          if [[ "$member" =~ ^[1-9][0-9]{16,19}$ && "$ROOM" =~ ^[1-9][0-9]{16,19}$ ]]; then
-            cleared=$(printf 'header = "Authorization: Bot %s"\nheader = "X-Audit-Log-Reason: TWO Staging B3 music permission probe"\n' "$ADMIN_TOKEN" | \
-              curl --config - --silent --output /dev/null --max-time 10 --write-out '%{http_code}' --request DELETE \
-                "https://discord.com/api/v10/channels/$ROOM/permissions/$member" 2> /dev/null) || cleared=000
-          fi
+          # The runner restores after every case. A run cut off mid-case leaves its journal, and only then
+          # does this put the member's overwrite back to the snapshot it took; with no journal it writes nothing.
           restore=0
-          if [[ "$cleared" != 204 && "$cleared" != 404 ]]; then echo "::error::the fixture overwrite was not cleared ($cleared)"; restore=1; fi
+          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" '{guild: $guild}') B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
+            node staging/b3-run.mjs restore || { echo "::error::the fixture room was not restored"; restore=1; }
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -r -- "$scratch"' EXIT
