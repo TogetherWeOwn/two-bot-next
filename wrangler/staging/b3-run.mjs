@@ -105,8 +105,9 @@ const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.all
  */
 export async function restore({ discord, journal, fixture }) {
   try {
+    // Only a missing journal (null) means nothing to restore; any other value must be a whole snapshot.
     const saved = await journal.read();
-    if (!saved) return true;
+    if (saved === null) return true;
     const { room, member, original } = saved;
     if (!SNOWFLAKE.test(fixture.member ?? "") || member !== fixture.member || !(original === null || isBits(original))) {
       return false;
@@ -147,15 +148,20 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
       const needs = caller === "present" ? "room" : "none";
       const receipt = { case: name, action, expected: expect[revision] };
       try {
-        if (deny) {
-          await discord.put(room, member, {
-            allow: String(BigInt(original?.allow ?? 0) & ~deny), deny: String(BigInt(original?.deny ?? 0) | deny) });
-        }
+        // The member's overwrite this case needs, read back from Discord before and after the call: a write Discord ignored,
+        // applied to someone else or undone during the call fails the case whatever the probe answers.
+        const wanted = deny ? { allow: String(BigInt(original?.allow ?? 0) & ~deny), deny: String(BigInt(original?.deny ?? 0) | deny) } : original;
+        const inEffect = async (when) => {
+          if (!same(overwriteIn(await discord.channel(room), fixture, member), wanted)) throw Error(`the case's overwrite was not in effect ${when} the call`);
+        };
+        if (deny) await discord.put(room, member, wanted);
+        await inEffect("before");
         const before = await presence(discord, id, room);
         if (before !== needs) throw Error(`presence was ${before}, the case needs ${needs}`);
         const answer = await probe(action, where === "room" ? room : other, id);
         const after = await presence(discord, id, room);
         if (after !== needs) throw Error(`presence changed to ${after} during the call`);
+        await inEffect("after");
         Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome(answer, deny) });
       } catch (failure) {
         receipt.error = failure instanceof Error ? failure.message : "failed";

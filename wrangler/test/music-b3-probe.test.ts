@@ -77,7 +77,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
       return voice[id] ? Response.json({ user_id: id, channel_id: voice[id] }) : Response.json({ code: 10065 }, { status: 404 });
     }
     if (path === `/guilds/${GUILD}`) return Response.json({ id: GUILD, name, owner_id: "1", roles: [{ id: GUILD, permissions: MUSIC }] });
-    if (path === `/guilds/${GUILD}/members/${id}`) return Response.json({ roles: [] });
+    if (path === `/guilds/${GUILD}/members/${id}`) return Response.json({ user: { id }, roles: [] });
     if (path === `/channels/${id}` && (id === ROOM || id === OTHER)) {
       const list = [...overwrites].filter(([key]) => key.startsWith(`${id}:`)).map(([key, value]) => ({ id: key.split(":")[1], ...value }));
       return Response.json({ id, guild_id: GUILD, type: 2, permission_overwrites: list });
@@ -309,6 +309,52 @@ test("on the candidate, Discord answers that fail, mismatch or come from elsewhe
   }
 });
 
+test("on the candidate, an answer about another member, room or guild than the one asked for proves no refusal", { skip: SERVED !== "candidate" && "needs #3423's source" }, async (t) => {
+  const others: [string, (path: string, run: ReturnType<typeof staging>) => Response | undefined][] = [
+    ["the member lookup answers for another user", (path) => path === `/guilds/${GUILD}/members/${MEMBER}` ? Response.json({ user: { id: ABSENT }, roles: [] }) : undefined],
+    ["the member lookup names no user", (path) => path === `/guilds/${GUILD}/members/${MEMBER}` ? Response.json({ roles: [] }) : undefined],
+    ["the room read answers for another room", (path, run) => path === `/channels/${ROOM}` ? Response.json({ id: OTHER, guild_id: GUILD, type: 2,
+      permission_overwrites: [{ id: MEMBER, ...run.overwrites.get(`${ROOM}:${MEMBER}`) }] }) : undefined],
+    ["the room read places the room in another guild", (path, run) => path === `/channels/${ROOM}` ? Response.json({ id: ROOM,
+      guild_id: "100000000000000009", type: 2, permission_overwrites: [{ id: MEMBER, ...run.overwrites.get(`${ROOM}:${MEMBER}`) }] }) : undefined],
+    ["the guild read answers for another guild", (path) => path === `/guilds/${GUILD}` ? Response.json({ id: "100000000000000009", owner_id: "1",
+      roles: [{ id: GUILD, permissions: MUSIC }] }) : undefined],
+  ];
+  for (const [label, other] of others) {
+    const run = staging(t);
+    run.faults.read = (path) => other(path, run);
+    const receipts = await runCases({ ...run, revision: "candidate" });
+    const first = receipts.find((receipt) => receipt.ok === false);
+    // The candidate reads permissions before a permitted start too, so the first call already proves nothing.
+    assert.deepEqual([first?.case, first?.outcome], ["present, permitted: play", "unproven"], label);
+    assert.equal(receipts.filter((receipt) => receipt.outcome === "refused").length, 0, `${label}: no refusal counts`);
+    existing(run);
+  }
+});
+
+test("on either revision, a denial that is not in effect for the member before and after the call fails the case", async (t) => {
+  const ignored = staging(t);
+  const discord = { ...ignored.discord, put: async () => {} };
+  const receipts = await runCases({ ...ignored, discord, revision: REVISION });
+  assert.deepEqual(receipts.map(({ case: name, ok, error }) => [name, ok, error]).slice(3), [
+    ["present, Use Application Commands denied: play", false, "the case's overwrite was not in effect before the call"],
+    ["final restore", undefined, undefined],
+  ], "a denial write Discord ignored stops the run instead of passing as allowed");
+  const elsewhere = staging(t);
+  const misdirected = { ...elsewhere.discord, put: (room: string, _member: string, bits: { allow: string; deny: string }) => elsewhere.discord.put(room, ABSENT, bits) };
+  const wrong = await runCases({ ...elsewhere, discord: misdirected, revision: REVISION });
+  assert.equal(wrong[3]?.error, "the case's overwrite was not in effect before the call", "a denial written for another member");
+  const reverted = staging(t);
+  let calls = 0;
+  const lapsed = await runCases({ ...reverted, revision: REVISION, probe: async (...args: [string, string, string]) => {
+    const answer = await reverted.probe(...args);
+    if (++calls === 4) reverted.overwrites.set(`${ROOM}:${MEMBER}`, EXISTING);
+    return answer;
+  } });
+  assert.deepEqual([lapsed[3]?.ok, lapsed[3]?.error], [false, "the case's overwrite was not in effect after the call"], "a denial gone by the end of the call");
+  for (const run of [ignored, elsewhere, reverted]) existing(run);
+});
+
 test("a voice 404 that is not Unknown Voice State leaves the member's whereabouts unknown, not absent", async (t) => {
   const run = staging(t);
   run.faults.read = (path) => path === `/guilds/${GUILD}/voice-states/${ABSENT}` ? new Response(null, { status: 404 }) : undefined;
@@ -441,9 +487,18 @@ test("a journal that exists but cannot be read or holds no snapshot fails the re
   const dir = await mkdtemp(join(tmpdir(), "b3-journal-"));
   t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
   assert.equal(await fileJournal(join(dir, "missing.json")).read(), null, "no file: nothing to restore");
-  for (const [name, text] of [["torn.json", "{\"room\":"], ["empty.json", "{}"]]) {
+  for (const value of [false, 0, "", [], {}]) {
+    const held = staging(t);
+    held.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) });
+    await held.journal.write(value);
+    assert.equal(await restore(held), false, `journal ${JSON.stringify(value)}`);
+    assert.deepEqual([held.writes, held.saved()], [[], value], `journal ${JSON.stringify(value)}: no write, evidence kept`);
+  }
+  for (const [name, text] of [["torn.json", "{\"room\":"], ["empty.json", "{}"], ["blank.json", ""], ["null.json", "null"],
+    ["false.json", "false"], ["zero.json", "0"], ["string.json", "\"\""]]) {
     await writeFile(join(dir, name), text);
     assert.equal(await restore({ ...run, journal: fileJournal(join(dir, name)) }), false, name);
+    assert.ok(existsSync(join(dir, name)), `${name}: the journal stays for an operator`);
   }
   assert.deepEqual(run.writes, []);
 });

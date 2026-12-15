@@ -48,9 +48,9 @@ async function fields(read: Kind, response: Response): Promise<Record<string, un
   try {
     const body = await response.clone().json() as Record<string, unknown>;
     if (read === "voice") return { user_id: body.user_id, channel_id: body.channel_id, code: body.code };
-    if (read === "channel") return { guild_id: body.guild_id, permission_overwrites: body.permission_overwrites };
+    if (read === "channel") return { id: body.id, guild_id: body.guild_id, permission_overwrites: body.permission_overwrites };
     if (read === "guild") return { id: body.id, owner_id: body.owner_id, roles: body.roles };
-    if (read === "member") return { roles: body.roles };
+    if (read === "member") return { user_id: (body.user as Record<string, unknown> | undefined)?.id, roles: body.roles };
     return null;
   } catch {
     return null;
@@ -247,9 +247,13 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
  * named this call's objects.
  */
 function evidence(raw: Read[], guild: string, room: string, member: string) {
-  const reads = raw.map(({ by, read, as, status, id, body }) => {
-    const about = read === "voice" || read === "member" ? (id === member ? "caller" : "other")
-      : read === "channel" ? (id === room ? "room" : "other") : read === "guild" ? (id === guild ? "fixture" : "other") : "other";
+  // Whom a successful answer is about by its own body, not by the path asked: a 200 naming someone else is about "other".
+  const named = ({ read, status, id, body }: Read) => status !== 200 ? id : read === "voice" || read === "member" ? body?.user_id : body?.id;
+  const reads = raw.map((entry) => {
+    const { by, read, as, status, id, body } = entry;
+    const target = named(entry) === id ? id : undefined;
+    const about = read === "voice" || read === "member" ? (target === member ? "caller" : "other")
+      : read === "channel" ? (target === room ? "room" : "other") : read === "guild" ? (target === guild ? "fixture" : "other") : "other";
     if (read !== "voice") return { by, read, as, status, about };
     // A 200 places the member only when it names them and a room ID; a 200 without one says nothing about where they are.
     const channel = status === 200 && body?.user_id === member && typeof body.channel_id === "string" && SNOWFLAKE.test(body.channel_id)
@@ -257,10 +261,11 @@ function evidence(raw: Read[], guild: string, room: string, member: string) {
     const saw = channel === room ? "target" : channel ? "elsewhere" : status === 404 && body?.code === 10065 ? "none" : "unknown";
     return { by, read, as, status, about, saw };
   });
+  // Permissions come only from successful player reads after the last voice read that are about this call's objects.
   const voice = raw.map(({ read }) => read).lastIndexOf("voice");
-  const after = voice < 0 ? [] : raw.slice(voice + 1);
-  const answer = (kind: Kind, id: string) => after.find((read) => read.read === kind && read.status === 200 && read.as === "player" && read.id === id)?.body;
-  const [channel, server, held] = [answer("channel", room), answer("guild", guild), answer("member", member)];
+  const answer = (kind: Kind, about: string) => raw[reads.findIndex((read, at) => at > voice && read.read === kind
+    && read.status === 200 && read.as === "player" && read.about === about)]?.body;
+  const [channel, server, held] = [answer("channel", "room"), answer("guild", "fixture"), answer("member", "caller")];
   let permissions: { missing: string[]; overwrite: { allow: string; deny: string } | null } | null = null;
   try {
     if (channel && server && held && channel.guild_id === guild && server.id === guild) {
