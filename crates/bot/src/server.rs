@@ -331,7 +331,15 @@ pub(crate) struct ReadinessReport {
     pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
-    pub(crate) database_access: DatabaseAccess,
+}
+
+/// `/readyz` body: the shared readiness report plus the login check, which
+/// only `/readyz` runs.
+#[derive(serde::Serialize)]
+pub(crate) struct ReadyzReport {
+    #[serde(flatten)]
+    report: ReadinessReport,
+    database_access: DatabaseAccess,
 }
 
 /// The bot's own database login checked against the runtime grants. Reported,
@@ -447,7 +455,6 @@ pub(crate) async fn readiness(
     let (code, health) = with_token_state(code, health, token_invalid);
     let statbot_capture_active =
         statbot_capture_ready(&health, state.statbot_capture_writers.get());
-    let database_access = database_access(state).await;
     let (build_id, deploy_id) = deploy_stamp();
     (
         code,
@@ -460,7 +467,6 @@ pub(crate) async fn readiness(
             deploy_id,
             statbot_capture_active,
             gateway_startup: two_bot_core::metrics::global().gateway_startup(),
-            database_access,
         },
     )
 }
@@ -471,9 +477,17 @@ async fn readyz(
         crate::jobs::SharedStatus,
     )>,
     axum::Extension(guard): axum::Extension<Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>>,
-) -> (StatusCode, Json<ReadinessReport>) {
+) -> (StatusCode, Json<ReadyzReport>) {
+    // Check the login first, so gateway and token state are sampled after it.
+    let database_access = database_access(&state).await;
     let (code, report) = readiness(&state, &jobs, guard.snapshot().token_invalid).await;
-    (code, Json(report))
+    (
+        code,
+        Json(ReadyzReport {
+            report,
+            database_access,
+        }),
+    )
 }
 
 /// Stamped build identity, always 200: deploy records read what serves

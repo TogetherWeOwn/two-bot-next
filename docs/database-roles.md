@@ -268,8 +268,9 @@ other databases in the PostgreSQL cluster, RLS policy behavior, arbitrary change
 view/function definitions, or the contents of the website projection. These
 remain deployment/review responsibilities. Audit actual login bindings for
 superuser/bypass attributes, direct grants, database ownership, and additional
-memberships; do not rely on group verification alone. The bot audits its own
-login (below); the reader and migrator logins still need the operator's audit.
+memberships; do not rely on group verification alone. That audit covers every
+login, the bot's included: the bot's own check (below) proves only that its
+login has the runtime access and is not a table owner or privileged role.
 
 ### Runtime login check
 
@@ -277,9 +278,11 @@ The gateway's `DATABASE_URL` login is a Worker secret, so no workflow or
 operator tool can connect as it. The bot checks it instead: every `/readyz`
 carries `database_access`, the result of `sql/verify_runtime_login.sql` run as
 that login in a read-only transaction. It passes only when the login inherits
-`two_bot_runtime`, is not a migrator member, object owner or privileged role,
-and holds the runtime privileges on every table in the serving build's
-matrix. So a grant to the runtime group reaches it. The field never gates readiness.
+`two_bot_runtime`, is not a migrator member, owner of a matrix table or
+privileged role, and holds the runtime privileges on every table in the serving
+build's matrix. So a grant to the runtime group reaches it. It checks minimum
+access only: extra direct grants and database or schema ownership are left to
+the operator's audit above. The field never gates readiness.
 `/readyz` is public, so it shows only the verdict, a finding count and
 `target`, the first 16 hex digits of SHA-256 of the database name. Findings go
 to the container log as `msg=runtime_database_access` when they change.
@@ -293,7 +296,9 @@ curl -s "$WORKER_URL/readyz" |
 
 Use the Worker URL, serving SHA and database name of the environment:
 `STAGING_WORKER_URL` with the preview head and `staging_database`, or
-`PRODUCTION_WORKER_URL` with `main` and `TWO_BOT_PRODUCTION_DATABASE`. Exit 0
+`PRODUCTION_WORKER_URL` with the full SHA of the latest successful
+`deploy-production.yml` run (not the head of `main`, which can be ahead of what
+serves) and `TWO_BOT_PRODUCTION_DATABASE`. Exit 0
 is a pass. Exit 1 says what failed without echoing the body. A wrong `target`
 means the bot is on another database; the match is by name only, so the Worker
 URL and SHA are what bind the host and branch.
@@ -301,9 +306,11 @@ URL and SHA are what bind the host and branch.
 For a migration that grants the runtime group a new table:
 
 1. Before merging, read the check on the serving build. A pass proves the
-   login inherits the group the migration grants to. Anything else, including
-   `runtime group missing` in the log, means the grant would skip or miss the
-   login: stop.
+   login inherits the group the migration grants to. Stop on anything else.
+   `unavailable` is inconclusive: read it again. A fail is a missed grant only
+   when the log shows `runtime group missing`, `login is not a runtime group
+   member` or `login does not inherit the runtime group`; fix any other finding
+   before merging too.
 2. After the deploy, confirm the migration applied: `migrate_apply` succeeded
    for the versions in the `production-migrate-plan` manifest's
    `pending_before` (staging: the `staging-migrate.yml` apply run). Have the

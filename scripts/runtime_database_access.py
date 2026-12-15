@@ -62,16 +62,29 @@ def judge(raw, expected_sha, expected_database):
     return 1, FAILED
 
 
+class Parser(argparse.ArgumentParser):
+    def error(self, message):
+        # argparse quotes a rejected argument back; name the problem without it.
+        self.reject("missing or unrecognized arguments")
+
+    def reject(self, problem):
+        self.exit(2, self.format_usage() + "error: " + problem + "\n")
+
+
 def main(argv=None, stdin=None):
-    parser = argparse.ArgumentParser(description="Judge the bot's database login from /readyz.")
+    parser = Parser(prog="runtime_database_access.py", description="Judge the bot's database login from /readyz.")
     parser.add_argument("--expected-sha", required=True, help="40-hex commit the environment serves")
     parser.add_argument("--expected-database", required=True, help="pinned database name (a var, never a URL)")
     args = parser.parse_args(argv)
     if not SHA.fullmatch(args.expected_sha):
-        parser.error("--expected-sha must be a 40-hex commit")
+        parser.reject("--expected-sha must be a 40-hex commit")
     database = args.expected_database.strip()
+    try:
+        database.encode("utf-8")
+    except UnicodeEncodeError:
+        database = ""
     if not database or any(mark in database for mark in "@/:?"):
-        parser.error("--expected-database must be a bare database name")
+        parser.reject("--expected-database must be a bare database name")
     raw = read_with_overflow(stdin or sys.stdin.buffer, MAX_BYTES)
     if len(raw) > MAX_BYTES:
         code, message = 1, "readiness is over the size cap"

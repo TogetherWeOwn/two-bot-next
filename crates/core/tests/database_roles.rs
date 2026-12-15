@@ -1380,10 +1380,19 @@ async fn runtime_login_probes(pool: &PgPool, roles: &[String]) -> Result<(), sql
             .await?;
         let reported = database_roles::verify_login(&bot).await;
         bot.close().await;
+        let reported = reported?;
         let digest = <sha2::Sha256 as sha2::Digest>::digest(scratch.as_bytes());
         require(
-            reported?.target == hex::encode(&digest[..8]),
+            reported.target == hex::encode(&digest[..8]),
             "login check target is not the hashed database name",
+        )?;
+        // The shipped check names groups this cluster isolates, so the member
+        // fails it: the wrapper must return exactly those findings.
+        let unrewritten =
+            login_findings(pool, &member, &database_roles::login_verification_sql()).await?;
+        require(
+            !unrewritten.is_empty() && reported.findings == unrewritten,
+            "login check wrapper did not return the check's findings",
         )?;
 
         let stranger_found = login_findings(pool, &stranger, &check).await?;

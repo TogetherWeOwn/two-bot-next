@@ -83,6 +83,11 @@ ingress gate below admits them.
   process and gateway readiness, not action-service, settings-store or
   general database readiness; supervised-job status is informational only and
   never changes the readiness code (`crates/bot/src/server.rs:139`).
+  `/readyz` alone also runs the bot's own database login check and publishes
+  `database_access`: a verdict, a finding count and the first 16 hex digits of
+  SHA-256 of the database name. The hash lets an operator match a pinned name;
+  it does not hide the name from anyone who can guess it. The findings go only
+  to the container log, and the field never changes the readiness code.
   `/healthz` reaches the Container only there: the Worker forwards only exact
   `/health` and `/readyz` to the DO (`wrangler/src/index.ts:313`), the DO
   forwards only those two (`:123-128`), and at the Worker level `/healthz` is

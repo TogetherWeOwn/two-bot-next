@@ -69,10 +69,18 @@ class RuntimeDatabaseAccessTest(unittest.TestCase):
         self.assertEqual(run(body(build_revision="b" * 40)), run(body(build_revision="c" * 40)))
 
     def test_bad_pins_are_usage_errors(self):
-        for sha, database in (("abc", DATABASE), (SHA, "postgres://h/db"), (SHA, " ")):
-            with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as raised:
-                access.main(["--expected-sha", sha, "--expected-database", database], io.BytesIO(b"{}"))
-            self.assertEqual(raised.exception.code, 2)
+        secret = "postgres://user:pw@host/two_bot"
+        for args in (["--expected-sha", "abc", "--expected-database", DATABASE],
+                     ["--expected-sha", SHA, "--expected-database", "postgres://h/db"],
+                     ["--expected-sha", SHA, "--expected-database", " "],
+                     ["--expected-sha", SHA, "--expected-database", "two_bot\udcff"],
+                     ["--expected-sha", SHA, "--expected-database", DATABASE, secret],
+                     ["--expected-sha", SHA, "--expected-database", DATABASE, "--" + secret]):
+            err = io.StringIO()
+            with redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+                access.main(args, io.BytesIO(b"{}"))
+            self.assertEqual(raised.exception.code, 2, args)
+            self.assertNotIn("pw@", err.getvalue())
 
     def test_oversized_body_is_refused(self):
         self.assertEqual(run(b" " * (access.MAX_BYTES + 1))[0], 1)
