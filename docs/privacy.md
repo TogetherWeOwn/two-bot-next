@@ -191,7 +191,28 @@ deletes the row. Backups never include it, so a restore cannot bring back a with
 choice. A release older than migration 0509 grants level roles on every level-up, so a release that
 lets members choose must ship after one that enforces the choice: an automatic rollback then restores
 an image that still honors every saved choice. Once any member has chosen, roll back only to a build
-that enforces the choice. Migrations 0509 and 0510 stay installed; an older build ignores the table.
+that enforces the choice.
+
+From 0509 on, never restore a build without choice-aware deletion support. Such a build does not
+ignore the table: its erasure plan does not cover the table's member column, so it holds every member
+erasure and guild purge as a schema gap, with grants or without them. Two release failures leave one
+serving anyway. If 0510 fails after 0509 commits, `migrate_apply` stops the deploy and the previous
+release keeps serving. If the new build fails its `/readyz` gate, the workflow rolls back to the
+pre-deploy image. Either way, act at once:
+
+1. Repair the cause through a reviewed change. For 0510, reapply the role plan
+   ([database-roles.md](database-roles.md)). For a failed gate, fix forward.
+2. Redeploy `main` with a build that has choice-aware deletion support, so any pending migration
+   applies and that build serves.
+3. Verify access: `two-bot db roles verify` reports nothing for the table, and the new build's
+   `/readyz` `database_access` reads `pass`.
+4. Let the backlog drain. Queued requests keep their original request time, so each 72-hour deadline
+   still counts from when the member asked. Retention runs every 15 minutes and completes at most 25
+   erasures a run. A request past 72 hours is a privacy incident that stays open after it completes.
+5. Replay every guild removal logged `operator replay required` during the window, as described
+   under the guild-purge queue below. Purges already in the queue complete on their own.
+
+Never drop the table, change a request time or edit the migration ledger.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.
