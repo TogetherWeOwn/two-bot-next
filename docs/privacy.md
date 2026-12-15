@@ -213,6 +213,7 @@ pre-deploy image. Either way, act at once:
    under the guild-purge queue below. Purges already in the queue complete on their own.
 
 Never drop the table, change a request time or edit the migration ledger.
+
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.
