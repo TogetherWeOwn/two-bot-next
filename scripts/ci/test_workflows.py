@@ -264,6 +264,39 @@ class ProductionStatusTests(unittest.TestCase):
         with self.assertRaisesRegex(status.GateError, "production_environment_not_main_only"):
             status.environment_policy("true", Mock(side_effect=[settings, branches]))
 
+    def test_running_mode_comes_only_from_the_active_running_version(self):
+        version = "11111111-1111-1111-1111-111111111111"
+        owner = {"deploymentId": version, "phase": "active", "epoch": 49, "actor": "private-marker"}
+        unset = {"effective": "legacy", "basis": "unset"}
+        unreadable = {"effective": "unknown", "basis": "unreadable"}
+        cases = (
+            ({"onboardingMode": "session"}, unreadable, "session", "runtime"),
+            ({"onboardingMode": "anchor"}, unreadable, "anchor", "runtime"),
+            ({"onboardingMode": "legacy"}, unset, "legacy", "runtime"),
+            ({"onboardingMode": "invalid"}, unreadable, "unknown", "runtime_invalid"),
+            ({"onboardingMode": "private-marker-mode"}, unreadable, "unknown", "runtime_unavailable"),
+            ({"onboardingMode": ["session"]}, unreadable, "unknown", "runtime_unavailable"),
+            ({}, unreadable, "unknown", "runtime_unavailable"),
+            ({"onboardingMode": "session"}, unset, "unknown", "binding_conflict"),
+            ({"onboardingMode": "session", "running": False}, unreadable, "unknown", "not_running"),
+            ({"onboardingMode": "session", "running": False, "owner": owner | {"phase": "fenced"}},
+             unreadable, "unknown", "not_running"),
+            ({"onboardingMode": "session", "running": False, "owner": None}, unreadable, "unknown", "not_running"),
+        )
+        for patch, binding, effective, basis in cases:
+            state = {"deploymentId": version, "running": True, "owner": owner} | patch
+            with self.subTest(patch=patch, binding=binding):
+                projected = self.status.ownership_projection(state, version, binding)
+                self.assertEqual(projected["onboarding_mode"], {"effective": effective, "basis": basis})
+                self.assertNotIn("private-marker", json.dumps(projected))
+        stale = {"deploymentId": "22222222-2222-2222-2222-222222222222", "running": True, "owner": owner,
+                 "onboardingMode": "session"}
+        with self.assertRaisesRegex(self.status.GateError, "ownership_deployment_mismatch"):
+            self.status.ownership_projection(stale, version, unreadable)
+        with self.assertRaisesRegex(self.status.GateError, "ownership_target_mismatch"):
+            self.status.ownership_projection(stale | {"deploymentId": version, "owner": owner | {"deploymentId": "old"}},
+                                             version, unreadable)
+
     def test_bracket_and_fail_closed_projection(self):
         status, fixture = self.status, self.fixture
         account = "c" * 32
@@ -283,7 +316,8 @@ class ProductionStatusTests(unittest.TestCase):
         report = observe()
         self.assertEqual([call.args[0] for call in client.api.call_args_list], list(before) * 2)
         read.assert_called_once()
-        self.assertEqual(report["ownership"], {"phase": "active", "epoch": 49, "running": True, "owner_actor": "redacted"})
+        self.assertEqual(report["ownership"], {"phase": "active", "epoch": 49, "running": True, "owner_actor": "redacted",
+                                               "onboarding_mode": {"effective": "unknown", "basis": "runtime_unavailable"}})
         self.assertEqual(report["worker"]["onboarding_mode"], {"effective": "legacy", "basis": "unset"})
         for private in ("private-marker", account):
             self.assertNotIn(private, json.dumps(report))

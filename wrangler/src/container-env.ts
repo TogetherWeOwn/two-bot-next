@@ -331,6 +331,15 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_OPS_CONFIG_TOKEN: SECRET,
 };
 
+export type OnboardingMode = "legacy" | "session" | "anchor" | "invalid";
+
+/** Mirrors `OnboardingGates::from_map`: the mode the Container parses from these start vars. */
+export function onboardingMode(vars: Readonly<Record<string, string>>): OnboardingMode {
+  const raw = Object.hasOwn(vars, "TWO_ONBOARDING_MODE") ? vars.TWO_ONBOARDING_MODE : undefined;
+  if (raw === undefined || raw === "" || raw === "legacy") return "legacy";
+  return raw === "session" || raw === "anchor" ? raw : "invalid";
+}
+
 export function forwardedFlagVars(env: object): Record<string, string> {
   const source = env as Readonly<Record<string, unknown>>;
   const vars: Record<string, string> = {};

@@ -54,6 +54,7 @@ import {
   forwardedDiscordIdVars,
   forwardedFlagVars,
   isSnowflake,
+  onboardingMode,
   type ForwardedDiscordIdEnv,
   type ForwardedFlagEnv,
 } from "./container-env.ts";
@@ -1813,7 +1814,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           const recovery = pin !== undefined && evidence.runtimeDatabaseFingerprint === pin
             ? { runtimeDatabaseStartupGuard: true } : {};
           return Response.json({ deploymentId: id, owner: owner ?? null,
-            running: this.ctx.container?.running ?? false, ...evidence, ...recovery }, {
+            running: this.ctx.container?.running ?? false, onboardingMode: onboardingMode(this.envVars),
+            ...evidence, ...recovery }, {
             headers: withSecurityHeaders({ "cache-control": "no-store", "x-two-bot-exact-takeover": "1" }),
           });
         }

@@ -49,6 +49,18 @@ test('abbreviated records and supplied valid audit fields survive without synthe
     state({ owner: { ...audit, phase: 'fenced' } }));
 });
 
+test('passes through only an allowed onboarding mode', () => {
+  for (const onboardingMode of ['legacy', 'session', 'anchor', 'invalid']) {
+    assert.deepEqual(parseOwnershipResponse(state({ onboardingMode })), state({ onboardingMode }));
+    assert.deepEqual(parseOwnershipResponse(state({ owner: null, onboardingMode })), state({ owner: null, onboardingMode }));
+  }
+  for (const onboardingMode of [LEAK, '', 'Session', ['session'], null, 1]) {
+    const parsed = parseOwnershipResponse(state({ onboardingMode }));
+    assert.deepEqual(parsed, state());
+    assert.equal(JSON.stringify(parsed).includes(LEAK), false);
+  }
+});
+
 for (const script of ['ownership-control.mjs', 'production-ownership-control.mjs']) {
   const scriptPath = new URL(script, import.meta.url).pathname;
   const env = {
