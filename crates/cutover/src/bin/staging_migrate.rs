@@ -1,7 +1,7 @@
 //! Migration entrypoint with an explicit staging/production target.
 //!
 //! ```text
-//! staging-migrate --target staging|production --plan|--apply|--deletion-status
+//! staging-migrate --target staging|production --plan|--apply|--deletion-status|--absent-servers
 //!   --source-sha <40hex>
 //!   --staging-host <host> --staging-database <db> [--staging-branch-id <branch>]
 //!   (staging only)
@@ -43,13 +43,18 @@
 //! `--deletion-status` uses the plan binding to print private queue counts; see
 //! `two_bot_cutover::staging_migrate::run_deletion_status`. Never send its
 //! stdout to a log of this public repository.
+//!
+//! `--absent-servers --application-id <bot id>` uses the same binding and the
+//! bot's DISCORD_TOKEN, and only reads both. See docs/runbook.md, "Data kept for
+//! servers the bot left".
 //! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout).
 
 #![allow(clippy::print_stdout)]
 
+use two_bot_cutover::rest::RestClient;
 use two_bot_cutover::staging_migrate::{
-    run, run_deletion_status, run_release_classification, run_release_inverse, Request, RunError,
-    Target, PLAN_URL_ENV, PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
+    run, run_absent_servers, run_deletion_status, run_release_classification, run_release_inverse,
+    Request, RunError, Target, PLAN_URL_ENV, PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
 };
 
 fn main() {
@@ -61,6 +66,7 @@ fn real_main() -> i32 {
     let mut apply = None;
     let mut classify = false;
     let mut deletion_status = false;
+    let mut absent_servers = false;
     let mut values = std::collections::HashMap::new();
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
@@ -68,6 +74,7 @@ fn real_main() -> i32 {
             "--plan" => apply = Some(false),
             "--apply" => apply = Some(true),
             "--deletion-status" => deletion_status = true,
+            "--absent-servers" => absent_servers = true,
             "--classify-interrupted-release" => classify = true,
             "--target"
             | "--source-sha"
@@ -84,6 +91,7 @@ fn real_main() -> i32 {
             | "--plan-manifest-sha256"
             | "--store-plan-manifest-sha256"
             | "--plan-run-id"
+            | "--application-id"
             | "--inverse-attendance-fence-sha256"
             | "--plan-manifest-path" => match it.next() {
                 Some(v) => {
@@ -94,10 +102,11 @@ fn real_main() -> i32 {
             other => return refused(&format!("unknown argument {other}")),
         }
     }
-    if deletion_status && (apply.is_some() || classify) {
-        return refused("--deletion-status runs alone");
+    let reading = deletion_status || absent_servers;
+    if reading && (apply.is_some() || classify || deletion_status == absent_servers) {
+        return refused("--deletion-status and --absent-servers each run alone");
     }
-    let Some(apply) = apply.or(deletion_status.then_some(false)) else {
+    let Some(apply) = apply.or(reading.then_some(false)) else {
         return refused("choose exactly --plan or --apply");
     };
     if classify && (!apply || values.contains_key("--inverse-attendance-fence-sha256")) {
@@ -177,6 +186,10 @@ fn real_main() -> i32 {
         if deletion_status {
             return run_deletion_status(&req).await;
         }
+        if absent_servers {
+            let rest = bot_rest()?;
+            return run_absent_servers(&req, &rest, &get("--application-id")).await;
+        }
         match (classify, values.get("--inverse-attendance-fence-sha256")) {
             (true, _) => run_release_classification(&req).await,
             (false, Some(fence)) => run_release_inverse(&req, fence).await,
@@ -194,6 +207,26 @@ fn real_main() -> i32 {
             1
         }
     }
+}
+
+/// The bot's own token. Only a loopback mock may stand in for Discord.
+fn bot_rest() -> Result<RestClient, RunError> {
+    let Some(token) = std::env::var("DISCORD_TOKEN")
+        .ok()
+        .filter(|token| !token.is_empty())
+    else {
+        return Err(RunError::Refused("DISCORD_TOKEN is required".to_owned()));
+    };
+    let base = std::env::var("DISCORD_API_BASE").ok();
+    if base.as_deref().is_some_and(|base| {
+        base.strip_prefix("http://127.0.0.1:")
+            .is_none_or(|port| port.parse::<u16>().is_err())
+    }) {
+        return Err(RunError::Refused(
+            "DISCORD_API_BASE must be loopback".to_owned(),
+        ));
+    }
+    Ok(RestClient::with_proxy(token, base))
 }
 
 fn refused(message: &str) -> i32 {

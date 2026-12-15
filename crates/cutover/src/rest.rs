@@ -128,6 +128,26 @@ impl RestClient {
             .ok_or(RestError::Refused { status: 404 })
     }
 
+    /// One GET without retries, for callers that must tell Discord's refusals
+    /// apart from an outage.
+    pub(crate) async fn read_once(&self, path: &str) -> Result<(u16, Vec<u8>), RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        let transport = self
+            .inner
+            .transport
+            .as_ref()
+            .map_err(|e| RestError::Wire(e.clone()))?;
+        self.pace().await;
+        let request = RequestBuilder::raw(Method::Get, path.to_owned()).build()?;
+        self.inner.requests.fetch_add(1, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (response, _) = transport
+            .send_request(&request, Some(deadline))
+            .await
+            .map_err(RestError::Wire)?;
+        Ok((response.status, response.body))
+    }
+
     pub(crate) async fn history_channel(
         &self,
         id: Id<ChannelMarker>,

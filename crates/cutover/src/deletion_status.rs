@@ -79,11 +79,8 @@ pub async fn run_deletion_status(req: &Request) -> Result<Value, RunError> {
     result
 }
 
-async fn read(req: &Request, pool: &PgPool) -> Result<Value, RunError> {
-    let mut conn = pool.acquire().await.map_err(unreadable)?;
-    refuse_migrator_member_plan_login(&mut conn).await?;
-    drop(conn);
-
+/// One read-only snapshot through the plan login.
+pub(super) async fn snapshot(pool: &PgPool) -> Result<sqlx::PgTransaction<'static>, RunError> {
     let mut tx = pool.begin().await.map_err(unreadable)?;
     // row_security = off makes a hidden row an error instead of a lower count.
     sqlx::raw_sql(
@@ -96,6 +93,12 @@ async fn read(req: &Request, pool: &PgPool) -> Result<Value, RunError> {
     .execute(&mut *tx)
     .await
     .map_err(unreadable)?;
+    refuse_migrator_member_plan_login(&mut tx).await?;
+    Ok(tx)
+}
+
+async fn read(req: &Request, pool: &PgPool) -> Result<Value, RunError> {
+    let mut tx = snapshot(pool).await?;
     let queues: Queues = sqlx::query_as(QUEUES)
         .bind(OffsetDateTime::now_utc())
         .bind(CHOICES_MIGRATION)
@@ -158,13 +161,10 @@ async fn choices(
     Ok((state, Some(rows)))
 }
 
-fn unreadable(error: sqlx::Error) -> RunError {
+pub(super) fn unreadable(error: sqlx::Error) -> RunError {
     let code = error
         .as_database_error()
         .and_then(|database| database.code().map(std::borrow::Cow::into_owned))
         .unwrap_or_else(|| "connection".to_owned());
-    RunError::Failed(
-        format!("deletion status unreadable [cause={code}]"),
-        Value::Null,
-    )
+    RunError::Failed(format!("database unreadable [cause={code}]"), Value::Null)
 }

@@ -2566,3 +2566,548 @@ async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResul
     fx.finish().await?;
     result
 }
+
+const BOT: &str = "800000000000000001";
+const ACTIVE: u64 = 900_000_000_000_000_500;
+const GONE: u64 = 900_000_000_000_000_007;
+const UNKNOWN_GUILD: (u16, &str) = (404, r#"{"message":"Unknown Guild","code":10004}"#);
+
+/// Discord's answers about the bot's servers: the paged list, and one direct
+/// read per server. A server without an override is read as listed.
+#[derive(Clone, Default)]
+struct Discord {
+    listed: Vec<u64>,
+    direct: Vec<(u64, (u16, &'static str))>,
+    list_fails: bool,
+    list_repeats: bool,
+}
+
+impl Discord {
+    fn answer(&self, path: &str) -> (u16, String) {
+        let server = |id: &u64| json!({"id": id.to_string(), "name": "synthetic"});
+        if path.ends_with("/users/@me") {
+            return (200, json!({"id": BOT}).to_string());
+        }
+        if let Some((_, id)) = path.split_once("/guilds/") {
+            let id: u64 = id.parse().expect("server id");
+            if let Some((_, (status, body))) = self.direct.iter().find(|(server, _)| *server == id)
+            {
+                return (*status, (*body).to_owned());
+            }
+            return if self.listed.contains(&id) {
+                (200, server(&id).to_string())
+            } else {
+                (UNKNOWN_GUILD.0, UNKNOWN_GUILD.1.to_owned())
+            };
+        }
+        assert!(
+            path.contains("/users/@me/guilds?limit=200&after="),
+            "{path}"
+        );
+        if self.list_fails {
+            return (503, "{}".to_owned());
+        }
+        let after: u64 = path
+            .rsplit('=')
+            .next()
+            .and_then(|id| id.parse().ok())
+            .expect("after");
+        let mut listed = self.listed.clone();
+        listed.sort_unstable();
+        let page: Vec<Value> = listed
+            .iter()
+            .filter(|id| self.list_repeats || **id > after)
+            .take(200)
+            .map(server)
+            .collect();
+        (200, json!(page).to_string())
+    }
+
+    /// Serve until the test process ends.
+    fn serve(self) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut buffer = [0u8; 8192];
+                let read = stream.read(&mut buffer).unwrap_or(0);
+                let request = String::from_utf8_lossy(&buffer[..read]).into_owned();
+                let mut line = request.split(' ');
+                assert_eq!(line.next(), Some("GET"), "the check only reads");
+                let (status, body) = self.answer(line.next().unwrap_or_default());
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        base
+    }
+}
+
+/// A removal while the bot was down leaves no log line and no queue row. The
+/// check must still find the data, must never read doubt as `clear`, and must
+/// never name a server, count one or date its removal.
+// Not ignored, so CI runs it: it fails when a migration changes a table the check does not know.
+#[tokio::test]
+async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
+    use two_bot_cutover::retention::{
+        cancel_guild_purge, handle_guild_delete, run_retention, RetentionMode,
+    };
+
+    let fx = Fixture::new().await?;
+    let result = async {
+        let pool = fx.migrator_pool().await?;
+        Migrator::with_migrations(
+            two_bot_cutover::staging_migrate::MIGRATOR
+                .iter()
+                .cloned()
+                .collect(),
+        )
+        .run(&pool)
+        .await?;
+        two_bot_store::migrate(&pool).await?;
+        pool.close().await;
+        let admin = PgPoolOptions::new()
+            .connect_with(admin_options(&fx.host, &fx.database))
+            .await?;
+        // A migration changed a table. Check that a purge still finds every server's
+        // rows there, then apply these lines to src/absent_servers_layout.txt.
+        let changes =
+            two_bot_cutover::staging_migrate::layout_changes(&mut *admin.acquire().await?).await?;
+        assert!(changes.is_empty(), "{}", changes.join("\n"));
+        sqlx::raw_sql(
+            "DO $$ BEGIN CREATE ROLE two_bot_runtime NOLOGIN;
+             EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;
+             GRANT USAGE ON SCHEMA public TO two_bot_runtime;
+             GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+             GRANT SELECT ON ALL TABLES IN SCHEMA public TO two_bot_migrator_ro",
+        )
+        .execute(&admin)
+        .await?;
+        let run = |discord: Discord, application: &'static str| {
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"));
+            command
+                .args([
+                    "--target",
+                    "staging",
+                    "--absent-servers",
+                    "--source-sha",
+                    SHA,
+                ])
+                .args([
+                    "--staging-host",
+                    &fx.host,
+                    "--staging-database",
+                    &fx.database,
+                ])
+                .args([
+                    "--recovery-evidence-ref",
+                    "fixture",
+                    "--acl-plan-ref",
+                    "fixture",
+                ])
+                .args(["--application-id", application])
+                .env("TWO_DATABASE_TLS", "local-only")
+                .env(
+                    "TWO_BOT_STAGING_PLAN_DATABASE_URL",
+                    fx.url(&fx.rologin, &fx.database),
+                )
+                .env("DISCORD_TOKEN", "synthetic-token")
+                .env("DISCORD_API_BASE", discord.serve());
+            async move {
+                let out = command.output().await.expect("spawn staging-migrate");
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+                for private in ["9000000000", "synthetic"] {
+                    assert!(
+                        !format!("{stdout}{stderr}").contains(private),
+                        "{stdout}{stderr}"
+                    );
+                }
+                (out.status.code(), stdout, stderr)
+            }
+        };
+        let check = |discord: Discord| {
+            let reading = run(discord, BOT);
+            async move {
+                let (code, stdout, stderr) = reading.await;
+                assert_eq!(code, Some(0), "{stderr}");
+                manifest(&stdout)
+            }
+        };
+        // A read the check may not make gives no verdict at all.
+        let refused = |discord: Discord, why: &'static str| {
+            let reading = run(discord, BOT);
+            async move {
+                let (code, stdout, stderr) = reading.await;
+                assert_eq!((code, stdout.trim()), (Some(1), "null"), "{stderr}");
+                assert!(stderr.contains(why), "{stderr}");
+            }
+        };
+        let grant = |sql: &'static str| sqlx::raw_sql(sql).execute(&admin);
+        let verdict =
+            |report: &Value| json!([report["state"], report["findings"], report["reasons"]]);
+        let joined = Discord {
+            listed: vec![ACTIVE],
+            ..Discord::default()
+        };
+        let clear = json!(["clear", [], []]);
+        let missed = json!(["open", ["absent_not_queued"], []]);
+        let unverified = |reason: &str| json!(["unverified", [], [reason]]);
+        let seed = |server: u64, at: &'static str| {
+            sqlx::query(
+                "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)
+                 VALUES ($1, '7', 1, 1, now() - $2::interval)",
+            )
+            .bind(server.to_string())
+            .bind(at)
+            .execute(&admin)
+        };
+
+        // The server the bot is in, listed on the second page, and an action that
+        // belongs to no server.
+        seed(ACTIVE, "1 hour").await?;
+        grant(
+            "INSERT INTO internal_idempotency
+                 (caller_hash, key_hash, action, payload_hash, state)
+             VALUES (repeat('a', 64), repeat('b', 64), 'settings.get', repeat('c', 64), 'in_flight')",
+        )
+        .await?;
+        let many = Discord {
+            listed: (1..=200).chain([ACTIVE]).collect(),
+            ..Discord::default()
+        };
+        let report = check(many).await;
+        assert_eq!(verdict(&report), clear);
+        assert_eq!(report["kept_after_purge"], "none");
+        assert_eq!(report["queue_access"]["runtime_group_now"], true);
+        assert!(
+            report["queue_access"]["migration_started_at"].is_string(),
+            "{report}"
+        );
+
+        // A server it left unseen. The age of the rows never becomes a removal date.
+        let mut ages = Vec::new();
+        for age in ["1 hour", "900 days"] {
+            seed(GONE, age).await?;
+            let mut report = check(joined.clone()).await;
+            assert_eq!(verdict(&report), missed);
+            report["as_of"].take();
+            ages.push(report);
+            sqlx::query("DELETE FROM member_levels WHERE guild_id = $1")
+                .bind(GONE.to_string())
+                .execute(&admin)
+                .await?;
+        }
+        assert_eq!(ages[0], ages[1]);
+        seed(GONE, "1 hour").await?;
+        let (_, queues, _) = fx
+            .run(
+                "--deletion-status",
+                Some(fx.url(&fx.rologin, &fx.database)),
+                &fx.host,
+                &fx.database,
+                RunExpect::default(),
+            )
+            .await;
+        assert_eq!(manifest(&queues)["guild_purges"]["pending"], 0);
+
+        // Doubt about membership is never an answer in either direction.
+        for (reason, discord) in [
+            (
+                "membership_unavailable",
+                Discord {
+                    list_fails: true,
+                    ..joined.clone()
+                },
+            ),
+            (
+                "partial_membership",
+                Discord {
+                    listed: (1..=200).collect(),
+                    list_repeats: true,
+                    ..joined.clone()
+                },
+            ),
+            // An outage, a block page and a body without Discord's own code.
+            (
+                "membership_unavailable",
+                Discord {
+                    direct: vec![(GONE, (503, "{}"))],
+                    ..joined.clone()
+                },
+            ),
+            (
+                "membership_unavailable",
+                Discord {
+                    direct: vec![(GONE, (403, "blocked"))],
+                    ..joined.clone()
+                },
+            ),
+            (
+                "membership_unavailable",
+                Discord {
+                    direct: vec![(GONE, (404, r#"{"code":0}"#))],
+                    ..joined.clone()
+                },
+            ),
+            // A short list, and one that still shows a server the bot has left.
+            (
+                "membership_disagrees",
+                Discord {
+                    direct: vec![(GONE, (200, r#"{"id":"900000000000000007"}"#))],
+                    ..joined.clone()
+                },
+            ),
+            (
+                "membership_disagrees",
+                Discord {
+                    listed: vec![GONE, ACTIVE],
+                    direct: vec![(GONE, UNKNOWN_GUILD)],
+                    ..joined.clone()
+                },
+            ),
+        ] {
+            assert_eq!(verdict(&check(discord).await), unverified(reason));
+        }
+        // Doubt about one server does not hide another.
+        let outage = Discord {
+            direct: vec![(ACTIVE, (503, "{}"))],
+            ..joined.clone()
+        };
+        assert_eq!(
+            verdict(&check(outage).await),
+            json!(["open", ["absent_not_queued"], ["membership_unavailable"]])
+        );
+        assert_eq!(run(joined.clone(), "800000000000000002").await.0, Some(2));
+
+        // A server that does not apply the read-only start gives no verdict.
+        grant(
+            "CREATE FUNCTION writable() RETURNS event_trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM set_config('default_transaction_read_only', 'off', false); END $$;
+             CREATE EVENT TRIGGER writable ON login EXECUTE FUNCTION writable()",
+        )
+        .await?;
+        let (code, stdout, stderr) = run(joined.clone(), BOT).await;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+        assert!(stderr.contains("read-only"), "{stderr}");
+        grant("DROP EVENT TRIGGER writable; DROP FUNCTION writable()").await?;
+
+        // Queued, then back while the row is still there, then back for good.
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
+        assert_eq!(
+            verdict(&check(joined.clone()).await),
+            json!(["open", ["absent_queued"], []])
+        );
+        let rejoined = Discord {
+            listed: vec![GONE, ACTIVE],
+            ..Discord::default()
+        };
+        assert_eq!(
+            verdict(&check(rejoined.clone()).await),
+            json!(["open", ["member_queued"], []])
+        );
+        // An unreadable queue must not read as an empty one.
+        grant("REVOKE SELECT ON retention_guild_purge_queue FROM two_bot_migrator_ro").await?;
+        refused(rejoined.clone(), "[cause=42501]").await;
+        refused(joined.clone(), "[cause=42501]").await;
+        grant("GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro").await?;
+        assert_eq!(
+            verdict(&check(rejoined.clone()).await),
+            json!(["open", ["member_queued"], []])
+        );
+        // Nor may a source that is not the table a purge uses: discovery would
+        // leave out its rows, or take them from another server's event.
+        for (change, restore) in [
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN guild_id TO prior",
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN prior TO guild_id",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE retention_guild_purge_queue ADD COLUMN guild_id TEXT",
+                "ALTER TABLE retention_guild_purge_queue DROP COLUMN guild_id;
+                 ALTER TABLE retention_guild_purge_queue RENAME COLUMN prior TO guild_id",
+            ),
+            // The same type and nullability, so only its place in the table tells.
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE retention_guild_purge_queue
+                     ADD COLUMN guild_id TEXT NOT NULL DEFAULT '900000000000000500'",
+                "ALTER TABLE retention_guild_purge_queue DROP COLUMN guild_id;
+                 ALTER TABLE retention_guild_purge_queue RENAME COLUMN prior TO guild_id",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME TO prior;
+                 CREATE TABLE retention_guild_purge_queue (LIKE prior INCLUDING ALL);
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP TABLE retention_guild_purge_queue;
+                 ALTER TABLE prior RENAME TO retention_guild_purge_queue",
+            ),
+            // This key may be empty: some internal actions belong to no server.
+            (
+                "ALTER TABLE internal_idempotency RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE internal_idempotency ADD COLUMN guild_id TEXT",
+                "ALTER TABLE internal_idempotency DROP COLUMN guild_id;
+                 ALTER TABLE internal_idempotency RENAME COLUMN prior TO guild_id",
+            ),
+            (
+                "ALTER TABLE internal_action_log RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE internal_action_log ADD COLUMN guild_id TEXT",
+                "ALTER TABLE internal_action_log DROP COLUMN guild_id;
+                 ALTER TABLE internal_action_log RENAME COLUMN prior TO guild_id",
+            ),
+            // Copied out and emptied, with the original key left in place.
+            (
+                "ALTER TABLE internal_idempotency ADD COLUMN saved TEXT;
+                 UPDATE internal_idempotency SET saved = guild_id, guild_id = NULL",
+                "UPDATE internal_idempotency SET guild_id = saved;
+                 ALTER TABLE internal_idempotency DROP COLUMN saved",
+            ),
+            (
+                "ALTER TABLE internal_action_log ADD COLUMN saved TEXT;
+                 UPDATE internal_action_log SET saved = guild_id, guild_id = NULL",
+                "UPDATE internal_action_log SET guild_id = saved;
+                 ALTER TABLE internal_action_log DROP COLUMN saved",
+            ),
+            // Two expected columns of one type trade names.
+            (
+                "ALTER TABLE internal_idempotency RENAME COLUMN guild_id TO swap;
+                 ALTER TABLE internal_idempotency RENAME COLUMN target_id TO guild_id;
+                 ALTER TABLE internal_idempotency RENAME COLUMN swap TO target_id",
+                "ALTER TABLE internal_idempotency RENAME COLUMN guild_id TO swap;
+                 ALTER TABLE internal_idempotency RENAME COLUMN target_id TO guild_id;
+                 ALTER TABLE internal_idempotency RENAME COLUMN swap TO target_id",
+            ),
+            // The real queue in another schema, or under another name, no longer an
+            // exact copy.
+            (
+                "CREATE SCHEMA aside;
+                 ALTER TABLE retention_guild_purge_queue SET SCHEMA aside;
+                 CREATE TABLE retention_guild_purge_queue
+                     (LIKE aside.retention_guild_purge_queue INCLUDING ALL);
+                 ALTER TABLE aside.retention_guild_purge_queue ADD COLUMN extra INT;
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP TABLE retention_guild_purge_queue;
+                 ALTER TABLE aside.retention_guild_purge_queue DROP COLUMN extra;
+                 ALTER TABLE aside.retention_guild_purge_queue SET SCHEMA public;
+                 DROP SCHEMA aside",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME TO prior;
+                 CREATE TABLE retention_guild_purge_queue (LIKE prior INCLUDING ALL);
+                 ALTER TABLE prior ADD COLUMN extra INT;
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP TABLE retention_guild_purge_queue;
+                 ALTER TABLE prior DROP COLUMN extra;
+                 ALTER TABLE prior RENAME TO retention_guild_purge_queue",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME TO prior;
+                 CREATE VIEW retention_guild_purge_queue AS SELECT * FROM prior;
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP VIEW retention_guild_purge_queue;
+                 ALTER TABLE prior RENAME TO retention_guild_purge_queue",
+            ),
+            (
+                "ALTER TABLE member_levels RENAME TO prior;
+                 CREATE VIEW member_levels AS SELECT * FROM prior;
+                 GRANT SELECT ON member_levels TO two_bot_migrator_ro",
+                "DROP VIEW member_levels; ALTER TABLE prior RENAME TO member_levels",
+            ),
+            (
+                "ALTER TABLE scheduled_events RENAME COLUMN event_id TO prior",
+                "ALTER TABLE scheduled_events RENAME COLUMN prior TO event_id",
+            ),
+            (
+                "ALTER TABLE scheduled_events RENAME COLUMN event_id TO prior;
+                 ALTER TABLE scheduled_events ADD COLUMN event_id TEXT NOT NULL DEFAULT 'x'",
+                "ALTER TABLE scheduled_events DROP COLUMN event_id;
+                 ALTER TABLE scheduled_events RENAME COLUMN prior TO event_id",
+            ),
+        ] {
+            grant(change).await?;
+            refused(rejoined.clone(), "database shape unsupported").await;
+            grant(restore).await?;
+        }
+        assert_eq!(
+            verdict(&check(rejoined.clone()).await),
+            json!(["open", ["member_queued"], []])
+        );
+        cancel_guild_purge(&admin, &GONE.to_string()).await?;
+        assert_eq!(verdict(&check(rejoined.clone()).await), clear);
+        // Discord knows the server but cannot serve it: not proof the bot is in it.
+        let unavailable = Discord {
+            direct: vec![(
+                ACTIVE,
+                (200, r#"{"id":"900000000000000500","unavailable":true}"#),
+            )],
+            ..rejoined
+        };
+        assert_eq!(
+            verdict(&check(unavailable).await),
+            unverified("membership_unavailable")
+        );
+
+        // Reading one column of a table is enough to find its servers.
+        grant(
+            "REVOKE SELECT ON member_levels FROM two_bot_migrator_ro;
+             GRANT SELECT (guild_id) ON member_levels TO two_bot_migrator_ro",
+        )
+        .await?;
+        assert_eq!(verdict(&check(joined.clone()).await), missed);
+        grant("GRANT SELECT ON member_levels TO two_bot_migrator_ro").await?;
+
+        // A purge spares a released fence, also while it has other rows to delete.
+        assert_eq!(check(joined.clone()).await["kept_after_purge"], "none");
+        sqlx::query(
+            "INSERT INTO moderation_idempotency
+                 (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at)
+             VALUES ($1, 'key', 'ban', 'hash', 'done', 'operator_released', now())",
+        )
+        .bind(GONE.to_string())
+        .execute(&admin)
+        .await?;
+        assert_eq!(check(joined.clone()).await["kept_after_purge"], "present");
+        grant("DELETE FROM moderation_idempotency").await?;
+
+        // A real purge settles it, and what a purge leaves behind is still reported.
+        sqlx::query("INSERT INTO guild_counters (guild_id) VALUES ($1)")
+            .bind(GONE.to_string())
+            .execute(&admin)
+            .await?;
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
+        run_retention(&admin, RetentionMode::Execute)
+            .await
+            .expect("retention run");
+        let report = check(joined.clone()).await;
+        assert_eq!(verdict(&report), clear);
+        assert_eq!(report["kept_after_purge"], "present");
+
+        // Queue access the bot lacks now, then a table the check cannot read.
+        grant("REVOKE INSERT ON retention_guild_purge_queue FROM two_bot_runtime").await?;
+        assert_eq!(
+            verdict(&check(joined.clone()).await),
+            unverified("queue_not_writable")
+        );
+        grant(
+            "REVOKE SELECT ON member_levels FROM two_bot_migrator_ro;
+             REVOKE SELECT (guild_id) ON member_levels FROM two_bot_migrator_ro",
+        )
+        .await?;
+        refused(joined, "[cause=42501]").await;
+        admin.close().await;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    fx.finish().await?;
+    result
+}
