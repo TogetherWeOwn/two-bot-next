@@ -777,8 +777,10 @@ impl CommandRuntime {
         received: Instant,
         observed_at: &str,
     ) -> bool {
-        if matches!(event, Event::Ready(_)) {
-            self.leveling.reconcile_saved_choices_once();
+        match event {
+            Event::Ready(ready) => self.leveling.gateway_ready(ready.user.id.get()),
+            Event::GuildAuditLogEntryCreate(entry) => self.leveling.observe_audit_entry(entry),
+            _ => {}
         }
         if self.dispatch_help(event, received) {
             return true;

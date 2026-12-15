@@ -193,9 +193,10 @@ then restores an image that still honors every saved choice.
 `/privacy level-roles-opt-in` saves `opted_in` true and grants the earned rungs;
 `/privacy level-roles-opt-out` saves false and removes the ladder roles the member holds. `/privacy status`
 shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up and
-choice. Discord can apply a role write after its request failed, so after a failed write the bot checks
-that member again a few times over the next minutes, and once per process after the gateway is ready;
-no event from Discord is needed. Each run holds the member's level role lock
+choice, retries a failed role write, and checks every member with a choice whenever a new gateway session
+starts. Discord can apply a role write long after its request failed. When Discord's audit entry shows the
+bot changed a member's roles, the bot puts the ladder roles in that entry back to the member's choice;
+changes by anyone else, such as staff, are left alone. Each run holds the member's level role lock
 (`lock_member_level_roles`) and reads the choice inside it; a new writer of level roles must do the same.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether

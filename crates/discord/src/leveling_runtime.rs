@@ -7,7 +7,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -19,6 +19,8 @@ use twilight_model::{
         application_command::CommandOptionValue, Interaction, InteractionData,
     },
     gateway::event::Event,
+    guild::audit_log::{AuditLogChange, AuditLogEntry, AuditLogEventType},
+    id::Id,
 };
 use two_bot_core::{
     classify,
@@ -822,15 +824,15 @@ enum PendingRead {
     },
 }
 
-/// When to check a member again after one of their role writes failed. A
-/// request that timed out can still be applied by Discord afterwards, so the
-/// writer checks again itself rather than waiting for an event to report it.
+/// When to try a member again after one of their role writes failed, until
+/// one attempt succeeds. A write that Discord applies late is not found here:
+/// its audit entry reports it whenever it lands ([`LevelingRuntime::observe_audit_entry`]).
 const VERIFY_AFTER: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
     Duration::from_secs(120),
 ];
-/// Checks per failed write, counting repeats at the last delay while Discord
+/// Attempts per failed write, counting repeats at the last delay while Discord
 /// keeps refusing.
 const VERIFY_ATTEMPTS: usize = 10;
 
@@ -845,7 +847,8 @@ pub struct LevelingRuntime {
     /// database connection; the advisory lock covers other processes.
     role_writes: Arc<tokio::sync::Mutex<()>>,
     verify_after: Arc<[Duration]>,
-    swept: Arc<AtomicBool>,
+    /// The bot's user id from the last READY; 0 until then.
+    bot_user_id: Arc<AtomicU64>,
 }
 
 impl LevelingRuntime {
@@ -862,7 +865,7 @@ impl LevelingRuntime {
             onboarding,
             role_writes: Arc::default(),
             verify_after: Arc::new(VERIFY_AFTER),
-            swept: Arc::default(),
+            bot_user_id: Arc::default(),
         }
     }
 
@@ -925,21 +928,29 @@ impl LevelingRuntime {
     /// in holds every rung their level earned, withdrawn holds none, and a
     /// member who never chose is left alone. Repeating it changes nothing.
     ///
-    /// A refused role write may still be applied by Discord later, after the
-    /// member chose again. The member is then checked again on a fixed
-    /// schedule, so the late write is undone without any event or restart.
+    /// A refused write is tried again until one attempt succeeds. If Discord
+    /// applies it late anyway, its audit entry undoes it
+    /// ([`Self::observe_audit_entry`]).
     pub async fn reconcile_level_roles(
         &self,
         member_id: u64,
     ) -> Result<LevelRolesChoice, RoleApplicationError> {
-        let result = self.reconcile_once(member_id).await;
+        self.reconcile_with_retry(member_id, None).await
+    }
+
+    async fn reconcile_with_retry(
+        &self,
+        member_id: u64,
+        only: Option<Arc<[String]>>,
+    ) -> Result<LevelRolesChoice, RoleApplicationError> {
+        let result = self.reconcile_once(member_id, only.as_deref()).await;
         if matches!(result, Err(RoleApplicationError::Refused { .. })) {
-            self.verify_later(member_id);
+            self.retry_later(member_id, only);
         }
         result
     }
 
-    fn verify_later(&self, member_id: u64) {
+    fn retry_later(&self, member_id: u64, only: Option<Arc<[String]>>) {
         let runtime = self.clone();
         tokio::spawn(async move {
             let schedule = &runtime.verify_after;
@@ -948,12 +959,58 @@ impl LevelingRuntime {
             };
             for attempt in 0..VERIFY_ATTEMPTS.max(schedule.len()) {
                 tokio::time::sleep(schedule.get(attempt).copied().unwrap_or(last)).await;
-                let settled = runtime.reconcile_once(member_id).await.is_ok();
-                if settled && attempt + 1 >= schedule.len() {
+                if runtime
+                    .reconcile_once(member_id, only.as_deref())
+                    .await
+                    .is_ok()
+                {
                     return;
                 }
             }
-            tracing::warn!("level role check gave up after repeated failures");
+            tracing::warn!("level role retry gave up after repeated failures");
+        });
+    }
+
+    /// Undo a level role write of the bot's own that Discord applied after
+    /// the member chose otherwise, such as a request that timed out and
+    /// landed later. Discord writes an audit entry when a role change
+    /// applies, naming who made it, so this needs no timing guess. Only the
+    /// roles in that entry are corrected, and changes made by anyone else,
+    /// such as server staff, are left alone.
+    pub fn observe_audit_entry(&self, entry: &AuditLogEntry) {
+        let bot = self.bot_user_id.load(Ordering::Relaxed);
+        if entry.action_type != AuditLogEventType::MemberRoleUpdate
+            || entry.guild_id.map(Id::get) != Some(self.configured_guild)
+            || entry.user_id.map(Id::get) != Some(bot)
+        {
+            return;
+        }
+        let Some(member_id) = entry.target_id.map(Id::get) else {
+            return;
+        };
+        let roles: Arc<[String]> = entry
+            .changes
+            .iter()
+            .flat_map(|change| match change {
+                AuditLogChange::RoleAdded { new, .. } | AuditLogChange::RoleRemoved { new, .. } => {
+                    new.as_slice()
+                }
+                _ => &[],
+            })
+            .map(|role| role.id.to_string())
+            .collect();
+        if roles.is_empty() {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            if runtime
+                .reconcile_with_retry(member_id, Some(roles))
+                .await
+                .is_err()
+            {
+                tracing::warn!("level role correction after a late write failed");
+            }
         });
     }
 
@@ -963,6 +1020,7 @@ impl LevelingRuntime {
     async fn reconcile_once(
         &self,
         member_id: u64,
+        only: Option<&[String]>,
     ) -> Result<LevelRolesChoice, RoleApplicationError> {
         let guild = self.configured_guild.to_string();
         let member = member_id.to_string();
@@ -1001,7 +1059,11 @@ impl LevelingRuntime {
             .executor
             .member_role_ids(self.configured_guild, member_id)
             .await?;
-        let plan = level_role_plan(opted_in, level, &rewards, &held)?;
+        let mut plan = level_role_plan(opted_in, level, &rewards, &held)?;
+        if let Some(only) = only {
+            plan.grant.retain(|role| only.contains(role));
+            plan.revoke.retain(|role| only.contains(role));
+        }
         let report = if opted_in {
             self.executor
                 .execute_reward_roles(self.configured_guild, member_id, &plan, None)
@@ -1041,12 +1103,13 @@ impl LevelingRuntime {
         self.reconcile_level_roles(member_id).await
     }
 
-    /// Start [`Self::reconcile_saved_choices`] the first time the gateway is
-    /// ready in this process; later READYs do nothing.
-    pub fn reconcile_saved_choices_once(&self) {
-        if self.swept.swap(true, Ordering::Relaxed) {
-            return;
-        }
+    /// A new gateway session started: remember the bot's user id for
+    /// [`Self::observe_audit_entry`] and start [`Self::reconcile_saved_choices`].
+    /// Audit entries from before this session are not replayed, so a late
+    /// write that landed while no session was open is found here. A resumed
+    /// session replays what it missed and needs no sweep.
+    pub fn gateway_ready(&self, bot_user_id: u64) {
+        self.bot_user_id.store(bot_user_id, Ordering::Relaxed);
         let runtime = self.clone();
         tokio::spawn(async move {
             match runtime.reconcile_saved_choices().await {
@@ -1057,9 +1120,8 @@ impl LevelingRuntime {
         });
     }
 
-    /// Reconcile every member with a saved choice. A previous process may
-    /// have stopped before checking a refused write again. Returns how many
-    /// members failed.
+    /// Reconcile every member with a saved choice. Returns how many members
+    /// failed.
     pub async fn reconcile_saved_choices(&self) -> Result<usize, LevelingStoreError> {
         if !self.level_role_writes() {
             return Ok(0);

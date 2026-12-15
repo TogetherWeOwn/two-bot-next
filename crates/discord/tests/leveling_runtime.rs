@@ -11,7 +11,9 @@ use common::{MockRest, ResponseGate, ScriptedResponse};
 use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::sync::Arc;
-use twilight_model::{application::interaction::Interaction, gateway::event::Event};
+use twilight_model::{
+    application::interaction::Interaction, gateway::event::Event, guild::audit_log::AuditLogEntry,
+};
 use two_bot_core::{
     leveling::{leaderboard_reply_for_season, rank_text, season_id_for_ms, LevelRoleReward},
     leveling_store as store, HandlerId, MemStore, OnboardingGates, OnboardingMode,
@@ -927,7 +929,7 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
 /// Discord for one member: their roles, a bot that may manage the ladder,
 /// and the ladder roles below it. Role writes change the member's roles.
 async fn role_discord(held: Arc<std::sync::Mutex<Vec<String>>>) -> MockRest {
-    role_discord_with(held, None).await
+    role_discord_with(held, []).await
 }
 
 /// What mock Discord does to the first request matching `method` and `path`.
@@ -980,22 +982,27 @@ fn write_role(held: &mut Vec<String>, method: &str, role: String) {
     }
 }
 
+/// The bot's own user id in the mock Discord.
+const BOT: &str = "999";
+
+/// Each scripted step applies once, to the first request matching it.
 async fn role_discord_with(
     held: Arc<std::sync::Mutex<Vec<String>>>,
-    scripted: Option<Scripted>,
+    scripted: impl IntoIterator<Item = Scripted>,
 ) -> MockRest {
-    const BOT: &str = "999";
     const BOT_ROLE: &str = "900";
+    let scripted: Vec<Scripted> = scripted.into_iter().collect();
     MockRest::with_gated_responder(move |request| {
         let path = request
             .path
             .strip_prefix("/api/v10")
             .unwrap_or(&request.path);
         let member_path = format!("/guilds/{GUILD}/members/{MEMBER}");
-        let step = scripted
-            .as_ref()
-            .filter(|s| s.method == request.method && s.path == path)
-            .filter(|s| !s.used.swap(true, std::sync::atomic::Ordering::SeqCst));
+        let step = scripted.iter().find(|s| {
+            s.method == request.method
+                && s.path == path
+                && !s.used.swap(true, std::sync::atomic::Ordering::SeqCst)
+        });
         if let Some(Scripted {
             step: Step::Fail(status),
             ..
@@ -1552,116 +1559,200 @@ fn runtime_with_timeout(
     )
 }
 
-/// A role write whose request timed out can still land in Discord, after the
-/// member has changed their mind, and Discord may never report it. The command
-/// that timed out reports failure; the later choice is acknowledged; with no
-/// event at all, the runtime checks the member again and returns their roles
-/// to that later choice. The same holds in reverse, and after a restart the
-/// ready sweep finishes the job.
+/// Discord's audit entry for a member role change made by `actor`, as the
+/// gateway delivers it once the change applies.
+fn role_audit_entry(actor: &str, method: &str, role: &str) -> AuditLogEntry {
+    let key = if method == "PUT" { "$add" } else { "$remove" };
+    serde_json::from_value(json!({
+        "action_type": 25,
+        "changes": [{"key": key, "new_value": [{"id": role, "name": "rung"}]}],
+        "guild_id": GUILD.to_string(),
+        "id": "1300000000000000001",
+        "target_id": MEMBER.to_string(),
+        "user_id": actor,
+    }))
+    .unwrap()
+}
+
+/// A role write whose request timed out can still land in Discord after the
+/// member has changed their mind, later than any retry. The command that
+/// timed out reports failure and the later choice is acknowledged. When the
+/// write lands, Discord's audit entry for it brings the member back to their
+/// choice, with no member action or restart, however late it lands. The
+/// correction may time out too: it is retried, and its own late landing
+/// changes nothing. An entry lost between gateway sessions is covered by the
+/// sweep of the next session, and after a restart the same sweep finishes
+/// the job.
 #[tokio::test(flavor = "current_thread")]
 async fn level_role_choice_survives_late_discord_writes_and_restart() {
     if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
         eprintln!("SKIP level role late writes: TWO_TEST_DATABASE_URL is not set");
         return;
     }
+    let ms = std::time::Duration::from_millis;
     let role_path = format!("/guilds/{GUILD}/members/{MEMBER}/roles/{ROLE}");
+    let bot_id: u64 = BOT.parse().unwrap();
     // (case, write that times out and lands late, first choice, later choice)
-    let cases = [
+    let directions = [
         (
-            "grant lands after its timeout and a withdrawal",
+            "grant lands after every retry and a withdrawal",
             "PUT",
             true,
             false,
         ),
         (
-            "removal lands after its timeout and an opt-in",
+            "removal lands after every retry and an opt-in",
             "DELETE",
             false,
             true,
         ),
     ];
-    for (case, method, first, later) in cases {
+    // How Discord reports the late write: its audit entry arrives, the
+    // correction itself times out first, or the entry is lost between
+    // gateway sessions.
+    let reports = ["audit entry", "correction times out too", "entry lost"];
+    for (case, method, first, later) in directions {
+        for report in reports {
+            let db = TestDb::new().await;
+            db.seed(100).await;
+            let start = if first {
+                vec![UNRELATED.to_owned()]
+            } else {
+                db.opt_in().await;
+                vec![UNRELATED.to_owned(), ROLE.to_owned()]
+            };
+            let roles = Arc::new(std::sync::Mutex::new(start.clone()));
+            let late = Scripted::new(method, role_path.clone(), Step::Hold(Arc::default()));
+            let undo = if method == "PUT" { "DELETE" } else { "PUT" };
+            let correction = Scripted::new(undo, role_path.clone(), Step::Hold(Arc::default()));
+            let mut scripted = vec![late.clone()];
+            if report == "correction times out too" {
+                scripted.push(correction.clone());
+            }
+            let mock = role_discord_with(Arc::clone(&roles), scripted).await;
+            let leveling = runtime_with_timeout(db.pool.clone(), &mock, ms(300))
+                .with_verify_schedule(&[ms(500), ms(1000)]);
+            leveling.gateway_ready(bot_id);
+            tokio::time::sleep(ms(200)).await;
+            let expected = if later {
+                vec![ROLE.to_owned(), UNRELATED.to_owned()]
+            } else {
+                vec![UNRELATED.to_owned()]
+            };
+            let current = || {
+                let mut roles = roles.lock().unwrap().clone();
+                roles.sort();
+                roles
+            };
+
+            let timed_out = leveling.set_level_roles_choice(MEMBER, first).await;
+            late.gate().wait_for_request().await;
+            let acknowledged = leveling.set_level_roles_choice(MEMBER, later).await;
+            // Every retry of the timed-out write runs and finds nothing to change.
+            tokio::time::sleep(ms(2500)).await;
+            let before_landing = current();
+            late.land(&roles);
+            let after_late_write = current();
+            tokio::time::sleep(ms(1000)).await;
+            let unreported = current();
+            if report == "entry lost" {
+                leveling.gateway_ready(bot_id);
+            } else {
+                leveling.observe_audit_entry(&role_audit_entry(BOT, method, ROLE));
+            }
+            if report == "correction times out too" {
+                correction.gate().wait_for_request().await;
+            }
+            let started = std::time::Instant::now();
+            while current() != expected && started.elapsed() < ms(10_000) {
+                tokio::time::sleep(ms(20)).await;
+            }
+            let converged_after = started.elapsed();
+            if report == "correction times out too" {
+                correction.land(&roles);
+                leveling.observe_audit_entry(&role_audit_entry(BOT, undo, ROLE));
+            }
+            tokio::time::sleep(ms(1500)).await;
+            let end = current();
+            let writes = mock
+                .requests()
+                .iter()
+                .filter(|r| r.path.ends_with(&role_path) && r.method != "GET")
+                .count();
+            eprintln!(
+                "level role late write | {case} | {report} | timed out {:?} | acknowledged {:?} | before landing {before_landing:?} | after late write {after_late_write:?} | 1 s later, unreported {unreported:?} | converged {converged_after:?} after the report | roles {end:?} | role writes {writes}",
+                timed_out.as_ref().map(|c| c.changed_roles.clone()).map_err(|e| e.to_string()),
+                acknowledged.as_ref().map(|c| c.changed_roles.clone()),
+            );
+            assert!(
+                timed_out.is_err(),
+                "{case}: a timed-out write is not success"
+            );
+            let acknowledged = acknowledged.expect("the later choice is acknowledged");
+            assert_eq!(acknowledged.in_effect, Some(later), "{case}");
+            assert_eq!(before_landing, expected, "{case}: retries changed nothing");
+            assert_ne!(
+                after_late_write.contains(&ROLE.to_owned()),
+                later,
+                "{case}: the late write undid the acknowledged choice"
+            );
+            assert_eq!(
+                unreported, after_late_write,
+                "{case}: nothing polls Discord"
+            );
+            assert_eq!(chosen(&db.pool).await, Some(later), "{case}");
+            assert_eq!(
+                end, expected,
+                "{case} | {report}: roles follow the later choice"
+            );
+            let expected_writes = if report == "correction times out too" {
+                3
+            } else {
+                2
+            };
+            assert_eq!(
+                writes, expected_writes,
+                "{case} | {report}: the late write and its corrections, nothing more"
+            );
+            mock.shutdown().await;
+            db.close().await;
+        }
+    }
+
+    // Server staff give a ladder role to a member who withdrew. Their audit
+    // entry, and the bot's entry for a role outside the ladder, change nothing.
+    {
         let db = TestDb::new().await;
         db.seed(100).await;
-        let start = if first {
-            vec![UNRELATED.to_owned()]
-        } else {
-            db.opt_in().await;
-            vec![UNRELATED.to_owned(), ROLE.to_owned()]
-        };
-        let roles = Arc::new(std::sync::Mutex::new(start.clone()));
-        let late = Scripted::new(method, role_path.clone(), Step::Hold(Arc::default()));
-        let mock = role_discord_with(Arc::clone(&roles), Some(late.clone())).await;
-        let leveling = runtime_with_timeout(
-            db.pool.clone(),
-            &mock,
-            std::time::Duration::from_millis(300),
-        )
-        .with_verify_schedule(&[
-            std::time::Duration::from_secs(1),
-            std::time::Duration::from_secs(2),
-        ]);
-        let expected = if later {
-            vec![ROLE.to_owned(), UNRELATED.to_owned()]
-        } else {
-            vec![UNRELATED.to_owned()]
-        };
-        let current = || {
-            let mut roles = roles.lock().unwrap().clone();
-            roles.sort();
-            roles
-        };
-
-        let timed_out = leveling.set_level_roles_choice(MEMBER, first).await;
-        late.gate().wait_for_request().await;
-        let acknowledged = leveling.set_level_roles_choice(MEMBER, later).await;
-        late.land(&roles);
-        let after_late_write = current();
-        let started = std::time::Instant::now();
-        while current() != expected && started.elapsed() < std::time::Duration::from_secs(10) {
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-        let converged_after = started.elapsed();
-        // Let the remaining checks run: they find nothing left to change.
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-        let end = current();
-        let corrections = mock
-            .requests()
-            .iter()
-            .filter(|r| r.path.ends_with(&role_path) && r.method != "GET")
-            .count();
+        store::set_level_role_choice(&db.pool, &GUILD.to_string(), &MEMBER.to_string(), false)
+            .await
+            .unwrap();
+        let roles = Arc::new(std::sync::Mutex::new(vec![UNRELATED.to_owned()]));
+        let mock = role_discord(Arc::clone(&roles)).await;
+        let leveling = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy);
+        leveling.gateway_ready(bot_id);
+        tokio::time::sleep(ms(500)).await;
+        roles.lock().unwrap().push(ROLE.to_owned());
+        leveling.observe_audit_entry(&role_audit_entry("888", "PUT", ROLE));
+        leveling.observe_audit_entry(&role_audit_entry(BOT, "PUT", UNRELATED));
+        tokio::time::sleep(ms(1000)).await;
+        let end = roles.lock().unwrap().clone();
+        let writes = mock.requests().iter().filter(|r| r.method != "GET").count();
         eprintln!(
-            "level role late write | {case} | timed out {:?} | acknowledged {:?} | after late write {after_late_write:?} | no event | converged after {converged_after:?} | roles {end:?} | role writes {corrections}",
-            timed_out.as_ref().map(|c| c.changed_roles.clone()).map_err(|e| e.to_string()),
-            acknowledged.as_ref().map(|c| c.changed_roles.clone()),
+            "level role late write | staff grant to a withdrawn member, then a bot write outside the ladder | roles {end:?} | role writes {writes}"
         );
-        assert!(
-            timed_out.is_err(),
-            "{case}: a timed-out write is not success"
-        );
-        let acknowledged = acknowledged.expect("the later choice is acknowledged");
-        assert_eq!(acknowledged.in_effect, Some(later), "{case}");
-        assert!(
-            acknowledged.changed_roles.is_empty(),
-            "{case}: nothing to change yet"
-        );
-        assert_ne!(
-            after_late_write.contains(&ROLE.to_owned()),
-            later,
-            "{case}: the late write undid the acknowledged choice"
-        );
-        assert_eq!(chosen(&db.pool).await, Some(later), "{case}");
-        assert_eq!(end, expected, "{case}: roles follow the later choice");
         assert_eq!(
-            corrections, 2,
-            "{case}: the late write and one correction, nothing more"
+            end,
+            vec![UNRELATED.to_owned(), ROLE.to_owned()],
+            "staff grant stays"
         );
+        assert_eq!(writes, 0, "no role write");
         mock.shutdown().await;
         db.close().await;
     }
 
     // Discord refuses the removal outright. The member does nothing more;
-    // the next check retries it.
+    // the retry removes it.
     {
         let db = TestDb::new().await;
         db.seed(100).await;
@@ -1673,22 +1764,22 @@ async fn level_role_choice_survives_late_discord_writes_and_restart() {
         let refused = Scripted::new("DELETE", role_path.clone(), Step::Fail(503));
         let mock = role_discord_with(Arc::clone(&roles), Some(refused)).await;
         let leveling = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy)
-            .with_verify_schedule(&[std::time::Duration::from_secs(1)]);
+            .with_verify_schedule(&[ms(1000)]);
         let withdrawal = leveling.set_level_roles_choice(MEMBER, false).await;
         let after_refusal = roles.lock().unwrap().clone();
-        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        tokio::time::sleep(ms(3000)).await;
         let end = roles.lock().unwrap().clone();
         eprintln!(
             "level role late write | removal refused with 503, no retry by the member | withdrawal {:?} | roles {after_refusal:?} -> {end:?}",
             withdrawal.as_ref().map(|c| c.changed_roles.clone()).map_err(|e| e.to_string()),
         );
         assert!(withdrawal.is_err(), "a refused removal is not success");
-        assert_eq!(end, vec![UNRELATED.to_owned()], "the next check removes it");
+        assert_eq!(end, vec![UNRELATED.to_owned()], "the retry removes it");
         mock.shutdown().await;
         db.close().await;
     }
 
-    // After a restart the checks of the previous process are gone: the ready
+    // After a restart the retries of the previous process are gone: the ready
     // sweep reconciles every saved choice and leaves members who never chose alone.
     for (choice, start, expected) in [
         (Some(false), vec![ROLE, UNRELATED], vec![UNRELATED]),
