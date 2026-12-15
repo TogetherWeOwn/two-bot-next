@@ -1,7 +1,8 @@
 //! Migration entrypoint with an explicit staging/production target.
 //!
 //! ```text
-//! staging-migrate --target staging|production --plan|--apply --source-sha <40hex>
+//! staging-migrate --target staging|production --plan|--apply|--deletion-status
+//!   --source-sha <40hex>
 //!   --staging-host <host> --staging-database <db> [--staging-branch-id <branch>]
 //!   (staging only)
 //!   --production-host <host> --production-database <db>
@@ -38,13 +39,17 @@
 //! required for `*.psdb.cloud` hosts and must match the binding username's
 //! `{role}.{branch_id}` suffix; empty (the default) means no pin and is
 //! accepted for Neon and test hosts.
+//!
+//! `--deletion-status` uses the plan binding to print private queue counts; see
+//! `two_bot_cutover::staging_migrate::run_deletion_status`. Never send its
+//! stdout to a log of this public repository.
 //! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout).
 
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::staging_migrate::{
-    run, run_release_classification, run_release_inverse, Request, RunError, Target, PLAN_URL_ENV,
-    PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
+    run, run_deletion_status, run_release_classification, run_release_inverse, Request, RunError,
+    Target, PLAN_URL_ENV, PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
 };
 
 fn main() {
@@ -55,12 +60,14 @@ fn real_main() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut apply = None;
     let mut classify = false;
+    let mut deletion_status = false;
     let mut values = std::collections::HashMap::new();
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--plan" => apply = Some(false),
             "--apply" => apply = Some(true),
+            "--deletion-status" => deletion_status = true,
             "--classify-interrupted-release" => classify = true,
             "--target"
             | "--source-sha"
@@ -87,7 +94,10 @@ fn real_main() -> i32 {
             other => return refused(&format!("unknown argument {other}")),
         }
     }
-    let Some(apply) = apply else {
+    if deletion_status && (apply.is_some() || classify) {
+        return refused("--deletion-status runs alone");
+    }
+    let Some(apply) = apply.or(deletion_status.then_some(false)) else {
         return refused("choose exactly --plan or --apply");
     };
     if classify && (!apply || values.contains_key("--inverse-attendance-fence-sha256")) {
@@ -164,6 +174,9 @@ fn real_main() -> i32 {
         Err(_) => return refused("runtime init failed"),
     };
     match runtime.block_on(async {
+        if deletion_status {
+            return run_deletion_status(&req).await;
+        }
         match (classify, values.get("--inverse-attendance-fence-sha256")) {
             (true, _) => run_release_classification(&req).await,
             (false, Some(fence)) => run_release_inverse(&req, fence).await,

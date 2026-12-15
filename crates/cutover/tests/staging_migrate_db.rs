@@ -306,7 +306,7 @@ impl Fixture {
                 manifest_path,
             ]);
         }
-        let (binding, other) = if mode == "--plan" {
+        let (binding, other) = if mode != "--apply" {
             (
                 "TWO_BOT_STAGING_PLAN_DATABASE_URL",
                 "TWO_BOT_STAGING_MIGRATOR_DATABASE_URL",
@@ -2430,6 +2430,136 @@ async fn connection_count_sees_other_roles_from_plan_login() -> TestResult {
             conn.close().await?;
         }
         reader.close().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    fx.finish().await?;
+    result
+}
+
+/// One retention run completes 25 requests and logs zero deferrals while 35
+/// stay pending. The deletion status must show those 35 with their original
+/// age, must never turn missing access or evidence into zero, and must never
+/// name a member or server.
+#[tokio::test]
+#[ignore = "requires agent-testdb or the CI service"]
+async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResult {
+    use two_bot_cutover::retention::{run_retention, RetentionMode};
+
+    let fx = Fixture::new().await?;
+    let result = async {
+        let pool = fx.migrator_pool().await?;
+        Migrator::with_migrations(two_bot_cutover::staging_migrate::MIGRATOR.iter().cloned().collect())
+            .run(&pool)
+            .await?;
+        pool.close().await;
+        let mut admin = fx.scratch().await?;
+        let status = |user: &str| {
+            let url = fx.url(user, &fx.database);
+            let fx = &fx;
+            async move {
+                let (code, out, err) = fx
+                    .run("--deletion-status", Some(url), &fx.host, &fx.database, RunExpect::default())
+                    .await;
+                let seen = format!("{out}{err}");
+                assert!(!seen.contains("77700") && !seen.contains("pending-"), "{seen}");
+                (code, out, err)
+            }
+        };
+        let choices = |out: &str| manifest(out)["level_role_choices"].clone();
+
+        sqlx::raw_sql(
+            "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id, requested_at)
+             SELECT 'pending-' || lpad(i::text, 3, '0'), '777001', (7770000 + i)::text,
+                    clock_timestamp() - make_interval(hours => 10 + i)
+             FROM generate_series(1, 60) i;
+             INSERT INTO retention_deletion_requests
+                 (request_id, guild_id, user_id, requested_at, status, completed_at, receipt_id)
+             VALUES ('pending-done', '777001', '7770099', now() - interval '99 hours', 'completed', now(), 'r');",
+        )
+        .execute(&mut admin)
+        .await?;
+
+        // No grant on the queues: a failure, not zero.
+        let (code, out, err) = status(&fx.rologin).await;
+        assert_eq!((code, out.trim()), (1, "null"), "{err}");
+        assert!(err.contains("[cause=42501]"), "{err}");
+
+        admin
+            .execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO two_bot_migrator_ro")
+            .await?;
+        let workers = PgPoolOptions::new()
+            .connect_with(admin_options(&fx.host, &fx.database))
+            .await?;
+        let run = run_retention(&workers, RetentionMode::Execute).await.expect("retention run");
+        workers.close().await;
+        assert_eq!(
+            (run.deletions_completed, run.deletions_deferred, run.pending_truncated),
+            (25, 0, true)
+        );
+        sqlx::raw_sql(
+            "INSERT INTO retention_guild_purge_queue VALUES
+                 ('777001', clock_timestamp() - interval '299.5 minutes'), ('777002', DEFAULT)",
+        )
+        .execute(&mut admin)
+        .await?;
+        let (code, out, err) = status(&fx.rologin).await;
+        assert_eq!(code, 0, "{err}");
+        let report = manifest(&out);
+        assert_eq!(report["member_deletions"]["pending"], 35);
+        // The oldest request was made 70 hours ago; the age rounds up.
+        assert_eq!(report["member_deletions"]["oldest_age_minutes"], 70 * 60 + 1);
+        assert_eq!(report["guild_purges"], json!({"pending": 2, "oldest_age_minutes": 300}));
+        assert_eq!(report["target"], "staging");
+        assert_eq!(choices(&out), json!({"state": "pre_migration", "rows": null}));
+
+        // A table without its migration record proves nothing about choices.
+        admin
+            .execute("CREATE TABLE member_level_role_choices (member_id TEXT PRIMARY KEY, opted_in BOOLEAN)")
+            .await?;
+        assert_eq!(status(&fx.rologin).await.0, 2);
+        // A migrated table the reader cannot see still leaves the queues readable.
+        admin
+            .execute(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                 VALUES (99999, 'member level role choices', true, '\\x00', 0)",
+            )
+            .await?;
+        let (_, out, _) = status(&fx.rologin).await;
+        assert_eq!(choices(&out), json!({"state": "unavailable", "rows": null}));
+        assert_eq!(manifest(&out)["member_deletions"]["pending"], 35);
+        admin
+            .execute("GRANT SELECT ON member_level_role_choices TO two_bot_migrator_ro")
+            .await?;
+        assert_eq!(
+            choices(&status(&fx.rologin).await.1),
+            json!({"state": "unknown", "rows": 0})
+        );
+        // A withdrawal is a choice too. Erasing it must not read as "nobody chose".
+        admin
+            .execute("INSERT INTO member_level_role_choices VALUES ('7770001', false)")
+            .await?;
+        assert_eq!(
+            choices(&status(&fx.rologin).await.1),
+            json!({"state": "precludes_rollback", "rows": 1})
+        );
+        admin.execute("DELETE FROM member_level_role_choices").await?;
+        assert_eq!(choices(&status(&fx.rologin).await.1)["state"], "unknown");
+
+        // Only a login that cannot write may read.
+        for login in [&fx.outsider, &fx.bothlogin] {
+            assert_eq!(status(login).await.0, 2);
+        }
+        admin
+            .execute(sqlx::AssertSqlSafe(format!(
+                "GRANT DELETE ON retention_guild_purge_queue TO {}",
+                fx.rologin
+            )))
+            .await?;
+        let (code, _, err) = status(&fx.rologin).await;
+        assert_eq!(code, 2);
+        assert!(err.contains("can write"), "{err}");
+        admin.close().await?;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;

@@ -214,6 +214,40 @@ class ProductionStatusTests(unittest.TestCase):
                 with self.assertRaisesRegex(status.GateError, "latest_rollout_unbound"):
                     status.provider_sample(client, account)
 
+    def test_onboarding_mode_reports_the_mode_the_bot_parses_and_never_the_value(self):
+        def var(text, kind="plain_text"):
+            return {"name": "TWO_ONBOARDING_MODE", "type": kind, "text": text}
+
+        secret = "private-marker-mode"
+        cases = (
+            ([], "legacy", "unset"),
+            ([var("")], "legacy", "plain_text"),
+            ([var("legacy")], "legacy", "plain_text"),
+            ([var("session")], "session", "plain_text"),
+            ([var("anchor")], "anchor", "plain_text"),
+            ([var(secret)], "unknown", "invalid"),
+            ([var(" session")], "unknown", "invalid"),
+            ([var("Session")], "unknown", "invalid"),
+            ([{"name": "TWO_ONBOARDING_MODE", "type": "secret_text"}], "unknown", "unreadable"),
+            ([var(secret, "json")], "unknown", "unreadable"),
+            ([{"name": "TWO_ONBOARDING_MODE", "type": "plain_text"}], "unknown", "unreadable"),
+            ([var("session"), var("anchor")], "unknown", "ambiguous"),
+            ([{"type": "plain_text", "text": "session"}], "unknown", "unidentified"),
+            *(([var("session") | {"name": name}], "unknown", "unidentified") for name in ("", 42, ["x"], None)),
+            ([var("session"), {"type": "plain_text", "text": secret}], "unknown", "unidentified"),
+            ([{"name": "UNRELATED", "type": "plain_text", "text": "x"}], "legacy", "unset"),
+            ([{"name": "UNRELATED", "type": "secret_text"}, var("anchor")], "anchor", "plain_text"),
+        )
+        for extra, effective, basis in cases:
+            provider = deepcopy(self.fixture["provider"])
+            version = next(value for key, value in provider.items() if "/versions/" in key)
+            version["resources"]["bindings"].extend(extra)
+            with self.subTest(extra=extra):
+                report = self.status.provider_sample(Mock(api=provider.__getitem__), "c" * 32)
+                self.assertEqual(report["worker"]["onboarding_mode"], {"effective": effective, "basis": basis})
+                self.assertNotIn(secret, json.dumps(report))
+                self.assertNotIn("private-marker-that-must-not-print", json.dumps(report))
+
     def test_wrong_dispatch_and_environment_refuse(self):
         status, fixture = self.status, self.fixture
         for case in fixture["dispatch_cases"]:
@@ -229,6 +263,39 @@ class ProductionStatusTests(unittest.TestCase):
         branches["branch_policies"][0]["type"] = "tag"
         with self.assertRaisesRegex(status.GateError, "production_environment_not_main_only"):
             status.environment_policy("true", Mock(side_effect=[settings, branches]))
+
+    def test_running_mode_comes_only_from_the_active_running_version(self):
+        version = "11111111-1111-1111-1111-111111111111"
+        owner = {"deploymentId": version, "phase": "active", "epoch": 49, "actor": "private-marker"}
+        unset = {"effective": "legacy", "basis": "unset"}
+        unreadable = {"effective": "unknown", "basis": "unreadable"}
+        cases = (
+            ({"onboardingMode": "session"}, unreadable, "session", "runtime"),
+            ({"onboardingMode": "anchor"}, unreadable, "anchor", "runtime"),
+            ({"onboardingMode": "legacy"}, unset, "legacy", "runtime"),
+            ({"onboardingMode": "invalid"}, unreadable, "unknown", "runtime_invalid"),
+            ({"onboardingMode": "private-marker-mode"}, unreadable, "unknown", "runtime_unavailable"),
+            ({"onboardingMode": ["session"]}, unreadable, "unknown", "runtime_unavailable"),
+            ({}, unreadable, "unknown", "runtime_unavailable"),
+            ({"onboardingMode": "session"}, unset, "unknown", "binding_conflict"),
+            ({"onboardingMode": "session", "running": False}, unreadable, "unknown", "not_running"),
+            ({"onboardingMode": "session", "running": False, "owner": owner | {"phase": "fenced"}},
+             unreadable, "unknown", "not_running"),
+            ({"onboardingMode": "session", "running": False, "owner": None}, unreadable, "unknown", "not_running"),
+        )
+        for patch, binding, effective, basis in cases:
+            state = {"deploymentId": version, "running": True, "owner": owner} | patch
+            with self.subTest(patch=patch, binding=binding):
+                projected = self.status.ownership_projection(state, version, binding)
+                self.assertEqual(projected["onboarding_mode"], {"effective": effective, "basis": basis})
+                self.assertNotIn("private-marker", json.dumps(projected))
+        stale = {"deploymentId": "22222222-2222-2222-2222-222222222222", "running": True, "owner": owner,
+                 "onboardingMode": "session"}
+        with self.assertRaisesRegex(self.status.GateError, "ownership_deployment_mismatch"):
+            self.status.ownership_projection(stale, version, unreadable)
+        with self.assertRaisesRegex(self.status.GateError, "ownership_target_mismatch"):
+            self.status.ownership_projection(stale | {"deploymentId": version, "owner": owner | {"deploymentId": "old"}},
+                                             version, unreadable)
 
     def test_bracket_and_fail_closed_projection(self):
         status, fixture = self.status, self.fixture
@@ -249,9 +316,17 @@ class ProductionStatusTests(unittest.TestCase):
         report = observe()
         self.assertEqual([call.args[0] for call in client.api.call_args_list], list(before) * 2)
         read.assert_called_once()
-        self.assertEqual(report["ownership"], {"phase": "active", "epoch": 49, "running": True, "owner_actor": "redacted"})
+        self.assertEqual(report["ownership"], {"phase": "active", "epoch": 49, "running": True, "owner_actor": "redacted",
+                                               "onboarding_mode": {"effective": "unknown", "basis": "runtime_unavailable"}})
+        self.assertEqual(report["worker"]["onboarding_mode"], {"effective": "legacy", "basis": "unset"})
         for private in ("private-marker", account):
             self.assertNotIn(private, json.dumps(report))
+        version = next(key for key in after if "/versions/" in key)
+        after[version]["resources"]["bindings"].append(
+            {"name": "TWO_ONBOARDING_MODE", "type": "plain_text", "text": "session"})
+        with self.assertRaisesRegex(status.GateError, "provider_state_drift"):
+            observe()
+        after[version]["resources"]["bindings"].pop()
         with self.assertRaisesRegex(status.GateError, "worker_origin_mismatch"):
             status.read_status(env | {"PRODUCTION_WORKER_URL": "https://wrong.example"}, client_factory=self.fail)
         state["deploymentId"] = "wrong-worker"
@@ -444,7 +519,7 @@ class WorkflowRuleTests(unittest.TestCase):
             self.assertIn(check, names, f"ci.yml has no job named {check!r}; music deploys could never admit")
 
     def test_music_deploys_never_run_install_scripts(self):
-        for name in ("deploy-music-production.yml", "deploy-music-staging.yml"):
+        for name in ("deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml"):
             for job in self.workflows[name]["jobs"].values():
                 for step in job.get("steps", []):
                     if "npm ci" in step.get("run", ""):
@@ -527,6 +602,30 @@ class WorkflowRuleTests(unittest.TestCase):
             run = named_step(jobs[name], "Run")
             self.assertEqual(run["shell"], "bash", name)
             self.assertTrue(run["run"].startswith("set -o pipefail\n"), name)
+
+    def test_music_b3_probe_runs_only_reviewed_revisions_from_main_and_always_disarms(self):
+        workflow = self.workflows["music-staging-b3-probe.yml"]
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["revision"]["type"], "choice")
+        self.assertEqual(workflow["concurrency"]["group"], "deploy-music")
+        job = workflow["jobs"]["probe"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1")
+        armed, disarm = job["steps"][3], job["steps"][4]
+        self.assertIn('[[ $(python3 ../scripts/ci/music_candidate.py "$REVISION") == "$commit" ]]', armed["run"])
+        self.assertLess(armed["run"].index("music_candidate.py"), armed["run"].index("uploaded=true"))
+        # The armed window opens after the listener image is built, and the cases start only with time left in it.
+        self.assertLess(armed["run"].index("docker build"), armed["run"].index("deadline=$(("))
+        self.assertLess(armed["run"].index("deadline - $(date +%s) < 10 * 60"), armed["run"].index("b3-run.mjs run"))
+        self.assertEqual(disarm["if"], "always() && steps.armed.outputs.uploaded == 'true'")
+        self.assertIn("--config music.wrangler.toml --env staging", disarm["run"])
+        self.assertIn("--pool 0", disarm["run"])
+        self.assertIn("node staging/b3-run.mjs restore", disarm["run"])
+        self.assertNotIn("DELETE", disarm["run"], "cleanup restores the journaled snapshot, never an unconditional delete")
+        # Cleanup names the listener from its own token, never from the journal, and a failed lookup must not skip disarming.
+        self.assertEqual(disarm["env"]["LISTENER_TOKEN"], "${{ secrets.MUSIC_STAGING_S3_TOKEN }}")
+        self.assertIn("| jq -er '.id') || member=\"\"", disarm["run"])
+        self.assertIn('--arg member "$member"', disarm["run"])
+        self.assertLess(disarm["run"].index("b3-run.mjs restore"), disarm["run"].index("--pool 0"))
 
     def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
         jobs = self.workflows["staging-migrate.yml"]["jobs"]
