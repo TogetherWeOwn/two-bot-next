@@ -23,6 +23,23 @@ CI_ACTOR = re.compile(r"github-actions:[1-9][0-9]{0,19}:[0-9a-f]{40}")
 RELEASE_FENCE_ACTOR = re.compile(r"production-schema-release:[1-9][0-9]{0,19}:[0-9a-f]{40}")
 
 
+# The container receives this Worker var verbatim (container-env.ts FORWARDED_FLAGS) and nothing
+# overrides it (EnvOnly), so the bot parses it exactly as OnboardingGates::from_map does.
+ONBOARDING_MODES = {"": "legacy", "legacy": "legacy", "session": "session", "anchor": "anchor"}
+
+
+def onboarding_mode(bindings):
+    named = [binding for binding in bindings if mapping(binding).get("name") == "TWO_ONBOARDING_MODE"]
+    if not named:
+        return {"effective": "legacy", "basis": "unset"}
+    if len(named) > 1:
+        return {"effective": "unknown", "basis": "ambiguous"}
+    if named[0].get("type") != "plain_text" or not isinstance(named[0].get("text"), str):
+        return {"effective": "unknown", "basis": "unreadable"}
+    mode = ONBOARDING_MODES.get(named[0]["text"])
+    return {"effective": mode, "basis": "plain_text"} if mode else {"effective": "unknown", "basis": "invalid"}
+
+
 def matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
@@ -101,7 +118,8 @@ def provider_sample(client, account, *, allow_rollout=False):
     require(image.startswith(prefix) and mapping(app.get("configuration")).get("image") == image,
             "application_image_mismatch")
     return {
-        "worker": {"deployment_id": deployment["id"], "version_id": version, "sha": sha, "traffic_percent": 100},
+        "worker": {"deployment_id": deployment["id"], "version_id": version, "sha": sha, "traffic_percent": 100,
+                   "onboarding_mode": onboarding_mode(bindings)},
         "container": {"application_id": app_id, "namespace_id": namespace, "rollout_id": rollout["id"],
                       "rollout_status": rollout["status"], "image_digest": image.removeprefix(prefix)},
     }
