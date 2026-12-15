@@ -67,6 +67,7 @@ jobs:
       image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
     outputs:
       pending: ${{ steps.plan.outputs.pending }}
+      plan_sha256: ${{ steps.plan.outputs.plan_sha256 }}
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -95,6 +96,7 @@ jobs:
             --expected-pending "" | tee production-migrate-manifest.json
           pending="$(jq -r '((.pending_before | length) + (.pending_store_before | length)) > 0' production-migrate-manifest.json)"
           echo "pending=$pending" >> "$GITHUB_OUTPUT"
+          echo "plan_sha256=$(sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
 
       - name: Upload the plan and the runner
         if: steps.plan.outputs.pending == 'true'
@@ -132,22 +134,28 @@ jobs:
       - name: Apply the planned migrations
         env:
           TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL }}
-          PRODUCTION_HOST: ${{ vars.TWO_BOT_PRODUCTION_HOST }}
-          PRODUCTION_DATABASE: ${{ vars.TWO_BOT_PRODUCTION_DATABASE }}
-          PRODUCTION_BRANCH_ID: ${{ vars.TWO_BOT_PRODUCTION_BRANCH_ID }}
+          PLAN_SHA256: ${{ needs.migrate_plan.outputs.plan_sha256 }}
         shell: bash
         run: |
           set -o pipefail
           apt-get update -qq && apt-get install -y -qq --no-install-recommends jq >/dev/null
           manifest=plan/production-migrate-manifest.json
           runner=plan/target/debug/staging-migrate
+          downloaded="$(cd plan && sha256sum production-migrate-manifest.json target/debug/staging-migrate | sha256sum | cut -d' ' -f1)"
+          if [ -z "$PLAN_SHA256" ] || [ "$downloaded" != "$PLAN_SHA256" ]; then
+            echo "::error::the downloaded plan and runner are not the ones the plan job produced"
+            exit 1
+          fi
           chmod +x "$runner"
+          host="$(jq -er .target.host "$manifest")"
+          database="$(jq -er .target.database "$manifest")"
+          branch_id="$(jq -er .target.branch_id "$manifest")"
           pending="$(jq -r '.pending_before | join(",")' "$manifest")"
           store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
           "$runner" --target production --apply --source-sha "$GITHUB_SHA" \
-            --production-host "$PRODUCTION_HOST" \
-            --production-database "$PRODUCTION_DATABASE" \
-            --production-branch-id "$PRODUCTION_BRANCH_ID" \
+            --production-host "$host" \
+            --production-database "$database" \
+            --production-branch-id "$branch_id" \
             --recovery-evidence-ref autodeploy-expand-contract --acl-plan-ref autodeploy-expand-contract \
             --expected-pending "$pending" --expected-store-pending "$store_pending" \
             --plan-manifest-sha256 "$(jq -r .plan_manifest_sha256 "$manifest")" \
