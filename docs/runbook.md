@@ -1816,15 +1816,17 @@ session that reads members' data starts read-only, whatever the URL or the login
 that, it refuses with exit 2 and gives no reading.
 
 **What `clear` means.** A reading is not one moment. The check reads Discord's list of the bot's servers, then one
-snapshot of the database at `as_of`, then asks Discord about each server in that snapshot. At most five minutes pass from
-first to last, or the reading is `unverified`. `state: clear` with exit 0 means that both answers from Discord had the
+snapshot of the database at `as_of`, then asks Discord about each server in that snapshot. A reading that takes
+more than five minutes is never `clear`: it is `open` if it found something and `unverified` if it did not.
+`state: clear` with exit 0 means that both answers from Discord had the
 bot in every server whose data a purge would delete, and that no purge was waiting at `as_of`. It does not show that the
 bot was in those servers at `as_of`. A server that left and came back between the two answers reads as one that never
 left. `unverified` is never clear. `reasons` says what could not be shown, and `membership_unavailable` can also mean
 that the bot was using the lane at that moment. Any other exit is no reading, and the command says nothing about any
 server:
 
-- `database unreadable` means the login cannot read the queue, or a table a purge deletes from or looks a server up in.
+- `database unreadable` means the login cannot read the queue, a table a purge deletes from or looks a server up in, or
+  any other table with a `guild_id` column. An undeclared server could be in it, so no server is asked about.
 - `database shape unsupported` means the database's tables are not exactly the ones this source's migrations create. A
   key may have been renamed or replaced, or there may be a table or column the check does not know, such as a backup
   copy. A removed server's rows could be there. Finish or undo the schema change, then read again. Run the check from
@@ -1855,8 +1857,8 @@ another database.
   restarted with it changed. Nothing stops the purge of one server alone. Stopping the job also stops member deletions,
   and their 72 hours keep running.
 - `kept_after_purge: present` means a server the bot left has rows that a purge does not delete, such as settings.
-  Queueing it again does not remove them. `none` covers tables with a `guild_id` column only. `unknown` means a table
-  or a membership could not be read.
+  Queueing it again does not remove them. `none` covers tables with a `guild_id` column only. `unknown` means that
+  the reading could not be completed, and `reasons` says why.
 
 `queue_access` is the evidence for the past. Postgres keeps no history of grants, so a correct grant today does not show
 that there was one last week.

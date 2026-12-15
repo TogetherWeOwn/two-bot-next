@@ -54,18 +54,14 @@ GROUP BY c.oid, nspname";
 /// [`LAYOUT`] as this source's two migration chains create it.
 const EXPECTED_LAYOUT: &str = include_str!("absent_servers_layout.txt");
 
-/// Every table keyed by server, as one query over (table, server). `$1` names
-/// the tables a verdict rests on. They are read even without a grant, so the
-/// read fails instead of showing fewer servers. Only other tables may be skipped.
+/// Every table keyed by server, as one query over (table, server). A table is
+/// read even without a grant, so the read fails instead of showing fewer servers.
 const DISCOVER: &str = "
 SELECT string_agg(format('SELECT DISTINCT %L AS relation, guild_id::text AS guild FROM public.%I
-                          WHERE guild_id IS NOT NULL', relname, relname), ' UNION ALL ')
-           FILTER (WHERE readable OR relname = ANY($1)) AS servers,
-    NOT bool_and(readable) AS hidden
-FROM (SELECT c.relname::text, has_column_privilege(c.oid, a.attnum, 'SELECT') AS readable
-      FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
-      WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
-          AND a.attname = 'guild_id' AND NOT a.attisdropped) AS keyed";
+                          WHERE guild_id IS NOT NULL', c.relname, c.relname), ' UNION ALL ')
+FROM pg_class c JOIN pg_attribute a ON a.attrelid = c.oid
+WHERE c.relnamespace = 'public'::regnamespace AND c.relkind IN ('r', 'p')
+    AND a.attname = 'guild_id' AND NOT a.attisdropped";
 
 /// The runtime group's queue access now, and since when. Postgres keeps no
 /// grant history, only when a catalog row last changed. `runtime_group_since`
@@ -129,7 +125,6 @@ struct Database {
     access: Access,
     servers: BTreeMap<u64, Held>,
     /// Some table keyed by server cannot be read. No verdict rests on it.
-    hidden: bool,
     /// A row's server is not a Discord id, so nothing can say whether the bot is in it.
     malformed: bool,
 }
@@ -329,7 +324,7 @@ fn report(
         "findings": findings,
         "kept_after_purge": if kept {
             "present"
-        } else if reasons.is_empty() && !database.hidden {
+        } else if reasons.is_empty() {
             "none"
         } else {
             "unknown"
@@ -393,10 +388,17 @@ async fn read(pool: &PgPool) -> Result<Database, RunError> {
     if !access.read_only {
         return refuse("the server did not start this session read-only");
     }
+    // First, so a table nobody knows is named as such and not as one it cannot read.
+    let changes = layout_changes(&mut tx).await.map_err(unreadable)?;
+    if !changes.is_empty() {
+        let layout = hex::encode(Sha256::digest(changes.join("\n")));
+        return Err(RunError::Failed(
+            format!("database shape unsupported [layout={layout}]"),
+            Value::Null,
+        ));
+    }
     let purged = guild_purge_tables();
-    let words = purge_words(&purged);
-    let (discover, hidden): (Option<String>, bool) = sqlx::query_as(DISCOVER)
-        .bind(&words)
+    let discover: Option<String> = sqlx::query_scalar(DISCOVER)
         .fetch_one(&mut *tx)
         .await
         .map_err(unreadable)?;
@@ -444,15 +446,7 @@ async fn read(pool: &PgPool) -> Result<Database, RunError> {
     .fetch_all(&mut *tx)
     .await
     .map_err(unreadable)?;
-    let changes = layout_changes(&mut tx).await.map_err(unreadable)?;
     tx.rollback().await.map_err(unreadable)?;
-    if !changes.is_empty() {
-        let layout = hex::encode(Sha256::digest(changes.join("\n")));
-        return Err(RunError::Failed(
-            format!("database shape unsupported [layout={layout}]"),
-            Value::Null,
-        ));
-    }
 
     for (guild, purgeable, spared) in rows {
         if let Some(held) = guild.parse().ok().and_then(|server| found.get_mut(&server)) {
@@ -463,7 +457,6 @@ async fn read(pool: &PgPool) -> Result<Database, RunError> {
     Ok(Database {
         access,
         servers: found,
-        hidden,
         malformed,
     })
 }

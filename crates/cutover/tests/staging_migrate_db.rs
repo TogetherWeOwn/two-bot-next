@@ -2901,7 +2901,11 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
         for (grant_more, take_back) in [
             ("GRANT SELECT ON member_levels TO", "REVOKE SELECT ON member_levels FROM"),
             ("GRANT SELECT (member_id) ON member_levels TO", "REVOKE SELECT (member_id) ON member_levels FROM"),
+            ("GRANT TRIGGER ON member_levels TO", "REVOKE TRIGGER ON member_levels FROM"),
+            ("GRANT REFERENCES (member_id) ON member_levels TO", "REVOKE REFERENCES (member_id) ON member_levels FROM"),
             ("GRANT DELETE ON discord_send_admission TO", "REVOKE DELETE ON discord_send_admission FROM"),
+            ("GRANT MAINTAIN ON discord_send_admission TO", "REVOKE MAINTAIN ON discord_send_admission FROM"),
+            ("GRANT REFERENCES (token_key) ON discord_send_admission TO", "REVOKE REFERENCES (token_key) ON discord_send_admission FROM"),
             ("REVOKE UPDATE ON discord_send_admission FROM", "GRANT UPDATE ON discord_send_admission TO"),
         ] {
             let change = |sql: &str| sqlx::AssertSqlSafe(format!("{sql} {}", fx.outsider));
@@ -3243,6 +3247,11 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
                  GRANT SELECT ON member_levels TO two_bot_migrator_ro",
                 "DROP VIEW member_levels; ALTER TABLE prior RENAME TO member_levels",
             ),
+            // A copy nobody gave the login a grant on.
+            (
+                "CREATE TABLE copied AS TABLE member_levels",
+                "DROP TABLE copied",
+            ),
             (
                 "ALTER TABLE scheduled_events RENAME COLUMN event_id TO prior",
                 "ALTER TABLE scheduled_events RENAME COLUMN prior TO event_id",
@@ -3311,6 +3320,14 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
         let report = check(joined.clone()).await;
         assert_eq!(verdict(&report), clear);
         assert_eq!(report["kept_after_purge"], "present");
+
+        // A table it cannot read may name an undeclared server, also one that no
+        // purge touches. So no server is asked about.
+        grant("REVOKE SELECT ON guild_counters FROM two_bot_migrator_ro").await?;
+        asked.lock().expect("asked").clear();
+        refused(joined.clone(), "[cause=42501]").await;
+        assert!(asked.lock().expect("asked").iter().all(|path| !path.contains("/guilds/")));
+        grant("GRANT SELECT ON guild_counters TO two_bot_migrator_ro").await?;
 
         // Queue access the bot lacks now, then a table the check cannot read.
         grant("REVOKE INSERT ON retention_guild_purge_queue FROM two_bot_runtime").await?;
