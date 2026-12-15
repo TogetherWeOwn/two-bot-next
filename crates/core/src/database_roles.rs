@@ -1,10 +1,11 @@
 //! Print-only provisioning and read-only effective privilege verification.
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 const MATRIX: &str = include_str!("../../../sql/database_role_matrix.sql");
 const PLAN: &str = include_str!("../../../sql/database_roles.sql");
 const VERIFY: &str = include_str!("../../../sql/verify_database_roles.sql");
+const VERIFY_LOGIN: &str = include_str!("../../../sql/verify_runtime_login.sql");
 
 /// Which plan to render. `Full` is the default: every allowlisted object must
 /// exist. `Bootstrap` skips relations and sequences absent from the database so
@@ -60,13 +61,8 @@ pub fn plan_for_phase(phase: Phase) -> String {
 }
 
 /// Returns every drift finding. No migrations, repairs or role changes.
-/// Transaction-level read-only and fixed search_path prevent accidental writes
-/// or resolution through an audit login's custom search path.
 pub async fn verify(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
-    let mut tx = pool.begin().await?;
-    sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp;")
-        .execute(&mut *tx)
-        .await?;
+    let mut tx = read_only(pool).await?;
     let findings = sqlx::query_scalar(sqlx::AssertSqlSafe(verification_sql()))
         .fetch_all(&mut *tx)
         .await?;
@@ -74,8 +70,53 @@ pub async fn verify(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
     Ok(findings)
 }
 
+/// What the connected login itself can do, which group verification cannot
+/// show: membership in the runtime group, no owner, migrator or superuser
+/// powers, and the runtime's matrix privileges on every table it needs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LoginCheck {
+    /// First 16 hex digits of SHA-256 of the database name, so a reader can
+    /// match the pinned target without the name being shown.
+    pub target: String,
+    /// Empty when the login is a correct runtime login. Each names an object
+    /// or privilege, never the login or the database.
+    pub findings: Vec<String>,
+}
+
+/// Check the pool's own login in one read-only transaction. No writes, no
+/// role changes and no migration ledger access.
+pub async fn verify_login(pool: &PgPool) -> Result<LoginCheck, sqlx::Error> {
+    let mut tx = read_only(pool).await?;
+    let target = sqlx::query_scalar(
+        "SELECT left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 16)",
+    )
+    .fetch_one(&mut *tx)
+    .await?;
+    let findings = sqlx::query_scalar(sqlx::AssertSqlSafe(login_verification_sql()))
+        .fetch_all(&mut *tx)
+        .await?;
+    tx.rollback().await?;
+    Ok(LoginCheck { target, findings })
+}
+
+/// Transaction-level read-only and fixed search_path prevent accidental writes
+/// or resolution through an audit login's custom search path.
+async fn read_only(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp;")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 /// Render the read-only verifier with its checked-in grant matrix.
 #[must_use]
 pub fn verification_sql() -> String {
     VERIFY.replace("-- @matrix", MATRIX)
+}
+
+/// Render the login check with its checked-in grant matrix.
+#[must_use]
+pub fn login_verification_sql() -> String {
+    VERIFY_LOGIN.replace("-- @matrix", MATRIX)
 }

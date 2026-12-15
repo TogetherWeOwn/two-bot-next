@@ -268,7 +268,54 @@ other databases in the PostgreSQL cluster, RLS policy behavior, arbitrary change
 view/function definitions, or the contents of the website projection. These
 remain deployment/review responsibilities. Audit actual login bindings for
 superuser/bypass attributes, direct grants, database ownership, and additional
-memberships; do not rely on group verification alone.
+memberships; do not rely on group verification alone. The bot audits its own
+login (below); the reader and migrator logins still need the operator's audit.
+
+### Runtime login check
+
+The gateway's `DATABASE_URL` login is a Worker secret, so no workflow or
+operator tool can connect as it. The bot checks it instead: every `/readyz`
+carries `database_access`, the result of `sql/verify_runtime_login.sql` run as
+that login in a read-only transaction. It passes only when the login inherits
+`two_bot_runtime`, is not a migrator member, object owner or privileged role,
+and holds the runtime privileges on every table in the serving build's
+matrix. So a grant to the runtime group reaches it. The field never gates readiness.
+`/readyz` is public, so it shows only the verdict, a finding count and
+`target`, the first 16 hex digits of SHA-256 of the database name. Findings go
+to the container log as `msg=runtime_database_access` when they change.
+
+Read it from any machine, with no credential:
+
+```bash
+curl -s "$WORKER_URL/readyz" |
+  python3 scripts/runtime_database_access.py --expected-sha "$SHA" --expected-database "$DATABASE"
+```
+
+Use the Worker URL, serving SHA and database name of the environment:
+`STAGING_WORKER_URL` with the preview head and `staging_database`, or
+`PRODUCTION_WORKER_URL` with `main` and `TWO_BOT_PRODUCTION_DATABASE`. Exit 0
+is a pass. Exit 1 says what failed without echoing the body. A wrong `target`
+means the bot is on another database; the match is by name only, so the Worker
+URL and SHA are what bind the host and branch.
+
+For a migration that grants the runtime group a new table:
+
+1. Before merging, read the check on the serving build. A pass proves the
+   login inherits the group the migration grants to. Anything else, including
+   `runtime group missing` in the log, means the grant would skip or miss the
+   login: stop.
+2. After the deploy, confirm the migration applied: `migrate_apply` succeeded
+   for the versions in the `production-migrate-plan` manifest's
+   `pending_before` (staging: the `staging-migrate.yml` apply run). Have the
+   operator run `two-bot db roles verify` for group drift (0 findings). Read
+   the check again on the new SHA. The new build's matrix names the new table,
+   so a pass proves the bot's own login can use it. Before the table exists
+   the check fails with `missing relation`.
+3. If it fails after the deploy, keep the migration (expand only, never drop
+   the table) and revert the application change, or have the operator grant
+   the missing privilege through the reviewed role plan.
+
+Reverting the check itself is an ordinary revert: no schema, binding or secret.
 
 ## Operator boundary and deployment order
 

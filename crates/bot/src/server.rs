@@ -125,6 +125,9 @@ pub struct SharedState {
     pub(crate) statbot_capture_writers: Arc<OnceLock<[CaptureHealth; 2]>>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
+    /// Findings of the last logged database login check, so `/readyz` polls
+    /// log a line only when the result changes.
+    database_access_logged: Arc<std::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl SharedState {
@@ -140,6 +143,7 @@ impl SharedState {
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
             statbot_capture_writers: Arc::default(),
             privileged_intent_grants: Arc::default(),
+            database_access_logged: Arc::default(),
         }
     }
 
@@ -327,6 +331,78 @@ pub(crate) struct ReadinessReport {
     pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
+    pub(crate) database_access: DatabaseAccess,
+}
+
+/// The bot's own database login checked against the runtime grants. Reported,
+/// never gating readiness. Public `/readyz` carries only the verdict, a
+/// finding count and the hashed target; the findings go to the log.
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub(crate) enum DatabaseAccess {
+    Pass { target: String },
+    Fail { target: String, findings: usize },
+    Unavailable,
+}
+
+async fn database_access(state: &SharedState) -> DatabaseAccess {
+    let Some(pool) = &state.database else {
+        return DatabaseAccess::Unavailable;
+    };
+    let checked = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        two_bot_core::database_roles::verify_login(pool),
+    )
+    .await;
+    let (access, findings) = match checked {
+        Ok(Ok(check)) if check.findings.is_empty() => (
+            DatabaseAccess::Pass {
+                target: check.target,
+            },
+            check.findings,
+        ),
+        Ok(Ok(check)) => (
+            DatabaseAccess::Fail {
+                target: check.target,
+                findings: check.findings.len(),
+            },
+            check.findings,
+        ),
+        Ok(Err(error)) => (
+            DatabaseAccess::Unavailable,
+            vec![format!(
+                "check failed: {}",
+                crate::db_log::error_code(&error).unwrap_or_else(|| "none".to_owned())
+            )],
+        ),
+        Err(_) => (
+            DatabaseAccess::Unavailable,
+            vec!["check timed out".to_owned()],
+        ),
+    };
+    let mut logged = state
+        .database_access_logged
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if logged.as_ref() != Some(&findings) {
+        if findings.is_empty() {
+            tracing::info!(msg = "runtime_database_access", verdict = "pass");
+        } else {
+            let verdict = match access {
+                DatabaseAccess::Fail { .. } => "fail",
+                _ => "unavailable",
+            };
+            // A login with no runtime access misses every table: log a sample.
+            tracing::warn!(
+                msg = "runtime_database_access",
+                verdict,
+                count = findings.len(),
+                findings = %findings.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+            );
+        }
+        *logged = Some(findings);
+    }
+    access
 }
 
 pub(crate) fn statbot_capture_writers(
@@ -371,6 +447,7 @@ pub(crate) async fn readiness(
     let (code, health) = with_token_state(code, health, token_invalid);
     let statbot_capture_active =
         statbot_capture_ready(&health, state.statbot_capture_writers.get());
+    let database_access = database_access(state).await;
     let (build_id, deploy_id) = deploy_stamp();
     (
         code,
@@ -383,6 +460,7 @@ pub(crate) async fn readiness(
             deploy_id,
             statbot_capture_active,
             gateway_startup: two_bot_core::metrics::global().gateway_startup(),
+            database_access,
         },
     )
 }
@@ -829,6 +907,10 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["statbot_capture_active"], false);
+        assert_eq!(
+            value["database_access"],
+            serde_json::json!({"verdict": "unavailable"})
+        );
         assert!(value["components"]
             .as_array()
             .unwrap()
