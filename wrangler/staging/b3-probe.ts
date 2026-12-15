@@ -241,18 +241,20 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
 
 /**
  * IDs stop here. Each read becomes what it was about relative to this call (its member, room and guild) and, for a voice
- * read, where Discord placed the member: in the room, elsewhere, in no voice channel (Unknown Voice State, 10065) or
- * unknown. The permissions are recomputed from the last voice read's own channel, guild and member answers, independently
- * of the code under test, and only when all three reads succeeded and named this call's objects.
+ * read, where Discord placed the member: in the room or elsewhere (a 200 naming them and a room ID), in no voice channel
+ * (Unknown Voice State, 10065) or unknown (anything else). The permissions are recomputed from the last voice read's own
+ * channel, guild and member answers, independently of the code under test, and only when all three reads succeeded and
+ * named this call's objects.
  */
 function evidence(raw: Read[], guild: string, room: string, member: string) {
   const reads = raw.map(({ by, read, as, status, id, body }) => {
     const about = read === "voice" || read === "member" ? (id === member ? "caller" : "other")
       : read === "channel" ? (id === room ? "room" : "other") : read === "guild" ? (id === guild ? "fixture" : "other") : "other";
     if (read !== "voice") return { by, read, as, status, about };
-    const saw = status === 200 && body?.user_id === member
-      ? body.channel_id === room ? "target" : typeof body.channel_id === "string" ? "elsewhere" : "none"
-      : status === 404 && body?.code === 10065 ? "none" : "unknown";
+    // A 200 places the member only when it names them and a room ID; a 200 without one says nothing about where they are.
+    const channel = status === 200 && body?.user_id === member && typeof body.channel_id === "string" && SNOWFLAKE.test(body.channel_id)
+      ? body.channel_id : undefined;
+    const saw = channel === room ? "target" : channel ? "elsewhere" : status === 404 && body?.code === 10065 ? "none" : "unknown";
     return { by, read, as, status, about, saw };
   });
   const voice = raw.map(({ read }) => read).lastIndexOf("voice");

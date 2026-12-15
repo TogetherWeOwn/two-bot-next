@@ -72,31 +72,50 @@ async function presence(discord, member, room) {
   }
 }
 
-const overwriteOf = (room, member) => {
-  const found = room?.permission_overwrites?.find((overwrite) => Number(overwrite.type) === 1 && overwrite.id === member);
-  return found ? { allow: String(found.allow), deny: String(found.deny) } : null;
-};
+const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
+const BITS = /^[0-9]+$/;
+const isBitString = (value) => typeof value === "string" && BITS.test(value);
+/** An overwrite's allow and deny, exactly: two permission strings and nothing else. */
+const isBits = (value) => value !== null && typeof value === "object" && Object.keys(value).sort().join() === "allow,deny"
+  && isBitString(value.allow) && isBitString(value.deny);
+
+/**
+ * The member's overwrite in `room` as Discord returned it, or null when they have none. Throws unless the answer is the
+ * fixture guild's voice room with a whole overwrite list, so missing permission data never reads as "no overwrite".
+ */
+function overwriteIn(channel, { guild, room }, member) {
+  const list = channel?.permission_overwrites;
+  if (channel?.id !== room || channel.guild_id !== guild || !VOICE.includes(channel.type) || !Array.isArray(list)
+    || !list.every((overwrite) => typeof overwrite?.id === "string" && [0, 1].includes(overwrite.type)
+      && isBitString(overwrite.allow) && isBitString(overwrite.deny))) {
+    throw Error("the room's permission data is incomplete");
+  }
+  const own = list.filter((overwrite) => overwrite.type === 1 && overwrite.id === member);
+  if (own.length > 1) throw Error("the room's permission data is incomplete");
+  return own[0] ? { allow: own[0].allow, deny: own[0].deny } : null;
+}
 const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.allow && a.deny === b.deny);
 
 /**
  * Puts the member's overwrite on the fixture room back to the snapshot the journal holds, and confirms it by reading the room.
- * The room, the member and the snapshot all come from the journal. Writes nothing when no journal exists (the run never
- * reached a change) or the room already matches. A journal that exists but cannot be read is a failure. Safe to run again.
+ * Writes nothing when no journal exists (the run never reached a change) or the room already matches. Fails without
+ * writing, and keeps the journal, when the journal cannot be read, is not a snapshot of this fixture's room (a member and
+ * null or an exact allow and deny), or Discord's answer for the room is not whole. Safe to run again.
  */
-export async function restore({ discord, journal }) {
-  let saved;
+export async function restore({ discord, journal, fixture }) {
   try {
-    saved = await journal.read();
-  } catch {
-    return false;
-  }
-  if (!saved) return true;
-  try {
-    const now = overwriteOf(await discord.channel(saved.room), saved.member);
-    if (!same(now, saved.original)) {
-      if (saved.original) await discord.put(saved.room, saved.member, saved.original);
-      else await discord.remove(saved.room, saved.member);
-      if (!same(overwriteOf(await discord.channel(saved.room), saved.member), saved.original)) return false;
+    const saved = await journal.read();
+    if (!saved) return true;
+    const { room, member, original } = saved;
+    if (!SNOWFLAKE.test(member ?? "") || (fixture.member !== undefined && member !== fixture.member)
+      || !(original === null || isBits(original))) {
+      return false;
+    }
+    const now = async () => overwriteIn(await discord.channel(room), fixture, member);
+    if (!same(await now(), original)) {
+      if (original) await discord.put(room, member, original);
+      else await discord.remove(room, member);
+      if (!same(await now(), original)) return false;
     }
     await journal.clear();
     return true;
@@ -110,11 +129,16 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
   const { guild, room, other, member, absent } = fixture;
   const [server, target, second] = await Promise.all([discord.guild(guild), discord.channel(room), discord.channel(other)])
     .catch(() => []);
-  if (server?.id !== guild || server.name !== STAGING_NAME || room === other || member === absent
-    || ![target, second].every((channel) => channel?.guild_id === guild && VOICE.includes(channel.type))) {
-    return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms" }];
+  let original;
+  try {
+    original = overwriteIn(target, fixture, member);
+  } catch {
+    original = undefined;
   }
-  const original = overwriteOf(target, member);
+  if (server?.id !== guild || server.name !== STAGING_NAME || room === other || member === absent || original === undefined
+    || !(second?.guild_id === guild && VOICE.includes(second.type))) {
+    return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
+  }
   await journal.write({ room, member, original });
   const receipts = [];
   try {
@@ -136,7 +160,7 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
       } catch (failure) {
         receipt.error = failure instanceof Error ? failure.message : "failed";
       } finally {
-        if (deny) receipt.restored = await restore({ discord, journal: { ...journal, clear: async () => {} } });
+        if (deny) receipt.restored = await restore({ discord, fixture, journal: { ...journal, clear: async () => {} } });
       }
       receipt.ok = !receipt.error && receipt.outcome === receipt.expected && receipt.restored !== false;
       receipts.push(receipt);
@@ -144,30 +168,25 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
       if (receipt.error || receipt.restored === false) break;
     }
   } finally {
-    receipts.push({ case: "final restore", restored: await restore({ discord, journal }) });
+    receipts.push({ case: "final restore", restored: await restore({ discord, fixture, journal }) });
   }
   return receipts;
 }
 
-const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
-
 /** A journal file the workflow's cleanup step reads if the run is cut off; it holds IDs, so it never reaches a log. */
 export function fileJournal(path) {
   return {
-    // Only a missing file means "nothing to restore"; anything unreadable or malformed throws.
+    // Only a missing file means "nothing to restore"; anything unreadable or unparseable throws. restore checks the snapshot.
     read: async () => {
       const text = await readFile(path, "utf8").catch((error) => { if (error?.code === "ENOENT") return null; throw error; });
-      if (text === null) return null;
-      const saved = JSON.parse(text);
-      if (typeof saved?.room !== "string" || typeof saved.member !== "string" || saved.original === undefined) throw Error("malformed journal");
-      return saved;
+      return text === null ? null : JSON.parse(text) ?? {};
     },
     write: (state) => writeFile(path, JSON.stringify(state), { mode: 0o600 }),
     clear: () => rm(path, { force: true }),
   };
 }
 
-function discordClient(token, guild) {
+export function discordClient(token, guild) {
   const api = (path, init = {}) => fetch(`https://discord.com/api/v10${path}`, {
     ...init, redirect: "manual", signal: AbortSignal.timeout(10_000),
     headers: { authorization: `Bot ${token}`, "content-type": "application/json", "x-audit-log-reason": "TWO Staging B3 music permission probe" },
@@ -187,32 +206,33 @@ function discordClient(token, guild) {
       const response = await api(`/channels/${room}/permissions/${member}`, { method: "DELETE" });
       if (response.status !== 204 && response.status !== 404) throw Error(`overwrite removal refused (${response.status})`);
     },
-    // In no voice channel only when Discord says Unknown Voice State (10065); any other failure is unknown and throws.
+    // In no voice channel only when Discord says Unknown Voice State (10065), in a room only when it names this member and
+    // the room's ID. Any other answer is unknown and throws.
     voice: async (member) => {
       const response = await api(`/guilds/${guild}/voice-states/${member}`);
       if (response.status === 404 && (await response.json().catch(() => null))?.code === 10065) return null;
       const state = await json(response);
-      if (state.user_id !== member) throw Error("voice state for another user");
-      return state.channel_id ?? null;
+      if (state?.user_id !== member || !SNOWFLAKE.test(state.channel_id ?? "")) throw Error("incomplete voice state");
+      return state.channel_id;
     },
   };
 }
 
 /**
  * `run` needs PROBE_URL, PROBE_KEY, B3_REVISION and B3_FIXTURE with guild, room, other, member and absent.
- * `restore` needs only B3_FIXTURE's guild, for the Discord client; the room, member and snapshot come from the journal.
+ * `restore` needs B3_FIXTURE's guild and room; the journal must name that room, and its member and snapshot are restored.
  * Both need ADMIN_TOKEN and B3_JOURNAL.
  */
 async function main(mode) {
   const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = process.env;
   const fixture = JSON.parse(B3_FIXTURE ?? "null");
-  if (!ADMIN_TOKEN || !B3_JOURNAL || !SNOWFLAKE.test(fixture?.guild ?? "")) {
+  if (!ADMIN_TOKEN || !B3_JOURNAL || !SNOWFLAKE.test(fixture?.guild ?? "") || !SNOWFLAKE.test(fixture.room ?? "")) {
     console.error("b3: incomplete configuration");
     process.exit(2);
   }
   const discord = discordClient(ADMIN_TOKEN, fixture.guild), journal = fileJournal(B3_JOURNAL);
   if (mode === "restore") {
-    const restored = await restore({ discord, journal });
+    const restored = await restore({ discord, journal, fixture: { guild: fixture.guild, room: fixture.room } });
     console.log(JSON.stringify({ case: "cleanup restore", restored }));
     process.exit(restored ? 0 : 1);
   }

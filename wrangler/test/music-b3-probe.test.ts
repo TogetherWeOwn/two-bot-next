@@ -7,11 +7,13 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import probeWorker, { GuildMusic, MusicBot, probeEnv } from "../staging/b3-probe.ts";
-import { CASES, fileJournal, outcome, restore, runCases } from "../staging/b3-run.mjs";
+import { CASES, discordClient, fileJournal, outcome, restore, runCases } from "../staging/b3-run.mjs";
 
 const GUILD = "100000000000000001", ROOM = "200000000000000001", OTHER = "200000000000000002";
 const MEMBER = "500000000000000001", ABSENT = "500000000000000002";
 const KEY = "ab".repeat(32);
+// The runner's own Discord identity: its reads are never a music read, so faults skip them.
+const RUNNER = "runner-token";
 const MUSIC = String((1n << 10n) | (1n << 20n) | (1n << 31n));
 // An overwrite the fixture member already holds (Send Messages): every path must leave it exactly as it was.
 const EXISTING = { type: 1, allow: String(1n << 11n), deny: "0" };
@@ -51,8 +53,8 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
   const voice: Record<string, string | null> = { [MEMBER]: ROOM };
   const origins = new Set<string>();
   const writes: string[] = [];
-  // A test may answer a music read itself, to fail, empty or alter what Discord said. The runner's own reads carry no token.
-  const faults: { read?: (path: string, denied: boolean) => Response | undefined } = {};
+  // A test may answer a read itself, to fail, empty or alter what Discord said: music reads, or with `runner` the runner's own.
+  const faults: { read?: (path: string, denied: boolean) => Response | undefined; runner?: (path: string) => Response | undefined } = {};
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = new URL(input instanceof Request ? input.url : input);
     origins.add(url.origin);
@@ -68,8 +70,8 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
       return new Response(null, { status: overwrites.delete(`${overwrite[1]}:${overwrite[2]}`) ? 204 : 404 });
     }
     const id = path.split("/").at(-1)!;
-    const music = new Headers(init.headers).has("authorization");
-    const injected = music ? faults.read?.(path, overwrites.get(`${ROOM}:${MEMBER}`)?.deny !== EXISTING.deny) : undefined;
+    const music = new Headers(init.headers).get("authorization") !== `Bot ${RUNNER}`;
+    const injected = music ? faults.read?.(path, overwrites.get(`${ROOM}:${MEMBER}`)?.deny !== EXISTING.deny) : faults.runner?.(path);
     if (injected) return injected;
     if (path === `/guilds/${GUILD}/voice-states/${id}`) {
       return voice[id] ? Response.json({ user_id: id, channel_id: voice[id] }) : Response.json({ code: 10065 }, { status: 404 });
@@ -93,19 +95,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
   const call = (body: unknown, { key = KEY, method = "POST", path = "/b3-probe" } = {}) =>
     probeWorker.fetch(new Request(`https://two-music-staging.example${path}`, { method, headers: { authorization: `Bearer ${key}` },
       ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }), env as never);
-  const discord = {
-    guild: async (id: string) => (await fetch(`https://discord.com/api/v10/guilds/${id}`)).json(),
-    channel: async (id: string) => (await fetch(`https://discord.com/api/v10/channels/${id}`)).json(),
-    put: async (room: string, member: string, { allow, deny }: { allow: string; deny: string }) => {
-      const response = await fetch(`https://discord.com/api/v10/channels/${room}/permissions/${member}`,
-        { method: "PUT", body: JSON.stringify({ type: 1, allow, deny }) });
-      if (response.status !== 204) throw Error("overwrite refused");
-    },
-    remove: async (room: string, member: string) => {
-      await fetch(`https://discord.com/api/v10/channels/${room}/permissions/${member}`, { method: "DELETE" });
-    },
-    voice: async (member: string) => voice[member] ?? null,
-  };
+  const discord = discordClient(RUNNER, GUILD);
   let saved: unknown = null;
   const journal = { read: async () => saved, write: async (state: unknown) => { saved = state; }, clear: async () => { saved = null; } };
   const probe = async (action: string, channel_id: string, member_id: string) => {
@@ -328,7 +318,91 @@ test("a voice 404 that is not Unknown Voice State leaves the member's whereabout
   existing(run);
 });
 
-test("a journal that exists but cannot be read fails the restore without writing", async (t) => {
+test("a voice answer without this member and a room ID is unknown to the player and to the runner, never absent", async (t) => {
+  const partial: [string, unknown][] = [
+    ["no channel_id", { user_id: "ID" }], ["a null channel_id", { user_id: "ID", channel_id: null }],
+    ["an empty channel_id", { user_id: "ID", channel_id: "" }],
+    ["a channel_id that is no ID", { user_id: "ID", channel_id: "lobby" }], ["another user", { user_id: "500000000000000009", channel_id: OTHER }],
+    ["no user_id", { channel_id: OTHER }],
+  ];
+  const answer = (body: unknown, id: string) => Response.json(JSON.parse(JSON.stringify(body).replace('"ID"', `"${id}"`)));
+  for (const [label, body] of partial) {
+    // The player reads the member in no voice channel: Discord's answer must say where, or nothing is proven.
+    const player = staging(t);
+    player.faults.read = (path) => path === `/guilds/${GUILD}/voice-states/${ABSENT}` ? answer(body, ABSENT) : undefined;
+    const receipts = await runCases({ ...player, revision: REVISION });
+    const first = receipts.find((receipt) => receipt.ok === false);
+    assert.deepEqual([first?.case, first?.outcome], ["in no voice channel: play", "unproven"], `player, ${label}`);
+    existing(player);
+    // The runner reads where the member is before each call: the same answer leaves it unknown and stops the run.
+    for (const id of [MEMBER, ABSENT]) {
+      const runner = staging(t);
+      runner.faults.runner = (path) => path === `/guilds/${GUILD}/voice-states/${id}` ? answer(body, id) : undefined;
+      const stopped = (await runCases({ ...runner, revision: REVISION })).find((receipt) => receipt.ok === false);
+      assert.equal(stopped?.error, `presence was unknown, the case needs ${id === MEMBER ? "room" : "none"}`, `runner, ${label}`);
+      existing(runner);
+    }
+  }
+});
+
+test("restore writes nothing for a malformed or wrong-target snapshot, or a room without whole permission data", async (t) => {
+  const good = { room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny } };
+  const snapshots: [string, unknown][] = [
+    ["original false", { ...good, original: false }], ["original a string", { ...good, original: "0" }],
+    ["original without deny", { ...good, original: { allow: "0" } }], ["original with a number", { ...good, original: { allow: 0, deny: "0" } }],
+    ["original with an extra field", { ...good, original: { ...good.original, type: 0 } }], ["a room that is no ID", { ...good, room: "room" }],
+    ["no member", { room: ROOM, original: null }], ["another room", { ...good, room: OTHER }],
+    ["another member", { ...good, member: ABSENT }],
+  ];
+  for (const [label, saved] of snapshots) {
+    const run = staging(t);
+    run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) });
+    run.overwrites.set(`${OTHER}:${MEMBER}`, EXISTING);
+    await run.journal.write(saved);
+    assert.equal(await restore(run), false, label);
+    assert.deepEqual(run.writes, [], `${label}: nothing written`);
+    assert.notEqual(run.saved(), null, `${label}: the journal stays for an operator`);
+  }
+  const rooms: [string, (path: string) => Response | undefined][] = [
+    ["no overwrite list", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2 })],
+    ["another guild's room", () => Response.json({ id: ROOM, guild_id: "100000000000000009", type: 2, permission_overwrites: [] })],
+    ["a text channel", () => Response.json({ id: ROOM, guild_id: GUILD, type: 0, permission_overwrites: [] })],
+    ["an overwrite without allow", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2, permission_overwrites: [{ id: MEMBER, type: 1, deny: "0" }] })],
+    ["the member twice", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2,
+      permission_overwrites: [{ id: MEMBER, ...EXISTING }, { id: MEMBER, ...EXISTING, deny: "1024" }] })],
+  ];
+  for (const [label, room] of rooms) {
+    const run = staging(t);
+    run.faults.runner = (path) => path === `/channels/${ROOM}` ? room(path) : undefined;
+    await run.journal.write({ ...good, original: null });
+    assert.equal(await restore(run), false, `restore, ${label}`);
+    assert.deepEqual(run.writes, [], `restore, ${label}: nothing written`);
+    const fresh = staging(t);
+    fresh.faults.runner = run.faults.runner;
+    assert.equal((await runCases({ ...fresh, revision: REVISION }))[0]!.case, "preflight", `run, ${label}`);
+    assert.deepEqual([fresh.writes, fresh.saved()], [[], null], `run, ${label}: nothing written, no journal`);
+  }
+});
+
+test("restore puts back exactly the snapshot and a retry changes nothing", async (t) => {
+  for (const original of [{ allow: EXISTING.allow, deny: EXISTING.deny }, null]) {
+    const run = staging(t);
+    if (!original) run.overwrites.delete(`${ROOM}:${MEMBER}`);
+    await run.journal.write({ room: ROOM, member: MEMBER, original });
+    run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: "0", deny: String(1n << 20n) });
+    const kept = { ...run.journal, clear: async () => {} };
+    assert.equal(await restore({ ...run, journal: kept }), true);
+    assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), original ? { type: 1, ...original } : undefined);
+    const writes = run.writes.length;
+    assert.equal(await restore({ ...run, journal: kept }), true, "a retry with the journal still there");
+    assert.equal(await restore(run), true);
+    assert.deepEqual([run.writes.length, run.saved()], [writes, null], "the retries wrote nothing and cleared the journal");
+    assert.equal(await restore(run), true, "a retry after the journal is cleared");
+    assert.equal(run.writes.length, writes);
+  }
+});
+
+test("a journal that exists but cannot be read or holds no snapshot fails the restore without writing", async (t) => {
   const run = staging(t);
   const unreadable = { ...run.journal, read: async () => { throw Error("EACCES"); } };
   assert.equal(await restore({ ...run, journal: unreadable }), false);
@@ -338,7 +412,6 @@ test("a journal that exists but cannot be read fails the restore without writing
   assert.equal(await fileJournal(join(dir, "missing.json")).read(), null, "no file: nothing to restore");
   for (const [name, text] of [["torn.json", "{\"room\":"], ["empty.json", "{}"]]) {
     await writeFile(join(dir, name), text);
-    await assert.rejects(fileJournal(join(dir, name)).read(), name);
     assert.equal(await restore({ ...run, journal: fileJournal(join(dir, name)) }), false, name);
   }
   assert.deepEqual(run.writes, []);

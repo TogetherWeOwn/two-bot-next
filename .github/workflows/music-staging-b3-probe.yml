@@ -148,13 +148,14 @@ jobs:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMIN_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+          ROOM: ${{ inputs.channel_id }}
         run: |
           set -euo pipefail
           # The runner keeps a journal (room, member, snapshot) from before its first change until its final restore
           # succeeds. If one remains, a cut-off run or a failed restore, this puts the room back to that snapshot.
-          # No journal writes nothing; a journal that cannot be read fails this step.
+          # No journal writes nothing; a journal that cannot be read or names another room fails this step without a write.
           restore=0
-          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" '{guild: $guild}') B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
+          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" '{guild: $guild, room: $room}') B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
             node staging/b3-run.mjs restore || { echo "::error::the fixture room was not restored"; restore=1; }
           umask 077
           scratch=$(mktemp -d)
