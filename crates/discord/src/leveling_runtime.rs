@@ -824,9 +824,10 @@ enum PendingRead {
     },
 }
 
-/// When to try a member again after one of their role writes failed, until
-/// one attempt succeeds. A write that Discord applies late is not found here:
-/// its audit entry reports it whenever it lands ([`LevelingRuntime::observe_audit_entry`]).
+/// When to try a member again after one of their role writes failed, stopping
+/// at the first success or after [`VERIFY_ATTEMPTS`] tries. A write that Discord
+/// applies late is not found here: its audit entry reports it whenever it lands
+/// ([`LevelingRuntime::observe_audit_entry`]).
 const VERIFY_AFTER: [Duration; 3] = [
     Duration::from_secs(5),
     Duration::from_secs(30),
@@ -935,9 +936,9 @@ impl LevelingRuntime {
     /// in holds every rung their level earned, withdrawn holds none, and a
     /// member who never chose is left alone. Repeating it changes nothing.
     ///
-    /// A refused write is tried again until one attempt succeeds. If Discord
-    /// applies it late anyway, its audit entry undoes it
-    /// ([`Self::observe_audit_entry`]).
+    /// A refused write is tried again up to `VERIFY_ATTEMPTS` times, stopping
+    /// at the first success. If Discord applies it late anyway, its audit entry
+    /// undoes it ([`Self::observe_audit_entry`]).
     pub async fn reconcile_level_roles(
         &self,
         member_id: u64,

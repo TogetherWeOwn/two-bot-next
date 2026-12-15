@@ -195,8 +195,8 @@ that enforces the choice. Migrations 0509 and 0510 stay installed; an older buil
 `/privacy level-roles-opt-in` saves `opted_in` true and grants the earned rungs;
 `/privacy level-roles-opt-out` saves false and removes the ladder roles the member holds. `/privacy status`
 shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up and
-choice. A failed role write is retried after 5 s, 30 s and then every 120 s until one attempt succeeds, at
-most 10 attempts. Whenever a new gateway session starts, the bot checks every member with a choice, one
+choice. A failed role write is retried at most 10 times, after 5 s, 30 s and then every 120 s, stopping at
+the first success. Whenever a new gateway session starts, the bot checks every member with a choice, one
 such sweep at a time. Discord can apply a role write long after its request failed. When Discord's audit entry shows the
 bot changed a member's roles, the bot puts the ladder roles in that entry back to the member's choice;
 changes by anyone else, such as staff, are left alone. Each run holds the member's level role lock
