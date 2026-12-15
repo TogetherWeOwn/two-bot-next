@@ -29,7 +29,8 @@ jobs:
           AUDIT_MAPPING_KEY: ${{ secrets.MUSIC_ROOM_AUDIT_KEY }}
         run: |
           set -euo pipefail
-          # Keyed runs keep the mapping and this run's summary together: reconcile checks one against the other.
+          # Keyed runs keep the mapping with this run's summary. The summary's mapping_seal, also shown in the step summary,
+          # is the only proof the two files belong together, so reconcile names no room without it.
           summary=/dev/null
           if [[ -n "$AUDIT_MAPPING_KEY" ]]; then
             mkdir "$RUNNER_TEMP/room-exceptions"

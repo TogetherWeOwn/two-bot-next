@@ -1,6 +1,11 @@
+import json
+import subprocess
+import sys
+import tempfile
 import unittest
+from pathlib import Path
 
-from music_room_audit import Incomplete, audit, complete, reconcile
+from music_room_audit import Incomplete, audit, complete, reconcile, seal
 
 GUILD = "100"
 VIEW, CONNECT, APP_COMMANDS = 1 << 10, 1 << 20, 1 << 31
@@ -173,25 +178,78 @@ class MusicRoomAudit(unittest.TestCase):
         roles = [{"id": GUILD, "permissions": str(VIEW | CONNECT)}, {"id": "7", "permissions": str(APP_COMMANDS)}]
         ids = ["200000000000000001", "200000000000000002", "200000000000000003"]
         channels = [room(ids[0]), room(ids[1], 2, overwrite(GUILD, deny=VIEW)), room(ids[2], 2, overwrite(GUILD, allow=APP_COMMANDS), overwrite("7", deny=CONNECT))]
-        counts, rows = audit(GUILD, roles, channels, KEY)
-        summary = {**counts, "mapping_rows": len(rows)}
-        complete(rows, summary)
+        summary, rows = audit(GUILD, roles, channels, KEY)
+        complete(KEY, rows, summary)
         self.assertEqual(len(reconcile(KEY, rows, ids)), 3)
         self.assertEqual(len(reconcile(KEY, rows[1:], ids)), 2, "matching alone cannot see a dropped row")
-        for label, mapping, totals in (
-            ("a truncated mapping", rows[1:], summary), ("an empty mapping", [], summary),
-            ("another run's summary", rows, {**summary, "ordinary_member_cannot_start_music": 1}),
-            ("a summary without row counts", rows, counts), ("no summary", rows, None),
+        counts = {name: value for name, value in summary.items() if name != "mapping_seal"}
+        for label, key, mapping, totals in (
+            ("a truncated mapping", KEY, rows[1:], summary), ("an empty mapping", KEY, [], summary),
+            ("an altered count", KEY, rows, {**summary, "bot_roles_left_out": 1}),
+            ("an altered row", KEY, [rows[0], {**rows[1], "roles_that_open": 2}, rows[2]], summary),
+            ("an unsealed summary", KEY, rows, counts), ("an extra field", KEY, rows, {**summary, "note": 0}),
+            ("another key", "cd" * 32, rows, summary), ("no summary", KEY, rows, None),
+            ("a truncated mapping resealed", KEY, rows[1:], {**summary, "mapping_seal": seal(KEY, counts, rows[1:])}),
         ):
             with self.subTest(label), self.assertRaises(Incomplete) as caught:
-                complete(mapping, totals)
-            for secret in [*ids, *(row["room"] for row in rows)]:
+                complete(key, mapping, totals)
+            for secret in [*ids, *(row["room"] for row in rows), summary["mapping_seal"]]:
                 self.assertNotIn(secret, str(caught.exception))
-        with self.assertRaisesRegex(Incomplete, "the mapping holds 2 rows; the run's summary says 3"):
-            complete(rows[1:], summary)
         clean, none = audit(GUILD, [{"id": GUILD, "permissions": EVERYONE}], [room(ids[0])], KEY)
-        complete(none, {**clean, "mapping_rows": 0})
+        complete(KEY, none, clean)
         self.assertEqual(reconcile(KEY, none, []), [], "a server with no exception rooms reconciles to nothing")
+
+    def test_another_run_with_the_same_key_and_totals_names_no_room(self):
+        ids = ["200000000000000001", "200000000000000002"]
+
+        def run(closed, member_roles):
+            roles = [{"id": GUILD, "permissions": EVERYONE}, *({"id": str(7 + n), "permissions": "0"} for n in range(member_roles))]
+            denies = [overwrite(role["id"], deny=APP_COMMANDS) for role in roles[1:]]
+            return audit(GUILD, roles, [room(rid, 2, *(denies if rid == closed else [])) for rid in ids], KEY)
+
+        summary, _ = run(ids[1], 1)
+        for label, (other_summary, other) in {"another room": run(ids[0], 1), "two closing roles": run(ids[1], 2),
+                                              "both": run(ids[0], 2)}.items():
+            with self.subTest(label):
+                self.assertEqual(other_summary["ordinary_member_cannot_start_music"], summary["ordinary_member_cannot_start_music"])
+                self.assertEqual(other_summary["effective_rooms_closed_to_a_role"], summary["effective_rooms_closed_to_a_role"])
+                with self.assertRaises(Incomplete):
+                    complete(KEY, other, summary)
+
+    def test_a_sealed_summary_its_mapping_could_not_produce_names_no_room(self):
+        roles = [{"id": GUILD, "permissions": EVERYONE}, {"id": "7", "permissions": "0"}]
+        summary, rows = audit(GUILD, roles, [room("200000000000000001", 2, overwrite("7", deny=CONNECT)),
+                                             room("200000000000000002", 2, overwrite("7", deny=VIEW))], KEY)
+        counts = {name: value for name, value in summary.items() if name != "mapping_seal"}
+        merged = [{**rows[0], "raw_role_deny": ["view_channel", "connect"]}]
+        for label, changed, mapping, error in (
+            ("more roles than the server has", {}, [{**rows[0], "roles_that_close": 2}, rows[1]], "count more roles than the server's 1"),
+            ("fewer rooms than rows", {"voice_rooms": 1}, rows, "fewer rooms than the mapping lists"),
+            ("counts the rows do not add up to", {"ordinary_member_cannot_start_music": 1}, rows, "disagrees with the run's summary on 1"),
+            ("one row holding two rooms' causes", {}, merged, "the mapping holds 1 rows; the run's summary says 2"),
+            ("a missing count", {"voice_rooms": None}, rows, "not a keyed run's summary"),
+        ):
+            altered = {name: value for name, value in {**counts, **changed}.items() if value is not None}
+            with self.subTest(label), self.assertRaisesRegex(Incomplete, error):
+                complete(KEY, mapping, {**altered, "mapping_seal": seal(KEY, altered, mapping)})
+
+    def test_reconcile_command_prints_rooms_only_for_the_runs_own_mapping(self):
+        ids = ["200000000000000001", "200000000000000002"]
+        roles = [{"id": GUILD, "permissions": EVERYONE}, {"id": "7", "permissions": "0"}]
+        summary, rows = audit(GUILD, roles, [room(ids[0]), room(ids[1], 2, overwrite("7", deny=APP_COMMANDS))], KEY)
+        _, other = audit(GUILD, roles, [room(ids[0], 2, overwrite("7", deny=APP_COMMANDS)), room(ids[1])], KEY)
+        script = Path(__file__).with_name("music_room_audit.py")
+        with tempfile.TemporaryDirectory() as folder:
+            mapping, printed = Path(folder, "mapping.json"), Path(folder, "summary.json")
+            printed.write_text(json.dumps(summary) + "\n")
+            for mapping_rows, code, rooms in ((rows, 0, [ids[1]]), (other, 1, [])):
+                mapping.write_text(json.dumps(mapping_rows))
+                result = subprocess.run([sys.executable, "-I", script, "reconcile", mapping, printed], input="\n".join(ids),
+                                        env={"AUDIT_MAPPING_KEY": KEY}, capture_output=True, text=True, check=False)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual([row["room"] for row in json.loads(result.stdout or "[]")], rooms)
+                for secret in [*ids, KEY, summary["mapping_seal"], *(row["room"] for row in rows + other)]:
+                    self.assertNotIn(secret, result.stderr)
 
     def test_output_names_no_room_role_or_member(self):
         channels = [{"id": "999", "name": "secret room", "type": 2,

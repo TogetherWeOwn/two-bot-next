@@ -22,9 +22,10 @@ can match rows to rooms: `music_room_audit.py reconcile <mapping> <summary>` wit
 AUDIT_MAPPING_KEY, the room IDs they can see on stdin, and <summary> the JSON line the same run
 printed. Two checks, both required:
 
-- Complete: the mapping's row count equals that summary's mapping_rows, and its rows add up to the
-  summary's room counts. This is what catches a truncated, empty or other run's mapping; matching
-  alone does not, because every row it was given still matches.
+- Complete: the summary's mapping_seal, HMAC-SHA256(key, the summary's counts and the mapping rows),
+  matches. Two runs can share a key and every total yet still differ in which room or how many roles,
+  so only the seal shows the two files come from the same run. The rows must also add up to the
+  summary's counts, and no row can count more roles than the server has member roles.
 - Matched: every row shows a cause one role on top of @everyone can produce (an opening only where
   an ordinary member is blocked, a closure only where they are not and a role overwrite denies) and
   matches exactly one of the supplied room IDs. Input that leaves a row unmatched fails.
@@ -172,9 +173,12 @@ def audit(guild_id, roles, channels, key=None):
     found = [(room, classify(guild_id, everyone, member_roles, role_overwrites(room, known_roles))) for room in rooms]
     counts = {"voice_rooms": len(rooms), "member_roles": len(member_roles), "bot_roles_left_out": len(bot_roles),
               **tally(evidence for _, evidence in found)}
-    rows = [{"room": digest(key, room["id"]), **evidence} for room, evidence in found
-            if key and (evidence["lacks"] or evidence["raw_role_deny"] or evidence["roles_that_close"])]
-    return counts, sorted(rows, key=lambda row: row["room"])
+    if not key:
+        return counts, []
+    rows = sorted(({"room": digest(key, room["id"]), **evidence} for room, evidence in found
+                   if evidence["lacks"] or evidence["raw_role_deny"] or evidence["roles_that_close"]), key=lambda row: row["room"])
+    counts["mapping_rows"] = len(rows)
+    return {**counts, "mapping_seal": seal(key, counts, rows)}, rows
 
 
 def tally(found):
@@ -198,6 +202,12 @@ def digest(key, room_id):
     return hmac.new(bytes.fromhex(key), room_id.encode(), hashlib.sha256).hexdigest()
 
 
+def seal(key, counts, rows):
+    """Binds a summary to its exact mapping: any changed count or row, or another run's file, gives another seal."""
+    canonical = json.dumps({"counts": counts, "rows": rows}, sort_keys=True, separators=(",", ":"))
+    return hmac.new(bytes.fromhex(key), canonical.encode(), hashlib.sha256).hexdigest()
+
+
 def is_evidence(row):
     """A mapping row exactly as audit writes it: its digest and why the room is an exception."""
     names = ("lacks", "explicit_deny", "base_missing", "raw_role_deny")
@@ -218,18 +228,28 @@ def is_evidence(row):
             and bool(lacks or row["raw_role_deny"] or row["roles_that_close"]))
 
 
-def complete(rows, summary):
-    """Fails unless the mapping holds the whole run: its row count and room counts equal that run's printed summary.
+SUMMARY = {"voice_rooms", "member_roles", "bot_roles_left_out", "mapping_rows", "mapping_seal", *tally([])}
 
-    Matching (reconcile) proves only that each supplied row names exactly one supplied room. A truncated or empty mapping
-    still matches; only the same run's summary shows rows are missing.
+
+def complete(key, rows, summary):
+    """Fails unless the mapping is the whole of the run that printed `summary`, and that run could have produced it.
+
+    Matching (reconcile) proves only that each supplied row names exactly one supplied room. A truncated, empty or
+    other run's mapping still matches; only the seal over this summary and these rows shows they belong together.
     """
     need(isinstance(rows, list) and all(is_evidence(row) for row in rows), "the mapping is malformed")
-    need(isinstance(summary, dict) and type(summary.get("mapping_rows")) is int, "the summary has no mapping_rows")
+    need(isinstance(summary, dict) and set(summary) == SUMMARY, "the summary is not a keyed run's summary")
+    counts = {name: value for name, value in summary.items() if name != "mapping_seal"}
+    need(isinstance(summary["mapping_seal"], str)
+         and hmac.compare_digest(summary["mapping_seal"], seal(key, counts, rows)), "the summary and mapping are not from the same run")
     need(summary["mapping_rows"] == len(rows), f"the mapping holds {len(rows)} rows; the run's summary says {summary['mapping_rows']}")
-    expected = tally(rows)
-    differ = sum(1 for name, value in expected.items() if summary.get(name) != value)
+    differ = sum(1 for name, value in tally(rows).items() if summary[name] != value)
     need(not differ, f"the mapping disagrees with the run's summary on {differ} counts")
+    roles = summary["member_roles"]
+    need(type(roles) is int and type(summary["voice_rooms"]) is int and len(rows) <= summary["voice_rooms"],
+         "the summary counts fewer rooms than the mapping lists")
+    beyond = sum(1 for row in rows if max(row["roles_that_open"], row["roles_that_close"]) > roles)
+    need(not beyond, f"{beyond} mapping rows count more roles than the server's {roles} member roles")
 
 
 def reconcile(key, rows, lines):
@@ -269,7 +289,7 @@ def main():
             sys.exit("AUDIT_MAPPING_KEY must be 64 hex characters")
         try:
             rows = decode_json(Path(sys.argv[2]).read_text())
-            complete(rows, decode_json(Path(sys.argv[3]).read_text()))
+            complete(key, rows, decode_json(Path(sys.argv[3]).read_text()))
             named = reconcile(key, rows, sys.stdin)
         except Incomplete as error:
             sys.exit(f"reconcile failed: {error}")
@@ -293,7 +313,7 @@ def main():
         sys.exit(f"audit failed: {type(error).__name__}")
     if mapping:
         Path(mapping).write_text(json.dumps(rows, indent=2, sort_keys=True))
-    print(json.dumps({**counts, "mapping_rows": len(rows)} if mapping else counts, sort_keys=True))
+    print(json.dumps(counts, sort_keys=True))
 
 
 if __name__ == "__main__":
