@@ -147,16 +147,20 @@ jobs:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           ADMIN_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
+          LISTENER_TOKEN: ${{ secrets.MUSIC_STAGING_S3_TOKEN }}
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
           ROOM: ${{ inputs.channel_id }}
         run: |
           set -euo pipefail
           # The runner keeps a journal (room, member, snapshot) from before its first change until its final restore
           # succeeds. If one remains, a cut-off run or a failed restore, this puts the room back to that snapshot.
-          # No journal writes nothing; a journal that cannot be read or names another room fails this step without a write.
+          # The listener is read again from its own token, not from the journal: a journal for anyone else, or no listener,
+          # fails this step without a write and keeps the journal. No journal writes nothing. Disarming below runs either way.
           restore=0
-          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" '{guild: $guild, room: $room}') B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
-            node staging/b3-run.mjs restore || { echo "::error::the fixture room was not restored"; restore=1; }
+          member=$(printf 'header = "Authorization: Bot %s"\n' "$LISTENER_TOKEN" | \
+            curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id') || member=""
+          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" --arg member "$member" '{guild: $guild, room: $room, member: $member}') \
+            B3_JOURNAL=$RUNNER_TEMP/b3-journal.json node staging/b3-run.mjs restore || { echo "::error::the fixture room was not restored"; restore=1; }
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -r -- "$scratch"' EXIT

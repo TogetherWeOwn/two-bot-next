@@ -99,16 +99,16 @@ const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.all
 /**
  * Puts the member's overwrite on the fixture room back to the snapshot the journal holds, and confirms it by reading the room.
  * Writes nothing when no journal exists (the run never reached a change) or the room already matches. Fails without
- * writing, and keeps the journal, when the journal cannot be read, is not a snapshot of this fixture's room (a member and
- * null or an exact allow and deny), or Discord's answer for the room is not whole. Safe to run again.
+ * writing, and keeps the journal, when the journal cannot be read, is not a snapshot of this fixture's room for the
+ * listener the caller names (`fixture.member`, known apart from the journal) with null or an exact allow and deny, or
+ * Discord's answer for the room is not whole. Safe to run again.
  */
 export async function restore({ discord, journal, fixture }) {
   try {
     const saved = await journal.read();
     if (!saved) return true;
     const { room, member, original } = saved;
-    if (!SNOWFLAKE.test(member ?? "") || (fixture.member !== undefined && member !== fixture.member)
-      || !(original === null || isBits(original))) {
+    if (!SNOWFLAKE.test(fixture.member ?? "") || member !== fixture.member || !(original === null || isBits(original))) {
       return false;
     }
     const now = async () => overwriteIn(await discord.channel(room), fixture, member);
@@ -220,26 +220,27 @@ export function discordClient(token, guild) {
 
 /**
  * `run` needs PROBE_URL, PROBE_KEY, B3_REVISION and B3_FIXTURE with guild, room, other, member and absent.
- * `restore` needs B3_FIXTURE's guild and room; the journal must name that room, and its member and snapshot are restored.
+ * `restore` needs B3_FIXTURE's guild and room, and its member (the listener) whenever a journal remains: the journal must
+ * name that room and that member before its snapshot is restored.
  * Both need ADMIN_TOKEN and B3_JOURNAL.
  */
-async function main(mode) {
-  const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = process.env;
+export async function main(mode, env = process.env) {
+  const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = env;
   const fixture = JSON.parse(B3_FIXTURE ?? "null");
   if (!ADMIN_TOKEN || !B3_JOURNAL || !SNOWFLAKE.test(fixture?.guild ?? "") || !SNOWFLAKE.test(fixture.room ?? "")) {
     console.error("b3: incomplete configuration");
-    process.exit(2);
+    return 2;
   }
   const discord = discordClient(ADMIN_TOKEN, fixture.guild), journal = fileJournal(B3_JOURNAL);
   if (mode === "restore") {
-    const restored = await restore({ discord, journal, fixture: { guild: fixture.guild, room: fixture.room } });
+    const restored = await restore({ discord, journal, fixture: { guild: fixture.guild, room: fixture.room, member: fixture.member } });
     console.log(JSON.stringify({ case: "cleanup restore", restored }));
-    process.exit(restored ? 0 : 1);
+    return restored ? 0 : 1;
   }
   if (!PROBE_URL?.startsWith("https://") || !/^[a-f0-9]{64}$/.test(PROBE_KEY ?? "") || (B3_REVISION !== "baseline" && B3_REVISION !== "candidate")
     || !["room", "other", "member", "absent"].every((key) => SNOWFLAKE.test(fixture[key] ?? ""))) {
     console.error("b3: incomplete configuration");
-    process.exit(2);
+    return 2;
   }
   const probe = async (action, channel_id, member_id) => {
     const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
@@ -249,7 +250,7 @@ async function main(mode) {
   };
   const receipts = await runCases({ revision: B3_REVISION, fixture, probe, discord, journal });
   console.log(JSON.stringify({ revision: B3_REVISION, receipts }, null, 2));
-  if (!receipts.every((receipt) => receipt.ok ?? receipt.restored)) process.exit(1);
+  return receipts.every((receipt) => receipt.ok ?? receipt.restored) ? 0 : 1;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) await main(process.argv[2]);
+if (import.meta.url === `file://${process.argv[1]}`) process.exit(await main(process.argv[2]));

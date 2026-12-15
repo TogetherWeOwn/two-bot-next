@@ -543,6 +543,11 @@ class WorkflowRuleTests(unittest.TestCase):
         self.assertIn("--pool 0", disarm["run"])
         self.assertIn("node staging/b3-run.mjs restore", disarm["run"])
         self.assertNotIn("DELETE", disarm["run"], "cleanup restores the journaled snapshot, never an unconditional delete")
+        # Cleanup names the listener from its own token, never from the journal, and a failed lookup must not skip disarming.
+        self.assertEqual(disarm["env"]["LISTENER_TOKEN"], "${{ secrets.MUSIC_STAGING_S3_TOKEN }}")
+        self.assertIn("| jq -er '.id') || member=\"\"", disarm["run"])
+        self.assertIn('--arg member "$member"', disarm["run"])
+        self.assertLess(disarm["run"].index("b3-run.mjs restore"), disarm["run"].index("--pool 0"))
 
     def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
         jobs = self.workflows["staging-migrate.yml"]["jobs"]

@@ -7,7 +7,7 @@ import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import probeWorker, { GuildMusic, MusicBot, probeEnv } from "../staging/b3-probe.ts";
-import { CASES, discordClient, fileJournal, outcome, restore, runCases } from "../staging/b3-run.mjs";
+import { CASES, discordClient, fileJournal, main, outcome, restore, runCases } from "../staging/b3-run.mjs";
 
 const GUILD = "100000000000000001", ROOM = "200000000000000001", OTHER = "200000000000000002";
 const MEMBER = "500000000000000001", ABSENT = "500000000000000002";
@@ -400,6 +400,37 @@ test("restore puts back exactly the snapshot and a retry changes nothing", async
     assert.equal(await restore(run), true, "a retry after the journal is cleared");
     assert.equal(run.writes.length, writes);
   }
+});
+
+test("the cleanup command restores only the listener the workflow names, and keeps the journal otherwise", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "b3-cleanup-"));
+  t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
+  const cleanup = async (journal: unknown, member: string | undefined) => {
+    const run = staging(t);
+    run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) });
+    run.overwrites.set(`${ROOM}:${ABSENT}`, { type: 1, allow: "0", deny: String(1n << 20n) });
+    const path = join(dir, `${Math.random()}.json`);
+    if (journal) await writeFile(path, JSON.stringify(journal));
+    const code = await main("restore", { ADMIN_TOKEN: RUNNER, B3_JOURNAL: path,
+      B3_FIXTURE: JSON.stringify({ guild: GUILD, room: ROOM, ...(member === undefined ? {} : { member }) }) });
+    return { code, writes: run.writes, kept: existsSync(path), listener: run.overwrites.get(`${ROOM}:${MEMBER}`),
+      other: run.overwrites.get(`${ROOM}:${ABSENT}`) };
+  };
+  const listener = { room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny } };
+  const restored = await cleanup(listener, MEMBER);
+  assert.deepEqual([restored.code, restored.writes, restored.kept, restored.listener], [0, ["put"], false, EXISTING]);
+  for (const [label, journal, member] of [
+    ["another member's snapshot", { room: ROOM, member: ABSENT, original: null }, MEMBER],
+    ["the listener unknown", listener, undefined],
+    ["the listener blank", listener, ""],
+    ["another listener named", listener, ABSENT],
+  ] as const) {
+    const refused = await cleanup(journal, member);
+    assert.deepEqual([refused.code, refused.writes, refused.kept], [1, [], true], `${label}: failure, no write, journal kept`);
+    assert.equal(refused.other?.deny, String(1n << 20n), `${label}: the other member's overwrite is untouched`);
+  }
+  const nothing = await cleanup(null, undefined);
+  assert.deepEqual([nothing.code, nothing.writes], [0, []], "no journal: nothing to restore, even without the listener");
 });
 
 test("a journal that exists but cannot be read or holds no snapshot fails the restore without writing", async (t) => {
