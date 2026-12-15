@@ -50,7 +50,7 @@ function readKind(path: string): Kind {
 async function fields(read: Kind, response: Response): Promise<Record<string, unknown> | null> {
   try {
     const body = await response.clone().json() as Record<string, unknown>;
-    if (read === "voice") return { user_id: body.user_id, channel_id: body.channel_id, code: body.code };
+    if (read === "voice") return { user_id: body.user_id, guild_id: body.guild_id, channel_id: body.channel_id, code: body.code };
     if (read === "channel") return { id: body.id, guild_id: body.guild_id, type: body.type, permission_overwrites: body.permission_overwrites };
     if (read === "guild") return { id: body.id, owner_id: body.owner_id, roles: body.roles };
     if (read === "member") return { user_id: (body.user as Record<string, unknown> | undefined)?.id, roles: body.roles };
@@ -260,8 +260,9 @@ function evidence(raw: Read[], guild: string, room: string, member: string) {
     const about = read === "voice" || read === "member" ? (target === member ? "caller" : "other")
       : read === "channel" ? (target === room ? "room" : "other") : read === "guild" ? (target === guild ? "fixture" : "other") : "other";
     if (read !== "voice") return { by, read, as, status, about };
-    // A 200 places the member only when it names them and a room ID; a 200 without one says nothing about where they are.
-    const channel = status === 200 && body?.user_id === member && typeof body.channel_id === "string" && SNOWFLAKE.test(body.channel_id)
+    // A 200 places the member only when it names them, this guild and a room ID; anything less or contradictory is unknown.
+    const channel = status === 200 && body?.user_id === member && body.guild_id === guild && typeof body.channel_id === "string"
+      && SNOWFLAKE.test(body.channel_id)
       ? body.channel_id : undefined;
     const saw = channel === room ? "target" : channel ? "elsewhere" : status === 404 && body?.code === 10065 ? "none" : "unknown";
     return { by, read, as, status, about, saw };

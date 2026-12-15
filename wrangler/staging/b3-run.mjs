@@ -28,6 +28,13 @@ export const CASES = [
   { name: "after stop: resume", member: "present", room: "room", deny: 0n, action: "resume", expect: { baseline: "none", candidate: "none" } },
 ];
 
+/** A failure the runner described itself. Its message names no ID and quotes no answer, so a receipt may carry it. */
+class Fault extends Error {}
+/** What a receipt says for any other failure: a parse error, a network error or a test double may quote IDs or bodies. */
+const FAILED = "the call failed";
+
+/** The actions each revision must check permissions for before it starts music: #3423 reads the room, guild and member. */
+const CHECKED = { baseline: [], candidate: ["play", "resume", "previous"] };
 const PERMISSION_READS = ["channel", "guild", "member"];
 const ABOUT = { channel: "room", guild: "fixture", member: "caller" };
 const BIT_NAMES = { view_channel: 1n << 10n, connect: 1n << 20n, use_application_commands: 1n << 31n };
@@ -39,9 +46,10 @@ const BIT_NAMES = { view_channel: 1n << 10n, connect: 1n << 20n, use_application
  *   caller's member object, each successfully, and those answers leave exactly the case's denied bits missing with the
  *   run's overwrite in place. A failed, missing or mismatched read proves nothing: musicRefusal answers 403 for those too.
  * absent: no command was received, the player identity read the caller elsewhere or in no voice channel, and read no permission.
+ * On a revision that checks permissions before starting (CHECKED), allowed also needs those reads and no missing bit.
  * Anything else is unproven.
  */
-export function outcome({ action, status, kind, received, reads, permissions }, deny = 0n) {
+export function outcome({ action, status, kind, received, reads, permissions }, deny = 0n, revision = "candidate") {
   const at = reads.map((read) => read.read).lastIndexOf("voice");
   const voice = reads[at];
   const after = at < 0 ? [] : reads.slice(at + 1).filter((read) => PERMISSION_READS.includes(read.read));
@@ -51,7 +59,7 @@ export function outcome({ action, status, kind, received, reads, permissions }, 
     after.some((read) => read.read === name && read.status === 200 && read.as === "player" && read.about === ABOUT[name]));
   const failed = after.some((read) => read.status !== 200 || read.as !== "player" || read.about !== ABOUT[read.read]);
   if (status === 204 && received.includes(sent) && byPlayer && voice.saw === "target"
-    && (after.length === 0 || (checked && !failed && permissions?.missing.length === 0))) return "allowed";
+    && (checked && !failed && permissions?.missing.length === 0 || after.length === 0 && !CHECKED[revision].includes(action))) return "allowed";
   if (status === 403 && received.length === 0 && byPlayer && voice.saw === "target" && checked && !failed && permissions && deny) {
     const expected = Object.entries(BIT_NAMES).filter(([, bit]) => deny & bit).map(([name]) => name);
     const applied = permissions.overwrite !== null && (BigInt(permissions.overwrite.deny) & deny) === deny;
@@ -86,7 +94,7 @@ function voiceRoom(channel, guild, id) {
   if (channel?.id !== id || channel.guild_id !== guild || !VOICE.includes(channel.type) || !Array.isArray(list)
     || !list.every((overwrite) => typeof overwrite?.id === "string" && [0, 1].includes(overwrite.type)
       && isBitString(overwrite.allow) && isBitString(overwrite.deny))) {
-    throw Error("the room's permission data is incomplete");
+    throw new Fault("the room's permission data is incomplete");
   }
   return list;
 }
@@ -97,7 +105,7 @@ function voiceRoom(channel, guild, id) {
  */
 function overwriteIn(channel, { guild, room }, member) {
   const own = voiceRoom(channel, guild, room).filter((overwrite) => overwrite.type === 1 && overwrite.id === member);
-  if (own.length > 1) throw Error("the room's permission data is incomplete");
+  if (own.length > 1) throw new Fault("the room's permission data is incomplete");
   return own[0] ? { allow: own[0].allow, deny: own[0].deny } : null;
 }
 const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.allow && a.deny === b.deny);
@@ -160,25 +168,25 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
         // applied to someone else or undone during the call fails the case whatever the probe answers.
         const wanted = deny ? { allow: String(BigInt(original?.allow ?? 0) & ~deny), deny: String(BigInt(original?.deny ?? 0) | deny) } : original;
         const inEffect = async (when) => {
-          if (!same(overwriteIn(await discord.channel(room), fixture, member), wanted)) throw Error(`the case's overwrite was not in effect ${when} the call`);
+          if (!same(overwriteIn(await discord.channel(room), fixture, member), wanted)) throw new Fault(`the case's overwrite was not in effect ${when} the call`);
         };
         if (deny) await discord.put(room, member, wanted);
         await inEffect("before");
         const before = await presence(discord, id, room);
-        if (before !== needs) throw Error(`presence was ${before}, the case needs ${needs}`);
+        if (before !== needs) throw new Fault(`presence was ${before}, the case needs ${needs}`);
         // The answer must echo this exact call: its action, room, member, the fixture guild and a nonce no other call used.
         const sent = { action, channel_id: where === "room" ? room : other, member_id: id, guild_id: guild, nonce: randomBytes(16).toString("hex") };
         const answer = await probe(sent.action, sent.channel_id, sent.member_id, sent.nonce);
         const echoed = answer?.request;
-        if (!echoed || Object.keys(echoed).length !== 5 || !Object.entries(sent).every(([key, value]) => echoed[key] === value)) {
-          throw Error("the probe's answer is not for this call");
+        if (!echoed || !Number.isInteger(answer.status) || Object.keys(echoed).length !== 5 || !Object.entries(sent).every(([key, value]) => echoed[key] === value)) {
+          throw new Fault("the probe's answer is not for this call");
         }
         const after = await presence(discord, id, room);
-        if (after !== needs) throw Error(`presence changed to ${after} during the call`);
+        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
         await inEffect("after");
-        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome({ ...answer, action }, deny) });
+        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome({ ...answer, action }, deny, revision) });
       } catch (failure) {
-        receipt.error = failure instanceof Error ? failure.message : "failed";
+        receipt.error = failure instanceof Fault ? failure.message : FAILED;
       } finally {
         if (deny) receipt.restored = await restore({ discord, fixture, journal: { ...journal, clear: async () => {} } });
       }
@@ -212,7 +220,7 @@ export function discordClient(token, guild) {
     headers: { authorization: `Bot ${token}`, "content-type": "application/json", "x-audit-log-reason": "TWO Staging B3 music permission probe" },
   });
   const json = async (response) => {
-    if (response.status !== 200) throw Error(`discord answered ${response.status}`);
+    if (response.status !== 200) throw new Fault(`discord answered ${response.status}`);
     return response.json();
   };
   return {
@@ -220,19 +228,19 @@ export function discordClient(token, guild) {
     channel: async (id) => json(await api(`/channels/${id}`)),
     put: async (room, member, { allow, deny }) => {
       const response = await api(`/channels/${room}/permissions/${member}`, { method: "PUT", body: JSON.stringify({ type: 1, allow, deny }) });
-      if (response.status !== 204) throw Error(`overwrite refused (${response.status})`);
+      if (response.status !== 204) throw new Fault(`overwrite refused (${response.status})`);
     },
     remove: async (room, member) => {
       const response = await api(`/channels/${room}/permissions/${member}`, { method: "DELETE" });
-      if (response.status !== 204 && response.status !== 404) throw Error(`overwrite removal refused (${response.status})`);
+      if (response.status !== 204 && response.status !== 404) throw new Fault(`overwrite removal refused (${response.status})`);
     },
-    // In no voice channel only when Discord says Unknown Voice State (10065), in a room only when it names this member and
-    // the room's ID. Any other answer is unknown and throws.
+    // In no voice channel only when Discord says Unknown Voice State (10065), in a room only when it names this member, the
+    // fixture guild and the room's ID. Any other answer is unknown and throws.
     voice: async (member) => {
       const response = await api(`/guilds/${guild}/voice-states/${member}`);
       if (response.status === 404 && (await response.json().catch(() => null))?.code === 10065) return null;
       const state = await json(response);
-      if (state?.user_id !== member || !SNOWFLAKE.test(state.channel_id ?? "")) throw Error("incomplete voice state");
+      if (state?.user_id !== member || state.guild_id !== guild || !SNOWFLAKE.test(state.channel_id ?? "")) throw new Fault("incomplete voice state");
       return state.channel_id;
     },
   };
@@ -246,7 +254,8 @@ export function discordClient(token, guild) {
  */
 export async function main(mode, env = process.env) {
   const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = env;
-  const fixture = JSON.parse(B3_FIXTURE ?? "null");
+  // A parse error quotes the text it failed on, which holds IDs: a malformed fixture is a configuration error, said plainly.
+  const fixture = (() => { try { return JSON.parse(B3_FIXTURE ?? "null"); } catch { return null; } })();
   if (!ADMIN_TOKEN || !B3_JOURNAL || !SNOWFLAKE.test(fixture?.guild ?? "") || !SNOWFLAKE.test(fixture.room ?? "")) {
     console.error("b3: incomplete configuration");
     return 2;
@@ -265,7 +274,7 @@ export async function main(mode, env = process.env) {
   const probe = async (action, channel_id, member_id, nonce) => {
     const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
       headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ action, channel_id, member_id, nonce }) });
-    if (response.status !== 200) throw Error(`probe answered ${response.status}`);
+    if (response.status !== 200) throw new Fault(`probe answered ${response.status}`);
     return response.json();
   };
   const receipts = await runCases({ revision: B3_REVISION, fixture, probe, discord, journal });
@@ -273,4 +282,7 @@ export async function main(mode, env = process.env) {
   return receipts.every((receipt) => receipt.ok ?? receipt.restored) ? 0 : 1;
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) process.exit(await main(process.argv[2]));
+// Anything main did not catch may quote an ID or an answer, and the job log is kept: print a fixed line instead.
+if (import.meta.url === `file://${process.argv[1]}`) {
+  process.exit(await main(process.argv[2]).catch(() => (console.error("b3: the command failed"), 1)));
+}

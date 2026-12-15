@@ -74,7 +74,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
     const injected = music ? faults.read?.(path, overwrites.get(`${ROOM}:${MEMBER}`)?.deny !== EXISTING.deny) : faults.runner?.(path);
     if (injected) return injected;
     if (path === `/guilds/${GUILD}/voice-states/${id}`) {
-      return voice[id] ? Response.json({ user_id: id, channel_id: voice[id] }) : Response.json({ code: 10065 }, { status: 404 });
+      return voice[id] ? Response.json({ user_id: id, guild_id: GUILD, channel_id: voice[id] }) : Response.json({ code: 10065 }, { status: 404 });
     }
     if (path === `/guilds/${GUILD}`) return Response.json({ id: GUILD, name, owner_id: "1", roles: [{ id: GUILD, permissions: MUSIC }] });
     if (path === `/guilds/${GUILD}/members/${id}`) return Response.json({ user: { id }, roles: [] });
@@ -204,7 +204,7 @@ test("a failed setup, a failed call or a cut-off run still leaves the member's o
   } };
   const setup = await runCases({ ...refusedSetup, discord: flaky, revision: REVISION });
   assert.deepEqual(setup.at(-2), { case: "present, Use Application Commands denied: play", action: "play", expected: REVISION === "candidate" ? "refused" : "allowed",
-    error: "overwrite refused after it applied", restored: true, ok: false });
+    error: "the call failed", restored: true, ok: false });
   existing(refusedSetup);
 
   const failedCall = staging(t);
@@ -212,7 +212,7 @@ test("a failed setup, a failed call or a cut-off run still leaves the member's o
   const receipts = await runCases({ ...failedCall, revision: REVISION,
     probe: async (...args: [string, string, string, string]) => (++calls === 4 ? Promise.reject(Error("probe down")) : failedCall.probe(...args)) });
   assert.deepEqual(receipts.map(({ case: name, restored, error }) => [name, restored, error]).slice(3), [
-    ["present, Use Application Commands denied: play", true, "probe down"],
+    ["present, Use Application Commands denied: play", true, "the call failed"],
     ["final restore", true, undefined],
   ]);
   existing(failedCall);
@@ -279,6 +279,37 @@ test("a refusal counts only with every read successful, by the player identity, 
     assert.equal(outcome(answer, APP), "unproven", label);
   }
   assert.equal(outcome(refusal(), 1n << 20n), "unproven", "a refusal for a bit the case did not deny");
+});
+
+test("a start counts on the candidate only with every permission read and no missing bit; the baseline reads none", () => {
+  const started = (action: string) => ({ action, status: 204, kind: null, received: [action === "play" ? "enqueue" : action], permissions: null as
+    { missing: string[]; overwrite: null } | null, reads: [{ by: "player", read: "voice", as: "player", status: 200, about: "caller", saw: "target" }] });
+  const checked = (action: string, missing: string[] = []) => ({ ...started(action), permissions: { missing, overwrite: null }, reads: [
+    ...started(action).reads, ...([["channel", "room"], ["guild", "fixture"], ["member", "caller"]] as const)
+      .map(([read, about]) => ({ by: "player", read, as: "player", status: 200, about }))] });
+  for (const action of ["play", "resume", "previous"]) {
+    assert.equal(outcome(started(action), 0n, "baseline"), "allowed", `baseline ${action} starts without permission reads`);
+    assert.equal(outcome(started(action), 0n, "candidate"), "unproven", `candidate ${action} without permission reads`);
+    assert.equal(outcome(checked(action), 0n, "candidate"), "allowed", `candidate ${action} with whole evidence`);
+    assert.equal(outcome({ ...checked(action), permissions: null }, 0n, "candidate"), "unproven", `candidate ${action}, no permissions`);
+    assert.equal(outcome(checked(action, ["connect"]), 0n, "candidate"), "unproven", `candidate ${action}, a bit missing`);
+    const partial = checked(action);
+    partial.reads.splice(2, 1);
+    assert.equal(outcome(partial, 0n, "candidate"), "unproven", `candidate ${action}, no guild read`);
+  }
+  assert.equal(outcome(started("stop"), 0n, "candidate"), "allowed", "stop reads no permission on either revision");
+});
+
+test("a run whose starts lose their permission reads fails on the candidate and still passes on the baseline, which reads none", async (t) => {
+  const run = staging(t);
+  type Answer = { status: number; reads: { read: string }[]; permissions: unknown };
+  const receipts = await runCases({ ...run, revision: REVISION, probe: async (...args: [string, string, string, string]) => {
+    const answer = await run.probe(...args) as Answer;
+    return answer.status === 204 ? { ...answer, reads: answer.reads.filter(({ read }) => read === "voice"), permissions: null } : answer;
+  } });
+  const first = receipts.find((receipt) => receipt.ok === false);
+  assert.deepEqual([first?.case, first?.outcome], REVISION === "candidate" ? ["present, permitted: play", "unproven"] : [undefined, undefined]);
+  existing(run);
 });
 
 test("absence needs Discord to place the member elsewhere or in no voice channel; an unknown voice state proves nothing", () => {
@@ -423,12 +454,13 @@ test("a voice 404 that is not Unknown Voice State leaves the member's whereabout
   existing(run);
 });
 
-test("a voice answer without this member and a room ID is unknown to the player and to the runner, never absent", async (t) => {
+test("a voice answer without this member, this guild and a room ID is unknown to the player and to the runner, never absent", async (t) => {
   const partial: [string, unknown][] = [
-    ["no channel_id", { user_id: "ID" }], ["a null channel_id", { user_id: "ID", channel_id: null }],
-    ["an empty channel_id", { user_id: "ID", channel_id: "" }],
-    ["a channel_id that is no ID", { user_id: "ID", channel_id: "lobby" }], ["another user", { user_id: "500000000000000009", channel_id: OTHER }],
-    ["no user_id", { channel_id: OTHER }],
+    ["no channel_id", { user_id: "ID", guild_id: GUILD }], ["a null channel_id", { user_id: "ID", guild_id: GUILD, channel_id: null }],
+    ["an empty channel_id", { user_id: "ID", guild_id: GUILD, channel_id: "" }],
+    ["a channel_id that is no ID", { user_id: "ID", guild_id: GUILD, channel_id: "lobby" }],
+    ["another user", { user_id: "500000000000000009", guild_id: GUILD, channel_id: OTHER }], ["no user_id", { guild_id: GUILD, channel_id: OTHER }],
+    ["another guild", { user_id: "ID", guild_id: "100000000000000009", channel_id: OTHER }], ["no guild_id", { user_id: "ID", channel_id: OTHER }],
   ];
   const answer = (body: unknown, id: string) => Response.json(JSON.parse(JSON.stringify(body).replace('"ID"', `"${id}"`)));
   for (const [label, body] of partial) {
@@ -487,6 +519,39 @@ test("restore writes nothing for a malformed or wrong-target snapshot, or a room
     assert.equal((await runCases({ ...fresh, revision: REVISION }))[0]!.case, "preflight", `run, ${label}`);
     assert.deepEqual([fresh.writes, fresh.saved()], [[], null], `run, ${label}: nothing written, no journal`);
   }
+});
+
+test("on either revision, a voice answer placing the caller in the room but naming another guild proves no start or refusal", async (t) => {
+  for (const guild of ["100000000000000009", undefined]) {
+    const run = staging(t);
+    run.faults.read = (path) => path === `/guilds/${GUILD}/voice-states/${MEMBER}` ? Response.json({ user_id: MEMBER, guild_id: guild, channel_id: ROOM }) : undefined;
+    const receipts = await runCases({ ...run, revision: REVISION });
+    const first = receipts.find((receipt) => receipt.ok === false);
+    assert.deepEqual([first?.case, first?.outcome], ["present, permitted: play", "unproven"], `guild ${guild}`);
+    assert.equal(receipts.filter((receipt) => receipt.outcome === "allowed" || receipt.outcome === "refused").length, 0);
+    existing(run);
+  }
+});
+
+test("receipts carry no ID or answer text, whatever a failed call, parse or Discord error says", async (t) => {
+  const leaks: [string, (run: ReturnType<typeof staging>) => Parameters<typeof runCases>[0]["probe"], string][] = [
+    ["an answer that is not JSON", () => async () => new Response(`x${ROOM}`).json(), "the call failed"],
+    ["a probe error quoting IDs", () => async () => { throw Error(`probe down for ${ROOM} ${MEMBER} ${GUILD}`); }, "the call failed"],
+    ["a status that quotes the room", (run) => async (...args: [string, string, string, string]) =>
+      ({ ...await run.probe(...args) as object, status: ROOM }), "the probe's answer is not for this call"],
+  ];
+  for (const [label, probe, error] of leaks) {
+    const run = staging(t);
+    const receipts = await runCases({ ...run, revision: REVISION, probe: probe(run) });
+    assert.deepEqual([receipts[0]?.ok, receipts[0]?.error], [false, error], label);
+    for (const id of IDS) assert.ok(!JSON.stringify(receipts).includes(id), `${label}: no ID in the receipts`);
+    existing(run);
+  }
+  const quoted = staging(t);
+  const discord = { ...quoted.discord, put: async () => { throw Error(`overwrite refused for ${ROOM}`); } };
+  const receipts = await runCases({ ...quoted, discord, revision: REVISION });
+  assert.ok(receipts.some((receipt) => receipt.error === "the call failed"));
+  for (const id of IDS) assert.ok(!JSON.stringify(receipts).includes(id), "a Discord double's error stays out of the receipts");
 });
 
 test("restore never reads or writes a room but the fixture's, whatever the journal names and Discord answers", async (t) => {
@@ -599,6 +664,24 @@ test("the run command sends each call to the probe and passes only when every ca
   assert.equal(code, 0);
   existing(run);
   assert.ok(!existsSync(join(dir, "journal.json")), "the journal is cleared once the room is restored");
+});
+
+test("what the commands print, which the workflow copies into its summary and log, names no ID and quotes no answer", async (t) => {
+  const run = staging(t);
+  const discord = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) =>
+    String(input) === "https://probe.example/b3-probe" ? Promise.resolve(new Response(`x${ROOM} ${MEMBER}`)) : discord(input, init));
+  const printed: string[] = [];
+  t.mock.method(console, "log", (line: string) => printed.push(line));
+  t.mock.method(console, "error", (line: string) => printed.push(line));
+  const dir = await mkdtemp(join(tmpdir(), "b3-print-"));
+  t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
+  const env = { PROBE_URL: "https://probe.example", PROBE_KEY: KEY, B3_REVISION: REVISION, ADMIN_TOKEN: RUNNER, B3_JOURNAL: join(dir, "j.json") };
+  assert.equal(await main("run", { ...env, B3_FIXTURE: JSON.stringify(run.fixture) }), 1);
+  assert.match(printed.join("\n"), /"error": "the call failed"/);
+  existing(run);
+  assert.equal(await main("restore", { ...env, B3_FIXTURE: `{"guild":"${GUILD}","room":${ROOM}x}` }), 2, "a malformed fixture is a configuration error");
+  for (const id of IDS) assert.ok(!printed.join("\n").includes(id), "no ID in anything printed");
 });
 
 test("the probe answers only an authorized, unexpired POST and isolates the music Worker's keys", async (t) => {
