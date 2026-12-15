@@ -24,13 +24,15 @@ printed. Two checks, both required:
 
 - Complete: the summary's mapping_seal, HMAC-SHA256(key, the summary's counts and the mapping rows),
   matches. Two runs can share a key and every total yet still differ in which room or how many roles,
-  so only the seal shows the two files come from the same run. The rows must also add up to the
-  summary's counts, and no row can count more roles than the server has member roles.
+  so only the seal shows the two files come from the same run. Every count must be one audit could
+  print (a non-negative int, at least one voice room, no room count above it, role evidence only
+  with member roles), the rows must add up to the counts, and no row can count more roles than the
+  server has member roles. The two files can still be an older run's: nothing in them shows freshness.
 - Matched: every row shows a cause one role on top of @everyone can produce (an opening only where
   an ordinary member is blocked, a closure only where they are not and a role overwrite denies) and
   matches exactly one of the supplied room IDs. Input that leaves a row unmatched fails.
 
-Errors give counts, never an ID or digest. The audit applies one role at a time and leaves out
+Room IDs follow audit's rule on both sides. Errors give counts, never an ID, digest or input value. The audit applies one role at a time and leaves out
 member overwrites: a member holding several roles, or with their own overwrite, is not modelled.
 """
 import hashlib
@@ -50,7 +52,6 @@ MUSIC = sum(BITS.values())
 VOICE_TYPES = (2, 13)
 READ_LIMIT = 4 * 1024 * 1024
 KEY = re.compile(r"[0-9a-f]{64}")
-SNOWFLAKE = re.compile(r"[1-9][0-9]{16,19}")
 ID = re.compile(r"[1-9][0-9]{0,19}")
 PERMISSIONS = re.compile(r"[0-9]+")
 
@@ -198,6 +199,10 @@ def tally(found):
     return counts
 
 
+PER_BIT = {name for name, value in tally([]).items() if isinstance(value, dict)}
+SUMMARY = {"voice_rooms", "member_roles", "bot_roles_left_out", "mapping_rows", *tally([])}
+
+
 def digest(key, room_id):
     return hmac.new(bytes.fromhex(key), room_id.encode(), hashlib.sha256).hexdigest()
 
@@ -228,26 +233,43 @@ def is_evidence(row):
             and bool(lacks or row["raw_role_deny"] or row["roles_that_close"]))
 
 
-SUMMARY = {"voice_rooms", "member_roles", "bot_roles_left_out", "mapping_rows", "mapping_seal", *tally([])}
+def summary_counts(summary):
+    """A keyed run's summary as counts audit could have printed, without its seal. Errors never repeat a value from it.
+
+    Every count is a non-negative int (not a bool). There is at least one voice room, and no room count exceeds them.
+    Raw role denies and role openings and closures need a member role, because audit counts only member roles' overwrites.
+    """
+    need(isinstance(summary, dict) and set(summary) == {"mapping_seal", *SUMMARY}, "the summary is not a keyed run's summary")
+    count = lambda value: type(value) is int and value >= 0
+    per_room = {name: value for name, value in summary.items() if name not in ("mapping_seal", "voice_rooms", "member_roles", "bot_roles_left_out")}
+    need(all(count(summary[name]) for name in ("voice_rooms", "member_roles", "bot_roles_left_out"))
+         and all(isinstance(value, dict) and set(value) == set(BITS) and all(count(n) for n in value.values())
+                 if name in PER_BIT else count(value) for name, value in per_room.items()),
+         "the summary holds a count that is not a non-negative whole number")
+    rooms = summary["voice_rooms"]
+    need(rooms >= 1 and all(max(value.values()) <= rooms if name in PER_BIT else value <= rooms for name, value in per_room.items()),
+         "the summary counts no voice rooms, or more exception rooms than voice rooms")
+    by_role = [summary["effective_rooms_a_role_opens"], summary["effective_rooms_closed_to_a_role"],
+               *summary["raw_role_overwrite_denies"].values()]
+    need(summary["member_roles"] or not any(by_role), "the summary credits roles to a server with no member roles")
+    return {name: value for name, value in summary.items() if name != "mapping_seal"}
 
 
 def complete(key, rows, summary):
     """Fails unless the mapping is the whole of the run that printed `summary`, and that run could have produced it.
 
     Matching (reconcile) proves only that each supplied row names exactly one supplied room. A truncated, empty or
-    other run's mapping still matches; only the seal over this summary and these rows shows they belong together.
+    other run's mapping still matches; only the seal over this summary and these rows shows they belong together. Nothing
+    here shows the pair is fresh: an older run's matching files pass, so take both from the run you mean to review.
     """
     need(isinstance(rows, list) and all(is_evidence(row) for row in rows), "the mapping is malformed")
-    need(isinstance(summary, dict) and set(summary) == SUMMARY, "the summary is not a keyed run's summary")
-    counts = {name: value for name, value in summary.items() if name != "mapping_seal"}
+    counts = summary_counts(summary)
     need(isinstance(summary["mapping_seal"], str)
          and hmac.compare_digest(summary["mapping_seal"], seal(key, counts, rows)), "the summary and mapping are not from the same run")
-    need(summary["mapping_rows"] == len(rows), f"the mapping holds {len(rows)} rows; the run's summary says {summary['mapping_rows']}")
-    differ = sum(1 for name, value in tally(rows).items() if summary[name] != value)
+    need(counts["mapping_rows"] == len(rows), f"the mapping holds {len(rows)} rows; the run's summary says {counts['mapping_rows']}")
+    differ = sum(1 for name, value in tally(rows).items() if counts[name] != value)
     need(not differ, f"the mapping disagrees with the run's summary on {differ} counts")
-    roles = summary["member_roles"]
-    need(type(roles) is int and type(summary["voice_rooms"]) is int and len(rows) <= summary["voice_rooms"],
-         "the summary counts fewer rooms than the mapping lists")
+    roles = counts["member_roles"]
     beyond = sum(1 for row in rows if max(row["roles_that_open"], row["roles_that_close"]) > roles)
     need(not beyond, f"{beyond} mapping rows count more roles than the server's {roles} member roles")
 
@@ -264,7 +286,7 @@ def reconcile(key, rows, lines):
     by_digest = {row["room"]: row for row in rows}
     need(len(by_digest) == len(rows), f"{len(rows) - len(by_digest)} mapping rows repeat")
     ids = [line.strip() for line in lines if line.strip()]
-    malformed = sum(1 for room_id in ids if not SNOWFLAKE.fullmatch(room_id))
+    malformed = sum(1 for room_id in ids if not is_id(room_id))
     need(not malformed, f"{malformed} input lines are not room IDs")
     need(len(set(ids)) == len(ids), f"{len(ids) - len(set(ids))} room IDs repeat")
     named = [{**by_digest[found], "room": room_id} for room_id in ids if (found := digest(key, room_id)) in by_digest]

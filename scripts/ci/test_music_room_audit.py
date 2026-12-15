@@ -224,7 +224,7 @@ class MusicRoomAudit(unittest.TestCase):
         merged = [{**rows[0], "raw_role_deny": ["view_channel", "connect"]}]
         for label, changed, mapping, error in (
             ("more roles than the server has", {}, [{**rows[0], "roles_that_close": 2}, rows[1]], "count more roles than the server's 1"),
-            ("fewer rooms than rows", {"voice_rooms": 1}, rows, "fewer rooms than the mapping lists"),
+            ("fewer rooms than rows", {"voice_rooms": 1}, rows, "more exception rooms than voice rooms"),
             ("counts the rows do not add up to", {"ordinary_member_cannot_start_music": 1}, rows, "disagrees with the run's summary on 1"),
             ("one row holding two rooms' causes", {}, merged, "the mapping holds 1 rows; the run's summary says 2"),
             ("a missing count", {"voice_rooms": None}, rows, "not a keyed run's summary"),
@@ -232,6 +232,59 @@ class MusicRoomAudit(unittest.TestCase):
             altered = {name: value for name, value in {**counts, **changed}.items() if value is not None}
             with self.subTest(label), self.assertRaisesRegex(Incomplete, error):
                 complete(KEY, mapping, {**altered, "mapping_seal": seal(KEY, altered, mapping)})
+
+    def test_a_resealed_summary_with_counts_audit_cannot_print_names_no_room_and_repeats_none_of_it(self):
+        rid = "200000000000000001"
+        roles = [{"id": GUILD, "permissions": EVERYONE}, {"id": "7", "permissions": "0"}]
+        summary, rows = audit(GUILD, roles, [room(rid, 2, overwrite(GUILD, deny=CONNECT), overwrite("7", deny=CONNECT))], KEY)
+        counts = {name: value for name, value in summary.items() if name != "mapping_seal"}
+
+        def resealed(change, mapping=rows):
+            altered = {**counts, **change}
+            return mapping, {**altered, "mapping_seal": seal(KEY, altered, mapping)}
+
+        complete(KEY, *resealed({}))
+        self.assertEqual(reconcile(KEY, rows, [rid])[0]["raw_role_deny"], ["connect"], "a valid role denial still names its room")
+        complete(KEY, *resealed({"voice_rooms": 1, "bot_roles_left_out": 0}))
+        for label, change in {
+            "a string row count": {"mapping_rows": f"room {rid}"},
+            "a boolean row count": {"mapping_rows": True},
+            "a float count": {"voice_rooms": 1.0},
+            "a negative member role count": {"member_roles": -1},
+            "a negative bot role count": {"bot_roles_left_out": -1},
+            "no voice rooms": {"voice_rooms": 0},
+            "more blocked rooms than rooms": {"voice_rooms": 1, "ordinary_member_cannot_start_music": 2},
+            "a per-bit count above the rooms": {"ordinary_member_lacks": {**counts["ordinary_member_lacks"], "view_channel": 2}},
+            "a per-bit count that is a string": {"raw_role_overwrite_denies": {**counts["raw_role_overwrite_denies"], "connect": rid}},
+            "a per-bit count missing a bit": {"lacks_by_base_permission": {"view_channel": 0, "connect": 0}},
+            "a raw role deny with no member roles": {"member_roles": 0},
+        }.items():
+            with self.subTest(label), self.assertRaises(Incomplete) as caught:
+                complete(KEY, *resealed(change))
+            self.assertNotIn(rid, str(caught.exception))
+            self.assertNotIn("room 2", str(caught.exception))
+        clean, empty = audit(GUILD, roles[:1], [room(rid)], KEY)
+        complete(KEY, empty, clean)
+        self.assertEqual([clean["member_roles"], empty], [0, []], "zero exceptions and zero member roles still reconcile")
+        roomless = {name: value for name, value in clean.items() if name != "mapping_seal"} | {"voice_rooms": 0}
+        with self.assertRaisesRegex(Incomplete, "more exception rooms than voice rooms"):
+            complete(KEY, empty, {**roomless, "mapping_seal": seal(KEY, roomless, empty)})
+
+    def test_audit_and_reconcile_accept_the_same_room_ids(self):
+        roles = [{"id": GUILD, "permissions": EVERYONE}]
+        for rid in ("1", "200000000000000001", str(2 ** 64 - 1)):
+            with self.subTest(rid):
+                summary, rows = audit(GUILD, roles, [room(rid, 2, overwrite(GUILD, deny=VIEW))], KEY)
+                complete(KEY, rows, summary)
+                self.assertEqual(reconcile(KEY, rows, [rid])[0]["room"], rid)
+        _, rows = audit(GUILD, roles, [room("1", 2, overwrite(GUILD, deny=VIEW))], KEY)
+        for rid in ("0", "01", str(2 ** 64), "-1", "1.0"):
+            with self.subTest(rid):
+                with self.assertRaises(Incomplete):
+                    audit(GUILD, roles, [room(rid, 2, overwrite(GUILD, deny=VIEW))], KEY)
+                with self.assertRaises(Incomplete) as caught:
+                    reconcile(KEY, rows, ["1", rid])
+                self.assertEqual(str(caught.exception), "1 input lines are not room IDs")
 
     def test_reconcile_command_prints_rooms_only_for_the_runs_own_mapping(self):
         ids = ["200000000000000001", "200000000000000002"]
