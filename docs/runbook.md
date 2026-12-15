@@ -1786,6 +1786,34 @@ with DB-error or pool-saturation alerts suggesting a wider database incident.
 When coverage is otherwise complete, `privacy DELETE unavailable: voice_create_reservations` identifies a grant missing from the scheduled drain.
 Escalate overdue requests to the Operator and keep their queue evidence intact.
 
+#### Pending deletion counts
+
+`retention_run` reports one run, not the queue. A run that finishes 25 of 60 requests logs zero deferrals
+with `pending_truncated` true. To see what is still waiting, a repository admin runs this from a current checkout:
+
+```sh
+python3 scripts/deletion_status.py production   # or staging
+```
+
+It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
+output private.
+
+- `pending` and `oldest_age_minutes` cover each queue. Age runs from the original request and rounds up. 4320
+  minutes is the 72-hour deadline.
+- Exit 0 is the only reading. `unavailable` and `stale` carry no counts and never mean zero. A reading is good for
+  10 minutes, so take a new one right before a decision.
+- A guild removal that logged `operator replay required` never reached the queue. Search for that line too.
+
+`level_role_choices.state` says whether saved choices rule out a build that does not enforce them:
+
+| State | Meaning |
+| --- | --- |
+| `pre_migration` | The choice table does not exist yet. |
+| `precludes_rollback` | At least one member has a saved choice, including a withdrawal. |
+| `unknown` | The table is empty. Erasure deletes choices, so this does not show that nobody chose. Treat it as ruling out rollback unless the release record shows that no build that lets members choose ever served. |
+| `unavailable` | The table exists but the plan login cannot read it. Treat it as ruling out rollback. |
+
 #### Alert: voice dispatch timeouts
 
 `two_bot_voice_dispatch_timeouts_total` increased between two keepalive

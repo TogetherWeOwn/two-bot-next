@@ -39,6 +39,10 @@ use two_bot_core::database_tls::{self, TlsPolicy};
 
 use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 
+#[path = "deletion_status.rs"]
+mod deletion_status;
+pub use deletion_status::run_deletion_status;
+
 #[path = "release_schema_transaction.rs"]
 mod release_schema_transaction;
 pub use release_schema_transaction::{

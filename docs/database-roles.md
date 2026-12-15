@@ -24,7 +24,8 @@ only, and the web reader has no access.
 No runtime, reader or read-only migrator grants carry grant options. Runtime cannot create schemas,
 tables, temporary tables or functions, alter tables, truncate them, or read the
 SQLx migration ledger. The `two_bot_migrator_ro` group exists for the
-read-only migration-plan step: it reads bot tables, the admission lanes and the
+read-only migration-plan step and the
+[pending deletion counts](runbook.md#pending-deletion-counts): it reads bot tables, the admission lanes and the
 ledger through SELECT only, with no DML, DDL, sequence, function or default
 privileges, so a plan run can never change data or schema. Migrator-only tables
 stay unreadable to it, exactly as for runtime and reader.
