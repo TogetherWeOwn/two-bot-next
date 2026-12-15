@@ -15,7 +15,7 @@
 //! the analogue of legacy `DISCORD_API_BASE`): verification runs point the
 //! tools at a local mock instead of Discord.
 
-use sqlx::postgres::PgConnectOptions;
+use sqlx::{postgres::PgConnectOptions, PgPool};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -90,7 +90,10 @@ fn tls_policy_from_env() -> Result<TlsPolicy, RestError> {
 /// values, enforce the TLS policy, then apply the effective mode. The
 /// statement timeout rides the connection options. Failures are fixed
 /// strings; nothing echoes the URL, host or credential.
-fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'static str> {
+pub(crate) fn admission_connect_options(
+    url: &str,
+    tls: TlsPolicy,
+) -> Result<PgConnectOptions, &'static str> {
     two_bot_core::database_url::validate(url)?;
     database_tls::enforce(url, tls)?;
     let options = two_bot_core::database_url::connect_options(url)
@@ -100,6 +103,15 @@ fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptio
         "statement_timeout",
         format!("{ADMISSION_STATEMENT_TIMEOUT_MS}ms"),
     )]))
+}
+
+pub(crate) async fn admission_pool(options: PgConnectOptions) -> Result<PgPool, RestError> {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(ADMISSION_POOL_MAX)
+        .acquire_timeout(Duration::from_secs(ADMISSION_ACQUIRE_TIMEOUT_SECS))
+        .connect_with(options)
+        .await
+        .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))
 }
 
 /// Paced twilight client with legacy retry semantics.
@@ -126,6 +138,26 @@ impl RestClient {
         self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
             .await?
             .ok_or(RestError::Refused { status: 404 })
+    }
+
+    /// One GET without retries, for callers that must tell Discord's refusals
+    /// apart from an outage.
+    pub(crate) async fn read_once(&self, path: &str) -> Result<(u16, Vec<u8>), RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        let transport = self
+            .inner
+            .transport
+            .as_ref()
+            .map_err(|e| RestError::Wire(e.clone()))?;
+        self.pace().await;
+        let request = RequestBuilder::raw(Method::Get, path.to_owned()).build()?;
+        self.inner.requests.fetch_add(1, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (response, _) = transport
+            .send_request(&request, Some(deadline))
+            .await
+            .map_err(RestError::Wire)?;
+        Ok((response.status, response.body))
     }
 
     pub(crate) async fn history_channel(
@@ -224,12 +256,7 @@ impl RestClient {
         proxy_url: Option<String>,
         options: PgConnectOptions,
     ) -> Result<Self, RestError> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(ADMISSION_POOL_MAX)
-            .acquire_timeout(Duration::from_secs(ADMISSION_ACQUIRE_TIMEOUT_SECS))
-            .connect_with(options)
-            .await
-            .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))?;
+        let pool = admission_pool(options).await?;
         let gate =
             PgSendAdmission::new(pool, &token).map_err(|e| RestError::Wire(e.to_string()))?;
         Ok(Self::with_admission(token, proxy_url, Arc::new(gate)))

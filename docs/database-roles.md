@@ -3,7 +3,9 @@
 The bot, migrations and web reader must not share an owner credential. These
 roles are PostgreSQL `NOLOGIN` privilege groups; this tooling never creates,
 prints or rotates passwords. The operator provisions separate login identities
-and grants each exactly one group. Never grant the migrator group to a runtime,
+and grants each exactly one group. The one exception is the
+[staging check's send lane login](runbook.md#staging-check-for-servers-the-bot-left), which belongs to no group and
+may use `discord_send_admission` only. Never grant the migrator group to a runtime,
 reader or read-only login. Groups must have no outgoing memberships (including
 predefined roles such as `pg_read_all_data`) or superuser/CREATEDB/CREATEROLE/
 REPLICATION/BYPASSRLS attributes. The read-only migrator group owns nothing and

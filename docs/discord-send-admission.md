@@ -91,6 +91,9 @@ until the durable hold allows it.
   but its `ResponseFuture` is not awaited: hidden Twilight 429 resends would
   bypass the gate. Each raw attempt is admitted independently, with a 30-second
   bound. Unknown transport failures stop rather than granting a new lease.
+  `staging-migrate --absent-servers` also takes the lane for each read. Its
+  `TWO_DATABASE_URL` must name the database it reads, through a login that can
+  use the lane only (`sql/verify_send_admission_login.sql`).
 - **Guild-config snapshot/restore:** bootstrap constructs
   `GuildConfigDiscordApi::with_admission` from `TWO_DATABASE_URL` before the
   first identity/preflight request, including dry runs. Every authenticated
