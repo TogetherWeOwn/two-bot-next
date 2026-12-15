@@ -1,0 +1,29 @@
+name: staging-music-room-audit
+# Read-only: counts TWO Staging voice rooms where an ordinary member cannot start music.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  audit:
+    if: github.ref == 'refs/heads/main' && github.ref_protected
+    environment:
+      name: staging
+      deployment: false
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Count rooms closed to music
+        env:
+          AUDIT_BOT_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
+          AUDIT_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+        run: |
+          set -euo pipefail
+          python3 -I scripts/ci/music_room_audit.py | tee -a "$GITHUB_STEP_SUMMARY"
