@@ -21,9 +21,24 @@ jobs:
           persist-credentials: false
           sparse-checkout: scripts
       - name: Count rooms closed to music
+        id: count
         env:
           AUDIT_BOT_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
           AUDIT_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+          # Optional: the reviewer's key. Rows name rooms only by HMAC, so only a key holder can map them.
+          AUDIT_MAPPING_KEY: ${{ secrets.MUSIC_ROOM_AUDIT_KEY }}
         run: |
           set -euo pipefail
+          if [[ -n "$AUDIT_MAPPING_KEY" ]]; then
+            export AUDIT_MAPPING_PATH=$RUNNER_TEMP/room-exceptions.json
+            echo "mapping=$AUDIT_MAPPING_PATH" >> "$GITHUB_OUTPUT"
+          fi
           python3 -I scripts/ci/music_room_audit.py | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Keep the keyed room mapping for the reviewer
+        if: steps.count.outputs.mapping != ''
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: room-exceptions
+          path: ${{ steps.count.outputs.mapping }}
+          retention-days: 7
+          if-no-files-found: error
