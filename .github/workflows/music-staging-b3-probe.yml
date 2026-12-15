@@ -1,0 +1,172 @@
+name: music-staging-b3-probe
+run-name: music B3 probe ${{ inputs.revision }} from ${{ github.sha }}
+
+# Direct test calls, not slash commands: deploys one reviewed revision of the music Worker
+# (wrangler/staging/b3-candidates.json) to two-music-staging behind wrangler/staging/b3-probe.ts,
+# runs the B3 permission cases from TWO Staging with the S2 player identity's real Discord
+# reads, then re-uploads main disarmed.
+on:
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Reviewed revision to probe
+        type: choice
+        options: [baseline, candidate]
+        required: true
+      channel_id:
+        description: TWO Staging fixture voice channel ID (the listener sits here)
+        type: string
+        required: true
+      other_channel_id:
+        description: A second TWO Staging voice channel ID (the absent case targets it)
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: deploy-music
+  cancel-in-progress: false
+  queue: max
+
+jobs:
+  probe:
+    if: github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    environment: staging
+    timeout-minutes: 60
+    defaults:
+      run:
+        working-directory: wrangler
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts
+      - name: Upload the pinned revision armed and run the cases
+        id: armed
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN: ${{ secrets.PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          PLAYER_TOKEN: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
+          LISTENER_TOKEN: ${{ secrets.MUSIC_STAGING_S3_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
+          MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
+          REVISION: ${{ inputs.revision }}
+          ROOM: ${{ inputs.channel_id }}
+          OTHER: ${{ inputs.other_channel_id }}
+          WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
+        run: |
+          set -euo pipefail
+          snowflake='^[1-9][0-9]{16,19}$'
+          if ! [[ "$MUSIC_GUILD_ID" =~ $snowflake && "$ROOM" =~ $snowflake && "$OTHER" =~ $snowflake && "$ROOM" != "$OTHER" ]]; then
+            echo "::error::two distinct staging voice channel IDs are required"; exit 1
+          fi
+          if [[ -z "$PLAYER_TOKEN" || -z "$LISTENER_TOKEN" || -z "$ADMIN_TOKEN" ]]; then
+            echo "::error::MUSIC_STAGING_S2_TOKEN, MUSIC_STAGING_S3_TOKEN and MUSIC_STAGING_RESERVED01_TOKEN are required"; exit 1
+          fi
+          commit=$(jq -er --arg name "$REVISION" '.[$name].commit' staging/b3-candidates.json)
+          git fetch --no-tags --quiet origin "$commit"
+          [[ $(python3 ../scripts/ci/music_candidate.py "$REVISION") == "$commit" ]]
+          python3 scripts/music-deploy.py qualify --production-holds 1
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -rf -- "$scratch"' EXIT
+          git -C .. archive "$commit" | tar -x -C "$scratch" --one-top-level=tree
+          mkdir "$scratch/tree/wrangler/staging"
+          cp staging/b3-probe.ts "$scratch/tree/wrangler/staging/b3-probe.ts"
+          id_of() {
+            printf 'header = "Authorization: Bot %s"\n' "$1" | \
+              curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id'
+          }
+          player=$(id_of "$PLAYER_TOKEN") member=$(id_of "$LISTENER_TOKEN")
+          [[ "$player" =~ $snowflake && "$member" =~ $snowflake ]]
+          MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
+          echo "::add-mask::$MUSIC_SMOKE_AUTH"
+          deadline=$(( $(date +%s) + 20 * 60 ))
+          MUSIC_SMOKE_AUTH=$MUSIC_SMOKE_AUTH MUSIC_BOT_TOKEN_1=$PLAYER_TOKEN \
+            jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1, MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_BOT_TOKEN_3: "disarmed", MUSIC_GUILD_ID}' > "$scratch/secrets.json"
+          unset PLAYER_TOKEN
+          (cd "$scratch/tree/wrangler" && npm ci --ignore-scripts --no-audit --no-fund > /dev/null && python3 - <<'PY'
+          from pathlib import Path
+          head, staging = Path("music.wrangler.toml").read_text().split("\n[env.staging]\n")
+          section, rest = staging.split("\n[env.production]\n")
+          assert head.count('\nmain = "src/music/index.ts"\n') == 1, "entry line moved"
+          assert section.count("\nworkers_dev = false\n") == 1, "staging workers_dev line moved"
+          head = head.replace('\nmain = "src/music/index.ts"\n', '\nmain = "staging/b3-probe.ts"\n')
+          section = section.replace("\nworkers_dev = false\n", "\nworkers_dev = true\n")
+          Path("music.b3.toml").write_text(f"{head}\n[env.staging]\n{section}\n[env.production]\n{rest}")
+          PY
+          )
+          echo "uploaded=true" >> "$GITHUB_OUTPUT"
+          (cd "$scratch/tree/wrangler" && npx --no-install wrangler deploy --config music.b3.toml --env staging --keep-vars --containers-rollout=immediate \
+            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:1 --var "MUSIC_SMOKE_EXPIRES_AT:$(( deadline * 1000 ))" \
+            --tag "$GITHUB_SHA" --message "music b3 probe run $GITHUB_RUN_ID $REVISION $commit")
+          rm -- "$scratch/secrets.json"
+          worker=$(jq -er 'select(.type == "deploy" and .worker_name == "two-music-staging") | .targets[0]' "$WRANGLER_OUTPUT_FILE_PATH")
+          [[ "$worker" =~ ^https://two-music-staging\.[a-z0-9-]+\.workers\.dev$ ]]
+          for (( try = 1; ; try++ )); do
+            status=$(curl --silent --output /dev/null --max-time 10 --write-out '%{http_code}' --request POST "$worker/b3-probe") || status=000
+            [[ "$status" == 401 ]] && break
+            if (( try >= 36 )); then echo "::error::the armed probe never answered (last $status)"; exit 1; fi
+            sleep 5
+          done
+          sleep 15
+          # S3 sits in the fixture room as the present member; no player ever joins, so it only waits.
+          docker build --quiet --file "$scratch/tree/crates/music-worker/Dockerfile" --tag two-music-listener "$scratch/tree" > /dev/null
+          trap 'docker stop --time 15 music-listener > /dev/null 2>&1 || true; docker rm music-listener > /dev/null 2>&1 || true; rm -rf -- "$scratch"' EXIT
+          MUSIC_DISCORD_TOKEN=$LISTENER_TOKEN MUSIC_ROLE=listen MUSIC_CHANNEL_ID=$ROOM MUSIC_LISTEN_FOR=$player \
+            MUSIC_LISTEN_SECONDS=$(( deadline - $(date +%s) )) docker run --detach --name music-listener --network host \
+            --env MUSIC_DISCORD_TOKEN --env MUSIC_ROLE --env MUSIC_GUILD_ID --env MUSIC_CHANNEL_ID --env MUSIC_LISTEN_SECONDS --env MUSIC_LISTEN_FOR \
+            two-music-listener > /dev/null
+          for (( try = 1; ; try++ )); do
+            [[ $(docker logs music-listener 2> /dev/null | grep -c '"music listener ready"') -gt 0 ]] && break
+            if (( try >= 12 )); then echo "::error::the listener never joined the fixture room"; exit 1; fi
+            sleep 5
+          done
+          B3_FIXTURE=$(jq -nc --arg room "$ROOM" --arg other "$OTHER" --arg member "$member" '{room: $room, other: $other, member: $member}') \
+            PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION GUILD_ID=$MUSIC_GUILD_ID \
+            node staging/b3-run.mjs > "$scratch/receipts" && verdict=0 || verdict=$?
+          { echo '```json'; cat "$scratch/receipts"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          exit "$verdict"
+      - name: Re-upload main disarmed, clear the overwrite and verify the served pool
+        if: always() && steps.armed.outputs.uploaded == 'true'
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          LISTENER_TOKEN: ${{ secrets.MUSIC_STAGING_S3_TOKEN }}
+          ADMIN_TOKEN: ${{ secrets.MUSIC_STAGING_RESERVED01_TOKEN }}
+          ROOM: ${{ inputs.channel_id }}
+        run: |
+          set -euo pipefail
+          # The case runner clears its overwrite after every case; this covers a run cut off mid-case.
+          member=$(printf 'header = "Authorization: Bot %s"\n' "$LISTENER_TOKEN" | \
+            curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -r '.id') || member=
+          cleared=000
+          if [[ "$member" =~ ^[1-9][0-9]{16,19}$ && "$ROOM" =~ ^[1-9][0-9]{16,19}$ ]]; then
+            cleared=$(printf 'header = "Authorization: Bot %s"\nheader = "X-Audit-Log-Reason: TWO Staging B3 music permission probe"\n' "$ADMIN_TOKEN" | \
+              curl --config - --silent --output /dev/null --max-time 10 --write-out '%{http_code}' --request DELETE \
+                "https://discord.com/api/v10/channels/$ROOM/permissions/$member" 2> /dev/null) || cleared=000
+          fi
+          restore=0
+          if [[ "$cleared" != 204 && "$cleared" != 404 ]]; then echo "::error::the fixture overwrite was not cleared ($cleared)"; restore=1; fi
+          umask 077
+          scratch=$(mktemp -d)
+          trap 'rm -r -- "$scratch"' EXIT
+          MUSIC_SMOKE_AUTH=$(openssl rand -hex 32)
+          echo "::add-mask::$MUSIC_SMOKE_AUTH"
+          export MUSIC_SMOKE_AUTH
+          jq -n '$ENV | {MUSIC_SMOKE_AUTH, MUSIC_BOT_TOKEN_1: "disarmed", MUSIC_BOT_TOKEN_2: "disarmed", MUSIC_BOT_TOKEN_3: "disarmed"}' > "$scratch/secrets.json"
+          npx --no-install wrangler deploy --config music.wrangler.toml --env staging --keep-vars --containers-rollout=immediate \
+            --secrets-file "$scratch/secrets.json" --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0 --var MUSIC_SOAK_SECONDS:0 \
+            --tag "$GITHUB_SHA" --message "music b3 probe run $GITHUB_RUN_ID disarmed"
+          python3 scripts/music-deploy.py live --env staging --sha "$GITHUB_SHA" \
+            --run "music b3 probe run $GITHUB_RUN_ID disarmed" --pool 0
+          exit "$restore"

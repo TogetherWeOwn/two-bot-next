@@ -444,7 +444,7 @@ class WorkflowRuleTests(unittest.TestCase):
             self.assertIn(check, names, f"ci.yml has no job named {check!r}; music deploys could never admit")
 
     def test_music_deploys_never_run_install_scripts(self):
-        for name in ("deploy-music-production.yml", "deploy-music-staging.yml"):
+        for name in ("deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml"):
             for job in self.workflows[name]["jobs"].values():
                 for step in job.get("steps", []):
                     if "npm ci" in step.get("run", ""):
@@ -527,6 +527,20 @@ class WorkflowRuleTests(unittest.TestCase):
             run = named_step(jobs[name], "Run")
             self.assertEqual(run["shell"], "bash", name)
             self.assertTrue(run["run"].startswith("set -o pipefail\n"), name)
+
+    def test_music_b3_probe_runs_only_reviewed_revisions_from_main_and_always_disarms(self):
+        workflow = self.workflows["music-staging-b3-probe.yml"]
+        self.assertEqual(set(workflow["on"]), {"workflow_dispatch"})
+        self.assertEqual(workflow["on"]["workflow_dispatch"]["inputs"]["revision"]["type"], "choice")
+        self.assertEqual(workflow["concurrency"]["group"], "deploy-music")
+        job = workflow["jobs"]["probe"]
+        self.assertEqual(job["if"], "github.ref == 'refs/heads/main' && github.ref_protected && github.run_attempt == 1")
+        armed, disarm = job["steps"][3], job["steps"][4]
+        self.assertIn('[[ $(python3 ../scripts/ci/music_candidate.py "$REVISION") == "$commit" ]]', armed["run"])
+        self.assertLess(armed["run"].index("music_candidate.py"), armed["run"].index("uploaded=true"))
+        self.assertEqual(disarm["if"], "always() && steps.armed.outputs.uploaded == 'true'")
+        self.assertIn("--config music.wrangler.toml --env staging", disarm["run"])
+        self.assertIn("--pool 0", disarm["run"])
 
     def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
         jobs = self.workflows["staging-migrate.yml"]["jobs"]
