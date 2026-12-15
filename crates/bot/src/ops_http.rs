@@ -710,6 +710,45 @@ mod tests {
         pool.close().await;
     }
 
+    /// The Worker gives `/ops/summary` 6 s (`SUMMARY_FETCH_TIMEOUT_MS`). A
+    /// database that accepts connections and never answers must still get the
+    /// component breakdown back inside it: the summary pays the readiness ping
+    /// and its own snapshot, never the `/readyz` login check.
+    #[tokio::test(start_paused = true)]
+    async fn silent_database_summary_answers_inside_the_worker_deadline() {
+        let _diagnostics = OPS_SNAPSHOT_DIAGNOSTIC_LOCK.lock().await;
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_lazy(&format!(
+                "postgres://agent_test@127.0.0.1:{}/agent_test",
+                silent.local_addr().unwrap().port()
+            ))
+            .unwrap();
+        let started = tokio::time::Instant::now();
+        let (status, json) = get(
+            app(
+                GatewayState::Connected,
+                Some(pool),
+                crate::jobs::statuses(&[], true),
+            ),
+            "/ops/summary",
+        )
+        .await;
+        assert!(started.elapsed() < std::time::Duration::from_secs(6));
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(json["ready"], false);
+        assert_eq!(
+            json["components"],
+            serde_json::json!([
+                ["process", "ready"],
+                ["gateway", "ready"],
+                ["database", "down"],
+                ["token_invalid", "ready"]
+            ])
+        );
+    }
+
     #[tokio::test]
     async fn ops_responses_carry_no_store_cache_control() {
         let response = app(

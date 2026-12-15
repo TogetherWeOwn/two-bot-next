@@ -6,7 +6,10 @@ from contextlib import redirect_stderr, redirect_stdout
 import runtime_database_access as access
 
 SHA = "a" * 40
+HOST = "db.example.test"
 DATABASE = "two_bot"
+PINS = ["--expected-host", HOST, "--expected-database", DATABASE]
+TARGET = access.target_of(HOST, 5432, DATABASE)
 
 
 def body(**fields):
@@ -15,25 +18,41 @@ def body(**fields):
     return json.dumps(report).encode()
 
 
-def run(raw, sha=SHA, database=DATABASE):
+def run(raw, pins=PINS):
     out, err = io.StringIO(), io.StringIO()
     with redirect_stdout(out), redirect_stderr(err):
-        code = access.main(["--expected-sha", sha, "--expected-database", database], io.BytesIO(raw))
+        code = access.main(["--expected-sha", SHA, *pins], io.BytesIO(raw))
     return code, out.getvalue() + err.getvalue()
 
 
-class RuntimeDatabaseAccessTest(unittest.TestCase):
-    def test_pass_needs_the_pinned_database_and_build(self):
-        code, message = run(body(database_access={"verdict": "pass", "target": access.target_of(DATABASE)}))
-        self.assertEqual((code, message), (0, "runtime database access: pass\n"))
+def passing(target):
+    return body(database_access={"verdict": "pass", "target": target})
 
-    def test_wrong_target_fails_even_when_the_login_passes(self):
-        code, message = run(body(database_access={"verdict": "pass", "target": access.target_of("two_bot_staging")}))
-        self.assertEqual(code, 1)
-        self.assertIn("wrong target", message)
+
+class RuntimeDatabaseAccessTest(unittest.TestCase):
+    def test_pass_needs_the_pinned_target_and_build(self):
+        self.assertEqual(run(passing(TARGET)), (0, "runtime database access: pass\n"))
+        self.assertEqual(run(passing(access.target_of("DB.Example.Test", 5432, DATABASE)))[0], 0)
+
+    def test_same_database_name_on_another_cluster_or_branch_fails(self):
+        for target in (access.target_of("other.example.test", 5432, DATABASE),
+                       access.target_of(HOST, 5433, DATABASE),
+                       access.target_of(HOST, 5432, DATABASE, "otherbranch"),
+                       access.target_of(HOST, 5432, "two_bot_staging"),
+                       "fa4746016297981a"):  # the hash of the name alone
+            code, message = run(passing(target))
+            self.assertEqual(code, 1, target)
+            self.assertIn("wrong target", message)
+
+    def test_branch_pin_selects_one_branch(self):
+        host = "aws.connect.psdb.cloud"
+        pins = ["--expected-host", host, "--expected-database", "postgres", "--expected-branch-id", "br1"]
+        self.assertEqual(run(passing(access.target_of(host, 5432, "postgres", "br1")), pins)[0], 0)
+        self.assertEqual(run(passing(access.target_of(host, 5432, "postgres", "br2")), pins)[0], 1)
+        self.assertEqual(run(passing(access.target_of(host, 5432, "postgres")), pins)[0], 1)
 
     def test_fail_reports_the_count_and_points_to_the_logs(self):
-        raw = body(database_access={"verdict": "fail", "target": access.target_of(DATABASE), "findings": 3})
+        raw = body(database_access={"verdict": "fail", "target": TARGET, "findings": 3})
         code, message = run(raw)
         self.assertEqual(code, 1)
         self.assertEqual(message, access.FAILED + "\n")
@@ -41,12 +60,12 @@ class RuntimeDatabaseAccessTest(unittest.TestCase):
     def test_unavailable_and_missing_reports_never_pass(self):
         for raw in (body(database_access={"verdict": "unavailable"}), body(), b"[]", b"not json",
                     body(database_access={"verdict": "pass", "target": "short"}),
-                    body(database_access={"verdict": "fail", "target": access.target_of(DATABASE), "findings": 0}),
-                    body(database_access={"verdict": "fail", "target": access.target_of(DATABASE), "findings": True})):
+                    body(database_access={"verdict": "fail", "target": TARGET, "findings": 0}),
+                    body(database_access={"verdict": "fail", "target": TARGET, "findings": True})):
             self.assertEqual(run(raw)[0], 1, raw)
 
     def test_another_build_is_refused(self):
-        raw = body(build_revision="b" * 40, database_access={"verdict": "pass", "target": access.target_of(DATABASE)})
+        raw = body(build_revision="b" * 40, database_access={"verdict": "pass", "target": TARGET})
         code, message = run(raw)
         self.assertEqual(code, 1)
         self.assertIn("another build", message)
@@ -56,7 +75,7 @@ class RuntimeDatabaseAccessTest(unittest.TestCase):
         raw = body(build_revision=secret, database_access={"verdict": secret, "target": secret, "findings": secret})
         for case in (raw, body(database_access={"verdict": secret}), secret.encode()):
             self.assertNotIn("pw@", run(case)[1])
-        target = access.target_of(DATABASE)
+        target = TARGET
         # Each pair differs only in data from the body: the output must not.
         pairs = (
             ({"verdict": "fail", "target": target, "findings": 3}, {"verdict": "fail", "target": target, "findings": 70}),
@@ -68,14 +87,22 @@ class RuntimeDatabaseAccessTest(unittest.TestCase):
             self.assertEqual(run(body(database_access=left)), run(body(database_access=right)))
         self.assertEqual(run(body(build_revision="b" * 40)), run(body(build_revision="c" * 40)))
 
-    def test_bad_pins_are_usage_errors(self):
+    def test_incomplete_or_bad_pins_are_usage_errors(self):
         secret = "postgres://user:pw@host/two_bot"
-        for args in (["--expected-sha", "abc", "--expected-database", DATABASE],
-                     ["--expected-sha", SHA, "--expected-database", "postgres://h/db"],
-                     ["--expected-sha", SHA, "--expected-database", " "],
-                     ["--expected-sha", SHA, "--expected-database", "two_bot\udcff"],
-                     ["--expected-sha", SHA, "--expected-database", DATABASE, secret],
-                     ["--expected-sha", SHA, "--expected-database", DATABASE, "--" + secret]):
+        sha = ["--expected-sha", SHA]
+        for args in (["--expected-sha", "abc", *PINS],
+                     [*sha, "--expected-database", DATABASE],
+                     [*sha, "--expected-host", HOST],
+                     [*sha, "--expected-host", "aws.connect.psdb.cloud", "--expected-database", "postgres"],
+                     [*sha, *PINS, "--expected-branch-id", "a/b"],
+                     [*sha, *PINS, "--expected-port", "0"],
+                     [*sha, *PINS, "--expected-port", "x" + secret],
+                     [*sha, "--expected-host", secret, "--expected-database", DATABASE],
+                     [*sha, "--expected-host", HOST, "--expected-database", "postgres://h/db"],
+                     [*sha, "--expected-host", HOST, "--expected-database", " "],
+                     [*sha, "--expected-host", HOST, "--expected-database", "two_bot\udcff"],
+                     [*sha, *PINS, secret],
+                     [*sha, *PINS, "--" + secret]):
             err = io.StringIO()
             with redirect_stderr(err), self.assertRaises(SystemExit) as raised:
                 access.main(args, io.BytesIO(b"{}"))

@@ -284,24 +284,32 @@ build's matrix. So a grant to the runtime group reaches it. It checks minimum
 access only: extra direct grants and database or schema ownership are left to
 the operator's audit above. The field never gates readiness.
 `/readyz` is public, so it shows only the verdict, a finding count and
-`target`, the first 16 hex digits of SHA-256 of the database name. Findings go
-to the container log as `msg=runtime_database_access` when they change.
+`target`: the first 16 hex digits of SHA-256 of the host, port, database and
+branch the bot is connected to, one per line. The host and port come from the
+bot's connection, lowercased; the database is the one the server reports; the
+branch is the login's suffix after its last dot, which is how PlanetScale picks
+a branch (empty without a dot). Findings go to the container log as
+`msg=runtime_database_access` when they change.
 
 Read it from any machine, with no credential:
 
 ```bash
 curl -s "$WORKER_URL/readyz" |
-  python3 scripts/runtime_database_access.py --expected-sha "$SHA" --expected-database "$DATABASE"
+  python3 scripts/runtime_database_access.py --expected-sha "$SHA" \
+    --expected-host "$HOST" --expected-database "$DATABASE" --expected-branch-id "$BRANCH_ID"
 ```
 
-Use the Worker URL, serving SHA and database name of the environment:
-`STAGING_WORKER_URL` with the preview head and `staging_database`, or
-`PRODUCTION_WORKER_URL` with the full SHA of the latest successful
-`deploy-production.yml` run (not the head of `main`, which can be ahead of what
-serves) and `TWO_BOT_PRODUCTION_DATABASE`. Exit 0
-is a pass. Exit 1 says what failed without echoing the body. A wrong `target`
-means the bot is on another database; the match is by name only, so the Worker
-URL and SHA are what bind the host and branch.
+Pin the same target the migrate gate pins. Staging: `STAGING_WORKER_URL`, the
+preview head, and the `staging_host`, `staging_database` and `staging_branch_id`
+of that preview's staging-migrate run. Production: `PRODUCTION_WORKER_URL`, the
+full SHA of the latest successful `deploy-production.yml` run (not the head of
+`main`, which can be ahead of what serves), and the `TWO_BOT_PRODUCTION_HOST`,
+`TWO_BOT_PRODUCTION_DATABASE` and `TWO_BOT_PRODUCTION_BRANCH_ID` variables.
+The port defaults to 5432, the direct port the gate requires. Exit 0 is a pass.
+Exit 1 says what failed without echoing the body. A wrong `target` means the
+bot is connected somewhere else: another host, port, database or branch, even
+one with the same database name. Missing pins never pass: no host or database,
+or a PlanetScale host without a branch id, is a usage error (exit 2).
 
 For a migration that grants the runtime group a new table:
 

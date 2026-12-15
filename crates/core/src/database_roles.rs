@@ -75,8 +75,12 @@ pub async fn verify(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
 /// powers, and the runtime's matrix privileges on every table it needs.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LoginCheck {
-    /// First 16 hex digits of SHA-256 of the database name, so a reader can
-    /// match the pinned target without the name being shown.
+    /// First 16 hex digits of SHA-256 of `host`, `port`, `database` and
+    /// `branch`, each on its own line: the endpoint and port the pool connects
+    /// to (host lowercased), the database the server reports, and the branch,
+    /// which is the username's suffix after its last dot (PlanetScale routes
+    /// `{role}.{branch_id}`; empty without a dot, lowercased). A reader that
+    /// holds the expected values recomputes it; the values are never shown.
     pub target: String,
     /// Empty when the login is a correct runtime login. Each names an object
     /// or privilege, never the login or the database.
@@ -86,10 +90,20 @@ pub struct LoginCheck {
 /// Check the pool's own login in one read-only transaction. No writes, no
 /// role changes and no migration ledger access.
 pub async fn verify_login(pool: &PgPool) -> Result<LoginCheck, sqlx::Error> {
+    let options = pool.connect_options();
+    let host = options.get_host().to_ascii_lowercase();
+    let branch = options
+        .get_username()
+        .rsplit_once('.')
+        .map_or_else(String::new, |(_, branch)| branch.to_ascii_lowercase());
     let mut tx = read_only(pool).await?;
     let target = sqlx::query_scalar(
-        "SELECT left(encode(sha256(convert_to(current_database(), 'UTF8')), 'hex'), 16)",
+        r"SELECT left(encode(sha256(convert_to(
+              concat_ws(E'\n', $1::text, $2::text, current_database(), $3::text), 'UTF8')), 'hex'), 16)",
     )
+    .bind(host)
+    .bind(options.get_port().to_string())
+    .bind(branch)
     .fetch_one(&mut *tx)
     .await?;
     let findings = sqlx::query_scalar(sqlx::AssertSqlSafe(login_verification_sql()))

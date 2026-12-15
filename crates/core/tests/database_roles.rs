@@ -1374,17 +1374,24 @@ async fn runtime_login_probes(pool: &PgPool, roles: &[String]) -> Result<(), sql
 
         let found = login_findings(pool, &member, &check).await?;
         require(found.is_empty(), "runtime member login did not pass")?;
+        let options = pool.connect_options().as_ref().clone().username(&member);
         let bot = PgPoolOptions::new()
             .max_connections(1)
-            .connect_with(pool.connect_options().as_ref().clone().username(&member))
+            .connect_with(options.clone())
             .await?;
         let reported = database_roles::verify_login(&bot).await;
         bot.close().await;
         let reported = reported?;
-        let digest = <sha2::Sha256 as sha2::Digest>::digest(scratch.as_bytes());
+        // The member's username has no dot, so the branch line is empty.
+        let identity = format!(
+            "{}\n{}\n{scratch}\n",
+            options.get_host().to_ascii_lowercase(),
+            options.get_port()
+        );
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(identity.as_bytes());
         require(
             reported.target == hex::encode(&digest[..8]),
-            "login check target is not the hashed database name",
+            "login check target is not the hashed host, port, database and branch",
         )?;
         // The shipped check names groups this cluster isolates, so the member
         // fails it: the wrapper must return exactly those findings.
