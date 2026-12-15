@@ -21,6 +21,9 @@ const MUSIC_BITS = { view_channel: 1n << 10n, connect: 1n << 20n, use_applicatio
 
 const KEY = /^[a-f0-9]{64}$/;
 const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
+const ID = /^[1-9][0-9]{0,19}$/;
+const BITS = /^[0-9]+$/;
+const NONCE = /^[a-f0-9]{32}$/;
 // The music source accepts only nntune.com origins; this one is answered in-process and never resolved.
 const OFFLINE = "https://b3-offline.nntune.com";
 /** A synthetic recording the offline NNTune answers with a one-minute track, so an allowed start reaches the player. */
@@ -48,7 +51,7 @@ async function fields(read: Kind, response: Response): Promise<Record<string, un
   try {
     const body = await response.clone().json() as Record<string, unknown>;
     if (read === "voice") return { user_id: body.user_id, channel_id: body.channel_id, code: body.code };
-    if (read === "channel") return { id: body.id, guild_id: body.guild_id, permission_overwrites: body.permission_overwrites };
+    if (read === "channel") return { id: body.id, guild_id: body.guild_id, type: body.type, permission_overwrites: body.permission_overwrites };
     if (read === "guild") return { id: body.id, owner_id: body.owner_id, roles: body.roles };
     if (read === "member") return { user_id: (body.user as Record<string, unknown> | undefined)?.id, roles: body.roles };
     return null;
@@ -221,11 +224,11 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   if (!KEY.test(key) || !SNOWFLAKE.test(guild) || !(Date.now() < expires)) return new Response(null, { status: 404 });
   const supplied = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (!supplied || !crypto.subtle.timingSafeEqual(utf8.encode(supplied), utf8.encode(key))) return new Response(null, { status: 401 });
-  let input: { channel_id?: unknown; member_id?: unknown; action?: unknown };
+  let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown };
   try { input = await request.json(); } catch { return new Response(null, { status: 400 }); }
-  const { channel_id, member_id, action } = input;
+  const { channel_id, member_id, action, nonce } = input;
   if (typeof channel_id !== "string" || !SNOWFLAKE.test(channel_id) || typeof member_id !== "string" || !SNOWFLAKE.test(member_id)
-    || typeof action !== "string" || !ACTIONS.includes(action)) {
+    || typeof action !== "string" || !ACTIONS.includes(action) || typeof nonce !== "string" || !NONCE.test(nonce)) {
     return new Response(null, { status: 400 });
   }
   const play = action === "play";
@@ -236,15 +239,17 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
     { method: "POST", body, headers: await signed(key, path, body) }));
   const trace = JSON.parse(answer.headers.get("x-b3-trace") ?? '{"reads":[],"received":[]}') as Trace;
   const kind = answer.headers.get("content-type")?.includes("json") ? ((await answer.json()) as { kind?: string }).kind ?? null : null;
-  return Response.json({ action, status: answer.status, kind, received: trace.received, ...evidence(trace.reads, guild, channel_id, member_id) });
+  // The request echoed back, so the runner can tell this answer is for the call it made and no other.
+  return Response.json({ request: { action, channel_id, member_id, guild_id: guild, nonce }, status: answer.status, kind,
+    received: trace.received, ...evidence(trace.reads, guild, channel_id, member_id) });
 }
 
 /**
  * IDs stop here. Each read becomes what it was about relative to this call (its member, room and guild) and, for a voice
  * read, where Discord placed the member: in the room or elsewhere (a 200 naming them and a room ID), in no voice channel
  * (Unknown Voice State, 10065) or unknown (anything else). The permissions are recomputed from the last voice read's own
- * channel, guild and member answers, independently of the code under test, and only when all three reads succeeded and
- * named this call's objects.
+ * channel, guild and member answers, independently of the code under test, and only when all three reads succeeded, named
+ * this call's objects and hold whole permission data (see `permissionData`).
  */
 function evidence(raw: Read[], guild: string, room: string, member: string) {
   // Whom a successful answer is about by its own body, not by the path asked: a 200 naming someone else is about "other".
@@ -266,33 +271,50 @@ function evidence(raw: Read[], guild: string, room: string, member: string) {
   const answer = (kind: Kind, about: string) => raw[reads.findIndex((read, at) => at > voice && read.read === kind
     && read.status === 200 && read.as === "player" && read.about === about)]?.body;
   const [channel, server, held] = [answer("channel", "room"), answer("guild", "fixture"), answer("member", "caller")];
-  let permissions: { missing: string[]; overwrite: { allow: string; deny: string } | null } | null = null;
-  try {
-    if (channel && server && held && channel.guild_id === guild && server.id === guild) {
-      const overwrites = channel.permission_overwrites as { id: string; type: number; allow: string; deny: string }[];
-      const own = overwrites.find((overwrite) => Number(overwrite.type) === 1 && overwrite.id === member);
-      const bits = effective(guild, member, server, overwrites, held.roles as string[]);
-      permissions = { missing: Object.entries(MUSIC_BITS).filter(([, bit]) => !(bits & bit)).map(([name]) => name),
-        overwrite: own ? { allow: String(own.allow), deny: String(own.deny) } : null };
-    }
-  } catch {
-    permissions = null;
-  }
-  return { reads, permissions };
+  const data = channel && server && held ? permissionData(channel, server, held, guild, room, member) : null;
+  if (!data) return { reads, permissions: null };
+  const bits = effective(guild, member, data);
+  const own = data.overwrites.find((overwrite) => overwrite.type === 1 && overwrite.id === member);
+  return { reads, permissions: { missing: Object.entries(MUSIC_BITS).filter(([, bit]) => !(bits & bit)).map(([name]) => name),
+    overwrite: own ? { allow: own.allow, deny: own.deny } : null } };
+}
+
+type Overwrite = { id: string; type: number; allow: string; deny: string };
+type PermissionData = { owner: string; roles: Map<string, bigint>; overwrites: Overwrite[]; held: string[] };
+
+/**
+ * The room, guild and member answers as whole, consistent permission data, or null. The room must be this guild's voice
+ * room with well-formed overwrites, one per target; the guild must list @everyone and every role exactly once with a
+ * permission string; the member must hold distinct role IDs the guild lists. Anything less proves nothing.
+ */
+function permissionData(channel: Record<string, unknown>, server: Record<string, unknown>, held: Record<string, unknown>,
+  guild: string, room: string, member: string): PermissionData | null {
+  const id = (value: unknown): value is string => typeof value === "string" && ID.test(value) && BigInt(value) < 1n << 64n;
+  const bits = (value: unknown): value is string => typeof value === "string" && BITS.test(value);
+  const { permission_overwrites: overwrites } = channel;
+  if (channel.id !== room || channel.guild_id !== guild || ![2, 13].includes(channel.type as number) || !Array.isArray(overwrites)
+    || !overwrites.every((o) => id(o?.id) && (o.type === 0 || o.type === 1) && bits(o.allow) && bits(o.deny))
+    || new Set(overwrites.map((o) => `${o.type}:${o.id}`)).size !== overwrites.length) return null;
+  if (server.id !== guild || !id(server.owner_id) || !Array.isArray(server.roles)
+    || !server.roles.every((role) => id(role?.id) && bits(role.permissions))) return null;
+  const roles = new Map(server.roles.map((role: { id: string; permissions: string }) => [role.id, BigInt(role.permissions)]));
+  if (roles.size !== server.roles.length || !roles.has(guild)) return null;
+  if (held.user_id !== member || !Array.isArray(held.roles) || !held.roles.every((role) => id(role) && role !== guild && roles.has(role))
+    || new Set(held.roles).size !== held.roles.length) return null;
+  return { owner: server.owner_id, roles, overwrites: overwrites as Overwrite[], held: held.roles as string[] };
 }
 
 /** Discord's permission rule for a member in a channel: owner, roles, Administrator, then @everyone, role and member overwrites. */
-function effective(guild: string, member: string, server: Record<string, unknown>,
-  overwrites: { id: string; type: number; allow: string; deny: string }[], roles: string[]): bigint {
+function effective(guild: string, member: string, { owner, roles, overwrites, held: holds }: PermissionData): bigint {
   const all = (1n << 64n) - 1n;
-  if (server.owner_id === member) return all;
-  const held = new Set([guild, ...roles]);
+  if (owner === member) return all;
+  const held = new Set([guild, ...holds]);
   let bits = 0n;
-  for (const role of server.roles as { id: string; permissions: string }[]) if (held.has(role.id)) bits |= BigInt(role.permissions);
+  for (const [role, permissions] of roles) if (held.has(role)) bits |= permissions;
   if (bits & (1n << 3n)) return all;
-  for (const pick of [(o: { id: string; type: number }) => Number(o.type) === 0 && o.id === guild,
-    (o: { id: string; type: number }) => Number(o.type) === 0 && o.id !== guild && held.has(o.id),
-    (o: { id: string; type: number }) => Number(o.type) === 1 && o.id === member]) {
+  for (const pick of [(o: Overwrite) => o.type === 0 && o.id === guild,
+    (o: Overwrite) => o.type === 0 && o.id !== guild && held.has(o.id),
+    (o: Overwrite) => o.type === 1 && o.id === member]) {
     let allow = 0n, deny = 0n;
     for (const overwrite of overwrites.filter(pick)) {
       allow |= BigInt(overwrite.allow);

@@ -1,5 +1,6 @@
 // Runs the B3 cases against the probe (b3-probe.ts) and puts the fixture room back as it found it.
 // Receipts carry case names, statuses and outcomes only, never a room, member or guild ID.
+import { randomBytes } from "node:crypto";
 import { readFile, rm, writeFile } from "node:fs/promises";
 
 const VIEW = 1n << 10n, CONNECT = 1n << 20n, APP_COMMANDS = 1n << 31n;
@@ -79,18 +80,23 @@ const isBitString = (value) => typeof value === "string" && BITS.test(value);
 const isBits = (value) => value !== null && typeof value === "object" && Object.keys(value).sort().join() === "allow,deny"
   && isBitString(value.allow) && isBitString(value.deny);
 
-/**
- * The member's overwrite in `room` as Discord returned it, or null when they have none. Throws unless the answer is the
- * fixture guild's voice room with a whole overwrite list, so missing permission data never reads as "no overwrite".
- */
-function overwriteIn(channel, { guild, room }, member) {
+/** Discord's answer for channel `id`, if it is that voice room of `guild` with a whole overwrite list; otherwise throws. */
+function voiceRoom(channel, guild, id) {
   const list = channel?.permission_overwrites;
-  if (channel?.id !== room || channel.guild_id !== guild || !VOICE.includes(channel.type) || !Array.isArray(list)
+  if (channel?.id !== id || channel.guild_id !== guild || !VOICE.includes(channel.type) || !Array.isArray(list)
     || !list.every((overwrite) => typeof overwrite?.id === "string" && [0, 1].includes(overwrite.type)
       && isBitString(overwrite.allow) && isBitString(overwrite.deny))) {
     throw Error("the room's permission data is incomplete");
   }
-  const own = list.filter((overwrite) => overwrite.type === 1 && overwrite.id === member);
+  return list;
+}
+
+/**
+ * The member's overwrite in the fixture room as Discord returned it, or null when they have none. Throws unless the answer
+ * is that room, so missing permission data never reads as "no overwrite".
+ */
+function overwriteIn(channel, { guild, room }, member) {
+  const own = voiceRoom(channel, guild, room).filter((overwrite) => overwrite.type === 1 && overwrite.id === member);
   if (own.length > 1) throw Error("the room's permission data is incomplete");
   return own[0] ? { allow: own[0].allow, deny: own[0].deny } : null;
 }
@@ -98,10 +104,11 @@ const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.all
 
 /**
  * Puts the member's overwrite on the fixture room back to the snapshot the journal holds, and confirms it by reading the room.
- * Writes nothing when no journal exists (the run never reached a change) or the room already matches. Fails without
- * writing, and keeps the journal, when the journal cannot be read, is not a snapshot of this fixture's room for the
- * listener the caller names (`fixture.member`, known apart from the journal) with null or an exact allow and deny, or
- * Discord's answer for the room is not whole. Safe to run again.
+ * Only the fixture room is ever read or written: the journal must name it, never choose it. Writes nothing when no
+ * journal exists (the run never reached a change) or the room already matches. Fails without writing, and keeps the
+ * journal, when the journal cannot be read, is not a snapshot of the fixture room for the listener the caller names
+ * (`fixture.member`, known apart from the journal) with null or an exact allow and deny, or Discord's answer for the
+ * room is not whole. Safe to run again.
  */
 export async function restore({ discord, journal, fixture }) {
   try {
@@ -109,7 +116,8 @@ export async function restore({ discord, journal, fixture }) {
     const saved = await journal.read();
     if (saved === null) return true;
     const { room, member, original } = saved;
-    if (!SNOWFLAKE.test(fixture.member ?? "") || member !== fixture.member || !(original === null || isBits(original))) {
+    if (!SNOWFLAKE.test(fixture.room ?? "") || room !== fixture.room || !SNOWFLAKE.test(fixture.member ?? "")
+      || member !== fixture.member || !(original === null || isBits(original))) {
       return false;
     }
     const now = async () => overwriteIn(await discord.channel(room), fixture, member);
@@ -133,11 +141,11 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
   let original;
   try {
     original = overwriteIn(target, fixture, member);
+    voiceRoom(second, guild, other);
   } catch {
     original = undefined;
   }
-  if (server?.id !== guild || server.name !== STAGING_NAME || room === other || member === absent || original === undefined
-    || !(second?.guild_id === guild && VOICE.includes(second.type))) {
+  if (server?.id !== guild || server.name !== STAGING_NAME || room === other || member === absent || original === undefined) {
     return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
   }
   await journal.write({ room, member, original });
@@ -158,11 +166,17 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
         await inEffect("before");
         const before = await presence(discord, id, room);
         if (before !== needs) throw Error(`presence was ${before}, the case needs ${needs}`);
-        const answer = await probe(action, where === "room" ? room : other, id);
+        // The answer must echo this exact call: its action, room, member, the fixture guild and a nonce no other call used.
+        const sent = { action, channel_id: where === "room" ? room : other, member_id: id, guild_id: guild, nonce: randomBytes(16).toString("hex") };
+        const answer = await probe(sent.action, sent.channel_id, sent.member_id, sent.nonce);
+        const echoed = answer?.request;
+        if (!echoed || Object.keys(echoed).length !== 5 || !Object.entries(sent).every(([key, value]) => echoed[key] === value)) {
+          throw Error("the probe's answer is not for this call");
+        }
         const after = await presence(discord, id, room);
         if (after !== needs) throw Error(`presence changed to ${after} during the call`);
         await inEffect("after");
-        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome(answer, deny) });
+        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome({ ...answer, action }, deny) });
       } catch (failure) {
         receipt.error = failure instanceof Error ? failure.message : "failed";
       } finally {
@@ -248,9 +262,9 @@ export async function main(mode, env = process.env) {
     console.error("b3: incomplete configuration");
     return 2;
   }
-  const probe = async (action, channel_id, member_id) => {
+  const probe = async (action, channel_id, member_id, nonce) => {
     const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
-      headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ action, channel_id, member_id }) });
+      headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ action, channel_id, member_id, nonce }) });
     if (response.status !== 200) throw Error(`probe answered ${response.status}`);
     return response.json();
   };

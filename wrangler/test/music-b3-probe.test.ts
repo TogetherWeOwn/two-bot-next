@@ -98,8 +98,8 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
   const discord = discordClient(RUNNER, GUILD);
   let saved: unknown = null;
   const journal = { read: async () => saved, write: async (state: unknown) => { saved = state; }, clear: async () => { saved = null; } };
-  const probe = async (action: string, channel_id: string, member_id: string) => {
-    const response = await call({ action, channel_id, member_id });
+  const probe = async (action: string, channel_id: string, member_id: string, nonce: string) => {
+    const response = await call({ action, channel_id, member_id, nonce });
     assert.equal(response.status, 200);
     return response.json();
   };
@@ -129,7 +129,7 @@ test("every case runs through a synthetic session, reaches only Discord, and lea
 test("a refusal shows the member in the room and the permission reads; absence shows neither", async (t) => {
   const run = staging(t);
   const answers: Record<string, unknown>[] = [];
-  await runCases({ ...run, revision: REVISION, probe: async (...args: [string, string, string]) => {
+  await runCases({ ...run, revision: REVISION, probe: async (...args: [string, string, string, string]) => {
     const answer = await run.probe(...args);
     answers.push(answer);
     return answer;
@@ -163,7 +163,7 @@ test("a case fails unless the member is where it needs them before and after the
     existing(run);
   }
   const moved = staging(t);
-  const receipts = await runCases({ ...moved, revision: "candidate", probe: async (...args: [string, string, string]) => {
+  const receipts = await runCases({ ...moved, revision: "candidate", probe: async (...args: [string, string, string, string]) => {
     const answer = await moved.probe(...args);
     moved.voice[MEMBER] = null;
     return answer;
@@ -177,6 +177,10 @@ test("the fixture must be TWO Staging's voice rooms before anything changes", as
     ["another guild", (run: ReturnType<typeof staging>) => ({ ...run.fixture, guild: "100000000000000009" })],
     ["a room twice", (run: ReturnType<typeof staging>) => ({ ...run.fixture, other: ROOM })],
     ["an unknown room", (run: ReturnType<typeof staging>) => ({ ...run.fixture, other: "200000000000000009" })],
+    ["the other room's answer naming the first", (run: ReturnType<typeof staging>) => {
+      run.faults.runner = (path) => path === `/channels/${OTHER}` ? Response.json({ id: ROOM, guild_id: GUILD, type: 2, permission_overwrites: [] }) : undefined;
+      return run.fixture;
+    }],
   ] as const) {
     const run = staging(t);
     const receipts = await runCases({ ...run, revision: "candidate", fixture: change(run) });
@@ -206,7 +210,7 @@ test("a failed setup, a failed call or a cut-off run still leaves the member's o
   const failedCall = staging(t);
   let calls = 0;
   const receipts = await runCases({ ...failedCall, revision: REVISION,
-    probe: async (...args: [string, string, string]) => (++calls === 4 ? Promise.reject(Error("probe down")) : failedCall.probe(...args)) });
+    probe: async (...args: [string, string, string, string]) => (++calls === 4 ? Promise.reject(Error("probe down")) : failedCall.probe(...args)) });
   assert.deepEqual(receipts.map(({ case: name, restored, error }) => [name, restored, error]).slice(3), [
     ["present, Use Application Commands denied: play", true, "probe down"],
     ["final restore", true, undefined],
@@ -332,6 +336,61 @@ test("on the candidate, an answer about another member, room or guild than the o
   }
 });
 
+test("on either revision, an answer not for the exact call, or evidence of another action, fails the case", async (t) => {
+  type Answer = { request: Record<string, string>; received: string[] };
+  const altered: [string, (answer: Answer) => Answer, string][] = [
+    ["another action", (a) => ({ ...a, request: { ...a.request, action: "resume" } }), "the probe's answer is not for this call"],
+    ["another room", (a) => ({ ...a, request: { ...a.request, channel_id: OTHER } }), "the probe's answer is not for this call"],
+    ["another member", (a) => ({ ...a, request: { ...a.request, member_id: ABSENT } }), "the probe's answer is not for this call"],
+    ["another guild", (a) => ({ ...a, request: { ...a.request, guild_id: "100000000000000009" } }), "the probe's answer is not for this call"],
+    ["another call's nonce", (a) => ({ ...a, request: { ...a.request, nonce: "0f".repeat(16) } }), "the probe's answer is not for this call"],
+    ["no request", ({ request: _, ...a }) => a as Answer, "the probe's answer is not for this call"],
+    ["an extra request field", (a) => ({ ...a, request: { ...a.request, extra: "1" } }), "the probe's answer is not for this call"],
+    ["resume received for play", (a) => ({ ...a, action: "resume", received: ["resume"] } as Answer), ""],
+  ];
+  for (const [label, change, error] of altered) {
+    const run = staging(t);
+    const receipts = await runCases({ ...run, revision: REVISION, probe: async (...args: [string, string, string, string]) =>
+      change(await run.probe(...args) as Answer) });
+    const first = receipts.find((receipt) => receipt.ok === false);
+    assert.equal(first?.case, "present, permitted: play", label);
+    assert.deepEqual([first?.error ?? "", first?.outcome ?? "unproven"], [error, "unproven"], label);
+    existing(run);
+  }
+});
+
+test("on the candidate, permission answers that are not whole and consistent prove no refusal", { skip: SERVED !== "candidate" && "needs #3423's source" }, async (t) => {
+  const member = (roles: unknown) => (path: string) => path === `/guilds/${GUILD}/members/${MEMBER}` ? Response.json({ user: { id: MEMBER }, roles }) : undefined;
+  const server = (body: Record<string, unknown>) => (path: string) => path === `/guilds/${GUILD}` ? Response.json({ id: GUILD, owner_id: "1", roles: [{ id: GUILD, permissions: MUSIC }], ...body }) : undefined;
+  const room = (list: unknown[]) => (path: string) => path === `/channels/${ROOM}` ? Response.json({ id: ROOM, guild_id: GUILD, type: 2, permission_overwrites: list }) : undefined;
+  const faults: [string, (path: string, denied: boolean) => Response | undefined][] = [
+    ["a null in the member's roles while denied", (path, denied) => denied ? member([null])(path) : undefined],
+    ["a null in the member's roles", member([null])],
+    ["@everyone listed as a held role", member([GUILD])],
+    ["a role the guild does not list", member(["300000000000000001"])],
+    ["a held role twice", (path) => server({ roles: [{ id: GUILD, permissions: MUSIC }, { id: "300000000000000001", permissions: "0" }] })(path)
+      ?? member(["300000000000000001", "300000000000000001"])(path)],
+    ["roles that are not a list", member({})],
+    // Each answer below would otherwise yield the very permissions the case expects, so only the shape check refuses it.
+    ["a guild without @everyone", (path) => server({ roles: [{ id: "300000000000000001", permissions: MUSIC }] })(path)
+      ?? member(["300000000000000001"])(path)],
+    ["a guild role without permissions", server({ roles: [{ id: GUILD, permissions: MUSIC }, { id: "300000000000000001" }] })],
+    ["a guild role listed twice", server({ roles: [{ id: GUILD, permissions: "0" }, { id: GUILD, permissions: MUSIC }] })],
+    ["a guild without an owner", server({ owner_id: null })],
+    ["an overwrite with a numeric deny", room([{ id: MEMBER, type: 1, allow: "0", deny: 1024 }])],
+    ["an overwrite type that is a string", room([{ id: MEMBER, type: "1", allow: "0", deny: "0" }])],
+    ["the member's overwrite twice", room([{ id: MEMBER, ...EXISTING }, { id: MEMBER, ...EXISTING }])],
+  ];
+  for (const [label, fault] of faults) {
+    const run = staging(t);
+    run.faults.read = fault;
+    const receipts = await runCases({ ...run, revision: "candidate" });
+    assert.equal(receipts.filter((receipt) => receipt.outcome === "refused").length, 0, `${label}: no refusal counts`);
+    assert.ok(receipts.some((receipt) => receipt.outcome === "unproven"), `${label}: the case fails`);
+    existing(run);
+  }
+});
+
 test("on either revision, a denial that is not in effect for the member before and after the call fails the case", async (t) => {
   const ignored = staging(t);
   const discord = { ...ignored.discord, put: async () => {} };
@@ -346,7 +405,7 @@ test("on either revision, a denial that is not in effect for the member before a
   assert.equal(wrong[3]?.error, "the case's overwrite was not in effect before the call", "a denial written for another member");
   const reverted = staging(t);
   let calls = 0;
-  const lapsed = await runCases({ ...reverted, revision: REVISION, probe: async (...args: [string, string, string]) => {
+  const lapsed = await runCases({ ...reverted, revision: REVISION, probe: async (...args: [string, string, string, string]) => {
     const answer = await reverted.probe(...args);
     if (++calls === 4) reverted.overwrites.set(`${ROOM}:${MEMBER}`, EXISTING);
     return answer;
@@ -430,6 +489,30 @@ test("restore writes nothing for a malformed or wrong-target snapshot, or a room
   }
 });
 
+test("restore never reads or writes a room but the fixture's, whatever the journal names and Discord answers", async (t) => {
+  const named = (id: string) => (run: ReturnType<typeof staging>) => Response.json({ id, guild_id: GUILD, type: 2,
+    permission_overwrites: [{ id: MEMBER, ...run.overwrites.get(`${id === ROOM ? ROOM : OTHER}:${MEMBER}`) }] });
+  for (const room of [ROOM, OTHER]) for (const member of [MEMBER, ABSENT]) for (const roomReply of [ROOM, OTHER]) for (const otherReply of [OTHER, ROOM]) {
+    const label = `journal ${room === ROOM ? "room" : "other"}/${member === MEMBER ? "member" : "absent"}, room answer names ${roomReply === ROOM ? "room" : "other"}, other answer names ${otherReply === ROOM ? "room" : "other"}`;
+    const run = staging(t);
+    const denied = { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) };
+    run.overwrites.set(`${ROOM}:${MEMBER}`, denied);
+    run.overwrites.set(`${OTHER}:${MEMBER}`, denied);
+    const reads: string[] = [];
+    run.faults.runner = (path) => {
+      reads.push(path);
+      return path === `/channels/${ROOM}` && roomReply !== ROOM ? named(roomReply)(run) : path === `/channels/${OTHER}` ? named(otherReply)(run) : undefined;
+    };
+    await run.journal.write({ room, member, original: { allow: EXISTING.allow, deny: EXISTING.deny } });
+    const intact = room === ROOM && member === MEMBER && roomReply === ROOM;
+    assert.equal(await restore(run), intact, label);
+    assert.deepEqual(run.overwrites.get(`${OTHER}:${MEMBER}`), denied, `${label}: the other room is untouched`);
+    assert.ok(reads.every((path) => !path.includes(OTHER)), `${label}: the other room is never read`);
+    assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), intact ? { type: 1, ...EXISTING } : denied, label);
+    assert.equal(run.saved() === null, intact, `${label}: the journal stays unless restored`);
+  }
+});
+
 test("restore puts back exactly the snapshot and a retry changes nothing", async (t) => {
   for (const original of [{ allow: EXISTING.allow, deny: EXISTING.deny }, null]) {
     const run = staging(t);
@@ -503,13 +586,29 @@ test("a journal that exists but cannot be read or holds no snapshot fails the re
   assert.deepEqual(run.writes, []);
 });
 
+test("the run command sends each call to the probe and passes only when every case answers as its revision should", async (t) => {
+  const run = staging(t);
+  const discord = globalThis.fetch;
+  t.mock.method(globalThis, "fetch", (input: string | URL | Request, init?: RequestInit) =>
+    String(input) === "https://probe.example/b3-probe" ? run.call(JSON.parse(String(init?.body))) : discord(input, init));
+  const dir = await mkdtemp(join(tmpdir(), "b3-run-"));
+  t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
+  t.mock.method(console, "log", () => {});
+  const code = await main("run", { PROBE_URL: "https://probe.example", PROBE_KEY: KEY, B3_REVISION: REVISION, ADMIN_TOKEN: RUNNER,
+    B3_JOURNAL: join(dir, "journal.json"), B3_FIXTURE: JSON.stringify(run.fixture) });
+  assert.equal(code, 0);
+  existing(run);
+  assert.ok(!existsSync(join(dir, "journal.json")), "the journal is cleared once the room is restored");
+});
+
 test("the probe answers only an authorized, unexpired POST and isolates the music Worker's keys", async (t) => {
-  const body = { action: "play", channel_id: ROOM, member_id: MEMBER };
+  const body = { action: "play", channel_id: ROOM, member_id: MEMBER, nonce: "0f".repeat(16) };
   const run = staging(t);
   assert.equal((await run.call(body, { key: "ef".repeat(32) })).status, 401);
   assert.equal((await run.call(body, { method: "GET" })).status, 404);
   assert.equal((await run.call(body, { path: "/interactions" })).status, 404);
   assert.equal((await run.call({ ...body, action: "join" })).status, 400);
+  assert.equal((await run.call({ ...body, nonce: undefined })).status, 400, "an answer can be tied to its call only by a nonce");
   assert.equal((await staging(t, { expires: Date.now() - 1 }).call(body)).status, 404);
   const isolated = probeEnv(run.env as never) as Record<string, unknown>;
   assert.equal(isolated.MUSIC_CONTROL_HMAC, KEY, "a per-run key, never the shared staging one");
