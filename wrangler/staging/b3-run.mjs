@@ -9,8 +9,7 @@ const VOICE = [2, 13];
 /**
  * Each case: the member who calls (`present` sits in the fixture room, `absent` is in no voice channel), the room the call
  * names, an overwrite the run adds for the present member, and the outcome each revision must give:
- * allowed (the synthetic player received the command), refused (the member was in the room and the permission reads said no),
- * absent (the voice read put the member elsewhere or nowhere, and no permission was read), busy or none (no session).
+ * allowed, refused, absent (see `outcome`), busy, or none (no session).
  */
 const actions = (name, deny, baseline, candidate) => ["play", "resume", "previous"].map((action) =>
   ({ name: `${name}: ${action}`, member: "present", room: "room", deny, action, expect: { baseline, candidate } }));
@@ -28,19 +27,39 @@ export const CASES = [
   { name: "after stop: resume", member: "present", room: "room", deny: 0n, action: "resume", expect: { baseline: "none", candidate: "none" } },
 ];
 
-const PERMISSION_READS = new Set(["channel", "guild", "member"]);
+const PERMISSION_READS = ["channel", "guild", "member"];
+const ABOUT = { channel: "room", guild: "fixture", member: "caller" };
+const BIT_NAMES = { view_channel: 1n << 10n, connect: 1n << 20n, use_application_commands: 1n << 31n };
 
-/** What a probe answer shows happened, from the reads the music code made rather than from the status alone. */
-export function outcome({ action, status, kind, received, reads }) {
-  const voice = reads.findLastIndex((read) => read.read === "voice");
-  const checked = voice >= 0 && reads.slice(voice + 1).some((read) => PERMISSION_READS.has(read.read));
+/**
+ * What a probe answer proves happened, from the evidence the probe returns rather than from the status alone.
+ * allowed: the player received the command after reading the caller in the room as the player identity.
+ * refused: no command was received, and the player identity read the caller in the room, then the room, the guild and the
+ *   caller's member object, each successfully, and those answers leave exactly the case's denied bits missing with the
+ *   run's overwrite in place. A failed, missing or mismatched read proves nothing: musicRefusal answers 403 for those too.
+ * absent: no command was received, the player identity read the caller elsewhere or in no voice channel, and read no permission.
+ * Anything else is unproven.
+ */
+export function outcome({ action, status, kind, received, reads, permissions }, deny = 0n) {
+  const at = reads.map((read) => read.read).lastIndexOf("voice");
+  const voice = reads[at];
+  const after = at < 0 ? [] : reads.slice(at + 1).filter((read) => PERMISSION_READS.includes(read.read));
+  const byPlayer = voice?.as === "player" && voice.about === "caller";
   const sent = action === "play" ? "enqueue" : action;
-  if (status === 204 && received.includes(sent)) return "allowed";
-  if (status === 403 && voice >= 0 && reads[voice].saw === "target" && checked) return "refused";
-  if (status === 403 && voice >= 0 && reads[voice].saw !== "target" && !checked) return "absent";
+  const checked = PERMISSION_READS.every((name) =>
+    after.some((read) => read.read === name && read.status === 200 && read.as === "player" && read.about === ABOUT[name]));
+  const failed = after.some((read) => read.status !== 200 || read.as !== "player" || read.about !== ABOUT[read.read]);
+  if (status === 204 && received.includes(sent) && byPlayer && voice.saw === "target"
+    && (after.length === 0 || (checked && !failed && permissions?.missing.length === 0))) return "allowed";
+  if (status === 403 && received.length === 0 && byPlayer && voice.saw === "target" && checked && !failed && permissions && deny) {
+    const expected = Object.entries(BIT_NAMES).filter(([, bit]) => deny & bit).map(([name]) => name);
+    const applied = permissions.overwrite !== null && (BigInt(permissions.overwrite.deny) & deny) === deny;
+    if (applied && permissions.missing.join() === expected.join()) return "refused";
+  }
+  if (status === 403 && received.length === 0 && byPlayer && (voice.saw === "elsewhere" || voice.saw === "none") && after.length === 0) return "absent";
   if (status === 200 && kind === "pool_busy" && received.length === 0) return "busy";
   if (status === 404 && received.length === 0) return "none";
-  return "unexplained";
+  return "unproven";
 }
 
 /** Where `member` is relative to `room`: in it, in no voice channel, elsewhere, or unknown when Discord did not say. */
@@ -61,10 +80,16 @@ const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.all
 
 /**
  * Puts the member's overwrite on the fixture room back to the snapshot the journal holds, and confirms it by reading the room.
- * Writes nothing when no journal exists (this run changed nothing) or the room already matches. Safe to run again.
+ * The room, the member and the snapshot all come from the journal. Writes nothing when no journal exists (the run never
+ * reached a change) or the room already matches. A journal that exists but cannot be read is a failure. Safe to run again.
  */
 export async function restore({ discord, journal }) {
-  const saved = await journal.read();
+  let saved;
+  try {
+    saved = await journal.read();
+  } catch {
+    return false;
+  }
   if (!saved) return true;
   try {
     const now = overwriteOf(await discord.channel(saved.room), saved.member);
@@ -107,7 +132,7 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
         const answer = await probe(action, where === "room" ? room : other, id);
         const after = await presence(discord, id, room);
         if (after !== needs) throw Error(`presence changed to ${after} during the call`);
-        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome(answer) });
+        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome(answer, deny) });
       } catch (failure) {
         receipt.error = failure instanceof Error ? failure.message : "failed";
       } finally {
@@ -129,7 +154,14 @@ const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
 /** A journal file the workflow's cleanup step reads if the run is cut off; it holds IDs, so it never reaches a log. */
 export function fileJournal(path) {
   return {
-    read: async () => JSON.parse(await readFile(path, "utf8").catch(() => "null")),
+    // Only a missing file means "nothing to restore"; anything unreadable or malformed throws.
+    read: async () => {
+      const text = await readFile(path, "utf8").catch((error) => { if (error?.code === "ENOENT") return null; throw error; });
+      if (text === null) return null;
+      const saved = JSON.parse(text);
+      if (typeof saved?.room !== "string" || typeof saved.member !== "string" || saved.original === undefined) throw Error("malformed journal");
+      return saved;
+    },
     write: (state) => writeFile(path, JSON.stringify(state), { mode: 0o600 }),
     clear: () => rm(path, { force: true }),
   };
@@ -155,15 +187,22 @@ function discordClient(token, guild) {
       const response = await api(`/channels/${room}/permissions/${member}`, { method: "DELETE" });
       if (response.status !== 204 && response.status !== 404) throw Error(`overwrite removal refused (${response.status})`);
     },
+    // In no voice channel only when Discord says Unknown Voice State (10065); any other failure is unknown and throws.
     voice: async (member) => {
       const response = await api(`/guilds/${guild}/voice-states/${member}`);
-      if (response.status === 404) return null;
-      return (await json(response)).channel_id ?? null;
+      if (response.status === 404 && (await response.json().catch(() => null))?.code === 10065) return null;
+      const state = await json(response);
+      if (state.user_id !== member) throw Error("voice state for another user");
+      return state.channel_id ?? null;
     },
   };
 }
 
-/** `run` with PROBE_URL, PROBE_KEY, B3_FIXTURE (JSON), B3_REVISION; `restore` alone. Both need ADMIN_TOKEN and B3_JOURNAL. */
+/**
+ * `run` needs PROBE_URL, PROBE_KEY, B3_REVISION and B3_FIXTURE with guild, room, other, member and absent.
+ * `restore` needs only B3_FIXTURE's guild, for the Discord client; the room, member and snapshot come from the journal.
+ * Both need ADMIN_TOKEN and B3_JOURNAL.
+ */
 async function main(mode) {
   const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = process.env;
   const fixture = JSON.parse(B3_FIXTURE ?? "null");

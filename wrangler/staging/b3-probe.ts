@@ -2,7 +2,9 @@
 // It serves the pinned music source unchanged around three isolating differences:
 // - each Durable Object sees a per-run control key, no two-bot binding and an NNTune origin answered here;
 // - the player's container is synthetic: a session runs and answers commands, but no process or audio starts;
-// - every Discord read the music code makes is recorded, without IDs, so a refusal can be told from absence.
+// - every Discord read the music code makes is recorded with the identity that made it and what Discord answered.
+// Recorded reads hold IDs only inside this Worker; the /b3-probe handler turns them into evidence about the call's
+// own member, room and guild, and computes the permissions those reads imply, before anything leaves.
 // The only route is POST /b3-probe. Nothing reaches two-bot or NNTune.
 import { GuildMusic as Guild, MusicBot as Bot } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
@@ -11,9 +13,11 @@ import type { MusicEnv } from "../src/music/guild.ts";
 export { Catalogue, ContainerProxy, MusicControl } from "../src/music/index.ts";
 
 type ProbeEnv = MusicEnv & { MUSIC_SMOKE_AUTH?: string; MUSIC_SMOKE_EXPIRES_AT?: string; MUSIC_GUILD_ID?: string };
-/** One Discord read: who made it, what it read, and for a voice state the channel it saw (an ID, mapped away before it leaves). */
-type Read = { by: "guild" | "player"; read: "voice" | "channel" | "guild" | "member" | "other"; status: number; channel?: string | null };
+type Kind = "voice" | "channel" | "guild" | "member" | "other";
+/** One Discord read as made inside this Worker: who made it, with which identity, the object it named and what came back. */
+type Read = { by: "guild" | "player"; read: Kind; as: "player" | "other"; status: number; id: string; body: Record<string, unknown> | null };
 export type Trace = { reads: Read[]; received: string[] };
+const MUSIC_BITS = { view_channel: 1n << 10n, connect: 1n << 20n, use_application_commands: 1n << 31n };
 
 const KEY = /^[a-f0-9]{64}$/;
 const SNOWFLAKE = /^[1-9][0-9]{16,19}$/;
@@ -23,12 +27,15 @@ const OFFLINE = "https://b3-offline.nntune.com";
 export const PROBE_RECORDING = "00000000-0000-4000-8000-0000000000b3";
 const utf8 = new TextEncoder();
 
-const PATCHED = Symbol.for("two-music-b3-probe");
+// The fetch this module installed, so a second probeEnv in the same isolate leaves it in place.
+let installed: typeof fetch | undefined;
 // Reads in this isolate since the last take. Probe calls run one at a time, so each object takes only its own.
 const reads: Read[] = [];
 let reader: Read["by"] = "guild";
+// The player identity's Authorization header, so a read can be attributed without the token leaving this isolate.
+let playerAuthorization: string | undefined;
 
-function readKind(path: string): Read["read"] {
+function readKind(path: string): Kind {
   if (/^\/api\/v10\/guilds\/\d+\/voice-states\/\d+$/.test(path)) return "voice";
   if (/^\/api\/v10\/channels\/\d+$/.test(path)) return "channel";
   if (/^\/api\/v10\/guilds\/\d+$/.test(path)) return "guild";
@@ -36,11 +43,25 @@ function readKind(path: string): Read["read"] {
   return "other";
 }
 
+/** The fields evidence needs from each answer; anything that does not parse is null. */
+async function fields(read: Kind, response: Response): Promise<Record<string, unknown> | null> {
+  try {
+    const body = await response.clone().json() as Record<string, unknown>;
+    if (read === "voice") return { user_id: body.user_id, channel_id: body.channel_id, code: body.code };
+    if (read === "channel") return { guild_id: body.guild_id, permission_overwrites: body.permission_overwrites };
+    if (read === "guild") return { id: body.id, owner_id: body.owner_id, roles: body.roles };
+    if (read === "member") return { roles: body.roles };
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** Answers the offline NNTune origin in-process and records each Discord read. Installed once per isolate. */
 function patchFetch() {
-  const upstream = globalThis.fetch as typeof fetch & { [PATCHED]?: true };
-  if (upstream[PATCHED]) return;
-  const patched: typeof fetch & { [PATCHED]?: true } = async (input, init) => {
+  if (installed && globalThis.fetch === installed) return;
+  const upstream = globalThis.fetch;
+  const patched: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.origin === OFFLINE) {
       return url.pathname === `/v1/tracks/${PROBE_RECORDING}`
@@ -50,20 +71,20 @@ function patchFetch() {
     const by = reader;
     const response = await upstream(input, init);
     if (url.origin === "https://discord.com" && (init?.method ?? "GET") === "GET") {
-      const read: Read = { by, read: readKind(url.pathname), status: response.status };
-      if (read.read === "voice") {
-        read.channel = response.status === 200 ? ((await response.clone().json()) as { channel_id?: string | null }).channel_id ?? null : null;
-      }
-      reads.push(read);
+      const read = readKind(url.pathname);
+      const authorization = new Headers(input instanceof Request ? input.headers : init?.headers).get("authorization");
+      reads.push({ by, read, status: response.status, as: authorization !== null && authorization === playerAuthorization ? "player" : "other",
+        id: url.pathname.split("/").at(-1) ?? "", body: await fields(read, response) });
     }
     return response;
   };
-  patched[PATCHED] = true;
+  installed = patched;
   globalThis.fetch = patched;
 }
 
 export function probeEnv<T extends ProbeEnv>(env: T): T {
   patchFetch();
+  playerAuthorization = env.MUSIC_BOT_TOKEN_1 ? `Bot ${env.MUSIC_BOT_TOKEN_1}` : undefined;
   return { ...env, MUSIC_CONTROL_HMAC: env.MUSIC_SMOKE_AUTH, TWO_BOT: undefined, LISTENBRAINZ_TOKEN: undefined,
     NNTUNE_API_BASE: OFFLINE, NNTUNE_STREAM_ORIGIN: OFFLINE, NNTUNE_API_KEY: "ntk_b3probe",
     NNTUNE_ACCESS_CLIENT_ID: undefined, NNTUNE_ACCESS_CLIENT_SECRET: undefined,
@@ -215,10 +236,64 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
     { method: "POST", body, headers: await signed(key, path, body) }));
   const trace = JSON.parse(answer.headers.get("x-b3-trace") ?? '{"reads":[],"received":[]}') as Trace;
   const kind = answer.headers.get("content-type")?.includes("json") ? ((await answer.json()) as { kind?: string }).kind ?? null : null;
-  // IDs stop here: a voice read becomes where the member was relative to this call's room.
-  const seen = (channel: string | null | undefined) => channel === channel_id ? "target" : channel ? "elsewhere" : "none";
-  return Response.json({ action, status: answer.status, kind, received: trace.received,
-    reads: trace.reads.map(({ by, read, status, channel }) => read === "voice" ? { by, read, status, saw: seen(channel) } : { by, read, status }) });
+  return Response.json({ action, status: answer.status, kind, received: trace.received, ...evidence(trace.reads, guild, channel_id, member_id) });
+}
+
+/**
+ * IDs stop here. Each read becomes what it was about relative to this call (its member, room and guild) and, for a voice
+ * read, where Discord placed the member: in the room, elsewhere, in no voice channel (Unknown Voice State, 10065) or
+ * unknown. The permissions are recomputed from the last voice read's own channel, guild and member answers, independently
+ * of the code under test, and only when all three reads succeeded and named this call's objects.
+ */
+function evidence(raw: Read[], guild: string, room: string, member: string) {
+  const reads = raw.map(({ by, read, as, status, id, body }) => {
+    const about = read === "voice" || read === "member" ? (id === member ? "caller" : "other")
+      : read === "channel" ? (id === room ? "room" : "other") : read === "guild" ? (id === guild ? "fixture" : "other") : "other";
+    if (read !== "voice") return { by, read, as, status, about };
+    const saw = status === 200 && body?.user_id === member
+      ? body.channel_id === room ? "target" : typeof body.channel_id === "string" ? "elsewhere" : "none"
+      : status === 404 && body?.code === 10065 ? "none" : "unknown";
+    return { by, read, as, status, about, saw };
+  });
+  const voice = raw.map(({ read }) => read).lastIndexOf("voice");
+  const after = voice < 0 ? [] : raw.slice(voice + 1);
+  const answer = (kind: Kind, id: string) => after.find((read) => read.read === kind && read.status === 200 && read.as === "player" && read.id === id)?.body;
+  const [channel, server, held] = [answer("channel", room), answer("guild", guild), answer("member", member)];
+  let permissions: { missing: string[]; overwrite: { allow: string; deny: string } | null } | null = null;
+  try {
+    if (channel && server && held && channel.guild_id === guild && server.id === guild) {
+      const overwrites = channel.permission_overwrites as { id: string; type: number; allow: string; deny: string }[];
+      const own = overwrites.find((overwrite) => Number(overwrite.type) === 1 && overwrite.id === member);
+      const bits = effective(guild, member, server, overwrites, held.roles as string[]);
+      permissions = { missing: Object.entries(MUSIC_BITS).filter(([, bit]) => !(bits & bit)).map(([name]) => name),
+        overwrite: own ? { allow: String(own.allow), deny: String(own.deny) } : null };
+    }
+  } catch {
+    permissions = null;
+  }
+  return { reads, permissions };
+}
+
+/** Discord's permission rule for a member in a channel: owner, roles, Administrator, then @everyone, role and member overwrites. */
+function effective(guild: string, member: string, server: Record<string, unknown>,
+  overwrites: { id: string; type: number; allow: string; deny: string }[], roles: string[]): bigint {
+  const all = (1n << 64n) - 1n;
+  if (server.owner_id === member) return all;
+  const held = new Set([guild, ...roles]);
+  let bits = 0n;
+  for (const role of server.roles as { id: string; permissions: string }[]) if (held.has(role.id)) bits |= BigInt(role.permissions);
+  if (bits & (1n << 3n)) return all;
+  for (const pick of [(o: { id: string; type: number }) => Number(o.type) === 0 && o.id === guild,
+    (o: { id: string; type: number }) => Number(o.type) === 0 && o.id !== guild && held.has(o.id),
+    (o: { id: string; type: number }) => Number(o.type) === 1 && o.id === member]) {
+    let allow = 0n, deny = 0n;
+    for (const overwrite of overwrites.filter(pick)) {
+      allow |= BigInt(overwrite.allow);
+      deny |= BigInt(overwrite.deny);
+    }
+    bits = (bits & ~deny) | allow;
+  }
+  return bits;
 }
 
 export default {

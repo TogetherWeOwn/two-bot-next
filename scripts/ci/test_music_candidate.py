@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 
 import music_candidate
-from music_candidate import Refused, verify
+from music_candidate import Refused, refusal_text, verify
 
 PINNED = json.loads((Path(music_candidate.__file__).resolve().parents[2] / "wrangler/staging/b3-candidates.json").read_text())
 BASELINE = PINNED["baseline"]["commit"]
@@ -30,6 +30,15 @@ class MusicCandidate(unittest.TestCase):
         for case, (name, manifest) in cases.items():
             with self.subTest(case), self.assertRaises(Refused):
                 verify(name, manifest)
+
+    def test_only_the_candidate_shows_a_member_why_music_was_refused(self):
+        self.assertEqual(refusal_text(PINNED["candidate"]["commit"]), {
+            "slash_command_403": "You need to be in the voice channel and have permission to use music there.",
+            "card_button_refused": "You don't have permission to use music in <#{room}>.",
+            "evidence": "pinned source, not a Discord client",
+        })
+        baseline = refusal_text(BASELINE)
+        self.assertEqual([baseline["slash_command_403"], baseline["card_button_refused"]], [None, None])
 
     def test_the_player_is_identical_and_the_command_handler_differs(self):
         trees = {name: entry["trees"] for name, entry in PINNED.items()}

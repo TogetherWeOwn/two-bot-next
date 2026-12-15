@@ -136,7 +136,10 @@ jobs:
             '{guild: $guild, room: $room, other: $other, member: $member, absent: $absent}') \
             PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
             node staging/b3-run.mjs run > "$scratch/receipts" && verdict=0 || verdict=$?
-          { echo '```json'; cat "$scratch/receipts"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+          { echo '```json'; cat "$scratch/receipts"; echo '```'
+            echo "Direct calls prove the Worker's answers. What a member is shown for a 403 at this revision, from its source"
+            echo "(a member running the command in a Discord client is the only client proof):"
+            echo '```json'; python3 ../scripts/ci/music_candidate.py text "$REVISION"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$verdict"
       - name: Restore the fixture room, re-upload main disarmed and verify the served pool
         if: always() && steps.armed.outputs.uploaded == 'true'
@@ -147,8 +150,9 @@ jobs:
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
         run: |
           set -euo pipefail
-          # The runner restores after every case. A run cut off mid-case leaves its journal, and only then
-          # does this put the member's overwrite back to the snapshot it took; with no journal it writes nothing.
+          # The runner keeps a journal (room, member, snapshot) from before its first change until its final restore
+          # succeeds. If one remains, a cut-off run or a failed restore, this puts the room back to that snapshot.
+          # No journal writes nothing; a journal that cannot be read fails this step.
           restore=0
           B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" '{guild: $guild}') B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
             node staging/b3-run.mjs restore || { echo "::error::the fixture room was not restored"; restore=1; }

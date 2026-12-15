@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { timingSafeEqual } from "node:crypto";
 import { existsSync } from "node:fs";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
 import probeWorker, { GuildMusic, MusicBot, probeEnv } from "../staging/b3-probe.ts";
-import { CASES, restore, runCases } from "../staging/b3-run.mjs";
+import { CASES, fileJournal, outcome, restore, runCases } from "../staging/b3-run.mjs";
 
 const GUILD = "100000000000000001", ROOM = "200000000000000001", OTHER = "200000000000000002";
 const MEMBER = "500000000000000001", ABSENT = "500000000000000002";
@@ -48,6 +51,8 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
   const voice: Record<string, string | null> = { [MEMBER]: ROOM };
   const origins = new Set<string>();
   const writes: string[] = [];
+  // A test may answer a music read itself, to fail, empty or alter what Discord said. The runner's own reads carry no token.
+  const faults: { read?: (path: string, denied: boolean) => Response | undefined } = {};
   t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = new URL(input instanceof Request ? input.url : input);
     origins.add(url.origin);
@@ -63,6 +68,9 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
       return new Response(null, { status: overwrites.delete(`${overwrite[1]}:${overwrite[2]}`) ? 204 : 404 });
     }
     const id = path.split("/").at(-1)!;
+    const music = new Headers(init.headers).has("authorization");
+    const injected = music ? faults.read?.(path, overwrites.get(`${ROOM}:${MEMBER}`)?.deny !== EXISTING.deny) : undefined;
+    if (injected) return injected;
     if (path === `/guilds/${GUILD}/voice-states/${id}`) {
       return voice[id] ? Response.json({ user_id: id, channel_id: voice[id] }) : Response.json({ code: 10065 }, { status: 404 });
     }
@@ -106,7 +114,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
     return response.json();
   };
   const fixture = { guild: GUILD, room: ROOM, other: OTHER, member: MEMBER, absent: ABSENT };
-  return { env, call, probe, discord, journal, overwrites, voice, origins, writes, fixture, saved: () => saved };
+  return { env, call, probe, discord, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
 }
 
 const existing = (run: ReturnType<typeof staging>) => assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), EXISTING);
@@ -136,7 +144,9 @@ test("a refusal shows the member in the room and the permission reads; absence s
     answers.push(answer);
     return answer;
   } });
-  const denied = answers[3] as { status: number; reads: { by: string; read: string; saw?: string }[] };
+  const denied = answers[3] as { status: number; reads: { by: string; read: string; as: string; saw?: string }[] };
+  assert.ok(answers.every((answer) => (answer as typeof denied).reads.every(({ as }) => as === "player")),
+    "every Discord read the music code made used the player identity's token");
   const player = denied.reads.filter(({ by }) => by === "player").map(({ read, saw }) => saw ?? read);
   if (REVISION === "candidate") {
     assert.deepEqual([denied.status, player], [403, ["target", "channel", "guild", "member"]],
@@ -238,6 +248,100 @@ test("cleanup writes nothing when this run changed nothing", async (t) => {
   none.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: "0", deny: String(1n << 20n) });
   assert.equal(await restore(none), true);
   assert.deepEqual([none.writes, none.overwrites.size], [["delete"], 0], "an overwrite only this run added is removed");
+});
+
+const APP = 1n << 31n;
+/** A candidate refusal as the probe reports it when every read succeeded: the shape each fault below breaks. */
+const refusal = () => ({ action: "play", status: 403, kind: null, received: [] as string[], reads: [
+  { by: "player", read: "voice", as: "player", status: 200, about: "caller", saw: "target" },
+  { by: "player", read: "channel", as: "player", status: 200, about: "room" },
+  { by: "player", read: "guild", as: "player", status: 200, about: "fixture" },
+  { by: "player", read: "member", as: "player", status: 200, about: "caller" },
+], permissions: { missing: ["use_application_commands"], overwrite: { allow: "2048", deny: String(APP) } } as
+  { missing: string[]; overwrite: { allow: string; deny: string } | null } | null });
+
+test("a refusal counts only with every read successful, by the player identity, about this call, showing the intended denial", () => {
+  assert.equal(outcome(refusal(), APP), "refused");
+  const broken: [string, (answer: ReturnType<typeof refusal>) => void][] = [
+    ["member lookup 404 (musicRefusal answers 403 for missing data too)", (a) => { a.reads[3]!.status = 404; a.permissions = null; }],
+    ["channel read failed", (a) => { a.reads[1]!.status = 503; a.permissions = null; }],
+    ["guild read missing", (a) => { a.reads.splice(2, 1); }],
+    ["a read by another identity", (a) => { a.reads[2]!.as = "other"; }],
+    ["the voice read by another identity", (a) => { a.reads[0]!.as = "other"; }],
+    ["the voice read failed", (a) => { a.reads[0]!.status = 500; a.reads[0]!.saw = "unknown"; }],
+    ["another member's lookup", (a) => { a.reads[3]!.about = "other"; }],
+    ["another room's read", (a) => { a.reads[1]!.about = "other"; }],
+    ["no permissions recomputed", (a) => { a.permissions = null; }],
+    ["a different bit missing", (a) => { a.permissions!.missing = ["connect"]; }],
+    ["an extra bit missing", (a) => { a.permissions!.missing = ["connect", "use_application_commands"]; }],
+    ["the overwrite not in effect", (a) => { a.permissions!.overwrite = null; }],
+    ["the overwrite denies another bit", (a) => { a.permissions!.overwrite = { allow: "0", deny: String(1n << 20n) }; }],
+    ["the player received the command", (a) => { a.received = ["enqueue"]; }],
+    ["no voice read at all", (a) => { a.reads.shift(); }],
+  ];
+  for (const [label, damage] of broken) {
+    const answer = refusal();
+    damage(answer);
+    assert.equal(outcome(answer, APP), "unproven", label);
+  }
+  assert.equal(outcome(refusal(), 1n << 20n), "unproven", "a refusal for a bit the case did not deny");
+});
+
+test("absence needs Discord to place the member elsewhere or in no voice channel; an unknown voice state proves nothing", () => {
+  const away = (saw: string, status = 200) => ({ action: "resume", status: 403, kind: null, received: [], permissions: null,
+    reads: [{ by: "player", read: "voice", as: "player", status, about: "caller", saw }] });
+  assert.equal(outcome(away("elsewhere")), "absent");
+  assert.equal(outcome(away("none", 404)), "absent");
+  assert.equal(outcome(away("unknown", 404)), "unproven", "a 404 that is not Unknown Voice State");
+  assert.equal(outcome(away("unknown", 500)), "unproven");
+  assert.equal(outcome({ ...away("none", 404), received: ["resume"] }), "unproven");
+});
+
+test("on the candidate, Discord answers that fail, mismatch or come from elsewhere fail the run", { skip: SERVED !== "candidate" && "needs #3423's source" }, async (t) => {
+  const faults: [string, (path: string, denied: boolean) => Response | undefined][] = [
+    ["member lookup 404 while a denial is set", (path, denied) => denied && path.startsWith(`/guilds/${GUILD}/members/`) ? new Response(null, { status: 404 }) : undefined],
+    ["channel read 500 while a denial is set", (path, denied) => denied && path === `/channels/${ROOM}` ? new Response(null, { status: 500 }) : undefined],
+    ["guild read fails while a denial is set", (path, denied) => denied && path === `/guilds/${GUILD}` ? new Response("{", { status: 200 }) : undefined],
+    ["the room answers with another guild's overwrites", (path, denied) => denied && path === `/channels/${ROOM}`
+      ? Response.json({ guild_id: "100000000000000009", permission_overwrites: [{ id: MEMBER, type: 1, allow: "0", deny: String(1n << 10n) }] }) : undefined],
+    ["the room shows a different denial than the case set", (path, denied) => denied && path === `/channels/${ROOM}`
+      ? Response.json({ guild_id: GUILD, permission_overwrites: [{ id: MEMBER, type: 1, allow: "0", deny: String(1n << 20n) }] }) : undefined],
+    ["the player's voice read fails", (path, denied) => denied && path.includes("/voice-states/") ? new Response(null, { status: 503 }) : undefined],
+  ];
+  for (const [label, fault] of faults) {
+    const run = staging(t);
+    run.faults.read = fault;
+    const receipts = await runCases({ ...run, revision: "candidate" });
+    const first = receipts.find((receipt) => receipt.ok === false);
+    assert.equal(first?.case, "present, Use Application Commands denied: play", label);
+    assert.notEqual(first?.outcome, "refused", label);
+    existing(run);
+  }
+});
+
+test("a voice 404 that is not Unknown Voice State leaves the member's whereabouts unknown, not absent", async (t) => {
+  const run = staging(t);
+  run.faults.read = (path) => path === `/guilds/${GUILD}/voice-states/${ABSENT}` ? new Response(null, { status: 404 }) : undefined;
+  const receipts = await runCases({ ...run, revision: REVISION });
+  const first = receipts.find((receipt) => receipt.ok === false);
+  assert.deepEqual([first?.case, first?.outcome], ["in no voice channel: play", "unproven"]);
+  existing(run);
+});
+
+test("a journal that exists but cannot be read fails the restore without writing", async (t) => {
+  const run = staging(t);
+  const unreadable = { ...run.journal, read: async () => { throw Error("EACCES"); } };
+  assert.equal(await restore({ ...run, journal: unreadable }), false);
+  assert.deepEqual(run.writes, []);
+  const dir = await mkdtemp(join(tmpdir(), "b3-journal-"));
+  t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
+  assert.equal(await fileJournal(join(dir, "missing.json")).read(), null, "no file: nothing to restore");
+  for (const [name, text] of [["torn.json", "{\"room\":"], ["empty.json", "{}"]]) {
+    await writeFile(join(dir, name), text);
+    await assert.rejects(fileJournal(join(dir, name)).read(), name);
+    assert.equal(await restore({ ...run, journal: fileJournal(join(dir, name)) }), false, name);
+  }
+  assert.deepEqual(run.writes, []);
 });
 
 test("the probe answers only an authorized, unexpired POST and isolates the music Worker's keys", async (t) => {
