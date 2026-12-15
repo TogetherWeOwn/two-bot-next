@@ -32,7 +32,8 @@ printed. Two checks, both required:
   an ordinary member is blocked, a closure only where they are not and a role overwrite denies) and
   matches exactly one of the supplied room IDs. Input that leaves a row unmatched fails.
 
-Room IDs follow audit's rule on both sides. Errors give counts, never an ID, digest or input value. The audit applies one role at a time and leaves out
+Room IDs follow audit's rule on both sides. Errors are fixed sentences: no ID, digest, count or other
+input value. The audit applies one role at a time and leaves out
 member overwrites: a member holding several roles, or with their own overwrite, is not modelled.
 """
 import hashlib
@@ -54,6 +55,10 @@ READ_LIMIT = 4 * 1024 * 1024
 KEY = re.compile(r"[0-9a-f]{64}")
 ID = re.compile(r"[1-9][0-9]{0,19}")
 PERMISSIONS = re.compile(r"[0-9]+")
+# Discord's limits for one server: 500 channels and 250 roles, @everyone included. Audit refuses an answer beyond them, so
+# reconcile can refuse a summary that counts more.
+MAX_CHANNELS = 500
+MAX_ROLES = 250
 
 
 def effective(guild_id, base, held, overwrites):
@@ -112,7 +117,7 @@ def role_tags(role):
 
 def parse_roles(guild_id, roles):
     """@everyone's permissions, {role ID: permissions} for roles a member can hold, and the bot role IDs."""
-    need(isinstance(roles, list) and roles, "the role list is empty or malformed")
+    need(isinstance(roles, list) and roles and len(roles) <= MAX_ROLES, "the role list is empty, malformed or beyond Discord's limit")
     everyone, member, bots, seen = None, {}, set(), set()
     for role in roles:
         need(isinstance(role, dict) and is_id(role.get("id")), "a role has no ID")
@@ -164,7 +169,7 @@ def classify(guild_id, everyone, member_roles, overwrites):
 def audit(guild_id, roles, channels, key=None):
     need(is_id(guild_id), "the server ID is malformed")
     everyone, member_roles, bot_roles = parse_roles(guild_id, roles)
-    need(isinstance(channels, list), "the channel list is malformed")
+    need(isinstance(channels, list) and len(channels) <= MAX_CHANNELS, "the channel list is malformed or beyond Discord's limit")
     for channel in channels:
         need(isinstance(channel, dict) and is_id(channel.get("id")) and type(channel.get("type")) is int, "a channel is malformed")
     need(len({channel["id"] for channel in channels}) == len(channels), "a channel ID repeats")
@@ -236,7 +241,8 @@ def is_evidence(row):
 def summary_counts(summary):
     """A keyed run's summary as counts audit could have printed, without its seal. Errors never repeat a value from it.
 
-    Every count is a non-negative int (not a bool). There is at least one voice room, and no room count exceeds them.
+    Every count is a non-negative int (not a bool). Rooms and roles, @everyone included, fit Discord's server limits. There
+    is at least one voice room, and no room count exceeds them.
     Raw role denies and role openings and closures need a member role, because audit counts only member roles' overwrites.
     """
     need(isinstance(summary, dict) and set(summary) == {"mapping_seal", *SUMMARY}, "the summary is not a keyed run's summary")
@@ -247,6 +253,8 @@ def summary_counts(summary):
                  if name in PER_BIT else count(value) for name, value in per_room.items()),
          "the summary holds a count that is not a non-negative whole number")
     rooms = summary["voice_rooms"]
+    need(rooms <= MAX_CHANNELS and 1 + summary["member_roles"] + summary["bot_roles_left_out"] <= MAX_ROLES,
+         "the summary counts more rooms or roles than a Discord server can hold")
     need(rooms >= 1 and all(max(value.values()) <= rooms if name in PER_BIT else value <= rooms for name, value in per_room.items()),
          "the summary counts no voice rooms, or more exception rooms than voice rooms")
     by_role = [summary["effective_rooms_a_role_opens"], summary["effective_rooms_closed_to_a_role"],
@@ -266,12 +274,12 @@ def complete(key, rows, summary):
     counts = summary_counts(summary)
     need(isinstance(summary["mapping_seal"], str)
          and hmac.compare_digest(summary["mapping_seal"], seal(key, counts, rows)), "the summary and mapping are not from the same run")
-    need(counts["mapping_rows"] == len(rows), f"the mapping holds {len(rows)} rows; the run's summary says {counts['mapping_rows']}")
+    need(counts["mapping_rows"] == len(rows), "the mapping's row count differs from the run's summary")
     differ = sum(1 for name, value in tally(rows).items() if counts[name] != value)
-    need(not differ, f"the mapping disagrees with the run's summary on {differ} counts")
+    need(not differ, "the mapping's rows disagree with the run's summary counts")
     roles = counts["member_roles"]
     beyond = sum(1 for row in rows if max(row["roles_that_open"], row["roles_that_close"]) > roles)
-    need(not beyond, f"{beyond} mapping rows count more roles than the server's {roles} member roles")
+    need(not beyond, "a mapping row counts more roles than the server's member roles")
 
 
 def reconcile(key, rows, lines):
@@ -282,15 +290,15 @@ def reconcile(key, rows, lines):
     need(isinstance(key, str) and KEY.fullmatch(key), "the key is not 64 hex characters")
     need(isinstance(rows, list), "the mapping is malformed")
     missing = sum(1 for row in rows if not is_evidence(row))
-    need(not missing, f"{missing} mapping rows do not show why their room is listed")
+    need(not missing, "a mapping row does not show why its room is listed")
     by_digest = {row["room"]: row for row in rows}
-    need(len(by_digest) == len(rows), f"{len(rows) - len(by_digest)} mapping rows repeat")
+    need(len(by_digest) == len(rows), "a mapping row repeats")
     ids = [line.strip() for line in lines if line.strip()]
     malformed = sum(1 for room_id in ids if not is_id(room_id))
-    need(not malformed, f"{malformed} input lines are not room IDs")
-    need(len(set(ids)) == len(ids), f"{len(ids) - len(set(ids))} room IDs repeat")
+    need(not malformed, "an input line is not a room ID")
+    need(len(set(ids)) == len(ids), "a room ID repeats in the input")
     named = [{**by_digest[found], "room": room_id} for room_id in ids if (found := digest(key, room_id)) in by_digest]
-    need(len(named) == len(rows), f"{len(rows) - len(named)} of {len(rows)} mapping rows match no room ID")
+    need(len(named) == len(rows), "a mapping row matches no supplied room ID")
     return named
 
 
