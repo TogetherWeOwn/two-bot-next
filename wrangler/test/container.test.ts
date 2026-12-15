@@ -246,7 +246,7 @@ test("authenticated bounded staging ownership GET attests the forwarded target w
   assert.equal(response.headers.get("cache-control"), "no-store");
   const state = await response.json();
   assert.deepEqual(state, {
-    deploymentId: ID, owner: ACTIVE_OWNER, running: false, runtimeDatabaseFingerprint: fingerprint,
+    deploymentId: ID, owner: ACTIVE_OWNER, running: false, onboardingMode: "legacy", runtimeDatabaseFingerprint: fingerprint,
     runtimeDatabaseStartupGuard: true,
   });
   assert.equal(stage.bot.envVars.DATABASE_URL, databaseUrl);
@@ -270,7 +270,7 @@ test("ordinary and non-staging ownership control omit runtime DB evidence", asyn
     [prod.bot, normalPath + `?runtime_db_fingerprint=${fingerprint}`]] as const) {
     const response = await bot.fetch(probeRequest(url, { headers: { authorization: `Bearer ${CONTROL_TOKEN}` } }));
     assert.equal(response.status, 200);
-    assert.deepEqual(await response.json(), { deploymentId: ID, owner: ACTIVE_OWNER, running: false });
+    assert.deepEqual(await response.json(), { deploymentId: ID, owner: ACTIVE_OWNER, running: false, onboardingMode: "legacy" });
   }
 });
 
@@ -2966,6 +2966,28 @@ function controlRequest(body?: object, token = CONTROL_TOKEN): Request {
   });
 }
 
+test("ownership status reports the onboarding mode the running Container was started with", async (t) => {
+  const cases: [string | undefined, string][] = [
+    [undefined, "legacy"], ["", "legacy"], ["legacy", "legacy"], ["session", "session"], ["anchor", "anchor"],
+    ["synthetic-private-mode", "invalid"], [" session", "invalid"], ["Session", "invalid"],
+  ];
+  for (const [value, expected] of cases) {
+    const env = value === undefined ? WORKER_ENV : { ...WORKER_ENV, TWO_ONBOARDING_MODE: value };
+    const h = await harness(t, env);
+    const before = await (await h.bot.fetch(controlRequest())).json();
+    assert.equal(before.onboardingMode, expected);
+    assert.equal(before.running, false);
+    await h.bot.fetch(probeRequest("https://worker.invalid/health"));
+    assert.equal(h.starts.length, 1);
+    assert.equal(h.starts[0].env?.TWO_ONBOARDING_MODE, value);
+    const body = await (await h.bot.fetch(controlRequest())).text();
+    assert.equal(JSON.parse(body).running, true);
+    assert.equal(JSON.parse(body).onboardingMode, expected);
+    assert.equal(body.includes("synthetic-private-mode"), false);
+    assert.equal(body.includes(WORKER_ENV.DATABASE_URL), false);
+  }
+});
+
 test("exact takeover refuses a routed version mismatch before changing ownership", async (t) => {
   const h = await harness(t);
   const status = await h.bot.fetch(controlRequest());
@@ -3132,7 +3154,7 @@ test("PRE predecessor preserves readiness build fields through ordinary ownershi
   assert.equal(capability.status, 200);
   assert.equal(capability.headers.get("x-two-bot-exact-takeover"), "1");
   assert.deepEqual(await capability.json(), {
-    deploymentId: manifest.workerVersion, owner: ACTIVE_OWNER, running: false,
+    deploymentId: manifest.workerVersion, owner: ACTIVE_OWNER, running: false, onboardingMode: "legacy",
   });
   const parked = await readyz();
   assert.equal(parked.status, 503);

@@ -43,6 +43,17 @@ def onboarding_mode(bindings):
     return {"effective": mode, "basis": "plain_text"} if mode else {"effective": "unknown", "basis": "invalid"}
 
 
+def running_mode(state, active, binding):
+    if not active:
+        return {"effective": "unknown", "basis": "not_running"}
+    mode = state.get("onboardingMode")
+    if mode not in ("legacy", "session", "anchor"):
+        return {"effective": "unknown", "basis": "runtime_invalid" if mode == "invalid" else "runtime_unavailable"}
+    if binding["effective"] not in ("unknown", mode):
+        return {"effective": "unknown", "basis": "binding_conflict"}
+    return {"effective": mode, "basis": "runtime"}
+
+
 def matches(pattern, value):
     return isinstance(value, str) and pattern.fullmatch(value) is not None
 
@@ -135,13 +146,14 @@ def ownership_get(token):
                       "OWNERSHIP_CONTROL_TOKEN": token})
 
 
-def ownership_projection(state, version):
+def ownership_projection(state, version, binding):
     running = state.get("running")
     require(state.get("deploymentId") == version and type(running) is bool, "ownership_deployment_mismatch")
     owner = state["owner"]
     if owner is None:
         require(not running, "ownership_running_without_owner")
-        return {"phase": "uninitialized", "epoch": None, "owner_actor": None, "running": running}
+        return {"phase": "uninitialized", "epoch": None, "owner_actor": None, "running": running,
+                "onboarding_mode": running_mode(state, False, binding)}
     owner = mapping(owner)
     phase = owner.get("phase")
     epoch = number(owner.get("epoch"))
@@ -156,7 +168,7 @@ def ownership_projection(state, version):
             "production_release_fence_target_invalid")
     return {"phase": phase, "epoch": epoch,
             "owner_actor": actor if matches(RELEASE_FENCE_ACTOR, actor) or matches(CI_ACTOR, actor) else "redacted",
-            "running": running}
+            "running": running, "onboarding_mode": running_mode(state, phase == "active" and running, binding)}
 
 
 def read_status(env, *, client_factory=provider.Client, read=ownership_get, allow_rollout=False):
@@ -166,7 +178,7 @@ def read_status(env, *, client_factory=provider.Client, read=ownership_get, allo
     account = env.get("CLOUDFLARE_ACCOUNT_ID")
     client = client_factory(account, env.get("CLOUDFLARE_API_TOKEN"), deadline=monotonic() + 95)
     before = provider_sample(client, account, allow_rollout=allow_rollout)
-    state = ownership_projection(read(token), before["worker"]["version_id"])
+    state = ownership_projection(read(token), before["worker"]["version_id"], before["worker"]["onboarding_mode"])
     observed = datetime.now(timezone.utc).isoformat()
     after = provider_sample(client, account, allow_rollout=allow_rollout)
     require(after == before, "provider_state_drift")
