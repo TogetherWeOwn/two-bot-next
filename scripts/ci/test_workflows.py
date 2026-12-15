@@ -214,6 +214,40 @@ class ProductionStatusTests(unittest.TestCase):
                 with self.assertRaisesRegex(status.GateError, "latest_rollout_unbound"):
                     status.provider_sample(client, account)
 
+    def test_onboarding_mode_reports_the_mode_the_bot_parses_and_never_the_value(self):
+        def var(text, kind="plain_text"):
+            return {"name": "TWO_ONBOARDING_MODE", "type": kind, "text": text}
+
+        secret = "private-marker-mode"
+        cases = (
+            ([], "legacy", "unset"),
+            ([var("")], "legacy", "plain_text"),
+            ([var("legacy")], "legacy", "plain_text"),
+            ([var("session")], "session", "plain_text"),
+            ([var("anchor")], "anchor", "plain_text"),
+            ([var(secret)], "unknown", "invalid"),
+            ([var(" session")], "unknown", "invalid"),
+            ([var("Session")], "unknown", "invalid"),
+            ([{"name": "TWO_ONBOARDING_MODE", "type": "secret_text"}], "unknown", "unreadable"),
+            ([var(secret, "json")], "unknown", "unreadable"),
+            ([{"name": "TWO_ONBOARDING_MODE", "type": "plain_text"}], "unknown", "unreadable"),
+            ([var("session"), var("anchor")], "unknown", "ambiguous"),
+            ([{"type": "plain_text", "text": "session"}], "unknown", "unidentified"),
+            *(([var("session") | {"name": name}], "unknown", "unidentified") for name in ("", 42, ["x"], None)),
+            ([var("session"), {"type": "plain_text", "text": secret}], "unknown", "unidentified"),
+            ([{"name": "UNRELATED", "type": "plain_text", "text": "x"}], "legacy", "unset"),
+            ([{"name": "UNRELATED", "type": "secret_text"}, var("anchor")], "anchor", "plain_text"),
+        )
+        for extra, effective, basis in cases:
+            provider = deepcopy(self.fixture["provider"])
+            version = next(value for key, value in provider.items() if "/versions/" in key)
+            version["resources"]["bindings"].extend(extra)
+            with self.subTest(extra=extra):
+                report = self.status.provider_sample(Mock(api=provider.__getitem__), "c" * 32)
+                self.assertEqual(report["worker"]["onboarding_mode"], {"effective": effective, "basis": basis})
+                self.assertNotIn(secret, json.dumps(report))
+                self.assertNotIn("private-marker-that-must-not-print", json.dumps(report))
+
     def test_wrong_dispatch_and_environment_refuse(self):
         status, fixture = self.status, self.fixture
         for case in fixture["dispatch_cases"]:
@@ -250,8 +284,15 @@ class ProductionStatusTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in client.api.call_args_list], list(before) * 2)
         read.assert_called_once()
         self.assertEqual(report["ownership"], {"phase": "active", "epoch": 49, "running": True, "owner_actor": "redacted"})
+        self.assertEqual(report["worker"]["onboarding_mode"], {"effective": "legacy", "basis": "unset"})
         for private in ("private-marker", account):
             self.assertNotIn(private, json.dumps(report))
+        version = next(key for key in after if "/versions/" in key)
+        after[version]["resources"]["bindings"].append(
+            {"name": "TWO_ONBOARDING_MODE", "type": "plain_text", "text": "session"})
+        with self.assertRaisesRegex(status.GateError, "provider_state_drift"):
+            observe()
+        after[version]["resources"]["bindings"].pop()
         with self.assertRaisesRegex(status.GateError, "worker_origin_mismatch"):
             status.read_status(env | {"PRODUCTION_WORKER_URL": "https://wrong.example"}, client_factory=self.fail)
         state["deploymentId"] = "wrong-worker"
