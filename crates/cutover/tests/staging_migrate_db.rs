@@ -2497,8 +2497,12 @@ async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResul
             (run.deletions_completed, run.deletions_deferred, run.pending_truncated),
             (25, 0, true)
         );
+        // Retention needs every table it erases, so it ran on the full schema.
+        // Step back to the schema before the choice table, if this source has one.
         sqlx::raw_sql(
-            "INSERT INTO retention_guild_purge_queue VALUES
+            "DROP TABLE IF EXISTS member_level_role_choices;
+             DELETE FROM _sqlx_migrations WHERE description LIKE 'member level role choices%';
+             INSERT INTO retention_guild_purge_queue VALUES
                  ('777001', clock_timestamp() - interval '299.5 minutes'), ('777002', DEFAULT)",
         )
         .execute(&mut admin)
