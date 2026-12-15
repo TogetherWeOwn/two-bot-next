@@ -187,9 +187,11 @@ boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboar
 Level reward roles go only to members who chose them. `member_level_role_choices` keeps one row per
 member who chose: `opted_in` true grants the rungs their level has earned, false means they withdrew.
 With no row a member gets no new level role and keeps any role they already hold. Member erasure
-deletes the row. A release older than migration 0509 grants level roles on every level-up, so a
-release that lets members choose must ship after one that enforces the choice: an automatic rollback
-then restores an image that still honors every saved choice.
+deletes the row. Backups never include it, so a restore cannot bring back a withdrawn or erased
+choice. A release older than migration 0509 grants level roles on every level-up, so a release that
+lets members choose must ship after one that enforces the choice: an automatic rollback then restores
+an image that still honors every saved choice. Once any member has chosen, roll back only to a build
+that enforces the choice. Migrations 0509 and 0510 stay installed; an older build ignores the table.
 `/privacy level-roles-opt-in` saves `opted_in` true and grants the earned rungs;
 `/privacy level-roles-opt-out` saves false and removes the ladder roles the member holds. `/privacy status`
 shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up and

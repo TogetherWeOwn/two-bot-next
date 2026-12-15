@@ -769,6 +769,3 @@ VALUES ('100000000000000001', sha256('100000000000000001:100000000000000002'::by
 
 INSERT INTO guild_event_tools (guild_id, templates, lead_minutes)
 VALUES ('100000000000000001', '{"1":{"title":"Guild games"}}', 45);
-
-INSERT INTO member_level_role_choices (guild_id, member_id, opted_in, chosen_at)
-VALUES ('100000000000000001', '100000000000000002', false, '2026-12-15T00:00:00Z');
