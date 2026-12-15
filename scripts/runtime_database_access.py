@@ -23,7 +23,10 @@ from script_intake import decode_json, read_with_overflow
 MAX_BYTES = 64 * 1024
 SHA = re.compile(r"[0-9a-f]{40}")
 TARGET = re.compile(r"[0-9a-f]{16}")
-LOGS = "read msg=runtime_database_access in the container logs"
+# Every message is one of these fixed sentences: output never carries input or
+# a value read from the body, on success or failure.
+UNAVAILABLE = "runtime database access could not be checked; read msg=runtime_database_access in the container logs"
+FAILED = "runtime database access: fail; read msg=runtime_database_access in the container logs"
 
 
 def target_of(database):
@@ -45,7 +48,7 @@ def judge(raw, expected_sha, expected_database):
         return 1, "readiness has no database access report: the serving build predates the check"
     verdict = access.get("verdict")
     if verdict == "unavailable":
-        return 1, f"runtime database access could not be checked; {LOGS}"
+        return 1, UNAVAILABLE
     target = access.get("target")
     if verdict not in ("pass", "fail") or not isinstance(target, str) or not TARGET.fullmatch(target):
         return 1, "readiness has a malformed database access report"
@@ -56,7 +59,7 @@ def judge(raw, expected_sha, expected_database):
     findings = access.get("findings")
     if type(findings) is not int or findings < 1:
         return 1, "readiness has a malformed database access report"
-    return 1, f"runtime database access: fail with {findings} finding(s); {LOGS}"
+    return 1, FAILED
 
 
 def main(argv=None, stdin=None):

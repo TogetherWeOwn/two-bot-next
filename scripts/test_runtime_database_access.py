@@ -36,8 +36,7 @@ class RuntimeDatabaseAccessTest(unittest.TestCase):
         raw = body(database_access={"verdict": "fail", "target": access.target_of(DATABASE), "findings": 3})
         code, message = run(raw)
         self.assertEqual(code, 1)
-        self.assertIn("fail with 3 finding(s)", message)
-        self.assertIn("msg=runtime_database_access", message)
+        self.assertEqual(message, access.FAILED + "\n")
 
     def test_unavailable_and_missing_reports_never_pass(self):
         for raw in (body(database_access={"verdict": "unavailable"}), body(), b"[]", b"not json",
@@ -52,11 +51,22 @@ class RuntimeDatabaseAccessTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("another build", message)
 
-    def test_messages_never_echo_input(self):
+    def test_messages_are_fixed_and_never_echo_input(self):
         secret = "postgres://user:pw@host/two_bot"
         raw = body(build_revision=secret, database_access={"verdict": secret, "target": secret, "findings": secret})
         for case in (raw, body(database_access={"verdict": secret}), secret.encode()):
             self.assertNotIn("pw@", run(case)[1])
+        target = access.target_of(DATABASE)
+        # Each pair differs only in data from the body: the output must not.
+        pairs = (
+            ({"verdict": "fail", "target": target, "findings": 3}, {"verdict": "fail", "target": target, "findings": 70}),
+            ({"verdict": "pass", "target": "1" * 16}, {"verdict": "pass", "target": "2" * 16}),
+            ({"verdict": "x"}, {"verdict": "y"}),
+            ({"verdict": "unavailable", "findings": 1}, {"verdict": "unavailable", "findings": 9}),
+        )
+        for left, right in pairs:
+            self.assertEqual(run(body(database_access=left)), run(body(database_access=right)))
+        self.assertEqual(run(body(build_revision="b" * 40)), run(body(build_revision="c" * 40)))
 
     def test_bad_pins_are_usage_errors(self):
         for sha, database in (("abc", DATABASE), (SHA, "postgres://h/db"), (SHA, " ")):
