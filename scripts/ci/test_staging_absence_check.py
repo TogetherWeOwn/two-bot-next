@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import io
 import json
+import os
 from pathlib import Path
 import tempfile
 import threading
@@ -35,6 +36,16 @@ def report(**changes):
                 "runtime_group_now": True, "runtime_group_since": None, "migration_started_at": None}, **changes}
 
 
+def received(pipe):
+    """What a child wrote, or an empty text when it never ran."""
+    try:
+        return os.read(pipe, 65536).decode()
+    except BlockingIOError:
+        return ""
+    finally:
+        os.close(pipe)
+
+
 def check(env=ENV, body=None, code=0, main=SHA, login="t", servers=(HOME,), status=200):
     """The public output and exit of one check, and what each child and Discord received."""
     asked = []
@@ -59,11 +70,16 @@ def check(env=ENV, body=None, code=0, main=SHA, login="t", servers=(HOME,), stat
         body = report() if body is None else body
         outputs = {"git": f"{main}\trefs/heads/main\n", "psql": f"{login}\n",
                    "target/debug/staging-migrate": body if isinstance(body, str) else json.dumps(body)}
+        # Each child reports through named pipes, so what it was given stays in memory and never reaches the disk.
+        pipes = {}
         for child, output in outputs.items():
             path = root / child
             path.parent.mkdir(parents=True, exist_ok=True)
             Path(f"{path}.out").write_text(output)
-            path.write_text(f'#!/bin/sh\nenv > "$0.env"; echo "$@" > "$0.args"\ncat "$0.out"; echo "{HOME} {PASSWORD}" >&2\n'
+            for part in ("env", "args"):
+                os.mkfifo(f"{path}.{part}")
+                pipes[child, part] = os.open(f"{path}.{part}", os.O_RDWR | os.O_NONBLOCK)
+            path.write_text(f'#!/bin/sh\nenv > "$0.env"; echo "$@" > "$0.args"\ncat "$0.out"; echo "{HOME}" >&2; env >&2\n'
                             f'exit {code if child.startswith("target") else 0}\n')
             path.chmod(0o755)
         printed = io.StringIO()
@@ -73,8 +89,8 @@ def check(env=ENV, body=None, code=0, main=SHA, login="t", servers=(HOME,), stat
                 redirect_stdout(printed), redirect_stderr(printed):
             exit_code = gate.main(["check"], env)
         discord.shutdown()
-        seen = {child: (Path(f"{root / child}.env").read_text(), Path(f"{root / child}.args").read_text())
-                for child in outputs if Path(f"{root / child}.env").exists()}
+        told = {name: received(pipe) for name, pipe in pipes.items()}
+        seen = {child: (told[child, "env"], told[child, "args"]) for child in outputs if told[child, "env"]}
     return exit_code, printed.getvalue(), seen, asked
 
 
@@ -145,8 +161,9 @@ class CheckTests(unittest.TestCase):
     def test_a_stale_revision_rerun_writable_login_or_real_server_never_reaches_the_command(self):
         for word, case in (("stale_revision", {"main": "b" * 40}), ("dispatch_again", {"env": ENV | {"GITHUB_RUN_ATTEMPT": "2"}}),
                            ("login_not_read_only", {"login": "f"}), ("login_not_read_only", {"login": ""}),
-                           ("not_synthetic", {"servers": (HOME, REAL)}), ("server_list_unavailable", {"status": 503})):
-            with self.subTest(word):
+                           ("not_synthetic", {"servers": (HOME, REAL)}),
+                           *(("server_list_unavailable", {"status": status}) for status in (302, 401, 429, 503))):
+            with self.subTest(word, case=case):
                 self.assertNotIn("target/debug/staging-migrate", self.refuses(word, **case))
 
     def test_only_a_whole_fresh_clear_reading_at_exit_zero_passes(self):

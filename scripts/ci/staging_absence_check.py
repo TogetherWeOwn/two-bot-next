@@ -20,6 +20,7 @@ import re
 import subprocess
 import sys
 import tomllib
+from urllib.error import HTTPError
 from urllib.parse import quote, unquote, urlsplit
 import urllib.request
 
@@ -120,6 +121,9 @@ def bot_servers(token):
             body = read_with_overflow(response, MAX_BYTES)
         require(response.status == 200 and len(body) <= MAX_BYTES, "server_list_unavailable")
         servers = [server["id"] for server in decode_json(body)]
+    except HTTPError as error:
+        error.close()
+        raise Refused("server_list_unavailable") from None
     except (OSError, ValueError, TypeError, KeyError, RecursionError):
         raise Refused("server_list_unavailable") from None
     require(len(servers) < MAX_SERVERS, "not_synthetic")
