@@ -38,18 +38,37 @@ const CHECKED = { baseline: [], candidate: ["play", "resume", "previous"] };
 const PERMISSION_READS = ["channel", "guild", "member"];
 const ABOUT = { channel: "room", guild: "fixture", member: "caller" };
 const BIT_NAMES = { view_channel: 1n << 10n, connect: 1n << 20n, use_application_commands: 1n << 31n };
+/** The status each voice placement needs: Discord places a member only in a 200 and finds none in a 404. */
+const SAW_STATUS = { target: 200, elsewhere: 200, none: 404 };
+const isStatus = (value) => Number.isInteger(value) && value >= 100 && value <= 599;
+const isRead = (read) => isStatus(read?.status) && (read.read !== "voice" || read.saw === "unknown" || SAW_STATUS[read.saw] === read.status);
+
+/**
+ * Whether an answer's fields can carry a verdict: an HTTP status, a list of received commands, reads with HTTP statuses
+ * and voice placements their status supports, and null or a list of missing bits with no malformed overwrite (a refusal
+ * also needs one). Fields the verdicts compare exactly are left to `outcome`. A receipt copies the status only from an
+ * answer that passes, so a malformed one never reaches the workflow summary.
+ */
+export function wellFormed({ status, received, reads, permissions }) {
+  return isStatus(status) && Array.isArray(received) && Array.isArray(reads) && reads.every(isRead)
+    && (permissions === null || Array.isArray(permissions?.missing)
+      && (!Object.hasOwn(permissions, "overwrite") || permissions.overwrite === null || isBits(permissions.overwrite)));
+}
 
 /**
  * What a probe answer proves happened, from the evidence the probe returns rather than from the status alone.
- * allowed: the player received the command after reading the caller in the room as the player identity.
+ * allowed: the player received the command exactly once, and nothing else, after reading the caller in the room as the
+ *   player identity.
  * refused: no command was received, and the player identity read the caller in the room, then the room, the guild and the
  *   caller's member object, each successfully, and those answers leave exactly the case's denied bits missing with the
  *   run's overwrite in place. A failed, missing or mismatched read proves nothing: musicRefusal answers 403 for those too.
  * absent: no command was received, the player identity read the caller elsewhere or in no voice channel, and read no permission.
  * On a revision that checks permissions before starting (CHECKED), allowed also needs those reads and no missing bit.
- * Anything else is unproven.
+ * Permissions recomputed without those reads, or any malformed field (see `wellFormed`), prove nothing: unproven.
  */
-export function outcome({ action, status, kind, received, reads, permissions }, deny = 0n, revision = "candidate") {
+export function outcome(answer, deny = 0n, revision = "candidate") {
+  if (!wellFormed(answer)) return "unproven";
+  const { action, status, kind, received, reads, permissions } = answer;
   const at = reads.map((read) => read.read).lastIndexOf("voice");
   const voice = reads[at];
   const after = at < 0 ? [] : reads.slice(at + 1).filter((read) => PERMISSION_READS.includes(read.read));
@@ -58,11 +77,12 @@ export function outcome({ action, status, kind, received, reads, permissions }, 
   const checked = PERMISSION_READS.every((name) =>
     after.some((read) => read.read === name && read.status === 200 && read.as === "player" && read.about === ABOUT[name]));
   const failed = after.some((read) => read.status !== 200 || read.as !== "player" || read.about !== ABOUT[read.read]);
-  if (status === 204 && received.includes(sent) && byPlayer && voice.saw === "target"
+  if (permissions !== null && !checked) return "unproven";
+  if (status === 204 && received.length === 1 && received[0] === sent && byPlayer && voice.saw === "target"
     && (checked && !failed && permissions?.missing.length === 0 || after.length === 0 && !CHECKED[revision].includes(action))) return "allowed";
   if (status === 403 && received.length === 0 && byPlayer && voice.saw === "target" && checked && !failed && permissions && deny) {
     const expected = Object.entries(BIT_NAMES).filter(([, bit]) => deny & bit).map(([name]) => name);
-    const applied = permissions.overwrite !== null && (BigInt(permissions.overwrite.deny) & deny) === deny;
+    const applied = isBits(permissions.overwrite) && (BigInt(permissions.overwrite.deny) & deny) === deny;
     if (applied && permissions.missing.join() === expected.join()) return "refused";
   }
   if (status === 403 && received.length === 0 && byPlayer && (voice.saw === "elsewhere" || voice.saw === "none") && after.length === 0) return "absent";
@@ -178,9 +198,10 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
         const sent = { action, channel_id: where === "room" ? room : other, member_id: id, guild_id: guild, nonce: randomBytes(16).toString("hex") };
         const answer = await probe(sent.action, sent.channel_id, sent.member_id, sent.nonce);
         const echoed = answer?.request;
-        if (!echoed || !Number.isInteger(answer.status) || Object.keys(echoed).length !== 5 || !Object.entries(sent).every(([key, value]) => echoed[key] === value)) {
+        if (!echoed || Object.keys(echoed).length !== 5 || !Object.entries(sent).every(([key, value]) => echoed[key] === value)) {
           throw new Fault("the probe's answer is not for this call");
         }
+        if (!wellFormed(answer)) throw new Fault("the probe's answer is malformed");
         const after = await presence(discord, id, room);
         if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
         await inEffect("after");

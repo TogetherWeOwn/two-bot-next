@@ -269,9 +269,15 @@ test("a refusal counts only with every read successful, by the player identity, 
     ["a different bit missing", (a) => { a.permissions!.missing = ["connect"]; }],
     ["an extra bit missing", (a) => { a.permissions!.missing = ["connect", "use_application_commands"]; }],
     ["the overwrite not in effect", (a) => { a.permissions!.overwrite = null; }],
+    ["no overwrite in the evidence", (a) => { delete (a.permissions as { overwrite?: unknown }).overwrite; }],
     ["the overwrite denies another bit", (a) => { a.permissions!.overwrite = { allow: "0", deny: String(1n << 20n) }; }],
     ["the player received the command", (a) => { a.received = ["enqueue"]; }],
     ["no voice read at all", (a) => { a.reads.shift(); }],
+    ["the voice read failed yet places the caller in the room", (a) => { a.reads[0]!.status = 503; }],
+    ["a read status that is not an HTTP status", (a) => { a.reads[1]!.status = Number(ROOM); }],
+    ["missing bits as a string", (a) => { (a.permissions as { missing: unknown }).missing = "use_application_commands"; }],
+    ["a missing bit named twice", (a) => { a.permissions!.missing = ["use_application_commands", "use_application_commands"]; }],
+    ["an overwrite deny that is not a bit string", (a) => { a.permissions!.overwrite = { allow: "0", deny: `${APP}x` }; }],
   ];
   for (const [label, damage] of broken) {
     const answer = refusal();
@@ -296,6 +302,17 @@ test("a start counts on the candidate only with every permission read and no mis
     const partial = checked(action);
     partial.reads.splice(2, 1);
     assert.equal(outcome(partial, 0n, "candidate"), "unproven", `candidate ${action}, no guild read`);
+    // P10 permits one start: the command delivered twice, or with anything else, is not the start the case asked for.
+    for (const [revision, answer] of [["baseline", started(action)], ["candidate", checked(action)]] as const) {
+      assert.equal(outcome({ ...answer, received: [...answer.received, ...answer.received] }, 0n, revision), "unproven", `${revision} ${action} delivered twice`);
+      assert.equal(outcome({ ...answer, received: [...answer.received, "skip"] }, 0n, revision), "unproven", `${revision} ${action} and another command`);
+      assert.equal(outcome({ ...answer, reads: [{ ...answer.reads[0]!, status: 503 }, ...answer.reads.slice(1)] }, 0n, revision), "unproven",
+        `${revision} ${action} with a failed voice read that places the caller`);
+    }
+    assert.equal(outcome({ ...checked(action), permissions: { missing: "", overwrite: null } } as never, 0n, "candidate"), "unproven",
+      `candidate ${action}, missing bits that are not a list`);
+    assert.equal(outcome({ ...started(action), permissions: { missing: [], overwrite: null } }, 0n, "baseline"), "unproven",
+      `baseline ${action}, permissions no read supports`);
   }
   assert.equal(outcome(started("stop"), 0n, "candidate"), "allowed", "stop reads no permission on either revision");
 });
@@ -378,6 +395,13 @@ test("on either revision, an answer not for the exact call, or evidence of anoth
     ["no request", ({ request: _, ...a }) => a as Answer, "the probe's answer is not for this call"],
     ["an extra request field", (a) => ({ ...a, request: { ...a.request, extra: "1" } }), "the probe's answer is not for this call"],
     ["resume received for play", (a) => ({ ...a, action: "resume", received: ["resume"] } as Answer), ""],
+    ["enqueue received twice", (a) => ({ ...a, received: [...a.received, ...a.received] }), ""],
+    ["a status that is a fixture ID", (a) => ({ ...a, status: Number(ROOM) } as Answer), "the probe's answer is malformed"],
+    ["an overwrite that is not bit strings", (a) => ({ ...a, permissions: { missing: [], overwrite: { allow: "0", deny: `${ROOM}x` } } } as Answer),
+      "the probe's answer is malformed"],
+    ["received that is not a list", (a) => ({ ...a, received: ROOM } as unknown as Answer), "the probe's answer is malformed"],
+    ["a read whose status is a fixture ID", (a) => ({ ...a, reads: [{ read: "voice", as: "player", status: Number(MEMBER), about: "caller", saw: "unknown" }] } as Answer),
+      "the probe's answer is malformed"],
   ];
   for (const [label, change, error] of altered) {
     const run = staging(t);
@@ -386,6 +410,7 @@ test("on either revision, an answer not for the exact call, or evidence of anoth
     const first = receipts.find((receipt) => receipt.ok === false);
     assert.equal(first?.case, "present, permitted: play", label);
     assert.deepEqual([first?.error ?? "", first?.outcome ?? "unproven"], [error, "unproven"], label);
+    if (error) assert.ok(!("status" in first!), `${label}: the receipt copies no status`);
     existing(run);
   }
 });
@@ -538,7 +563,7 @@ test("receipts carry no ID or answer text, whatever a failed call, parse or Disc
     ["an answer that is not JSON", () => async () => new Response(`x${ROOM}`).json(), "the call failed"],
     ["a probe error quoting IDs", () => async () => { throw Error(`probe down for ${ROOM} ${MEMBER} ${GUILD}`); }, "the call failed"],
     ["a status that quotes the room", (run) => async (...args: [string, string, string, string]) =>
-      ({ ...await run.probe(...args) as object, status: ROOM }), "the probe's answer is not for this call"],
+      ({ ...await run.probe(...args) as object, status: ROOM }), "the probe's answer is malformed"],
   ];
   for (const [label, probe, error] of leaks) {
     const run = staging(t);
