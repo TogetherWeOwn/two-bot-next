@@ -7,7 +7,7 @@
 
 use std::{
     sync::{
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc, Mutex,
     },
     time::Duration,
@@ -849,6 +849,11 @@ pub struct LevelingRuntime {
     verify_after: Arc<[Duration]>,
     /// The bot's user id from the last READY; 0 until then.
     bot_user_id: Arc<AtomicU64>,
+    /// A saved-choice sweep is waiting to start; it reads every member after
+    /// any READY that arrives meanwhile, so that READY needs no sweep of its own.
+    sweep_pending: Arc<AtomicBool>,
+    /// Held by the running sweep, so sweeps never overlap.
+    sweeping: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LevelingRuntime {
@@ -866,6 +871,8 @@ impl LevelingRuntime {
             role_writes: Arc::default(),
             verify_after: Arc::new(VERIFY_AFTER),
             bot_user_id: Arc::default(),
+            sweep_pending: Arc::default(),
+            sweeping: Arc::default(),
         }
     }
 
@@ -1107,11 +1114,17 @@ impl LevelingRuntime {
     /// [`Self::observe_audit_entry`] and start [`Self::reconcile_saved_choices`].
     /// Audit entries from before this session are not replayed, so a late
     /// write that landed while no session was open is found here. A resumed
-    /// session replays what it missed and needs no sweep.
+    /// session replays what it missed and needs no sweep. At most one sweep
+    /// runs and one waits, however often READY arrives.
     pub fn gateway_ready(&self, bot_user_id: u64) {
         self.bot_user_id.store(bot_user_id, Ordering::Relaxed);
+        if self.sweep_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
         let runtime = self.clone();
         tokio::spawn(async move {
+            let _one_sweep = runtime.sweeping.lock().await;
+            runtime.sweep_pending.store(false, Ordering::Release);
             match runtime.reconcile_saved_choices().await {
                 Ok(0) => {}
                 Ok(failed) => tracing::warn!(failed, "level role sweep left members unreconciled"),

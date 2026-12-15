@@ -193,8 +193,9 @@ then restores an image that still honors every saved choice.
 `/privacy level-roles-opt-in` saves `opted_in` true and grants the earned rungs;
 `/privacy level-roles-opt-out` saves false and removes the ladder roles the member holds. `/privacy status`
 shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up and
-choice, retries a failed role write, and checks every member with a choice whenever a new gateway session
-starts. Discord can apply a role write long after its request failed. When Discord's audit entry shows the
+choice. A failed role write is retried after 5 s, 30 s and then every 120 s until one attempt succeeds, at
+most 10 attempts. Whenever a new gateway session starts, the bot checks every member with a choice, one
+such sweep at a time. Discord can apply a role write long after its request failed. When Discord's audit entry shows the
 bot changed a member's roles, the bot puts the ladder roles in that entry back to the member's choice;
 changes by anyone else, such as staff, are left alone. Each run holds the member's level role lock
 (`lock_member_level_roles`) and reads the choice inside it; a new writer of level roles must do the same.
@@ -368,7 +369,25 @@ the runtime parks the heat sweep in both modes. The role plan does not start a
 collector or grant the website reader access to the underlying table.
 
 No other automatic age-based purger is installed: do not claim a live TTL
-beyond the windows this job enforces. Every run reports per-class metrics.
+beyond the windows this job enforces.
+
+The welcome delivery record has no age-based expiry. When the bot sends the welcome it writes one
+`events` row: `event_type` `onboarding_prompted`, the guild and member IDs, `source`
+`channel:<welcome channel ID>`, the send time in `occurred_at`, the write time in `recorded_at`, no
+`metadata`, and the idempotency key `<guild>:<member>:onboarding_prompted`. The row is how the bot knows
+the welcome went out. When a leave is processed, the bot deletes it only if the member answered the
+welcome after it was sent, with a game pick or a session-picker pick, so that member is welcomed again
+on a later rejoin. A member who skipped the welcome keeps the row across leaving, so a rejoin brings no
+new welcome or mention; `/reopen` and the start button still open the picker. If that member answers
+later and then leaves, the row goes at that leave. Otherwise it stays until one of these deletes it:
+- analytics opt-out (`/privacy opt-out`), which also stops new welcomes while it stands; after opting
+  back in, the next join is welcomed;
+- member erasure (`/privacy delete` or the operator tool), after which a join is welcomed like a first
+  join;
+- guild purge after the bot is removed from the server, with the guild's other `events` rows.
+
+`/privacy level-roles-opt-out` only withdraws level reward roles: it keeps this record and every
+analytics row. Analytics opt-out keeps the level role choice. Member erasure deletes both. Every run reports per-class metrics.
 The `retention_run` event's `attendance_raw_deleted` field counts age-based
 session deletions in execute mode and candidates in dry-run mode, without
 logging session identifiers.
