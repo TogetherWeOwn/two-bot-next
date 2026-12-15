@@ -125,6 +125,10 @@ pub struct SharedState {
     pub(crate) statbot_capture_writers: Arc<OnceLock<[CaptureHealth; 2]>>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
+    /// Held while a database login check runs, so at most one runs at a
+    /// time. Holds the findings last logged, so `/readyz` polls log a line
+    /// only when the result changes.
+    database_access_check: Arc<tokio::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl SharedState {
@@ -140,6 +144,7 @@ impl SharedState {
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
             statbot_capture_writers: Arc::default(),
             privileged_intent_grants: Arc::default(),
+            database_access_check: Arc::default(),
         }
     }
 
@@ -329,6 +334,87 @@ pub(crate) struct ReadinessReport {
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
 }
 
+/// `/readyz` body: the shared readiness report plus the login check, which
+/// only `/readyz` runs.
+#[derive(serde::Serialize)]
+pub(crate) struct ReadyzReport {
+    #[serde(flatten)]
+    report: ReadinessReport,
+    database_access: DatabaseAccess,
+}
+
+/// The bot's own database login checked against the runtime grants. Reported,
+/// never gating readiness. Public `/readyz` carries only the verdict, a
+/// finding count and the hashed target; the findings go to the log.
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub(crate) enum DatabaseAccess {
+    Pass { target: String },
+    Fail { target: String, findings: usize },
+    Unavailable,
+}
+
+async fn database_access(state: &SharedState) -> DatabaseAccess {
+    let Some(pool) = &state.database else {
+        return DatabaseAccess::Unavailable;
+    };
+    // The check opens its own connection, never the pool's, and a probe that
+    // arrives while one runs does not open another.
+    let Ok(mut logged) = state.database_access_check.try_lock() else {
+        return DatabaseAccess::Unavailable;
+    };
+    let checked = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        two_bot_core::database_roles::verify_login(&pool.connect_options()),
+    )
+    .await;
+    let (access, findings) = match checked {
+        Ok(Ok(check)) if check.findings.is_empty() => (
+            DatabaseAccess::Pass {
+                target: check.target,
+            },
+            check.findings,
+        ),
+        Ok(Ok(check)) => (
+            DatabaseAccess::Fail {
+                target: check.target,
+                findings: check.findings.len(),
+            },
+            check.findings,
+        ),
+        Ok(Err(error)) => (
+            DatabaseAccess::Unavailable,
+            vec![format!(
+                "check failed: {}",
+                crate::db_log::error_code(&error).unwrap_or_else(|| "none".to_owned())
+            )],
+        ),
+        Err(_) => (
+            DatabaseAccess::Unavailable,
+            vec!["check timed out".to_owned()],
+        ),
+    };
+    if logged.as_ref() != Some(&findings) {
+        if findings.is_empty() {
+            tracing::info!(msg = "runtime_database_access", verdict = "pass");
+        } else {
+            let verdict = match access {
+                DatabaseAccess::Fail { .. } => "fail",
+                _ => "unavailable",
+            };
+            // A login with no runtime access misses every table: log a sample.
+            tracing::warn!(
+                msg = "runtime_database_access",
+                verdict,
+                count = findings.len(),
+                findings = %findings.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+            );
+        }
+        *logged = Some(findings);
+    }
+    access
+}
+
 pub(crate) fn statbot_capture_writers(
     shard: &ShardState,
     intents: Intents,
@@ -393,9 +479,17 @@ async fn readyz(
         crate::jobs::SharedStatus,
     )>,
     axum::Extension(guard): axum::Extension<Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>>,
-) -> (StatusCode, Json<ReadinessReport>) {
+) -> (StatusCode, Json<ReadyzReport>) {
+    // Check the login first, so gateway and token state are sampled after it.
+    let database_access = database_access(&state).await;
     let (code, report) = readiness(&state, &jobs, guard.snapshot().token_invalid).await;
-    (code, Json(report))
+    (
+        code,
+        Json(ReadyzReport {
+            report,
+            database_access,
+        }),
+    )
 }
 
 /// Stamped build identity, always 200: deploy records read what serves
@@ -568,10 +662,153 @@ mod tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use std::sync::atomic::Ordering;
     use tower::ServiceExt as _;
 
     fn state(s: GatewayState) -> SharedState {
         SharedState::new(Arc::new(RwLock::new(s)), None)
+    }
+
+    /// Forwards to `upstream`, but stops at the client read that completes
+    /// `mark` while `stalled` is set, even when the mark spans reads: a
+    /// database that answers everything except the login check. Returns the
+    /// local port.
+    async fn stall_proxy(upstream: String, mark: &'static [u8], stalled: Arc<AtomicBool>) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (upstream, stalled) = (upstream.clone(), stalled.clone());
+                tokio::spawn(async move {
+                    let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut server_read, mut server_write) = server.into_split();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                    });
+                    let mut buffer = vec![0; 1 << 16];
+                    // This read plus the last `mark.len() - 1` bytes before it.
+                    let mut recent = Vec::new();
+                    loop {
+                        let n = client_read.read(&mut buffer).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        recent.extend_from_slice(&buffer[..n]);
+                        if stalled.load(Ordering::Relaxed)
+                            && recent.windows(mark.len()).any(|w| w == mark)
+                        {
+                            std::future::pending::<()>().await;
+                        }
+                        recent.drain(..recent.len().saturating_sub(mark.len() - 1));
+                        if server_write.write_all(&buffer[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    async fn readyz_probe(app: Router) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// A stalled login check must not take the bot's pool: bursts of probes at
+    /// and above the pool size stay ready, member queries keep working, the
+    /// stalled check never reports access, and checks report again once the
+    /// stall ends.
+    #[tokio::test]
+    async fn stalled_login_check_leaves_readiness_and_member_queries_working() {
+        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var("GITHUB_ACTIONS").is_err(),
+                "CI must supply the guarded test database"
+            );
+            eprintln!("SKIP stalled_login_check: TWO_TEST_DATABASE_URL is not set");
+            return;
+        };
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .expect("create migrated agent-testdb fixture");
+        let direct = db.pool().connect_options();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let port = stall_proxy(
+            format!("{}:{}", direct.get_host(), direct.get_port()),
+            b"expected_objects",
+            stalled.clone(),
+        )
+        .await;
+        // Plaintext through the proxy, so it can see the check's SQL.
+        let options = direct
+            .as_ref()
+            .clone()
+            .host("127.0.0.1")
+            .port(port)
+            .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(two_bot_store::DB_POOL_MAX)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_lazy_with(options);
+        let app = router(SharedState::new(
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool.clone()),
+        ));
+        let pool_size = two_bot_store::DB_POOL_MAX as usize;
+        for probes in [pool_size, 2 * pool_size] {
+            for _ in 0..2 {
+                let member = {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            sqlx::query("SELECT 1").execute(&pool),
+                        )
+                        .await
+                    })
+                };
+                let replies =
+                    futures_util::future::join_all((0..probes).map(|_| readyz_probe(app.clone())))
+                        .await;
+                for (status, body) in replies {
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(
+                        body["database_access"],
+                        serde_json::json!({"verdict": "unavailable"})
+                    );
+                }
+                assert!(
+                    matches!(member.await, Ok(Ok(Ok(_)))),
+                    "member query blocked"
+                );
+            }
+        }
+        stalled.store(false, Ordering::Relaxed);
+        let (status, body) = readyz_probe(app).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(body["database_access"]["verdict"], "unavailable", "{body}");
+        pool.close().await;
+        db.close().await.expect("close fixture database");
     }
 
     /// Span-and-event recorder: the shared tracing `Capture` helper keeps
@@ -829,6 +1066,10 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["statbot_capture_active"], false);
+        assert_eq!(
+            value["database_access"],
+            serde_json::json!({"verdict": "unavailable"})
+        );
         assert!(value["components"]
             .as_array()
             .unwrap()

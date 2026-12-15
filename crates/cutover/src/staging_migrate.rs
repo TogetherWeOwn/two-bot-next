@@ -39,6 +39,10 @@ use two_bot_core::database_tls::{self, TlsPolicy};
 
 use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 
+#[path = "absent_servers.rs"]
+mod absent_servers;
+pub use absent_servers::{layout_changes, run_absent_servers};
+
 #[path = "deletion_status.rs"]
 mod deletion_status;
 pub use deletion_status::run_deletion_status;
@@ -202,6 +206,9 @@ pub enum RunError {
     /// Migration execution or verification failed; ledger evidence is attached.
     #[error("failed: {0}")]
     Failed(String, Value),
+    /// The absent server check met a server it was not told it may look at.
+    #[error("refused: a server is not declared")]
+    Undeclared,
 }
 
 fn refuse<T>(message: impl Into<String>) -> Result<T, RunError> {
@@ -220,7 +227,7 @@ fn with_cutover_evidence(
             evidence.insert("applied_count".to_owned(), json!(cutover_applied));
             RunError::Failed(message, Value::Object(evidence))
         }
-        RunError::Refused(message) => RunError::Refused(message),
+        unchanged => unchanged,
     }
 }
 

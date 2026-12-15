@@ -1,0 +1,62 @@
+name: staging-absence-check
+# A green run is seen without its log, so its title says what it does not cover.
+run-name: Missed server removals on staging only, not clearance
+
+# Reads TWO Staging once: does it still hold data for a synthetic test server the bot is no longer in?
+# See docs/runbook.md, "Staging check for servers the bot left". There is no input and no production path.
+# This repository's logs are public, so the script prints one fixed line and nothing is uploaded.
+# No job has an `if`: a skipped job leaves a run green, and only a clear reading may do that.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: staging-absence-check
+  cancel-in-progress: false
+
+jobs:
+  guard:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts
+      # GitHub creates a missing Environment, unprotected, when a job names it. This stops before that.
+      - name: Require current main and an independent reviewer
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I scripts/ci/staging_absence_check.py guard
+
+  check:
+    needs: guard
+    # Never a migration plan Environment: this is the only job that holds both database logins and a Discord token.
+    environment: staging-absence-check
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    container:
+      image: rust:1.100-trixie@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Install psql
+        run: apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-client >/dev/null
+      - name: Build the command
+        run: cargo build -p two-bot-cutover --bin staging-migrate --locked
+      - name: Look once for missed server removals only
+        env:
+          STAGING_ABSENCE_DATABASE_URL: ${{ secrets.STAGING_ABSENCE_DATABASE_URL }}
+          STAGING_ABSENCE_LANE_DATABASE_URL: ${{ secrets.STAGING_ABSENCE_LANE_DATABASE_URL }}
+          STAGING_ABSENCE_DISCORD_TOKEN: ${{ secrets.STAGING_ABSENCE_DISCORD_TOKEN }}
+          STAGING_ABSENCE_SERVERS: ${{ secrets.STAGING_ABSENCE_SERVERS }}
+        run: python3 -I scripts/ci/staging_absence_check.py check

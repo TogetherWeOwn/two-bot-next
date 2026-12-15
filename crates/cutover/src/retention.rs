@@ -1444,11 +1444,27 @@ const EVENT_GUILD_PURGE_TABLES: &[&str] = &[
     "event_instance_windows",
 ];
 
+/// Every table [`purge_guild`] deletes from, except the queue itself.
+pub(crate) fn guild_purge_tables() -> Vec<String> {
+    crate::member_erasure::plan()
+        .tables
+        .into_iter()
+        .map(|entry| entry.table)
+        .filter(|table| table != "retention_deletion_requests")
+        .chain(
+            EVENT_GUILD_PURGE_TABLES
+                .iter()
+                .chain(&["presence_probe", "music_member_erasure_fences"])
+                .map(|table| (*table).to_owned()),
+        )
+        .collect()
+}
+
 /// Guild-scope predicate for one erasure-plan table: child tables without
 /// their own `guild_id` purge via their parent's guild scope, and the
 /// operator-released replay fence is never selected. Table names come from
 /// the reviewed embedded plan, never caller input. Binds $1 = guild.
-fn guild_purge_predicate(table: &str) -> String {
+pub(crate) fn guild_purge_predicate(table: &str) -> String {
     match table {
         "music_playlist_items" => {
             "playlist_id IN (SELECT id FROM music_playlists WHERE guild_id = $1)".to_owned()

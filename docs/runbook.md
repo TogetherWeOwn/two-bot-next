@@ -1786,6 +1786,95 @@ with DB-error or pool-saturation alerts suggesting a wider database incident.
 When coverage is otherwise complete, `privacy DELETE unavailable: voice_create_reservations` identifies a grant missing from the scheduled drain.
 Escalate overdue requests to the Operator and keep their queue evidence intact.
 
+#### Data kept for servers the bot left
+
+A removal while the bot is down can leave no log line and no queue row, and container logs expire after seven days.
+No log, counter or queue count can then show that nothing was missed. This compares the servers the bot is in now
+with the servers the database holds data for. It changes no data of a member or a server:
+
+```sh
+staging-migrate --target staging --absent-servers --application-id <bot id> ...   # other arguments as for --deletion-status
+```
+
+It refuses any other target before it connects to anything. It needs all of these:
+
+- a login that belongs to `two_bot_migrator_ro` only, in the plan login's variable
+- the `DISCORD_TOKEN` of the bot that uses that database, pinned by `--application-id`
+- in `TWO_DATABASE_URL`, a second login to the same database that can use the bot's send lane and nothing else. Every
+  request to Discord takes that [lane](discord-send-admission.md), so it never overlaps one of the bot's, and the bot
+  waits after a rate limit that the check runs into. That takes a write to the lane's one row for this token, which is
+  the only thing the check writes.
+- in `STAGING_ABSENCE_SERVERS`, the comma-separated IDs of the servers it may look at. If the bot is in any other server,
+  or the database holds anything of one, the check stops with exit 3 and no reading, before it asks about any server.
+
+Keep the output private. It names no server and holds no count.
+
+**Where it may run.** Only in the [staging check for servers the bot left](#staging-check-for-servers-the-bot-left), for
+synthetic test servers. Never add a Discord token to `staging-migrate-plan` or `production-migrate-plan`, and never give
+this check a login that can write anything but the send lane. There is no approved way to run it against production. The
+session that reads members' data starts read-only, whatever the URL or the login says. If the server does not apply
+that, it refuses with exit 2 and gives no reading.
+
+**What `clear` means.** A reading is not one moment. The check reads Discord's list of the bot's servers, then one
+snapshot of the database at `as_of`, then asks Discord about each server in that snapshot. A reading that takes
+more than five minutes is never `clear`: it is `open` if it found something and `unverified` if it did not.
+`state: clear` with exit 0 means that both answers from Discord had the
+bot in every server whose data a purge would delete, and that no purge was waiting at `as_of`. It does not show that the
+bot was in those servers at `as_of`. A server that left and came back between the two answers reads as one that never
+left. `unverified` is never clear. `reasons` says what could not be shown, and `membership_unavailable` can also mean
+that the bot was using the lane at that moment. Any other exit is no reading, and the command says nothing about any
+server:
+
+- `database unreadable` means the login cannot read the queue, a table a purge deletes from or looks a server up in, or
+  any other table with a `guild_id` column. An undeclared server could be in it, so no server is asked about.
+- `database shape unsupported` means the database's tables are not exactly the ones this source's migrations create. A
+  key may have been renamed or replaced, or there may be a table or column the check does not know, such as a backup
+  copy. A removed server's rows could be there. Finish or undo the schema change, then read again. Run the check from
+  the commit whose migrations the database has, and not while a migration is being applied.
+
+`clear` covers only a database with exactly those tables and columns. A fresh, upgraded or dump-restored one qualifies.
+It cannot show that someone changed values inside that layout, such as overwriting a server id, or that data was moved to
+another database.
+
+| `findings` | Meaning |
+| --- | --- |
+| `absent_not_queued` | A server the bot is not in has data and no queue row. Read again first: a removal from the last few seconds may still be on its way to the queue. |
+| `absent_queued` | Its purge is waiting. [Pending deletion counts](#pending-deletion-counts) shows for how long it has been queued, which can be less than how long ago it left. |
+| `member_queued` | The bot is in a server whose purge is still waiting, so the next `execute` run can delete a live server's data. Stop the retention job first, as described below. |
+
+- **It never says when a server left.** Nothing in the database records that. Without the original removal time, treat
+  the 72 hours as already over. Never use the time of this check or the queue's default time as the removal time.
+- **A return does not prove that the purge was cancelled.** Only the bot handling an available `GUILD_CREATE` for that
+  server cancels it, and only once the queue row's deletion is committed. A return the bot has not handled yet, an
+  outage payload or a failed write cancels nothing.
+- **`clear` never shows unbroken membership.** It cannot tell a server that never left from one that returned, before or
+  during the reading, or whether a cancellation is on its way. `member_queued` can be a purge that was cancelled after
+  `as_of`. Treat it as waiting until a new reading shows otherwise. A later reading without `member_queued`, even `clear`, does not prove a cancellation
+  either. The purge may have run, which removes the queue row together with the server's data.
+- **On `member_queued`, the retention job of the bot that uses this database has to stop before its next run.** Escalate
+  to the Operator at once. The job runs every 15 minutes while `TWO_RETENTION_MODE` is exactly `execute`, as it is on
+  staging and production. The bot reads that setting only when it starts, so treat the job as running until the bot has
+  restarted with it changed. Nothing stops the purge of one server alone. Stopping the job also stops member deletions,
+  and their 72 hours keep running.
+- `kept_after_purge: present` means a server the bot left has rows that a purge does not delete, such as settings.
+  Queueing it again does not remove them. `none` covers tables with a `guild_id` column only. `unknown` means that
+  the reading could not be completed, and `reasons` says why.
+
+`queue_access` is the evidence for the past. Postgres keeps no history of grants, so a correct grant today does not show
+that there was one last week.
+
+| Evidence | Shows | Does not show |
+| --- | --- | --- |
+| `migration_started_at` | When the ledger says the migration that creates the queue began. The table appeared after that. | When the table was ready, that it stayed, or that anyone could write to it. |
+| `runtime_group_now` | The runtime group can read, insert and delete queue rows now, directly or through another role. | That the bot's login is in that group. |
+| `runtime_group_since` | The group's own grants on the queue table and its schema have been in place since then, on the database's clock. It is rounded up to the next second. A commit can take effect a moment after its recorded time. | Anything earlier, or that the bot's login was in the group at any time. |
+| `retention_run` log line | The bot's login could read the queue then, and lock it in `execute` mode. | That it could insert a row. |
+| `operator replay required` log line | A removal was missed at that time. | That none was missed when the line is absent. |
+
+`runtime_group_since` is null when the server does not record commit times or the group has a grant only through another
+role. Changes to who is in the group are not dated at all. Evidence from two moments proves nothing about the time
+between them, so for any time these lines do not cover, access is unknown.
+
 #### Pending deletion counts
 
 `retention_run` reports one run, not the queue. A run that finishes 25 of 60 requests logs zero deferrals
@@ -1813,6 +1902,144 @@ output private.
 | `precludes_rollback` | At least one member has a saved choice, including a withdrawal. |
 | `unknown` | The table is empty. Erasure deletes choices, so this does not show that nobody chose. Treat it as ruling out rollback unless the release record shows that no build that lets members choose ever served. |
 | `unavailable` | The table exists but the plan login cannot read it. Treat it as ruling out rollback. |
+
+#### Staging check for servers the bot left
+
+A queue count misses a server that removed the bot while it was down. `staging-absence-check.yml` runs
+`staging-migrate --absent-servers` once against TWO Staging, for synthetic test servers only. It takes no input and
+has no production path. Run logs are public, so it prints one fixed line and uploads nothing:
+
+```sh
+gh workflow run staging-absence-check.yml --ref main
+```
+
+A green run means one thing: in that one reading of staging, no missed server removal was found. It says nothing about
+earlier removals, about production, or about whether a deletion ran.
+
+**A green run is not clearance.** It does not look at member deletion requests. A request can be past its 72 hours, for
+a server the bot left, while this check is green. Before any clearance, a separate, current check of staging's queues
+must pass as well: `python3 scripts/deletion_status.py staging`, described in
+[Pending deletion counts](#pending-deletion-counts). It passes only if all of this is true:
+
+- It exits 0 and the reading is less than 10 minutes old when you decide.
+- `oldest_age_minutes` is not above 4320, the 72-hour deadline, in either queue.
+
+A pass means that nothing in the queues is overdue. Requests that are still `pending` have not been carried out. If
+either check fails, is missing or is too old, there is no clearance. Neither check can allow a deletion.
+
+A run uses two logins. The first reads the database. Every transaction it opens is read-only, and it has no write access
+to the bot's tables, views and sequences. The second one only takes the bot's send lane around each request to Discord
+and gives it back. It cannot read or change anything else, so a run changes one row: the lane's. Discord only receives
+`GET` requests. If a run is killed in the middle of a request, the lane frees itself within about a minute. Both logins
+can do more than a run does. Whoever holds a password can turn read-only off, create large objects, and change that
+login's own settings and password, because PostgreSQL allows that to every login. Whoever holds the second one can also
+stop the bot from sending. Treat both passwords as ones that can change staging.
+
+| Refusal | Meaning |
+| --- | --- |
+| `open` | Staging holds data, or a waiting purge, that does not fit the servers the bot is in. |
+| `missing_input`, `malformed_input` | A secret is missing or is not written as in step 4 below. |
+| `unverified`, `malformed_report`, `stale_reading` | There is no usable reading. Never treat this as clear. `unverified` can mean that the bot was using the send lane. Start a new run. |
+| `read_failed` | The command refused or failed. Never treat this as clear. Verify the send lane login as in step 2 below. |
+| `stale_revision`, `dispatch_is_not_current_main`, `dispatch_again` | `main` moved or the run was a re-run. Start a new run. |
+| `target_not_pinned`, `wrong_target` | No database is pinned, or one of the logins is for another one. |
+| `login_not_read_only` | The login can write to the bot's tables, owns something, or belongs to a role other than `two_bot_migrator_ro`. Or the server did not apply the read-only setting. |
+| `not_synthetic` | The bot is in a server that is not declared as a synthetic test server, or staging holds data of one. No server was asked about. If it is a test server that left, declare it and run again. Otherwise find out whose data it is. |
+| `environment_not_protected`, `invalid_api_schema`, `read_client_failed` | The Environment is missing, unreadable or not protected exactly as in step 3 below. |
+
+**Set up.** Until every step is done, each run refuses.
+
+1. Create a staging database login that belongs to `two_bot_migrator_ro` and to no other role. Read
+   [when to stop](#staging-check-login-when-to-stop) first.
+2. Verify that login before you store it. Run this from a checkout of `main` with `psql` 16 or later. It asks for the
+   password. `<login>` includes the branch ID, as in `name.branch`. Go on only if it exits 0 and prints exactly one
+   line, `t`. Otherwise stop and remove the login:
+
+   ```sh
+   PGSSLMODE=verify-full PGSSLROOTCERT=system PGOPTIONS='-c default_transaction_read_only=on' psql -X -q -At -v ON_ERROR_STOP=1 -h <host> -p 5432 -U <login> -d <database> -f sql/verify_read_only_login.sql
+   ```
+
+   Then create the send lane login. It is the one login that belongs to none of the
+   [role groups](database-roles.md), because the only group that can use the lane can also change members' data. It must
+   not get any other right. The same stop conditions apply to it. As the owner of the lane's table:
+
+   ```sql
+   GRANT CONNECT ON DATABASE <database> TO <lane login>;
+   GRANT USAGE ON SCHEMA public TO <lane login>;
+   GRANT SELECT, INSERT, UPDATE ON public.discord_send_admission TO <lane login>;
+   ```
+
+   Verify it with the same command, with its name and `sql/verify_send_admission_login.sql`. The same rule applies: go on
+   only with exit 0 and exactly one line, `t`. The check repeats this on every run.
+3. Create the GitHub Environment `staging-absence-check`. Allow deployments from the branch `main` only, and do not let
+   administrators bypass the rules. Turn on "Required reviewers" and "Prevent self-review", so that whoever starts a
+   run cannot approve it. Name people as reviewers, not a team, because the check cannot see who is in a team. Name
+   at least one person who will not start runs.
+4. Add four Environment secrets. Use secrets, not variables, because Actions prints variables in the log.
+   `STAGING_ABSENCE_DATABASE_URL` is the login from step 2, with the same host and database:
+   `postgresql://<login>:<password>@<host>:5432/<database>?sslmode=verify-full`. Percent-encode special characters in
+   the password. `sslmode=verify-full` is required and no other setting may be in the URL, because it could name
+   another login, host or database than the one that was verified.
+   `STAGING_ABSENCE_LANE_DATABASE_URL` is the send lane login, written the same way.
+   `STAGING_ABSENCE_DISCORD_TOKEN` is the staging bot's token. `STAGING_ABSENCE_SERVERS` is the comma-separated IDs of
+   the synthetic test servers.
+5. Set `STAGING_TARGET` in `scripts/ci/staging_absence_check.py` in a reviewed pull request. Print the value with the
+   host, database and branch ID from the reviewed staging migration plan:
+
+   ```sh
+   PYTHONPATH=scripts python3 -c 'import sys; from runtime_database_access import target_of; print(target_of(sys.argv[1], 5432, *sys.argv[2:]))' <host> <database> <branch id>
+   ```
+
+Never add a Discord token to a `*-migrate-plan` Environment, and never reuse this Environment for another job. Discord
+has no read-only bot tokens. The check only sends `GET` requests, but the token itself can do more, so the required
+review is what protects it. The check reads the Environment's rules before the approval, so do not change them while a
+run is waiting. Do not start a run while a staging migration is being applied.
+
+**Turn it off.** Run `gh workflow disable staging-absence-check.yml`, delete the Environment, which deletes its
+secrets, and remove both logins as described next. To turn it off in code, set `STAGING_TARGET` back to `""`. Nothing
+else uses any of these.
+
+##### Staging check login: when to stop
+
+This applies to both logins. Creating and removing them was rehearsed on one PostgreSQL 18.6 server without replicas,
+never on managed staging. Run `SHOW server_version` and `SELECT pg_is_in_recovery()`, and ask the provider whether the branch has
+replicas.
+
+**Before creating it,** record all roles, memberships and grants. Stop, and create nothing, if:
+
+- the server is not PostgreSQL 18, is itself a replica, or you cannot tell whether it has replicas
+- a role with that name exists, even if it looks like an earlier attempt
+- you cannot grant `two_bot_migrator_ro` or the send lane, or the provider adds any other role or attribute to a new login
+
+**To remove it,** always take its access away first. Both statements can be undone. The second one only warns if
+someone else made the grant, so check that the membership is gone:
+
+```sql
+ALTER ROLE <login> NOLOGIN;
+REVOKE two_bot_migrator_ro FROM <login>;
+```
+
+For the send lane login, the second statement is the three grants from step 2 as `REVOKE ... FROM <lane login>`.
+
+Then end its connections and look again in `pg_stat_activity`. A connection that was logging in at that moment shows
+no role until it has finished, so look more than once. Stop there, and leave the login disabled, if:
+
+- a connection of it is still open, or you cannot end it
+- the server is not PostgreSQL 18, or has or may have replicas. Each replica has its own connections, which the primary
+  does not show
+- `DROP ROLE <login>` fails because objects depend on it
+
+**If the login owns an object,** do not use `DROP OWNED` or `REASSIGN OWNED`, and do not drop the object to make the
+error go away. The check never creates anything, so something else did. Keep the login disabled, treat the password as
+leaked, and find out what the object is. This lists what the login owns in every database on the server:
+
+```sql
+SELECT datname, classid::regclass, objid FROM pg_shdepend LEFT JOIN pg_database d ON d.oid = dbid
+WHERE refclassid = 'pg_authid'::regclass AND refobjid = '<login>'::regrole AND deptype = 'o';
+```
+
+Drop the role only after the owner of staging has decided about each object. Then compare the roles, memberships and
+grants with the record from before.
 
 #### Alert: voice dispatch timeouts
 

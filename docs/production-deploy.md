@@ -26,7 +26,11 @@ even if several merges land close together.
 3. **`migrate_apply`** (environment `production-migrate-apply`) — runs
    `staging-migrate --target production --apply` with exactly the pending
    versions the plan reported and the plan's manifest hash. No approval step;
-   it applies whatever the same run's plan already showed as pending.
+   it applies whatever the same run's plan already showed as pending. It
+   refuses unless the downloaded manifest and runner match the digest the plan
+   job reported as a job output, then takes the host, database and branch from
+   that manifest. So it applies only to the database the plan verified, and the
+   migrator login must point there.
 4. **`deploy`** (environment `production`, 15-minute timeout) — renders the
    Wrangler config with `scripts/production_deploy.py render`, runs
    `wrangler deploy --env production`, takes over the gateway with
@@ -43,7 +47,7 @@ migration plan/apply failure blocks the deploy.
 | --- | --- | --- |
 | `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN` | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
-| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — |
+| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
 The `production` Environment's only protection is a main-only deployment
 branch policy — no required reviewers. `production-migrate-apply` has no
