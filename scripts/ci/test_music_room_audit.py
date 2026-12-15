@@ -1,6 +1,6 @@
 import unittest
 
-from music_room_audit import Incomplete, audit, reconcile
+from music_room_audit import Incomplete, audit, complete, reconcile
 
 GUILD = "100"
 VIEW, CONNECT, APP_COMMANDS = 1 << 10, 1 << 20, 1 << 31
@@ -101,12 +101,17 @@ class MusicRoomAudit(unittest.TestCase):
             with self.subTest(tags):
                 counts, _ = audit(GUILD, [everyone, {"id": "7", "permissions": "0", "managed": True, "tags": tags}], denied)
                 self.assertEqual([counts["effective_rooms_closed_to_a_role"], counts["bot_roles_left_out"]], [1, 0])
-        counts, _ = audit(GUILD, [everyone, {"id": "7", "permissions": "0", "managed": True, "tags": {"bot_id": "400000000000000001"}}], denied)
-        self.assertEqual([counts["effective_rooms_closed_to_a_role"], counts["bot_roles_left_out"]], [0, 1])
+        for bot_id in ("400000000000000001", str(2 ** 64 - 1)):
+            counts, _ = audit(GUILD, [everyone, {"id": "7", "permissions": "0", "managed": True, "tags": {"bot_id": bot_id}}], denied)
+            self.assertEqual([counts["effective_rooms_closed_to_a_role"], counts["bot_roles_left_out"]], [0, 1])
         for label, role in {
             "a null bot_id": {"managed": True, "tags": {"bot_id": None}},
             "a bot_id that is no ID": {"managed": True, "tags": {"bot_id": "bot"}},
             "a numeric integration_id": {"managed": True, "tags": {"integration_id": 400000000000000001}},
+            "a zero bot_id": {"managed": True, "tags": {"bot_id": "0"}},
+            "a zero-padded bot_id": {"managed": True, "tags": {"bot_id": "0" * 17}},
+            "a bot_id with a leading zero": {"managed": True, "tags": {"bot_id": "0400000000000000001"}},
+            "a bot_id past 64 bits": {"managed": True, "tags": {"bot_id": str(2 ** 64)}},
             "premium_subscriber set to true": {"managed": True, "tags": {"premium_subscriber": True}},
             "an unknown tag": {"managed": True, "tags": {"team_id": "400000000000000001"}},
             "tags that are a list": {"managed": True, "tags": ["bot_id"]},
@@ -140,12 +145,53 @@ class MusicRoomAudit(unittest.TestCase):
             "a row naming an unknown permission": (KEY, [rows[0], {**rows[1], "raw_role_deny": ["speak"]}], ids),
             "a row with an extra field": (KEY, [rows[0], {**rows[1], "name": "lobby"}], ids),
             "a row with a negative role count": (KEY, [rows[0], {**rows[1], "roles_that_close": -1}], ids),
+            "a row with nested permission names": (KEY, [rows[0], {**rows[1], "lacks": [["view_channel"]]}], ids),
+            "a row with a nested role count": (KEY, [rows[0], {**rows[1], "roles_that_open": {"count": 1}}], ids),
         }
         for name, args in rejected.items():
             with self.subTest(name), self.assertRaises(Incomplete) as caught:
                 reconcile(*args)
             for secret in [*ids, *(row["room"] for row in rows)]:
                 self.assertNotIn(secret, str(caught.exception))
+
+    def test_a_row_claiming_access_a_single_role_cannot_change_names_no_room(self):
+        roles = [{"id": GUILD, "permissions": EVERYONE}, {"id": "7", "permissions": "0"}]
+        rid = "200000000000000001"
+        _, rows = audit(GUILD, roles, [room(rid, 2, overwrite("7", deny=APP_COMMANDS))], KEY)
+        self.assertEqual(reconcile(KEY, rows, [rid])[0]["room"], rid, "the audit's own row round-trips")
+        closed = {**rows[0], "lacks": ["connect"], "base_missing": ["connect"]}
+        for label, row in {
+            "a closure without a raw role deny": {**rows[0], "raw_role_deny": []},
+            "a room both opened and closed": {**rows[0], "roles_that_open": 1},
+            "a closure where an ordinary member already cannot play": closed,
+            "an opening where an ordinary member already can play": {**rows[0], "roles_that_close": 0, "roles_that_open": 1},
+        }.items():
+            with self.subTest(label), self.assertRaises(Incomplete):
+                reconcile(KEY, [row], [rid])
+
+    def test_only_the_same_runs_summary_shows_the_mapping_is_whole(self):
+        roles = [{"id": GUILD, "permissions": str(VIEW | CONNECT)}, {"id": "7", "permissions": str(APP_COMMANDS)}]
+        ids = ["200000000000000001", "200000000000000002", "200000000000000003"]
+        channels = [room(ids[0]), room(ids[1], 2, overwrite(GUILD, deny=VIEW)), room(ids[2], 2, overwrite(GUILD, allow=APP_COMMANDS), overwrite("7", deny=CONNECT))]
+        counts, rows = audit(GUILD, roles, channels, KEY)
+        summary = {**counts, "mapping_rows": len(rows)}
+        complete(rows, summary)
+        self.assertEqual(len(reconcile(KEY, rows, ids)), 3)
+        self.assertEqual(len(reconcile(KEY, rows[1:], ids)), 2, "matching alone cannot see a dropped row")
+        for label, mapping, totals in (
+            ("a truncated mapping", rows[1:], summary), ("an empty mapping", [], summary),
+            ("another run's summary", rows, {**summary, "ordinary_member_cannot_start_music": 1}),
+            ("a summary without row counts", rows, counts), ("no summary", rows, None),
+        ):
+            with self.subTest(label), self.assertRaises(Incomplete) as caught:
+                complete(mapping, totals)
+            for secret in [*ids, *(row["room"] for row in rows)]:
+                self.assertNotIn(secret, str(caught.exception))
+        with self.assertRaisesRegex(Incomplete, "the mapping holds 2 rows; the run's summary says 3"):
+            complete(rows[1:], summary)
+        clean, none = audit(GUILD, [{"id": GUILD, "permissions": EVERYONE}], [room(ids[0])], KEY)
+        complete(none, {**clean, "mapping_rows": 0})
+        self.assertEqual(reconcile(KEY, none, []), [], "a server with no exception rooms reconciles to nothing")
 
     def test_output_names_no_room_role_or_member(self):
         channels = [{"id": "999", "name": "secret room", "type": 2,

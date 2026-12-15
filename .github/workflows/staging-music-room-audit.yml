@@ -29,12 +29,16 @@ jobs:
           AUDIT_MAPPING_KEY: ${{ secrets.MUSIC_ROOM_AUDIT_KEY }}
         run: |
           set -euo pipefail
+          # Keyed runs keep the mapping and this run's summary together: reconcile checks one against the other.
+          summary=/dev/null
           if [[ -n "$AUDIT_MAPPING_KEY" ]]; then
-            export AUDIT_MAPPING_PATH=$RUNNER_TEMP/room-exceptions.json
-            echo "mapping=$AUDIT_MAPPING_PATH" >> "$GITHUB_OUTPUT"
+            mkdir "$RUNNER_TEMP/room-exceptions"
+            export AUDIT_MAPPING_PATH=$RUNNER_TEMP/room-exceptions/mapping.json
+            summary=$RUNNER_TEMP/room-exceptions/summary.json
+            echo "mapping=$RUNNER_TEMP/room-exceptions" >> "$GITHUB_OUTPUT"
           fi
-          python3 -I scripts/ci/music_room_audit.py | tee -a "$GITHUB_STEP_SUMMARY"
-      - name: Keep the keyed room mapping for the reviewer
+          python3 -I scripts/ci/music_room_audit.py | tee -a "$GITHUB_STEP_SUMMARY" "$summary"
+      - name: Keep the keyed room mapping and its summary for the reviewer
         if: steps.count.outputs.mapping != ''
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

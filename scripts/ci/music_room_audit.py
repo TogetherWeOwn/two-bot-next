@@ -18,10 +18,19 @@ the audit instead of reporting a clean server.
 
 With AUDIT_MAPPING_KEY (64 hex) and AUDIT_MAPPING_PATH set, the audit also writes one row per
 exception room, keyed by HMAC-SHA256(key, room ID) instead of the ID. Only a holder of the key
-can match rows to rooms: `music_room_audit.py reconcile <mapping>` with the key in
-AUDIT_MAPPING_KEY and the room IDs they can see on stdin. Reconciliation fails unless every row
-shows why its room is listed and matches exactly one of those IDs; its errors give counts, never
-an ID or digest.
+can match rows to rooms: `music_room_audit.py reconcile <mapping> <summary>` with the key in
+AUDIT_MAPPING_KEY, the room IDs they can see on stdin, and <summary> the JSON line the same run
+printed. Two checks, both required:
+
+- Complete: the mapping's row count equals that summary's mapping_rows, and its rows add up to the
+  summary's room counts. This is what catches a truncated, empty or other run's mapping; matching
+  alone does not, because every row it was given still matches.
+- Matched: every row shows a cause one role on top of @everyone can produce (an opening only where
+  an ordinary member is blocked, a closure only where they are not and a role overwrite denies) and
+  matches exactly one of the supplied room IDs. Input that leaves a row unmatched fails.
+
+Errors give counts, never an ID or digest. The audit applies one role at a time and leaves out
+member overwrites: a member holding several roles, or with their own overwrite, is not modelled.
 """
 import hashlib
 import hmac
@@ -41,7 +50,8 @@ VOICE_TYPES = (2, 13)
 READ_LIMIT = 4 * 1024 * 1024
 KEY = re.compile(r"[0-9a-f]{64}")
 SNOWFLAKE = re.compile(r"[1-9][0-9]{16,19}")
-ID = re.compile(r"[0-9]+")
+ID = re.compile(r"[1-9][0-9]{0,19}")
+PERMISSIONS = re.compile(r"[0-9]+")
 
 
 def effective(guild_id, base, held, overwrites):
@@ -74,11 +84,12 @@ def need(condition, message):
 
 
 def is_id(value):
-    return isinstance(value, str) and ID.fullmatch(value) is not None
+    """A Discord ID: a nonzero unsigned 64-bit integer written without leading zeros."""
+    return isinstance(value, str) and ID.fullmatch(value) is not None and int(value) < 2 ** 64
 
 
 def bits(value, what):
-    need(is_id(value), f"{what} has no permission string")
+    need(isinstance(value, str) and PERMISSIONS.fullmatch(value), f"{what} has no permission string")
     return int(value)
 
 
@@ -158,24 +169,29 @@ def audit(guild_id, roles, channels, key=None):
     rooms = [channel for channel in channels if channel["type"] in VOICE_TYPES]
     need(rooms, "no voice rooms")
     known_roles = {guild_id, *member_roles, *bot_roles}
-    per_bit = lambda: dict.fromkeys(BITS, 0)
+    found = [(room, classify(guild_id, everyone, member_roles, role_overwrites(room, known_roles))) for room in rooms]
     counts = {"voice_rooms": len(rooms), "member_roles": len(member_roles), "bot_roles_left_out": len(bot_roles),
-              "ordinary_member_cannot_start_music": 0, "ordinary_member_lacks": per_bit(),
+              **tally(evidence for _, evidence in found)}
+    rows = [{"room": digest(key, room["id"]), **evidence} for room, evidence in found
+            if key and (evidence["lacks"] or evidence["raw_role_deny"] or evidence["roles_that_close"])]
+    return counts, sorted(rows, key=lambda row: row["room"])
+
+
+def tally(found):
+    """The summary's room counts. Every room they count has a mapping row, so a whole mapping gives the same totals."""
+    per_bit = lambda: dict.fromkeys(BITS, 0)
+    counts = {"ordinary_member_cannot_start_music": 0, "ordinary_member_lacks": per_bit(),
               "lacks_by_explicit_everyone_deny": per_bit(), "lacks_by_base_permission": per_bit(),
               "raw_role_overwrite_denies": per_bit(), "effective_rooms_a_role_opens": 0, "effective_rooms_closed_to_a_role": 0}
-    rows = []
-    for room in rooms:
-        found = classify(guild_id, everyone, member_roles, role_overwrites(room, known_roles))
-        counts["ordinary_member_cannot_start_music"] += bool(found["lacks"])
+    for evidence in found:
+        counts["ordinary_member_cannot_start_music"] += bool(evidence["lacks"])
         for field, total in (("lacks", "ordinary_member_lacks"), ("explicit_deny", "lacks_by_explicit_everyone_deny"),
                              ("base_missing", "lacks_by_base_permission"), ("raw_role_deny", "raw_role_overwrite_denies")):
-            for name in found[field]:
+            for name in evidence[field]:
                 counts[total][name] += 1
-        counts["effective_rooms_a_role_opens"] += bool(found["roles_that_open"])
-        counts["effective_rooms_closed_to_a_role"] += bool(found["roles_that_close"])
-        if key and (found["lacks"] or found["raw_role_deny"] or found["roles_that_close"]):
-            rows.append({"room": digest(key, room["id"]), **found})
-    return counts, sorted(rows, key=lambda row: row["room"])
+        counts["effective_rooms_a_role_opens"] += bool(evidence["roles_that_open"])
+        counts["effective_rooms_closed_to_a_role"] += bool(evidence["roles_that_close"])
+    return counts
 
 
 def digest(key, room_id):
@@ -189,17 +205,38 @@ def is_evidence(row):
     if not (isinstance(row, dict) and set(row) == {"room", *names, *counts} and isinstance(row["room"], str)
             and KEY.fullmatch(row["room"])):
         return False
-    if not all(isinstance(row[name], list) and len(set(row[name])) == len(row[name]) and set(row[name]) <= set(BITS)
-               and all(isinstance(bit, str) for bit in row[name]) for name in names):
+    if not all(isinstance(row[name], list) and all(isinstance(bit, str) for bit in row[name])
+               and len(set(row[name])) == len(row[name]) and set(row[name]) <= set(BITS) for name in names):
         return False
     if not all(type(row[count]) is int and row[count] >= 0 for count in counts):
         return False
     lacks, explicit, base = (set(row[name]) for name in names[:3])
-    return explicit | base == lacks and not explicit & base and bool(lacks or row["raw_role_deny"] or row["roles_that_close"])
+    # One role on top of @everyone opens only a room an ordinary member cannot use, and closes only one they can, through
+    # a role overwrite deny.
+    possible = (not row["roles_that_open"] or lacks) and (not row["roles_that_close"] or (not lacks and row["raw_role_deny"]))
+    return (explicit | base == lacks and not explicit & base and bool(possible)
+            and bool(lacks or row["raw_role_deny"] or row["roles_that_close"]))
+
+
+def complete(rows, summary):
+    """Fails unless the mapping holds the whole run: its row count and room counts equal that run's printed summary.
+
+    Matching (reconcile) proves only that each supplied row names exactly one supplied room. A truncated or empty mapping
+    still matches; only the same run's summary shows rows are missing.
+    """
+    need(isinstance(rows, list) and all(is_evidence(row) for row in rows), "the mapping is malformed")
+    need(isinstance(summary, dict) and type(summary.get("mapping_rows")) is int, "the summary has no mapping_rows")
+    need(summary["mapping_rows"] == len(rows), f"the mapping holds {len(rows)} rows; the run's summary says {summary['mapping_rows']}")
+    expected = tally(rows)
+    differ = sum(1 for name, value in expected.items() if summary.get(name) != value)
+    need(not differ, f"the mapping disagrees with the run's summary on {differ} counts")
 
 
 def reconcile(key, rows, lines):
-    """Each mapping row with the one room ID it matches. Fails unless every row matches exactly one ID."""
+    """Each mapping row with the one room ID it matches. Fails unless every row matches exactly one ID.
+
+    This does not show the mapping is whole: check it against the same run's summary with `complete` first.
+    """
     need(isinstance(key, str) and KEY.fullmatch(key), "the key is not 64 hex characters")
     need(isinstance(rows, list), "the mapping is malformed")
     missing = sum(1 for row in rows if not is_evidence(row))
@@ -227,11 +264,13 @@ def read(opener, token, path):
 
 def main():
     key = os.environ.get("AUDIT_MAPPING_KEY", "")
-    if len(sys.argv) == 3 and sys.argv[1] == "reconcile":
+    if len(sys.argv) == 4 and sys.argv[1] == "reconcile":
         if not KEY.fullmatch(key):
             sys.exit("AUDIT_MAPPING_KEY must be 64 hex characters")
         try:
-            named = reconcile(key, decode_json(Path(sys.argv[2]).read_text()), sys.stdin)
+            rows = decode_json(Path(sys.argv[2]).read_text())
+            complete(rows, decode_json(Path(sys.argv[3]).read_text()))
+            named = reconcile(key, rows, sys.stdin)
         except Incomplete as error:
             sys.exit(f"reconcile failed: {error}")
         except Exception as error:
