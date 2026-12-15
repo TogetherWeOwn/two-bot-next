@@ -669,9 +669,10 @@ mod tests {
         SharedState::new(Arc::new(RwLock::new(s)), None)
     }
 
-    /// Forwards to `upstream`, but holds any client frame that contains
-    /// `mark` while `stalled` is set: a database that answers everything
-    /// except the login check. Returns the local port.
+    /// Forwards to `upstream`, but stops at the client read that completes
+    /// `mark` while `stalled` is set, even when the mark spans reads: a
+    /// database that answers everything except the login check. Returns the
+    /// local port.
     async fn stall_proxy(upstream: String, mark: &'static [u8], stalled: Arc<AtomicBool>) -> u16 {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -689,16 +690,20 @@ mod tests {
                         let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
                     });
                     let mut buffer = vec![0; 1 << 16];
+                    // This read plus the last `mark.len() - 1` bytes before it.
+                    let mut recent = Vec::new();
                     loop {
                         let n = client_read.read(&mut buffer).await.unwrap_or(0);
                         if n == 0 {
                             return;
                         }
+                        recent.extend_from_slice(&buffer[..n]);
                         if stalled.load(Ordering::Relaxed)
-                            && buffer[..n].windows(mark.len()).any(|w| w == mark)
+                            && recent.windows(mark.len()).any(|w| w == mark)
                         {
                             std::future::pending::<()>().await;
                         }
+                        recent.drain(..recent.len().saturating_sub(mark.len() - 1));
                         if server_write.write_all(&buffer[..n]).await.is_err() {
                             return;
                         }
