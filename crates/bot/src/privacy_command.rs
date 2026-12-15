@@ -226,7 +226,7 @@ fn level_roles_reply(opted_in: bool, choice: &LevelRolesChoice) -> &'static str 
     }
 }
 
-pub(crate) fn role_application_class(error: &RoleApplicationError) -> &'static str {
+fn role_application_class(error: &RoleApplicationError) -> &'static str {
     match error {
         RoleApplicationError::Store(_) => "store",
         RoleApplicationError::Discord(_) => "discord",

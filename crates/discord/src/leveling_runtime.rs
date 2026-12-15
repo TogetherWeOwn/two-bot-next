@@ -5,7 +5,13 @@
 //! tasks or std mutex held over an await. The single-shard runner thus preserves
 //! member order (including READY/RESUMED barriers) with bounded backpressure.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 use sqlx::PgPool;
 use twilight_model::{
@@ -816,6 +822,18 @@ enum PendingRead {
     },
 }
 
+/// When to check a member again after one of their role writes failed. A
+/// request that timed out can still be applied by Discord afterwards, so the
+/// writer checks again itself rather than waiting for an event to report it.
+const VERIFY_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+/// Checks per failed write, counting repeats at the last delay while Discord
+/// keeps refusing.
+const VERIFY_ATTEMPTS: usize = 10;
+
 /// Award/reply slice of the shared command runtime; no private router or client.
 #[derive(Clone)]
 pub struct LevelingRuntime {
@@ -826,6 +844,8 @@ pub struct LevelingRuntime {
     /// One level role writer at a time in this process, so a waiter holds no
     /// database connection; the advisory lock covers other processes.
     role_writes: Arc<tokio::sync::Mutex<()>>,
+    verify_after: Arc<[Duration]>,
+    swept: Arc<AtomicBool>,
 }
 
 impl LevelingRuntime {
@@ -841,7 +861,16 @@ impl LevelingRuntime {
             configured_guild,
             onboarding,
             role_writes: Arc::default(),
+            verify_after: Arc::new(VERIFY_AFTER),
+            swept: Arc::default(),
         }
+    }
+
+    /// Check members again on this schedule after a failed role write.
+    #[cfg(feature = "test-support")]
+    pub fn with_verify_schedule(mut self, after: &[Duration]) -> Self {
+        self.verify_after = after.into();
+        self
     }
 
     async fn award(&self, request: AwardRequest) -> Result<Option<XpAward>, LevelingRuntimeError> {
@@ -877,7 +906,7 @@ impl LevelingRuntime {
             }
         };
         if result.leveled_up {
-            self.reconcile_level_roles(request.member_id, None)
+            self.reconcile_level_roles(request.member_id)
                 .await
                 .map_err(|cause| LevelingRuntimeError::RoleApplication {
                     cause,
@@ -894,19 +923,46 @@ impl LevelingRuntime {
 
     /// Bring a member's ladder roles in line with their saved choice: opted
     /// in holds every rung their level earned, withdrawn holds none, and a
-    /// member who never chose is left alone. Repeating it changes nothing,
-    /// so a role write that lands late is undone by the next run: on the
-    /// member update Discord sends for it, on a level-up, on a choice, or in
-    /// the sweep after the gateway is ready.
+    /// member who never chose is left alone. Repeating it changes nothing.
     ///
-    /// `observed` is the member's roles as Discord last reported them; when
-    /// they already match the choice nothing is written. Under the member's
-    /// lock the choice and level are read through the lock's own connection,
-    /// so a writer never holds one connection while waiting for another.
+    /// A refused role write may still be applied by Discord later, after the
+    /// member chose again. The member is then checked again on a fixed
+    /// schedule, so the late write is undone without any event or restart.
     pub async fn reconcile_level_roles(
         &self,
         member_id: u64,
-        observed: Option<&[String]>,
+    ) -> Result<LevelRolesChoice, RoleApplicationError> {
+        let result = self.reconcile_once(member_id).await;
+        if matches!(result, Err(RoleApplicationError::Refused { .. })) {
+            self.verify_later(member_id);
+        }
+        result
+    }
+
+    fn verify_later(&self, member_id: u64) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let schedule = &runtime.verify_after;
+            let Some(&last) = schedule.last() else {
+                return;
+            };
+            for attempt in 0..VERIFY_ATTEMPTS.max(schedule.len()) {
+                tokio::time::sleep(schedule.get(attempt).copied().unwrap_or(last)).await;
+                let settled = runtime.reconcile_once(member_id).await.is_ok();
+                if settled && attempt + 1 >= schedule.len() {
+                    return;
+                }
+            }
+            tracing::warn!("level role check gave up after repeated failures");
+        });
+    }
+
+    /// Under the member's lock the choice and level are read through the
+    /// lock's own connection, so a writer never holds one connection while
+    /// waiting for another.
+    async fn reconcile_once(
+        &self,
+        member_id: u64,
     ) -> Result<LevelRolesChoice, RoleApplicationError> {
         let guild = self.configured_guild.to_string();
         let member = member_id.to_string();
@@ -927,19 +983,6 @@ impl LevelingRuntime {
                 changed_roles: Vec::new(),
                 in_effect: Some(seen),
             });
-        }
-        if let Some(roles) = observed {
-            let level = leveling_store::member_level(&self.pool, &guild, &member)
-                .await
-                .map_err(LevelingStoreError::from)?;
-            let plan = level_role_plan(seen, level, &rewards, roles)?;
-            if plan.grant.is_empty() && plan.revoke.is_empty() {
-                return Ok(LevelRolesChoice {
-                    roles_written: true,
-                    changed_roles: Vec::new(),
-                    in_effect: Some(seen),
-                });
-            }
         }
         let _one_writer = self.role_writes.lock().await;
         let mut lock = leveling_store::lock_member_level_roles(&self.pool, &guild, &member)
@@ -977,8 +1020,8 @@ impl LevelingRuntime {
 
     /// Save a member's level role choice for the configured guild, then
     /// bring their roles in line with it. The choice is saved first, so a
-    /// failed role write never loses it: a level-up, a member update, the
-    /// ready sweep or running the command again finishes the change. Where
+    /// failed role write never loses it: the follow-up checks, a level-up or
+    /// running the command again finish the change. Where
     /// level role writes are off (session mode or dry run) only the choice
     /// is saved.
     pub async fn set_level_roles_choice(
@@ -995,12 +1038,28 @@ impl LevelingRuntime {
                 ..LevelRolesChoice::default()
             });
         }
-        self.reconcile_level_roles(member_id, None).await
+        self.reconcile_level_roles(member_id).await
     }
 
-    /// Reconcile every member with a saved choice, once after the gateway is
-    /// ready: a role write that landed while this process was away has no
-    /// member update left to deliver. Returns how many members failed.
+    /// Start [`Self::reconcile_saved_choices`] the first time the gateway is
+    /// ready in this process; later READYs do nothing.
+    pub fn reconcile_saved_choices_once(&self) {
+        if self.swept.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            match runtime.reconcile_saved_choices().await {
+                Ok(0) => {}
+                Ok(failed) => tracing::warn!(failed, "level role sweep left members unreconciled"),
+                Err(_) => tracing::warn!("level role sweep could not read saved choices"),
+            }
+        });
+    }
+
+    /// Reconcile every member with a saved choice. A previous process may
+    /// have stopped before checking a refused write again. Returns how many
+    /// members failed.
     pub async fn reconcile_saved_choices(&self) -> Result<usize, LevelingStoreError> {
         if !self.level_role_writes() {
             return Ok(0);
@@ -1011,7 +1070,7 @@ impl LevelingRuntime {
         let mut failed = 0;
         for member in members {
             let reconciled = match member.parse() {
-                Ok(member_id) => self.reconcile_level_roles(member_id, None).await.is_ok(),
+                Ok(member_id) => self.reconcile_level_roles(member_id).await.is_ok(),
                 Err(_) => false,
             };
             failed += usize::from(!reconciled);

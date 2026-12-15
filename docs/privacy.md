@@ -192,9 +192,10 @@ release that lets members choose must ship after one that enforces the choice: a
 then restores an image that still honors every saved choice.
 `/privacy level-roles-opt-in` saves `opted_in` true and grants the earned rungs;
 `/privacy level-roles-opt-out` saves false and removes the ladder roles the member holds. `/privacy status`
-shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up,
-choice and member update from Discord, and once after the gateway is ready, so a role write that lands
-late, even after a timeout, is undone. Each run holds the member's level role lock
+shows the choice. The bot brings a member's ladder roles back to their saved choice on every level-up and
+choice. Discord can apply a role write after its request failed, so after a failed write the bot checks
+that member again a few times over the next minutes, and once per process after the gateway is ready;
+no event from Discord is needed. Each run holds the member's level role lock
 (`lock_member_level_roles`) and reads the choice inside it; a new writer of level roles must do the same.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether

@@ -403,7 +403,6 @@ pub const DISPATCH_LANES: &[&str] = &[
     "privileged",
     "busy",
     "reactions",
-    "level_roles",
 ];
 /// Checkpoint-failure stages for `two_bot_gateway_checkpoint_failures_total{stage}`.
 /// `pre_commit` is a commit skipped after a funnel/leveling/acknowledgement

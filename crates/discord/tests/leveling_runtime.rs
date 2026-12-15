@@ -1553,10 +1553,11 @@ fn runtime_with_timeout(
 }
 
 /// A role write whose request timed out can still land in Discord, after the
-/// member has changed their mind. The command that timed out reports failure;
-/// the later choice is acknowledged; when Discord reports the late write in a
-/// member update, the member's roles return to that later choice. The same
-/// holds in reverse, and after a restart the ready sweep finishes the job.
+/// member has changed their mind, and Discord may never report it. The command
+/// that timed out reports failure; the later choice is acknowledged; with no
+/// event at all, the runtime checks the member again and returns their roles
+/// to that later choice. The same holds in reverse, and after a restart the
+/// ready sweep finishes the job.
 #[tokio::test(flavor = "current_thread")]
 async fn level_role_choice_survives_late_discord_writes_and_restart() {
     if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
@@ -1595,28 +1596,44 @@ async fn level_role_choice_survives_late_discord_writes_and_restart() {
             db.pool.clone(),
             &mock,
             std::time::Duration::from_millis(300),
-        );
-
-        let timed_out = leveling.set_level_roles_choice(MEMBER, first).await;
-        late.gate().wait_for_request().await;
-        let acknowledged = leveling.set_level_roles_choice(MEMBER, later).await;
-        late.land(&roles);
-        let after_late_write = roles.lock().unwrap().clone();
-        let reported = leveling
-            .reconcile_level_roles(MEMBER, Some(&after_late_write))
-            .await;
-        let mut end = roles.lock().unwrap().clone();
-        end.sort();
+        )
+        .with_verify_schedule(&[
+            std::time::Duration::from_secs(1),
+            std::time::Duration::from_secs(2),
+        ]);
         let expected = if later {
             vec![ROLE.to_owned(), UNRELATED.to_owned()]
         } else {
             vec![UNRELATED.to_owned()]
         };
+        let current = || {
+            let mut roles = roles.lock().unwrap().clone();
+            roles.sort();
+            roles
+        };
+
+        let timed_out = leveling.set_level_roles_choice(MEMBER, first).await;
+        late.gate().wait_for_request().await;
+        let acknowledged = leveling.set_level_roles_choice(MEMBER, later).await;
+        late.land(&roles);
+        let after_late_write = current();
+        let started = std::time::Instant::now();
+        while current() != expected && started.elapsed() < std::time::Duration::from_secs(10) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let converged_after = started.elapsed();
+        // Let the remaining checks run: they find nothing left to change.
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let end = current();
+        let corrections = mock
+            .requests()
+            .iter()
+            .filter(|r| r.path.ends_with(&role_path) && r.method != "GET")
+            .count();
         eprintln!(
-            "level role late write | {case} | timed out {:?} | acknowledged {:?} | after late write {after_late_write:?} | member update {:?} | roles {end:?}",
+            "level role late write | {case} | timed out {:?} | acknowledged {:?} | after late write {after_late_write:?} | no event | converged after {converged_after:?} | roles {end:?} | role writes {corrections}",
             timed_out.as_ref().map(|c| c.changed_roles.clone()).map_err(|e| e.to_string()),
             acknowledged.as_ref().map(|c| c.changed_roles.clone()),
-            reported.as_ref().map(|c| c.changed_roles.clone()),
         );
         assert!(
             timed_out.is_err(),
@@ -1633,19 +1650,46 @@ async fn level_role_choice_survives_late_discord_writes_and_restart() {
             later,
             "{case}: the late write undid the acknowledged choice"
         );
-        assert_eq!(
-            reported.expect("member update reconciles").changed_roles,
-            vec![ROLE.to_owned()],
-            "{case}"
-        );
         assert_eq!(chosen(&db.pool).await, Some(later), "{case}");
         assert_eq!(end, expected, "{case}: roles follow the later choice");
+        assert_eq!(
+            corrections, 2,
+            "{case}: the late write and one correction, nothing more"
+        );
         mock.shutdown().await;
         db.close().await;
     }
 
-    // After a restart nothing replays the member update: the ready sweep
-    // reconciles every saved choice and leaves members who never chose alone.
+    // Discord refuses the removal outright. The member does nothing more;
+    // the next check retries it.
+    {
+        let db = TestDb::new().await;
+        db.seed(100).await;
+        db.opt_in().await;
+        let roles = Arc::new(std::sync::Mutex::new(vec![
+            ROLE.to_owned(),
+            UNRELATED.to_owned(),
+        ]));
+        let refused = Scripted::new("DELETE", role_path.clone(), Step::Fail(503));
+        let mock = role_discord_with(Arc::clone(&roles), Some(refused)).await;
+        let leveling = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy)
+            .with_verify_schedule(&[std::time::Duration::from_secs(1)]);
+        let withdrawal = leveling.set_level_roles_choice(MEMBER, false).await;
+        let after_refusal = roles.lock().unwrap().clone();
+        tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+        let end = roles.lock().unwrap().clone();
+        eprintln!(
+            "level role late write | removal refused with 503, no retry by the member | withdrawal {:?} | roles {after_refusal:?} -> {end:?}",
+            withdrawal.as_ref().map(|c| c.changed_roles.clone()).map_err(|e| e.to_string()),
+        );
+        assert!(withdrawal.is_err(), "a refused removal is not success");
+        assert_eq!(end, vec![UNRELATED.to_owned()], "the next check removes it");
+        mock.shutdown().await;
+        db.close().await;
+    }
+
+    // After a restart the checks of the previous process are gone: the ready
+    // sweep reconciles every saved choice and leaves members who never chose alone.
     for (choice, start, expected) in [
         (Some(false), vec![ROLE, UNRELATED], vec![UNRELATED]),
         (Some(true), vec![UNRELATED], vec![ROLE, UNRELATED]),
