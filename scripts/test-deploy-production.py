@@ -115,6 +115,16 @@ class Previews(unittest.TestCase):
         self.assertIn("head.repo.full_name == github.repository", condition)
         self.assertIn("'preview'", condition)
 
+    def test_preview_deploys_a_config_stamped_with_the_checked_out_commit(self):
+        steps = load("deploy-preview.yml")["jobs"]["deploy_preview"]["steps"]
+        names = [step.get("name", "") for step in steps]
+        render = steps[names.index("Render the preview deploy config with the checked-out commit")]
+        self.assertIn('sha="$(git rev-parse HEAD)"', render["run"])
+        self.assertIn("production_deploy.py preview", render["run"])
+        deploy = steps[names.index("Deploy the PR head to staging")]
+        self.assertLess(names.index(render["name"]), names.index(deploy["name"]))
+        self.assertTrue(deploy["with"]["command"].startswith("deploy --config ${{ runner.temp }}/preview-deploy.json --env staging "))
+
     def test_cleanup_runs_default_branch_code_only(self):
         workflow = load("deploy-preview-cleanup.yml")
         self.assertEqual(set(workflow["on"]), {"pull_request_target", "workflow_dispatch"})
@@ -179,6 +189,23 @@ class DeployGateScript(unittest.TestCase):
         self.assertEqual(production["vars"]["CONTAINER_RELEASE"], self.SHA)
         self.assertFalse(set(production["vars"]) & set(production_deploy.CAPTURE_FLAGS))
         self.assertTrue(Path(config["main"]).is_absolute())
+
+    def test_preview_stamps_only_the_staging_build_and_refuses_a_malformed_sha(self):
+        out = self.root / "preview.json"
+        code, message = self.call("preview", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
+                                  "--sha", self.SHA, "--run-id", "900", "--attempt", "2")
+        self.assertEqual(code, 0, message)
+        config = json.loads(out.read_text())
+        self.assertEqual(config["env"]["staging"]["containers"][0]["image_vars"],
+                         {"BOT_BUILD_REVISION": self.SHA, "BOT_BUILD_ID": "900-2"})
+        self.assertNotIn("image_vars", config["env"]["production"]["containers"][0])
+        self.assertTrue(Path(config["env"]["staging"]["containers"][0]["image"]).is_absolute())
+        out.unlink()
+        for sha in ("unknown", self.SHA[:7], self.SHA.upper(), self.SHA + "a"):
+            code, _ = self.call("preview", "--config", str(ROOT / "wrangler/wrangler.toml"), "--out", str(out),
+                                "--sha", sha, "--run-id", "900", "--attempt", "2")
+            self.assertNotEqual(code, 0, sha)
+            self.assertFalse(out.exists(), sha)
 
     def test_render_refuses_a_deploy_id_for_another_commit(self):
         code, _ = self.call("render", "--config", str(ROOT / "wrangler/wrangler.toml"),

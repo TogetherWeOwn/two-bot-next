@@ -336,6 +336,7 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
         findings(pool, roles).await?.is_empty(),
         "clean plan drifted",
     )?;
+    runtime_login_probes(pool, roles).await?;
 
     exercise_music_grants(pool, roles).await?;
     exercise_voice_heat_grants(pool, roles).await?;
@@ -1317,6 +1318,203 @@ async fn migrator_ro_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx:
         "read-only login SET ROLE into migrator was not denied",
     )?;
     Ok(())
+}
+
+/// Runs the login check as `login` the way the bot does: one read-only
+/// transaction that must not even be assigned a write transaction id.
+async fn login_findings(pool: &PgPool, login: &str, sql: &str) -> Result<Vec<String>, sqlx::Error> {
+    let probe = PgPoolOptions::new()
+        .max_connections(1)
+        .connect_with(pool.connect_options().as_ref().clone().username(login))
+        .await?;
+    let result = async {
+        let mut tx = probe.begin().await?;
+        sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp;")
+            .execute(&mut *tx)
+            .await?;
+        let found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+            .fetch_all(&mut *tx)
+            .await?;
+        let wrote: bool = sqlx::query_scalar("SELECT pg_current_xact_id_if_assigned() IS NOT NULL")
+            .fetch_one(&mut *tx)
+            .await?;
+        tx.rollback().await?;
+        require(!wrote, "login check assigned a write transaction id")?;
+        Ok(found)
+    }
+    .await;
+    probe.close().await;
+    result
+}
+
+/// The runtime login check passes only for a login that inherits the runtime
+/// group's matrix privileges without owner, migrator or superuser powers, and
+/// names what is wrong for every other login without naming the login.
+async fn runtime_login_probes(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
+    let (migrator, runtime) = (&roles[0], &roles[1]);
+    let check = isolated(&database_roles::login_verification_sql(), roles);
+    let [member, stranger, noinherit, migrating] =
+        ["lm", "ls", "ln", "lg"].map(|suffix| format!("{runtime}_{suffix}"));
+    let setup = format!(
+        "CREATE ROLE {member} LOGIN; GRANT {runtime} TO {member};
+         CREATE ROLE {stranger} LOGIN; CREATE ROLE {noinherit} LOGIN NOINHERIT;
+         GRANT {runtime} TO {noinherit};
+         GRANT CONNECT ON DATABASE {db} TO {stranger}, {noinherit};
+         CREATE ROLE {migrating} LOGIN; GRANT {runtime}, {migrator} TO {migrating};",
+        db = sqlx::query_scalar::<_, String>("SELECT quote_ident(current_database())")
+            .fetch_one(pool)
+            .await?,
+    );
+    execute(pool, setup).await?;
+    let result = async {
+        let scratch: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(pool)
+            .await?;
+        let mut seen = Vec::new();
+
+        let found = login_findings(pool, &member, &check).await?;
+        require(found.is_empty(), "runtime member login did not pass")?;
+        let options = pool.connect_options().as_ref().clone().username(&member);
+        let reported = database_roles::verify_login(&options).await?;
+        // The member's username has no dot, so the branch line is empty.
+        let identity = format!(
+            "{}\n{}\n{scratch}\n",
+            options.get_host().to_ascii_lowercase(),
+            options.get_port()
+        );
+        let digest = <sha2::Sha256 as sha2::Digest>::digest(identity.as_bytes());
+        require(
+            reported.target == hex::encode(&digest[..8]),
+            "login check target is not the hashed host, port, database and branch",
+        )?;
+        // The shipped check names groups this cluster isolates, so the member
+        // fails it: the wrapper must return exactly those findings.
+        let unrewritten =
+            login_findings(pool, &member, &database_roles::login_verification_sql()).await?;
+        require(
+            !unrewritten.is_empty() && reported.findings == unrewritten,
+            "login check wrapper did not return the check's findings",
+        )?;
+
+        let stranger_found = login_findings(pool, &stranger, &check).await?;
+        for expected in [
+            "login is not a runtime group member",
+            "missing privilege: schema public/USAGE",
+            "missing privilege: public.member_levels/DELETE",
+        ] {
+            require(
+                stranger_found.iter().any(|f| f == expected),
+                "nonmember login finding missing",
+            )?;
+        }
+        seen.extend(stranger_found);
+
+        let noinherit_found = login_findings(pool, &noinherit, &check).await?;
+        require(
+            noinherit_found
+                .iter()
+                .any(|f| f == "login does not inherit the runtime group"),
+            "NOINHERIT login passed",
+        )?;
+        seen.extend(noinherit_found);
+
+        let migrating_found = login_findings(pool, &migrating, &check).await?;
+        require(
+            migrating_found
+                .iter()
+                .any(|f| f == "login is a migrator group member")
+                && migrating_found
+                    .iter()
+                    .any(|f| f == "login owns public.member_levels"),
+            "migrator member login passed",
+        )?;
+        seen.extend(migrating_found);
+
+        let superuser_found: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(check.clone()))
+            .fetch_all(pool)
+            .await?;
+        require(
+            superuser_found
+                .iter()
+                .any(|f| f == "login has attribute SUPERUSER"),
+            "superuser login passed",
+        )?;
+        seen.extend(superuser_found);
+
+        execute(
+            pool,
+            format!("REVOKE DELETE ON public.member_levels FROM {runtime}"),
+        )
+        .await?;
+        let revoked = login_findings(pool, &member, &check).await;
+        execute(
+            pool,
+            format!("GRANT DELETE ON public.member_levels TO {runtime}"),
+        )
+        .await?;
+        require(
+            revoked? == ["missing privilege: public.member_levels/DELETE"],
+            "revoked runtime privilege was not the only finding",
+        )?;
+
+        let absent_group = [
+            migrator.clone(),
+            format!("{runtime}_absent"),
+            roles[2].clone(),
+            roles[3].clone(),
+        ];
+        let absent = isolated(&database_roles::login_verification_sql(), &absent_group);
+        require(
+            login_findings(pool, &member, &absent).await? == ["runtime group missing"],
+            "absent runtime group was not reported",
+        )?;
+
+        let matrix_end = ") objects(schema_name, name, kind)";
+        require(
+            check.matches(matrix_end).count() == 1,
+            "matrix end not found",
+        )?;
+        let later = check.replace(
+            matrix_end,
+            ", ('public', 'zz_login_later', 'table')) objects(schema_name, name, kind)",
+        );
+        let before = login_findings(pool, &member, &later).await?;
+        require(
+            before == ["missing relation: public.zz_login_later"],
+            "absent table before its migration was not the only finding",
+        )?;
+        seen.extend(before);
+        execute(
+            pool,
+            format!(
+                "CREATE TABLE public.zz_login_later (id int);
+                 GRANT SELECT, INSERT, UPDATE, DELETE ON public.zz_login_later TO {runtime}"
+            ),
+        )
+        .await?;
+        let after = login_findings(pool, &member, &later).await;
+        execute(pool, "DROP TABLE public.zz_login_later".to_owned()).await?;
+        require(
+            after?.is_empty(),
+            "granted table after its migration did not pass",
+        )?;
+
+        let marker = scratch.split('_').next().unwrap_or(&scratch);
+        require(
+            seen.iter().all(|finding| !finding.contains(marker)),
+            "a login finding named the login or the database",
+        )
+    }
+    .await;
+    execute(
+        pool,
+        format!(
+            "DROP OWNED BY {member}, {stranger}, {noinherit}, {migrating};
+             DROP ROLE IF EXISTS {member}, {stranger}, {noinherit}, {migrating}"
+        ),
+    )
+    .await?;
+    result
 }
 
 async fn verifier_gap_regressions(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
