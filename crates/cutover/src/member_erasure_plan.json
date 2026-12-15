@@ -141,6 +141,11 @@
       "predicate": "guild_id = $1 AND member_id = $2"
     },
     {
+      "table": "member_level_role_choices",
+      "columns": ["member_id"],
+      "predicate": "guild_id = $1 AND member_id = $2"
+    },
+    {
       "table": "xp_cooldowns",
       "columns": ["member_id"],
       "predicate": "guild_id = $1 AND member_id = $2"

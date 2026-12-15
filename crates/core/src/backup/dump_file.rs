@@ -162,6 +162,7 @@ pub const DUMP_TABLES: &[&str] = &[
     "steam_member_erasure_fences",
     "music_member_erasure_fences",
     "guild_event_tools",
+    "member_level_role_choices",
 ];
 
 /// Tables first covered by v5. A v4 archive predates them and need not declare
@@ -285,6 +286,7 @@ pub const V18_ADDED_TABLES: &[&str] = &[
 pub const V19_ADDED_TABLES: &[&str] = &["steam_member_erasure_fences"];
 pub const V20_ADDED_TABLES: &[&str] = &["music_member_erasure_fences"];
 pub const V21_ADDED_TABLES: &[&str] = &["guild_event_tools"];
+pub const V22_ADDED_TABLES: &[&str] = &["member_level_role_choices"];
 
 /// Covered tables not created by the current cutover migration set, if any.
 /// Keep legacy data when such tables exist, but do not require nonexistent
@@ -342,8 +344,8 @@ pub fn is_destination_owned(table: &str, column: &str) -> bool {
         .any(|(owned_table, owned_column)| *owned_table == table && *owned_column == column)
 }
 
-/// Write complete v21 coverage and read historical v3–v20 archives.
-pub const DUMP_VERSION: u32 = 21;
+/// Write complete v22 coverage and read historical v3–v21 archives.
+pub const DUMP_VERSION: u32 = 22;
 
 /// A table name in the dump, validated against [`DUMP_TABLES`].
 pub type DumpTable = String;
@@ -1183,6 +1185,7 @@ fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
         .iter()
         .copied()
         .enumerate()
+        .filter(|(_, name)| !matches!(version, Some(3..=21)) || !V22_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=20)) || !V21_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=19)) || !V20_ADDED_TABLES.contains(name))
         .filter(|(_, name)| !matches!(version, Some(3..=18)) || !V19_ADDED_TABLES.contains(name))
@@ -1359,6 +1362,7 @@ mod tests {
         (19, &["steam_member_erasure_fences"]),
         (20, &["music_member_erasure_fences"]),
         (21, &["guild_event_tools"]),
+        (22, &["member_level_role_choices"]),
     ];
 
     fn fixture_tables_after(version: u64) -> impl Iterator<Item = &'static str> {

@@ -76,6 +76,7 @@ BEGIN
         VALUES (k, g, '101', '102', k, u, 'closed', now());
       INSERT INTO member_beacon_opt_outs (guild_id, member_id) VALUES (g, u);
       INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES (g, u);
+      INSERT INTO member_level_role_choices (guild_id, member_id, opted_in) VALUES (g, u, false);
       INSERT INTO moderation_audit
         (request_id, guild_id, actor_id, action, target_id, reason, outcome, idempotency_key, metadata_json, created_at)
         VALUES (k, g, u, 'warn', u, 'fixture', 'ok', k, '{}', '2026-10-01T00:00:00Z');

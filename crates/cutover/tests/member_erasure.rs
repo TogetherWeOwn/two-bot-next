@@ -1050,6 +1050,7 @@ async fn privacy_delete_erases_voice_seeding_in_the_requested_guild() {
         "lobby_beacons",
         "member_beacon_opt_outs",
         "member_leaderboard_opt_outs",
+        "member_level_role_choices",
     ];
     request_user_deletion(pool, GUILD, USER).await.unwrap();
     let erasure = run_retention(pool, RetentionMode::Execute).await.unwrap();

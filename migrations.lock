@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0509_member_level_role_choices.sql": {
+      "sha256": "f8acce635cec9446d7bc0a457835f039e38df40ad1755f0493de5669b7f44e6c",
+      "justification": "Store each member's level reward role choice so roles go only to members who chose them."
+    },
     "crates/cutover/migrations/0508_music_playlists.sql": {
       "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
       "justification": "Store private member playlists and their ordered recording IDs."

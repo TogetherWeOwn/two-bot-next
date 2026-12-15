@@ -851,6 +851,15 @@ impl LevelingRuntime {
         guild: &str,
         level: u64,
     ) -> Result<(), RoleApplicationError> {
+        // Level roles are the member's choice: only an opted-in member gets one.
+        let member = request.member_id.to_string();
+        if leveling_store::level_role_choice(&self.pool, guild, &member)
+            .await
+            .map_err(LevelingStoreError::from)?
+            != Some(true)
+        {
+            return Ok(());
+        }
         let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
         if rewards.is_empty() {
             return Ok(());
@@ -1416,6 +1425,9 @@ mod tests {
                 .bind(member.to_string())
                 .bind(xp)
                 .execute(db.pool())
+                .await
+                .unwrap();
+            leveling_store::set_level_role_choice(db.pool(), "100", &member.to_string(), true)
                 .await
                 .unwrap();
         }

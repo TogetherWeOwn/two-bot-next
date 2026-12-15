@@ -184,6 +184,12 @@ can remove them on request.
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
+Level reward roles go only to members who chose them. `member_level_role_choices` keeps one row per
+member who chose: `opted_in` true grants the rungs their level has earned, false means they withdrew.
+With no row a member gets no new level role and keeps any role they already hold. Member erasure
+deletes the row. A release older than migration 0509 grants level roles on every level-up, so a
+release that lets members choose must ship after one that enforces the choice: an automatic rollback
+then restores an image that still honors every saved choice.
 `/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.

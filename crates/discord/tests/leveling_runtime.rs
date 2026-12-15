@@ -109,6 +109,12 @@ impl TestDb {
         .await
         .unwrap();
     }
+    /// The member chose level roles (they are opt-in).
+    async fn opt_in(&self) {
+        store::set_level_role_choice(&self.pool, &GUILD.to_string(), &MEMBER.to_string(), true)
+            .await
+            .unwrap();
+    }
     async fn close(self) {
         self.fixture.close().await.expect("drop test database");
     }
@@ -235,6 +241,7 @@ async fn routed_rank_optional_member_and_fixed_public_top_ten_match_legacy() {
 async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
     let db = TestDb::new().await;
     db.seed(90).await;
+    db.opt_in().await;
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, json!({"roles":[]})),
@@ -323,6 +330,7 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
 async fn eligibility_unknown_duration_reconnect_and_session_mode_are_preserved() {
     let db = TestDb::new().await;
     db.seed(90).await;
+    db.opt_in().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let pipeline = OrderedLevelingPipeline::new(
         MemStore::new(),
@@ -393,6 +401,7 @@ async fn eligibility_unknown_duration_reconnect_and_session_mode_are_preserved()
 async fn dry_run_and_guild_fence_preserve_xp_without_private_interaction_dispatch() {
     let db = TestDb::new().await;
     db.seed(90).await;
+    db.opt_in().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(204)).await;
     let runtime = LevelingRuntime::new(
         db.pool.clone(),
@@ -433,6 +442,7 @@ async fn dry_run_and_guild_fence_preserve_xp_without_private_interaction_dispatc
 async fn gateway_reward_and_interaction_executor_errors_propagate() {
     let db = TestDb::new().await;
     db.seed(90).await;
+    db.opt_in().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(403)).await;
     let pipeline = OrderedLevelingPipeline::new(
         MemStore::new(),
@@ -912,4 +922,124 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
             .unwrap();
     assert_eq!(progress.streak_days, 0);
     db.close().await;
+}
+
+/// Discord for one member: their roles, and role writes that change them.
+async fn role_discord(held: Arc<std::sync::Mutex<Vec<String>>>) -> MockRest {
+    MockRest::with_responder(move |request| {
+        let path = request
+            .path
+            .strip_prefix("/api/v10")
+            .unwrap_or(&request.path);
+        let member_path = format!("/guilds/{GUILD}/members/{MEMBER}");
+        let mut held = held.lock().unwrap();
+        match (request.method.as_str(), path) {
+            ("GET", path) if path == member_path => {
+                ScriptedResponse::json(200, json!({"user":user(MEMBER),"roles":*held}))
+            }
+            (method @ ("PUT" | "DELETE"), path)
+                if path.starts_with(&format!("{member_path}/roles/")) =>
+            {
+                let role = path.rsplit('/').next().unwrap_or_default().to_owned();
+                held.retain(|id| *id != role);
+                if method == "PUT" {
+                    held.push(role);
+                }
+                ScriptedResponse::status(204)
+            }
+            _ => ScriptedResponse::status(500),
+        }
+    })
+    .await
+}
+
+fn muted_voice(channel: Option<u64>) -> Event {
+    let mut event = voice(channel);
+    if let Event::VoiceStateUpdate(state) = &mut event {
+        state.0.self_mute = true;
+    }
+    event
+}
+
+/// One UTC day's 20 muted voice minutes: 100 voice XP, no message.
+async fn quiet_voice_day(pipeline: &OrderedLevelingPipeline<MemStore>, day: i64) -> bool {
+    let start = day * 86_400;
+    pipeline
+        .handle_at(
+            &muted_voice(Some(CHANNEL)),
+            &at(start),
+            MessageEligibility::default(),
+        )
+        .await
+        .unwrap();
+    pipeline
+        .handle_at(
+            &voice(None),
+            &at(start + 20 * 60),
+            MessageEligibility::default(),
+        )
+        .await
+        .unwrap()
+        .first()
+        .is_some_and(|award| award.leveled_up)
+}
+
+/// Level reward roles are the member's choice. Twenty muted voice minutes
+/// reach level 1 in every mode, but only a member who opted in gets the
+/// rung; one who never chose or who withdrew gets no role write at all.
+#[tokio::test(flavor = "current_thread")]
+async fn level_roles_go_only_to_members_who_chose_them() {
+    if std::env::var("TWO_TEST_DATABASE_URL").is_err() {
+        eprintln!("SKIP level role choice: TWO_TEST_DATABASE_URL is not set");
+        return;
+    }
+    for mode in [
+        OnboardingMode::Legacy,
+        OnboardingMode::Anchor,
+        OnboardingMode::Session,
+    ] {
+        for choice in [None, Some(false), Some(true)] {
+            let db = TestDb::new().await;
+            db.seed(0).await;
+            if let Some(opted_in) = choice {
+                store::set_level_role_choice(
+                    &db.pool,
+                    &GUILD.to_string(),
+                    &MEMBER.to_string(),
+                    opted_in,
+                )
+                .await
+                .unwrap();
+            }
+            let held = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+            let mock = role_discord(Arc::clone(&held)).await;
+            let pipeline = OrderedLevelingPipeline::new(
+                MemStore::new(),
+                Some(runtime(db.pool.clone(), &mock, mode)),
+            );
+            assert!(
+                quiet_voice_day(&pipeline, 0).await,
+                "{mode:?} {choice:?}: 20 muted minutes reach level 1"
+            );
+            let granted = choice == Some(true) && mode != OnboardingMode::Session;
+            let expected = if granted {
+                vec![ROLE.to_owned()]
+            } else {
+                vec![]
+            };
+            let roles = held.lock().unwrap().clone();
+            eprintln!(
+                "level roles | {mode:?} | choice {choice:?} | muted voice 20 min | roles {roles:?}"
+            );
+            assert_eq!(roles, expected, "{mode:?} {choice:?}");
+            if !granted {
+                assert!(
+                    mock.requests().is_empty(),
+                    "{mode:?} {choice:?}: no Discord request"
+                );
+            }
+            mock.shutdown().await;
+            db.close().await;
+        }
+    }
 }

@@ -16,6 +16,9 @@ SELECT guild_id, member_id FROM voice_seeding_daily;
 INSERT INTO member_leaderboard_opt_outs (guild_id, member_id)
 SELECT guild_id, member_id FROM voice_seeding_daily;
 
+INSERT INTO member_level_role_choices (guild_id, member_id, opted_in)
+SELECT guild_id, member_id, true FROM voice_seeding_daily;
+
 INSERT INTO voice_spark_events
     (guild_id, starter_id, joiner_id, pair_low_id, pair_high_id, idempotency_key,
      season_id, channel_id, solo_wait_seconds, overlap_seconds, starter_xp, joiner_xp, occurred_at)
