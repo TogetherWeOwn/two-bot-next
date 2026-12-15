@@ -50,8 +50,8 @@ class MusicRoomAudit(unittest.TestCase):
                          [1, 1, 0, 1])
 
     def test_a_managed_subscriber_role_alone_opens_and_closes_rooms_and_a_bot_role_changes_no_count(self):
-        subscriber = {"id": "7", "permissions": str(APP_COMMANDS), "managed": True, "tags": {"integration_id": "44"}}
-        bot = {"id": "9", "permissions": str(APP_COMMANDS), "managed": True, "tags": {"bot_id": "45"}}
+        subscriber = {"id": "7", "permissions": str(APP_COMMANDS), "managed": True, "tags": {"integration_id": "400000000000000044"}}
+        bot = {"id": "9", "permissions": str(APP_COMMANDS), "managed": True, "tags": {"bot_id": "400000000000000045"}}
         channels = [room("1"), room("2"), room("3", 2, overwrite(GUILD, allow=APP_COMMANDS), overwrite("7", deny=CONNECT))]
         base = [{"id": GUILD, "permissions": str(VIEW | CONNECT)}]
         counts, _ = audit(GUILD, base + [subscriber], channels)
@@ -93,6 +93,30 @@ class MusicRoomAudit(unittest.TestCase):
             with self.subTest(name), self.assertRaises(Incomplete):
                 audit(GUILD, roles, channels)
 
+    def test_role_tags_that_are_not_discord_shaped_fail_and_valid_managed_tags_still_count(self):
+        everyone = {"id": GUILD, "permissions": EVERYONE}
+        denied = [room("1", 2, overwrite("7", deny=APP_COMMANDS))]
+        for tags in ({"integration_id": "400000000000000001"}, {"premium_subscriber": None},
+                     {"subscription_listing_id": "400000000000000001", "available_for_purchase": None}, {"guild_connections": None}):
+            with self.subTest(tags):
+                counts, _ = audit(GUILD, [everyone, {"id": "7", "permissions": "0", "managed": True, "tags": tags}], denied)
+                self.assertEqual([counts["effective_rooms_closed_to_a_role"], counts["bot_roles_left_out"]], [1, 0])
+        counts, _ = audit(GUILD, [everyone, {"id": "7", "permissions": "0", "managed": True, "tags": {"bot_id": "400000000000000001"}}], denied)
+        self.assertEqual([counts["effective_rooms_closed_to_a_role"], counts["bot_roles_left_out"]], [0, 1])
+        for label, role in {
+            "a null bot_id": {"managed": True, "tags": {"bot_id": None}},
+            "a bot_id that is no ID": {"managed": True, "tags": {"bot_id": "bot"}},
+            "a numeric integration_id": {"managed": True, "tags": {"integration_id": 400000000000000001}},
+            "premium_subscriber set to true": {"managed": True, "tags": {"premium_subscriber": True}},
+            "an unknown tag": {"managed": True, "tags": {"team_id": "400000000000000001"}},
+            "tags that are a list": {"managed": True, "tags": ["bot_id"]},
+            "a bot role that is not managed": {"managed": False, "tags": {"bot_id": "400000000000000001"}},
+            "managed that is not a boolean": {"managed": "yes"},
+        }.items():
+            with self.subTest(label), self.assertRaises(Incomplete) as caught:
+                audit(GUILD, [everyone, {"id": "7", "permissions": "0", **role}], denied)
+            self.assertNotIn("400000000000000001", str(caught.exception))
+
     def test_the_mapping_names_rooms_only_for_a_key_holder_who_matches_every_row_once(self):
         roles = [{"id": GUILD, "permissions": EVERYONE}]
         ids = ["200000000000000001", "200000000000000002", "200000000000000003"]
@@ -110,6 +134,12 @@ class MusicRoomAudit(unittest.TestCase):
             "a repeated row": (KEY, [*rows, rows[0]], ids),
             "a malformed row": (KEY, [*rows, {"room": "x"}], ids),
             "a malformed key": ("ab", rows, ids),
+            "a row with only its digest": (KEY, [{"room": row["room"]} for row in rows], ids),
+            "a row that shows no exception": (KEY, [rows[0], {**rows[1], "lacks": [], "explicit_deny": [], "raw_role_deny": []}], ids),
+            "a row whose causes disagree": (KEY, [rows[0], {**rows[1], "explicit_deny": []}], ids),
+            "a row naming an unknown permission": (KEY, [rows[0], {**rows[1], "raw_role_deny": ["speak"]}], ids),
+            "a row with an extra field": (KEY, [rows[0], {**rows[1], "name": "lobby"}], ids),
+            "a row with a negative role count": (KEY, [rows[0], {**rows[1], "roles_that_close": -1}], ids),
         }
         for name, args in rejected.items():
             with self.subTest(name), self.assertRaises(Incomplete) as caught:

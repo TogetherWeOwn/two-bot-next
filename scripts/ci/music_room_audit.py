@@ -12,14 +12,16 @@ that role opens or closes (effective access). Only bot roles (tags.bot_id) are l
 integration, subscriber and booster roles belong to members. Raw role overwrite denies are counted
 separately, whether or not they change anyone's access.
 
-Missing @everyone, an empty or malformed role or channel list, no voice rooms or an overwrite for
-an unknown role fails the audit instead of reporting a clean server.
+Missing @everyone, an empty or malformed role or channel list, role tags that are not Discord's
+shape (an ID, or a flag present as null), no voice rooms or an overwrite for an unknown role fails
+the audit instead of reporting a clean server.
 
 With AUDIT_MAPPING_KEY (64 hex) and AUDIT_MAPPING_PATH set, the audit also writes one row per
 exception room, keyed by HMAC-SHA256(key, room ID) instead of the ID. Only a holder of the key
 can match rows to rooms: `music_room_audit.py reconcile <mapping>` with the key in
 AUDIT_MAPPING_KEY and the room IDs they can see on stdin. Reconciliation fails unless every row
-matches exactly one of those IDs; its errors give counts, never an ID or digest.
+shows why its room is listed and matches exactly one of those IDs; its errors give counts, never
+an ID or digest.
 """
 import hashlib
 import hmac
@@ -80,6 +82,21 @@ def bits(value, what):
     return int(value)
 
 
+# Discord's role tags: IDs, or flags that are present with a null value. Any other shape fails the audit.
+ID_TAGS = {"bot_id", "integration_id", "subscription_listing_id"}
+FLAG_TAGS = {"premium_subscriber", "available_for_purchase", "guild_connections"}
+
+
+def role_tags(role):
+    tags = role.get("tags", {})
+    need(isinstance(tags, dict) and set(tags) <= ID_TAGS | FLAG_TAGS, "a role has unknown tags")
+    for name, value in tags.items():
+        need(value is None if name in FLAG_TAGS else is_id(value), "a role has malformed tags")
+    need(isinstance(role.get("managed", False), bool) and ("bot_id" not in tags or role.get("managed") is True),
+         "a role's managed flag disagrees with its tags")
+    return tags
+
+
 def parse_roles(guild_id, roles):
     """@everyone's permissions, {role ID: permissions} for roles a member can hold, and the bot role IDs."""
     need(isinstance(roles, list) and roles, "the role list is empty or malformed")
@@ -89,8 +106,7 @@ def parse_roles(guild_id, roles):
         need(role["id"] not in seen, "a role ID repeats")
         seen.add(role["id"])
         permissions = bits(role.get("permissions"), "a role")
-        tags = role.get("tags") or {}
-        need(isinstance(tags, dict), "a role has malformed tags")
+        tags = role_tags(role)
         if role["id"] == guild_id:
             everyone = permissions
         elif "bot_id" in tags:
@@ -166,11 +182,28 @@ def digest(key, room_id):
     return hmac.new(bytes.fromhex(key), room_id.encode(), hashlib.sha256).hexdigest()
 
 
+def is_evidence(row):
+    """A mapping row exactly as audit writes it: its digest and why the room is an exception."""
+    names = ("lacks", "explicit_deny", "base_missing", "raw_role_deny")
+    counts = ("roles_that_open", "roles_that_close")
+    if not (isinstance(row, dict) and set(row) == {"room", *names, *counts} and isinstance(row["room"], str)
+            and KEY.fullmatch(row["room"])):
+        return False
+    if not all(isinstance(row[name], list) and len(set(row[name])) == len(row[name]) and set(row[name]) <= set(BITS)
+               and all(isinstance(bit, str) for bit in row[name]) for name in names):
+        return False
+    if not all(type(row[count]) is int and row[count] >= 0 for count in counts):
+        return False
+    lacks, explicit, base = (set(row[name]) for name in names[:3])
+    return explicit | base == lacks and not explicit & base and bool(lacks or row["raw_role_deny"] or row["roles_that_close"])
+
+
 def reconcile(key, rows, lines):
     """Each mapping row with the one room ID it matches. Fails unless every row matches exactly one ID."""
     need(isinstance(key, str) and KEY.fullmatch(key), "the key is not 64 hex characters")
-    need(isinstance(rows, list) and all(isinstance(row, dict) and isinstance(row.get("room"), str)
-                                        and KEY.fullmatch(row["room"]) for row in rows), "the mapping is malformed")
+    need(isinstance(rows, list), "the mapping is malformed")
+    missing = sum(1 for row in rows if not is_evidence(row))
+    need(not missing, f"{missing} mapping rows do not show why their room is listed")
     by_digest = {row["room"]: row for row in rows}
     need(len(by_digest) == len(rows), f"{len(rows) - len(by_digest)} mapping rows repeat")
     ids = [line.strip() for line in lines if line.strip()]
