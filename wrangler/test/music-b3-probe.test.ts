@@ -110,6 +110,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
 }
 
 const existing = (run: ReturnType<typeof staging>) => assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), EXISTING);
+const restoredBy = async (...args: Parameters<typeof restore>) => (await restore(...args)).restored;
 
 test("every case runs through a synthetic session, reaches only Discord, and leaves the member's overwrite as it was", async (t) => {
   const run = staging(t);
@@ -221,28 +222,71 @@ test("a failed setup, a failed call or a cut-off run still leaves the member's o
 
   // Cancelled mid-case: the overwrite is still applied and the journal says so. The cleanup step restores it.
   const cut = staging(t);
-  await cut.journal.write({ room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny } });
+  await cut.journal.write({ room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny }, applied: { allow: EXISTING.allow, deny: String(1n << 10n) } });
   cut.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) });
-  assert.equal(await restore(cut), true);
+  assert.equal(await restoredBy(cut), true);
   existing(cut);
   assert.equal(cut.saved(), null);
 });
 
+test("a change to the listener's overwrite made outside the run stays, and the run says so instead of undoing it", async (t) => {
+  // Someone else's change during or between cases: deny Manage Messages, which no case uses.
+  const edit = { type: 1, allow: EXISTING.allow, deny: String(1n << 13n) };
+  const kept = "the listener's overwrite was changed outside the run, so it was left as it is";
+  const during = (call: number) => (run: ReturnType<typeof staging>) => {
+    let calls = 0;
+    return { probe: async (...args: [string, string, string, string]) => {
+      if (++calls === call) run.overwrites.set(`${ROOM}:${MEMBER}`, edit);
+      return run.probe(...args);
+    } };
+  };
+  const between = (run: ReturnType<typeof staging>) => {
+    let reads = 0;
+    // The seventh read of the room is the permitted Previous call's last; the edit lands before the first denial.
+    return { discord: { ...run.discord, channel: async (id: string) => {
+      const answer = await run.discord.channel(id);
+      if (id === ROOM && ++reads === 7) run.overwrites.set(`${ROOM}:${MEMBER}`, edit);
+      return answer;
+    } } };
+  };
+  // Once the first denial is undone and journaled as such, someone sets the very overwrite that denial had written.
+  const same = (run: ReturnType<typeof staging>) => {
+    let settled = 0;
+    return { journal: { ...run.journal, write: async (state: { applied: unknown }) => {
+      await run.journal.write(state);
+      if (state.applied === null && ++settled === 2) run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 31n) });
+    } } };
+  };
+  for (const [label, change, writes, edited] of [["during a permitted play, before any write of the run's", during(1), [], edit],
+    ["during a denial, after the run's write", during(4), ["put"], edit], ["between cases, before the run's first write", between, [], edit],
+    ["to the value of a denial the run already undid", same, ["put", "put"], { type: 1, allow: EXISTING.allow, deny: String(1n << 31n) }]] as const) {
+    const run = staging(t);
+    const receipts = await runCases({ ...run, revision: REVISION, ...change(run) });
+    assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), edited, `${label}: the edit stays`);
+    assert.deepEqual(run.writes, writes, `${label}: the run wrote only its own denial`);
+    assert.ok(receipts.some((receipt) => receipt.ok === false && receipt.case !== "final restore"), `${label}: a case fails`);
+    assert.deepEqual(receipts.at(-1), { case: "final restore", restored: false, error: kept }, label);
+    assert.notEqual(run.saved(), null, `${label}: the journal stays for an operator`);
+    assert.deepEqual(await restore(run), { restored: false, error: kept }, `${label}: a repeat restore still writes nothing`);
+    assert.deepEqual(run.writes, writes, `${label}: still only the run's own write`);
+  }
+});
+
 test("cleanup writes nothing when this run changed nothing", async (t) => {
   const untouched = staging(t);
-  assert.equal(await restore(untouched), true, "no journal: nothing to restore");
+  assert.equal(await restoredBy(untouched), true, "no journal: nothing to restore");
   const settled = staging(t);
-  await settled.journal.write({ room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny } });
-  assert.equal(await restore(settled), true, "the room already matches the snapshot");
+  await settled.journal.write({ room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny }, applied: null });
+  assert.equal(await restoredBy(settled), true, "the room already matches the snapshot");
   for (const run of [untouched, settled]) {
     assert.deepEqual(run.writes, []);
     existing(run);
   }
   const none = staging(t);
   none.overwrites.clear();
-  await none.journal.write({ room: ROOM, member: MEMBER, original: null });
+  await none.journal.write({ room: ROOM, member: MEMBER, original: null, applied: { allow: "0", deny: String(1n << 20n) } });
   none.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: "0", deny: String(1n << 20n) });
-  assert.equal(await restore(none), true);
+  assert.equal(await restoredBy(none), true);
   assert.deepEqual([none.writes, none.overwrites.size], [["delete"], 0], "an overwrite only this run added is removed");
 });
 
@@ -311,6 +355,7 @@ test("a start counts on the candidate only with every permission read and no mis
     assert.equal(outcome(started(action), 0n, "candidate"), "unproven", `candidate ${action} without permission reads`);
     assert.equal(outcome(checked(action), 0n, "candidate"), "allowed", `candidate ${action} with whole evidence`);
     assert.equal(outcome({ ...checked(action), permissions: null }, 0n, "candidate"), "unproven", `candidate ${action}, no permissions`);
+    assert.equal(outcome({ ...checked(action), permissions: { missing: [] } } as never, 0n, "candidate"), "unproven", `candidate ${action}, no overwrite field`);
     assert.equal(outcome(checked(action, ["connect"]), 0n, "candidate"), "unproven", `candidate ${action}, a bit missing`);
     const partial = checked(action);
     partial.reads.splice(2, 1);
@@ -483,6 +528,19 @@ test("on either revision, a denial that is not in effect for the member before a
   for (const run of [ignored, elsewhere, reverted]) existing(run);
 });
 
+test("a stop's answer waits for the player's release, so the next call finds the session over however late the release is", async (t) => {
+  const onStop = MusicBot.prototype.onStop;
+  t.mock.method(MusicBot.prototype, "onStop", async function (this: MusicBot, ...args: Parameters<typeof onStop>) {
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    return onStop.apply(this, args);
+  });
+  const run = staging(t);
+  const receipts = await runCases({ ...run, revision: REVISION });
+  assert.deepEqual(receipts.slice(-3).map(({ case: name, outcome, ok }) => [name, outcome, ok]),
+    [["present, permitted: stop", "allowed", true], ["after stop: resume", "none", true], ["final restore", undefined, undefined]]);
+  existing(run);
+});
+
 test("a voice 404 that is not Unknown Voice State leaves the member's whereabouts unknown, not absent", async (t) => {
   const run = staging(t);
   run.faults.read = (path) => path === `/guilds/${GUILD}/voice-states/${ABSENT}` ? new Response(null, { status: 404 }) : undefined;
@@ -526,20 +584,22 @@ test("a voice answer without this member, this guild and a room ID is unknown to
 });
 
 test("restore writes nothing for a malformed or wrong-target snapshot, or a room without whole permission data", async (t) => {
-  const good = { room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny } };
+  const good = { room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny }, applied: { allow: EXISTING.allow, deny: String(1n << 10n) } };
   const snapshots: [string, unknown][] = [
     ["original false", { ...good, original: false }], ["original a string", { ...good, original: "0" }],
     ["original without deny", { ...good, original: { allow: "0" } }], ["original with a number", { ...good, original: { allow: 0, deny: "0" } }],
     ["original with an extra field", { ...good, original: { ...good.original, type: 0 } }], ["a room that is no ID", { ...good, room: "room" }],
     ["no member", { room: ROOM, original: null }], ["another room", { ...good, room: OTHER }],
     ["another member", { ...good, member: ABSENT }],
+    ["no record of the run's own change", { room: ROOM, member: MEMBER, original: good.original }],
+    ["the run's own change malformed", { ...good, applied: { deny: "1024" } }],
   ];
   for (const [label, saved] of snapshots) {
     const run = staging(t);
     run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) });
     run.overwrites.set(`${OTHER}:${MEMBER}`, EXISTING);
     await run.journal.write(saved);
-    assert.equal(await restore(run), false, label);
+    assert.deepEqual(await restore(run), { restored: false, error: "the journal is not a snapshot of the fixture room's listener" }, label);
     assert.deepEqual(run.writes, [], `${label}: nothing written`);
     assert.notEqual(run.saved(), null, `${label}: the journal stays for an operator`);
   }
@@ -550,12 +610,16 @@ test("restore writes nothing for a malformed or wrong-target snapshot, or a room
     ["an overwrite without allow", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2, permission_overwrites: [{ id: MEMBER, type: 1, deny: "0" }] })],
     ["the member twice", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2,
       permission_overwrites: [{ id: MEMBER, ...EXISTING }, { id: MEMBER, ...EXISTING, deny: "1024" }] })],
+    // Read as "no overwrite", either would let a restore delete or replace the listener's real one.
+    ["the member's overwrite with an empty ID", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2, permission_overwrites: [{ ...EXISTING, id: "" }] })],
+    ["a role listed twice", () => Response.json({ id: ROOM, guild_id: GUILD, type: 2,
+      permission_overwrites: [{ id: MEMBER, ...EXISTING }, { id: GUILD, type: 0, allow: "0", deny: "0" }, { id: GUILD, type: 0, allow: "0", deny: "1024" }] })],
   ];
   for (const [label, room] of rooms) {
     const run = staging(t);
     run.faults.runner = (path) => path === `/channels/${ROOM}` ? room(path) : undefined;
     await run.journal.write({ ...good, original: null });
-    assert.equal(await restore(run), false, `restore, ${label}`);
+    assert.equal(await restoredBy(run), false, `restore, ${label}`);
     assert.deepEqual(run.writes, [], `restore, ${label}: nothing written`);
     const fresh = staging(t);
     fresh.faults.runner = run.faults.runner;
@@ -611,9 +675,9 @@ test("restore never reads or writes a room but the fixture's, whatever the journ
       reads.push(path);
       return path === `/channels/${ROOM}` && roomReply !== ROOM ? named(roomReply)(run) : path === `/channels/${OTHER}` ? named(otherReply)(run) : undefined;
     };
-    await run.journal.write({ room, member, original: { allow: EXISTING.allow, deny: EXISTING.deny } });
+    await run.journal.write({ room, member, original: { allow: EXISTING.allow, deny: EXISTING.deny }, applied: { allow: denied.allow, deny: denied.deny } });
     const intact = room === ROOM && member === MEMBER && roomReply === ROOM;
-    assert.equal(await restore(run), intact, label);
+    assert.equal(await restoredBy(run), intact, label);
     assert.deepEqual(run.overwrites.get(`${OTHER}:${MEMBER}`), denied, `${label}: the other room is untouched`);
     assert.ok(reads.every((path) => !path.includes(OTHER)), `${label}: the other room is never read`);
     assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), intact ? { type: 1, ...EXISTING } : denied, label);
@@ -625,16 +689,16 @@ test("restore puts back exactly the snapshot and a retry changes nothing", async
   for (const original of [{ allow: EXISTING.allow, deny: EXISTING.deny }, null]) {
     const run = staging(t);
     if (!original) run.overwrites.delete(`${ROOM}:${MEMBER}`);
-    await run.journal.write({ room: ROOM, member: MEMBER, original });
+    await run.journal.write({ room: ROOM, member: MEMBER, original, applied: { allow: "0", deny: String(1n << 20n) } });
     run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: "0", deny: String(1n << 20n) });
     const kept = { ...run.journal, clear: async () => {} };
-    assert.equal(await restore({ ...run, journal: kept }), true);
+    assert.equal(await restoredBy({ ...run, journal: kept }), true);
     assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), original ? { type: 1, ...original } : undefined);
     const writes = run.writes.length;
-    assert.equal(await restore({ ...run, journal: kept }), true, "a retry with the journal still there");
-    assert.equal(await restore(run), true);
+    assert.equal(await restoredBy({ ...run, journal: kept }), true, "a retry with the journal still there");
+    assert.equal(await restoredBy(run), true);
     assert.deepEqual([run.writes.length, run.saved()], [writes, null], "the retries wrote nothing and cleared the journal");
-    assert.equal(await restore(run), true, "a retry after the journal is cleared");
+    assert.equal(await restoredBy(run), true, "a retry after the journal is cleared");
     assert.equal(run.writes.length, writes);
   }
 });
@@ -653,11 +717,12 @@ test("the cleanup command restores only the listener the workflow names, and kee
     return { code, writes: run.writes, kept: existsSync(path), listener: run.overwrites.get(`${ROOM}:${MEMBER}`),
       other: run.overwrites.get(`${ROOM}:${ABSENT}`) };
   };
-  const listener = { room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny } };
+  const listener = { room: ROOM, member: MEMBER, original: { allow: EXISTING.allow, deny: EXISTING.deny }, applied: { allow: EXISTING.allow, deny: String(1n << 10n) } };
   const restored = await cleanup(listener, MEMBER);
   assert.deepEqual([restored.code, restored.writes, restored.kept, restored.listener], [0, ["put"], false, EXISTING]);
   for (const [label, journal, member] of [
-    ["another member's snapshot", { room: ROOM, member: ABSENT, original: null }, MEMBER],
+    ["another member's snapshot", { room: ROOM, member: ABSENT, original: null, applied: null }, MEMBER],
+    ["the listener's overwrite changed outside the run", { ...listener, applied: null }, MEMBER],
     ["the listener unknown", listener, undefined],
     ["the listener blank", listener, ""],
     ["another listener named", listener, ABSENT],
@@ -673,7 +738,7 @@ test("the cleanup command restores only the listener the workflow names, and kee
 test("a journal that exists but cannot be read or holds no snapshot fails the restore without writing", async (t) => {
   const run = staging(t);
   const unreadable = { ...run.journal, read: async () => { throw Error("EACCES"); } };
-  assert.equal(await restore({ ...run, journal: unreadable }), false);
+  assert.equal(await restoredBy({ ...run, journal: unreadable }), false);
   assert.deepEqual(run.writes, []);
   const dir = await mkdtemp(join(tmpdir(), "b3-journal-"));
   t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
@@ -682,13 +747,13 @@ test("a journal that exists but cannot be read or holds no snapshot fails the re
     const held = staging(t);
     held.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(1n << 10n) });
     await held.journal.write(value);
-    assert.equal(await restore(held), false, `journal ${JSON.stringify(value)}`);
+    assert.equal(await restoredBy(held), false, `journal ${JSON.stringify(value)}`);
     assert.deepEqual([held.writes, held.saved()], [[], value], `journal ${JSON.stringify(value)}: no write, evidence kept`);
   }
   for (const [name, text] of [["torn.json", "{\"room\":"], ["empty.json", "{}"], ["blank.json", ""], ["null.json", "null"],
     ["false.json", "false"], ["zero.json", "0"], ["string.json", "\"\""]]) {
     await writeFile(join(dir, name), text);
-    assert.equal(await restore({ ...run, journal: fileJournal(join(dir, name)) }), false, name);
+    assert.equal(await restoredBy({ ...run, journal: fileJournal(join(dir, name)) }), false, name);
     assert.ok(existsSync(join(dir, name)), `${name}: the journal stays for an operator`);
   }
   assert.deepEqual(run.writes, []);
@@ -737,6 +802,7 @@ test("the probe answers only an authorized, unexpired POST and isolates the musi
   assert.equal((await run.call(body, { method: "GET" })).status, 404);
   assert.equal((await run.call(body, { path: "/interactions" })).status, 404);
   assert.equal((await run.call({ ...body, action: "join" })).status, 400);
+  for (const input of [null, [], "play", 1]) assert.equal((await run.call(input)).status, 400, `a body of ${JSON.stringify(input)}`);
   assert.equal((await run.call({ ...body, channel_id: PAST_LAST_ID })).status, 400, "a room past Discord's largest ID");
   assert.equal((await run.call({ ...body, nonce: undefined })).status, 400, "an answer can be tied to its call only by a nonce");
   assert.equal((await staging(t, { expires: Date.now() - 1 }).call(body)).status, 404);

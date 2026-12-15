@@ -37,7 +37,8 @@ def verify(name, manifest):
     if not isinstance(entry, dict):
         raise Refused("unknown candidate")
     commit, trees = entry.get("commit"), entry.get("trees")
-    if not isinstance(commit, str) or not OBJECT.fullmatch(commit) or not isinstance(trees, dict) or set(trees) != set(PATHS):
+    if (not isinstance(commit, str) or not OBJECT.fullmatch(commit) or not isinstance(trees, dict) or set(trees) != set(PATHS)
+            or not all(isinstance(tree, str) and OBJECT.fullmatch(tree) for tree in trees.values())):
         raise Refused("malformed candidate")
     if git("cat-file", "-t", commit) != "commit":
         raise Refused("pinned commit is not present")
@@ -53,9 +54,12 @@ CARD_REFUSAL = re.compile(r"export const notPermitted = \(channel: string\) => `
 
 
 def refusal_text(commit):
-    """The member-facing refusal text a verified revision's source holds, or None where it has none."""
-    commands = git("show", f"{commit}:crates/bot/src/music_commands.rs") or ""
-    card = git("show", f"{commit}:wrangler/src/music/guild.ts") or ""
+    """The member-facing refusal text a verified revision's source holds, or None where it has none. Refuses when Git
+    cannot read the source, so a failed read never reads as source without the text."""
+    commands = git("show", f"{commit}:crates/bot/src/music_commands.rs")
+    card = git("show", f"{commit}:wrangler/src/music/guild.ts")
+    if commands is None or card is None:
+        raise Refused("the reviewed revision's source cannot be read")
     command = COMMAND_REFUSAL.search(commands)
     button = CARD_REFUSAL.search(card)
     return {
@@ -71,9 +75,9 @@ def main():
         sys.exit("usage: music_candidate.py [text] <name>")
     try:
         commit = verify(args[-1], decode_json(MANIFEST.read_text()))
+        print(json.dumps(refusal_text(commit), indent=2) if args[0] == "text" else commit)
     except Refused as error:
         sys.exit(f"refused: {error}")
-    print(json.dumps(refusal_text(commit), indent=2) if args[0] == "text" else commit)
 
 
 if __name__ == "__main__":

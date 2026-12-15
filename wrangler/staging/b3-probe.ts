@@ -120,6 +120,9 @@ export class GuildMusic extends Guild {
 export class MusicBot extends Bot {
   #received: string[] = [];
   #reads: Read[] = [];
+  // The release a synthetic stop starts, as the real container's exit would. A take waits for it, so the answer to a stop
+  // leaves the guild slot released and the next call sees the session over.
+  stopping: Promise<unknown> = Promise.resolve();
 
   constructor(ctx: DurableObjectState<{}>, env: ProbeEnv) {
     const holder: { bot?: MusicBot } = {};
@@ -138,6 +141,7 @@ export class MusicBot extends Bot {
 
   /** Commands the synthetic player received and the reads this object made since the last take. */
   async take(): Promise<Trace> {
+    await this.stopping;
     const trace = { reads: [...this.#reads, ...reads.splice(0).map((read) => ({ ...read, by: "player" as const }))], received: this.#received };
     this.#reads = [];
     this.#received = [];
@@ -182,10 +186,10 @@ function synthetic(bot: () => MusicBot) {
         const { action } = JSON.parse(String(init.body ?? "{}")) as { action?: string };
         bot().received(action ?? "unknown");
         if (action === "stop") {
-          queueMicrotask(() => {
+          bot().stopping = new Promise<void>((resolve) => queueMicrotask(resolve)).then(() => {
             runtime.running = false;
-            void bot().onStop({ exitCode: 0 });
-          });
+            return bot().onStop({ exitCode: 0 });
+          }).catch(() => {});
         }
         return new Response(null, { status: 204 });
       },
@@ -227,8 +231,9 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   if (!KEY.test(key) || !snowflake(guild) || !(Date.now() < expires)) return new Response(null, { status: 404 });
   const supplied = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (!supplied || !crypto.subtle.timingSafeEqual(utf8.encode(supplied), utf8.encode(key))) return new Response(null, { status: 401 });
-  let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown };
+  let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown } | null;
   try { input = await request.json(); } catch { return new Response(null, { status: 400 }); }
+  if (typeof input !== "object" || input === null) return new Response(null, { status: 400 });
   const { channel_id, member_id, action, nonce } = input;
   if (!snowflake(channel_id) || !snowflake(member_id)
     || typeof action !== "string" || !ACTIONS.includes(action) || typeof nonce !== "string" || !NONCE.test(nonce)) {

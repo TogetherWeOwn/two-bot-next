@@ -538,6 +538,9 @@ class WorkflowRuleTests(unittest.TestCase):
         armed, disarm = job["steps"][3], job["steps"][4]
         self.assertIn('[[ $(python3 ../scripts/ci/music_candidate.py "$REVISION") == "$commit" ]]', armed["run"])
         self.assertLess(armed["run"].index("music_candidate.py"), armed["run"].index("uploaded=true"))
+        # The armed window opens after the listener image is built, and the cases start only with time left in it.
+        self.assertLess(armed["run"].index("docker build"), armed["run"].index("deadline=$(("))
+        self.assertLess(armed["run"].index("deadline - $(date +%s) < 10 * 60"), armed["run"].index("b3-run.mjs run"))
         self.assertEqual(disarm["if"], "always() && steps.armed.outputs.uploaded == 'true'")
         self.assertIn("--config music.wrangler.toml --env staging", disarm["run"])
         self.assertIn("--pool 0", disarm["run"])

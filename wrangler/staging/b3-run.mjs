@@ -45,14 +45,14 @@ const isRead = (read) => isStatus(read?.status) && (read.read !== "voice" || rea
 
 /**
  * Whether an answer's fields can carry a verdict: an HTTP status, a list of received commands, reads with HTTP statuses
- * and voice placements their status supports, and null or a list of missing bits with no malformed overwrite (a refusal
- * also needs one). Fields the verdicts compare exactly are left to `outcome`. A receipt copies the status only from an
+ * and voice placements their status supports, and null or permissions with a list of missing bits and an overwrite that
+ * is null or exact bits (a refusal needs bits). Fields the verdicts compare exactly are left to `outcome`. A receipt copies the status only from an
  * answer that passes, so a malformed one never reaches the workflow summary.
  */
 export function wellFormed({ status, received, reads, permissions }) {
   return isStatus(status) && Array.isArray(received) && Array.isArray(reads) && reads.every(isRead)
     && (permissions === null || Array.isArray(permissions?.missing)
-      && (!Object.hasOwn(permissions, "overwrite") || permissions.overwrite === null || isBits(permissions.overwrite)));
+      && (permissions.overwrite === null || isBits(permissions.overwrite)));
 }
 
 /**
@@ -82,7 +82,7 @@ export function outcome(answer, deny = 0n, revision = "candidate") {
     && (checked && !failed && permissions?.missing.length === 0 || after.length === 0 && !CHECKED[revision].includes(action))) return "allowed";
   if (status === 403 && received.length === 0 && byPlayer && voice.saw === "target" && checked && !failed && permissions && deny) {
     const expected = Object.entries(BIT_NAMES).filter(([, bit]) => deny & bit).map(([name]) => name);
-    const applied = isBits(permissions.overwrite) && (BigInt(permissions.overwrite.deny) & deny) === deny;
+    const applied = permissions.overwrite !== null && (BigInt(permissions.overwrite.deny) & deny) === deny;
     // Element by element: join() would read a nested list as the names it holds.
     if (applied && permissions.missing.length === expected.length && expected.every((name, at) => permissions.missing[at] === name)) return "refused";
   }
@@ -110,12 +110,16 @@ const isBitString = (value) => typeof value === "string" && BITS.test(value);
 const isBits = (value) => value !== null && typeof value === "object" && Object.keys(value).sort().join() === "allow,deny"
   && isBitString(value.allow) && isBitString(value.deny);
 
-/** Discord's answer for channel `id`, if it is that voice room of `guild` with a whole overwrite list; otherwise throws. */
+/**
+ * Discord's answer for channel `id`, if it is that voice room of `guild` with a whole overwrite list: each entry a role
+ * or member ID with exact bits, one per target. Otherwise throws, so a malformed entry never reads as "no overwrite".
+ */
 function voiceRoom(channel, guild, id) {
   const list = channel?.permission_overwrites;
   if (channel?.id !== id || channel.guild_id !== guild || !VOICE.includes(channel.type) || !Array.isArray(list)
-    || !list.every((overwrite) => typeof overwrite?.id === "string" && [0, 1].includes(overwrite.type)
-      && isBitString(overwrite.allow) && isBitString(overwrite.deny))) {
+    || !list.every((overwrite) => snowflake(overwrite?.id) && [0, 1].includes(overwrite.type)
+      && isBitString(overwrite.allow) && isBitString(overwrite.deny))
+    || new Set(list.map((overwrite) => `${overwrite.type}:${overwrite.id}`)).size !== list.length) {
     throw new Fault("the room's permission data is incomplete");
   }
   return list;
@@ -126,40 +130,51 @@ function voiceRoom(channel, guild, id) {
  * is that room, so missing permission data never reads as "no overwrite".
  */
 function overwriteIn(channel, { guild, room }, member) {
-  const own = voiceRoom(channel, guild, room).filter((overwrite) => overwrite.type === 1 && overwrite.id === member);
-  if (own.length > 1) throw new Fault("the room's permission data is incomplete");
-  return own[0] ? { allow: own[0].allow, deny: own[0].deny } : null;
+  const own = voiceRoom(channel, guild, room).find((overwrite) => overwrite.type === 1 && overwrite.id === member);
+  return own ? { allow: own.allow, deny: own.deny } : null;
 }
 const same = (a, b) => a === b || (a !== null && b !== null && a.allow === b.allow && a.deny === b.deny);
 
+/** Why a restore wrote nothing, or what it could not confirm: fixed sentences, so a receipt may carry them. */
+const KEPT = {
+  journal: "the journal is not a snapshot of the fixture room's listener",
+  changed: "the listener's overwrite was changed outside the run, so it was left as it is",
+  unread: "the journal or the room could not be read",
+  differs: "the room did not read back as the snapshot after the write",
+};
+
 /**
- * Puts the member's overwrite on the fixture room back to the snapshot the journal holds, and confirms it by reading the room.
- * Only the fixture room is ever read or written: the journal must name it, never choose it. Writes nothing when no
- * journal exists (the run never reached a change) or the room already matches. Fails without writing, and keeps the
- * journal, when the journal cannot be read, is not a snapshot of the fixture room for the listener the caller names
- * (`fixture.member`, known apart from the journal) with null or an exact allow and deny, or Discord's answer for the
- * room is not whole. Safe to run again.
+ * Undoes the run's own change to the listener's overwrite on the fixture room, and only that. The journal holds the
+ * fixture room, the listener, the overwrite the run found (`original`) and the one it last wrote or is about to write
+ * (`applied`, null when nothing of the run's is in place). The room is read first: if it holds `original` nothing is
+ * written; if it holds `applied` the original is written back and read back. Any other value is someone else's change:
+ * nothing is written and the journal is kept. The journal is also kept, without a write, when it cannot be read or is
+ * not a whole snapshot of the room and listener the caller names (`fixture`, known apart from the journal), or when the
+ * room's answer is not whole. Answers { restored } and, when not restored, a fixed `error`. Safe to run again.
+ * Discord has no conditional write, so a change made between the read and the write is still overwritten.
  */
 export async function restore({ discord, journal, fixture }) {
   try {
     // Only a missing journal (null) means nothing to restore; any other value must be a whole snapshot.
     const saved = await journal.read();
-    if (saved === null) return true;
-    const { room, member, original } = saved;
-    if (!snowflake(fixture.room) || room !== fixture.room || !snowflake(fixture.member)
-      || member !== fixture.member || !(original === null || isBits(original))) {
-      return false;
+    if (saved === null) return { restored: true };
+    const { room, member, original, applied } = saved;
+    if (!snowflake(fixture.room) || room !== fixture.room || !snowflake(fixture.member) || member !== fixture.member
+      || !(original === null || isBits(original)) || !(applied === null || isBits(applied))) {
+      return { restored: false, error: KEPT.journal };
     }
     const now = async () => overwriteIn(await discord.channel(room), fixture, member);
-    if (!same(await now(), original)) {
+    const current = await now();
+    if (!same(current, original)) {
+      if (applied === null || !same(current, applied)) return { restored: false, error: KEPT.changed };
       if (original) await discord.put(room, member, original);
       else await discord.remove(room, member);
-      if (!same(await now(), original)) return false;
+      if (!same(await now(), original)) return { restored: false, error: KEPT.differs };
     }
     await journal.clear();
-    return true;
+    return { restored: true };
   } catch {
-    return false;
+    return { restored: false, error: KEPT.unread };
   }
 }
 
@@ -178,7 +193,9 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
   if (server?.id !== guild || server.name !== STAGING_NAME || room === other || member === absent || original === undefined) {
     return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
   }
-  await journal.write({ room, member, original });
+  await journal.write({ room, member, original, applied: null });
+  // After a case's restore the run has nothing of its own in place, so the journal says so instead of being cleared.
+  const settled = { ...journal, clear: () => journal.write({ room, member, original, applied: null }) };
   const receipts = [];
   try {
     for (const { name, member: caller, room: where, deny, action, expect } of CASES) {
@@ -192,7 +209,12 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
         const inEffect = async (when) => {
           if (!same(overwriteIn(await discord.channel(room), fixture, member), wanted)) throw new Fault(`the case's overwrite was not in effect ${when} the call`);
         };
-        if (deny) await discord.put(room, member, wanted);
+        if (deny) {
+          // The run writes only over the overwrite it found, and journals the write before making it.
+          if (!same(overwriteIn(await discord.channel(room), fixture, member), original)) throw new Fault(KEPT.changed);
+          await journal.write({ room, member, original, applied: wanted });
+          await discord.put(room, member, wanted);
+        }
         await inEffect("before");
         const before = await presence(discord, id, room);
         if (before !== needs) throw new Fault(`presence was ${before}, the case needs ${needs}`);
@@ -211,7 +233,10 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
       } catch (failure) {
         receipt.error = failure instanceof Fault ? failure.message : FAILED;
       } finally {
-        if (deny) receipt.restored = await restore({ discord, fixture, journal: { ...journal, clear: async () => {} } });
+        if (deny) {
+          const { restored, error } = await restore({ discord, fixture, journal: settled });
+          Object.assign(receipt, { restored }, error && { restore_error: error });
+        }
       }
       receipt.ok = !receipt.error && receipt.outcome === receipt.expected && receipt.restored !== false;
       receipts.push(receipt);
@@ -219,7 +244,7 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
       if (receipt.error || receipt.restored === false) break;
     }
   } finally {
-    receipts.push({ case: "final restore", restored: await restore({ discord, fixture, journal }) });
+    receipts.push({ case: "final restore", ...await restore({ discord, fixture, journal }) });
   }
   return receipts;
 }
@@ -285,9 +310,9 @@ export async function main(mode, env = process.env) {
   }
   const discord = discordClient(ADMIN_TOKEN, fixture.guild), journal = fileJournal(B3_JOURNAL);
   if (mode === "restore") {
-    const restored = await restore({ discord, journal, fixture: { guild: fixture.guild, room: fixture.room, member: fixture.member } });
-    console.log(JSON.stringify({ case: "cleanup restore", restored }));
-    return restored ? 0 : 1;
+    const result = await restore({ discord, journal, fixture: { guild: fixture.guild, room: fixture.room, member: fixture.member } });
+    console.log(JSON.stringify({ case: "cleanup restore", ...result }));
+    return result.restored ? 0 : 1;
   }
   if (!PROBE_URL?.startsWith("https://") || !/^[a-f0-9]{64}$/.test(PROBE_KEY ?? "") || (B3_REVISION !== "baseline" && B3_REVISION !== "candidate")
     || !["room", "other", "member", "absent"].every((key) => snowflake(fixture[key]))) {

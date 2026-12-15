@@ -83,6 +83,8 @@ jobs:
           git -C .. archive "$commit" | tar -x -C "$scratch" --one-top-level=tree
           mkdir "$scratch/tree/wrangler/staging"
           cp staging/b3-probe.ts "$scratch/tree/wrangler/staging/b3-probe.ts"
+          # The listener image builds before the armed window opens, so the build never spends the cases' time.
+          docker build --quiet --file "$scratch/tree/crates/music-worker/Dockerfile" --tag two-music-listener "$scratch/tree" > /dev/null
           id_of() {
             printf 'header = "Authorization: Bot %s"\n' "$1" | \
               curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id'
@@ -121,7 +123,6 @@ jobs:
           done
           sleep 15
           # S3 sits in the fixture room as the present member; no player ever joins, so it only waits.
-          docker build --quiet --file "$scratch/tree/crates/music-worker/Dockerfile" --tag two-music-listener "$scratch/tree" > /dev/null
           trap 'docker stop --time 15 music-listener > /dev/null 2>&1 || true; docker rm music-listener > /dev/null 2>&1 || true; rm -rf -- "$scratch"' EXIT
           MUSIC_DISCORD_TOKEN=$LISTENER_TOKEN MUSIC_ROLE=listen MUSIC_CHANNEL_ID=$ROOM MUSIC_LISTEN_FOR=$player \
             MUSIC_LISTEN_SECONDS=$(( deadline - $(date +%s) )) docker run --detach --name music-listener --network host \
@@ -132,6 +133,8 @@ jobs:
             if (( try >= 12 )); then echo "::error::the listener never joined the fixture room"; exit 1; fi
             sleep 5
           done
+          # The deploy, readiness and the listener's join spend part of the armed window; the cases need the rest.
+          if (( deadline - $(date +%s) < 10 * 60 )); then echo "::error::setup left less than 10 minutes of the armed window; no case ran"; exit 1; fi
           B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" --arg other "$OTHER" --arg member "$member" --arg absent "$player" \
             '{guild: $guild, room: $room, other: $other, member: $member, absent: $absent}') \
             PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
