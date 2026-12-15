@@ -329,11 +329,18 @@ For a migration that grants the runtime group a new table:
    the check again on the new SHA. The new build's matrix names the new table,
    so a pass proves the bot's own login can use it. Before the table exists
    the check fails with `missing relation`.
-3. If it fails after the deploy, keep the migration (expand only, never drop
-   the table) and revert the application change, or have the operator grant
-   the missing privilege through the reviewed role plan.
+3. If it fails after the deploy, keep the migration: never drop the table,
+   edit the migration ledger or change a request time. Have the operator
+   grant the missing privilege through the reviewed role plan, then read the
+   check again. Do not restore a build that predates the migration. A build
+   whose member erasure plan does not cover a new table's member column holds
+   every member erasure and guild purge as a schema gap, with grants or
+   without them. From 0509 on, that is every build without choice-aware
+   deletion support (see [privacy.md](privacy.md)).
 
 Reverting the check itself is an ordinary revert: no schema, binding or secret.
+It removes only `database_access` and keeps every other change, so it is never
+a rollback of an application change that a migration needs.
 
 ## Operator boundary and deployment order
 
