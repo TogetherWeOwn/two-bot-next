@@ -232,6 +232,11 @@ class ProductionStatusTests(unittest.TestCase):
             ([var(secret, "json")], "unknown", "unreadable"),
             ([{"name": "TWO_ONBOARDING_MODE", "type": "plain_text"}], "unknown", "unreadable"),
             ([var("session"), var("anchor")], "unknown", "ambiguous"),
+            ([{"type": "plain_text", "text": "session"}], "unknown", "unidentified"),
+            *(([var("session") | {"name": name}], "unknown", "unidentified") for name in ("", 42, ["x"], None)),
+            ([var("session"), {"type": "plain_text", "text": secret}], "unknown", "unidentified"),
+            ([{"name": "UNRELATED", "type": "plain_text", "text": "x"}], "legacy", "unset"),
+            ([{"name": "UNRELATED", "type": "secret_text"}, var("anchor")], "anchor", "plain_text"),
         )
         for extra, effective, basis in cases:
             provider = deepcopy(self.fixture["provider"])

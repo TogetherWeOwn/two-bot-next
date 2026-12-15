@@ -29,7 +29,10 @@ ONBOARDING_MODES = {"": "legacy", "legacy": "legacy", "session": "session", "anc
 
 
 def onboarding_mode(bindings):
-    named = [binding for binding in bindings if mapping(binding).get("name") == "TWO_ONBOARDING_MODE"]
+    names = [mapping(binding).get("name") for binding in bindings]
+    if not all(isinstance(name, str) and name for name in names):
+        return {"effective": "unknown", "basis": "unidentified"}
+    named = [binding for binding in bindings if binding["name"] == "TWO_ONBOARDING_MODE"]
     if not named:
         return {"effective": "legacy", "basis": "unset"}
     if len(named) > 1:
