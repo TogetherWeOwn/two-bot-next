@@ -1375,13 +1375,7 @@ async fn runtime_login_probes(pool: &PgPool, roles: &[String]) -> Result<(), sql
         let found = login_findings(pool, &member, &check).await?;
         require(found.is_empty(), "runtime member login did not pass")?;
         let options = pool.connect_options().as_ref().clone().username(&member);
-        let bot = PgPoolOptions::new()
-            .max_connections(1)
-            .connect_with(options.clone())
-            .await?;
-        let reported = database_roles::verify_login(&bot).await;
-        bot.close().await;
-        let reported = reported?;
+        let reported = database_roles::verify_login(&options).await?;
         // The member's username has no dot, so the branch line is empty.
         let identity = format!(
             "{}\n{}\n{scratch}\n",

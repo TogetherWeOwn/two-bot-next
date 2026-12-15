@@ -1,6 +1,8 @@
 //! Print-only provisioning and read-only effective privilege verification.
 
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{
+    postgres::PgConnectOptions, Connection as _, PgConnection, PgPool, Postgres, Transaction,
+};
 
 const MATRIX: &str = include_str!("../../../sql/database_role_matrix.sql");
 const PLAN: &str = include_str!("../../../sql/database_roles.sql");
@@ -87,16 +89,19 @@ pub struct LoginCheck {
     pub findings: Vec<String>,
 }
 
-/// Check the pool's own login in one read-only transaction. No writes, no
+/// Check the login in one read-only transaction on a connection of its own,
+/// never a pool's: dropping the future closes the socket, so a slow or
+/// stalled check holds no connection that member work needs. No writes, no
 /// role changes and no migration ledger access.
-pub async fn verify_login(pool: &PgPool) -> Result<LoginCheck, sqlx::Error> {
-    let options = pool.connect_options();
+pub async fn verify_login(options: &PgConnectOptions) -> Result<LoginCheck, sqlx::Error> {
     let host = options.get_host().to_ascii_lowercase();
     let branch = options
         .get_username()
         .rsplit_once('.')
         .map_or_else(String::new, |(_, branch)| branch.to_ascii_lowercase());
-    let mut tx = read_only(pool).await?;
+    let mut connection = PgConnection::connect_with(options).await?;
+    let mut tx = connection.begin().await?;
+    sqlx::raw_sql(READ_ONLY).execute(&mut *tx).await?;
     let target = sqlx::query_scalar(
         r"SELECT left(encode(sha256(convert_to(
               concat_ws(E'\n', $1::text, $2::text, current_database(), $3::text), 'UTF8')), 'hex'), 16)",
@@ -110,6 +115,7 @@ pub async fn verify_login(pool: &PgPool) -> Result<LoginCheck, sqlx::Error> {
         .fetch_all(&mut *tx)
         .await?;
     tx.rollback().await?;
+    connection.close().await?;
     Ok(LoginCheck { target, findings })
 }
 
@@ -117,11 +123,11 @@ pub async fn verify_login(pool: &PgPool) -> Result<LoginCheck, sqlx::Error> {
 /// or resolution through an audit login's custom search path.
 async fn read_only(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
     let mut tx = pool.begin().await?;
-    sqlx::raw_sql("SET TRANSACTION READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp;")
-        .execute(&mut *tx)
-        .await?;
+    sqlx::raw_sql(READ_ONLY).execute(&mut *tx).await?;
     Ok(tx)
 }
+
+const READ_ONLY: &str = "SET TRANSACTION READ ONLY; SET LOCAL search_path = pg_catalog, pg_temp;";
 
 /// Render the read-only verifier with its checked-in grant matrix.
 #[must_use]

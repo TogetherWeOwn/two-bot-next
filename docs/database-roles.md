@@ -282,7 +282,10 @@ that login in a read-only transaction. It passes only when the login inherits
 privileged role, and holds the runtime privileges on every table in the serving
 build's matrix. So a grant to the runtime group reaches it. It checks minimum
 access only: extra direct grants and database or schema ownership are left to
-the operator's audit above. The field never gates readiness.
+the operator's audit above. The field never gates readiness. The check opens
+its own connection, never one from the pool, and runs one at a time: a probe
+that arrives while a check runs reports `unavailable`, so a slow check cannot
+take connections from readiness or member work.
 `/readyz` is public, so it shows only the verdict, a finding count and
 `target`: the first 16 hex digits of SHA-256 of the host, port, database and
 branch the bot is connected to, one per line. The host and port come from the
