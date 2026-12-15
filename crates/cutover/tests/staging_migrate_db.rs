@@ -2985,6 +2985,26 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
             "{report}"
         );
 
+        // A level role choice alone shows a server the bot left, and a purge deletes it.
+        grant(
+            "INSERT INTO member_level_role_choices (guild_id, member_id, opted_in)
+             VALUES ('900000000000000500', '7', true), ('900000000000000007', '7', false)",
+        )
+        .await?;
+        assert_eq!(verdict(&check(joined.clone()).await), missed);
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
+        run_retention(&admin, RetentionMode::Execute)
+            .await
+            .expect("retention run");
+        let report = check(joined.clone()).await;
+        assert_eq!(verdict(&report), clear);
+        assert_eq!(report["kept_after_purge"], "none");
+        let kept: Vec<String> =
+            sqlx::query_scalar("SELECT guild_id FROM member_level_role_choices")
+                .fetch_all(&admin)
+                .await?;
+        assert_eq!(kept, [ACTIVE.to_string()]);
+
         // A server it left unseen. The age of the rows never becomes a removal date.
         let mut ages = Vec::new();
         for age in ["1 hour", "900 days"] {

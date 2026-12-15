@@ -70,6 +70,7 @@ public.member_catchup_members r: guild_id text not null #1, is_bot boolean not n
 public.member_erasure_audit r: actor text not null, erased_at timestamp with time zone not null
 public.member_exclusions r: guild_id text not null #1, member_id text not null, reason text not null, updated_at text not null
 public.member_leaderboard_opt_outs r: guild_id text not null #1, member_id text not null, opted_out_at timestamp with time zone not null
+public.member_level_role_choices r: chosen_at timestamp with time zone not null, guild_id text not null #1, member_id text not null, opted_in boolean not null
 public.member_levels r: guild_id text not null #1, imported_xp bigint not null, member_id text not null, message_xp bigint not null, updated_at timestamp with time zone not null, voice_xp bigint not null, xp bigint not null
 public.member_ranks r: guild_id text not null #1, member_id text not null, rank_key text, updated_at text not null
 public.member_season_xp r: decayed_weeks integer not null, guild_id text not null #1, member_id text not null, season_id text not null, seasonal_xp bigint not null, updated_at timestamp with time zone not null
