@@ -53,6 +53,8 @@ MUSIC = sum(BITS.values())
 VOICE_TYPES = (2, 13)
 READ_LIMIT = 4 * 1024 * 1024
 KEY = re.compile(r"[0-9a-f]{64}")
+# A Discord bot token: three base64url parts. Rejects a "Bot " prefix, stray whitespace and the "disarmed" placeholder.
+TOKEN = re.compile(r"[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+")
 ID = re.compile(r"[1-9][0-9]{0,19}")
 PERMISSIONS = re.compile(r"[0-9]+")
 # Discord's limits for one server: 500 channels and 250 roles, @everyone included. Audit refuses an answer beyond them, so
@@ -312,6 +314,13 @@ def read(opener, token, path):
     return decode_json(body.decode("utf-8"))
 
 
+def preflight(environ):
+    """Each run input as ok, missing or malformed, never its value. GitHub passes an unset secret or variable as ""."""
+    checks = {"AUDIT_BOT_TOKEN": TOKEN.fullmatch, "AUDIT_GUILD_ID": is_id, "AUDIT_MAPPING_KEY": KEY.fullmatch}
+    return {name: "missing" if not environ.get(name) else "ok" if check(environ[name]) else "malformed"
+            for name, check in checks.items()}
+
+
 def main():
     key = os.environ.get("AUDIT_MAPPING_KEY", "")
     if len(sys.argv) == 4 and sys.argv[1] == "reconcile":
@@ -327,12 +336,18 @@ def main():
             sys.exit(f"reconcile failed: {type(error).__name__}")
         print(json.dumps(named, indent=2, sort_keys=True))
         return
-    token, guild_id = os.environ.get("AUDIT_BOT_TOKEN", ""), os.environ.get("AUDIT_GUILD_ID", "")
+    # The run log keeps this line; stdout stays the one JSON line the reviewer's reconcile reads.
+    inputs = preflight(os.environ)
+    print(json.dumps({"preflight": inputs}, sort_keys=True), file=sys.stderr)
+    # The mapping key is optional: only a malformed one stops the audit.
+    failed = [f"{name} {state}" for name, state in inputs.items()
+              if state == "malformed" or state == "missing" and name != "AUDIT_MAPPING_KEY"]
+    if failed:
+        sys.exit(f"preflight failed: {', '.join(failed)}")
+    token, guild_id = os.environ["AUDIT_BOT_TOKEN"], os.environ["AUDIT_GUILD_ID"]
     mapping = os.environ.get("AUDIT_MAPPING_PATH", "")
-    if not token or not guild_id.isdigit():
-        sys.exit("AUDIT_BOT_TOKEN and AUDIT_GUILD_ID are required")
-    if bool(key) != bool(mapping) or key and not KEY.fullmatch(key):
-        sys.exit("AUDIT_MAPPING_KEY (64 hex) and AUDIT_MAPPING_PATH go together")
+    if bool(key) != bool(mapping):
+        sys.exit("AUDIT_MAPPING_KEY and AUDIT_MAPPING_PATH go together")
     opener = no_redirect_opener()
     try:
         counts, rows = audit(guild_id, read(opener, token, f"/guilds/{guild_id}/roles"),

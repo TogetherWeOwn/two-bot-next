@@ -6,7 +6,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from music_room_audit import Incomplete, audit, complete, reconcile, seal
+from music_room_audit import Incomplete, audit, complete, preflight, reconcile, seal
 
 GUILD = "100"
 VIEW, CONNECT, APP_COMMANDS = 1 << 10, 1 << 20, 1 << 31
@@ -339,6 +339,22 @@ class MusicRoomAudit(unittest.TestCase):
                 self.assertEqual([row["room"] for row in json.loads(result.stdout or "[]")], rooms)
                 for secret in [*ids, KEY, summary["mapping_seal"], *(row["room"] for row in rows + other)]:
                     self.assertNotIn(secret, result.stderr)
+
+    def test_preflight_tells_missing_from_malformed_and_repeats_no_input(self):
+        token, guild = "MTAw.GsYnTh.c3ludGhldGlj", "100000000000000001"
+        script = Path(__file__).with_name("music_room_audit.py")
+        for env, failure in (({"AUDIT_BOT_TOKEN": "", "AUDIT_GUILD_ID": guild}, "AUDIT_BOT_TOKEN missing"),
+                             ({"AUDIT_BOT_TOKEN": token, "AUDIT_GUILD_ID": "TWO Staging"}, "AUDIT_GUILD_ID malformed"),
+                             ({"AUDIT_BOT_TOKEN": f"Bot {token}", "AUDIT_GUILD_ID": guild}, "AUDIT_BOT_TOKEN malformed"),
+                             ({"AUDIT_BOT_TOKEN": token, "AUDIT_GUILD_ID": guild, "AUDIT_MAPPING_KEY": KEY[:8],
+                               "AUDIT_MAPPING_PATH": "unused"}, "AUDIT_MAPPING_KEY malformed")):
+            result = subprocess.run([sys.executable, "-I", script], env=env, capture_output=True, text=True, check=False)
+            self.assertEqual(result.returncode, 1)
+            self.assertEqual(result.stderr.splitlines()[-1], f"preflight failed: {failure}")
+            for value in (token, guild, "TWO Staging", KEY[:8]):
+                self.assertNotIn(value, result.stdout + result.stderr)
+        self.assertEqual(preflight({"AUDIT_BOT_TOKEN": token, "AUDIT_GUILD_ID": guild}),
+                         {"AUDIT_BOT_TOKEN": "ok", "AUDIT_GUILD_ID": "ok", "AUDIT_MAPPING_KEY": "missing"})
 
     def test_output_names_no_room_role_or_member(self):
         channels = [{"id": "999", "name": "secret room", "type": 2,
