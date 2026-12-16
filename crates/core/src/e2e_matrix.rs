@@ -155,9 +155,9 @@ pub fn e2e_command_matrix() -> Vec<E2eMatrixRow> {
             0,
             "Everyone",
             "Privacy",
-            "Deferred ephemeral reply; analytics opt-out purges the invoker's guild rows plus suppression plus one audit receipt, opt-in clears suppression, status reports suppression plus guild analytics switches; delete queues a member-erasure request, leaderboard opt-out and opt-in set the invoker’s visibility, and deletion status/receipt reads bind to the authenticated requester and guild.",
+            "Deferred ephemeral reply; analytics opt-out purges the invoker's guild rows plus suppression plus one audit receipt, opt-in clears suppression, status reports suppression plus guild analytics switches; delete queues a member-erasure request, leaderboard opt-out and opt-in set the invoker’s visibility, level-roles opt-in and opt-out save the invoker’s level role choice and grant or remove their ladder roles, and deletion status/receipt reads bind to the authenticated requester and guild.",
             &[
-                "Valid:subcommand:required,opt-out|opt-in|status|delete|leaderboard-opt-out|leaderboard-opt-in|deletion-status|deletion-receipt",
+                "Valid:subcommand:required,opt-out|opt-in|status|delete|leaderboard-opt-out|leaderboard-opt-in|level-roles-opt-in|level-roles-opt-out|deletion-status|deletion-receipt",
                 "Valid:request-id:required,max128,deletion-status|deletion-receipt",
             ],
         ),

@@ -72,6 +72,11 @@ tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.
 
+Level role choices (`member_level_role_choices`) are ordinary `table` kind. The deploy starts
+the new image right after migrations, before any role plan reapply, so migration 0510 grants the
+runtime and read-only migrator groups their matrix access in the same release that creates the
+table, and fails the migration if a grant did not take effect.
+
 The three opt-out tables (`privacy_opt_outs`, `guild_analytics_settings`,
 `privacy_opt_out_audit`, plus the audit `id` sequence) are ordinary `table`
 kind instead: the always-on runtime reads suppression and switches on its

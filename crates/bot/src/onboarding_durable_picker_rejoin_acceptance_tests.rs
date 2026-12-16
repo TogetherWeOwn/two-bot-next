@@ -27,8 +27,9 @@
 //!
 //! 3. The once-per-member prompt guard has no clearing path: a leave posts a
 //!    goodbye but a rejoin is never welcomed again. The fix clears the guard
-//!    when the goodbye job completes for that member, so the next join
-//!    re-welcomes; privacy suppression is re-checked, so suppressed members
+//!    when the goodbye job completes for a member who answered the welcome,
+//!    so their next join re-welcomes (a member who skipped it keeps the
+//!    guard); privacy suppression is re-checked, so suppressed members
 //!    stay silent.
 //!
 //! RED at baseline (5 tests): both commit-failure tests (two replies, the
@@ -343,6 +344,12 @@ async fn onboarding_rejoin_after_goodbye_rewelcomes() {
         let runtime = runtime(&db.pool, &mock, &vars("session", false));
         runtime.handle(welcome(44), NOW).await.unwrap();
         assert_eq!(posts(&mock).len(), 1, "the welcome posted");
+        // Only a member who answered the welcome is
+        // welcomed again; a skipper keeps the guard (onboarding_skip_rejoin_tests).
+        runtime
+            .handle(component(SESSION_SELECT_ID, &["find-players"]), NOW)
+            .await
+            .unwrap();
         let goodbye = goodbye_for_leave(&runtime, 44);
         runtime.handle(goodbye, NOW + 1).await.unwrap();
         assert_eq!(posts(&mock).len(), 2, "the goodbye post completed");

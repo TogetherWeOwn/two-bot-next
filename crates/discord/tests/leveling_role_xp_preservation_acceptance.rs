@@ -131,6 +131,10 @@ impl TestDb {
         store::replace_role_rewards(&self.pool, &GUILD.to_string(), &ladder)
             .await
             .unwrap();
+        // Level roles are opt-in, so this member opts in.
+        store::set_level_role_choice(&self.pool, &GUILD.to_string(), &MEMBER.to_string(), true)
+            .await
+            .unwrap();
     }
 
     async fn close(self) {

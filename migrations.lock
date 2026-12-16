@@ -1,6 +1,14 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0510_member_level_role_choices_grants.sql": {
+      "sha256": "2dacb2ee8cec60ebb4f422b67a2216cff989e20f2c91058ec89489fbf8135f88",
+      "justification": "Grant the runtime and read-only migrator groups their role-matrix access to level role choices in the release that creates the table, and fail the migration if a grant did not take effect."
+    },
+    "crates/cutover/migrations/0509_member_level_role_choices.sql": {
+      "sha256": "f8acce635cec9446d7bc0a457835f039e38df40ad1755f0493de5669b7f44e6c",
+      "justification": "Store each member's level reward role choice so roles go only to members who chose them."
+    },
     "crates/cutover/migrations/0508_music_playlists.sql": {
       "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
       "justification": "Store private member playlists and their ordered recording IDs."

@@ -777,6 +777,11 @@ impl CommandRuntime {
         received: Instant,
         observed_at: &str,
     ) -> bool {
+        match event {
+            Event::Ready(ready) => self.leveling.gateway_ready(ready.user.id.get()),
+            Event::GuildAuditLogEntryCreate(entry) => self.leveling.observe_audit_entry(entry),
+            _ => {}
+        }
         if self.dispatch_help(event, received) {
             return true;
         }
@@ -1906,6 +1911,7 @@ impl CommandRuntime {
                 crate::privacy_command::privacy_command(
                     &self.pool,
                     &self.executor,
+                    &self.leveling,
                     interaction,
                     voice.as_deref(),
                 )

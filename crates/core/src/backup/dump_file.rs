@@ -318,6 +318,10 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "member_catchup_cursors",
     "member_catchup_members",
     "voice_heat_hours",
+    // Never archived and never touched by restore: an archive cannot prove a
+    // member still consents, so restoring one must not bring back a withdrawn
+    // or erased level role choice. A fresh target starts with no choices.
+    "member_level_role_choices",
     "_sqlx_migrations",
     "schema_migrations",
     "_two_bot_migrations",

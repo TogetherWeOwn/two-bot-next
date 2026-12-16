@@ -164,6 +164,26 @@
           "choices": []
         },
         {
+          "name": "level-roles-opt-in",
+          "description": "Get level roles as you level up in this server.",
+          "type": "subcommand",
+          "required": false,
+          "min_value": null,
+          "max_value": null,
+          "max_length": null,
+          "choices": []
+        },
+        {
+          "name": "level-roles-opt-out",
+          "description": "Stop getting level roles and remove the ones you have in this server.",
+          "type": "subcommand",
+          "required": false,
+          "min_value": null,
+          "max_value": null,
+          "max_length": null,
+          "choices": []
+        },
+        {
           "name": "deletion-status",
           "description": "Show the status of your deletion request.",
           "type": "subcommand",

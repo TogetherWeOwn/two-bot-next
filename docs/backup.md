@@ -318,6 +318,12 @@ versioned additions introduced later:
 | v20 | Adds music erasure cutoffs. Restore keeps the latest cutoff for each guild and member digest. Favorites and naming preferences are excluded from logical archives and cleared on restore. |
 | v21 | Adds guild event templates and reminder rules. Restoring a v20 or earlier archive clears these guild settings and returns reminders to their default timing. |
 
+Level role choices (`member_level_role_choices`) are never archived, and restore neither clears
+nor writes them. An archive cannot show that a member still consents, so no restore can bring back a
+choice the member withdrew or that erasure deleted. A restore into a fresh target leaves every member
+without a choice: nobody gets a new level role until they choose again, and roles members hold are
+left alone. A restore into a database that already has choices keeps them as they are.
+
 These are narrow waivers, not permission to omit arbitrary tables. An
 incomplete new archive refuses at inspection. The frozen 85-table v4 fixture
 is unchanged from before these additions. Each version may omit only the later

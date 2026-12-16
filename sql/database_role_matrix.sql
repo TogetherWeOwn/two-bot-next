@@ -140,6 +140,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'lobby_beacons', 'table'),
     ('public', 'member_beacon_opt_outs', 'table'),
     ('public', 'member_leaderboard_opt_outs', 'table'),
+    ('public', 'member_level_role_choices', 'table'),
     ('public', 'admin_api_tokens', 'table'),
     ('public', 'starboard_config', 'table'),
     ('public', 'starboard_starrers', 'table'),

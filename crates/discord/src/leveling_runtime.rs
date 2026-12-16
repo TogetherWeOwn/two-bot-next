@@ -5,7 +5,13 @@
 //! tasks or std mutex held over an await. The single-shard runner thus preserves
 //! member order (including READY/RESUMED barriers) with bounded backpressure.
 
-use std::sync::{Arc, Mutex};
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Mutex,
+    },
+    time::Duration,
+};
 
 use sqlx::PgPool;
 use twilight_model::{
@@ -13,6 +19,8 @@ use twilight_model::{
         application_command::CommandOptionValue, Interaction, InteractionData,
     },
     gateway::event::Event,
+    guild::audit_log::{AuditLogChange, AuditLogEntry, AuditLogEventType},
+    id::Id,
 };
 use two_bot_core::{
     classify,
@@ -21,8 +29,9 @@ use two_bot_core::{
         voice_ended_fact, voice_started_fact, CommunityStoreError, FactWrite, MessageFactInput,
     },
     leveling::{
-        leaderboard_reply_for_season, level_for_xp, plan_reward_roles, rank_text, season_id_for_ms,
-        sparks_leaderboard_reply, RewardPlanError, XpAward, LEADERBOARD_DEFAULT_LIMIT,
+        leaderboard_reply_for_season, level_for_xp, plan_reward_roles, plan_reward_withdrawal,
+        rank_text, season_id_for_ms, sparks_leaderboard_reply, RewardPlanError, RewardRolePlan,
+        XpAward, LEADERBOARD_DEFAULT_LIMIT,
     },
     leveling_store::{self, LevelingStoreError},
     ClassifierConfig, ClassifyInput, FactsSink, FunnelHandlers, FunnelStore, HandlerId,
@@ -125,6 +134,47 @@ pub enum RoleApplicationError {
         applied: Vec<String>,
         skipped: Vec<String>,
     },
+}
+
+/// Result of bringing a member's level roles in line with their choice.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct LevelRolesChoice {
+    /// Role writes ran; false where this mode writes no level roles.
+    pub roles_written: bool,
+    /// Role ids granted (opted in) or removed (withdrawn).
+    pub changed_roles: Vec<String>,
+    /// The saved choice the roles now follow. Another command can replace
+    /// the member's own before it finishes; `None` means they never chose.
+    pub in_effect: Option<bool>,
+}
+
+/// The applied roles, or the refusal that stopped the rest.
+fn refused_or_applied(
+    (applied, failed, skipped): crate::executor::RewardRoleReport,
+) -> Result<Vec<String>, RoleApplicationError> {
+    match failed {
+        None => Ok(applied),
+        Some((role_id, reason)) => Err(RoleApplicationError::Refused {
+            role_id,
+            reason,
+            applied,
+            skipped,
+        }),
+    }
+}
+
+/// Opted in holds every rung the level earned; withdrawn holds no ladder role.
+fn level_role_plan(
+    opted_in: bool,
+    level: u64,
+    rewards: &[two_bot_core::leveling::LevelRoleReward],
+    held: &[String],
+) -> Result<RewardRolePlan, RewardPlanError> {
+    if opted_in {
+        plan_reward_roles(level, rewards, held, true, false)
+    } else {
+        plan_reward_withdrawal(rewards, held)
+    }
 }
 
 #[derive(Debug)]
@@ -774,6 +824,19 @@ enum PendingRead {
     },
 }
 
+/// When to try a member again after one of their role writes failed, stopping
+/// at the first success or after [`VERIFY_ATTEMPTS`] tries. A write that Discord
+/// applies late is not found here: its audit entry reports it whenever it lands
+/// ([`LevelingRuntime::observe_audit_entry`]).
+const VERIFY_AFTER: [Duration; 3] = [
+    Duration::from_secs(5),
+    Duration::from_secs(30),
+    Duration::from_secs(120),
+];
+/// Attempts per failed write, counting repeats at the last delay while Discord
+/// keeps refusing.
+const VERIFY_ATTEMPTS: usize = 10;
+
 /// Award/reply slice of the shared command runtime; no private router or client.
 #[derive(Clone)]
 pub struct LevelingRuntime {
@@ -781,6 +844,17 @@ pub struct LevelingRuntime {
     executor: Arc<ActionExecutor>,
     configured_guild: u64,
     onboarding: two_bot_core::OnboardingGates,
+    /// One level role writer at a time in this process, so a waiter holds no
+    /// database connection; the advisory lock covers other processes.
+    role_writes: Arc<tokio::sync::Mutex<()>>,
+    verify_after: Arc<[Duration]>,
+    /// The bot's user id from the last READY; 0 until then.
+    bot_user_id: Arc<AtomicU64>,
+    /// A saved-choice sweep is waiting to start; it reads every member after
+    /// any READY that arrives meanwhile, so that READY needs no sweep of its own.
+    sweep_pending: Arc<AtomicBool>,
+    /// Held by the running sweep, so sweeps never overlap.
+    sweeping: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl LevelingRuntime {
@@ -795,7 +869,19 @@ impl LevelingRuntime {
             executor,
             configured_guild,
             onboarding,
+            role_writes: Arc::default(),
+            verify_after: Arc::new(VERIFY_AFTER),
+            bot_user_id: Arc::default(),
+            sweep_pending: Arc::default(),
+            sweeping: Arc::default(),
         }
+    }
+
+    /// Check members again on this schedule after a failed role write.
+    #[cfg(feature = "test-support")]
+    pub fn with_verify_schedule(mut self, after: &[Duration]) -> Self {
+        self.verify_after = after.into();
+        self
     }
 
     async fn award(&self, request: AwardRequest) -> Result<Option<XpAward>, LevelingRuntimeError> {
@@ -830,11 +916,8 @@ impl LevelingRuntime {
                 .await?
             }
         };
-        if result.leveled_up
-            && !self.onboarding.dry_run
-            && two_bot_core::onboarding::level_role_writes_allowed(self.onboarding.mode)
-        {
-            self.apply_level_roles(&request, &guild, result.level)
+        if result.leveled_up {
+            self.reconcile_level_roles(request.member_id)
                 .await
                 .map_err(|cause| LevelingRuntimeError::RoleApplication {
                     cause,
@@ -844,35 +927,231 @@ impl LevelingRuntime {
         Ok(Some(result))
     }
 
-    /// Plan and apply the level-up roles after the award committed.
-    async fn apply_level_roles(
+    fn level_role_writes(&self) -> bool {
+        !self.onboarding.dry_run
+            && two_bot_core::onboarding::level_role_writes_allowed(self.onboarding.mode)
+    }
+
+    /// Bring a member's ladder roles in line with their saved choice: opted
+    /// in holds every rung their level earned, withdrawn holds none, and a
+    /// member who never chose is left alone. Repeating it changes nothing.
+    ///
+    /// A refused write is tried again up to `VERIFY_ATTEMPTS` times, stopping
+    /// at the first success. If Discord applies it late anyway, its audit entry
+    /// undoes it ([`Self::observe_audit_entry`]).
+    pub async fn reconcile_level_roles(
         &self,
-        request: &AwardRequest,
-        guild: &str,
-        level: u64,
-    ) -> Result<(), RoleApplicationError> {
-        let rewards = leveling_store::role_rewards(&self.pool, guild).await?;
-        if rewards.is_empty() {
-            return Ok(());
+        member_id: u64,
+    ) -> Result<LevelRolesChoice, RoleApplicationError> {
+        self.reconcile_with_retry(member_id, None).await
+    }
+
+    async fn reconcile_with_retry(
+        &self,
+        member_id: u64,
+        only: Option<Arc<[String]>>,
+    ) -> Result<LevelRolesChoice, RoleApplicationError> {
+        let result = self.reconcile_once(member_id, only.as_deref()).await;
+        if matches!(result, Err(RoleApplicationError::Refused { .. })) {
+            self.retry_later(member_id, only);
         }
+        result
+    }
+
+    fn retry_later(&self, member_id: u64, only: Option<Arc<[String]>>) {
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let schedule = &runtime.verify_after;
+            let Some(&last) = schedule.last() else {
+                return;
+            };
+            for attempt in 0..VERIFY_ATTEMPTS.max(schedule.len()) {
+                tokio::time::sleep(schedule.get(attempt).copied().unwrap_or(last)).await;
+                if runtime
+                    .reconcile_once(member_id, only.as_deref())
+                    .await
+                    .is_ok()
+                {
+                    return;
+                }
+            }
+            tracing::warn!("level role retry gave up after repeated failures");
+        });
+    }
+
+    /// Undo a level role write of the bot's own that Discord applied after
+    /// the member chose otherwise, such as a request that timed out and
+    /// landed later. Discord writes an audit entry when a role change
+    /// applies, naming who made it, so this needs no timing guess. Only the
+    /// roles in that entry are corrected, and changes made by anyone else,
+    /// such as server staff, are left alone.
+    pub fn observe_audit_entry(&self, entry: &AuditLogEntry) {
+        let bot = self.bot_user_id.load(Ordering::Relaxed);
+        if entry.action_type != AuditLogEventType::MemberRoleUpdate
+            || entry.guild_id.map(Id::get) != Some(self.configured_guild)
+            || entry.user_id.map(Id::get) != Some(bot)
+        {
+            return;
+        }
+        let Some(member_id) = entry.target_id.map(Id::get) else {
+            return;
+        };
+        let roles: Arc<[String]> = entry
+            .changes
+            .iter()
+            .flat_map(|change| match change {
+                AuditLogChange::RoleAdded { new, .. } | AuditLogChange::RoleRemoved { new, .. } => {
+                    new.as_slice()
+                }
+                _ => &[],
+            })
+            .map(|role| role.id.to_string())
+            .collect();
+        if roles.is_empty() {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            if runtime
+                .reconcile_with_retry(member_id, Some(roles))
+                .await
+                .is_err()
+            {
+                tracing::warn!("level role correction after a late write failed");
+            }
+        });
+    }
+
+    /// Under the member's lock the choice and level are read through the
+    /// lock's own connection, so a writer never holds one connection while
+    /// waiting for another.
+    async fn reconcile_once(
+        &self,
+        member_id: u64,
+        only: Option<&[String]>,
+    ) -> Result<LevelRolesChoice, RoleApplicationError> {
+        let guild = self.configured_guild.to_string();
+        let member = member_id.to_string();
+        if !self.level_role_writes() {
+            return Ok(LevelRolesChoice::default());
+        }
+        // A member with no choice needs no lock: a later choice reconciles itself.
+        let Some(seen) = leveling_store::level_role_choice(&self.pool, &guild, &member)
+            .await
+            .map_err(LevelingStoreError::from)?
+        else {
+            return Ok(LevelRolesChoice::default());
+        };
+        let rewards = leveling_store::role_rewards(&self.pool, &guild).await?;
+        if rewards.is_empty() {
+            return Ok(LevelRolesChoice {
+                roles_written: true,
+                changed_roles: Vec::new(),
+                in_effect: Some(seen),
+            });
+        }
+        let _one_writer = self.role_writes.lock().await;
+        let mut lock = leveling_store::lock_member_level_roles(&self.pool, &guild, &member)
+            .await
+            .map_err(LevelingStoreError::from)?;
+        let Some(opted_in) = leveling_store::level_role_choice(&mut *lock, &guild, &member)
+            .await
+            .map_err(LevelingStoreError::from)?
+        else {
+            return Ok(LevelRolesChoice::default());
+        };
+        let level = leveling_store::member_level(&mut *lock, &guild, &member)
+            .await
+            .map_err(LevelingStoreError::from)?;
         let held = self
             .executor
-            .member_role_ids(request.guild_id, request.member_id)
+            .member_role_ids(self.configured_guild, member_id)
             .await?;
-        let plan = plan_reward_roles(level, &rewards, &held, true, false)?;
-        let (applied, failed, skipped) = self
-            .executor
-            .execute_reward_roles(request.guild_id, request.member_id, &plan, None)
-            .await?;
-        match failed {
-            None => Ok(()),
-            Some((role_id, reason)) => Err(RoleApplicationError::Refused {
-                role_id,
-                reason,
-                applied,
-                skipped,
-            }),
+        let mut plan = level_role_plan(opted_in, level, &rewards, &held)?;
+        if let Some(only) = only {
+            plan.grant.retain(|role| only.contains(role));
+            plan.revoke.retain(|role| only.contains(role));
         }
+        let report = if opted_in {
+            self.executor
+                .execute_reward_roles(self.configured_guild, member_id, &plan, None)
+                .await?
+        } else {
+            self.executor
+                .execute_reward_withdrawal(self.configured_guild, member_id, &plan)
+                .await?
+        };
+        Ok(LevelRolesChoice {
+            roles_written: true,
+            changed_roles: refused_or_applied(report)?,
+            in_effect: Some(opted_in),
+        })
+    }
+
+    /// Save a member's level role choice for the configured guild, then
+    /// bring their roles in line with it. The choice is saved first, so a
+    /// failed role write never loses it: the follow-up checks, a level-up or
+    /// running the command again finish the change. Where
+    /// level role writes are off (session mode or dry run) only the choice
+    /// is saved.
+    pub async fn set_level_roles_choice(
+        &self,
+        member_id: u64,
+        opted_in: bool,
+    ) -> Result<LevelRolesChoice, RoleApplicationError> {
+        let guild = self.configured_guild.to_string();
+        leveling_store::set_level_role_choice(&self.pool, &guild, &member_id.to_string(), opted_in)
+            .await?;
+        if !self.level_role_writes() {
+            return Ok(LevelRolesChoice {
+                in_effect: Some(opted_in),
+                ..LevelRolesChoice::default()
+            });
+        }
+        self.reconcile_level_roles(member_id).await
+    }
+
+    /// A new gateway session started: remember the bot's user id for
+    /// [`Self::observe_audit_entry`] and start [`Self::reconcile_saved_choices`].
+    /// Audit entries from before this session are not replayed, so a late
+    /// write that landed while no session was open is found here. A resumed
+    /// session replays what it missed and needs no sweep. At most one sweep
+    /// runs and one waits, however often READY arrives.
+    pub fn gateway_ready(&self, bot_user_id: u64) {
+        self.bot_user_id.store(bot_user_id, Ordering::Relaxed);
+        if self.sweep_pending.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let runtime = self.clone();
+        tokio::spawn(async move {
+            let _one_sweep = runtime.sweeping.lock().await;
+            runtime.sweep_pending.store(false, Ordering::Release);
+            match runtime.reconcile_saved_choices().await {
+                Ok(0) => {}
+                Ok(failed) => tracing::warn!(failed, "level role sweep left members unreconciled"),
+                Err(_) => tracing::warn!("level role sweep could not read saved choices"),
+            }
+        });
+    }
+
+    /// Reconcile every member with a saved choice. Returns how many members
+    /// failed.
+    pub async fn reconcile_saved_choices(&self) -> Result<usize, LevelingStoreError> {
+        if !self.level_role_writes() {
+            return Ok(0);
+        }
+        let members =
+            leveling_store::level_role_choosers(&self.pool, &self.configured_guild.to_string())
+                .await?;
+        let mut failed = 0;
+        for member in members {
+            let reconciled = match member.parse() {
+                Ok(member_id) => self.reconcile_level_roles(member_id).await.is_ok(),
+                Err(_) => false,
+            };
+            failed += usize::from(!reconciled);
+        }
+        Ok(failed)
     }
 
     /// Execute only the shared router's accepted leveling handler. The guild
@@ -1416,6 +1695,9 @@ mod tests {
                 .bind(member.to_string())
                 .bind(xp)
                 .execute(db.pool())
+                .await
+                .unwrap();
+            leveling_store::set_level_role_choice(db.pool(), "100", &member.to_string(), true)
                 .await
                 .unwrap();
         }

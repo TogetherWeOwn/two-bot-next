@@ -146,7 +146,8 @@ pub enum PromptDecision {
 }
 
 /// Skip reasons, in legacy check order: bots, then the rules gate, then the
-/// per-stay guard (legacy `decidePrompt`; a processed goodbye clears it).
+/// per-stay guard (legacy `decidePrompt`; a processed goodbye clears it only
+/// for a member who answered the welcome).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PromptSkip {
     Bot,
@@ -1285,8 +1286,9 @@ pub struct FunnelRow {
 }
 
 /// Stable idempotency key, byte-identical to legacy `idempotencyKey()` for
-/// these types: `onboarding_prompted` is once per stay (a processed goodbye
-/// deletes it, see `clear_onboarding_prompt`); the other two
+/// these types: `onboarding_prompted` is once per stay for members who answered
+/// the welcome and once for members who skipped it (see
+/// `clear_onboarding_prompt`); the other two
 /// repeat by design (re-picks) and key on member + time.
 #[must_use]
 pub fn funnel_idempotency_key(row: &FunnelRow) -> String {
