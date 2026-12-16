@@ -1,12 +1,17 @@
+from contextlib import redirect_stderr, redirect_stdout
+import io
 import json
+import os
 import re
 import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import urllib.request
 from pathlib import Path
 
-from music_room_audit import Incomplete, audit, complete, reconcile, seal
+from music_room_audit import Incomplete, audit, complete, main, reconcile, seal
 
 GUILD = "100"
 VIEW, CONNECT, APP_COMMANDS = 1 << 10, 1 << 20, 1 << 31
@@ -339,6 +344,42 @@ class MusicRoomAudit(unittest.TestCase):
                 self.assertEqual([row["room"] for row in json.loads(result.stdout or "[]")], rooms)
                 for secret in [*ids, KEY, summary["mapping_seal"], *(row["room"] for row in rows + other)]:
                     self.assertNotIn(secret, result.stderr)
+
+    def test_preflight_tells_missing_from_malformed_and_repeats_no_input(self):
+        token, guild = "MTAw.GsYnTh.c3ludGhldGlj", "100000000000000001"
+
+        def run(env):
+            requests, output = [], io.StringIO()
+
+            def refuse(opener, request, *args, **kwargs):
+                requests.append(request.full_url)
+                raise ConnectionRefusedError("the test opens no connection")
+
+            # Every urllib request passes OpenerDirector.open, so a request the preflight lets through stops here.
+            with (mock.patch.dict(os.environ, env, clear=True), mock.patch.object(sys, "argv", ["music_room_audit.py"]),
+                  mock.patch.object(urllib.request.OpenerDirector, "open", refuse),
+                  redirect_stdout(output), redirect_stderr(output), self.assertRaises(SystemExit) as stopped):
+                main()
+            printed = output.getvalue() + str(stopped.exception.code)
+            for value in (token, guild, "TWO Staging", KEY[:8]):
+                self.assertNotIn(value, printed)
+            return requests, stopped.exception.code, output.getvalue()
+
+        for env, failure in (({"AUDIT_BOT_TOKEN": "", "AUDIT_GUILD_ID": guild}, "AUDIT_BOT_TOKEN missing"),
+                             ({"AUDIT_BOT_TOKEN": token, "AUDIT_GUILD_ID": "TWO Staging"}, "AUDIT_GUILD_ID malformed"),
+                             ({"AUDIT_BOT_TOKEN": f"Bot {token}", "AUDIT_GUILD_ID": guild}, "AUDIT_BOT_TOKEN malformed"),
+                             ({"AUDIT_BOT_TOKEN": token, "AUDIT_GUILD_ID": guild, "AUDIT_MAPPING_KEY": KEY[:8],
+                               "AUDIT_MAPPING_PATH": "unused"}, "AUDIT_MAPPING_KEY malformed")):
+            with self.subTest(failure):
+                requests, code, _ = run(env)
+                self.assertEqual(requests, [], "a Discord request got past the preflight")
+                self.assertEqual(code, f"preflight failed: {failure}")
+        # Valid inputs pass the preflight and reach the refused request, so the guard above sits on the real path.
+        requests, code, printed = run({"AUDIT_BOT_TOKEN": token, "AUDIT_GUILD_ID": guild})
+        self.assertEqual(requests, [f"https://discord.com/api/v10/guilds/{guild}/roles"])
+        self.assertEqual(code, "audit failed: ConnectionRefusedError")
+        self.assertEqual(json.loads(printed.splitlines()[0]),
+                         {"preflight": {"AUDIT_BOT_TOKEN": "ok", "AUDIT_GUILD_ID": "ok", "AUDIT_MAPPING_KEY": "missing"}})
 
     def test_output_names_no_room_role_or_member(self):
         channels = [{"id": "999", "name": "secret room", "type": 2,
