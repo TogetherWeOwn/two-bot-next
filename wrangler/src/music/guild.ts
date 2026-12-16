@@ -14,6 +14,7 @@ import { SNOWFLAKE } from "./discord-ids.ts";
 import { notifyOps } from "./ops-alert.ts";
 import type { DiscordFollowups, FollowupOutcome } from "./discord-followups.ts";
 import { canManageQueue, historyRequest, historySongs } from "./history.ts";
+import { channelPermissions, musicRefusal } from "./permissions.ts";
 import { readBoundedText } from "../stream-read.ts";
 
 export { SNOWFLAKE } from "./discord-ids.ts";
@@ -48,6 +49,7 @@ const RESUME_AGAIN_MS = 60_000;
 const RESUME_ATTEMPT_MS = 30_000;
 const RESTORE_WAIT_MS = 10_000;
 const ENQUEUE_RESERVE_MS = 20_000;
+export const START_CHECK_MS = 3_000;
 export const AUTOPLAY_TURN_MS = 5_000;
 const RESERVE = "/internal/autoplay/reserve";
 type Card = {
@@ -109,6 +111,7 @@ export const UNAVAILABLE = "The player couldn't take that right now. Try again."
 const HISTORY_OFF = "History isn't turned on for this server yet.";
 const DJ_ONLY = "Only a DJ, server manager, or sole listener can manage the queue.";
 export const NOT_IN_VOICE = "Please join a voice channel first.";
+export const notPermitted = (channel: string) => `You don't have permission to use music in <#${channel}>.`;
 export const STAFF_ONLY = "Autoplay is a server setting: only server staff can turn it on.";
 const BUSY = "Every music player is in use right now.";
 export const ENDED_CARD_MS = 10 * 60_000;
@@ -544,6 +547,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const managing = action === "reverse_queue" || action === "clear_queue" || action === "clear_history";
     const history = () => this.#openHistory(press, epoch, current.expires!, isLiveCard);
     if (action === "history") return history();
+    if (action === "play" || action === "previous") {
+      const refused = await musicRefusal(token, guild, channel, user, AbortSignal.timeout(START_CHECK_MS));
+      if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
+    }
     if (!managing) {
       const result = await this.#bot(identity).press(epoch, press, Math.min(press.until, current.expires!));
       return result !== NEEDS_HISTORY ? result : this.env.MUSIC_HISTORY === "1" ? history() : null;
@@ -576,7 +583,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return songs ? this.#bot(press.identity).press(epoch, press, expires, songs) : UNAVAILABLE;
   }
 
-  async #voiceChannel(token: string, press: Press, now: number): Promise<string | null | undefined> {
+  async #voiceChannel(token: string, press: Pick<Press, "guild" | "user" | "until">, now: number): Promise<string | null | undefined> {
     const signal = AbortSignal.timeout(Math.min(10_000, press.until - now));
     const response = await fetch(`https://discord.com/api/v10/guilds/${press.guild}/voice-states/${press.user}`, {
       headers: { authorization: `Bot ${token}` }, redirect: "manual", signal,
@@ -599,6 +606,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const channel = await this.#voiceChannel(token, press, now);
     if (channel === undefined) return UNAVAILABLE;
     if (channel === null) return NOT_IN_VOICE;
+    const refused = await musicRefusal(token, press.guild, channel, press.user, AbortSignal.timeout(START_CHECK_MS));
+    if (refused) return refused === 403 ? notPermitted(channel) : UNAVAILABLE;
     if (action === "autoplay" && !(BigInt(press.permissions) & (ADMINISTRATOR | MANAGE_GUILD))) return STAFF_ONLY;
     if (action === "restore" && this.#waiting(channel)) {
       await this.#restoreFirst(channel, Math.min(press.until, now + RESTORE_WAIT_MS));
@@ -609,12 +618,16 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
     let done: string | undefined;
     let refusal = UNAVAILABLE;
+    let autoplayWas: AutoplayMode | undefined;
     try {
       await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
       const grant = await this.lease(press.guild, channel);
       if ("busy" in grant) refusal = BUSY;
       else {
-        if (action === "autoplay") await this.updateSettings(press.guild, { autoplay_mode: "radio" });
+        if (action === "autoplay") {
+          autoplayWas = (await this.settings()).autoplay_mode;
+          await this.updateSettings(press.guild, { autoplay_mode: "radio" });
+        }
         const room = { guild: press.guild, channel, ...grant }, expires = Date.now() + ENDED_PRESS_MS;
         const bot = this.#bot(grant.identity);
         if (action !== "restore") {
@@ -633,6 +646,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         }
       }
     } catch { }
+    if (!done && autoplayWas) await this.updateSettings(press.guild, { autoplay_mode: autoplayWas }).catch(() => {});
     if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
     else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
     await this.#arm();
@@ -701,6 +715,14 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     return first;
   }
 
+  async #startRefusal(guild: string, channel: string, user: string, until: number): Promise<403 | 503 | undefined> {
+    const token = this.env.MUSIC_BOT_TOKEN_1;
+    if (!token) return 503;
+    const voice = await this.#voiceChannel(token, { guild, user, until }, Date.now());
+    if (voice === undefined) return 503;
+    return voice === channel ? musicRefusal(token, guild, channel, user, AbortSignal.timeout(START_CHECK_MS)) : 403;
+  }
+
   #poolFull(pool: number, channel: string): boolean {
     const { occupied } = this.sql.exec<{ occupied: number }>(
       `SELECT count(*) AS occupied FROM slots WHERE identity <= ? AND channel IS NOT NULL
@@ -728,6 +750,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const pool = poolSize(this.env);
     if (!pool || !nntuneContainerEnv(this.env).NNTUNE_API_KEY) return reply(503);
     try {
+      // Refuse before a player, a saved queue or a live request is spent. MusicBot asks again once the player is up.
+      const playing = () => this.#rows("SELECT identity FROM slots WHERE channel = ?", channel).length > 0;
+      const checked = live || !playing();
+      if (checked) {
+        const refused = await this.#startRefusal(guild, channel, member, expires);
+        if (refused) return reply(refused);
+      }
       let duration: number | undefined;
       let fetching: LiveHint | undefined;
       if (live) {
@@ -745,6 +774,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
       }
       if (duration === undefined || !Number.isSafeInteger(duration) || duration <= 0 || duration > 20 * MINUTE) return reply(422);
       await this.#restoreFirst(channel, expires - ENQUEUE_RESERVE_MS);
+      if (!checked && !playing()) {
+        const refused = await this.#startRefusal(guild, channel, member, expires);
+        if (refused) return reply(refused);
+      }
       if (expires <= Date.now()) return reply(408);
       const grant = await this.lease(guild, channel);
       if ("busy" in grant) {
@@ -1108,26 +1141,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     const member = await this.#read(token, `/guilds/${guild}/members/${self}`, "member") as Record<string, unknown>;
     try {
       if (target.guild_id !== guild) return false;
-      if (server.owner_id === self) return true;
-      const held = new Set([guild, ...(member.roles as string[])]);
-      let permissions = 0n;
-      for (const role of server.roles as { id: string; permissions: string }[]) {
-        if (held.has(role.id)) permissions |= BigInt(role.permissions);
-      }
-      if (permissions & ADMINISTRATOR) return true;
-      const overwrites = target.permission_overwrites as { id: string; type: number; allow: string; deny: string }[];
-      const apply = (list: typeof overwrites) => {
-        let allow = 0n;
-        let deny = 0n;
-        for (const overwrite of list) {
-          allow |= BigInt(overwrite.allow);
-          deny |= BigInt(overwrite.deny);
-        }
-        permissions = (permissions & ~deny) | allow;
-      };
-      apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id === guild));
-      apply(overwrites.filter((overwrite) => overwrite.type === 0 && overwrite.id !== guild && held.has(overwrite.id)));
-      apply(overwrites.filter((overwrite) => overwrite.type === 1 && overwrite.id === self));
+      const permissions = channelPermissions(guild, self, server, target, member);
       return (permissions & VIEW_CHANNEL) !== 0n && (permissions & READ_MESSAGE_HISTORY) !== 0n;
     } catch {
       fail("permissions_shape");

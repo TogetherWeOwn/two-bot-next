@@ -1,6 +1,6 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, UNAVAILABLE } from "./guild.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, START_CHECK_MS, UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
@@ -10,6 +10,7 @@ import { cardEnv, cardUpdate } from "./card.ts";
 import type { HistorySong } from "./history.ts";
 import { playbackReport } from "./listen.ts";
 import { hasListenBrainzToken } from "./scrobbler.ts";
+import { musicRefusal } from "./permissions.ts";
 
 const SESSION = "session";
 const NOTHING_PLAYING = "Nothing is playing.";
@@ -286,6 +287,13 @@ export class MusicBot extends Container<MusicEnv> {
     if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
     const state = JSON.parse(new TextDecoder().decode(data));
     if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
+    // These start or restart audio. Pause, skip and stop stay open so any member in the room can always quiet it.
+    if (["enqueue", "join", "resume", "previous"].includes(command.action)) {
+      const remaining = expires - Date.now();
+      if (remaining <= 0) return reject(408);
+      const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(remaining, START_CHECK_MS)));
+      if (refused) return reject(refused);
+    }
     const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
     return MusicBot.#sendCommand(bot, room, body, expires);
   }
