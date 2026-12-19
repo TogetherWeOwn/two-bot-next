@@ -21,13 +21,11 @@ export function musicRooms(t: TestContext, discord: Discord, samples: string[], 
   t.mock.method(Date, "now", () => time.now);
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
-  const hooks: { starting?: (() => void) | undefined; reading?: (() => Promise<void>) | undefined;
-    discord?: ((path: string) => void) | undefined } = {};
+  const hooks: { starting?: (() => void) | undefined; reading?: (() => Promise<void>) | undefined } = {};
   const reads: string[] = [];
   const launches: string[] = [];
   const players = new Map<number, Player>();
   t.mock.method(globalThis, "fetch", async (input: string | URL) => {
-    hooks.discord?.(new URL(input).pathname);
     const answer = discordAnswer(input, discord);
     if (answer) return answer;
     const { origin, pathname } = new URL(input);

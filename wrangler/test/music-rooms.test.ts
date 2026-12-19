@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { allow, deny, type Discord } from "./fixtures/music-discord.ts";
 import { musicRooms } from "./fixtures/music-rooms.ts";
-import { notPermitted, UNAVAILABLE } from "../src/music/guild.ts";
+import { notListening, notPermitted, UNAVAILABLE } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const [LOUNGE, TEMPORARY, RESTRICTED, OUTSIDE] = ["200000000000000001", "200000000000000002", "200000000000000003", "900000000000000001"];
@@ -159,11 +159,84 @@ test("resume, previous and the card's play start audio only for a member who may
   }
 });
 
-test("permission revoked while the player reads the member's voice state refuses the enqueue", async (t) => {
-  const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE });
-  const sim = musicRooms(t, discord, SAMPLES);
-  assert.equal(await sim.play(OTHER, LOUNGE, ONE), 204);
-  sim.hooks.discord = (path) => { if (path.endsWith(`/voice-states/${MEMBER}`)) denied(discord); };
-  assert.equal(await sim.play(MEMBER, LOUNGE, TWO), 403);
-  assert.deepEqual(sim.rooms()[LOUNGE]!.queue, [ONE]);
+// One read is slow and the member moves away or loses permission while it waits. The slow read answers after the change, or
+// before it with the answer delayed on the way. Each change lands before a later read the bot makes before it starts audio.
+// A change after the bot's last answers is a Discord limit, not tested: Discord can't check and start in one step.
+test("a start is denied when the member moves away or loses permission during any read it waits on", async (t) => {
+  type Read = "voice" | "permission" | "session";
+  const moved = (discord: Discord) => { discord.voice[MEMBER] = TEMPORARY; };
+  const rows: { name: string; via: "play" | "press"; slow: Read; nth: number; change?: (discord: Discord) => void;
+    answer?: "after" | "before"; fault?: number; deadline?: true; expect: number | string }[] = [];
+  for (const [what, change, press] of [["moves away", moved, notListening(LOUNGE)], ["loses permission", denied, notPermitted(LOUNGE)]] as const) {
+    for (const answer of ["after", "before"] as const) {
+      for (const slow of ["voice", "permission", "session"] as const) {
+        rows.push({ name: `${what} during a slow ${slow} read answered ${answer} it`, via: "play", slow, nth: 1, change, answer, expect: 403 });
+      }
+      for (const slow of ["voice", "permission"] as const) {
+        rows.push({ name: `card play, ${what} during a slow ${slow} read answered ${answer} it`, via: "press", slow, nth: 1, change, answer,
+          expect: press });
+      }
+    }
+    rows.push({ name: `card play, ${what} during the player's session read`, via: "press", slow: "session", nth: 1, change, expect: press });
+  }
+  rows.push(
+    { name: "moves away during the last voice read", via: "play", slow: "voice", nth: 2, change: moved, answer: "after", expect: 403 },
+    { name: "loses permission during the last permission read", via: "play", slow: "permission", nth: 2, change: denied, answer: "after", expect: 403 },
+    { name: "the deadline passes during the session read", via: "play", slow: "session", nth: 1, deadline: true, expect: 408 },
+    { name: "the last voice read fails", via: "play", slow: "voice", nth: 2, fault: 500, expect: 503 },
+    { name: "the last voice read finds no voice state", via: "play", slow: "voice", nth: 2, fault: 404, expect: 403 },
+    { name: "the last permission read fails", via: "play", slow: "permission", nth: 2, fault: 500, expect: 503 },
+  );
+  for (const row of rows) {
+    await t.test(row.name, async (t) => {
+      const discord = server({ [MEMBER]: LOUNGE, [OTHER]: LOUNGE, [THIRD]: TEMPORARY });
+      const sim = musicRooms(t, discord, SAMPLES, 2);
+      assert.equal(await sim.play(OTHER, LOUNGE, ONE), 204);
+      assert.equal(await sim.play(THIRD, TEMPORARY, THREE), 204);
+      if (row.via === "press") assert.equal(await sim.command(OTHER, LOUNGE, "pause"), 204);
+      const before = structuredClone({ rooms: sim.rooms(), launches: sim.launches, leases: sim.leases(), a: sim.commands(LOUNGE),
+        b: sim.commands(TEMPORARY) });
+      let landed = false;
+      const land = () => {
+        assert.deepEqual(sim.commands(LOUNGE), before.a, "the change lands before the start reaches the player");
+        row.change?.(discord);
+        if (row.deadline) sim.time.now += 60_000;
+        landed = true;
+      };
+      const turn = () => new Promise<void>((resolve) => setImmediate(resolve));
+      const seen = { voice: 0, permission: 0, session: 0 };
+      const fixture = globalThis.fetch;
+      globalThis.fetch = (async (input: string | URL, init?: RequestInit) => {
+        const path = new URL(String(input)).pathname;
+        const read = path.endsWith(`/voice-states/${MEMBER}`) ? "voice" : path.endsWith(`/channels/${LOUNGE}`) ? "permission" : undefined;
+        if (!read || ++seen[read] !== row.nth || read !== row.slow) return fixture(input, init);
+        if (row.fault) {
+          landed = true;
+          return new Response(null, { status: row.fault });
+        }
+        const early = row.answer === "before" ? await fixture(input, init) : undefined;
+        await turn();
+        land();
+        await turn();
+        return early ?? fixture(input, init);
+      }) as typeof fetch;
+      if (row.slow === "session") {
+        const storage = sim.bots.get(1)!.bot.ctx.storage as unknown as { get: (key: string) => Promise<unknown> };
+        const get = storage.get;
+        storage.get = async (key: string) => {
+          const value = await get(key);
+          if (!landed && seen.permission >= 1) {
+            await turn();
+            land();
+          }
+          return value;
+        };
+      }
+      const got = row.via === "play" ? await sim.play(MEMBER, LOUNGE, TWO) : await sim.press(MEMBER, LOUNGE, "play");
+      assert.ok(landed, "the slow read happened");
+      assert.equal(got, row.expect);
+      assert.deepEqual([sim.rooms(), sim.launches, sim.leases(), sim.commands(LOUNGE), sim.commands(TEMPORARY)],
+        [before.rooms, before.launches, before.leases, before.a, before.b], "no track, start, player or other room changed");
+    });
+  }
 });

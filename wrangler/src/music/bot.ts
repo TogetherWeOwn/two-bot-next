@@ -1,6 +1,7 @@
 import { Container } from "@cloudflare/containers";
 import { MUSIC_HOST } from "../music-bridge.ts";
-import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, SNOWFLAKE, STALE, START_CHECK_MS, UNAVAILABLE } from "./guild.ts";
+import { AUTOPLAY_TURN_MS, ENDED, type MusicEnv, type MusicSettings, notListening, notPermitted, SNOWFLAKE, STALE, START_CHECK_MS,
+  UNAVAILABLE } from "./guild.ts";
 import { control, NEEDS_HISTORY, type Press, type PressResult } from "./interactions.ts";
 import { boundedBody, playerCommand, type PlayerCommand } from "./control.ts";
 import { lyricsEnabled, readPosition } from "./lyrics.ts";
@@ -36,6 +37,32 @@ type Enqueue = { action: "enqueue"; recording_mbid: string; duration_ms: number;
 type RemoveMine = Extract<PlayerCommand, { action: "remove_mine" }>;
 type Join = { action: "join" };
 type ContainerCommand = Enqueue | Join | Exclude<PlayerCommand, RemoveMine> | (RemoveMine & { requester: string });
+
+/** 403 unless `member` is in `channel` now, 503 when Discord can't say. */
+async function absent(token: string, guild: string, channel: string, member: string, limit: number): Promise<403 | 503 | undefined> {
+  const read = AbortSignal.timeout(Math.min(limit, 3_000));
+  try {
+    const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
+      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
+    });
+    const data = voice.ok ? await boundedBody(voice, 4096, read) : undefined;
+    if (!voice.ok) void voice.body?.cancel().catch(() => {});
+    if (!data || read.aborted) return voice.status === 404 ? 403 : 503;
+    const state = JSON.parse(new TextDecoder().decode(data));
+    return state?.user_id !== member || state.channel_id !== channel ? 403 : undefined;
+  } catch {
+    return 503;
+  }
+}
+
+/**
+ * Presence and permission, read together after the last wait before a start goes to the player: [presence, permission].
+ * Discord can't check and start in one step, so a move or a lost permission after these answers still starts.
+ */
+const startRefusals = (token: string, guild: string, channel: string, member: string, limit: number) => Promise.all([
+  absent(token, guild, channel, member, limit),
+  musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(limit, START_CHECK_MS))),
+]);
 
 async function containerRequest(request: Request, env: MusicEnv, ctx: { containerId: string }): Promise<Response> {
   const raw = request.headers.get("x-music-epoch") ?? "";
@@ -278,28 +305,31 @@ export class MusicBot extends Container<MusicEnv> {
     if (!live(await MusicBot.#session(bot))) return reject(409);
     const left = expires - Date.now();
     if (left <= 0) return reject(408);
-    const read = AbortSignal.timeout(Math.min(left, 3_000));
-    const voice = await fetch(`https://discord.com/api/v10/guilds/${guild}/voice-states/${member}`, {
-      headers: { authorization: `Bot ${token}` }, redirect: "manual", signal: read,
-    });
-    const data = voice.ok ? await boundedBody(voice, 4096, read) : undefined;
-    if (!voice.ok) void voice.body?.cancel().catch(() => {});
-    if (!data || read.aborted) return reject(voice.status === 404 ? 403 : 503);
-    const state = JSON.parse(new TextDecoder().decode(data));
-    if (state?.user_id !== member || state.channel_id !== channel) return reject(403);
-    // These start or restart audio. Pause, skip and stop stay open so any member in the room can always quiet it.
-    if (["enqueue", "join", "resume", "previous"].includes(command.action)) {
-      const remaining = expires - Date.now();
-      if (remaining <= 0) return reject(408);
-      const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(remaining, START_CHECK_MS)));
-      if (refused) return reject(refused);
-    }
+    const away = await absent(token, guild, channel, member, left);
+    if (away) return reject(away);
     const body = command.action === "remove_mine" ? { ...command, requester: member } : command;
-    return MusicBot.#sendCommand(bot, room, body, expires);
+    // These start or restart audio. Pause, skip and stop stay open so any member in the room can always quiet it.
+    if (!["enqueue", "join", "resume", "previous"].includes(command.action)) return MusicBot.#sendCommand(bot, room, body, expires);
+    const remaining = expires - Date.now();
+    if (remaining <= 0) return reject(408);
+    // Read after voice, so a permission lost during the voice read is caught.
+    const refused = await musicRefusal(token, guild, channel, member, AbortSignal.timeout(Math.min(remaining, START_CHECK_MS)));
+    if (refused) return reject(refused);
+    const session = await MusicBot.#session(bot);
+    const rest = expires - Date.now();
+    if (rest <= 0) return reject(408);
+    const again = (await startRefusals(token, guild, channel, member, rest)).find(Boolean);
+    if (again) return reject(again);
+    return MusicBot.#dispatch(bot, room, body, expires, session);
   }
 
   static async #sendCommand(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number): Promise<Response> {
-    const session = await MusicBot.#session(bot);
+    return MusicBot.#dispatch(bot, room, command, expires, await MusicBot.#session(bot));
+  }
+
+  /** Sends without waiting first, so a start goes out on the answers just read. */
+  static async #dispatch(bot: MusicBot, room: Session, command: ContainerCommand | string, expires: number,
+    session: Stored | undefined): Promise<Response> {
     const remaining = expires - Date.now();
     if (!Number.isSafeInteger(expires) || remaining <= 0) return new Response(null, { status: 408 });
     const container = bot.ctx.container;
@@ -401,8 +431,17 @@ export class MusicBot extends Container<MusicEnv> {
     if (session?.epoch !== epoch || session.phase !== "running" || session.qualification || this.stopped >= epoch
       || !container?.running || remaining <= 0) return ENDED;
     if (!button || button.marker !== session.cardMarker) return STALE;
-    const signal = AbortSignal.timeout(remaining);
     if (button.action === "seek_back" || button.action === "seek_forward") return MusicBot.#seek(this, session, button.action === "seek_forward", deadline);
+    if (button.action === "play" || button.action === "previous") {
+      // The server checked both before calling here; check again after that wait, just before the player starts audio.
+      const token = this.env[`MUSIC_BOT_TOKEN_${session.identity}`];
+      const [away, refused] = token ? await startRefusals(token, session.guild, session.channel, press.user, remaining) : [503, undefined] as const;
+      if (away === 403) return notListening(session.channel);
+      if (refused === 403) return notPermitted(session.channel);
+      if (away || refused) return UNAVAILABLE;
+      if (this.stopped >= epoch || !container.running || deadline <= Date.now()) return ENDED;
+    }
+    const signal = AbortSignal.timeout(deadline - Date.now());
     try {
       // Straight to the running process's port: containerFetch would start a stopped container.
       const response = await container.getTcpPort(this.defaultPort).fetch("http://music/control", {
