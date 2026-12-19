@@ -292,6 +292,56 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
 }
 
 #[tokio::test]
+async fn analytics_opt_out_alone_hides_a_member_from_xp_rows_counts_and_rank(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    for (member, xp) in [(A, 900), (B, 400)] {
+        sqlx::query(
+            "INSERT INTO member_levels (guild_id, member_id, xp, imported_xp, updated_at)
+             VALUES ($1, $2, $3, $3, now())",
+        )
+        .bind(GUILD)
+        .bind(member)
+        .bind(xp)
+        .execute(pool)
+        .await?;
+        sqlx::query(
+            "INSERT INTO member_season_xp (guild_id, member_id, season_id, seasonal_xp, updated_at)
+             VALUES ($1, $2, '2026-Q4', $3, now())",
+        )
+        .bind(GUILD)
+        .bind(member)
+        .bind(xp)
+        .execute(pool)
+        .await?;
+    }
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(A)
+        .execute(pool)
+        .await?;
+
+    let board = store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10).await?;
+    let now = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").expect("fixture time");
+    let visible = store::visible_rank(pool, GUILD, B, now).await?;
+    let hidden = store::visible_rank(pool, GUILD, A, now).await?;
+    assert_eq!(
+        (
+            board
+                .iter()
+                .map(|entry| entry.member_id.as_str())
+                .collect::<Vec<_>>(),
+            visible.map(|(_, rank, count, _)| (rank, count)),
+            hidden.map(|(xp, ..)| xp),
+        ),
+        (vec![B], Some((Some(1), 1)), None)
+    );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
 async fn ceiling_rejection_preserves_cooldown_and_rank_text_reads(
 ) -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;
