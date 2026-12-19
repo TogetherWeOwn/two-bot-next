@@ -65,7 +65,7 @@ runtime credential.
 
 Send a signed `POST /internal/actions` with `Idempotency-Key` and `{"action":"leaderboard_opt_out","guild_id":"…","discord_id":"…","opted_out":true}`.
 Use canonical Discord ID strings. `guild_id` must match the receiver's `GUILD_ID`, and `discord_id` must identify the member authenticated by the signing caller.
-Use `false` to clear this preference. Analytics suppression and member exclusions still apply.
+Use `false` to clear this preference. It sets and clears only the website's hide. Discord, support and analytics hides still apply.
 The result echoes the original `opted_out` boolean. Retry with the same body, key and a fresh signed nonce.
 Committed replays include `Idempotent-Replay: true`. A different valid body with the same caller and key returns `409 version_conflict`.
 
@@ -77,10 +77,19 @@ The bot checks the guild. Grants require live verification, and revokes can remo
 Grants require an unmanaged role with permissions within the self-role allowlist. Discord enforces its role hierarchy for writes. Audit records omit member IDs.
 Retry identical bytes with the original key and a fresh signed nonce. If the receiver returns `needs_reconciliation`, inspect Discord before creating another intent.
 
+## Leaderboard hides sync
+
+The website's 10-minute job sends every member who hides from leaderboards there:
+`{"action":"leaderboard_hides.sync","guild_id":"…","as_of":"2026-12-01T00:00:00.000Z","member_ids":["…"]}`.
+`as_of` is the website database time of the read. The bot replaces its website hides in one transaction and never touches the other sources. It needs no `Idempotency-Key`.
+The result is `{"applied":true}`. It is `false`, with nothing changed, when a list at least as new already landed or the database belongs to another guild.
+`/leaderboard` and `/rank` answer that they are unavailable until a list has landed and once the last one is 30 minutes old, so nobody is shown while their choice is unknown.
+Web Jobs scope always accepts this action. The general staging receiver accepts it with the `leaderboard_opt_out` gate.
+
 ## Web Jobs event sync ingress (default dark)
 
-The Web Jobs `sync-event` queue uses `event.upsert` and `event.cancel` at
-`POST /internal/actions`. The Worker uses `INTERNAL_ACTIONS_WEB_JOBS_KEY_ID`
+The Web Jobs `sync-event` queue uses `event.upsert` and `event.cancel`, and its
+scheduled job uses `leaderboard_hides.sync`, at `POST /internal/actions`. The Worker uses `INTERNAL_ACTIONS_WEB_JOBS_KEY_ID`
 from its environment config. Production uses `web-jobs-production-v1` and
 staging uses `web-jobs-staging-v1`. Each environment needs an independently
 generated `TWO_INTERNAL_WEB_JOBS_SECRET`, stored as a Worker secret containing
@@ -90,8 +99,8 @@ the hex string as-is. Missing or malformed credentials keep production dark.
 The Worker and Durable Object require the configured key ID. Rust loads only
 the dedicated key under the stable `web-jobs` caller, verifies HMAC on the
 original bytes and commits the nonce before parsing or admitting effects. It
-allows only external-event upserts and mapped-event cancels, pinned to the
-deployment guild for mapping, audit and effects.
+allows only external-event upserts, mapped-event cancels and the leaderboard
+hides list, pinned to the deployment guild for mapping, audit and effects.
 
 Installing the staging secret switches the route to Web Jobs scope for
 qualification. Removing it restores the general staging gates. Set the bot's

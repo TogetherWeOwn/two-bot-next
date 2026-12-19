@@ -86,6 +86,10 @@ impl TestDb {
             .await
             .expect("create migrated test database; no credential fallback");
         let pool = fixture.pool().clone();
+        sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now()")
+            .execute(&pool)
+            .await
+            .expect("known website hides");
         Self { fixture, pool }
     }
     async fn seed(&self, xp: i64) {
@@ -842,7 +846,7 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
         InteractionData,
     };
     let db = TestDb::new().await;
-    use two_bot_core::voice_seeding_store::set_leaderboard_opt_out;
+    use two_bot_core::voice_seeding_store::{set_leaderboard_opt_out, HideSource};
     let at = "2026-11-29T00:00:00.000Z";
     sqlx::raw_sql(include_str!("fixtures/spark_leaderboard.sql"))
         .execute(&db.pool)
@@ -870,7 +874,7 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
         value: CommandOptionValue::String("sparks".to_owned()),
     });
     for hidden in [false, true, false] {
-        set_leaderboard_opt_out(&db.pool, GUILD, MEMBER, hidden)
+        set_leaderboard_opt_out(&db.pool, GUILD, MEMBER, HideSource::Discord, hidden)
             .await
             .unwrap();
         runtime
@@ -905,8 +909,9 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
     );
     assert_eq!(edits[4..6], edits[..2]);
     let at = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").unwrap();
+    let member = MEMBER.to_string();
     let (_, _, _, progress) =
-        store::visible_rank(&db.pool, &GUILD.to_string(), &MEMBER.to_string(), at)
+        store::visible_rank(&db.pool, &GUILD.to_string(), &member, &member, at)
             .await
             .unwrap()
             .unwrap();

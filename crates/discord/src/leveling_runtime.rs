@@ -765,6 +765,7 @@ const LEADERBOARD_UNAVAILABLE_REPLY: &str = "Leaderboard is unavailable right no
 /// interaction alone (no store touch) so the defer can precede the read.
 enum PendingRead {
     Rank {
+        viewer_id: String,
         member_id: String,
         display_name: String,
     },
@@ -941,7 +942,11 @@ impl LevelingRuntime {
                         .or(interaction.user.as_ref())
                 }
                 .ok_or(LevelingRuntimeError::InvalidInteraction)?;
+                let viewer = interaction
+                    .author_id()
+                    .ok_or(LevelingRuntimeError::InvalidInteraction)?;
                 PendingRead::Rank {
+                    viewer_id: viewer.get().to_string(),
                     member_id: user.id.get().to_string(),
                     display_name: user.global_name.as_deref().unwrap_or(&user.name).to_owned(),
                 }
@@ -983,9 +988,10 @@ impl LevelingRuntime {
             );
         let content = match read {
             PendingRead::Rank {
+                viewer_id,
                 member_id,
                 display_name,
-            } => leveling_store::visible_rank(&self.pool, &guild, &member_id, at_ms)
+            } => leveling_store::visible_rank(&self.pool, &guild, &viewer_id, &member_id, at_ms)
                 .await
                 .map(|rank| {
                     let Some((xp, rank, count, progress)) = rank else {

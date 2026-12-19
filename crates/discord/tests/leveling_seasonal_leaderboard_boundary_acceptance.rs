@@ -109,6 +109,10 @@ impl TestDb {
             .await
             .expect("create migrated test database; no credential fallback");
         let pool = fixture.pool().clone();
+        sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now()")
+            .execute(&pool)
+            .await
+            .expect("known website hides");
         Self { fixture, pool }
     }
 

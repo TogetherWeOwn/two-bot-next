@@ -650,7 +650,8 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     )?;
     sqlx::raw_sql(
         "DROP VIEW web_v1.voice_seeding_leaderboard, web_v1.member_voice_seeding,
-                   web_v1.voice_seeding_guild_summary, web_v1.guild_game_activity;
+                   web_v1.voice_seeding_guild_summary, web_v1.guild_game_activity,
+                   web_v1.leaderboard_hidden_members;
          UPDATE web_contract_meta SET contract_version = '1.1' WHERE singleton;",
     )
     .execute(pool)
@@ -658,11 +659,12 @@ async fn exercise(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {
     exercise_voice_heat_backout(pool, roles).await
 }
 
-const POST_HEAT_VIEWS: [&str; 4] = [
+const POST_HEAT_VIEWS: [&str; 5] = [
     "member_voice_seeding",
     "voice_seeding_leaderboard",
     "voice_seeding_guild_summary",
     "guild_game_activity",
+    "leaderboard_hidden_members",
 ];
 
 async fn exercise_music_grants(pool: &PgPool, roles: &[String]) -> Result<(), sqlx::Error> {

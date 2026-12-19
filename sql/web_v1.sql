@@ -384,8 +384,12 @@ WHERE NOT m.is_bot
                   WHERE e.guild_id = m.guild_id AND e.member_id = m.member_id)
   AND NOT EXISTS (SELECT 1 FROM privacy_opt_outs p
                   WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id)
+  -- The website applies its own hides to live data and still shows members
+  -- their own progress. Read through JSON because the release replay installs
+  -- this view before migration 0511 adds the column.
   AND NOT EXISTS (SELECT 1 FROM member_leaderboard_opt_outs p
-                  WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id);
+                  WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id
+                    AND to_jsonb(p) ->> 'source' IS DISTINCT FROM 'web');
 
 -- Visibility preferences are enforced by the profile projection before
 -- either seasonal or lifetime results can be assembled.
@@ -467,3 +471,19 @@ WHERE cm.singleton AND coalesce(settings.presence_enabled, true)
 
 UPDATE web_contract_meta SET contract_version = '1.3'
  WHERE singleton AND contract_version = '1.2';
+
+-- Leaderboard hides contract 1.4 (requires cutover migration 0511).
+-- Members the website must leave out of every board, count and lookup: saved
+-- Discord hides, hides set by staff, and analytics opt-outs.
+CREATE OR REPLACE VIEW web_v1.leaderboard_hidden_members
+WITH (security_barrier = true) AS
+SELECT h.member_id
+FROM web_v1.contract_meta cm
+JOIN member_leaderboard_opt_outs h ON h.guild_id = cm.guild_id AND h.source <> 'web'
+UNION
+SELECT p.member_id
+FROM web_v1.contract_meta cm
+JOIN privacy_opt_outs p ON p.guild_id = cm.guild_id;
+
+UPDATE web_contract_meta SET contract_version = '1.4'
+ WHERE singleton AND contract_version = '1.3';

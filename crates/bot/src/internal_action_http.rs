@@ -70,8 +70,9 @@ use two_bot_core::{
         canonical_snowflake_id, require_field_str, require_snowflake, unmapped_event_key,
         validate_announcement, validate_event_input, validate_event_key, validate_idempotency_key,
         ActionError, AuthDecision, AuthHeaders, AuthenticatedRequest, ErrorCode,
-        GuildAddMemberRequest, InternalFlags, LeaderboardOptOutRequest, LeaderboardOptOutResult,
-        RoleAssignRequest, TokenBuckets, ACTIONS_PATH, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
+        GuildAddMemberRequest, InternalFlags, LeaderboardHidesSyncRequest,
+        LeaderboardOptOutRequest, LeaderboardOptOutResult, RoleAssignRequest, TokenBuckets,
+        ACTIONS_PATH, LEADERBOARD_HIDES_SYNC_ACTION, LEADERBOARD_OPT_OUT_ACTION, MAX_BODY_BYTES,
         SKEW_SECONDS, SUPPORTER_ROLE_SYNC_ACTION,
     },
     internal_settings::SettingsCommand,
@@ -1610,12 +1611,15 @@ async fn receive(
     }
     if state.config.leaderboard_opt_out_guild().is_some() {
         flags.enabled.insert(LEADERBOARD_OPT_OUT_ACTION.to_owned());
+        flags
+            .enabled
+            .insert(LEADERBOARD_HIDES_SYNC_ACTION.to_owned());
     }
     if state.config.supporter_role().is_some() {
         flags.enabled.insert(SUPPORTER_ROLE_SYNC_ACTION.to_owned());
     }
     let flags = if state.config.web_jobs_guild().is_some() {
-        InternalFlags::web_jobs_event_sync()
+        InternalFlags::web_jobs()
     } else {
         flags
     };
@@ -1706,6 +1710,9 @@ async fn receive(
     if decision.action == LEADERBOARD_OPT_OUT_ACTION {
         return write_leaderboard_opt_out(state, &decision, headers.idempotency, &raw, id, key)
             .await;
+    }
+    if decision.action == LEADERBOARD_HIDES_SYNC_ACTION {
+        return sync_leaderboard_hides(state, &decision, id, key, action).await;
     }
     if decision.action == "automations.export" {
         return export_automations(state, &decision, id, key, action).await;
@@ -2651,6 +2658,46 @@ async fn write_leaderboard_opt_out(
             .insert("idempotent-replay", HeaderValue::from_static("true"));
     }
     wire
+}
+
+/// Replace the website's hides. `applied` is false when a newer list already landed.
+async fn sync_leaderboard_hides(
+    state: &ReceiverState,
+    decision: &AuthDecision,
+    id: &str,
+    key: KeyLabel,
+    action: ActionLabel,
+) -> Response {
+    let reject = |failure| state.reject(failure, key.clone(), action, id);
+    let request = match LeaderboardHidesSyncRequest::validate(&decision.body) {
+        Ok(request) => request,
+        Err(error) => return reject(Failure::from_action(error)),
+    };
+    let guild = match state.config.web_jobs_guild() {
+        Some(guild) => guild.parse().ok(),
+        None => state.config.leaderboard_opt_out_guild(),
+    };
+    if guild != Some(request.guild_id) {
+        return reject(Failure::code(ErrorCode::ActionNotAllowed));
+    }
+    if state.draining.load(Ordering::SeqCst) {
+        return reject(Failure::code(ErrorCode::InProgress));
+    }
+    let applied = match two_bot_core::voice_seeding_store::replace_web_hides(
+        state.store.pool(),
+        request.guild_id,
+        request.as_of_ms,
+        &request.member_ids,
+    )
+    .await
+    {
+        Ok(applied) => applied,
+        Err(_) => return reject(Failure::code(ErrorCode::Internal)),
+    };
+    state
+        .action_metrics()
+        .internal_action(internal_family(action), "executed");
+    event_read_response(json!({"applied": applied}), id)
 }
 
 /// Mutating `event.upsert` / `event.cancel`: validate the caller's `event_key`

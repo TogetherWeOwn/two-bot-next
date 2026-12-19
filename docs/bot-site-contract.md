@@ -23,6 +23,14 @@ members and members with an analytics or leaderboard opt-out. The site also
 checks current membership and its own leaderboard preference before ranking.
 `voice_seeding_guild_summary` carries only guild totals and their update timestamp.
 
+A leaderboard hide applies on every board in both services while any source holds
+it, and each source clears only its own: the website profile, `/privacy
+leaderboard-opt-out`, server staff acting on a support request, and `/privacy
+opt-out`. Contract v1.4 adds `leaderboard_hidden_members`, the IDs hidden by the
+last three, for the site to leave out of its rankings. The site sends its own
+hides with [`leaderboard_hides.sync`](internal-actions-receiver.md#leaderboard-hides-sync).
+A service that cannot read the other's hides withholds its boards.
+
 Game activity v1.3 serves fixed names and slugs in `web_v1.guild_game_activity`
 for the site guild. Each metric needs three eligible players. Session counts sum
 hourly fragments over the last 7 or 30 UTC dates. Live counts show the latest

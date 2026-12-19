@@ -182,11 +182,14 @@ records and Spark detail expire after 90 elapsed days. Posted cards stay in Disc
 can remove them on request.
 
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
-clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
-boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
-`/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
-The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
-analytics opt-out also hides your Sparks leaderboard entries.
+clears it. `/privacy leaderboard-opt-out` hides you on `/leaderboard`, the website's leaderboards and
+other members' `/rank` lookups, and leaves you out of their counts. Hiding on your website profile or
+asking server staff to hide you does the same. Each choice is kept apart in `member_leaderboard_opt_outs`:
+`/privacy leaderboard-opt-in` clears only the Discord one, and you stay hidden while any other holds.
+XP, levels, roles and rewards are unchanged.
+`/privacy opt-out` stops per-guild analytics and new solo and Spark tracking, and hides you the same way.
+The private `/privacy status` reply shows your saved Discord leaderboard setting for this server and whether
+analytics opt-out also hides you.
 Use `/quiet` to control lobby cards.
 
 `/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,

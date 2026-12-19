@@ -209,6 +209,10 @@ async fn leaderboard_success_completes_via_edit_with_current_season_values() {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("migrated test database; no credential fallback");
+    sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now()")
+        .execute(db.pool())
+        .await
+        .expect("known website hides");
     let (mock, origin) = MockRest::start(vec![204, 200]).await;
     let executor = ActionExecutor::with_proxy("mock-only-token".into(), Some(origin)).unwrap();
     let runtime = CommandRuntime::new(

@@ -155,6 +155,10 @@ name = "gateway-force-identify"
 path = "src/bin/gateway_force_identify.rs"
 
 [[bin]]
+name = "leaderboard-support-hide"
+path = "src/bin/leaderboard_support_hide.rs"
+
+[[bin]]
 name = "reengagement-list"
 path = "src/bin/reengagement_list.rs"
 

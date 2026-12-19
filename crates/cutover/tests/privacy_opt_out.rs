@@ -373,3 +373,67 @@ async fn audit_failure_rolls_back_purge_and_suppression() {
     db.close().await;
     test_db.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let base_url = std::env::var("TWO_TEST_DATABASE_URL").expect("checked by database()");
+    let (head, _) = base_url.rsplit_once('/').expect("database URL has a path");
+    let url = format!("{head}/{}", fixture.name());
+    let cli = |args: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_leaderboard-support-hide"))
+            .env_clear()
+            .env("TWO_DATABASE_URL", &url)
+            .env("TWO_DATABASE_TLS", "local-only")
+            .env("GUILD_ID", GUILD_A)
+            .args(["--member", MEMBER_A])
+            .args(args)
+            .output()
+            .expect("run support hide")
+    };
+    let sources = async || -> Vec<String> {
+        sqlx::query_scalar("SELECT source FROM member_leaderboard_opt_outs ORDER BY source")
+            .fetch_all(db.pool())
+            .await
+            .expect("hides")
+    };
+    sqlx::query("INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD_A)
+        .bind(MEMBER_A)
+        .execute(db.pool())
+        .await
+        .expect("the member's own choice");
+
+    for refused in [
+        &["--guild", GUILD_B, "--hide", "--apply"][..],
+        &["--guild", GUILD_A, "--hide", "--clear", "--apply"],
+        &["--guild", GUILD_A, "--apply"],
+        &[
+            "--guild",
+            two_bot_cutover::LIVE_GUILD_ID,
+            "--hide",
+            "--apply",
+        ],
+    ] {
+        assert_eq!(cli(refused).status.code(), Some(2), "{refused:?}");
+    }
+    let dry = cli(&["--guild", GUILD_A, "--hide"]);
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout).contains("support hide: off"));
+    assert_eq!(sources().await, ["discord"]);
+
+    for _ in 0..2 {
+        assert!(cli(&["--guild", GUILD_A, "--hide", "--apply"])
+            .status
+            .success());
+        assert_eq!(sources().await, ["discord", "support"]);
+    }
+    assert!(cli(&["--guild", GUILD_A, "--clear", "--apply"])
+        .status
+        .success());
+    assert_eq!(sources().await, ["discord"]);
+    db.close().await;
+    fixture.close().await.expect("drop disposable database");
+}

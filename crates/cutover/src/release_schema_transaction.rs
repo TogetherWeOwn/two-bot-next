@@ -392,8 +392,14 @@ pub async fn apply_expansion(
         &EXPANSION_STORE,
     )
     .await?;
-    let (_, contract) = WEB_CONTRACT
+    let (contract, _) = WEB_CONTRACT
         .split_once("-- Voice Seeding contract 1.2 (requires cutover migration 0483).\n")
+        .and_then(|(_, rest)| {
+            // Later contracts need migrations this release does not apply.
+            rest.split_once(
+                "-- Leaderboard hides contract 1.4 (requires cutover migration 0511).\n",
+            )
+        })
         .ok_or_else(|| failure("release contract delta unavailable"))?;
     sqlx::raw_sql(sqlx::AssertSqlSafe(contract))
         .execute(&mut *tx)

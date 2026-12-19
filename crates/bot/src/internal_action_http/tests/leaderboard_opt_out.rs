@@ -1,6 +1,6 @@
 #![cfg(test)]
 use super::*;
-use two_bot_core::voice_seeding_store::leaderboard_opted_out;
+use two_bot_core::voice_seeding_store::{leaderboard_opted_out, HideSource};
 
 const MEMBER: u64 = 123456789012345678;
 
@@ -23,7 +23,7 @@ fn app(db: &TestDatabase, enabled: bool) -> Router {
 
 async fn preference(db: &TestDatabase) -> bool {
     let guild = staging_guild().parse().unwrap();
-    leaderboard_opted_out(db.pool(), guild, MEMBER)
+    leaderboard_opted_out(db.pool(), guild, MEMBER, HideSource::Web)
         .await
         .unwrap()
 }
@@ -112,5 +112,81 @@ async fn leaderboard_opt_out_rolls_back_when_receipt_fails() {
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("idempotent-replay"));
     assert!(preference(&db).await);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
+    let Some(db) = database().await else { return };
+    let enabled = app(&db, true);
+    let disabled = app(&db, false);
+    let now = now_ms() as i64;
+    let body = |age_ms: i64, members: Value| {
+        json!({"action": LEADERBOARD_HIDES_SYNC_ACTION, "guild_id": staging_guild(),
+               "as_of": two_bot_core::format_iso_millis(now - age_ms), "member_ids": members})
+    };
+    let listed = json!([MEMBER.to_string()]);
+    let send = async |app: &Router, body: &Value| {
+        answer(app.clone(), signed_read(&body.to_string(), "old")).await
+    };
+
+    let mut other_guild = body(9_000, listed.clone());
+    other_guild["guild_id"] = json!(MEMBER.to_string());
+    let mut no_time = body(9_000, listed.clone());
+    no_time["as_of"] = json!("yesterday");
+    for (app, refused, code) in [
+        (
+            &disabled,
+            body(9_000, listed.clone()),
+            ErrorCode::ActionNotAllowed,
+        ),
+        (&enabled, other_guild, ErrorCode::ActionNotAllowed),
+        (&enabled, no_time, ErrorCode::Malformed),
+        (
+            &enabled,
+            body(9_000, json!([MEMBER.to_string(), "not-an-id"])),
+            ErrorCode::Malformed,
+        ),
+        (&enabled, body(9_000, json!(null)), ErrorCode::Malformed),
+    ] {
+        let (status, _, answer) = send(app, &refused).await;
+        assert_eq!(status.as_u16(), code.status());
+        assert_eq!(answer["error"]["code"], code.as_str());
+    }
+    assert!(!preference(&db).await);
+
+    // A failure after the timestamp moves must roll it back, or the boards
+    // would treat a list that never landed as current.
+    sqlx::query(
+        "ALTER TABLE member_leaderboard_opt_outs ADD CONSTRAINT reject_web CHECK (source <> 'web')",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let hide = body(5_000, listed);
+    let (status, _, _) = send(&enabled, &hide).await;
+    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+    let synced: bool =
+        sqlx::query_scalar("SELECT web_hides_synced_at IS NOT NULL FROM web_contract_meta")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert!(!synced);
+    sqlx::query("ALTER TABLE member_leaderboard_opt_outs DROP CONSTRAINT reject_web")
+        .execute(db.pool())
+        .await
+        .unwrap();
+
+    for (body, applied, hidden) in [
+        (&hide, true, true),
+        (&hide, false, true),
+        (&body(8_000, json!([])), false, true),
+        (&body(1_000, json!([])), true, false),
+    ] {
+        let (status, _, answer) = send(&enabled, body).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(answer["result"], json!({"applied": applied}));
+        assert_eq!(preference(&db).await, hidden);
+    }
     db.close().await.unwrap();
 }

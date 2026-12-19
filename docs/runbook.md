@@ -2640,6 +2640,40 @@ Unsetting the variable or rolling back to the legacy bot after activation restor
 
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
+## Leaderboard hides
+
+`/leaderboard` and `/rank` answer "unavailable" with the log reason
+`visibility_unknown` when the website's hides never arrived or are 30 minutes old.
+The website's 10-minute job sends them and pages `scheduled.failing` for
+`leaderboard:hides` when the bot refuses. Fix that delivery. Do not set
+`web_hides_synced_at` by hand: it would show members who chose to be hidden.
+
+First rollout, in order:
+
+1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark) is installed on both ends. Without it the boards stay unavailable.
+2. Merge the bot. Migration 0511 applies and the boards withhold.
+3. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members`.
+4. Merge the website. Its boards read the view, and the boards here return after its next 10-minute job.
+
+Rolling the bot back keeps every recorded hide. The older build's
+`/privacy leaderboard-opt-in` clears all of a member's hides at once. Website
+hides return with the next job after rolling forward. Re-enter support hides.
+After restoring a backup, the boards withhold until the next job.
+
+### Hide a member from leaderboards
+
+When a member asks staff to hide them, record it from an operator checkout.
+Verify the request is theirs first. This sets or clears only the support hide:
+
+```sh
+# Dry run (default): prints which hides apply; writes nothing.
+cargo run -p two-bot-cutover --bin leaderboard-support-hide --locked -- \
+  --guild "$GUILD_ID" --member "$MEMBER_ID" --hide
+# Apply. The live guild also needs --allow-live-guild. Use --clear to undo.
+cargo run -p two-bot-cutover --bin leaderboard-support-hide --locked -- \
+  --guild "$GUILD_ID" --member "$MEMBER_ID" --hide --apply --allow-live-guild
+```
+
 ## Persisted ownership control
 
 The Worker/DO fence is implemented, not implicitly released by deployment.

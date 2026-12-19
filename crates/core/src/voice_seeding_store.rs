@@ -3,6 +3,7 @@
 use sqlx::{PgPool, Postgres, Transaction};
 use time::{Date, OffsetDateTime};
 
+use crate::funnel::format_iso_millis;
 use crate::leveling::{season_id_for_ms, XpAward};
 use crate::leveling_store::{credit_voice_seeding, lock_member_row, LevelingStoreError};
 use crate::voice_seeding::{
@@ -438,27 +439,50 @@ pub async fn grant_founding_regular(
     Ok(result.rows_affected() == 1)
 }
 
-/// Read the member's leaderboard preference. Readers also apply analytics
-/// suppression and member exclusions.
+/// Who asked for a leaderboard hide. A member stays hidden while any source
+/// holds, so clearing one never clears another.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HideSource {
+    Discord,
+    Web,
+    Support,
+}
+
+impl HideSource {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Discord => "discord",
+            Self::Web => "web",
+            Self::Support => "support",
+        }
+    }
+}
+
+/// Read one source of the member's leaderboard hide. Boards apply every
+/// source, analytics suppression and member exclusions.
 pub async fn leaderboard_opted_out(
     pool: &PgPool,
     guild: u64,
     member: u64,
+    source: HideSource,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2)",
+        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs
+                        WHERE guild_id = $1 AND member_id = $2 AND source = $3)",
     )
     .bind(guild.to_string())
     .bind(member.to_string())
+    .bind(source.as_str())
     .fetch_one(pool)
     .await
 }
 
-/// Set or clear the leaderboard preference and report whether it changed.
+/// Set or clear one source of the hide and report whether it changed.
 pub async fn set_leaderboard_opt_out<'e>(
     executor: impl sqlx::PgExecutor<'e>,
     guild: u64,
     member: u64,
+    source: HideSource,
     opted_out: bool,
 ) -> Result<bool, sqlx::Error> {
     if guild == 0 || member == 0 {
@@ -467,14 +491,70 @@ pub async fn set_leaderboard_opt_out<'e>(
         ));
     }
     let statement = if opted_out {
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING"
+        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id, source)
+         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
     } else {
-        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2"
+        "DELETE FROM member_leaderboard_opt_outs
+         WHERE guild_id = $1 AND member_id = $2 AND source = $3"
     };
     let result = sqlx::query(statement)
         .bind(guild.to_string())
         .bind(member.to_string())
+        .bind(source.as_str())
         .execute(executor)
         .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// Replace every website hide with the website's full list as of `as_of_ms`.
+/// Returns false, and changes nothing, when a list at least as new already
+/// landed or the database belongs to another guild.
+pub async fn replace_web_hides(
+    pool: &PgPool,
+    guild: u64,
+    as_of_ms: i64,
+    members: &[String],
+) -> Result<bool, sqlx::Error> {
+    let guild = guild.to_string();
+    let as_of = format_iso_millis(as_of_ms);
+    let mut tx = pool.begin().await?;
+    let newer = sqlx::query(
+        "UPDATE web_contract_meta
+         SET web_hides_synced_at = LEAST($2::text::timestamptz, now())
+         WHERE singleton AND COALESCE(guild_id, $1) = $1
+           AND COALESCE(web_hides_synced_at < $2::text::timestamptz, true)",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected()
+        == 1;
+    if !newer {
+        return Ok(false);
+    }
+    // A hide saved after the list was read is not missing from it.
+    sqlx::query(
+        "DELETE FROM member_leaderboard_opt_outs
+         WHERE guild_id = $1 AND source = 'web' AND member_id <> ALL($3)
+           AND opted_out_at <= $2::text::timestamptz",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .bind(members)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id, source, opted_out_at)
+         SELECT $1, member_id, 'web', LEAST($2::text::timestamptz, now())
+         FROM unnest($3::text[]) AS hidden(member_id)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&guild)
+    .bind(&as_of)
+    .bind(members)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }

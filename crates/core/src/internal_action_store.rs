@@ -575,6 +575,7 @@ impl InternalActionStore {
                     &mut *tx,
                     request.guild_id,
                     request.discord_id,
+                    crate::voice_seeding_store::HideSource::Web,
                     request.opted_out,
                 )
                 .await?;

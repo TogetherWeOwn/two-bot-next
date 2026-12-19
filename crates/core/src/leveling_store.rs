@@ -59,6 +59,9 @@ pub enum LevelingStoreError {
     InvalidTimestamp(String),
     #[error("invalid reward configuration: {0}")]
     InvalidRewards(#[from] RewardConfigError),
+    /// The website's hides are missing or too old to rank members safely.
+    #[error("leaderboard visibility is unknown")]
+    VisibilityUnknown,
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 }
@@ -978,17 +981,55 @@ pub async fn profile(
     })
 }
 
-/// Read the command's lifetime rank and seeding line under the same visibility
-/// snapshot. Hidden members also disappear from the visible rank denominator.
+/// The one rule for who a board may show, count or look up: no leaderboard
+/// hide from any source and no analytics opt-out. Expects the guild in `$1`.
+macro_rules! shown_on_boards {
+    ($member:literal) => {
+        concat!(
+            "(NOT EXISTS (SELECT FROM member_leaderboard_opt_outs h
+                          WHERE h.guild_id = $1 AND h.member_id = ",
+            $member,
+            ") AND NOT EXISTS (SELECT FROM privacy_opt_outs a
+                               WHERE a.guild_id = $1 AND a.member_id = ",
+            $member,
+            "))"
+        )
+    };
+}
+
+/// Refuse a board read unless the website's hides arrived in the last 30
+/// minutes. The website sends them every 10, so one missed run is tolerated.
+async fn require_known_visibility(pool: &PgPool, guild_id: &str) -> Result<(), LevelingStoreError> {
+    let known: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM web_contract_meta
+                        WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND web_hides_synced_at >= now() - interval '30 minutes')",
+    )
+    .bind(guild_id)
+    .fetch_one(pool)
+    .await?;
+    if known {
+        Ok(())
+    } else {
+        Err(LevelingStoreError::VisibilityUnknown)
+    }
+}
+
+/// Read the command's lifetime rank and seeding line. Anyone else gets `None`
+/// for a member hidden by any source. Members looking themselves up are
+/// refused only after their own `/privacy leaderboard-opt-out`, and count
+/// themselves. Hidden members disappear from everyone else's rank and count.
 /// A point lookup supplies the target XP while one pass counts visible members
 /// and the subset that ranks ahead of the target.
 pub async fn visible_rank(
     pool: &PgPool,
     guild_id: &str,
+    viewer_id: &str,
     member_id: &str,
     at_ms: i64,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
-    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(
+    require_known_visibility(pool, guild_id).await?;
+    let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(concat!(
         "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
                 AND NOT EXISTS (SELECT FROM member_exclusions WHERE guild_id = $1 AND member_id = $2)
@@ -1008,16 +1049,22 @@ pub async fn visible_rank(
              SELECT COUNT(*) FILTER (WHERE l.xp > m.xp OR (l.xp = m.xp AND l.member_id < $2)) AS ahead,
                     COUNT(*) AS member_count
              FROM member_levels l WHERE l.guild_id = $1
-               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs h
-                               WHERE h.guild_id = $1 AND h.member_id = l.member_id)
+               AND (($4 AND l.member_id = $2) OR ",
+        shown_on_boards!("l.member_id"),
+        ")
          ) AS tally
          LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
-         WHERE NOT EXISTS (SELECT FROM member_leaderboard_opt_outs
-                           WHERE guild_id = $1 AND member_id = $2)",
-    )
+         WHERE CASE WHEN $4 THEN NOT EXISTS (
+                        SELECT FROM member_leaderboard_opt_outs
+                        WHERE guild_id = $1 AND member_id = $2 AND source = 'discord')
+                    ELSE ",
+        shown_on_boards!("$2"),
+        " END"
+    ))
     .bind(guild_id)
     .bind(member_id)
     .bind(format_iso_millis(at_ms))
+    .bind(viewer_id == member_id)
     .fetch_optional(pool)
     .await?;
     Ok(row.map(|(xp, rank, count, sparks, streak, badge)| {
@@ -1078,13 +1125,13 @@ pub async fn seasonal_leaderboard(
     season_id: &str,
     limit: u64,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
-    let rows: Vec<(String, i64)> = sqlx::query_as(
+    require_known_visibility(pool, guild_id).await?;
+    let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
         "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
-         WHERE xp.guild_id = $1 AND xp.season_id = $2
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = xp.member_id)
-         ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
-    )
+         WHERE xp.guild_id = $1 AND xp.season_id = $2 AND ",
+        shown_on_boards!("xp.member_id"),
+        " ORDER BY xp.seasonal_xp DESC, xp.member_id ASC LIMIT $3",
+    ))
     .bind(guild_id)
     .bind(season_id)
     .bind(clamp_leaderboard_limit(limit) as i64)
@@ -1112,17 +1159,16 @@ pub async fn seasonal_sparks(
     season: &str,
     limit: u64,
 ) -> Result<Vec<(String, i64)>, LevelingStoreError> {
-    Ok(sqlx::query_as(
+    require_known_visibility(pool, guild_id).await?;
+    Ok(sqlx::query_as(concat!(
         "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
-         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = d.member_id)
-           AND NOT EXISTS (SELECT FROM privacy_opt_outs p
-                           WHERE p.guild_id = $1 AND p.member_id = d.member_id)
+         WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0 AND ",
+        shown_on_boards!("d.member_id"),
+        "
            AND NOT EXISTS (SELECT FROM member_exclusions e
                            WHERE e.guild_id = $1 AND e.member_id = d.member_id)
          GROUP BY d.member_id ORDER BY sparks DESC, d.member_id ASC LIMIT $3",
-    )
+    ))
     .bind(guild_id)
     .bind(season)
     .bind(clamp_leaderboard_limit(limit) as i64)

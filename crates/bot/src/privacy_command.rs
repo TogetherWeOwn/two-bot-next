@@ -25,7 +25,9 @@ use twilight_model::application::interaction::{
     application_command::{CommandDataOption, CommandOptionValue},
     Interaction,
 };
-use two_bot_core::voice_seeding_store::{leaderboard_opted_out, set_leaderboard_opt_out};
+use two_bot_core::voice_seeding_store::{
+    leaderboard_opted_out, set_leaderboard_opt_out, HideSource,
+};
 use two_bot_cutover::{
     db::CutoverDb,
     privacy::{
@@ -239,10 +241,10 @@ pub(crate) async fn privacy_command(
         action @ (PrivacyAction::LeaderboardOptOut | PrivacyAction::LeaderboardOptIn) => {
             let hidden = action == PrivacyAction::LeaderboardOptOut;
             let reply = match set_leaderboard_opt_out(
-                pool, guild, member_id, hidden,
+                pool, guild, member_id, HideSource::Discord, hidden,
             ).await {
                 Ok(_) if hidden => "Your rank and leaderboard entries are hidden in this server.",
-                Ok(_) => "Your leaderboard opt-out is cleared for this server. Analytics privacy settings still apply.",
+                Ok(_) => "Your leaderboard opt-out is cleared for this server. An analytics opt-out, a website hide or a hide set by staff still applies.",
                 Err(err) => {
                     two_bot_core::interaction_scope::record_failure("privacy_store");
                     tracing::warn!(reason = db_class(&err), "leaderboard privacy update failed");
@@ -303,7 +305,7 @@ pub(crate) async fn privacy_command(
             let (suppressed, switches, leaderboard_hidden) = tokio::join!(
                 is_opted_out(&db, &guild_id, &member),
                 analytics_settings(&db, &guild_id),
-                leaderboard_opted_out(pool, guild, member_id),
+                leaderboard_opted_out(pool, guild, member_id, HideSource::Discord),
             );
             match (suppressed, switches, leaderboard_hidden) {
                 (Ok(suppressed), Ok((presence, activity, voice)), Ok(leaderboard_hidden)) => {
@@ -312,10 +314,10 @@ pub(crate) async fn privacy_command(
                     } else {
                         "allowed"
                     };
-                    let sparks = if suppressed {
-                        "Your analytics opt-out hides your Sparks leaderboard entries."
+                    let other_hides = if suppressed {
+                        "Your analytics opt-out also hides your leaderboard entries and your rank from others."
                     } else {
-                        "Your Sparks entries follow your leaderboard setting and board eligibility."
+                        "Your entries also stay hidden if you hid them on the website or asked staff to hide them."
                     };
                     finish(
                         executor,
@@ -324,7 +326,7 @@ pub(crate) async fn privacy_command(
                             "Analytics for you in this server: {}. \
                              Server switches: presence {}, activity {}, voice {}. \
                              {ANALYTICS_SCOPE_NOTICE}\n\
-                             Your saved leaderboard setting is {leaderboard} for this server. {sparks}",
+                             Your saved leaderboard setting is {leaderboard} for this server. {other_hides}",
                             if suppressed { "opted out" } else { "on" },
                             on_off(presence),
                             on_off(activity),
@@ -579,19 +581,19 @@ mod tests {
         }
         let other_pairs = [(GUILD, MEMBER + 1), (GUILD + 10, MEMBER)];
         for (guild, member) in other_pairs {
-            set_leaderboard_opt_out(db.pool(), guild, member, true)
+            set_leaderboard_opt_out(db.pool(), guild, member, HideSource::Discord, true)
                 .await
                 .expect("other pair preference");
         }
         let mut tap = 10;
-        for (suppressed, sparks) in [
+        for (suppressed, other_hides) in [
             (
                 false,
-                "Your Sparks entries follow your leaderboard setting and board eligibility.",
+                "Your entries also stay hidden if you hid them on the website or asked staff to hide them.",
             ),
             (
                 true,
-                "Your analytics opt-out hides your Sparks leaderboard entries.",
+                "Your analytics opt-out also hides your leaderboard entries and your rank from others.",
             ),
         ] {
             if suppressed {
@@ -621,14 +623,14 @@ mod tests {
                     let status = &replies[tap as usize + 1];
                     assert!(
                         status.contains(&format!(
-                            "Your saved leaderboard setting is {saved} for this server. {sparks}"
+                            "Your saved leaderboard setting is {saved} for this server. {other_hides}"
                         )),
                         "{status}"
                     );
                     assert!(status.contains(ANALYTICS_SCOPE_NOTICE));
                 }
                 assert_eq!(
-                    leaderboard_opted_out(db.pool(), GUILD, MEMBER)
+                    leaderboard_opted_out(db.pool(), GUILD, MEMBER, HideSource::Discord)
                         .await
                         .expect("leaderboard preference"),
                     hidden,
@@ -643,9 +645,11 @@ mod tests {
             }
         }
         for (guild, member) in other_pairs {
-            assert!(leaderboard_opted_out(db.pool(), guild, member)
-                .await
-                .expect("other pair preference"));
+            assert!(
+                leaderboard_opted_out(db.pool(), guild, member, HideSource::Discord)
+                    .await
+                    .expect("other pair preference")
+            );
         }
         let receipts: i64 = sqlx::query_scalar("SELECT count(*) FROM privacy_opt_out_audit")
             .fetch_one(db.pool())
