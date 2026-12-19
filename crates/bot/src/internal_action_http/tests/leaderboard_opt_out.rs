@@ -132,8 +132,8 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
 
     let mut other_guild = body(9_000, listed.clone());
     other_guild["guild_id"] = json!(MEMBER.to_string());
-    let mut no_time = body(9_000, listed.clone());
-    no_time["as_of"] = json!("yesterday");
+    let mut bad_time = body(9_000, listed.clone());
+    bad_time["as_of"] = json!("2026-12-19T00:00:00.000.extraZ");
     for (app, refused, code) in [
         (
             &disabled,
@@ -141,7 +141,7 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
             ErrorCode::ActionNotAllowed,
         ),
         (&enabled, other_guild, ErrorCode::ActionNotAllowed),
-        (&enabled, no_time, ErrorCode::Malformed),
+        (&enabled, bad_time, ErrorCode::Malformed),
         (
             &enabled,
             body(9_000, json!([MEMBER.to_string(), "not-an-id"])),

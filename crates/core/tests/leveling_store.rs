@@ -434,6 +434,10 @@ async fn website_hides_replace_in_order_and_boards_wait_for_a_recent_list(
     assert!(unavailable().await, "never synced");
 
     let list = [A.to_owned(), A.to_owned()];
+    assert!(
+        !replace_web_hides(pool, guild, clock + 120_000, &list).await?,
+        "a list from the future would block every correct one"
+    );
     assert!(replace_web_hides(pool, guild, clock - 5_000, &list).await?);
     assert!(hidden().await? && !unavailable().await);
     assert!(

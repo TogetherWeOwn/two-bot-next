@@ -508,7 +508,8 @@ pub async fn set_leaderboard_opt_out<'e>(
 
 /// Replace every website hide with the website's full list as of `as_of_ms`.
 /// Returns false, and changes nothing, when a list at least as new already
-/// landed or the database belongs to another guild.
+/// landed, the database belongs to another guild, or `as_of_ms` is over a
+/// minute ahead: storing that time would refuse every correct list until then.
 pub async fn replace_web_hides(
     pool: &PgPool,
     guild: u64,
@@ -520,9 +521,10 @@ pub async fn replace_web_hides(
     let mut tx = pool.begin().await?;
     let newer = sqlx::query(
         "UPDATE web_contract_meta
-         SET web_hides_synced_at = LEAST($2::text::timestamptz, now())
+         SET web_hides_synced_at = $2::text::timestamptz
          WHERE singleton AND COALESCE(guild_id, $1) = $1
-           AND COALESCE(web_hides_synced_at < $2::text::timestamptz, true)",
+           AND COALESCE(web_hides_synced_at < $2::text::timestamptz, true)
+           AND $2::text::timestamptz <= now() + interval '1 minute'",
     )
     .bind(&guild)
     .bind(&as_of)
@@ -546,7 +548,7 @@ pub async fn replace_web_hides(
     .await?;
     sqlx::query(
         "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id, source, opted_out_at)
-         SELECT $1, member_id, 'web', LEAST($2::text::timestamptz, now())
+         SELECT $1, member_id, 'web', $2::text::timestamptz
          FROM unnest($3::text[]) AS hidden(member_id)
          ON CONFLICT DO NOTHING",
     )

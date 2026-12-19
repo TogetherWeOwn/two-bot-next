@@ -1115,8 +1115,7 @@ impl LeaderboardHidesSyncRequest {
         Ok(Self {
             guild_id: canonical_snowflake_id(require_field_str(body, "guild_id")?)
                 .ok_or_else(|| invalid("guild_id"))?,
-            as_of_ms: crate::parse_iso_millis(require_field_str(body, "as_of")?)
-                .ok_or_else(|| invalid("bad_as_of"))?,
+            as_of_ms: timestamp_millis(body, "as_of")?,
             member_ids,
         })
     }

@@ -13,7 +13,10 @@
 use two_bot_core::voice_seeding_store::{
     leaderboard_opted_out, set_leaderboard_opt_out, HideSource,
 };
-use two_bot_cutover::cli::{open_db, require_guild, require_guild_read, Args};
+use two_bot_cutover::{
+    cli::{open_db, require_guild, require_guild_read, Args},
+    privacy::is_opted_out,
+};
 
 const USAGE: &str = "Usage: leaderboard-support-hide --guild <ID> --member <ID> (--hide | --clear) [--apply] [--allow-live-guild]\n\
     Dry run by default: prints which hides apply; writes nothing.\n\
@@ -93,6 +96,11 @@ async fn run() -> i32 {
             let hidden = leaderboard_opted_out(db.pool(), guild, member, source).await?;
             println!("  {label} hide: {}", if hidden { "on" } else { "off" });
         }
+        let analytics = is_opted_out(&db, &guild.to_string(), &member.to_string()).await?;
+        println!(
+            "  analytics opt-out: {}",
+            if analytics { "on" } else { "off" }
+        );
         Ok::<(), sqlx::Error>(())
     }
     .await;

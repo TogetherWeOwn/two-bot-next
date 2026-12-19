@@ -341,9 +341,7 @@ pub async fn primary_key_columns<'e>(
 }
 
 /// Destination-owned columns for `table`: values the target allocates itself
-/// on every write (see [`DESTINATION_OWNED_COLUMNS`]), never restored. Today
-/// only `guild_settings.cas_version`, whose row trigger replaces any supplied
-/// token with the target's own sequence value.
+/// (see [`DESTINATION_OWNED_COLUMNS`]), never restored.
 #[must_use]
 pub fn destination_owned_columns(table: &str) -> Vec<&'static str> {
     DESTINATION_OWNED_COLUMNS

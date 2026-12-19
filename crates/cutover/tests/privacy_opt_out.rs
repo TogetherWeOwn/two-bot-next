@@ -421,7 +421,14 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
     }
     let dry = cli(&["--guild", GUILD_A, "--hide"]);
     assert!(dry.status.success());
-    assert!(String::from_utf8_lossy(&dry.stdout).contains("support hide: off"));
+    let dry = String::from_utf8_lossy(&dry.stdout).into_owned();
+    for line in [
+        "support hide: off",
+        "discord hide: on",
+        "analytics opt-out: off",
+    ] {
+        assert!(dry.contains(line), "{dry}");
+    }
     assert_eq!(sources().await, ["discord"]);
 
     for _ in 0..2 {

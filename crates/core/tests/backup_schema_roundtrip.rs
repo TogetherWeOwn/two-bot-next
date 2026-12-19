@@ -1432,7 +1432,8 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         return;
     };
     sqlx::raw_sql(
-        "UPDATE web_contract_meta SET guild_id = '100000000000000001';
+        "UPDATE web_contract_meta
+         SET guild_id = '100000000000000001', web_hides_synced_at = now();
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
          VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');",
     )
@@ -1541,6 +1542,12 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         );
         let stored_guild: String = sqlx::query_scalar(raw_guild).fetch_one(pool).await.unwrap();
         assert_eq!(stored_guild, "100000000000000001");
+        let synced: bool =
+            sqlx::query_scalar("SELECT web_hides_synced_at IS NOT NULL FROM web_contract_meta")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert!(!synced, "boards withhold until the website sends its list");
         assert_eq!(
             sqlx::query_scalar::<_, i32>(guild_count)
                 .fetch_one(pool)

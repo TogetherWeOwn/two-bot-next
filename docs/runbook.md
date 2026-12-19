@@ -2645,8 +2645,8 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
 `/leaderboard` and `/rank` answer "unavailable" with the log reason
 `visibility_unknown` when the website's hides never arrived or are 30 minutes old.
 The website's 10-minute job sends them and pages `scheduled.failing` for
-`leaderboard:hides` when the bot refuses. Fix that delivery. Do not set
-`web_hides_synced_at` by hand: it would show members who chose to be hidden.
+`leaderboard:hides` when the bot refuses. Fix that delivery. Never set
+`web_hides_synced_at` to a time by hand: it would show members who chose to be hidden.
 
 First rollout, in order:
 
@@ -2656,9 +2656,13 @@ First rollout, in order:
 4. Merge the website. Its boards read the view, and the boards here return after its next 10-minute job.
 
 Rolling the bot back keeps every recorded hide. The older build's
-`/privacy leaderboard-opt-in` clears all of a member's hides at once. Website
-hides return with the next job after rolling forward. Re-enter support hides.
-After restoring a backup, the boards withhold until the next job.
+`/privacy leaderboard-opt-in` clears all of a member's hides at once. Before
+rolling forward, run `UPDATE web_contract_meta SET web_hides_synced_at = NULL`
+so the boards withhold until the next job restores website hides. Re-enter
+support hides. Restoring a backup clears that time itself.
+
+On staging, hides the website mirrored before migration 0511 count as Discord
+hides. A tester stuck behind one clears it with `/privacy leaderboard-opt-in`.
 
 ### Hide a member from leaderboards
 

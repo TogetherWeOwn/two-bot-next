@@ -331,6 +331,9 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // issued before it, as legacy copy does; archiving them would only record
     // values that restore cannot and must not reproduce.
     ("guild_settings", "cas_version"),
+    // A restored time would vouch for hides older than the website's, so the
+    // boards withhold until the website sends its list to this database.
+    ("web_contract_meta", "web_hides_synced_at"),
 ];
 
 /// True when `table.column` is allocated by the destination, see
