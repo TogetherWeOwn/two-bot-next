@@ -8,9 +8,9 @@
     }
   },
   "candidate": {
-    "commit": "158c47865f734510d4666830d803774de0430189",
+    "commit": "1a1d252ed03e65bd84ee3996d4cf94fcc0778b01",
     "trees": {
-      "wrangler": "3d14015e2f218622eb98a8cc04b3a1830b27abca",
+      "wrangler": "d903a18ea5e80d0342e4c663df1b13e2d8dabcc7",
       "crates/music-worker": "9fb2eabe5ab9e95040a8f59e1e8459ceb868199d",
       "crates/bot/src/music_commands.rs": "ee4581513b75daa398e5fc5f639c7d38c7ba4dd3"
     }
