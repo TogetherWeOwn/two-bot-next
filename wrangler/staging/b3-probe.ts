@@ -2,13 +2,15 @@
 // It serves the pinned music source unchanged around three isolating differences:
 // - each Durable Object sees a per-run control key, no two-bot binding and an NNTune origin answered here;
 // - the player's container is synthetic: a session runs and answers commands, but no process or audio starts;
-// - every Discord read the music code makes is recorded with the identity that made it and what Discord answered.
+// - every Discord read the music code makes is recorded with the identity that made it and what Discord answered;
+// - a play the runner asks to hold waits at its track lookup, which every revision makes before its last Discord reads,
+//   until the runner has made and confirmed a change in Discord and releases it.
 // Recorded reads hold IDs only inside this Worker; the /b3-probe handler turns them into evidence about the call's
 // own member, room and guild, and computes the permissions those reads imply, before anything leaves.
 // The only route is POST /b3-probe. Nothing reaches two-bot or NNTune.
 import { GuildMusic as Guild, MusicBot as Bot } from "../src/music/index.ts";
 import { PLAY_ROUTE, SESSION_ROUTE } from "../src/music/control.ts";
-import type { MusicEnv } from "../src/music/guild.ts";
+import { poolSize, type MusicEnv } from "../src/music/guild.ts";
 
 export { Catalogue, ContainerProxy, MusicControl } from "../src/music/index.ts";
 
@@ -16,7 +18,9 @@ type ProbeEnv = MusicEnv & { MUSIC_SMOKE_AUTH?: string; MUSIC_SMOKE_EXPIRES_AT?:
 type Kind = "voice" | "channel" | "guild" | "member" | "other";
 /** One Discord read as made inside this Worker: who made it, with which identity, the object it named and what came back. */
 type Read = { by: "guild" | "player"; read: Kind; as: "player" | "other"; status: number; id: string; body: Record<string, unknown> | null };
-export type Trace = { reads: Read[]; received: string[] };
+/** What one synthetic player took since the last take: the commands it received and how many tracks it holds queued. */
+type Player = { identity: number; received: string[]; queued: number };
+export type Trace = { reads: Read[]; received: string[]; players: Player[]; hold: Hold["state"] | "unused" | null };
 const MUSIC_BITS = { view_channel: 1n << 10n, connect: 1n << 20n, use_application_commands: 1n << 31n };
 
 const KEY = /^[a-f0-9]{64}$/;
@@ -38,8 +42,53 @@ let installed: typeof fetch | undefined;
 // Reads in this isolate since the last take. Probe calls run one at a time, so each object takes only its own.
 const reads: Read[] = [];
 let reader: Read["by"] = "guild";
-// The player identity's Authorization header, so a read can be attributed without the token leaving this isolate.
-let playerAuthorization: string | undefined;
+// The pool's player identities' Authorization headers, so a read can be attributed without a token leaving this isolate.
+let playerAuthorizations = new Set<string>();
+
+/**
+ * A play held at its track lookup. The runner asks whether it is held, changes Discord, confirms the change and releases
+ * it; a hold nobody releases expires after HOLD_MS, so a lost runner never wedges the room. Holds live in the GuildMusic
+ * object's isolate, where both the lookup and the runner's hold requests run.
+ */
+type Hold = { state: "armed" | "held" | "released" | "expired"; claimed: boolean; reached: () => void; whenReached: Promise<void>;
+  release: () => void; whenReleased: Promise<void> };
+const HOLD_ROUTE = "/b3-hold";
+const HOLD_MS = 10_000;
+const holds = new Map<string, Hold>();
+// The hold of the play in progress.
+let holding: Hold | undefined;
+
+function holdFor(nonce: string): Hold {
+  let hold = holds.get(nonce);
+  if (!hold) {
+    let reached = () => {}, release = () => {};
+    const whenReached = new Promise<void>((resolve) => { reached = resolve; });
+    const whenReleased = new Promise<void>((resolve) => { release = resolve; });
+    hold = { state: "armed", claimed: false, reached, whenReached, release, whenReleased };
+    holds.set(nonce, hold);
+  }
+  return hold;
+}
+
+/** Resolves to `value` after `ms`, or to the first of `promise`; the timer never outlives the race. */
+async function within<T, U>(promise: Promise<T>, ms: number, value: U): Promise<T | U> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([promise, new Promise<U>((resolve) => { timer = setTimeout(() => resolve(value), ms); })]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/** The runner's hold requests: `held` waits up to HOLD_MS for the play to reach its lookup, `release` lets it go on. */
+async function holdRequest(request: Request): Promise<Response> {
+  const { op, nonce } = await request.json() as { op: "held" | "release"; nonce: string };
+  const hold = holdFor(nonce);
+  if (op === "release") hold.release();
+  const held = op === "held" ? await within(hold.whenReached.then(() => true), HOLD_MS, false) : undefined;
+  if (!hold.claimed) holds.delete(nonce);
+  return Response.json(op === "held" ? { held } : { released: true });
+}
 
 function readKind(path: string): Kind {
   if (/^\/api\/v10\/guilds\/\d+\/voice-states\/\d+$/.test(path)) return "voice";
@@ -70,6 +119,12 @@ function patchFetch() {
   const patched: typeof fetch = async (input, init) => {
     const url = new URL(input instanceof Request ? input.url : input);
     if (url.origin === OFFLINE) {
+      const hold = holding;
+      if (hold?.state === "armed") {
+        hold.state = "held";
+        hold.reached();
+        hold.state = await within(hold.whenReleased.then(() => "released" as const), HOLD_MS, "expired" as const);
+      }
       return url.pathname === `/v1/tracks/${PROBE_RECORDING}`
         ? Response.json({ mbid: PROBE_RECORDING, title: "B3 probe tone", artist: "TWO Staging", duration_ms: 60_000 })
         : new Response(null, { status: 404 });
@@ -79,7 +134,7 @@ function patchFetch() {
     if (url.origin === "https://discord.com" && (init?.method ?? "GET") === "GET") {
       const read = readKind(url.pathname);
       const authorization = new Headers(input instanceof Request ? input.headers : init?.headers).get("authorization");
-      reads.push({ by, read, status: response.status, as: authorization !== null && authorization === playerAuthorization ? "player" : "other",
+      reads.push({ by, read, status: response.status, as: authorization !== null && playerAuthorizations.has(authorization) ? "player" : "other",
         id: url.pathname.split("/").at(-1) ?? "", body: await fields(read, response) });
     }
     return response;
@@ -90,7 +145,8 @@ function patchFetch() {
 
 export function probeEnv<T extends ProbeEnv>(env: T): T {
   patchFetch();
-  playerAuthorization = env.MUSIC_BOT_TOKEN_1 ? `Bot ${env.MUSIC_BOT_TOKEN_1}` : undefined;
+  const tokens = Array.from({ length: poolSize(env) }, (_, at) => env[`MUSIC_BOT_TOKEN_${at + 1}` as "MUSIC_BOT_TOKEN_1"]);
+  playerAuthorizations = new Set(tokens.filter((token) => token).map((token) => `Bot ${token}`));
   return { ...env, MUSIC_CONTROL_HMAC: env.MUSIC_SMOKE_AUTH, TWO_BOT: undefined, LISTENBRAINZ_TOKEN: undefined,
     NNTUNE_API_BASE: OFFLINE, NNTUNE_STREAM_ORIGIN: OFFLINE, NNTUNE_API_KEY: "ntk_b3probe",
     NNTUNE_ACCESS_CLIENT_ID: undefined, NNTUNE_ACCESS_CLIENT_SECRET: undefined,
@@ -102,15 +158,32 @@ export class GuildMusic extends Guild {
     super(ctx, probeEnv(env));
   }
 
-  /** The pinned handler's answer, with the reads it and the player made and the commands the player received. */
+  /** The pinned handler's answer, with the reads it and the players made, what each player received and the call's hold. */
   override async fetch(request: Request): Promise<Response> {
+    if (new URL(request.url).pathname === HOLD_ROUTE) return holdRequest(request);
+    const nonce = request.headers.get("x-b3-hold");
     reads.length = 0;
     reader = "guild";
-    const answer = await super.fetch(request);
+    const hold = nonce ? holdFor(nonce) : undefined;
+    if (hold) hold.claimed = true;
+    holding = hold;
+    let answer: Response;
+    try {
+      answer = await super.fetch(request);
+    } finally {
+      holding = undefined;
+      if (nonce) holds.delete(nonce);
+    }
     const own = reads.splice(0);
     const guild = (this.env as ProbeEnv).MUSIC_GUILD_ID ?? "";
-    const player = await (this.env.MUSIC_BOT.getByName(`${guild}:1`) as unknown as { take(): Promise<Trace> }).take();
-    const trace: Trace = { reads: [...own, ...player.reads], received: player.received };
+    const players: (Player & { reads: Read[] })[] = [];
+    for (let identity = 1; identity <= Math.max(poolSize(this.env), 1); identity++) {
+      const taken = await (this.env.MUSIC_BOT.getByName(`${guild}:${identity}`) as unknown as { take(): Promise<Omit<Player, "identity"> & { reads: Read[] }> }).take();
+      players.push({ identity, ...taken });
+    }
+    const trace: Trace = { reads: [...own, ...players.flatMap((player) => player.reads)], received: players.flatMap((player) => player.received),
+      players: players.map(({ identity, received, queued }) => ({ identity, received, queued })),
+      hold: hold ? hold.state === "armed" ? "unused" : hold.state : null };
     const headers = new Headers(answer.headers);
     headers.set("x-b3-trace", JSON.stringify(trace));
     return new Response(answer.body, { status: answer.status, headers });
@@ -120,6 +193,7 @@ export class GuildMusic extends Guild {
 export class MusicBot extends Bot {
   #received: string[] = [];
   #reads: Read[] = [];
+  #queued = 0;
   // The release a synthetic stop starts, as the real container's exit would. A take waits for it, so the answer to a stop
   // leaves the guild slot released and the next call sees the session over.
   stopping: Promise<unknown> = Promise.resolve();
@@ -139,17 +213,21 @@ export class MusicBot extends Bot {
     this.startAndWaitForPorts = (async () => { runtime.running = true; }) as Bot["startAndWaitForPorts"];
   }
 
-  /** Commands the synthetic player received and the reads this object made since the last take. */
-  async take(): Promise<Trace> {
+  /** Commands the synthetic player received and the reads this object made since the last take, and its queue's length. */
+  async take(): Promise<{ reads: Read[]; received: string[]; queued: number }> {
     await this.stopping;
-    const trace = { reads: [...this.#reads, ...reads.splice(0).map((read) => ({ ...read, by: "player" as const }))], received: this.#received };
+    const trace = { reads: [...this.#reads, ...reads.splice(0).map((read) => ({ ...read, by: "player" as const }))], received: this.#received,
+      queued: this.#queued };
     this.#reads = [];
     this.#received = [];
     return trace;
   }
 
+  /** A command the synthetic player took: an enqueue adds a track to its queue, a stop ends the session and empties it. */
   received(action: string) {
     this.#received.push(action);
+    if (action === "enqueue") this.#queued++;
+    if (action === "stop") this.#queued = 0;
   }
 
   override async enqueue(...args: Parameters<Bot["enqueue"]>) {
@@ -224,32 +302,44 @@ async function signed(key: string, path: string, body: Uint8Array): Promise<Head
 
 const ACTIONS = ["play", "resume", "previous", "pause", "skip", "stop"];
 
-/** One direct test call: a play or a control from `member_id` in `channel_id`, signed as two-bot would sign it. */
+/**
+ * One direct test call: a play or a control from `member_id` in `channel_id`, signed as two-bot would sign it. A play with
+ * `hold` waits at its track lookup until the runner releases it (`release`) after asking whether it is held there (`held`):
+ * those two name only the play's nonce.
+ */
 async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   const key = env.MUSIC_SMOKE_AUTH ?? "", guild = env.MUSIC_GUILD_ID ?? "";
   const expires = Number(env.MUSIC_SMOKE_EXPIRES_AT ?? "");
   if (!KEY.test(key) || !snowflake(guild) || !(Date.now() < expires)) return new Response(null, { status: 404 });
   const supplied = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (!supplied || !crypto.subtle.timingSafeEqual(utf8.encode(supplied), utf8.encode(key))) return new Response(null, { status: 401 });
-  let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown } | null;
+  let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown; hold?: unknown } | null;
   try { input = await request.json(); } catch { return new Response(null, { status: 400 }); }
   if (typeof input !== "object" || input === null) return new Response(null, { status: 400 });
-  const { channel_id, member_id, action, nonce } = input;
+  const { channel_id, member_id, action, nonce, hold } = input;
+  if ((action === "held" || action === "release") && typeof nonce === "string" && NONCE.test(nonce) && Object.keys(input).length === 2) {
+    const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${HOLD_ROUTE}`,
+      { method: "POST", body: JSON.stringify({ op: action, nonce }) }));
+    return Response.json({ request: { action, nonce }, ...await answer.json() as object });
+  }
   if (!snowflake(channel_id) || !snowflake(member_id)
-    || typeof action !== "string" || !ACTIONS.includes(action) || typeof nonce !== "string" || !NONCE.test(nonce)) {
+    || typeof action !== "string" || !ACTIONS.includes(action) || typeof nonce !== "string" || !NONCE.test(nonce)
+    || !(hold === undefined || hold === true && action === "play")) {
     return new Response(null, { status: 400 });
   }
   const play = action === "play";
   const path = play ? PLAY_ROUTE : SESSION_ROUTE;
-  const body = utf8.encode(JSON.stringify({ guild_id: guild, channel_id, member_id, expires_at_ms: Date.now() + 8_000,
+  // A held play keeps the time a waiting request has: the hold spends part of it, the checks after it the rest.
+  const body = utf8.encode(JSON.stringify({ guild_id: guild, channel_id, member_id, expires_at_ms: Date.now() + (hold ? 30_000 : 8_000),
     ...(play ? { recording_mbid: PROBE_RECORDING } : { action }) }));
-  const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${path}`,
-    { method: "POST", body, headers: await signed(key, path, body) }));
-  const trace = JSON.parse(answer.headers.get("x-b3-trace") ?? '{"reads":[],"received":[]}') as Trace;
+  const headers = await signed(key, path, body);
+  if (hold) headers.set("x-b3-hold", nonce);
+  const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${path}`, { method: "POST", body, headers }));
+  const trace = JSON.parse(answer.headers.get("x-b3-trace") ?? '{"reads":[],"received":[],"players":[],"hold":null}') as Trace;
   const kind = answer.headers.get("content-type")?.includes("json") ? ((await answer.json()) as { kind?: string }).kind ?? null : null;
   // The request echoed back, so the runner can tell this answer is for the call it made and no other.
-  return Response.json({ request: { action, channel_id, member_id, guild_id: guild, nonce }, status: answer.status, kind,
-    received: trace.received, ...evidence(trace.reads, guild, channel_id, member_id) });
+  return Response.json({ request: { action, channel_id, member_id, guild_id: guild, nonce, ...(hold ? { hold } : {}) }, status: answer.status, kind,
+    received: trace.received, players: trace.players, hold: trace.hold, ...evidence(trace.reads, guild, channel_id, member_id) });
 }
 
 /**

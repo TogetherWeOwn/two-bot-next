@@ -10,7 +10,8 @@ const VOICE = [2, 13];
 /**
  * Each case: the member who calls (`present` sits in the fixture room, `absent` is in no voice channel), the room the call
  * names, an overwrite the run adds for the present member, and the outcome each revision must give:
- * allowed, refused, absent (see `outcome`), busy, or none (no session).
+ * allowed, refused, absent (see `outcome`), busy, or none (no session). A `late` case changes Discord while its play waits
+ * at the probe's hold instead: `late` is the bit it denies, or "move" to move the member to the other room (see `lateOutcome`).
  */
 const actions = (name, deny, baseline, candidate) => ["play", "resume", "previous"].map((action) =>
   ({ name: `${name}: ${action}`, member: "present", room: "room", deny, action, expect: { baseline, candidate } }));
@@ -18,6 +19,9 @@ export const CASES = [
   ...actions("present, permitted", 0n, "allowed", "allowed"),
   ...actions("present, Use Application Commands denied", APP_COMMANDS, "allowed", "refused"),
   ...actions("present, Connect denied", CONNECT, "allowed", "refused"),
+  // The baseline checks no permission, so its start after the confirmed denial is the stale start #3423 refuses.
+  { name: "present, Connect denied while the play waits", member: "present", room: "room", deny: 0n, late: CONNECT, action: "play",
+    expect: { baseline: "stale start", candidate: "refused" } },
   // Last of the overwrites: Discord may drop a member from a room they can no longer see, which fails the presence check.
   ...actions("present, View Channel denied", VIEW, "allowed", "refused"),
   { name: "present elsewhere: play in the other room", member: "present", room: "other", deny: 0n, action: "play",
@@ -26,6 +30,17 @@ export const CASES = [
   { name: "in no voice channel: resume", member: "absent", room: "room", deny: 0n, action: "resume", expect: { baseline: "absent", candidate: "absent" } },
   { name: "present, permitted: stop", member: "present", room: "room", deny: 0n, action: "stop", expect: { baseline: "allowed", candidate: "allowed" } },
   { name: "after stop: resume", member: "present", room: "room", deny: 0n, action: "resume", expect: { baseline: "none", candidate: "none" } },
+];
+
+/**
+ * The move cases, run apart (`b3-run.mjs move`) because they need a present member who stays connected through a server
+ * move, which the workflow's listener does not: it leaves when its voice channel changes.
+ */
+export const MOVE_CASES = [
+  CASES[0],
+  { name: "present, moved to the other room while the play waits", member: "present", room: "room", deny: 0n, late: "move", action: "play",
+    expect: { baseline: "absent", candidate: "absent" } },
+  CASES.find(({ name }) => name === "present, permitted: stop"),
 ];
 
 /** A failure the runner described itself. Its message names no ID and quotes no answer, so a receipt may carry it. */
@@ -92,6 +107,33 @@ export function outcome(answer, deny = 0n, revision = "candidate") {
   return "unproven";
 }
 
+/** Whether the probe's answer echoes exactly the call `sent`, so it is for that call and no other. */
+const echoes = (answer, sent) => {
+  const echoed = answer?.request;
+  return Boolean(echoed) && Object.keys(echoed).length === Object.keys(sent).length && Object.entries(sent).every(([key, value]) => echoed[key] === value);
+};
+const isCount = (value) => Number.isSafeInteger(value) && value >= 0;
+/** Each pool player once, in identity order, with the commands it received and its queue's length. */
+const isPlayers = (players) => Array.isArray(players) && players.length > 0 && players.every((player, at) => player?.identity === at + 1
+  && Array.isArray(player.received) && player.received.every((action) => typeof action === "string") && isCount(player.queued));
+const queues = (players) => players.map(({ queued }) => queued).join();
+
+/**
+ * What a call held at the probe while the run changed Discord proves. The change counts only when the call was held at
+ * its lookup, which comes before every revision's last Discord reads; the run saw the change in Discord before releasing
+ * it; the hold ended by that release; and the change was still in place after the answer. Anything less is unverified,
+ * whatever the answer says. After a counted change any command the player received is a stale start. A refusal counts
+ * only as `outcome` proves it, so from reads that show the change, with no player's queue changed since `before`.
+ */
+export function lateOutcome(answer, { held, confirmed, kept, before }, deny = 0n, revision = "candidate") {
+  if (!held || !confirmed || !kept || answer.hold !== "released") return "unverified";
+  if (!wellFormed(answer)) return "unproven";
+  if (answer.received.length) return "stale start";
+  const result = outcome(answer, deny, revision);
+  return (result === "refused" || result === "absent") && isPlayers(answer.players) && before !== undefined
+    && queues(answer.players) === before ? result : "unproven";
+}
+
 /** Where `member` is relative to `room`: in it, in no voice channel, elsewhere, or unknown when Discord did not say. */
 async function presence(discord, member, room) {
   try {
@@ -141,6 +183,7 @@ const KEPT = {
   changed: "the listener's overwrite was changed outside the run, so it was left as it is",
   unread: "the journal or the room could not be read",
   differs: "the room did not read back as the snapshot after the write",
+  moved: "the listener was moved outside the run, so they were left where they are",
 };
 
 /**
@@ -150,7 +193,9 @@ const KEPT = {
  * written; if it holds `applied` the original is written back and read back. Any other value is someone else's change:
  * nothing is written and the journal is kept. The journal is also kept, without a write, when it cannot be read or is
  * not a whole snapshot of the room and listener the caller names (`fixture`, known apart from the journal), or when the
- * room's answer is not whole. Answers { restored } and, when not restored, a fixed `error`. Safe to run again.
+ * room's answer is not whole. A journal may also name the room the run moved the listener to (`moved`): a listener still
+ * there is moved back to the fixture room and read back there, one already back is left alone, and one anywhere else
+ * was moved by someone else and stays. Answers { restored } and, when not restored, a fixed `error`. Safe to run again.
  * Discord has no conditional write, so a change made between the read and the write is still overwritten.
  */
 export async function restore({ discord, journal, fixture }) {
@@ -158,10 +203,19 @@ export async function restore({ discord, journal, fixture }) {
     // Only a missing journal (null) means nothing to restore; any other value must be a whole snapshot.
     const saved = await journal.read();
     if (saved === null) return { restored: true };
-    const { room, member, original, applied } = saved;
+    const { room, member, original, applied, moved = null } = saved;
     if (!snowflake(fixture.room) || room !== fixture.room || !snowflake(fixture.member) || member !== fixture.member
-      || !(original === null || isBits(original)) || !(applied === null || isBits(applied))) {
+      || !(original === null || isBits(original)) || !(applied === null || isBits(applied))
+      || !(moved === null || snowflake(moved) && moved !== room)) {
       return { restored: false, error: KEPT.journal };
+    }
+    if (moved) {
+      const where = await discord.voice(member);
+      if (where !== room && where !== moved) return { restored: false, error: KEPT.moved };
+      if (where === moved) {
+        await discord.move(member, room);
+        if (await discord.voice(member) !== room) return { restored: false, error: KEPT.differs };
+      }
     }
     const now = async () => overwriteIn(await discord.channel(room), fixture, member);
     const current = await now();
@@ -179,7 +233,7 @@ export async function restore({ discord, journal, fixture }) {
 }
 
 /** Checks the fixture is TWO Staging's, snapshots the member's overwrite, then runs every case and restores after each. */
-export async function runCases({ revision, fixture, probe, discord, journal }) {
+export async function runCases({ revision, fixture, probe, control, discord, journal, cases = CASES }) {
   const { guild, room, other, member, absent } = fixture;
   const [server, target, second] = await Promise.all([discord.guild(guild), discord.channel(room), discord.channel(other)])
     .catch(() => []);
@@ -197,17 +251,20 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
   // After a case's restore the run has nothing of its own in place, so the journal says so instead of being cleared.
   const settled = { ...journal, clear: () => journal.write({ room, member, original, applied: null }) };
   const receipts = [];
+  // Each player's queue after the last answer: a late refusal must leave them all as they were.
+  let queued;
+  const denying = (bits) => ({ allow: String(BigInt(original?.allow ?? 0) & ~bits), deny: String(BigInt(original?.deny ?? 0) | bits) });
   try {
-    for (const { name, member: caller, room: where, deny, action, expect } of CASES) {
+    for (const { name, member: caller, room: where, deny, late, action, expect } of cases) {
       const id = caller === "present" ? member : absent;
       const needs = caller === "present" ? "room" : "none";
       const receipt = { case: name, action, expected: expect[revision] };
       try {
         // The member's overwrite this case needs, read back from Discord before and after the call: a write Discord ignored,
         // applied to someone else or undone during the call fails the case whatever the probe answers.
-        const wanted = deny ? { allow: String(BigInt(original?.allow ?? 0) & ~deny), deny: String(BigInt(original?.deny ?? 0) | deny) } : original;
-        const inEffect = async (when) => {
-          if (!same(overwriteIn(await discord.channel(room), fixture, member), wanted)) throw new Fault(`the case's overwrite was not in effect ${when} the call`);
+        const wanted = deny ? denying(deny) : original;
+        const inEffect = async (when, expected = wanted) => {
+          if (!same(overwriteIn(await discord.channel(room), fixture, member), expected)) throw new Fault(`the case's overwrite was not in effect ${when} the call`);
         };
         if (deny) {
           // The run writes only over the overwrite it found, and journals the write before making it.
@@ -219,21 +276,33 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
         const before = await presence(discord, id, room);
         if (before !== needs) throw new Fault(`presence was ${before}, the case needs ${needs}`);
         // The answer must echo this exact call: its action, room, member, the fixture guild and a nonce no other call used.
-        const sent = { action, channel_id: where === "room" ? room : other, member_id: id, guild_id: guild, nonce: randomBytes(16).toString("hex") };
-        const answer = await probe(sent.action, sent.channel_id, sent.member_id, sent.nonce);
-        const echoed = answer?.request;
-        if (!echoed || Object.keys(echoed).length !== 5 || !Object.entries(sent).every(([key, value]) => echoed[key] === value)) {
-          throw new Fault("the probe's answer is not for this call");
-        }
+        const sent = { action, channel_id: where === "room" ? room : other, member_id: id, guild_id: guild, nonce: randomBytes(16).toString("hex"),
+          ...(late ? { hold: true } : {}) };
+        const call = probe(sent.action, sent.channel_id, sent.member_id, sent.nonce, sent.hold);
+        // A late case changes Discord only while the call is held, confirms the change, then releases the call.
+        const change = late ? await changeWhileHeld({ late, nonce: sent.nonce, call, control, discord, journal, fixture, original, denying }) : undefined;
+        const answer = await call;
+        if (!echoes(answer, sent)) throw new Fault("the probe's answer is not for this call");
         if (!wellFormed(answer)) throw new Fault("the probe's answer is malformed");
-        const after = await presence(discord, id, room);
-        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
-        await inEffect("after");
-        Object.assign(receipt, { presence: needs, status: answer.status, outcome: outcome({ ...answer, action }, deny, revision) });
+        if (late === "move") {
+          // Still in the room the run moved them to, so the call's last reads found them there.
+          change.kept = await discord.voice(member).catch(() => undefined) === other;
+          await inEffect("after");
+        } else {
+          const after = await presence(discord, id, room);
+          if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
+          if (late) change.kept = same(overwriteIn(await discord.channel(room), fixture, member), denying(late));
+          else await inEffect("after");
+        }
+        const result = late ? lateOutcome({ ...answer, action }, { ...change, before: queued }, late === "move" ? 0n : late, revision)
+          : outcome({ ...answer, action }, deny, revision);
+        Object.assign(receipt, { presence: needs, ...(late ? { change: result === "unverified" ? "unverified" : "confirmed" } : {}),
+          status: answer.status, outcome: result });
+        queued = isPlayers(answer.players) ? queues(answer.players) : undefined;
       } catch (failure) {
         receipt.error = failure instanceof Fault ? failure.message : FAILED;
       } finally {
-        if (deny) {
+        if (deny || late) {
           const { restored, error } = await restore({ discord, fixture, journal: settled });
           Object.assign(receipt, { restored }, error && { restore_error: error });
         }
@@ -245,6 +314,122 @@ export async function runCases({ revision, fixture, probe, discord, journal }) {
     }
   } finally {
     receipts.push({ case: "final restore", ...await restore({ discord, fixture, journal }) });
+  }
+  return receipts;
+}
+
+/**
+ * Waits until the probe holds `call` at its lookup, then journals and makes the late change: the denial `late` names on the
+ * member's overwrite, or a move of the member to the other room. Reads Discord back while the call is still held, and
+ * releases it however that went. Answers what it saw; the caller checks the change is still in place after the answer.
+ */
+async function changeWhileHeld({ late, nonce, call, control, discord, journal, fixture, original, denying }) {
+  const { room, other, member } = fixture;
+  const seen = { held: false, confirmed: false, kept: false };
+  // The call's own failure is reported where it is awaited, not here.
+  call.catch(() => {});
+  try {
+    seen.held = (await control("held", nonce))?.held === true;
+    if (!seen.held) return seen;
+    if (late === "move") {
+      await journal.write({ room, member, original, applied: null, moved: other });
+      await discord.move(member, other);
+      seen.confirmed = await discord.voice(member).catch(() => undefined) === other;
+    } else {
+      if (!same(overwriteIn(await discord.channel(room), fixture, member), original)) throw new Fault(KEPT.changed);
+      await journal.write({ room, member, original, applied: denying(late) });
+      await discord.put(room, member, denying(late));
+      seen.confirmed = same(overwriteIn(await discord.channel(room), fixture, member), denying(late));
+    }
+    return seen;
+  } finally {
+    // Released and settled before anything else runs, so no other call shares this one's trace.
+    await control("release", nonce).catch(() => {});
+    await call.then(() => {}, () => {});
+  }
+}
+
+/**
+ * Two rooms on a pool of two, then a third. Each step names its room and caller by their place in the fixture's `rooms`
+ * and `members` (each member sits in the room at their own place) and the outcome either revision must give.
+ */
+export const CAPACITY = [
+  { name: "room 1, permitted: play", room: 0, member: 0, action: "play", expect: "allowed" },
+  { name: "room 2, permitted: play", room: 1, member: 1, action: "play", expect: "allowed" },
+  { name: "room 1: pause", room: 0, member: 0, action: "pause", expect: "allowed" },
+  { name: "room 2: pause", room: 1, member: 1, action: "pause", expect: "allowed" },
+  { name: "room 2's member: resume in room 1", room: 0, member: 1, action: "resume", expect: "absent" },
+  { name: "room 3 with both players busy: play", room: 2, member: 2, action: "play", expect: "busy" },
+  { name: "room 1 after the refused start: resume", room: 0, member: 0, action: "resume", expect: "allowed" },
+  { name: "room 2 after the refused start: resume", room: 1, member: 1, action: "resume", expect: "allowed" },
+  { name: "room 1: stop", room: 0, member: 0, action: "stop", expect: "allowed" },
+  { name: "room 2: stop", room: 1, member: 1, action: "stop", expect: "allowed" },
+];
+
+/**
+ * Runs CAPACITY and stops every room it started. Beyond each outcome, the players must keep rooms apart: an allowed step is
+ * taken by exactly one player, a first play by a player no other room holds and anything later by that room's player;
+ * anything else is taken by none. Every queue but the taker's stays as it was, the taker's grows by a play and empties on
+ * a stop, so a refused start never displaces or adds to a running room. The run writes nothing to Discord.
+ */
+export async function runCapacity({ revision, fixture, probe, discord }) {
+  const { guild, rooms, members } = fixture;
+  const unique = (list) => Array.isArray(list) && list.length === 3 && list.every(snowflake) && new Set(list).size === 3;
+  const [server, ...answers] = unique(rooms) ? await Promise.all([discord.guild(guild), ...rooms.map((room) => discord.channel(room))]).catch(() => []) : [];
+  let whole = server?.id === guild && server.name === STAGING_NAME && unique(members) && !members.some((member) => rooms.includes(member));
+  try { if (whole) answers.forEach((answer, at) => voiceRoom(answer, guild, rooms[at])); } catch { whole = false; }
+  if (!whole) return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
+  const receipts = [];
+  // The player each room's first play took, the rooms a player took a play for and has not stopped, and each player's
+  // queue after the last answer (empty before the first).
+  const holder = [null, null, null];
+  const started = new Set();
+  let before;
+  const call = async (room, member, action) => {
+    const sent = { action, channel_id: rooms[room], member_id: members[member], guild_id: guild, nonce: randomBytes(16).toString("hex") };
+    const answer = await probe(sent.action, sent.channel_id, sent.member_id, sent.nonce);
+    if (!echoes(answer, sent)) throw new Fault("the probe's answer is not for this call");
+    if (!wellFormed(answer) || !isPlayers(answer.players)) throw new Fault("the probe's answer is malformed");
+    return answer;
+  };
+  try {
+    for (const { name, room, member, action, expect } of CAPACITY) {
+      const needs = room === member ? "room" : "elsewhere";
+      const receipt = { case: name, action, expected: expect };
+      try {
+        const where = await presence(discord, members[member], rooms[room]);
+        if (where !== needs) throw new Fault(`presence was ${where}, the case needs ${needs}`);
+        const answer = await call(room, member, action);
+        const after = await presence(discord, members[member], rooms[room]);
+        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
+        const result = outcome({ ...answer, action }, 0n, revision);
+        const takers = answer.players.filter(({ received }) => received.length);
+        const taker = takers.length === 1 && result === "allowed" ? takers[0].identity : null;
+        const held = holder[room], others = holder.filter((identity, at) => at !== room && identity !== null);
+        const rightPlayer = result === "allowed"
+          ? taker !== null && (held === null ? action === "play" && !others.includes(taker) : taker === held)
+          : takers.length === 0;
+        const was = before?.split(",").map(Number) ?? answer.players.map(() => 0);
+        const queuesKept = answer.players.length === was.length && answer.players.every(({ identity, queued }) =>
+          queued === (identity !== taker ? was[identity - 1] : action === "play" ? was[identity - 1] + 1 : action === "stop" ? 0 : was[identity - 1]));
+        if (action === "play" && takers.length) started.add(room);
+        if (action === "stop" && result === "allowed") started.delete(room);
+        if (rightPlayer && result === "allowed") holder[room] = action === "stop" ? null : taker;
+        before = queues(answer.players);
+        Object.assign(receipt, { presence: needs, status: answer.status, outcome: rightPlayer && queuesKept ? result : "unproven", player: taker });
+      } catch (failure) {
+        receipt.error = failure instanceof Fault ? failure.message : FAILED;
+      }
+      receipt.ok = !receipt.error && receipt.outcome === receipt.expected;
+      receipts.push(receipt);
+      if (receipt.error) break;
+    }
+  } finally {
+    // A room the run started and did not stop is stopped by its own member, so no player stays bound to the fixture.
+    for (const room of started) {
+      const stopped = await call(room, room, "stop").then((answer) => answer.status === 204, () => false);
+      receipts.push({ case: `final stop: room ${room + 1}`, restored: stopped });
+    }
   }
   return receipts;
 }
@@ -262,8 +447,9 @@ export function fileJournal(path) {
   };
 }
 
-export function discordClient(token, guild) {
-  const api = (path, init = {}) => fetch(`https://discord.com/api/v10${path}`, {
+/** The admin identity's Discord calls. `send` is the fetch to use: a test passes one the probe does not record. */
+export function discordClient(token, guild, send = (url, init) => fetch(url, init)) {
+  const api = (path, init = {}) => send(`https://discord.com/api/v10${path}`, {
     ...init, redirect: "manual", signal: AbortSignal.timeout(10_000),
     headers: { authorization: `Bot ${token}`, "content-type": "application/json", "x-audit-log-reason": "TWO Staging B3 music permission probe" },
   });
@@ -277,6 +463,10 @@ export function discordClient(token, guild) {
     put: async (room, member, { allow, deny }) => {
       const response = await api(`/channels/${room}/permissions/${member}`, { method: "PUT", body: JSON.stringify({ type: 1, allow, deny }) });
       if (response.status !== 204) throw new Fault(`overwrite refused (${response.status})`);
+    },
+    move: async (member, channel) => {
+      const response = await api(`/guilds/${guild}/members/${member}`, { method: "PATCH", body: JSON.stringify({ channel_id: channel }) });
+      if (response.status !== 200 && response.status !== 204) throw new Fault(`move refused (${response.status})`);
     },
     remove: async (room, member) => {
       const response = await api(`/channels/${room}/permissions/${member}`, { method: "DELETE" });
@@ -295,16 +485,18 @@ export function discordClient(token, guild) {
 }
 
 /**
- * `run` needs PROBE_URL, PROBE_KEY, B3_REVISION and B3_FIXTURE with guild, room, other, member and absent.
+ * `run` (CASES) and `move` (MOVE_CASES) need PROBE_URL, PROBE_KEY, B3_REVISION and B3_FIXTURE with guild, room, other,
+ * member and absent. `capacity` needs the same but a B3_FIXTURE with guild, three rooms and their three members, and a
+ * probe serving a pool of two.
  * `restore` needs B3_FIXTURE's guild and room, and its member (the listener) whenever a journal remains: the journal must
  * name that room and that member before its snapshot is restored.
- * Both need ADMIN_TOKEN and B3_JOURNAL.
+ * All need ADMIN_TOKEN and B3_JOURNAL. Every player is synthetic: receipts prove Discord's answers and the Worker's, never audio.
  */
 export async function main(mode, env = process.env) {
   const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = env;
   // A parse error quotes the text it failed on, which holds IDs: a malformed fixture is a configuration error, said plainly.
   const fixture = (() => { try { return JSON.parse(B3_FIXTURE ?? "null"); } catch { return null; } })();
-  if (!ADMIN_TOKEN || !B3_JOURNAL || !snowflake(fixture?.guild) || !snowflake(fixture.room)) {
+  if (!ADMIN_TOKEN || !B3_JOURNAL || !snowflake(fixture?.guild) || mode !== "capacity" && !snowflake(fixture.room)) {
     console.error("b3: incomplete configuration");
     return 2;
   }
@@ -314,19 +506,26 @@ export async function main(mode, env = process.env) {
     console.log(JSON.stringify({ case: "cleanup restore", ...result }));
     return result.restored ? 0 : 1;
   }
+  const capacity = mode === "capacity";
   if (!PROBE_URL?.startsWith("https://") || !/^[a-f0-9]{64}$/.test(PROBE_KEY ?? "") || (B3_REVISION !== "baseline" && B3_REVISION !== "candidate")
-    || !["room", "other", "member", "absent"].every((key) => snowflake(fixture[key]))) {
+    || !["run", "move", "capacity"].includes(mode)
+    || !(capacity ? ["rooms", "members"].every((key) => Array.isArray(fixture[key]) && fixture[key].every(snowflake))
+      : ["room", "other", "member", "absent"].every((key) => snowflake(fixture[key])))) {
     console.error("b3: incomplete configuration");
     return 2;
   }
-  const probe = async (action, channel_id, member_id, nonce) => {
-    const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(30_000),
-      headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json" }, body: JSON.stringify({ action, channel_id, member_id, nonce }) });
+  const send = async (body, timeout = 30_000) => {
+    const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(timeout),
+      headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json" }, body: JSON.stringify(body) });
     if (response.status !== 200) throw new Fault(`probe answered ${response.status}`);
     return response.json();
   };
-  const receipts = await runCases({ revision: B3_REVISION, fixture, probe, discord, journal });
-  console.log(JSON.stringify({ revision: B3_REVISION, receipts }, null, 2));
+  // A held play waits for the run's change and release, so it gets the probe's whole hold on top of the usual time.
+  const probe = (action, channel_id, member_id, nonce, hold) => send({ action, channel_id, member_id, nonce, ...(hold ? { hold } : {}) }, hold ? 60_000 : 30_000);
+  const control = (action, nonce) => send({ action, nonce });
+  const receipts = capacity ? await runCapacity({ revision: B3_REVISION, fixture, probe, discord })
+    : await runCases({ revision: B3_REVISION, fixture, probe, control, discord, journal, cases: mode === "move" ? MOVE_CASES : CASES });
+  console.log(JSON.stringify({ revision: B3_REVISION, player: "synthetic", receipts }, null, 2));
   return receipts.every((receipt) => receipt.ok ?? receipt.restored) ? 0 : 1;
 }
 
