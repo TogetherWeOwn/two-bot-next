@@ -371,9 +371,19 @@ pub async fn layout_changes(conn: &mut PgConnection) -> Result<Vec<String>, sqlx
 
 async fn read(pool: &PgPool) -> Result<Database, RunError> {
     let mut tx = snapshot(pool).await?;
+    // Row security of migration 0512 hides no row from this role. Any other could.
+    let hiding: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM pg_policy WHERE polname <> 'leaderboards_closed')",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(unreadable)?;
+    if hiding {
+        return refuse("row security could hide rows");
+    }
     // The purge predicates name their tables without a schema.
     sqlx::raw_sql(
-        "SET LOCAL statement_timeout = '60s'; SET LOCAL search_path = pg_catalog, public, pg_temp;",
+        "SET LOCAL row_security = on; SET LOCAL statement_timeout = '60s'; SET LOCAL search_path = pg_catalog, public, pg_temp;",
     )
     .execute(&mut *tx)
     .await

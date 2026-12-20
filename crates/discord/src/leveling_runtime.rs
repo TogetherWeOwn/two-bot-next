@@ -974,6 +974,11 @@ impl LevelingRuntime {
                 &super::interactions::deferred_response(ephemeral),
             )
             .await?;
+        if guild == two_bot_core::backup::guild_config::LIVE_GUILD_ID {
+            if let Err(store) = leveling_store::require_website_hides(&self.pool).await {
+                return self.unavailable(interaction, ephemeral, store).await;
+            }
+        }
         let seeding_visible = guild != two_bot_core::backup::guild_config::LIVE_GUILD_ID
             || two_bot_core::voice_seeding::activation_enabled(
                 std::env::var(two_bot_core::voice_seeding::P0_KEY)
@@ -1023,36 +1028,42 @@ impl LevelingRuntime {
             .await
             .map(|entries| leaderboard_reply_for_season(&entries, &season).content),
         };
-        let application_id = interaction.application_id.get();
         match content {
             Ok(content) => {
                 self.executor
                     .edit_interaction_response_with_blocked_retry(
-                        application_id,
+                        interaction.application_id.get(),
                         &interaction.token,
                         &content,
                     )
                     .await?;
                 Ok(true)
             }
-            Err(store) => {
-                let unavailable = if ephemeral {
+            Err(store) => self.unavailable(interaction, ephemeral, store).await,
+        }
+    }
+
+    /// Completes an acknowledged command whose answer is withheld.
+    async fn unavailable(
+        &self,
+        interaction: &Interaction,
+        ephemeral: bool,
+        store: LevelingStoreError,
+    ) -> Result<bool, LevelingRuntimeError> {
+        two_bot_core::interaction_scope::record_failure("store_unavailable");
+        let _edit = self
+            .executor
+            .edit_interaction_response_with_blocked_retry(
+                interaction.application_id.get(),
+                &interaction.token,
+                if ephemeral {
                     RANK_UNAVAILABLE_REPLY
                 } else {
                     LEADERBOARD_UNAVAILABLE_REPLY
-                };
-                two_bot_core::interaction_scope::record_failure("store_unavailable");
-                let _edit = self
-                    .executor
-                    .edit_interaction_response_with_blocked_retry(
-                        application_id,
-                        &interaction.token,
-                        unavailable,
-                    )
-                    .await;
-                Err(LevelingRuntimeError::Store(store))
-            }
-        }
+                },
+            )
+            .await;
+        Err(LevelingRuntimeError::Store(store))
     }
 }
 

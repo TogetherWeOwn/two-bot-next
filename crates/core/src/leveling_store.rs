@@ -59,6 +59,9 @@ pub enum LevelingStoreError {
     InvalidTimestamp(String),
     #[error("invalid reward configuration: {0}")]
     InvalidRewards(#[from] RewardConfigError),
+    /// Nobody can say who is hidden right now, so no one is ranked.
+    #[error("leaderboard visibility is unknown")]
+    VisibilityUnknown,
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
 }
@@ -891,6 +894,19 @@ pub async fn apply_seasonal_decay(
     }
     tx.commit().await?;
     Ok(decayed)
+}
+
+/// Refuses until migration 0511 replaced `member_leaderboard_opt_outs`. That table
+/// lacks every member who hid on the website only. Migration 0512 refuses the board
+/// reads too. This holds if that policy is ever lost.
+pub async fn require_website_hides(pool: &PgPool) -> Result<(), LevelingStoreError> {
+    let stored: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.member_leaderboard_opt_outs') IS NULL")
+            .fetch_one(pool)
+            .await?;
+    stored
+        .then_some(())
+        .ok_or(LevelingStoreError::VisibilityUnknown)
 }
 
 /// Current award view with nothing granted (legacy `currentAward`).

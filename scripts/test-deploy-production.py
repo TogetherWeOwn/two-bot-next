@@ -309,6 +309,7 @@ class MigrationStepsRun(unittest.TestCase):
         if change:
             change(work / "plan")
         settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic"}
+        settings["secrets.TWO_WEB_MIGRATOR_DATABASE_URL"] = outputs.pop("web_url", "")
         settings |= {f"needs.migrate_plan.outputs.{k}": v for k, v in outputs.items()}
         code, _ = self.run_step("migrate_apply", "Apply the planned migrations", work, settings)
         return code
@@ -320,6 +321,32 @@ class MigrationStepsRun(unittest.TestCase):
     def destination(self, call):
         return [call[call.index(flag) + 1] for flag in
                 ("--production-host", "--production-database", "--production-branch-id")]
+
+    def test_both_services_close_their_leaderboards_in_one_step(self):
+        website = "postgres://role.mmzi498bs6m5:synthetic@aws-us-east-1-1.pg.psdb.cloud:5432/synthetic"
+
+        def stand_in(plan):
+            script = plan.parent / "scripts/close-leaderboards.sh"
+            script.parent.mkdir(exist_ok=True)
+            script.write_text('#!/bin/sh\ntouch joined\nexec "$@"\n')
+            script.chmod(0o755)
+
+        for pending, url, applies, joined in (
+            ("512", website, True, True),
+            ("512", "", False, False),
+            ("512", website.replace("mmzi498bs6m5", "elsewhere"), False, False),
+            ("510", "", True, False),
+        ):
+            with self.subTest(pending=pending, url=url):
+                Path(self.env["FAKE_RUNNER_LOG"]).unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / "plan", ignore_errors=True)
+                shutil.rmtree(self.tmp / "apply", ignore_errors=True)
+                self.env["FAKE_PENDING"] = pending
+                work, outputs = self.plan()
+                outputs["web_url"] = url
+                self.assertEqual(self.apply(work, outputs, stand_in) == 0, applies)
+                self.assertEqual(len(self.calls()), 2 if applies else 1)
+                self.assertEqual((self.tmp / "apply/joined").exists(), joined)
 
     def test_apply_migrates_the_destination_its_plan_verified(self):
         work, outputs = self.plan()

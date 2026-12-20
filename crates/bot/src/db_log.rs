@@ -100,6 +100,7 @@ pub(crate) fn leveling_class(error: &LevelingRuntimeError) -> &'static str {
         LevelingRuntimeError::Store(LevelingStoreError::Db(inner)) => db_class(inner),
         LevelingRuntimeError::Store(LevelingStoreError::InvalidTimestamp(_)) => "invalid_timestamp",
         LevelingRuntimeError::Store(LevelingStoreError::InvalidRewards(_)) => "invalid_rewards",
+        LevelingRuntimeError::Store(LevelingStoreError::VisibilityUnknown) => "visibility_unknown",
         LevelingRuntimeError::Discord(discord) => discord_class(discord),
         LevelingRuntimeError::InvalidInteraction => "invalid_interaction",
         LevelingRuntimeError::LevelingPoisoned => "deferred_leveling_poisoned",
@@ -110,6 +111,9 @@ pub(crate) fn leveling_class(error: &LevelingRuntimeError) -> &'static str {
                 "invalid_timestamp"
             }
             RoleApplicationError::Store(LevelingStoreError::InvalidRewards(_)) => "invalid_rewards",
+            RoleApplicationError::Store(LevelingStoreError::VisibilityUnknown) => {
+                "visibility_unknown"
+            }
             RoleApplicationError::Discord(discord) => discord_class(discord),
             RoleApplicationError::Plan(_) => "role_cap_exceeded",
             RoleApplicationError::Refused { .. } => "role_write_refused",
