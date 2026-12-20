@@ -3143,6 +3143,56 @@ The standalone staging rollback/container-backout drill workflows
 reviewed `production-migrate.yml` plan/claim/apply chain this section used to
 describe are removed; there is no replacement drill.
 
+### Close the leaderboards on both services
+
+A member can hide on the website or with `/privacy` here, and the old versions of each
+service miss the hides of the other one. Migration 0512 and
+[`close_web_leaderboards.sql`](../sql/close_web_leaderboards.sql) close the old boards of
+both services, or neither. From then on `/leaderboard`, `/rank` and the website's member
+board answer "unavailable" on every old version, also after a restart or a rollback.
+Saving, `/privacy`, XP, rewards, event pages and erasure go on. No later step is needed
+to keep it so. A bot build from 0512 on also refuses these two commands by itself until
+the website's hides are stored here.
+
+When 0512 is pending, `migrate_apply` runs it through
+[`close-leaderboards.sh`](../scripts/close-leaderboards.sh). The script prepares the
+website's change, runs the migration, and then keeps or undoes the website's change to
+match. Event pages, sign-ups and the member board wait while it runs, and answer with an
+error after five seconds. A rehearsal took about two seconds in all. A runner that hangs
+is stopped after five minutes.
+
+Before the merge:
+
+- Release 0512 alone, at a quiet time. Both services lose their boards until the
+  [rest of the rollout](https://github.com/TogetherWeOwn/two-bot-next/pull/3451) is done.
+- Add the secret `TWO_WEB_MIGRATOR_DATABASE_URL` to the environment
+  `production-migrate-apply`: the website's migrator login, on the direct port 5432 and
+  not the pooled one.
+- The website's database needs `max_prepared_transactions` of at least 1. Changing it
+  restarts that database.
+- The logins that serve `/rank` and the website must have neither `SUPERUSER` nor
+  `BYPASSRLS`, and no session of such a login may be open on either database.
+- A logical backup of the website with a login that has no `BYPASSRLS` needs
+  `pg_dump --enable-row-security` from now on.
+
+The script checks the secret, the setting and the logins itself. It stops with "Nothing changed" when
+something is missing. Do not work around it by closing one service first: that shows
+members on the other one who hid there.
+
+| What happened | State | Do |
+| --- | --- | --- |
+| It stopped with "Nothing changed", or 0512 failed | Both services are as before. | Fix the cause and re-run the failed job. |
+| The job was cut off | The website's boards, event pages and sign-ups can answer with an error. If the change applied, nobody who hid is shown. | The job's last step finishes it. If that did not run, **re-run the failed job, not all jobs**: a new plan skips `migrate_apply` when 0512 did apply. Or run the script without arguments, with both URLs set. Once both services are closed, re-run all jobs to deploy. |
+| A policy is gone | That service's old boards can show members who hid. | Run the script without arguments for the website. For the bot, add a migration that repeats 0512. Bot builds from 0512 on stay closed meanwhile, so do not go back to an older one. |
+
+To verify, `select tablename from pg_policies where policyname = 'leaderboards_closed'`
+gives `member_levels`, `member_season_xp` and `voice_seeding_daily` here and `rsvps` on
+the website, and `select gid from pg_prepared_xacts` on the website gives nothing.
+
+Never drop these policies by hand. A revert keeps the migration file and reopens
+nothing. After the rollout a later migration may remove them, here first: while 0512
+holds here, the script puts the website's policy back.
+
 ## Restart semantics: durable RESUME, not full state recovery
 
 The normal service invocation is:

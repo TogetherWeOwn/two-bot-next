@@ -72,6 +72,16 @@ tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.
 
+`member_levels`, `member_season_xp` and `voice_seeding_daily` carry the row
+security policy `leaderboards_closed` (migration 0512). It refuses the leaderboard
+and `/rank` statements of every bot version that does not know who hid on the
+website only, and until 0511 the website's read of `web_v1.voice_seeding_leaderboard`.
+The website's `rsvps` carries [its own](runbook.md#close-the-leaderboards-on-both-services).
+A login with SUPERUSER or BYPASSRLS ignores it, so never give the bot or the website
+one, and never drop the policy by hand: hidden members would show at once. A test as
+a superuser does not see it either. It does not bind `two_bot_migrator_ro`, whose
+reports must count every row.
+
 The three opt-out tables (`privacy_opt_outs`, `guild_analytics_settings`,
 `privacy_opt_out_audit`, plus the audit `id` sequence) are ordinary `table`
 kind instead: the always-on runtime reads suppression and switches on its

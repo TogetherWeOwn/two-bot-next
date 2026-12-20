@@ -896,6 +896,19 @@ pub async fn apply_seasonal_decay(
     Ok(decayed)
 }
 
+/// Refuses until migration 0511 replaced `member_leaderboard_opt_outs`. That table
+/// lacks every member who hid on the website only. Migration 0512 refuses the board
+/// reads too. This holds if that policy is ever lost.
+pub async fn require_website_hides(pool: &PgPool) -> Result<(), LevelingStoreError> {
+    let stored: bool =
+        sqlx::query_scalar("SELECT to_regclass('public.member_leaderboard_opt_outs') IS NULL")
+            .fetch_one(pool)
+            .await?;
+    stored
+        .then_some(())
+        .ok_or(LevelingStoreError::VisibilityUnknown)
+}
+
 /// Current award view with nothing granted (legacy `currentAward`).
 pub async fn current_award(
     pool: &PgPool,

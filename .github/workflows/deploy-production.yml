@@ -134,6 +134,7 @@ jobs:
       - name: Apply the planned migrations
         env:
           TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL }}
+          TWO_WEB_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_WEB_MIGRATOR_DATABASE_URL }}
           PLAN_SHA256: ${{ needs.migrate_plan.outputs.plan_sha256 }}
         shell: bash
         run: |
@@ -147,16 +148,24 @@ jobs:
             exit 1
           fi
           chmod +x "$runner"
+          run=("$runner")
+          if [ "$(jq -r '.pending_before | index(512) != null' "$manifest")" != false ]; then
+            case "$TWO_WEB_MIGRATOR_DATABASE_URL" in
+              postgres*://*.mmzi498bs6m5:*@aws-us-east-1-1.pg.psdb.cloud*) ;;
+              *) echo "::error::TWO_WEB_MIGRATOR_DATABASE_URL is not the website's production database"; exit 1 ;;
+            esac
+            apt-get install -y -qq --no-install-recommends postgresql-client >/dev/null
+            run=(scripts/close-leaderboards.sh "$runner")
+          fi
           host="$(jq -er .target.host "$manifest")"
           database="$(jq -er .target.database "$manifest")"
           branch_id="$(jq -er .target.branch_id "$manifest")"
-          pending="$(jq -r '.pending_before | join(",")' "$manifest")"
-          store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
-          needs_web_gate="$(jq -r '.pending_before | index(511) != null' "$manifest")"
-          if [ "$needs_web_gate" != false ]; then
+          if [ "$(jq -r '.pending_before | index(511) != null' "$manifest")" != false ]; then
             scripts/require-web-leaderboard-gate.sh
           fi
-          "$runner" --target production --apply --source-sha "$GITHUB_SHA" \
+          pending="$(jq -r '.pending_before | join(",")' "$manifest")"
+          store_pending="$(jq -r '.pending_store_before | join(",")' "$manifest")"
+          "${run[@]}" --target production --apply --source-sha "$GITHUB_SHA" \
             --production-host "$host" \
             --production-database "$database" \
             --production-branch-id "$branch_id" \
@@ -165,6 +174,15 @@ jobs:
             --plan-manifest-sha256 "$(jq -r .plan_manifest_sha256 "$manifest")" \
             --store-plan-manifest-sha256 "$(jq -r .store_plan_manifest_sha256 "$manifest")" \
             --plan-run-id "$GITHUB_RUN_ID" --plan-manifest-path "$manifest"
+
+      - name: Finish closing the leaderboards if that was cut off
+        if: failure() || cancelled()
+        env:
+          TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL }}
+          TWO_WEB_MIGRATOR_DATABASE_URL: ${{ secrets.TWO_WEB_MIGRATOR_DATABASE_URL }}
+        shell: bash
+        run: |
+          if command -v psql >/dev/null; then scripts/close-leaderboards.sh; fi
 
   deploy:
     name: Deploy production

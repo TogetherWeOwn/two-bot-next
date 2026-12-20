@@ -1,6 +1,10 @@
 {
   "version": 1,
   "migrations": {
+    "crates/cutover/migrations/0512_close_leaderboards.sql": {
+      "sha256": "d5e64abd8615ea679e1342032943b32780d1b1ba86a4924b56b8f1b1f8c8cc6f",
+      "justification": "Close the Discord leaderboards and the website's older Sparks board in the database, so no version of either can show a member who hid where it does not look, whichever release runs."
+    },
     "crates/cutover/migrations/0508_music_playlists.sql": {
       "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
       "justification": "Store private member playlists and their ordered recording IDs."
