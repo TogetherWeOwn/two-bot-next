@@ -541,6 +541,7 @@ async fn an_outdated_list_landing_mid_read_shows_nobody_it_would_unhide(
     .fetch_one(pool)
     .await?
     {
+        assert!(!board.is_finished(), "the board did not wait for the list");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     late.commit().await?;

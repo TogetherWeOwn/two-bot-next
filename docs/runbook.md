@@ -2647,7 +2647,7 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
 
 - The website does not confirm that the hides stored here are the ones its
   members have saved. The bot asks `/leaderboards/discord-sync` before every
-  read, so a hide counts from the moment it is saved. Any change on the website
+  read, so a hide counts for every command sent after it is saved. Any change on the website
   withholds the boards until its 10-minute job delivers the new list. That job
   pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. Fix
   that delivery, or the website if it is down.
@@ -2731,11 +2731,16 @@ member is asked to send a request again.
      --guild "$GUILD_ID" --confirm-coverage
    ```
 
-7. That count must equal the number of members on the final list. If it does not,
-   go back to step 4. If it does, run it again with `--apply` (the live guild also
-   needs `--allow-live-guild`).
+7. That count must equal the number of members on the final list. If it is lower,
+   go back to step 4. If it is higher, read the stored IDs with
+   `SELECT member_id FROM leaderboard_hides WHERE source = 'support'` and keep them
+   with the list. One that no request explains means a source was missed: that is a
+   gap, so stop as in step 3 and do not clear it. If the numbers match, run it again
+   with `--apply` (the live guild also needs `--allow-live-guild`).
 8. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
-   member from the list on both services: nobody else may see them.
+   member from the list on both services: nobody else may see them. If the final
+   list is empty, check only that both services show their boards again. Zero is
+   valid because two people read every source, never because the count says so.
 
 Record only the sources and periods checked, the two counts, the gaps and who
 agreed, in the place the Privacy owner chooses.
