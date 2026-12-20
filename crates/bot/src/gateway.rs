@@ -1146,6 +1146,18 @@ impl ReceivedWork {
             {
                 Some((checkpoint, *generation))
             }
+            Self::Dispatch {
+                dispatch: None,
+                edit: None,
+                lifecycle_message: None,
+                extra_capture: None,
+                checkpoint,
+                generation,
+                acknowledgement: None,
+                committed: None,
+                restart_replay: None,
+                ..
+            } => Some((checkpoint, *generation)),
             _ => None,
         }
     }
@@ -1155,6 +1167,7 @@ struct PendingGatewayCommit {
     write: FunnelDispatch,
     deadline: std::time::Duration,
     timer: crate::gateway_metrics::DispatchTimer,
+    deferred_voice: Option<(Box<ReceivedDispatch>, u64)>,
 }
 
 /// Covers stream termination, receive/checkpoint failures and task
@@ -1477,11 +1490,12 @@ fn apply_dispatch<I: InviteSource>(
     let mut event_capture = None;
     let mut music_departure = None;
     let mut lifecycle = Vec::new();
+    let mut deferred_voice = None;
     if let Some((guild, mut row)) = lifecycle_message {
         crate::gateway_lifecycle_capture::attribute_message(&mut row, pipeline.cache(), guild);
         lifecycle.push(row);
     }
-    if let Some(dispatch) = dispatch {
+    if let Some(mut dispatch) = dispatch {
         music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);
         connected = match &dispatch.event {
             Event::Ready(_) if committed.is_none() => Some("ready"),
@@ -1505,12 +1519,14 @@ fn apply_dispatch<I: InviteSource>(
         onboarding_job = writer_onboarding
             .as_ref()
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
-        audit_events = crate::audit_gateway::translate(
-            &dispatch.event,
-            pipeline.cache(),
-            &dispatch.observed_at,
-            checkpoint.sequence,
-        );
+        if crate::audit_runtime::handle().is_some() {
+            audit_events = crate::audit_gateway::translate(
+                &dispatch.event,
+                pipeline.cache(),
+                &dispatch.observed_at,
+                checkpoint.sequence,
+            );
+        }
         refresh_channel_classifier_from_poller(pipeline, &dispatch.event);
         let requests = requests_or_hold_cursor(
             match disposition {
@@ -1536,10 +1552,14 @@ fn apply_dispatch<I: InviteSource>(
                 .confirm_voice_snapshot(guild.get(), generation);
         }
         // Voice after the cache update, so snapshots are complete.
-        if let Some(voice) = worker_voice.as_ref() {
-            voice.handle_received(&dispatch.event, pipeline.cache(), dispatch.received);
-            if generation.load(Ordering::Acquire) != observed_generation {
-                voice.disconnect();
+        // In grouped mode, defer voice delivery until after the shared checkpoint commits.
+        let defer_voice = group.is_some() && worker_voice.is_some();
+        if !defer_voice {
+            if let Some(voice) = worker_voice.as_ref() {
+                voice.handle_received(&dispatch.event, pipeline.cache(), dispatch.received);
+                if generation.load(Ordering::Acquire) != observed_generation {
+                    voice.disconnect();
+                }
             }
         }
         if dispatch_error.is_none() {
@@ -1638,7 +1658,7 @@ fn apply_dispatch<I: InviteSource>(
         // never-acknowledged: hold the cursor instead of
         // silently passing it. The error path below releases
         // a cold-resume wait and records the fence.
-        acknowledgement_held = if let Some(completion) = dispatch.completion {
+        acknowledgement_held = if let Some(completion) = dispatch.completion.take() {
             match handle.block_on(await_interaction_completion(completion)) {
                 Ok(completed) => !completed,
                 Err(error) => {
@@ -1651,6 +1671,9 @@ fn apply_dispatch<I: InviteSource>(
         } else {
             false
         };
+        if defer_voice {
+            deferred_voice = Some((dispatch, observed_generation));
+        }
     }
     if !audit_events.is_empty() {
         let pending = std::mem::take(&mut audit_events);
@@ -1709,6 +1732,7 @@ fn apply_dispatch<I: InviteSource>(
                 },
                 deadline,
                 timer,
+                deferred_voice,
             });
             return Ok(());
         }
@@ -2704,8 +2728,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
             };
 
             let operation = (|| {
-                let queued = worker.queued_len().min(FunnelDispatch::MAX_GROUP_SIZE - 1);
-                if queued == 0 || worker_voice.is_some() || pipeline.has_dispatch_side_effects() {
+                let queued = worker.queued_len().min(FunnelDispatch::MAX_BATCH_SIZE - 1);
+                if queued == 0 || pipeline.has_dispatch_side_effects() {
                     return apply(work, None);
                 }
                 let group_messages = automod.is_none();
@@ -2756,19 +2780,37 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let deadline = pending.iter().fold(last.deadline, |earliest, pending| {
                     earliest.min(pending.deadline)
                 });
-                let (writes, timers): (Vec<_>, Vec<_>) = pending
-                    .into_iter()
-                    .map(|pending| (pending.write, pending.timer))
-                    .unzip();
+                let mut writes = Vec::with_capacity(pending.len());
+                let mut timers = Vec::with_capacity(pending.len());
+                let mut deferred_voices = Vec::new();
+                for item in pending {
+                    writes.push(item.write);
+                    timers.push(item.timer);
+                    if let Some(voice_item) = item.deferred_voice {
+                        deferred_voices.push(voice_item);
+                    }
+                }
                 let committed = handle.block_on(checkpoint_io(
                     &worker_state,
                     &generation,
                     &checkpoint_failures,
                     deadline,
-                    store.commit_funnel_group(writes),
+                    store.commit_funnel_batch(writes),
                 ));
                 match &committed {
                     Ok(_) => {
+                        if let Some(voice) = worker_voice.as_ref() {
+                            for (dispatch, observed_generation) in deferred_voices {
+                                voice.handle_received(
+                                    &dispatch.event,
+                                    pipeline.cache(),
+                                    dispatch.received,
+                                );
+                                if generation.load(Ordering::Acquire) != observed_generation {
+                                    voice.disconnect();
+                                }
+                            }
+                        }
                         for timer in timers {
                             timer.committed();
                         }

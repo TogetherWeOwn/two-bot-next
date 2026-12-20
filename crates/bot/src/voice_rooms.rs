@@ -9950,6 +9950,9 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
             _ = tokio::task::yield_now(), if dispatch_ready => {
                 dispatch_budget = 8;
             }
+            _ = tokio::task::yield_now(), if consecutive_inbox_turns >= VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS => {
+                consecutive_inbox_turns = 0;
+            }
         }
     }
     stop_watchdog.store(true, Ordering::Relaxed);
