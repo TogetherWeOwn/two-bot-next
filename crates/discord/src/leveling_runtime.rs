@@ -996,8 +996,8 @@ impl LevelingRuntime {
                     .as_deref(),
                 std::env::var("TWO_RETENTION_MODE").ok().as_deref(),
             );
-        // Ask first, then read: hides leave this database only when a newer
-        // list says so, so every hide the website just vouched for is applied.
+        // Ask first, then read. The read refuses unless it sees that same list,
+        // so every hide the website just vouched for is applied.
         let confirmed = match &self.website {
             Some(website) => website.confirmed_list().await,
             None => None,

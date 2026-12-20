@@ -41,7 +41,7 @@
 //! access is async, so the bot-wiring slice owns the async bridge and calls
 //! these primitives.
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use super::funnel::{format_iso_millis, parse_iso_millis};
 use super::leveling::{
@@ -997,15 +997,20 @@ macro_rules! shown_on_boards {
     };
 }
 
-/// Refuse a board read unless every source of hides is known. `confirmed_list`
-/// is the list the website just said matches its members' choices, and it must
-/// be the list stored here. Staff must also have confirmed that earlier support
-/// hides are recorded: an empty table does not say so.
-async fn require_known_visibility(
+/// Open the one snapshot a board read runs in, or refuse unless every source of
+/// hides is known there. `confirmed_list` is the list the website just said
+/// matches its members' choices, and it must be the list stored here. Staff must
+/// also have confirmed that earlier support hides are recorded: an empty table
+/// does not say so. Read the board from the returned transaction. A list that
+/// lands after this check may already be out of date, and could drop a hide.
+async fn known_visibility(
     pool: &PgPool,
     guild_id: &str,
     confirmed_list: Option<&str>,
-) -> Result<(), LevelingStoreError> {
+) -> Result<Transaction<'static, Postgres>, LevelingStoreError> {
+    let mut snapshot = pool
+        .begin_with("BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY")
+        .await?;
     let known: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM web_contract_meta
                         WHERE singleton AND COALESCE(guild_id, $1) = $1
@@ -1014,10 +1019,10 @@ async fn require_known_visibility(
     )
     .bind(guild_id)
     .bind(confirmed_list)
-    .fetch_one(pool)
+    .fetch_one(&mut *snapshot)
     .await?;
     if known {
-        Ok(())
+        Ok(snapshot)
     } else {
         Err(LevelingStoreError::VisibilityUnknown)
     }
@@ -1037,7 +1042,7 @@ pub async fn visible_rank(
     at_ms: i64,
     confirmed_list: Option<&str>,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
-    require_known_visibility(pool, guild_id, confirmed_list).await?;
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
     let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(concat!(
         "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
@@ -1074,7 +1079,7 @@ pub async fn visible_rank(
     .bind(member_id)
     .bind(format_iso_millis(at_ms))
     .bind(viewer_id == member_id)
-    .fetch_optional(pool)
+    .fetch_optional(&mut *snapshot)
     .await?;
     Ok(row.map(|(xp, rank, count, sparks, streak, badge)| {
         (
@@ -1135,7 +1140,7 @@ pub async fn seasonal_leaderboard(
     limit: u64,
     confirmed_list: Option<&str>,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
-    require_known_visibility(pool, guild_id, confirmed_list).await?;
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
         "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
          WHERE xp.guild_id = $1 AND xp.season_id = $2 AND ",
@@ -1145,7 +1150,7 @@ pub async fn seasonal_leaderboard(
     .bind(guild_id)
     .bind(season_id)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?;
     Ok(rows
         .into_iter()
@@ -1170,7 +1175,7 @@ pub async fn seasonal_sparks(
     limit: u64,
     confirmed_list: Option<&str>,
 ) -> Result<Vec<(String, i64)>, LevelingStoreError> {
-    require_known_visibility(pool, guild_id, confirmed_list).await?;
+    let mut snapshot = known_visibility(pool, guild_id, confirmed_list).await?;
     Ok(sqlx::query_as(concat!(
         "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
          WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0 AND ",
@@ -1183,7 +1188,7 @@ pub async fn seasonal_sparks(
     .bind(guild_id)
     .bind(season)
     .bind(clamp_leaderboard_limit(limit) as i64)
-    .fetch_all(pool)
+    .fetch_all(&mut *snapshot)
     .await?)
 }
 

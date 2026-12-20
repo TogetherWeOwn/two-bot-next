@@ -2,7 +2,7 @@
 
 //! Database proof restricted to the named disposable agent-testdb service.
 //! Create an empty two_bot_test_local bootstrap as described in CONTRIBUTING.md,
-//! then run all 17 tests:
+//! then run the tests:
 //! TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_local \
 //! python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test leveling_store
 //! No DATABASE_URL or inherited application credentials are consulted.
@@ -440,7 +440,8 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
                 )
             })
             .count();
-        assert!(unknown == 0 || unknown == 3, "{answers:?}");
+        let answered = answers.iter().filter(|error| error.is_none()).count();
+        assert!(unknown == 3 || answered == 3, "{answers:?}");
         unknown == 3
     };
     sqlx::raw_sql("UPDATE web_contract_meta SET web_hides_synced_at = NULL")
@@ -495,6 +496,55 @@ async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
         withheld(Some(clock - 500)).await,
         "another guild's database"
     );
+    fixture.close().await.expect("drop test database");
+    Ok(())
+}
+
+#[tokio::test]
+async fn an_outdated_list_landing_mid_read_shows_nobody_it_would_unhide(
+) -> Result<(), two_bot_core::LevelingStoreError> {
+    let fixture = database().await;
+    let pool = fixture.pool();
+    let guild = GUILD.parse().unwrap();
+    sqlx::query(
+        "INSERT INTO member_season_xp (guild_id, season_id, member_id, seasonal_xp, updated_at)
+         VALUES ($1, '2026-Q4', $2, 900, now())",
+    )
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
+    .await?;
+    let clock = OffsetDateTime::now_utc().unix_timestamp() * 1000;
+    assert!(replace_web_hides(pool, guild, clock - 5_000, &[A.to_owned()]).await?);
+    let confirmed = two_bot_core::format_iso_millis(clock - 5_000);
+
+    // The website read this list while the member was shown for a moment. It
+    // commits after the board passed its check and before it reads the rows.
+    let mut late = pool.begin().await?;
+    sqlx::raw_sql("LOCK TABLE leaderboard_hides IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *late)
+        .await?;
+    sqlx::raw_sql(
+        "DELETE FROM leaderboard_hides;
+         UPDATE web_contract_meta SET web_hides_synced_at = now()",
+    )
+    .execute(&mut *late)
+    .await?;
+    let reader = pool.clone();
+    let board = tokio::spawn(async move {
+        store::seasonal_leaderboard(&reader, GUILD, "2026-Q4", 10, Some(&confirmed)).await
+    });
+    while !sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS (SELECT FROM pg_locks
+                        WHERE NOT granted AND relation = 'leaderboard_hides'::regclass)",
+    )
+    .fetch_one(pool)
+    .await?
+    {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    late.commit().await?;
+    assert_eq!(board.await.expect("board task")?, []);
     fixture.close().await.expect("drop test database");
     Ok(())
 }
