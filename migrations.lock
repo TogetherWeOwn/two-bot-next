@@ -1,10 +1,6 @@
 {
   "version": 1,
   "migrations": {
-    "crates/cutover/migrations/0512_close_leaderboards.sql": {
-      "sha256": "d5e64abd8615ea679e1342032943b32780d1b1ba86a4924b56b8f1b1f8c8cc6f",
-      "justification": "Close the Discord leaderboards and the website's older Sparks board in the database, so no version of either can show a member who hid where it does not look, whichever release runs."
-    },
     "crates/cutover/migrations/0508_music_playlists.sql": {
       "sha256": "e2028e2ba7ba016c4ca2bde76135f8b211ec9aae7af680afe442b67491034823",
       "justification": "Store private member playlists and their ordered recording IDs."
@@ -650,7 +646,7 @@
       "justification": "Add bounded per-guild music playback history with member erasure coverage."
     },
     "crates/cutover/migrations/0511_leaderboard_hide_sources.sql": {
-      "sha256": "2d910391724ac1477bf847da303fdfba54c46d35cbd9397d0839bc8c59677a27",
+      "sha256": "4cc9eaced47a9465535a17cb96bd41e10a3077c8d68898b54a7a218bd411a423",
       "justification": "Track each leaderboard hide by source under a new table name, so clearing one keeps the others and an older release cannot read or clear any. Record which website list is stored and whether staff confirmed earlier support hides, so an unknown state is withheld."
     }
   }

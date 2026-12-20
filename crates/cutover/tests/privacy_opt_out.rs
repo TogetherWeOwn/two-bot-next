@@ -495,47 +495,82 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
     fixture.close().await.expect("drop disposable database");
 }
 
-/// Runs the statements of the last release that kept one row per member. It
-/// clears every source at once and shows analytics opt-outs on the XP board, so
-/// after a rollback it must reach neither the boards nor the hides.
+/// Runs the statements of the releases before 0511, also while nobody hides and
+/// after their view is lost. Those releases do not know the website's hides, so no
+/// ranking may answer. Their `/privacy` reaches the member's Discord choice only.
+/// The test login is a superuser, which row security would not bind.
 #[tokio::test]
-async fn a_rolled_back_release_cannot_rank_members_or_change_a_hide() {
+async fn an_older_release_cannot_rank_members_and_changes_only_the_discord_hide() {
     let Some((fixture, db)) = database().await else {
         return;
     };
     let (guild, member) = (GUILD_A.parse().unwrap(), MEMBER_A.parse().unwrap());
-    let sources = [HideSource::Discord, HideSource::Web, HideSource::Support];
-    for source in sources {
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)
+         VALUES ('{GUILD_A}', '{MEMBER_A}', 5, 5, now());
+         INSERT INTO member_season_xp (guild_id, member_id, season_id, seasonal_xp, updated_at)
+         VALUES ('{GUILD_A}', '{MEMBER_A}', 's', 5, now());"
+    )))
+    .execute(db.pool())
+    .await
+    .expect("seed rankings");
+    let older = async |statement: &'static str| {
+        sqlx::query(statement)
+            .bind(GUILD_A)
+            .bind(MEMBER_A)
+            .fetch_all(db.pool())
+            .await
+            .map(|rows| rows.len())
+    };
+    let boards_refuse = async |state: &str| {
+        for statement in [
+            "SELECT l.member_id FROM member_levels l WHERE l.guild_id = $1 AND $2 <> ''
+               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
+                               WHERE o.guild_id = $1 AND o.member_id = l.member_id)",
+            "SELECT xp.member_id FROM member_season_xp xp WHERE xp.guild_id = $1 AND $2 <> ''
+               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
+                               WHERE o.guild_id = $1 AND o.member_id = xp.member_id)",
+            "SELECT count(*) FROM member_levels l WHERE l.guild_id = $1
+               AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs
+                               WHERE guild_id = $1 AND member_id = $2)",
+        ] {
+            let answer = older(statement).await;
+            assert!(answer.is_err(), "{state}: {answer:?} from {statement}");
+        }
+    };
+    let hidden = async || {
+        let mut held = Vec::new();
+        for source in [HideSource::Discord, HideSource::Web, HideSource::Support] {
+            held.push(
+                leaderboard_opted_out(db.pool(), guild, member, source)
+                    .await
+                    .expect("hide"),
+            );
+        }
+        held
+    };
+    boards_refuse("nobody hides").await;
+
+    for source in [HideSource::Web, HideSource::Support] {
         set_leaderboard_opt_out(db.pool(), guild, member, source, true)
             .await
             .expect("hide");
     }
-    let mut reached = Vec::new();
-    for statement in [
-        "SELECT xp.member_id FROM member_season_xp xp
-         WHERE xp.guild_id = $1 AND xp.member_id = $2
-           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
-                           WHERE o.guild_id = $1 AND o.member_id = xp.member_id)",
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2)
-         ON CONFLICT DO NOTHING",
-        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2",
-    ] {
-        let result = sqlx::query(statement)
-            .bind(GUILD_A)
-            .bind(MEMBER_A)
-            .execute(db.pool())
-            .await;
-        if result.is_ok() {
-            reached.push(statement);
-        }
-    }
-    for source in sources {
-        let hidden = leaderboard_opted_out(db.pool(), guild, member, source)
-            .await
-            .expect("hide");
-        assert!(hidden, "{source:?} was cleared by {reached:#?}");
-    }
-    assert!(reached.is_empty(), "{reached:#?}");
+    older("INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING")
+        .await
+        .expect("an older /privacy saves the Discord hide");
+    assert_eq!(hidden().await, [true, true, true]);
+    boards_refuse("every source hides").await;
+    older("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
+        .await
+        .expect("an older /privacy clears the Discord hide");
+    assert_eq!(hidden().await, [false, true, true]);
+
+    sqlx::raw_sql("DROP VIEW member_leaderboard_opt_outs")
+        .execute(db.pool())
+        .await
+        .expect("lose the view");
+    boards_refuse("the view is lost").await;
     db.close().await;
     fixture.close().await.expect("drop disposable database");
 }

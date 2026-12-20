@@ -43,16 +43,13 @@ even if several merges land close together.
 `deploy` needs `changes` and `migrate_apply` (or its skip) to succeed; a
 migration plan/apply failure blocks the deploy.
 
-While migration 0512 is pending, `migrate_apply` also changes the website's database, in
-[one step](runbook.md#close-the-leaderboards-on-both-services) with the bot's.
-
 ## Environments, secrets and vars
 
 | Environment | Secrets | Vars |
 | --- | --- | --- |
 | `production` | `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, `PRODUCTION_OWNERSHIP_CONTROL_TOKEN` | repo vars `PRODUCTION_WORKER_URL`, `STAGING_WORKER_URL` (deploy refuses if either is unset, not `https://`, or equal); `TWO_MUSIC_LYRICS_ENABLED` (optional, defaults off) |
 | `production-migrate-plan` | `TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (read-only `two_bot_migrator_ro`) | `TWO_BOT_PRODUCTION_HOST`, `TWO_BOT_PRODUCTION_DATABASE`, `TWO_BOT_PRODUCTION_BRANCH_ID` |
-| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`), `TWO_WEB_MIGRATOR_DATABASE_URL` (the website's migrator, only while 0512 is pending) | — (the target comes from the plan's verified manifest) |
+| `production-migrate-apply` | `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (`two_bot_migrator`) | — (the target comes from the plan's verified manifest) |
 
 The `production` Environment's only protection is a main-only deployment
 branch policy — no required reviewers. `production-migrate-apply` has no
@@ -146,9 +143,9 @@ or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
 still reads the dropped column. Migration 0511 is a deliberate exception: it
 [blocks older builds](runbook.md#roll-back-past-migration-0511) from the
-leaderboards because they would show hidden members. Their leaderboard privacy
-commands, member erasure, server purges and backups refuse too. This also holds
-for the live build between the migration and the end of the deploy.
+leaderboards because they would show hidden members. Their member erasure, server
+purges and backups refuse too. This also holds for the live build between the
+migration and the end of the deploy.
 
 Role grants for new tables (`sql/database_role_matrix.sql`) are not part of
 this pipeline — an operator still applies them by hand. A deploy whose new

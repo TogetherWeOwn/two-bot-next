@@ -2658,69 +2658,42 @@ boards back: it would show members who chose to be hidden.
 
 #### First rollout
 
-The old versions of each service miss the hides of the other one. Bot versions before
-0511 do not know who hid on the website only, and the website saves such a hide without
-telling this bot. Website versions before the rollout do not know who hid in Discord,
-opted out of analytics or asked staff. So the first change closes the old boards of both
-services together. A restart or a rollback of either service does not undo it, and no
-hide has to arrive anywhere for it to hold. Only later does 0511 store every hide.
-
-No step has a deadline. The rollout may stop for good after any of them, also if the
-website's gate never attaches, and still shows nobody who hid.
+The older boards of each service miss hides made on the other one. Migration 0511
+closes them on both services in its one commit. It takes the table away that older bots
+rank from, and the website's gate looks for that table on every request. The gate has to
+be there first, so the website goes first. No step touches both databases, needs the
+other service's login, or has a deadline.
 
 1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark)
    is installed on both ends. Without it the boards stay unavailable.
-2. Merge the preparatory bot release, migration 0512, as in
-   [Close the leaderboards on both services](#close-the-leaderboards-on-both-services).
-   It needs a secret and a database setting first. From the moment it applies,
-   `/leaderboard`, `/rank` and the website's member board answer "unavailable" on every
-   version. `/privacy`, saving on the website, XP, rewards and erasure go on. `/readyz`
-   must say `"database_access":{"verdict":"pass"`.
-   Anything else can mean that the bot's login has `SUPERUSER` or `BYPASSRLS`, which
-   ignores 0512: stop and correct the [login](database-roles.md).
-3. Merge the website. Its deploy reads the live database first and attaches the gate only
-   if every board here is closed. **Then it stops on purpose**, with "The bot is not
-   confirmed to apply every hide". The old website still serves and its member board
-   stays closed. From a checkout of its `main`, `scripts/leaderboard-gate.sh verify` must
-   pass. If it does not, stop here: do not merge the bot.
-4. Merge the bot. The deploy checks the gate on the public site again and refuses
-   0511 without it. Then 0511 applies, and the new build withholds the boards until step 7.
-5. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
-6. Run the website's `Deploy production` workflow again from `main`. It now finds the
-   proof and finishes. If it stops at the same place, step 4 or 5 is not done.
-7. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
+2. Merge the website. **Its deploy stops on purpose**, after the gate is on. Nothing
+   changes for members yet: the gate passes the old board on as `waiting` while it reads
+   in this bot's database that 0511 has not run. From a checkout of the website's `main`,
+   `scripts/leaderboard-gate.sh verify` must pass. If it does not, stop here: do not
+   merge the bot.
+3. Merge the bot. The deploy checks the gate on the public site again and refuses
+   0511 without it. When 0511 commits, `/leaderboard`, `/rank` and the website's member
+   board answer "unavailable" whichever releases run. `/privacy`, event pages, sign-ups,
+   XP and rewards go on.
+4. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
+5. Run the website's `Deploy production` workflow again from `main`. It now finds the
+   proof and finishes. If it stops at the same place, step 3 or 4 is not done.
+6. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
 
-No failed step shows more than before it. Fix the cause and repeat that step:
+A job that dies at any point needs no cleanup. Before 0511 commits, both services are as
+they were before the rollout. After it, both are closed. A runner that loses its
+connection during 0511 holds its locks, on this database only, for at most 15 seconds.
+Fix the cause and repeat the step:
 
 | What failed | State | Do |
 | --- | --- | --- |
-| The preparatory release | Both services closed their boards, or neither did. | See [its table](#close-the-leaderboards-on-both-services). Do not merge the website before both are closed. |
-| Website deploy: "not confirmed closed", or the gate cannot attach | Both services stay closed by step 2. | See [below](#the-website-does-not-find-the-boards-closed). Do not merge the bot. |
-| Website deploy, after the gate, before 0511 | Expected. The old website serves with its board withheld, and the boards here are closed. | Go on with step 4, at any time. To give up instead, revert the website. Its gate and 0512 stay. |
-| The gate check in `migrate_apply` | 0511 is not applied, the boards here stay closed, and the website cannot move on. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
-| The policy here is lost before 0511 | The preparatory build still refuses both commands. An older build would show members who hid. | Never go back past the preparatory build. Go on to step 4, or add a migration that repeats 0512. |
-| Bot deploy, after 0511 | The boards here are withheld, whichever build runs. See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
-| Website deploy in step 6, or a website rollback | Both services withhold their boards. | Fix and deploy the website again. |
+| Website deploy, before or while the gate attaches | Nothing changed for members on either service. | Fix and deploy the website again. Do not merge the bot. |
+| Website deploy, after the gate, before 0511 | Expected. Both services are as before the rollout. If the gate cannot read this database, the member board answers 503. | Go on with step 3. To give up instead, revert the website. Its gate stays. |
+| The gate check in `migrate_apply` | 0511 is not applied, the old bot serves, and the website cannot move on. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
+| 0511 itself, or the bot deploy after it | Either nothing changed, or the boards of both services are closed. See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
+| Website deploy in step 5, or a website rollback | Both services withhold their boards. | Fix and deploy the website again. |
 
-Never skip a check, apply 0511 another way, or move website traffic by hand. Never drop
-a policy `leaderboards_closed` by hand: that can show members who hid, at once.
-A revert of the preparatory release must keep its migration file, and reopens nothing.
-After step 6 the policies match no current version. Later migrations may remove them,
-here first.
-
-#### The website does not find the boards closed
-
-The website's deploy reads this bot's live database on every run and refuses unless all of
-this holds. Nothing it read earlier counts.
-
-- It is the database of this server and it can be read.
-- The policy `leaderboards_closed` is whole, forced and alone on `member_levels`,
-  `member_season_xp` and `voice_seeding_daily`. If not, apply 0512 or repair it with a
-  new migration.
-- The bot is connected with a login of the `two_bot_runtime` group.
-- No login with `SUPERUSER` or `BYPASSRLS` is connected, because the policy does not bind
-  one. Close operator sessions and try again. If the bot uses such a login, correct it. If
-  the database provider keeps one open, stop: that needs a reviewed change, not a bypass.
+Never skip either check, apply 0511 another way, or move website traffic by hand.
 
 ### Confirm support coverage
 
@@ -2780,14 +2753,15 @@ up. It changes no hide, and clearing or adding a hide never changes coverage.
 
 ### Roll back past migration 0511
 
-Migration 0511 renames the table that holds the hides. Every older build fails
-its leaderboard queries on purpose, because it would show members this release
-hides. This covers automatic rollback, a hand rollback and a merged revert.
-While an older build runs:
+Migration 0511 renames the table that holds the hides. Under the old name it leaves the
+view `member_leaderboard_opt_outs`, which answers nothing but the older `/privacy`
+statements. Every older build fails its leaderboard queries on purpose, because it would
+show members this release hides. This covers a restart, automatic rollback, a hand
+rollback and a merged revert. While an older build runs:
 
-- `/leaderboard`, `/rank`, `/privacy status` and the `/privacy leaderboard-*`
-  commands answer with an error. No hide can be added or cleared.
-- Every saved hide stays as it was. The website's boards keep applying them.
+- `/leaderboard` and `/rank` answer "unavailable".
+- `/privacy status` and the `/privacy leaderboard-*` commands work on the member's
+  Discord choice. They cannot show or clear a website or support hide.
 - Saving a hide on the website still hides the member there. The bot receives
   it after it rolls forward.
 - Member erasure, server data purges and the nightly backup refuse without
@@ -2795,9 +2769,13 @@ While an older build runs:
   rolled back longer than a fix needs.
 - The gateway, voice rooms, XP and role rewards keep working.
 
-Never restore the old table name, add a view under it, or undo 0511 to bring
-the commands back. That shows hidden members at once, and the older
-`/privacy leaderboard-opt-in` then deletes their website and support hides.
+Losing that view shows nobody: older builds then have no table to rank from, and their
+leaderboard privacy commands fail too. Never replace it with a table, loosen it or undo
+0511 to bring the boards back. That shows hidden members at once.
+
+Builds from before 29 November 2026 (`f08c323b3`) know no leaderboard hides, so the view
+cannot stop them. Never roll back that far. A merged revert cannot: the migration runner
+of a checkout without 0511 refuses this database, and the deploy stops before the bot.
 
 To recover, fix forward:
 
@@ -3148,56 +3126,6 @@ The standalone staging rollback/container-backout drill workflows
 (`staging-rollback-drill.yml`, `staging-container-drill.yml`) and the
 reviewed `production-migrate.yml` plan/claim/apply chain this section used to
 describe are removed; there is no replacement drill.
-
-### Close the leaderboards on both services
-
-A member can hide on the website or with `/privacy` here, and the old versions of each
-service miss the hides of the other one. Migration 0512 and
-[`close_web_leaderboards.sql`](../sql/close_web_leaderboards.sql) close the old boards of
-both services, or neither. From then on `/leaderboard`, `/rank` and the website's member
-board answer "unavailable" on every old version, also after a restart or a rollback.
-Saving, `/privacy`, XP, rewards, event pages and erasure go on. No later step is needed
-to keep it so. A bot build from 0512 on also refuses these two commands by itself until
-the website's hides are stored here.
-
-When 0512 is pending, `migrate_apply` runs it through
-[`close-leaderboards.sh`](../scripts/close-leaderboards.sh). The script prepares the
-website's change, runs the migration, and then keeps or undoes the website's change to
-match. Event pages, sign-ups and the member board wait while it runs, and answer with an
-error after five seconds. A rehearsal took about two seconds in all. A runner that hangs
-is stopped after five minutes.
-
-Before the merge:
-
-- Release 0512 alone, at a quiet time. Both services lose their boards until the
-  [rest of the rollout](https://github.com/TogetherWeOwn/two-bot-next/pull/3451) is done.
-- Add the secret `TWO_WEB_MIGRATOR_DATABASE_URL` to the environment
-  `production-migrate-apply`: the website's migrator login, on the direct port 5432 and
-  not the pooled one.
-- The website's database needs `max_prepared_transactions` of at least 1. Changing it
-  restarts that database.
-- The logins that serve `/rank` and the website must have neither `SUPERUSER` nor
-  `BYPASSRLS`, and no session of such a login may be open on either database.
-- A logical backup of the website with a login that has no `BYPASSRLS` needs
-  `pg_dump --enable-row-security` from now on.
-
-The script checks the secret, the setting and the logins itself. It stops with "Nothing changed" when
-something is missing. Do not work around it by closing one service first: that shows
-members on the other one who hid there.
-
-| What happened | State | Do |
-| --- | --- | --- |
-| It stopped with "Nothing changed", or 0512 failed | Both services are as before. | Fix the cause and re-run the failed job. |
-| The job was cut off | The website's boards, event pages and sign-ups can answer with an error. If the change applied, nobody who hid is shown. | The job's last step finishes it. If that did not run, **re-run the failed job, not all jobs**: a new plan skips `migrate_apply` when 0512 did apply. Or run the script without arguments, with both URLs set. Once both services are closed, re-run all jobs to deploy. |
-| A policy is gone | That service's old boards can show members who hid. | Run the script without arguments for the website. For the bot, add a migration that repeats 0512. Bot builds from 0512 on stay closed meanwhile, so do not go back to an older one. |
-
-To verify, `select tablename from pg_policies where policyname = 'leaderboards_closed'`
-gives `member_levels`, `member_season_xp` and `voice_seeding_daily` here and `rsvps` on
-the website, and `select gid from pg_prepared_xacts` on the website gives nothing.
-
-Never drop these policies by hand. A revert keeps the migration file and reopens
-nothing. After the rollout a later migration may remove them, here first: while 0512
-holds here, the script puts the website's policy back.
 
 ## Restart semantics: durable RESUME, not full state recovery
 

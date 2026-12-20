@@ -56,6 +56,12 @@ clear the table; the website reader, read-only migrator and PUBLIC cannot
 access it. These grants do not register a collector, install a heat view or
 change the web contract version.
 
+`member_leaderboard_opt_outs` is a `legacy_view` over the Discord rows of
+`leaderboard_hides` for bot releases before migration 0511. Runtime may select, insert
+and delete through it, and the view itself refuses every read but the older
+`/privacy` statements. It is in `public`, so the website reader has no access. A later
+migration may drop it once no such release can come back.
+
 Two other migrator-only tables, `member_erasure_audit` (operator
 accountability) and `invite_campaigns` (go.two.gg redirect store), have
 readers outside the service roles: `two-bot backup` reads
@@ -71,16 +77,6 @@ runtime stays unable to read the ledger. The plan transfers both
 tables to the migrator and grants the migrator ALL with no runtime or reader
 grant; the verifier requires migrator ownership/privileges and rejects any
 runtime/reader access, including TOAST-storage ownership drift.
-
-`member_levels`, `member_season_xp` and `voice_seeding_daily` carry the row
-security policy `leaderboards_closed` (migration 0512). It refuses the leaderboard
-and `/rank` statements of every bot version that does not know who hid on the
-website only, and until 0511 the website's read of `web_v1.voice_seeding_leaderboard`.
-The website's `rsvps` carries [its own](runbook.md#close-the-leaderboards-on-both-services).
-A login with SUPERUSER or BYPASSRLS ignores it, so never give the bot or the website
-one, and never drop the policy by hand: hidden members would show at once. A test as
-a superuser does not see it either. It does not bind `two_bot_migrator_ro`, whose
-reports must count every row.
 
 The three opt-out tables (`privacy_opt_outs`, `guild_analytics_settings`,
 `privacy_opt_out_audit`, plus the audit `id` sequence) are ordinary `table`

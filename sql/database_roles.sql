@@ -155,7 +155,7 @@ BEGIN
                 EXECUTE format('GRANT USAGE, SELECT ON SEQUENCE %s TO two_bot_runtime', target);
             ELSE
                 EXECUTE format('ALTER %s %s OWNER TO two_bot_migrator',
-                    CASE WHEN obj.kind = 'view' THEN 'VIEW' ELSE 'TABLE' END, target);
+                    CASE WHEN obj.kind IN ('view', 'legacy_view') THEN 'VIEW' ELSE 'TABLE' END, target);
                 EXECUTE format('REVOKE ALL ON TABLE %s FROM PUBLIC, two_bot_runtime, two_web_reader, two_bot_migrator_ro', target);
                 -- Ownership retains grant authority, not revoked ordinary rights.
                 EXECUTE format('GRANT ALL ON TABLE %s TO two_bot_migrator', target);
@@ -173,6 +173,9 @@ BEGIN
                 ELSIF obj.kind = 'ledger' THEN
                     -- Plan runs read pending versions from the SQLx ledger.
                     EXECUTE format('GRANT SELECT ON TABLE %s TO two_bot_migrator_ro', target);
+                ELSIF obj.kind = 'legacy_view' THEN
+                    -- Releases before 0511 keep /privacy on the Discord choice.
+                    EXECUTE format('GRANT SELECT, INSERT, DELETE ON TABLE %s TO two_bot_runtime', target);
                 ELSIF obj.kind = 'view' THEN
                     EXECUTE format('GRANT SELECT ON TABLE %s TO two_web_reader', target);
                 ELSIF obj.kind = 'migrator' THEN

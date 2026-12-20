@@ -363,6 +363,11 @@
   ],
   "allowlist": [
     {
+      "table": "member_leaderboard_opt_outs",
+      "column": "member_id",
+      "reason": "View of the Discord rows in leaderboard_hides, which erasure deletes. Only releases before migration 0511 use it."
+    },
+    {
       "table": "music_member_erasure_fences",
       "column": "member_key",
       "reason": "A guild-scoped member digest and cutoff prevent delayed writes and stale picks from restoring erased music data. The digest is identifiable given a member ID. A departed guild's purge waits for all pending member deletions to complete, then removes the fence. Permanent music decommission in an active guild requires retiring replay and restore paths before removing the fence."
