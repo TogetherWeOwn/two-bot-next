@@ -39,6 +39,7 @@ pub struct DispatchWorker<T> {
     rx: mpsc::Receiver<T>,
     barrier: Option<T>,
     progress: watch::Sender<Option<tokio::time::Instant>>,
+    last_published: std::cell::Cell<Option<tokio::time::Instant>>,
     cancelled: Arc<AtomicBool>,
     io_max: Duration,
 }
@@ -48,9 +49,23 @@ impl<T> DispatchWorker<T> {
         if self.cancelled.load(Ordering::Acquire) {
             return false;
         }
-        self.progress
-            .send_replace(Some(tokio::time::Instant::now() + self.io_max));
+        let now = tokio::time::Instant::now();
+        let min_refresh = (self.io_max / 4).min(Duration::from_secs(1));
+        let should_publish = match self.last_published.get() {
+            None => true,
+            Some(previous) => now.saturating_duration_since(previous) >= min_refresh,
+        };
+        if should_publish {
+            self.last_published.set(Some(now));
+            self.progress.send_replace(Some(now + self.io_max));
+        }
         true
+    }
+
+    fn clear_deadline(&self) {
+        if self.last_published.take().is_some() {
+            self.progress.send_replace(None);
+        }
     }
 
     pub fn next_if(&mut self, compatible: impl FnOnce(&T) -> bool) -> Option<T> {
@@ -95,6 +110,7 @@ where
         rx,
         barrier: None,
         progress,
+        last_published: std::cell::Cell::new(None),
         cancelled: Arc::clone(&cancelled),
         io_max,
     };
@@ -108,7 +124,9 @@ where
                 break;
             }
             handle(event, &mut dispatcher);
-            dispatcher.progress.send_replace(None);
+            if dispatcher.barrier.is_none() && dispatcher.rx.is_empty() {
+                dispatcher.clear_deadline();
+            }
         }
     });
     futures_util::pin_mut!(stream);
@@ -137,8 +155,46 @@ where
                 match tx.try_send(event) {
                     Ok(()) => {}
                     Err(mpsc::error::TrySendError::Full(event)) => {
-                        tail = Some(event);
-                        break Err("dispatch backlog full");
+                        let wait_budget = (io_max / 4).min(Duration::from_millis(50));
+                        let backpressure_deadline = tokio::time::Instant::now() + wait_budget;
+                        let mut pending = Some(event);
+                        let fail_reason = loop {
+                            let active_deadline = *deadline.borrow_and_update();
+                            let next_deadline = active_deadline
+                                .map_or(backpressure_deadline, |at| at.min(backpressure_deadline));
+                            tokio::select! {
+                                biased;
+                                result = &mut worker => {
+                                    on_stop().await;
+                                    return match result {
+                                        Ok(()) => Err("dispatch worker ended unexpectedly"),
+                                        Err(_) => Err("dispatch worker failed"),
+                                    };
+                                }
+                                permit = tx.reserve() => {
+                                    match permit {
+                                        Ok(permit) => {
+                                            if let Some(ev) = pending.take() {
+                                                permit.send(ev);
+                                            }
+                                            break None;
+                                        }
+                                        Err(_) => break Some("dispatch worker unavailable"),
+                                    }
+                                }
+                                _ = tokio::time::sleep_until(next_deadline) => {
+                                    if active_deadline.is_some_and(|at| at <= backpressure_deadline) {
+                                        break Some("dispatch I/O deadline exceeded");
+                                    }
+                                    break Some("dispatch backlog full");
+                                }
+                                _ = deadline.changed() => {}
+                            }
+                        };
+                        if let Some(reason) = fail_reason {
+                            tail = pending;
+                            break Err(reason);
+                        }
                     }
                     Err(mpsc::error::TrySendError::Closed(_)) => {
                         break Err("dispatch worker unavailable");

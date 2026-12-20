@@ -337,10 +337,11 @@ async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, 
 }
 
 #[derive(serde::Deserialize)]
-struct Header {
+struct Header<'a> {
     op: u8,
     s: Option<u64>,
-    t: Option<String>,
+    #[serde(borrow)]
+    t: Option<std::borrow::Cow<'a, str>>,
 }
 
 const TYPED_DISPATCHES: EventTypeFlags =
@@ -380,7 +381,7 @@ impl std::fmt::Display for SessionFlagError {
 
 impl std::error::Error for SessionFlagError {}
 
-impl Header {
+impl Header<'_> {
     /// Decode the op-9 `d` session flag, refusing frames that repeat an
     /// object key at any depth instead of silently last-winning into a
     /// resume-vs-`Clear` decision. Pre-existing failures keep their own
@@ -1392,9 +1393,11 @@ fn refresh_channel_classifier_from_poller<I: InviteSource>(
     let Some(live) = crate::settings_jobs::live() else {
         return;
     };
-    let deployment: HashMap<String, String> = std::env::vars().collect();
+    static DEPLOYMENT_ENV: std::sync::OnceLock<HashMap<String, String>> =
+        std::sync::OnceLock::new();
+    let deployment = DEPLOYMENT_ENV.get_or_init(|| std::env::vars().collect());
     let _ = pipeline.refresh_classifier_config(classifier_config_from_live(
-        &deployment,
+        deployment,
         &guild_id.get().to_string(),
         &live,
     ));
@@ -1562,7 +1565,12 @@ fn apply_dispatch<I: InviteSource>(
                 }
             }
         }
-        if dispatch_error.is_none() {
+        if dispatch_error.is_none()
+            && matches!(
+                dispatch.event,
+                Event::GuildDelete(_) | Event::GuildCreate(_)
+            )
+        {
             let retention_result = handle.block_on(checkpoint_io(
                 worker_state,
                 generation,
@@ -2084,6 +2092,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_liveness = Arc::clone(&receive_liveness);
     let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
+    let configured_guild: Option<u64> = store.guild_id().parse().ok();
     let mut seeding_tick = tokio::time::interval(std::time::Duration::from_secs(30));
     seeding_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut activity_tick = tokio::time::interval(std::time::Duration::from_secs(5));
@@ -2203,8 +2212,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             Err(_) => return Err(sqlx::Error::InvalidArgument("gateway receive failed".into())),
                         };
-                        observer.observe(&message, &shard);
                         let Message::Text(text) = message else {
+                            observer.observe_close();
                             restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
@@ -2218,7 +2227,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             continue;
                         };
                         let observed_at = two_bot_core::now_iso();
-                        let header: Header = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
+                        let header: Header<'_> = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway header".into()))?;
+                        observer.observe_header(header.op, header.t.as_deref(), &shard);
                         if matches!(header.op, 7 | 9) {
                             restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
@@ -2402,7 +2412,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 },
                                 _ => return true,
                             };
-                            if guild.get().to_string() == refresh_store.guild_id() {
+                            if configured_guild
+                                .map_or_else(|| guild.get().to_string() == refresh_store.guild_id(), |id| id == guild.get())
+                            {
                                 if member {
                                     crate::roster_watch::RosterWatch::global().mark_dirty();
                                 }

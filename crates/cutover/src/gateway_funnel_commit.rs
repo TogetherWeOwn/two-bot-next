@@ -200,7 +200,8 @@ impl GatewaySessionStore {
             write.append(&mut events, &mut raw_touches);
         }
         let touches = coalesce_touches(raw_touches);
-        let payload = WireFunnelPayload { events, touches };
+        let payload_json = serde_json::to_string(&WireFunnelPayload { events, touches })
+            .map_err(|e| sqlx::Error::Encode(Box::new(e)))?;
 
         // Keep COMMIT as a separate client decision. A writer killed while
         // the checkpoint is still blocked must leave the transaction open
@@ -208,7 +209,7 @@ impl GatewaySessionStore {
         let mut tx = self.pool.begin().await?;
         let reply = sqlx::query_scalar::<_, sqlx::types::Json<CheckpointReply>>(
             "WITH gateway_funnel_input AS MATERIALIZED (
-                SELECT set_config('two_bot.gateway_funnel_request', $7::jsonb::text, true),
+                SELECT set_config('two_bot.gateway_funnel_request', $7, true),
                        set_config('two_bot.gateway_funnel_lock_mode', 'inline', true)
              )
              INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
@@ -231,7 +232,7 @@ impl GatewaySessionStore {
         .bind(sequence)
         .bind(self.resume_policy.normalize(&cursor.resume_url))
         .bind(cursor.updated_at_ms)
-        .bind(sqlx::types::Json(payload))
+        .bind(payload_json)
         .fetch_optional(&mut *tx)
         .await?;
         let Some(sqlx::types::Json(reply)) = reply else {
