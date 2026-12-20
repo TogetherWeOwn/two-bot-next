@@ -2693,9 +2693,10 @@ the website's runbook.
 
 A restore clears `web_hides_synced_at`, so the Discord boards withhold until the
 website sends its list. Discord, support and analytics choices return only as
-they were when the backup was made. Before the bot or the website uses the
-restored database, copy the current `leaderboard_hides` and analytics opt-out
-rows from the old one. If the old database cannot be read, turn on the website's
+they were when the backup was made. Stop the bot first, so nobody saves a choice
+that the copy misses. Then copy the current `leaderboard_hides` and
+`privacy_opt_outs` rows from the old database and compare both sides before the
+bot or the website uses the restored one. If the old database cannot be read, turn on the website's
 leaderboard fence, keep its Jobs Worker stopped and ask the Privacy owner.
 
 On staging, hides the website mirrored before migration 0511 count as Discord

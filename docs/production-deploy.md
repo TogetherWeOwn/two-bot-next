@@ -141,7 +141,9 @@ or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
 still reads the dropped column. Migration 0511 is a deliberate exception: it
 [blocks older builds](runbook.md#roll-back-past-migration-0511) from the
-leaderboards because they would show hidden members.
+leaderboards because they would show hidden members. Their leaderboard privacy
+commands, member erasure, server purges and backups refuse too. This also holds
+for the live build between the migration and the end of the deploy.
 
 Role grants for new tables (`sql/database_role_matrix.sql`) are not part of
 this pipeline — an operator still applies them by hand. A deploy whose new
