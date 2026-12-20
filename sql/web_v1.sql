@@ -485,5 +485,21 @@ SELECT p.member_id
 FROM web_v1.contract_meta cm
 JOIN privacy_opt_outs p ON p.guild_id = cm.guild_id;
 
+-- Whether hides are known. The website withholds its boards until staff have
+-- confirmed that earlier support hides are recorded. It compares the digest with
+-- its own saved choices and, on a match, vouches for that list to the bot.
+CREATE OR REPLACE VIEW web_v1.leaderboard_visibility
+WITH (security_barrier = true) AS
+SELECT cm.guild_id,
+       meta.support_hides_confirmed_at IS NOT NULL AS support_hides_confirmed,
+       to_char(meta.web_hides_synced_at AT TIME ZONE 'UTC',
+               'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS web_list,
+       (SELECT encode(sha256(convert_to(COALESCE(
+                   string_agg(h.member_id, ',' ORDER BY h.member_id COLLATE "C"), ''), 'UTF8')), 'hex')
+          FROM leaderboard_hides h
+         WHERE h.guild_id = cm.guild_id AND h.source = 'web') AS web_hides_digest
+FROM web_v1.contract_meta cm
+JOIN web_contract_meta meta ON meta.singleton;
+
 UPDATE web_contract_meta SET contract_version = '1.4'
  WHERE singleton AND contract_version = '1.3';

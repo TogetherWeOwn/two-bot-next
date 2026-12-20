@@ -560,3 +560,37 @@ pub async fn replace_web_hides(
     tx.commit().await?;
     Ok(true)
 }
+
+/// Support hides recorded for the guild, and whether staff confirmed that they
+/// cover every earlier request. The count alone never means coverage.
+pub async fn support_coverage(pool: &PgPool, guild: u64) -> Result<(i64, bool), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT (SELECT count(*) FROM leaderboard_hides WHERE guild_id = $1 AND source = 'support'),
+                EXISTS (SELECT FROM web_contract_meta
+                        WHERE singleton AND COALESCE(guild_id, $1) = $1
+                          AND support_hides_confirmed_at IS NOT NULL)",
+    )
+    .bind(guild.to_string())
+    .fetch_one(pool)
+    .await
+}
+
+/// Confirm or withdraw that coverage. Both services withhold their boards until
+/// it is confirmed. No hide changes either way. Returns false for another
+/// guild's database.
+pub async fn set_support_coverage(
+    pool: &PgPool,
+    guild: u64,
+    confirmed: bool,
+) -> Result<bool, sqlx::Error> {
+    let result = sqlx::query(
+        "UPDATE web_contract_meta
+         SET support_hides_confirmed_at = CASE WHEN $2 THEN now() END
+         WHERE singleton AND COALESCE(guild_id, $1) = $1",
+    )
+    .bind(guild.to_string())
+    .bind(confirmed)
+    .execute(pool)
+    .await?;
+    Ok(result.rows_affected() == 1)
+}

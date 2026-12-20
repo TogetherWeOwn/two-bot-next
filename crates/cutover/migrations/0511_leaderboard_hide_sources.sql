@@ -16,6 +16,11 @@ ALTER TABLE leaderboard_hides DROP CONSTRAINT member_leaderboard_opt_outs_pkey;
 ALTER TABLE leaderboard_hides
     ADD CONSTRAINT leaderboard_hides_pkey PRIMARY KEY (guild_id, member_id, source);
 
--- When the website last sent its full set of hides. NULL or old means unknown,
--- and the Discord boards withhold results.
-ALTER TABLE web_contract_meta ADD COLUMN web_hides_synced_at TIMESTAMPTZ;
+-- web_hides_synced_at: the read time of the website's last full list of hides.
+-- The Discord boards show results only while the website confirms that exact list.
+-- support_hides_confirmed_at: when staff confirmed that hides members asked for
+-- before this release are recorded. Both services withhold results while NULL.
+-- An empty table cannot say whether anyone asked, so nothing sets it by itself.
+ALTER TABLE web_contract_meta
+    ADD COLUMN web_hides_synced_at TIMESTAMPTZ,
+    ADD COLUMN support_hides_confirmed_at TIMESTAMPTZ;

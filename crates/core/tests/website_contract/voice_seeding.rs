@@ -65,6 +65,18 @@ async fn both_member_projections_filter_bots_exclusions_and_opt_outs() {
     assert_visible_members(pool, &["101"]).await;
     let members: Vec<String> = sqlx::query_scalar(hidden).fetch_all(pool).await.unwrap();
     assert_eq!(members, ["103", "104"]);
+    let known = "SELECT support_hides_confirmed, web_list,
+                        web_hides_digest = encode(sha256('101'), 'hex')
+                 FROM web_v1.leaderboard_visibility WHERE guild_id = '1'";
+    let state: (bool, Option<String>, bool) = sqlx::query_as(known).fetch_one(pool).await.unwrap();
+    assert_eq!(state, (false, None, true));
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
+        .execute(pool)
+        .await
+        .unwrap();
+    let state: (bool, Option<String>, bool) = sqlx::query_as(known).fetch_one(pool).await.unwrap();
+    let list = "2026-12-20T00:00:00.000000Z".to_owned();
+    assert_eq!(state, (true, Some(list), true));
     fixture.close().await.unwrap();
 }
 

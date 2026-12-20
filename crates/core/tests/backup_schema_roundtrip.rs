@@ -1433,7 +1433,8 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
     };
     sqlx::raw_sql(
         "UPDATE web_contract_meta
-         SET guild_id = '100000000000000001', web_hides_synced_at = now();
+         SET guild_id = '100000000000000001', web_hides_synced_at = now(),
+             support_hides_confirmed_at = now();
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
          VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');
          INSERT INTO leaderboard_hides (guild_id, member_id) VALUES ('100000000000000001', '7');",
@@ -1528,11 +1529,14 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         .await
         .unwrap();
         assert_eq!(populated, 1);
-        sqlx::query("UPDATE web_contract_meta SET contract_version = $1, guild_id = 'destination'")
-            .bind(installed)
-            .execute(pool)
-            .await
-            .unwrap();
+        sqlx::query(
+            "UPDATE web_contract_meta SET contract_version = $1, guild_id = 'destination',
+                 web_hides_synced_at = now(), support_hides_confirmed_at = now()",
+        )
+        .bind(installed)
+        .execute(pool)
+        .await
+        .unwrap();
         sqlx::query("UPDATE guild_counters SET human_member_count = 99")
             .execute(pool)
             .await
@@ -1556,12 +1560,17 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         );
         let stored_guild: String = sqlx::query_scalar(raw_guild).fetch_one(pool).await.unwrap();
         assert_eq!(stored_guild, "100000000000000001");
-        let synced: bool =
-            sqlx::query_scalar("SELECT web_hides_synced_at IS NOT NULL FROM web_contract_meta")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-        assert!(!synced, "boards withhold until the website sends its list");
+        let known: bool = sqlx::query_scalar(
+            "SELECT web_hides_synced_at IS NOT NULL OR support_hides_confirmed_at IS NOT NULL
+             FROM web_contract_meta",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(
+            !known,
+            "boards withhold until the website sends its list and staff confirm again"
+        );
         let hides: Vec<(String, String)> =
             sqlx::query_as("SELECT member_id, source FROM leaderboard_hides")
                 .fetch_all(pool)

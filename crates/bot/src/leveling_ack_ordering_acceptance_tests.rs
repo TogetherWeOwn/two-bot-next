@@ -209,7 +209,7 @@ async fn leaderboard_success_completes_via_edit_with_current_season_values() {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("migrated test database; no credential fallback");
-    sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now()")
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
         .execute(db.pool())
         .await
         .expect("known website hides");

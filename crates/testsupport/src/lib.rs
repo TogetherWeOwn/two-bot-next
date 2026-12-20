@@ -18,6 +18,41 @@ pub fn rustls_provider() -> rustls::crypto::CryptoProvider {
     rustls::crypto::aws_lc_rs::default_provider()
 }
 
+/// Read time of the website's list that [`KNOWN_HIDES`] stores.
+pub const KNOWN_LIST: &str = "2026-12-20T00:00:00.000Z";
+
+/// Every source of leaderboard hides is known, so boards can be read once the
+/// website confirms [`KNOWN_LIST`].
+pub const KNOWN_HIDES: &str = "UPDATE web_contract_meta
+    SET web_hides_synced_at = '2026-12-20T00:00:00Z', support_hides_confirmed_at = now()";
+
+/// The website's answer to the bot's question about hides: status and body.
+/// Returns its origin. The thread serves until the test process ends.
+pub fn website_answering(status: u16, body: String) -> String {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind website double");
+    let origin = format!("http://{}", listener.local_addr().expect("bound address"));
+    std::thread::spawn(move || {
+        for mut socket in listener.incoming().flatten() {
+            let _ = socket.read(&mut [0; 2048]);
+            let _ = write!(
+                socket,
+                "HTTP/1.1 {status} Test\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    origin
+}
+
+/// One website per test process, confirming [`KNOWN_LIST`].
+pub fn confirming_website() -> &'static str {
+    static ORIGIN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ORIGIN.get_or_init(|| {
+        website_answering(200, serde_json::json!({ "list": KNOWN_LIST }).to_string())
+    })
+}
+
 /// Validate before any connection is opened. Errors never echo the URL.
 ///
 /// Only the passwordless test principal on the named disposable service is

@@ -59,7 +59,7 @@ pub enum LevelingStoreError {
     InvalidTimestamp(String),
     #[error("invalid reward configuration: {0}")]
     InvalidRewards(#[from] RewardConfigError),
-    /// The website's hides are missing or too old to rank members safely.
+    /// Nobody can say who is hidden right now, so no one is ranked.
     #[error("leaderboard visibility is unknown")]
     VisibilityUnknown,
     #[error("database error: {0}")]
@@ -997,15 +997,23 @@ macro_rules! shown_on_boards {
     };
 }
 
-/// Refuse a board read unless the website's hides arrived in the last 30
-/// minutes. The website sends them every 10, so one missed run is tolerated.
-async fn require_known_visibility(pool: &PgPool, guild_id: &str) -> Result<(), LevelingStoreError> {
+/// Refuse a board read unless every source of hides is known. `confirmed_list`
+/// is the list the website just said matches its members' choices, and it must
+/// be the list stored here. Staff must also have confirmed that earlier support
+/// hides are recorded: an empty table does not say so.
+async fn require_known_visibility(
+    pool: &PgPool,
+    guild_id: &str,
+    confirmed_list: Option<&str>,
+) -> Result<(), LevelingStoreError> {
     let known: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT FROM web_contract_meta
                         WHERE singleton AND COALESCE(guild_id, $1) = $1
-                          AND web_hides_synced_at >= now() - interval '30 minutes')",
+                          AND web_hides_synced_at = $2::text::timestamptz
+                          AND support_hides_confirmed_at IS NOT NULL)",
     )
     .bind(guild_id)
+    .bind(confirmed_list)
     .fetch_one(pool)
     .await?;
     if known {
@@ -1027,8 +1035,9 @@ pub async fn visible_rank(
     viewer_id: &str,
     member_id: &str,
     at_ms: i64,
+    confirmed_list: Option<&str>,
 ) -> Result<Option<(u64, Option<u64>, u64, VoiceSeedingRank)>, LevelingStoreError> {
-    require_known_visibility(pool, guild_id).await?;
+    require_known_visibility(pool, guild_id, confirmed_list).await?;
     let row: Option<(i64, Option<i64>, i64, i32, i32, bool)> = sqlx::query_as(concat!(
         "WITH visibility AS (
              SELECT NOT EXISTS (SELECT FROM privacy_opt_outs WHERE guild_id = $1 AND member_id = $2)
@@ -1124,8 +1133,9 @@ pub async fn seasonal_leaderboard(
     guild_id: &str,
     season_id: &str,
     limit: u64,
+    confirmed_list: Option<&str>,
 ) -> Result<Vec<LeaderboardEntry>, LevelingStoreError> {
-    require_known_visibility(pool, guild_id).await?;
+    require_known_visibility(pool, guild_id, confirmed_list).await?;
     let rows: Vec<(String, i64)> = sqlx::query_as(concat!(
         "SELECT xp.member_id, xp.seasonal_xp FROM member_season_xp xp
          WHERE xp.guild_id = $1 AND xp.season_id = $2 AND ",
@@ -1158,8 +1168,9 @@ pub async fn seasonal_sparks(
     guild_id: &str,
     season: &str,
     limit: u64,
+    confirmed_list: Option<&str>,
 ) -> Result<Vec<(String, i64)>, LevelingStoreError> {
-    require_known_visibility(pool, guild_id).await?;
+    require_known_visibility(pool, guild_id, confirmed_list).await?;
     Ok(sqlx::query_as(concat!(
         "SELECT d.member_id, SUM(d.sparks_started) AS sparks FROM voice_seeding_daily d
          WHERE d.guild_id = $1 AND d.season_id = $2 AND d.sparks_started > 0 AND ",

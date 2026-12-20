@@ -186,6 +186,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('web_v1', 'voice_seeding_guild_summary', 'view'),
     ('web_v1', 'guild_game_activity', 'view'),
     ('web_v1', 'leaderboard_hidden_members', 'view'),
+    ('web_v1', 'leaderboard_visibility', 'view'),
     ('web_v1', '_ts(text)', 'function'),
     ('web_v1', '_iso(timestamp with time zone)', 'function'),
     ('web_v1', '_json(text)', 'function')

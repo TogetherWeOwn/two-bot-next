@@ -49,7 +49,9 @@ async fn leaderboard_opt_out_replays_first_result_after_opt_in() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(replay["result"], first["result"]);
-    assert!(!preference(&db).await);
+    // A clear can arrive late, after the member hid again, so a hide stays
+    // until the website's next full list leaves the member out.
+    assert!(preference(&db).await);
     db.close().await.unwrap();
 }
 

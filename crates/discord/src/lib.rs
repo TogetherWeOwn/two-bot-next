@@ -78,6 +78,7 @@ pub mod test_wire;
 pub mod voice_rooms;
 #[cfg(feature = "db")]
 pub mod warning_history;
+pub mod website_hides;
 
 #[cfg(feature = "db")]
 pub use leveling_runtime::{

@@ -29,7 +29,12 @@ leaderboard-opt-out`, server staff acting on a support request, and `/privacy
 opt-out`. Contract v1.4 adds `leaderboard_hidden_members`, the IDs hidden by the
 last three, for the site to leave out of its rankings. The site sends its own
 hides with [`leaderboard_hides.sync`](internal-actions-receiver.md#leaderboard-hides-sync).
-A service that cannot read the other's hides withholds its boards.
+`leaderboard_visibility` says whether staff confirmed that earlier support hides are
+recorded, and digests the site's hides as the bot holds them. The site compares that
+digest with its own live choices at `GET /leaderboards/discord-sync`, which the bot
+reads before every board. It answers `{"list": "…"}` with the stored list's time on a
+match and `{"list": null}` otherwise. The route takes no input and names no member.
+A service withholds its boards unless every source is known.
 
 Game activity v1.3 serves fixed names and slugs in `web_v1.guild_game_activity`
 for the site guild. Each metric needs three eligible players. Session counts sum

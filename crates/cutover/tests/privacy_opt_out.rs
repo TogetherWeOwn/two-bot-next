@@ -45,7 +45,7 @@
 
 use two_bot_core::database_tls::TlsPolicy;
 use two_bot_core::voice_seeding_store::{
-    leaderboard_opted_out, set_leaderboard_opt_out, HideSource,
+    leaderboard_opted_out, set_leaderboard_opt_out, support_coverage, HideSource,
 };
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_testsupport::TestDatabase;
@@ -391,7 +391,6 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
             .env("TWO_DATABASE_URL", &url)
             .env("TWO_DATABASE_TLS", "local-only")
             .env("GUILD_ID", GUILD_A)
-            .args(["--member", MEMBER_A])
             .args(args)
             .output()
             .expect("run support hide")
@@ -410,19 +409,35 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
         .expect("the member's own choice");
 
     for refused in [
-        &["--guild", GUILD_B, "--hide", "--apply"][..],
-        &["--guild", GUILD_A, "--hide", "--clear", "--apply"],
-        &["--guild", GUILD_A, "--apply"],
+        &[
+            "--guild", GUILD_B, "--member", MEMBER_A, "--hide", "--apply",
+        ][..],
+        &[
+            "--guild", GUILD_A, "--member", MEMBER_A, "--hide", "--clear", "--apply",
+        ],
+        &["--guild", GUILD_A, "--member", MEMBER_A, "--apply"],
+        &["--guild", GUILD_A, "--hide", "--apply"],
+        &[
+            "--guild",
+            GUILD_A,
+            "--member",
+            MEMBER_A,
+            "--confirm-coverage",
+            "--apply",
+        ],
+        &["--guild", GUILD_B, "--confirm-coverage", "--apply"],
         &[
             "--guild",
             two_bot_cutover::LIVE_GUILD_ID,
+            "--member",
+            MEMBER_A,
             "--hide",
             "--apply",
         ],
     ] {
         assert_eq!(cli(refused).status.code(), Some(2), "{refused:?}");
     }
-    let dry = cli(&["--guild", GUILD_A, "--hide"]);
+    let dry = cli(&["--guild", GUILD_A, "--member", MEMBER_A, "--hide"]);
     assert!(dry.status.success());
     let dry = String::from_utf8_lossy(&dry.stdout).into_owned();
     for line in [
@@ -435,15 +450,47 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
     assert_eq!(sources().await, ["discord"]);
 
     for _ in 0..2 {
-        assert!(cli(&["--guild", GUILD_A, "--hide", "--apply"])
-            .status
-            .success());
+        assert!(
+            cli(&["--guild", GUILD_A, "--member", MEMBER_A, "--hide", "--apply"])
+                .status
+                .success()
+        );
         assert_eq!(sources().await, ["discord", "support"]);
     }
-    assert!(cli(&["--guild", GUILD_A, "--clear", "--apply"])
-        .status
-        .success());
+    assert!(
+        cli(&["--guild", GUILD_A, "--member", MEMBER_A, "--clear", "--apply"])
+            .status
+            .success()
+    );
     assert_eq!(sources().await, ["discord"]);
+
+    let confirmed = async || -> bool {
+        support_coverage(db.pool(), GUILD_A.parse().expect("guild"))
+            .await
+            .expect("coverage")
+            .1
+    };
+    for (args, after, line) in [
+        (&["--confirm-coverage"][..], false, "not proof"),
+        (
+            &["--confirm-coverage", "--apply"],
+            true,
+            "coverage: confirmed",
+        ),
+        (&["--withdraw-coverage"], true, "coverage: confirmed"),
+        (
+            &["--withdraw-coverage", "--apply"],
+            false,
+            "coverage: not confirmed",
+        ),
+    ] {
+        let output = cli(&[&["--guild", GUILD_A], args].concat());
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success() && text.contains(line), "{text}");
+        assert!(text.contains("support hides on record: 0"), "{text}");
+        assert_eq!(confirmed().await, after, "{args:?}");
+        assert_eq!(sources().await, ["discord"], "no hide changes");
+    }
     db.close().await;
     fixture.close().await.expect("drop disposable database");
 }

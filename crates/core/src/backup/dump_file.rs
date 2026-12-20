@@ -334,6 +334,8 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // A restored time would vouch for hides older than the website's, so the
     // boards withhold until the website sends its list to this database.
     ("web_contract_meta", "web_hides_synced_at"),
+    // A support hide recorded after the backup is gone, so staff confirm again.
+    ("web_contract_meta", "support_hides_confirmed_at"),
 ];
 
 /// True when `table.column` is allocated by the destination, see

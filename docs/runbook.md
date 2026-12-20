@@ -2643,17 +2643,52 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
 ## Leaderboard hides
 
 `/leaderboard` and `/rank` answer "unavailable" with the log reason
-`visibility_unknown` when the website's hides never arrived or are 30 minutes old.
-The website's 10-minute job sends them and pages `scheduled.failing` for
-`leaderboard:hides` when the bot refuses. Fix that delivery. Never set
-`web_hides_synced_at` to a time by hand: it would show members who chose to be hidden.
+`visibility_unknown` while either of these holds:
+
+- The website does not confirm that the hides stored here are the ones its
+  members have saved. The bot asks `/leaderboards/discord-sync` before every
+  read, so a hide counts from the moment it is saved. Any change on the website
+  withholds the boards until its 10-minute job delivers the new list. That job
+  pages `scheduled.failing` for `leaderboard:hides` when the bot refuses. Fix
+  that delivery, or the website if it is down.
+- Staff have not [confirmed support coverage](#confirm-support-coverage).
+
+Never edit `leaderboard_hides` or `web_contract_meta` by hand to bring the
+boards back: it would show members who chose to be hidden.
 
 First rollout, in order:
 
 1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark) is installed on both ends. Without it the boards stay unavailable.
 2. Merge the bot. Migration 0511 applies, the live build stops answering the leaderboard commands, and the new build withholds them until step 4.
-3. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members`.
-4. Merge the website. Its boards read the view, and the boards here return after its next 10-minute job.
+3. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
+4. Merge the website. Its boards read the views and stay unavailable too.
+5. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
+
+### Confirm support coverage
+
+Hides that members asked staff for before this release were never recorded. Until
+server staff say that every one is on record, both services withhold every
+leaderboard, rank and count. An empty or short table is not proof.
+
+1. Staff who are allowed to read the earlier requests check all of them and
+   [record each hide](#hide-a-member-from-leaderboards). The Privacy owner agrees
+   that the check is complete.
+2. Dry run. It prints how many support hides are on record and whether coverage
+   is confirmed, and writes nothing:
+
+   ```sh
+   cargo run -p two-bot-cutover --bin leaderboard-support-hide --locked -- \
+     --guild "$GUILD_ID" --confirm-coverage
+   ```
+
+3. Compare the count with the staff's own list, then run it again with `--apply`
+   (the live guild also needs `--allow-live-guild`).
+4. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
+   member from the list on both services: nobody else may see them.
+
+To withhold everything again, run the same command with `--withdraw-coverage`,
+first without and then with `--apply`. Do it as soon as a missed request turns
+up. It changes no hide, and clearing or adding a hide never changes coverage.
 
 ### Roll back past migration 0511
 
@@ -2678,21 +2713,18 @@ the commands back. That shows hidden members at once, and the older
 
 To recover, fix forward:
 
-1. Before the fixed build deploys, run
-   `UPDATE web_contract_meta SET web_hides_synced_at = NULL`. The boards then
-   withhold until the website sends its list, so a hide saved during the
-   rollback cannot be missed.
-2. Merge the fix. The hides need no repair and nothing is entered again.
-3. Check that `web_hides_synced_at` has a new time within 10 minutes and that
-   `/leaderboard` answers.
+1. Merge the fix. The hides need no repair and nothing is entered again. A hide
+   saved on the website meanwhile withholds the boards until its next list.
+2. Check that `/leaderboard` answers within 10 minutes.
 
 Rolling the website back needs its own step first. See "Leaderboard fence" in
 the website's runbook.
 
 ### Restore a backup
 
-A restore clears `web_hides_synced_at`, so the Discord boards withhold until the
-website sends its list. Discord, support and analytics choices return only as
+A restore clears the website's list time and the support coverage, so both
+services withhold until the website sends its list and staff
+[confirm coverage](#confirm-support-coverage) again. Discord, support and analytics choices return only as
 they were when the backup was made. Stop the bot first, so nobody saves a choice
 that the copy misses. Then copy the current `leaderboard_hides` and
 `privacy_opt_outs` rows from the old database and compare both sides before the

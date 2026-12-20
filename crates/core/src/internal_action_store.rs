@@ -571,14 +571,17 @@ impl InternalActionStore {
         let mut tx = self.pool.begin().await?;
         let replayed = match Self::claim_in_tx(&mut tx, identity, &subject).await? {
             InternalClaim::Claimed(claim) => {
-                let changed = crate::voice_seeding_store::set_leaderboard_opt_out(
-                    &mut *tx,
-                    request.guild_id,
-                    request.discord_id,
-                    crate::voice_seeding_store::HideSource::Web,
-                    request.opted_out,
-                )
-                .await?;
+                // Only the website's next full list removes a hide. A late
+                // clear from before the member hid again must not show them.
+                let changed = request.opted_out
+                    && crate::voice_seeding_store::set_leaderboard_opt_out(
+                        &mut *tx,
+                        request.guild_id,
+                        request.discord_id,
+                        crate::voice_seeding_store::HideSource::Web,
+                        true,
+                    )
+                    .await?;
                 let terminal = TerminalResponse::Success {
                     resource_id: None,
                     affected: u32::from(changed),

@@ -17,9 +17,10 @@ use two_bot_core::{
     leveling_store as store, HandlerId, MemStore, OnboardingGates, OnboardingMode,
 };
 use two_bot_discord::{
-    pipeline::MessageEligibility, ActionExecutor, LevelingRuntime, OrderedLevelingPipeline,
+    pipeline::MessageEligibility, website_hides::WebsiteHides, ActionExecutor, LevelingRuntime,
+    OrderedLevelingPipeline,
 };
-use two_bot_testsupport::TestDatabase;
+use two_bot_testsupport::{website_answering, TestDatabase};
 
 const GUILD: u64 = 1545644954272137297;
 const MEMBER: u64 = 100000000000000001;
@@ -53,6 +54,7 @@ fn runtime(pool: PgPool, mock: &MockRest, mode: OnboardingMode) -> LevelingRunti
             dry_run: false,
         },
     )
+    .with_website(WebsiteHides::new(two_bot_testsupport::confirming_website()))
 }
 fn message(seconds: i64) -> Event {
     Event::MessageCreate(Box::new(serde_json::from_value(json!({
@@ -86,7 +88,7 @@ impl TestDb {
             .await
             .expect("create migrated test database; no credential fallback");
         let pool = fixture.pool().clone();
-        sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now()")
+        sqlx::query(two_bot_testsupport::KNOWN_HIDES)
             .execute(&pool)
             .await
             .expect("known website hides");
@@ -230,6 +232,65 @@ async fn routed_rank_optional_member_and_fixed_public_top_ten_match_legacy() {
     assert!(edits
         .iter()
         .all(|r| r.path == "/api/v10/webhooks/8/mock-callback/messages/@original"));
+    mock.shutdown().await;
+    db.close().await;
+}
+
+#[tokio::test]
+#[ignore = "requires approved agent-testdb or credential-free CI service"]
+async fn boards_answer_unavailable_unless_the_website_confirms_the_stored_hides() {
+    let db = TestDb::new().await;
+    sqlx::query("INSERT INTO member_season_xp (guild_id,season_id,member_id,seasonal_xp,updated_at) VALUES ($1,$2,$3,100,NOW())")
+        .bind(GUILD.to_string())
+        .bind(season_id_for_ms(now_ms()))
+        .bind(MEMBER.to_string())
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "99"}))).await;
+    let list = |list: Value| json!({ "list": list }).to_string();
+    let stored = json!(two_bot_testsupport::KNOWN_LIST);
+    let origins = [
+        // The choices saved there are not the ones stored here.
+        website_answering(200, list(Value::Null)),
+        website_answering(200, list(json!("2026-12-19T00:00:00.000Z"))),
+        website_answering(503, list(stored.clone())),
+        website_answering(200, "<html>".into()),
+        "http://127.0.0.1:9".into(),
+        website_answering(200, list(stored)),
+    ];
+    for origin in &origins {
+        let runtime = runtime(db.pool.clone(), &mock, OnboardingMode::Legacy)
+            .with_website(WebsiteHides::new(origin));
+        for (name, handler) in [
+            ("rank", HandlerId::Rank),
+            ("leaderboard", HandlerId::Leaderboard),
+        ] {
+            let answer = runtime
+                .handle_interaction(&interaction(name, false), handler)
+                .await;
+            assert_eq!(answer.is_ok(), Some(origin) == origins.last(), "{name}");
+        }
+    }
+    let replies: Vec<String> = mock
+        .requests()
+        .iter()
+        .filter(|r| r.method == "PATCH")
+        .map(|r| serde_json::from_slice::<Value>(&r.body).unwrap()["content"].to_string())
+        .collect();
+    let (shown, withheld) = replies
+        .split_last_chunk::<2>()
+        .map(|(a, b)| (b, a))
+        .unwrap();
+    assert_eq!(withheld.len(), 10);
+    for pair in withheld.chunks(2) {
+        assert_eq!(pair[0], "\"Rank is unavailable right now; try again.\"");
+        assert_eq!(
+            pair[1],
+            "\"Leaderboard is unavailable right now; try again.\""
+        );
+    }
+    assert!(shown[1].contains(&MEMBER.to_string()), "{shown:?}");
     mock.shutdown().await;
     db.close().await;
 }
@@ -910,11 +971,17 @@ async fn spark_board_and_rank_apply_visibility_before_rendering() {
     assert_eq!(edits[4..6], edits[..2]);
     let at = two_bot_core::parse_iso_millis("2026-12-01T00:00:00.000Z").unwrap();
     let member = MEMBER.to_string();
-    let (_, _, _, progress) =
-        store::visible_rank(&db.pool, &GUILD.to_string(), &member, &member, at)
-            .await
-            .unwrap()
-            .unwrap();
+    let (_, _, _, progress) = store::visible_rank(
+        &db.pool,
+        &GUILD.to_string(),
+        &member,
+        &member,
+        at,
+        Some(two_bot_testsupport::KNOWN_LIST),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     assert_eq!(progress.streak_days, 0);
     db.close().await;
 }

@@ -188,8 +188,8 @@ asking server staff to hide you does the same. Each choice is kept apart in `lea
 `/privacy leaderboard-opt-in` clears only the Discord one, and you stay hidden while any other holds.
 XP, levels, roles and rewards are unchanged.
 `/privacy opt-out` stops per-guild analytics and new solo and Spark tracking, and hides you the same way.
-The private `/privacy status` reply shows your saved Discord leaderboard setting for this server and whether
-analytics opt-out also hides you.
+The private `/privacy status` reply shows your analytics setting and your Discord leaderboard choice for this
+server. It does not say whether you appear, because the website and staff can also hide you.
 Use `/quiet` to control lobby cards.
 
 `/privacy delete` erases guild-scoped totals, badges, beacons, preferences and Spark detail for either role,

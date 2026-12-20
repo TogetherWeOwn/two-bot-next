@@ -646,8 +646,8 @@
       "justification": "Add bounded per-guild music playback history with member erasure coverage."
     },
     "crates/cutover/migrations/0511_leaderboard_hide_sources.sql": {
-      "sha256": "b96a1b3cb5d64280d1b3a897e3b587efbc360a03979bf6449fe9b88c76d6d356",
-      "justification": "Track each leaderboard hide by source under a new table name, so clearing one keeps the others and an older release cannot read or clear any. Record when the website hides were last synced so an unknown state is withheld."
+      "sha256": "2d910391724ac1477bf847da303fdfba54c46d35cbd9397d0839bc8c59677a27",
+      "justification": "Track each leaderboard hide by source under a new table name, so clearing one keeps the others and an older release cannot read or clear any. Record which website list is stored and whether staff confirmed earlier support hides, so an unknown state is withheld."
     }
   }
 }

@@ -18,12 +18,14 @@ use two_bot_core::leveling::{
 };
 use two_bot_core::leveling_store as store;
 use two_bot_core::voice_seeding_store::{
-    leaderboard_opted_out, replace_web_hides, set_leaderboard_opt_out, HideSource,
+    leaderboard_opted_out, replace_web_hides, set_leaderboard_opt_out, set_support_coverage,
+    support_coverage, HideSource,
 };
 use two_bot_testsupport::TestDatabase;
 
 const MIGRATION: &str = include_str!("../../cutover/migrations/0002_leveling.sql");
 const GUILD: &str = "1545644954272137297";
+const CONFIRMED: Option<&str> = Some(two_bot_testsupport::KNOWN_LIST);
 const A: &str = "100000000000000001";
 const B: &str = "100000000000000002";
 
@@ -43,7 +45,7 @@ async fn database() -> TestDatabase {
             .await
             .expect("migration re-runs cleanly");
     }
-    sqlx::query("UPDATE web_contract_meta SET web_hides_synced_at = now()")
+    sqlx::query(two_bot_testsupport::KNOWN_HIDES)
         .execute(fixture.pool())
         .await
         .expect("known website hides");
@@ -148,7 +150,7 @@ async fn profile_without_xp_row_is_unranked_on_empty_and_populated_boards(
         assert_eq!(profile.rank, None);
         assert_eq!(profile.member_count, member_count);
         assert_eq!(
-            store::visible_rank(&pool, GUILD, A, A, now).await?,
+            store::visible_rank(&pool, GUILD, A, A, now, CONFIRMED).await?,
             Some((0, None, member_count, VoiceSeedingRank::default()))
         );
         assert_eq!(
@@ -262,12 +264,12 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
 
     for (member, count) in [(A, 2), (B, 1)] {
         assert_eq!(
-            store::visible_rank(pool, GUILD, member, member, now).await?,
+            store::visible_rank(pool, GUILD, member, member, now, CONFIRMED).await?,
             Some((0, Some(1), count, VoiceSeedingRank::default()))
         );
     }
     assert_eq!(
-        store::visible_rank(pool, GUILD, higher, higher, now).await?,
+        store::visible_rank(pool, GUILD, higher, higher, now, CONFIRMED).await?,
         None
     );
 
@@ -282,7 +284,7 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
         founding_regular: true,
     };
     assert_eq!(
-        store::visible_rank(pool, GUILD, A, A, now).await?,
+        store::visible_rank(pool, GUILD, A, A, now, CONFIRMED).await?,
         Some((0, Some(1), 2, progress))
     );
     sqlx::query("DELETE FROM leaderboard_hides WHERE guild_id = $1 AND member_id = $2")
@@ -291,11 +293,11 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
         .execute(pool)
         .await?;
     assert_eq!(
-        store::visible_rank(pool, GUILD, higher, higher, now).await?,
+        store::visible_rank(pool, GUILD, higher, higher, now, CONFIRMED).await?,
         Some((awarded.total_xp, Some(1), 3, VoiceSeedingRank::default()))
     );
     assert_eq!(
-        store::visible_rank(pool, GUILD, B, B, now).await?,
+        store::visible_rank(pool, GUILD, B, B, now, CONFIRMED).await?,
         Some((0, Some(3), 3, VoiceSeedingRank::default()))
     );
     fixture.close().await.expect("drop test database");
@@ -309,9 +311,9 @@ async fn board_seen_by_others(
     now: i64,
 ) -> Result<(Vec<String>, Option<(Option<u64>, u64)>, Option<u64>), two_bot_core::LevelingStoreError>
 {
-    let board = store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10).await?;
-    let other = store::visible_rank(pool, GUILD, B, B, now).await?;
-    let target = store::visible_rank(pool, GUILD, B, A, now).await?;
+    let board = store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10, CONFIRMED).await?;
+    let other = store::visible_rank(pool, GUILD, B, B, now, CONFIRMED).await?;
+    let target = store::visible_rank(pool, GUILD, B, A, now, CONFIRMED).await?;
     Ok((
         board.into_iter().map(|entry| entry.member_id).collect(),
         other.map(|(_, rank, count, _)| (rank, count)),
@@ -391,7 +393,7 @@ async fn each_hide_removes_a_member_from_xp_rows_counts_and_lookups_until_all_cl
                 );
             }
             // A member still sees their own XP unless they hid it in Discord.
-            let own = store::visible_rank(pool, GUILD, A, A, now).await?;
+            let own = store::visible_rank(pool, GUILD, A, A, now, CONFIRMED).await?;
             let expected = (second != "discord").then_some((900, Some(1), 2));
             assert_eq!(
                 own.map(|(xp, rank, count, _)| (xp, rank, count)),
@@ -407,7 +409,7 @@ async fn each_hide_removes_a_member_from_xp_rows_counts_and_lookups_until_all_cl
 }
 
 #[tokio::test]
-async fn website_hides_replace_in_order_and_boards_wait_for_a_recent_list(
+async fn boards_need_the_confirmed_website_list_and_confirmed_support_coverage(
 ) -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;
     let pool = fixture.pool();
@@ -415,23 +417,36 @@ async fn website_hides_replace_in_order_and_boards_wait_for_a_recent_list(
     let member = A.parse().unwrap();
     let clock = OffsetDateTime::now_utc().unix_timestamp() * 1000;
     let hidden = async || leaderboard_opted_out(pool, guild, member, HideSource::Web).await;
-    let unavailable = async || {
-        matches!(
-            store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10).await,
-            Err(two_bot_core::LevelingStoreError::VisibilityUnknown)
-        ) && matches!(
-            store::seasonal_sparks(pool, GUILD, "2026-Q4", 10).await,
-            Err(two_bot_core::LevelingStoreError::VisibilityUnknown)
-        ) && matches!(
-            store::visible_rank(pool, GUILD, B, A, clock).await,
-            Err(two_bot_core::LevelingStoreError::VisibilityUnknown)
-        )
+    let withheld = async |list: Option<i64>| {
+        let list = list.map(two_bot_core::format_iso_millis);
+        let list = list.as_deref();
+        let answers = [
+            store::seasonal_leaderboard(pool, GUILD, "2026-Q4", 10, list)
+                .await
+                .err(),
+            store::seasonal_sparks(pool, GUILD, "2026-Q4", 10, list)
+                .await
+                .err(),
+            store::visible_rank(pool, GUILD, B, A, clock, list)
+                .await
+                .err(),
+        ];
+        let unknown = answers
+            .iter()
+            .filter(|error| {
+                matches!(
+                    error,
+                    Some(two_bot_core::LevelingStoreError::VisibilityUnknown)
+                )
+            })
+            .count();
+        assert!(unknown == 0 || unknown == 3, "{answers:?}");
+        unknown == 3
     };
-    let reset = "UPDATE web_contract_meta SET web_hides_synced_at = ";
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("{reset} NULL")))
+    sqlx::raw_sql("UPDATE web_contract_meta SET web_hides_synced_at = NULL")
         .execute(pool)
         .await?;
-    assert!(unavailable().await, "never synced");
+    assert!(withheld(None).await, "never synced");
 
     let list = [A.to_owned(), A.to_owned()];
     assert!(
@@ -439,7 +454,12 @@ async fn website_hides_replace_in_order_and_boards_wait_for_a_recent_list(
         "a list from the future would block every correct one"
     );
     assert!(replace_web_hides(pool, guild, clock - 5_000, &list).await?);
-    assert!(hidden().await? && !unavailable().await);
+    assert!(hidden().await? && !withheld(Some(clock - 5_000)).await);
+    assert!(withheld(None).await, "the website did not confirm the list");
+    assert!(
+        withheld(Some(clock - 6_000)).await,
+        "it confirmed another list"
+    );
     assert!(
         !replace_web_hides(pool, guild, clock - 5_000, &[]).await?,
         "a repeated delivery changes nothing"
@@ -456,17 +476,25 @@ async fn website_hides_replace_in_order_and_boards_wait_for_a_recent_list(
     assert!(replace_web_hides(pool, guild, clock - 500, &[]).await?);
     assert!(hidden().await?, "a hide saved after the read survives it");
 
-    sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "{reset} now() - interval '31 minutes'"
-    )))
-    .execute(pool)
-    .await?;
-    assert!(unavailable().await, "stale list");
+    assert!(set_support_coverage(pool, guild, false).await?);
+    assert_eq!(support_coverage(pool, guild).await?, (0, false));
+    assert!(
+        withheld(Some(clock - 500)).await,
+        "no support hides on record proves nothing"
+    );
+    assert!(set_support_coverage(pool, guild, true).await?);
+    assert!(!withheld(Some(clock - 500)).await);
+    assert!(hidden().await?, "coverage changes no hide");
+
     sqlx::raw_sql("UPDATE web_contract_meta SET guild_id = '2'")
         .execute(pool)
         .await?;
     assert!(!replace_web_hides(pool, guild, clock, &[]).await?);
-    assert!(unavailable().await, "another guild's database");
+    assert!(!set_support_coverage(pool, guild, true).await?);
+    assert!(
+        withheld(Some(clock - 500)).await,
+        "another guild's database"
+    );
     fixture.close().await.expect("drop test database");
     Ok(())
 }
