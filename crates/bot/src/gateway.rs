@@ -2743,7 +2743,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
 
             let operation = (|| {
                 let queued = worker.queued_len().min(FunnelDispatch::MAX_BATCH_SIZE - 1);
-                if queued == 0 || pipeline.has_leveling_runtime() {
+                if queued == 0 {
                     return apply(work, None);
                 }
                 let group_messages = automod.is_none();

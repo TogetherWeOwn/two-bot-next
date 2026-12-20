@@ -141,41 +141,7 @@ pub async fn record_facts_batch(
     if facts.is_empty() {
         return Ok(0);
     }
-    if facts.len() == 1 {
-        return record_fact(pool, &facts[0]).await.map(usize::from);
-    }
-    let mut tx = pool.begin().await?;
-    sqlx::query("LOCK TABLE community_facts, privacy_opt_outs IN ROW EXCLUSIVE MODE")
-        .execute(&mut *tx)
-        .await?;
-
-    let mut guilds: Vec<String> = Vec::new();
-    for fact in facts {
-        if !guilds.iter().any(|g| g == &fact.guild_id) {
-            guilds.push(fact.guild_id.clone());
-        }
-    }
-    let suppressed_rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT guild_id, member_id FROM privacy_opt_outs WHERE guild_id = ANY($1)")
-            .bind(&guilds)
-            .fetch_all(&mut *tx)
-            .await?;
-    let suppressed: std::collections::HashSet<(String, String)> =
-        suppressed_rows.into_iter().collect();
-
-    let settings_rows: Vec<(String, bool, bool, bool)> = sqlx::query_as(
-        "SELECT guild_id, presence_enabled, activity_enabled, voice_enabled
-         FROM guild_analytics_settings
-         WHERE guild_id = ANY($1)",
-    )
-    .bind(&guilds)
-    .fetch_all(&mut *tx)
-    .await?;
-    let toggles: std::collections::HashMap<String, (bool, bool, bool)> = settings_rows
-        .into_iter()
-        .map(|(g, p, a, v)| (g, (p, a, v)))
-        .collect();
-
+    let mut guilds: Vec<&str> = Vec::with_capacity(1);
     let mut guild_ids: Vec<&str> = Vec::with_capacity(facts.len());
     let mut event_types: Vec<&str> = Vec::with_capacity(facts.len());
     let mut source_event_ids: Vec<&str> = Vec::with_capacity(facts.len());
@@ -185,38 +151,41 @@ pub async fn record_facts_batch(
     let mut classifier_versions: Vec<&str> = Vec::with_capacity(facts.len());
     let mut classifications: Vec<&str> = Vec::with_capacity(facts.len());
     let mut matched_rules: Vec<&str> = Vec::with_capacity(facts.len());
-    let mut metadatas: Vec<Option<String>> = Vec::with_capacity(facts.len());
+    let mut metadatas: Vec<Option<&str>> = Vec::with_capacity(facts.len());
     let mut idempotency_keys: Vec<&str> = Vec::with_capacity(facts.len());
+    let mut families: Vec<Option<&str>> = Vec::with_capacity(facts.len());
+    let mut inviter_ids: Vec<Option<String>> = Vec::with_capacity(facts.len());
+    let mut scrubbed_metadatas: Vec<Option<String>> = Vec::with_capacity(facts.len());
 
     for fact in facts {
-        let mut metadata = fact.metadata.clone();
-        if let Some(actor) = fact.actor_id.as_deref() {
-            if suppressed.contains(&(fact.guild_id.clone(), actor.to_owned())) {
-                continue;
-            }
-            if let Some(category) = crate::privacy::community_category(&fact.event_type) {
-                if let Some(&(presence_on, activity_on, voice_on)) = toggles.get(&fact.guild_id) {
-                    let off = match category {
-                        crate::analytics_family::AnalyticsCategory::Presence => !presence_on,
-                        crate::analytics_family::AnalyticsCategory::Activity => !activity_on,
-                        crate::analytics_family::AnalyticsCategory::Voice => !voice_on,
-                    };
-                    if off {
-                        continue;
-                    }
-                }
-            }
-            if fact.event_type == "member_joined" {
-                if let Some(inviter) = crate::privacy::inviter_in_metadata(metadata.as_deref()) {
-                    if suppressed.contains(&(fact.guild_id.clone(), inviter.clone())) {
-                        metadata = crate::privacy::scrubbed_member_join_metadata(
-                            metadata.as_deref(),
+        if !guilds.contains(&fact.guild_id.as_str()) {
+            guilds.push(&fact.guild_id);
+        }
+        let family = if fact.actor_id.is_some() {
+            crate::privacy::community_category(&fact.event_type).map(|cat| match cat {
+                crate::analytics_family::AnalyticsCategory::Presence => "presence_enabled",
+                crate::analytics_family::AnalyticsCategory::Activity => "activity_enabled",
+                crate::analytics_family::AnalyticsCategory::Voice => "voice_enabled",
+            })
+        } else {
+            None
+        };
+        let (inviter_id, scrubbed_metadata) =
+            if fact.actor_id.is_some() && fact.event_type == "member_joined" {
+                match crate::privacy::inviter_in_metadata(fact.metadata.as_deref()) {
+                    Some(inviter) => {
+                        let scrubbed = crate::privacy::scrubbed_member_join_metadata(
+                            fact.metadata.as_deref(),
                             &inviter,
                         );
+                        (Some(inviter), scrubbed)
                     }
+                    None => (None, None),
                 }
-            }
-        }
+            } else {
+                (None, None)
+            };
+
         guild_ids.push(&fact.guild_id);
         event_types.push(&fact.event_type);
         source_event_ids.push(&fact.source_event_id);
@@ -226,24 +195,66 @@ pub async fn record_facts_batch(
         classifier_versions.push(&fact.classification.classifier_version);
         classifications.push(&fact.classification.classification);
         matched_rules.push(&fact.classification.matched_rule);
-        metadatas.push(metadata);
+        metadatas.push(fact.metadata.as_deref());
         idempotency_keys.push(&fact.idempotency_key);
+        families.push(family);
+        inviter_ids.push(inviter_id);
+        scrubbed_metadatas.push(scrubbed_metadata);
     }
 
-    if guild_ids.is_empty() {
-        tx.rollback().await?;
-        return Ok(0);
-    }
+    let mut tx = pool.begin().await?;
+    sqlx::query("LOCK TABLE community_facts, privacy_opt_outs IN ROW EXCLUSIVE MODE")
+        .execute(&mut *tx)
+        .await?;
 
-    let inserted: Vec<(i64,)> = sqlx::query_as(
-        "INSERT INTO community_facts
+    let done = sqlx::query(
+        "WITH suppressed AS (
+             SELECT guild_id, member_id
+             FROM privacy_opt_outs
+             WHERE guild_id = ANY($15::text[])
+         ), disabled AS (
+             SELECT settings.guild_id, toggles.family
+             FROM guild_analytics_settings AS settings
+             CROSS JOIN LATERAL (VALUES
+                 ('presence_enabled', settings.presence_enabled),
+                 ('activity_enabled', settings.activity_enabled),
+                 ('voice_enabled', settings.voice_enabled)
+             ) AS toggles(family, enabled)
+             WHERE settings.guild_id = ANY($15::text[]) AND NOT toggles.enabled
+         ), input AS (
+             SELECT * FROM UNNEST(
+                 $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
+                 $7::text[], $8::text[], $9::text[], $10::text[], $11::text[],
+                 $12::text[], $13::text[], $14::text[]
+             ) AS u(
+                 guild_id, event_type, source_event_id, actor_id, occurred_at, source,
+                 classifier_version, classification, matched_rule, metadata, idempotency_key,
+                 family, inviter_id, scrubbed_metadata
+             )
+         )
+         INSERT INTO community_facts
            (guild_id, event_type, source_event_id, actor_id, occurred_at, source,
             classifier_version, classification, matched_rule, metadata, idempotency_key)
-         SELECT * FROM UNNEST(
-            $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[],
-            $7::text[], $8::text[], $9::text[], $10::text[], $11::text[]
-         )
-         ON CONFLICT (idempotency_key) DO NOTHING RETURNING id",
+         SELECT i.guild_id, i.event_type, i.source_event_id, i.actor_id, i.occurred_at, i.source,
+                i.classifier_version, i.classification, i.matched_rule,
+                CASE WHEN i.inviter_id IS NOT NULL
+                          AND EXISTS (
+                              SELECT 1 FROM suppressed s
+                              WHERE s.guild_id = i.guild_id AND s.member_id = i.inviter_id
+                          )
+                     THEN i.scrubbed_metadata
+                     ELSE i.metadata END,
+                i.idempotency_key
+         FROM input AS i
+         WHERE (i.actor_id IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM suppressed s
+                    WHERE s.guild_id = i.guild_id AND s.member_id = i.actor_id
+                ))
+           AND (i.family IS NULL OR NOT EXISTS (
+                    SELECT 1 FROM disabled d
+                    WHERE d.guild_id = i.guild_id AND d.family = i.family
+                ))
+         ON CONFLICT (idempotency_key) DO NOTHING",
     )
     .bind(&guild_ids)
     .bind(&event_types)
@@ -256,10 +267,14 @@ pub async fn record_facts_batch(
     .bind(&matched_rules)
     .bind(&metadatas)
     .bind(&idempotency_keys)
-    .fetch_all(&mut *tx)
+    .bind(&families)
+    .bind(&inviter_ids)
+    .bind(&scrubbed_metadatas)
+    .bind(&guilds)
+    .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    Ok(inserted.len())
+    Ok(usize::try_from(done.rows_affected()).unwrap_or(usize::MAX))
 }
 
 /// Inputs for [`message_fact`] (legacy `recordMessage` inputs, minus the

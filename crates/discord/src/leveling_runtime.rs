@@ -1308,12 +1308,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
         self.facts.has_pending_or_poisoned()
     }
 
-    /// True when the async leveling XP runtime is configured.
-    #[must_use]
-    pub fn has_leveling_runtime(&self) -> bool {
-        self.runtime.is_some()
-    }
-
     /// Whether a dispatch can write community facts or awards outside the
     /// funnel transaction. Treat an unreadable facts state as armed.
     #[must_use]

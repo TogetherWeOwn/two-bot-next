@@ -1668,6 +1668,9 @@ pub(crate) struct LiveState {
     /// Continuous human-empty evidence in this authoritative gateway session.
     /// Reconnects restart the grace; human joins cancel it even between ticks.
     empty_since: HashMap<Snowflake, tokio::time::Instant>,
+    /// Last display name delivered to the actor for each member so unchanged
+    /// voice frames do not re-enqueue redundant `ActorCommand::Display` items.
+    last_display: HashMap<Snowflake, String>,
     /// Override of [`EMPTY_ROOM_GRACE`] (`TWO_TEMP_VOICE_EMPTY_GRACE_SECONDS`
     /// in production, shorter values in fixtures).
     empty_grace: Option<Duration>,
@@ -2059,6 +2062,25 @@ impl LiveGuild {
         live.ready = false;
         live.generation += 1;
         live.empty_since.clear();
+        live.last_display.clear();
+    }
+
+    fn display_unchanged(&self, member: Snowflake, display: &str) -> bool {
+        self.read_state()
+            .last_display
+            .get(&member)
+            .is_some_and(|existing| existing == display)
+    }
+
+    fn record_display(&self, member: Snowflake, display: String) {
+        self.write_state().last_display.insert(member, display);
+    }
+
+    fn record_display_seed(&self, seed: &[(Snowflake, String)]) {
+        let mut live = self.write_state();
+        for (member, display) in seed {
+            live.last_display.insert(*member, display.clone());
+        }
     }
 
     /// Transport loss: the view is not ready, and that is expected until the
@@ -7487,6 +7509,7 @@ const VOICE_ACTOR_INBOX_CAP: usize = 256;
 struct ActorInboxBackpressure {
     in_flight: Arc<AtomicUsize>,
     overflow_dropped: Arc<AtomicU64>,
+    reconcile_queued: Arc<AtomicBool>,
 }
 
 impl ActorInboxBackpressure {
@@ -7523,7 +7546,18 @@ impl ActorInboxBackpressure {
         self.release_for_with_before_cas(command, || {});
     }
 
+    fn try_mark_reconcile(&self) -> bool {
+        !self.reconcile_queued.swap(true, Ordering::AcqRel)
+    }
+
+    fn clear_reconcile(&self) {
+        self.reconcile_queued.store(false, Ordering::Release);
+    }
+
     fn release_for_with_before_cas(&self, command: &ActorCommand, before_cas: impl FnOnce()) {
+        if matches!(command, ActorCommand::Reconcile) {
+            self.clear_reconcile();
+        }
         if command.is_bufferable() {
             // Keep the 1.94 floor without using the deprecated `fetch_update` API.
             let mut in_flight = self.in_flight.load(Ordering::Relaxed);
@@ -7577,6 +7611,21 @@ impl GuildActor {
             true
         } else {
             self.backpressure.rollback();
+            false
+        }
+    }
+
+    /// Enqueue an idempotent `Reconcile` unless one is already pending in the
+    /// inbox. Cleared on reception before `worker.reconcile()` runs so any
+    /// later frame still schedules a fresh reconcile pass.
+    fn try_send_reconcile(&self) -> bool {
+        if !self.backpressure.try_mark_reconcile() {
+            return true;
+        }
+        if self.try_send_command(ActorCommand::Reconcile) {
+            true
+        } else {
+            self.backpressure.clear_reconcile();
             false
         }
     }
@@ -8016,6 +8065,10 @@ pub struct VoiceRuntime<S, H> {
     /// set, a live view that is not ready is a fault, not an outage, and
     /// every dispatch retries the cached snapshot (see `heal_not_ready`).
     gateway_connected: AtomicBool,
+    /// True whenever at least one actor's live view might not be ready yet.
+    /// Updated under `actors` lock so healthy steady-state events skip the
+    /// `heal_not_ready` mutex and `RwLock` scan with one atomic load.
+    any_not_ready: AtomicBool,
     /// Serializes `/access` read-modify-write cycles and import Confirm so
     /// two admins cannot overwrite each other's change (rare, admin-only, so
     /// one lock is enough).
@@ -8061,6 +8114,7 @@ where
             seeds: AtomicU64::new(initial_seed()),
             actors: Mutex::new(HashMap::new()),
             gateway_connected: AtomicBool::new(false),
+            any_not_ready: AtomicBool::new(false),
             access_lock: tokio::sync::Mutex::new(()),
             pending_imports: Mutex::new(HashMap::new()),
             name_policy: Arc::new(AutomodPolicy::default()),
@@ -8303,6 +8357,7 @@ where
             run_actor_with_initial(&mut worker, rx, tick, buffered, &backpressure).await;
         });
         actors.insert(guild, actor.clone());
+        self.any_not_ready.store(true, Ordering::Release);
         Some(actor)
     }
 
@@ -8321,7 +8376,7 @@ where
         let Some(actor) = self.ensure_actor(guild) else {
             return false;
         };
-        actor.live.publish(snapshot) && actor.try_send_command(ActorCommand::Reconcile)
+        actor.live.publish(snapshot) && actor.try_send_reconcile()
     }
 
     /// READY or RESUMED was handled: the gateway is connected again. Any
@@ -8329,9 +8384,15 @@ where
     fn gateway_now_connected(&self) {
         self.gateway_connected.store(true, Ordering::Release);
         let now = tokio::time::Instant::now();
-        for actor in self.actors.lock().expect("voice runtime lock").values() {
+        let actors = self.actors.lock().expect("voice runtime lock");
+        let mut any_not_ready = false;
+        for actor in actors.values() {
             actor.live.gateway_connected(now);
+            if !actor.live.read_state().ready {
+                any_not_ready = true;
+            }
         }
+        self.any_not_ready.store(any_not_ready, Ordering::Release);
     }
 
     /// Self-correction for a live view left not ready while the gateway is
@@ -8348,17 +8409,24 @@ where
         cache: &DefaultInMemoryCache,
         joining: Option<(Snowflake, Snowflake)>,
     ) {
-        if !self.gateway_connected.load(Ordering::Acquire) {
+        if !self.gateway_connected.load(Ordering::Acquire)
+            || !self.any_not_ready.load(Ordering::Acquire)
+        {
             return;
         }
-        let stuck: Vec<Snowflake> = self
-            .actors
-            .lock()
-            .expect("voice runtime lock")
-            .iter()
-            .filter(|(_, actor)| !actor.live.read_state().ready)
-            .map(|(guild, _)| *guild)
-            .collect();
+        let stuck: Vec<Snowflake> = {
+            let actors = self.actors.lock().expect("voice runtime lock");
+            let stuck: Vec<Snowflake> = actors
+                .iter()
+                .filter(|(_, actor)| !actor.live.read_state().ready)
+                .map(|(guild, _)| *guild)
+                .collect();
+            if stuck.is_empty() {
+                self.any_not_ready.store(false, Ordering::Release);
+                return;
+            }
+            stuck
+        };
         for guild_id in stuck {
             let healed = snapshot_from_cache(cache, guild_id).is_some_and(|mut snapshot| {
                 if let Some((guild, member)) = joining {
@@ -8415,28 +8483,43 @@ where
         let Some(actor) = self.live_actor(guild) else {
             return false;
         };
+        self.voice_frame_received_on(&actor, member, channel, bot, display, received)
+    }
+
+    fn voice_frame_received_on(
+        &self,
+        actor: &GuildActor,
+        member: Snowflake,
+        channel: Option<Snowflake>,
+        bot: Option<bool>,
+        display: String,
+        received: tokio::time::Instant,
+    ) -> bool {
         let previous = actor.live.member_channel(member);
-        let command = match actor.live.voice_update_with_occupancy(member, channel, bot) {
+        let join_command = match actor.live.voice_update_with_occupancy(member, channel, bot) {
             Some((ticket, occupancy_at_join)) => {
                 if let Some(occupancy) = occupancy_at_join {
                     metrics::global().voice_join_occupancy(occupancy);
                 }
-                ActorCommand::Join {
+                Some(ActorCommand::Join {
                     ticket,
                     display,
                     seed: self.seeds.fetch_add(1, Ordering::Relaxed),
                     created_at: now_iso(),
                     received,
-                }
+                })
             }
             None => {
-                if channel.is_some() {
-                    let _ = actor.try_send_command(ActorCommand::Display {
+                if channel.is_some()
+                    && !actor.live.display_unchanged(member, &display)
+                    && actor.try_send_command(ActorCommand::Display {
                         member_id: member,
-                        display,
-                    });
+                        display: display.clone(),
+                    })
+                {
+                    actor.live.record_display(member, display);
                 }
-                ActorCommand::Reconcile
+                None
             }
         };
         if previous != channel {
@@ -8446,7 +8529,10 @@ where
                 current: channel,
             });
         }
-        actor.try_send_command(command)
+        match join_command {
+            Some(command) => actor.try_send_command(command),
+            None => actor.try_send_reconcile(),
+        }
     }
 
     /// Fresh store/http pair from the actor factory (used by the S4 command
@@ -8763,7 +8849,7 @@ where
     fn update_live(&self, guild: Snowflake, update: impl FnOnce(&LiveGuild)) {
         if let Some(actor) = self.live_actor(guild) {
             update(&actor.live);
-            let _ = actor.try_send_command(ActorCommand::Reconcile);
+            let _ = actor.try_send_reconcile();
         }
     }
 
@@ -8880,6 +8966,7 @@ where
         };
         let seed = cached_display_names(cache, guild_id);
         if !seed.is_empty() {
+            actor.live.record_display_seed(&seed);
             let _ = actor.send_command_lossless(ActorCommand::DisplaySeed(seed));
         }
     }
@@ -8956,6 +9043,9 @@ where
     }
 
     fn disconnect_locked(&self, actors: &HashMap<Snowflake, GuildActor>) {
+        if !actors.is_empty() {
+            self.any_not_ready.store(true, Ordering::Release);
+        }
         for actor in actors.values() {
             actor.live.transport_lost();
         }
@@ -9086,21 +9176,26 @@ where
                             .member(guild_key, user_key)
                             .map(|member| member.roles().iter().map(|id| id.get()).collect())
                     });
-                self.voice_frame_received(
-                    guild_id,
-                    member_id,
-                    update.channel_id.map(|id| id.get()),
-                    bot,
-                    display_name(cache, guild_id, member_id),
-                    received,
-                );
+                let streaming = update.self_stream && update.channel_id.is_some();
                 if let Some(actor) = self.live_actor(guild_id) {
+                    self.voice_frame_received_on(
+                        &actor,
+                        member_id,
+                        update.channel_id.map(|id| id.get()),
+                        bot,
+                        display_name(cache, guild_id, member_id),
+                        received,
+                    );
                     actor.live.set_member_roles(member_id, roles);
+                    if let Some(room) = actor.live.set_self_stream(member_id, streaming) {
+                        let _ = actor.try_send_command(ActorCommand::RoomFactsChanged(room));
+                    }
                 }
-                self.stream_frame(
+                self.game_activity.observe_self_stream(
                     guild_id,
                     member_id,
-                    update.self_stream && update.channel_id.is_some(),
+                    streaming,
+                    i64::try_from(wall_ms()).unwrap_or(i64::MAX),
                 );
                 let now_ms = i64::try_from(wall_ms()).unwrap_or(i64::MAX);
                 if update.channel_id.is_some() {
