@@ -2659,39 +2659,62 @@ boards back: it would show members who chose to be hidden.
 #### First rollout
 
 Each service proves its protection before the other one moves on. No step has a
-deadline, and no step relies on the next one being quick.
+deadline, and no step relies on the next one being quick. The rollout may stop for good
+after step 3 and still shows nobody who hid.
 
-Until 0511 applies, this bot shows members who hid only on the website, as it did
-before the rollout. 0511 ends that for every bot version. The website first has to
-hide its own board, because its older versions show members this release hides and
-0511 does not change that. So its deploy attaches a permanent gate, then refuses to
-send anyone to the new website until it reads proof of 0511 from this bot's database.
+Bot versions before 0511 do not know who hid on the website only, and the website saves
+such a hide without telling this bot. Website versions before the rollout do not know who
+hid in Discord. So both sides close first, each in a way that a restart or a rollback of
+either service does not undo. Only then does 0511 store every hide.
 
 1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark)
    is installed on both ends. Without it the boards stay unavailable.
-2. Merge the website. **Its deploy stops on purpose**, after the gate is on. The old
-   website still serves and its member board answers 503. From a checkout of its
-   `main`, `scripts/leaderboard-gate.sh verify` must pass. If it does not, stop
-   here: do not merge the bot.
-3. Merge the bot. The deploy checks the gate on the public site again and refuses
-   0511 without it. Then 0511 applies. From that moment the live build stops
-   answering the leaderboard commands, and the new build withholds them until step 6.
-4. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
-5. Run the website's `Deploy production` workflow again from `main`. It now finds the
-   proof and finishes. If it stops at the same place, step 3 or 4 is not done.
-6. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
+2. Merge the preparatory bot release, migration 0512. From the moment it applies,
+   `/leaderboard` and `/rank` answer "unavailable" on every bot version. `/privacy`, XP,
+   rewards and erasure go on. `/readyz` must say `"database_access":{"verdict":"pass"`.
+   Anything else can mean that the bot's login has `SUPERUSER` or `BYPASSRLS`, which
+   ignores 0512: stop and correct the [login](database-roles.md).
+3. Merge the website. Its deploy reads the live database first and attaches the gate only
+   if every board here is closed. **Then it stops on purpose**, with "The bot is not
+   confirmed to apply every hide". The old website still serves and its member board
+   answers 503. From a checkout of its `main`, `scripts/leaderboard-gate.sh verify` must
+   pass. If it does not, stop here: do not merge the bot.
+4. Merge the bot. The deploy checks the gate on the public site again and refuses
+   0511 without it. Then 0511 applies, and the new build withholds the boards until step 7.
+5. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
+6. Run the website's `Deploy production` workflow again from `main`. It now finds the
+   proof and finishes. If it stops at the same place, step 4 or 5 is not done.
+7. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
 
 No failed step shows more than before it. Fix the cause and repeat that step:
 
 | What failed | State | Do |
 | --- | --- | --- |
-| Website deploy, before the gate | Nothing changed on either service. | Fix and deploy the website again. Do not merge the bot. |
-| Website deploy, after the gate, before 0511 | Expected. The old website serves with its board withheld. The boards here are as before the rollout. | Go on with step 3. To give up instead, revert the website. Its gate stays. |
-| The gate check in `migrate_apply` | 0511 is not applied, the old bot serves, and the website cannot move on. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
+| The preparatory release | If 0512 applied, the boards here are closed, whichever build runs. If not, nothing changed. | Fix forward. Do not merge the website before 0512 is applied. |
+| Website deploy: "not confirmed closed" | Nothing changed on either service. The gate is not attached. | See [below](#the-website-does-not-find-the-boards-closed). Do not merge the bot. |
+| Website deploy, after the gate, before 0511 | Expected. The old website serves with its board withheld, and the boards here are closed. | Go on with step 4, at any time. To give up instead, revert the website. Its gate and 0512 stay. |
+| The gate check in `migrate_apply` | 0511 is not applied, the boards here stay closed, and the website cannot move on. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
 | Bot deploy, after 0511 | The boards here are withheld, whichever build runs. See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
-| Website deploy in step 5, or a website rollback | Both services withhold their boards. | Fix and deploy the website again. |
+| Website deploy in step 6, or a website rollback | Both services withhold their boards. | Fix and deploy the website again. |
 
-Never skip either check, apply 0511 another way, or move website traffic by hand.
+Never skip a check, apply 0511 another way, or move website traffic by hand. Never drop
+the policy `leaderboards_closed` by hand: before 0511 that shows members who hid, at once.
+A revert of the preparatory release must keep its migration file, and changes nothing here.
+After 0511 the policy matches nothing, and a later migration may remove it.
+
+#### The website does not find the boards closed
+
+The website's deploy reads this bot's live database on every run and refuses unless all of
+this holds. Nothing it read earlier counts.
+
+- It is the database of this server and it can be read.
+- The policy `leaderboards_closed` is whole, forced and alone on `member_levels`,
+  `member_season_xp` and `voice_seeding_daily`. If not, apply 0512 or repair it with a
+  new migration.
+- The bot is connected with a login of the `two_bot_runtime` group.
+- No login with `SUPERUSER` or `BYPASSRLS` is connected, because the policy does not bind
+  one. Close operator sessions and try again. If the bot uses such a login, correct it. If
+  the database provider keeps one open, stop: that needs a reviewed change, not a bypass.
 
 ### Confirm support coverage
 
