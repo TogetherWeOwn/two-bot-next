@@ -139,7 +139,9 @@ must still run against the new schema. `scripts/check_migration_rollback_safe.py
 runs in the `Check` workflow on every PR and fails a PR whose migration drops
 or renames a column or table, or adds a `NOT NULL` column with no `DEFAULT`.
 Ship a contract (drop) migration only in a later release, after no code path
-still reads the dropped column.
+still reads the dropped column. Migration 0511 is a deliberate exception: it
+[blocks older builds](runbook.md#roll-back-past-migration-0511) from the
+leaderboards because they would show hidden members.
 
 Role grants for new tables (`sql/database_role_matrix.sql`) are not part of
 this pipeline — an operator still applies them by hand. A deploy whose new

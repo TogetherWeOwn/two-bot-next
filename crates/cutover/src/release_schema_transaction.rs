@@ -401,6 +401,8 @@ pub async fn apply_expansion(
             )
         })
         .ok_or_else(|| failure("release contract delta unavailable"))?;
+    // This release also predates the table's new name.
+    let contract = contract.replace("leaderboard_hides", "member_leaderboard_opt_outs");
     sqlx::raw_sql(sqlx::AssertSqlSafe(contract))
         .execute(&mut *tx)
         .await

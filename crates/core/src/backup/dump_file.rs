@@ -158,7 +158,7 @@ pub const DUMP_TABLES: &[&str] = &[
     "member_badges",
     "lobby_beacons",
     "member_beacon_opt_outs",
-    "member_leaderboard_opt_outs",
+    "leaderboard_hides",
     "steam_member_erasure_fences",
     "music_member_erasure_fences",
     "guild_event_tools",
@@ -279,7 +279,7 @@ pub const V18_ADDED_TABLES: &[&str] = &[
     "member_badges",
     "lobby_beacons",
     "member_beacon_opt_outs",
-    "member_leaderboard_opt_outs",
+    "leaderboard_hides",
 ];
 
 pub const V19_ADDED_TABLES: &[&str] = &["steam_member_erasure_fences"];
@@ -888,6 +888,7 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
             line: line_no,
             message: e.to_string(),
         })?;
+        rename_retired_tables(&mut obj);
         if saw_end {
             return Err(refuse("dump contains data after its end marker"));
         }
@@ -1062,6 +1063,25 @@ fn inspect_with_limits(path: &Path, limits: InspectLimits) -> Result<DumpContent
         )));
     }
     inspect_reader(file.take(limits.compressed), limits)
+}
+
+/// Archives written before migration 0511 name the leaderboard hides by their
+/// old table name.
+fn rename_retired_tables(line: &mut Value) {
+    let rename = |name: Option<&mut Value>| {
+        if let Some(name) = name.filter(|name| **name == "member_leaderboard_opt_outs") {
+            *name = "leaderboard_hides".into();
+        }
+    };
+    rename(line.get_mut("table"));
+    for table in line
+        .get_mut("tables")
+        .and_then(Value::as_array_mut)
+        .into_iter()
+        .flatten()
+    {
+        rename(table.get_mut("name"));
+    }
 }
 
 fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {

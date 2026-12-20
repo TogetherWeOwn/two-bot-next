@@ -184,7 +184,7 @@ can remove them on request.
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` hides you on `/leaderboard`, the website's leaderboards and
 other members' `/rank` lookups, and leaves you out of their counts. Hiding on your website profile or
-asking server staff to hide you does the same. Each choice is kept apart in `member_leaderboard_opt_outs`:
+asking server staff to hide you does the same. Each choice is kept apart in `leaderboard_hides`:
 `/privacy leaderboard-opt-in` clears only the Discord one, and you stay hidden while any other holds.
 XP, levels, roles and rewards are unchanged.
 `/privacy opt-out` stops per-guild analytics and new solo and Spark tracking, and hides you the same way.

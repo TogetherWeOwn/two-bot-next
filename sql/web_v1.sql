@@ -387,7 +387,7 @@ WHERE NOT m.is_bot
   -- The website applies its own hides to live data and still shows members
   -- their own progress. Read through JSON because the release replay installs
   -- this view before migration 0511 adds the column.
-  AND NOT EXISTS (SELECT 1 FROM member_leaderboard_opt_outs p
+  AND NOT EXISTS (SELECT 1 FROM leaderboard_hides p
                   WHERE p.guild_id = m.guild_id AND p.member_id = m.member_id
                     AND to_jsonb(p) ->> 'source' IS DISTINCT FROM 'web');
 
@@ -479,7 +479,7 @@ CREATE OR REPLACE VIEW web_v1.leaderboard_hidden_members
 WITH (security_barrier = true) AS
 SELECT h.member_id
 FROM web_v1.contract_meta cm
-JOIN member_leaderboard_opt_outs h ON h.guild_id = cm.guild_id AND h.source <> 'web'
+JOIN leaderboard_hides h ON h.guild_id = cm.guild_id AND h.source <> 'web'
 UNION
 SELECT p.member_id
 FROM web_v1.contract_meta cm

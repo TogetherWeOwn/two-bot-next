@@ -251,7 +251,7 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
     .execute(pool)
     .await?;
     sqlx::query(
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id)
+        "INSERT INTO leaderboard_hides (guild_id, member_id)
          VALUES ($1, $2), ('other-guild', $3)",
     )
     .bind(GUILD)
@@ -285,7 +285,7 @@ async fn profile_with_stored_zero_xp_keeps_numeric_rank_and_tie_order(
         store::visible_rank(pool, GUILD, A, A, now).await?,
         Some((0, Some(1), 2, progress))
     );
-    sqlx::query("DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2")
+    sqlx::query("DELETE FROM leaderboard_hides WHERE guild_id = $1 AND member_id = $2")
         .bind(GUILD)
         .bind(higher)
         .execute(pool)

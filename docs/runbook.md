@@ -2651,15 +2651,51 @@ The website's 10-minute job sends them and pages `scheduled.failing` for
 First rollout, in order:
 
 1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark) is installed on both ends. Without it the boards stay unavailable.
-2. Merge the bot. Migration 0511 applies and the boards withhold.
+2. Merge the bot. Migration 0511 applies, the live build stops answering the leaderboard commands, and the new build withholds them until step 4.
 3. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members`.
 4. Merge the website. Its boards read the view, and the boards here return after its next 10-minute job.
 
-Rolling the bot back keeps every recorded hide. The older build's
-`/privacy leaderboard-opt-in` clears all of a member's hides at once. Before
-rolling forward, run `UPDATE web_contract_meta SET web_hides_synced_at = NULL`
-so the boards withhold until the next job restores website hides. Re-enter
-support hides. Restoring a backup clears that time itself.
+### Roll back past migration 0511
+
+Migration 0511 renames the table that holds the hides. Every older build fails
+its leaderboard queries on purpose, because it would show members this release
+hides. This covers automatic rollback, a hand rollback and a merged revert.
+While an older build runs:
+
+- `/leaderboard`, `/rank`, `/privacy status` and the `/privacy leaderboard-*`
+  commands answer with an error. No hide can be added or cleared.
+- Every saved hide stays as it was. The website's boards keep applying them.
+- Saving a hide on the website still hides the member there. The bot receives
+  it after it rolls forward.
+- Member erasure, server data purges and the nightly backup refuse. Nothing is
+  deleted. Erasures finish after rolling forward, so do not stay rolled back.
+- The gateway, voice rooms, XP and role rewards keep working.
+
+Never restore the old table name, add a view under it, or undo 0511 to bring
+the commands back. That shows hidden members at once, and the older
+`/privacy leaderboard-opt-in` then deletes their website and support hides.
+
+To recover, fix forward:
+
+1. Before the fixed build deploys, run
+   `UPDATE web_contract_meta SET web_hides_synced_at = NULL`. The boards then
+   withhold until the website sends its list, so a hide saved during the
+   rollback cannot be missed.
+2. Merge the fix. The hides need no repair and nothing is entered again.
+3. Check that `web_hides_synced_at` has a new time within 10 minutes and that
+   `/leaderboard` answers.
+
+Rolling the website back needs its own step first. See "Leaderboard fence" in
+the website's runbook.
+
+### Restore a backup
+
+A restore clears `web_hides_synced_at`, so the Discord boards withhold until the
+website sends its list. Discord, support and analytics choices return only as
+they were when the backup was made. Before the bot or the website uses the
+restored database, copy the current `leaderboard_hides` and analytics opt-out
+rows from the old one. If the old database cannot be read, turn on the website's
+leaderboard fence, keep its Jobs Worker stopped and ask the Privacy owner.
 
 On staging, hides the website mirrored before migration 0511 count as Discord
 hides. A tester stuck behind one clears it with `/privacy leaderboard-opt-in`.

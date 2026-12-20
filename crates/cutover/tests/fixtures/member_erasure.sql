@@ -75,7 +75,7 @@ BEGIN
         (id, guild_id, voice_channel_id, text_channel_id, message_id, starter_id, status, closed_at)
         VALUES (k, g, '101', '102', k, u, 'closed', now());
       INSERT INTO member_beacon_opt_outs (guild_id, member_id) VALUES (g, u);
-      INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES (g, u);
+      INSERT INTO leaderboard_hides (guild_id, member_id) VALUES (g, u);
       INSERT INTO moderation_audit
         (request_id, guild_id, actor_id, action, target_id, reason, outcome, idempotency_key, metadata_json, created_at)
         VALUES (k, g, u, 'warn', u, 'fixture', 'ok', k, '{}', '2026-10-01T00:00:00Z');

@@ -1435,7 +1435,8 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         "UPDATE web_contract_meta
          SET guild_id = '100000000000000001', web_hides_synced_at = now();
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
-         VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');",
+         VALUES ('100000000000000001', 42, '2025-01-01T00:00:00Z');
+         INSERT INTO leaderboard_hides (guild_id, member_id) VALUES ('100000000000000001', '7');",
     )
     .execute(source.pool())
     .await
@@ -1456,6 +1457,19 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         manifest.sequence_marks.retain(|mark| mark.table != name);
         historical.buffers.remove(name);
     }
+    // Before 0511 the hides had another table name and no source.
+    let retired = "member_leaderboard_opt_outs";
+    let hides = manifest
+        .tables
+        .iter_mut()
+        .find(|table| table.name == "leaderboard_hides")
+        .unwrap();
+    hides.name = retired.to_owned();
+    assert_eq!(hides.columns.pop().as_deref(), Some("source"));
+    hides.column_types.pop();
+    let mut rows = historical.buffers.remove("leaderboard_hides").unwrap();
+    rows[0].remove("source");
+    historical.buffers.insert(retired.to_owned(), rows);
     historical.rows = historical.manifest.tables.iter().map(|t| t.count).sum();
     let old = directory.path("contract-v15.ndjson.gz");
     write_archive(&old, &historical);
@@ -1548,6 +1562,12 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
                 .await
                 .unwrap();
         assert!(!synced, "boards withhold until the website sends its list");
+        let hides: Vec<(String, String)> =
+            sqlx::query_as("SELECT member_id, source FROM leaderboard_hides")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(hides, [("7".to_owned(), "discord".to_owned())]);
         assert_eq!(
             sqlx::query_scalar::<_, i32>(guild_count)
                 .fetch_one(pool)

@@ -986,7 +986,7 @@ pub async fn profile(
 macro_rules! shown_on_boards {
     ($member:literal) => {
         concat!(
-            "(NOT EXISTS (SELECT FROM member_leaderboard_opt_outs h
+            "(NOT EXISTS (SELECT FROM leaderboard_hides h
                           WHERE h.guild_id = $1 AND h.member_id = ",
             $member,
             ") AND NOT EXISTS (SELECT FROM privacy_opt_outs a
@@ -1055,7 +1055,7 @@ pub async fn visible_rank(
          ) AS tally
          LEFT JOIN member_voice_seeding_stats s ON s.guild_id = $1 AND s.member_id = $2 AND show_seeding
          WHERE CASE WHEN $4 THEN NOT EXISTS (
-                        SELECT FROM member_leaderboard_opt_outs
+                        SELECT FROM leaderboard_hides
                         WHERE guild_id = $1 AND member_id = $2 AND source = 'discord')
                     ELSE ",
         shown_on_boards!("$2"),

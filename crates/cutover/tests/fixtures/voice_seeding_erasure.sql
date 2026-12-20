@@ -13,7 +13,7 @@ SELECT guild_id, member_id, 'founding_regular', 'fixture' FROM voice_seeding_dai
 INSERT INTO member_beacon_opt_outs (guild_id, member_id)
 SELECT guild_id, member_id FROM voice_seeding_daily;
 
-INSERT INTO member_leaderboard_opt_outs (guild_id, member_id)
+INSERT INTO leaderboard_hides (guild_id, member_id)
 SELECT guild_id, member_id FROM voice_seeding_daily;
 
 INSERT INTO voice_spark_events

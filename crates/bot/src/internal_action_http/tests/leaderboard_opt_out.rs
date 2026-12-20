@@ -157,12 +157,10 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
 
     // A failure after the timestamp moves must roll it back, or the boards
     // would treat a list that never landed as current.
-    sqlx::query(
-        "ALTER TABLE member_leaderboard_opt_outs ADD CONSTRAINT reject_web CHECK (source <> 'web')",
-    )
-    .execute(db.pool())
-    .await
-    .unwrap();
+    sqlx::query("ALTER TABLE leaderboard_hides ADD CONSTRAINT reject_web CHECK (source <> 'web')")
+        .execute(db.pool())
+        .await
+        .unwrap();
     let hide = body(5_000, listed);
     let (status, _, _) = send(&enabled, &hide).await;
     assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
@@ -172,7 +170,7 @@ async fn hides_sync_replaces_the_list_retries_safely_and_refuses_bad_scope() {
             .await
             .unwrap();
     assert!(!synced);
-    sqlx::query("ALTER TABLE member_leaderboard_opt_outs DROP CONSTRAINT reject_web")
+    sqlx::query("ALTER TABLE leaderboard_hides DROP CONSTRAINT reject_web")
         .execute(db.pool())
         .await
         .unwrap();

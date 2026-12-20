@@ -155,7 +155,7 @@ pub const TABLE_SPECS: &[TableSpec] = &[
     TableSpec { table: "member_exclusions", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_badges", measure: TableMeasure::Columns(&["granted_at"]) },
     TableSpec { table: "member_beacon_opt_outs", measure: TableMeasure::Columns(&["opted_out_at"]) },
-    TableSpec { table: "member_leaderboard_opt_outs", measure: TableMeasure::Columns(&["opted_out_at"]) },
+    TableSpec { table: "leaderboard_hides", measure: TableMeasure::Columns(&["opted_out_at"]) },
     TableSpec { table: "member_levels", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_ranks", measure: TableMeasure::Columns(&["updated_at"]) },
     TableSpec { table: "member_voice_seeding_stats", measure: TableMeasure::Columns(&["updated_at"]) },

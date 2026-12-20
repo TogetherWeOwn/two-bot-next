@@ -136,7 +136,7 @@
       "predicate": "guild_id = $1 AND member_id = $2"
     },
     {
-      "table": "member_leaderboard_opt_outs",
+      "table": "leaderboard_hides",
       "columns": ["member_id"],
       "predicate": "guild_id = $1 AND member_id = $2"
     },

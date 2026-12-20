@@ -397,12 +397,12 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
             .expect("run support hide")
     };
     let sources = async || -> Vec<String> {
-        sqlx::query_scalar("SELECT source FROM member_leaderboard_opt_outs ORDER BY source")
+        sqlx::query_scalar("SELECT source FROM leaderboard_hides ORDER BY source")
             .fetch_all(db.pool())
             .await
             .expect("hides")
     };
-    sqlx::query("INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+    sqlx::query("INSERT INTO leaderboard_hides (guild_id, member_id) VALUES ($1, $2)")
         .bind(GUILD_A)
         .bind(MEMBER_A)
         .execute(db.pool())

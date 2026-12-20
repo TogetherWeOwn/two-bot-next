@@ -40,7 +40,7 @@ async fn both_member_projections_filter_bots_exclusions_and_opt_outs() {
         "INSERT INTO member_exclusions (guild_id, member_id, reason, updated_at) VALUES
            ('1', '102', 'raid', '2026-08-02T00:00:00Z'), ('2', '101', 'raid', '2026-08-02T00:00:00Z');
          INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('1', '103'), ('2', '101');
-         INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ('1', '104'), ('2', '101');",
+         INSERT INTO leaderboard_hides (guild_id, member_id) VALUES ('1', '104'), ('2', '101');",
     )
     .execute(pool)
     .await
@@ -49,16 +49,14 @@ async fn both_member_projections_filter_bots_exclusions_and_opt_outs() {
     let hidden = "SELECT member_id FROM web_v1.leaderboard_hidden_members ORDER BY member_id";
     let members: Vec<String> = sqlx::query_scalar(hidden).fetch_all(pool).await.unwrap();
     assert_eq!(members, ["103", "104"]);
-    sqlx::query(
-        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = '1' AND member_id = '104'",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
+    sqlx::query("DELETE FROM leaderboard_hides WHERE guild_id = '1' AND member_id = '104'")
+        .execute(pool)
+        .await
+        .unwrap();
     assert_visible_members(pool, &["101", "104"]).await;
     // The website applies its own hides itself, so its copy never comes back.
     sqlx::raw_sql(
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id, source)
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source)
          VALUES ('1', '101', 'web'), ('1', '104', 'support')",
     )
     .execute(pool)

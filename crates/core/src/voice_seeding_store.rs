@@ -467,7 +467,7 @@ pub async fn leaderboard_opted_out(
     source: HideSource,
 ) -> Result<bool, sqlx::Error> {
     sqlx::query_scalar(
-        "SELECT EXISTS (SELECT FROM member_leaderboard_opt_outs
+        "SELECT EXISTS (SELECT FROM leaderboard_hides
                         WHERE guild_id = $1 AND member_id = $2 AND source = $3)",
     )
     .bind(guild.to_string())
@@ -491,10 +491,10 @@ pub async fn set_leaderboard_opt_out<'e>(
         ));
     }
     let statement = if opted_out {
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id, source)
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source)
          VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
     } else {
-        "DELETE FROM member_leaderboard_opt_outs
+        "DELETE FROM leaderboard_hides
          WHERE guild_id = $1 AND member_id = $2 AND source = $3"
     };
     let result = sqlx::query(statement)
@@ -537,7 +537,7 @@ pub async fn replace_web_hides(
     }
     // A hide saved after the list was read is not missing from it.
     sqlx::query(
-        "DELETE FROM member_leaderboard_opt_outs
+        "DELETE FROM leaderboard_hides
          WHERE guild_id = $1 AND source = 'web' AND member_id <> ALL($3)
            AND opted_out_at <= $2::text::timestamptz",
     )
@@ -547,7 +547,7 @@ pub async fn replace_web_hides(
     .execute(&mut *tx)
     .await?;
     sqlx::query(
-        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id, source, opted_out_at)
+        "INSERT INTO leaderboard_hides (guild_id, member_id, source, opted_out_at)
          SELECT $1, member_id, 'web', $2::text::timestamptz
          FROM unnest($3::text[]) AS hidden(member_id)
          ON CONFLICT DO NOTHING",
