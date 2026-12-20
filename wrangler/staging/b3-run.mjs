@@ -319,9 +319,11 @@ export async function runCases({ revision, fixture, probe, control, discord, jou
 }
 
 /**
- * Waits until the probe holds `call` at its lookup, then journals and makes the late change: the denial `late` names on the
- * member's overwrite, or a move of the member to the other room. Reads Discord back while the call is still held, and
- * releases it however that went. Answers what it saw; the caller checks the change is still in place after the answer.
+ * Waits until the probe holds `call` at its lookup, reads that the member is still in the fixture room, then journals and
+ * makes the late change: the denial `late` names on the member's overwrite, or a move of the member to the other room. A
+ * member anywhere else, or nowhere Discord can say, was moved by someone else: the run changes nothing and the case fails.
+ * Reads Discord back while the call is still held, and releases it however that went. Answers what it saw; the caller
+ * checks the change is still in place after the answer.
  */
 async function changeWhileHeld({ late, nonce, call, control, discord, journal, fixture, original, denying }) {
   const { room, other, member } = fixture;
@@ -331,6 +333,8 @@ async function changeWhileHeld({ late, nonce, call, control, discord, journal, f
   try {
     seen.held = (await control("held", nonce))?.held === true;
     if (!seen.held) return seen;
+    const where = await presence(discord, member, room);
+    if (where !== "room") throw new Fault(`presence was ${where} while the play was held, so the run changed nothing`);
     if (late === "move") {
       await journal.write({ room, member, original, applied: null, moved: other });
       await discord.move(member, other);
@@ -367,7 +371,9 @@ export const CAPACITY = [
 ];
 
 /**
- * Runs CAPACITY and stops every room it started. Beyond each outcome, the players must keep rooms apart: an allowed step is
+ * Runs CAPACITY and stops every room it started, from the play's answer on, whatever fails after it; a stop counts only
+ * when the room's player took it and emptied its queue, or the room has no session. A room whose play has no answer the
+ * run can trust is left as it is and reported unrestored, since the run cannot tell its player from anyone's. Beyond each outcome, the players must keep rooms apart: an allowed step is
  * taken by exactly one player, a first play by a player no other room holds and anything later by that room's player;
  * anything else is taken by none. Every queue but the taker's stays as it was, the taker's grows by a play and empties on
  * a stop, so a refused start never displaces or adds to a running room. The run writes nothing to Discord.
@@ -380,10 +386,10 @@ export async function runCapacity({ revision, fixture, probe, discord }) {
   try { if (whole) answers.forEach((answer, at) => voiceRoom(answer, guild, rooms[at])); } catch { whole = false; }
   if (!whole) return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
   const receipts = [];
-  // The player each room's first play took, the rooms a player took a play for and has not stopped, and each player's
-  // queue after the last answer (empty before the first).
+  // The player each room's first play took, the rooms a player took a play for and has not stopped, the rooms whose play
+  // went out without an answer the run can trust, and each player's queue after the last answer (empty before the first).
   const holder = [null, null, null];
-  const started = new Set();
+  const started = new Set(), unsure = new Set();
   let before;
   const call = async (room, member, action) => {
     const sent = { action, channel_id: rooms[room], member_id: members[member], guild_id: guild, nonce: randomBytes(16).toString("hex") };
@@ -399,11 +405,15 @@ export async function runCapacity({ revision, fixture, probe, discord }) {
       try {
         const where = await presence(discord, members[member], rooms[room]);
         if (where !== needs) throw new Fault(`presence was ${where}, the case needs ${needs}`);
+        if (action === "play") unsure.add(room);
         const answer = await call(room, member, action);
-        const after = await presence(discord, members[member], rooms[room]);
-        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
         const result = outcome({ ...answer, action }, 0n, revision);
         const takers = answer.players.filter(({ received }) => received.length);
+        unsure.delete(room);
+        if (action === "play" && takers.length) started.add(room);
+        if (action === "stop" && result === "allowed") started.delete(room);
+        const after = await presence(discord, members[member], rooms[room]);
+        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
         const taker = takers.length === 1 && result === "allowed" ? takers[0].identity : null;
         const held = holder[room], others = holder.filter((identity, at) => at !== room && identity !== null);
         const rightPlayer = result === "allowed"
@@ -412,8 +422,6 @@ export async function runCapacity({ revision, fixture, probe, discord }) {
         const was = before?.split(",").map(Number) ?? answer.players.map(() => 0);
         const queuesKept = answer.players.length === was.length && answer.players.every(({ identity, queued }) =>
           queued === (identity !== taker ? was[identity - 1] : action === "play" ? was[identity - 1] + 1 : action === "stop" ? 0 : was[identity - 1]));
-        if (action === "play" && takers.length) started.add(room);
-        if (action === "stop" && result === "allowed") started.delete(room);
         if (rightPlayer && result === "allowed") holder[room] = action === "stop" ? null : taker;
         before = queues(answer.players);
         Object.assign(receipt, { presence: needs, status: answer.status, outcome: rightPlayer && queuesKept ? result : "unproven", player: taker });
@@ -426,9 +434,16 @@ export async function runCapacity({ revision, fixture, probe, discord }) {
     }
   } finally {
     // A room the run started and did not stop is stopped by its own member, so no player stays bound to the fixture.
-    for (const room of started) {
-      const stopped = await call(room, room, "stop").then((answer) => answer.status === 204, () => false);
-      receipts.push({ case: `final stop: room ${room + 1}`, restored: stopped });
+    for (const room of [...started].sort()) {
+      const stopped = await call(room, room, "stop").then((answer) => {
+        const result = outcome({ ...answer, action: "stop" }, 0n, revision);
+        const takers = answer.players.filter(({ received }) => received.length);
+        return result === "none" || result === "allowed" && takers.length === 1 && takers[0].received.join() === "stop" && takers[0].queued === 0;
+      }, () => false);
+      receipts.push({ case: `final stop: room ${room + 1}`, restored: stopped, ...(stopped ? {} : { error: "the stop was not confirmed" }) });
+    }
+    for (const room of [...unsure].sort()) {
+      receipts.push({ case: `final stop: room ${room + 1}`, restored: false, error: "the room's play has no answer the run can trust, so the room was left as it is" });
     }
   }
   return receipts;

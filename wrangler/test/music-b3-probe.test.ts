@@ -1093,3 +1093,98 @@ test("the probe holds only a play, and takes hold requests that name nothing but
   assert.deepEqual(await (await run.call({ action: "release", nonce: "0f".repeat(16) })).json(),
     { request: { action: "release", nonce: "0f".repeat(16) }, released: true });
 });
+
+test("a member moved, gone or unreadable while the play is held is left where they are, and the run changes nothing", async (t) => {
+  const kept = (where: string | null | "unknown") => `presence was ${where === null ? "none" : where === "unknown" ? "unknown" : "elsewhere"} while the play was held, so the run changed nothing`;
+  for (const cases of [MOVE_CASES, [CASES[0]!, LATE]]) {
+    for (const where of [THIRD, null, "unknown"] as const) {
+      const run = staging(t);
+      const receipts = await runCases({ ...run, revision: REVISION, cases, control: async (action: string, nonce: string) => {
+        const answer = await run.control(action, nonce);
+        if (action === "held" && where === "unknown") run.faults.runner = (path) => path.includes("/voice-states/") ? new Response(null, { status: 500 }) : undefined;
+        else if (action === "held") run.voice[MEMBER] = where;
+        return answer;
+      } });
+      const held = heldCase(receipts);
+      const label = `${cases === MOVE_CASES ? "move" : "denial"}, member ${where}`;
+      assert.deepEqual([held?.error, held?.restored, held?.ok], [kept(where), true, false], label);
+      assert.deepEqual(run.writes, [], `${label}: nothing written`);
+      if (where !== "unknown") assert.equal(run.voice[MEMBER], where, `${label}: the outside change stays`);
+      existing(run);
+      assert.equal(run.saved(), null, `${label}: nothing of the run's is left to restore`);
+      noIds(receipts, label);
+    }
+  }
+});
+
+test("a member moved by someone else after the run's move stays there, and the run claims no restore", async (t) => {
+  const run = staging(t);
+  const receipts = await runCases({ ...run, revision: REVISION, cases: MOVE_CASES, control: async (action: string, nonce: string) => {
+    if (action === "release") run.voice[MEMBER] = THIRD;
+    return run.control(action, nonce);
+  } });
+  const held = heldCase(receipts);
+  assert.deepEqual([held?.outcome, held?.restored, held?.restore_error, held?.ok],
+    ["unverified", false, "the listener was moved outside the run, so they were left where they are", false]);
+  assert.deepEqual([run.voice[MEMBER], run.writes], [THIRD, ["move"]]);
+  assert.notEqual(run.saved(), null, "the journal stays for the cleanup step and an operator");
+  assert.deepEqual(receipts.at(-1), { case: "final restore", restored: false, error: "the listener was moved outside the run, so they were left where they are" });
+});
+
+test("a play that started before a failed read still has its player released, so the same fixture runs clean again", async (t) => {
+  const run = seated(staging(t, { pool: 2 }));
+  let fail = false;
+  const receipts = await runCapacity({ ...run, revision: REVISION, fixture: ROOMS, probe: async (...args: [string, string, string, string]) => {
+    const answer = await run.probe(...args);
+    if (args[0] === "play") fail = true;
+    return answer;
+  }, discord: { ...run.discord, voice: async (id: string) => {
+    if (fail) { fail = false; throw Error(`read failed for ${id}`); }
+    return run.discord.voice(id);
+  } } });
+  assert.deepEqual(receipts.map(({ case: name, error, restored }) => [name, error ?? restored]),
+    [["room 1, permitted: play", "presence changed to unknown during the call"], ["final stop: room 1", true]]);
+  noIds(receipts);
+  const again = await runCapacity({ ...run, revision: REVISION, fixture: ROOMS });
+  assert.deepEqual(again.filter(({ ok, restored }) => ok === false || restored === false), [], "the second run on the same fixture is clean");
+  assert.equal(again.length, CAPACITY.length, "and needed no final stop");
+});
+
+test("a play without an answer the run can trust is left alone and reported, while the rooms the run started are stopped", async (t) => {
+  for (const step of [0, 1]) {
+    const run = seated(staging(t, { pool: 2 }));
+    let calls = 0;
+    const stops: string[] = [];
+    const receipts = await runCapacity({ ...run, revision: REVISION, fixture: ROOMS, probe: async (...args: [string, string, string, string]) => {
+      if (args[0] === "stop") stops.push(args[1]);
+      const answer = await run.probe(...args);
+      if (calls++ === step) throw Error(`answer lost for ${args[1]}`);
+      return answer;
+    } });
+    assert.deepEqual(receipts.slice(step).map(({ case: name, error, restored }) => [name, error ?? restored]), [
+      [CAPACITY[step]!.name, "the call failed"],
+      ...(step === 1 ? [["final stop: room 1", true]] : []),
+      [`final stop: room ${step + 1}`, "the room's play has no answer the run can trust, so the room was left as it is"],
+    ], `play ${step + 1}`);
+    assert.deepEqual(stops, step === 1 ? [ROOM] : [], `play ${step + 1}: only a room the run knows it started is stopped`);
+    noIds(receipts);
+  }
+});
+
+test("a final stop counts only when the room's player took it and emptied its queue", async (t) => {
+  const altered: [string, (a: Players & { status: number }) => unknown][] = [
+    ["the queue left full", (a) => ({ ...a, players: a.players.map((p) => p.received.length ? { ...p, queued: 1 } : p) })],
+    ["the stop reaching no player", (a) => ({ ...a, players: a.players.map((p) => ({ ...p, received: [] })) })],
+    ["a refused stop", (a) => ({ ...a, status: 403, players: a.players.map((p) => ({ ...p, received: [] })) })],
+  ];
+  for (const [label, change] of altered) {
+    const run = seated(staging(t, { pool: 2 }));
+    let calls = 0;
+    const receipts = await runCapacity({ ...run, revision: REVISION, fixture: ROOMS, probe: async (...args: [string, string, string, string]) => {
+      if (calls++ === 2) throw Error("probe down");
+      const answer = await run.probe(...args) as Players & { status: number };
+      return args[0] === "stop" ? change(answer) : answer;
+    } });
+    assert.deepEqual(receipts.slice(-2), [1, 2].map((room) => ({ case: `final stop: room ${room}`, restored: false, error: "the stop was not confirmed" })), label);
+  }
+});
