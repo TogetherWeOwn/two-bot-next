@@ -44,6 +44,9 @@
 //! disabled categories are not ingested at runtime.
 
 use two_bot_core::database_tls::TlsPolicy;
+use two_bot_core::voice_seeding_store::{
+    leaderboard_opted_out, set_leaderboard_opt_out, HideSource,
+};
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_testsupport::TestDatabase;
 
@@ -441,6 +444,51 @@ async fn support_hide_is_dry_by_default_and_leaves_the_members_own_choice() {
         .status
         .success());
     assert_eq!(sources().await, ["discord"]);
+    db.close().await;
+    fixture.close().await.expect("drop disposable database");
+}
+
+/// Runs the statements of the last release that kept one row per member. It
+/// clears every source at once and shows analytics opt-outs on the XP board, so
+/// after a rollback it must reach neither the boards nor the hides.
+#[tokio::test]
+async fn a_rolled_back_release_cannot_rank_members_or_change_a_hide() {
+    let Some((fixture, db)) = database().await else {
+        return;
+    };
+    let (guild, member) = (GUILD_A.parse().unwrap(), MEMBER_A.parse().unwrap());
+    let sources = [HideSource::Discord, HideSource::Web, HideSource::Support];
+    for source in sources {
+        set_leaderboard_opt_out(db.pool(), guild, member, source, true)
+            .await
+            .expect("hide");
+    }
+    let mut reached = Vec::new();
+    for statement in [
+        "SELECT xp.member_id FROM member_season_xp xp
+         WHERE xp.guild_id = $1 AND xp.member_id = $2
+           AND NOT EXISTS (SELECT FROM member_leaderboard_opt_outs o
+                           WHERE o.guild_id = $1 AND o.member_id = xp.member_id)",
+        "INSERT INTO member_leaderboard_opt_outs (guild_id, member_id) VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+        "DELETE FROM member_leaderboard_opt_outs WHERE guild_id = $1 AND member_id = $2",
+    ] {
+        let result = sqlx::query(statement)
+            .bind(GUILD_A)
+            .bind(MEMBER_A)
+            .execute(db.pool())
+            .await;
+        if result.is_ok() {
+            reached.push(statement);
+        }
+    }
+    for source in sources {
+        let hidden = leaderboard_opted_out(db.pool(), guild, member, source)
+            .await
+            .expect("hide");
+        assert!(hidden, "{source:?} was cleared by {reached:#?}");
+    }
+    assert!(reached.is_empty(), "{reached:#?}");
     db.close().await;
     fixture.close().await.expect("drop disposable database");
 }
