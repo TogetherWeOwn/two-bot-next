@@ -149,6 +149,38 @@ const busy = async (sessions, channels) => {
   }
 };
 const BUSY = "a fixture room already has a session or a player holds a queue, so the run touched nothing";
+const notOurs = (slot, done) => `room ${slot + 1}'s player is not the one the run started, so ${done}`;
+const UNTRUSTED = "the room's play has no answer the run can trust, so the room was left as it is";
+/** Whether a stop's answer shows `identity`, the room's recorded player, took exactly that stop and emptied its queue. */
+const stopped = (answer, identity, revision) => {
+  const takers = isPlayers(answer.players) ? answer.players.filter(({ received }) => received.length) : [];
+  return outcome({ ...answer, action: "stop" }, 0n, revision) === "allowed" && takers.length === 1 && takers[0].identity === identity
+    && takers[0].received.join() === "stop" && takers[0].queued === 0;
+};
+
+/**
+ * Releases the run's own player `identity` from `channels[slot]`. A room read as unbound with that player's queue empty
+ * is already released. A room still bound to that player is stopped by `stop`, which counts only from that player's
+ * answer and a read showing the room released after it. A room bound to anyone else is left as it is, and so is one whose
+ * stop cannot be sent safely: `stop` throws a Fault saying why.
+ */
+async function release({ sessions, channels, slot, identity, stop, revision }) {
+  const free = ({ rooms, queued }) => rooms[slot] === null && queued[identity - 1] === 0;
+  try {
+    const found = await holders(sessions, channels);
+    if (free(found)) return { restored: true };
+    if (found.rooms[slot] !== identity) return { restored: false, error: notOurs(slot, "the room was left as it is") };
+    if (stopped(await stop(), identity, revision) && free(await holders(sessions, channels))) return { restored: true };
+  } catch (failure) {
+    if (failure instanceof Fault) return { restored: false, error: failure.message };
+  }
+  return { restored: false, error: "the stop was not confirmed" };
+}
+/** Throws unless `member` is in `room`, so a final stop is sent only by a member Discord places there. */
+async function seated(discord, member, room) {
+  const where = await presence(discord, member, room);
+  if (where !== "room") throw new Fault(`presence was ${where}, so the room's session was left as it is`);
+}
 
 /**
  * What a call held at the probe while the run changed Discord proves. The change counts only when the call was held at
@@ -267,7 +299,12 @@ export async function restore({ discord, journal, fixture }) {
 
 /**
  * Checks the fixture is TWO Staging's and that neither room has a session nor any player a queue, snapshots the member's
- * overwrite, then runs every case and restores after each.
+ * overwrite, then runs every case and restores after each. A play that starts a session is the run's only when its answer
+ * names the one player that took it and the room then reads bound to that player; the run records it before any later
+ * read can fail. Before each case both rooms must still be bound as recorded, an allowed step counts only from the
+ * room's recorded player, and a stop only when that player took it and emptied its queue. After the final restore the
+ * run releases each player it still holds (see `release`), and reports, apart from the room's settings, any room whose
+ * play reached a player it cannot name: that session is left alone.
  */
 export async function runCases({ revision, fixture, probe, control, sessions, discord, journal, cases = CASES }) {
   const { guild, room, other, member, absent } = fixture;
@@ -289,6 +326,11 @@ export async function runCases({ revision, fixture, probe, control, sessions, di
   // After a case's restore the run has nothing of its own in place, so the journal says so instead of being cleared.
   const settled = { ...journal, clear: () => journal.write({ room, member, original, applied: null }) };
   const receipts = [];
+  const channels = [room, other];
+  // The player the run started in each room and has not confirmed stopped, and the rooms whose play reached a player
+  // the run cannot name.
+  const owned = [null, null];
+  const unsure = new Set();
   // Each player's queue after the last answer: a late refusal must leave them all as they were.
   let queued;
   const denying = (bits) => ({ allow: String(BigInt(original?.allow ?? 0) & ~bits), deny: String(BigInt(original?.deny ?? 0) | bits) });
@@ -297,7 +339,10 @@ export async function runCases({ revision, fixture, probe, control, sessions, di
       const id = caller === "present" ? member : absent;
       const needs = caller === "present" ? "room" : "none";
       const receipt = { case: name, action, expected: expect[revision] };
+      const slot = where === "room" ? 0 : 1;
       try {
+        const bound = (await holders(sessions, channels)).rooms.findIndex((identity, at) => identity !== owned[at]);
+        if (bound >= 0) throw new Fault(notOurs(bound, "the run sent nothing"));
         // The member's overwrite this case needs, read back from Discord before and after the call: a write Discord ignored,
         // applied to someone else or undone during the call fails the case whatever the probe answers.
         const wanted = deny ? denying(deny) : original;
@@ -316,12 +361,25 @@ export async function runCases({ revision, fixture, probe, control, sessions, di
         // The answer must echo this exact call: its action, room, member, the fixture guild and a nonce no other call used.
         const sent = { action, channel_id: where === "room" ? room : other, member_id: id, guild_id: guild, nonce: randomBytes(16).toString("hex"),
           ...(late ? { hold: true } : {}) };
+        const starts = action === "play" && owned[slot] === null;
+        if (starts) unsure.add(slot);
         const call = probe(sent.action, sent.channel_id, sent.member_id, sent.nonce, sent.hold);
         // A late case changes Discord only while the call is held, confirms the change, then releases the call.
         const change = late ? await changeWhileHeld({ late, nonce: sent.nonce, call, control, discord, journal, fixture, original, denying }) : undefined;
         const answer = await call;
         if (!echoes(answer, sent)) throw new Fault("the probe's answer is not for this call");
         if (!wellFormed(answer)) throw new Fault("the probe's answer is malformed");
+        const takers = isPlayers(answer.players) ? answer.players.filter(({ received }) => received.length) : undefined;
+        if (starts && takers?.length === 0) unsure.delete(slot);
+        if (starts && takers?.length === 1
+          && await holders(sessions, channels).then(({ rooms }) => rooms[slot] === takers[0].identity, () => false)) {
+          owned[slot] = takers[0].identity;
+          unsure.delete(slot);
+        }
+        // Confirmed before the later reads, so a stop the run saw taken is not sent again.
+        const mine = owned[slot] !== null && (action === "stop" ? stopped(answer, owned[slot], revision)
+          : takers?.length === 1 && takers[0].identity === owned[slot]);
+        if (action === "stop" && mine) owned[slot] = null;
         if (late === "move") {
           // Still in the room the run moved them to, so the call's last reads found them there.
           change.kept = await discord.voice(member).catch(() => undefined) === other;
@@ -332,8 +390,9 @@ export async function runCases({ revision, fixture, probe, control, sessions, di
           if (late) change.kept = same(overwriteIn(await discord.channel(room), fixture, member), denying(late));
           else await inEffect("after");
         }
-        const result = late ? lateOutcome({ ...answer, action }, { ...change, before: queued }, late === "move" ? 0n : late, revision)
+        const said = late ? lateOutcome({ ...answer, action }, { ...change, before: queued }, late === "move" ? 0n : late, revision)
           : outcome({ ...answer, action }, deny, revision);
+        const result = said === "allowed" && !mine ? "unproven" : said;
         Object.assign(receipt, { presence: needs, ...(late ? { change: result === "unverified" ? "unverified" : "confirmed" } : {}),
           status: answer.status, outcome: result });
         queued = isPlayers(answer.players) ? queues(answer.players) : undefined;
@@ -352,6 +411,18 @@ export async function runCases({ revision, fixture, probe, control, sessions, di
     }
   } finally {
     receipts.push({ case: "final restore", ...await restore({ discord, fixture, journal }) });
+    for (const at of [0, 1]) {
+      if (owned[at] === null) continue;
+      const stop = async () => {
+        await seated(discord, member, channels[at]);
+        const sent = { action: "stop", channel_id: channels[at], member_id: member, guild_id: guild, nonce: randomBytes(16).toString("hex") };
+        const answer = await probe(sent.action, sent.channel_id, sent.member_id, sent.nonce);
+        if (!echoes(answer, sent)) throw new Fault("the probe's answer is not for this call");
+        return answer;
+      };
+      receipts.push({ case: `final stop: room ${at + 1}`, ...await release({ sessions, channels, slot: at, identity: owned[at], stop, revision }) });
+    }
+    for (const at of [...unsure].sort()) receipts.push({ case: `final stop: room ${at + 1}`, restored: false, error: UNTRUSTED });
   }
   return receipts;
 }
@@ -455,17 +526,12 @@ export async function runCapacity({ revision, fixture, probe, sessions, discord 
     if (!wellFormed(answer) || !isPlayers(answer.players)) throw new Fault("the probe's answer is malformed");
     return answer;
   };
-  const stopped = (answer, identity) => {
-    const takers = answer.players.filter(({ received }) => received.length);
-    return outcome({ ...answer, action: "stop" }, 0n, revision) === "allowed" && takers.length === 1 && takers[0].identity === identity
-      && takers[0].received.join() === "stop" && takers[0].queued === 0;
-  };
   try {
     for (const { name, room, member, action, expect } of CAPACITY) {
       const needs = room === member ? "room" : "elsewhere";
       const receipt = { case: name, action, expected: expect };
       try {
-        if ((await holders(sessions, rooms)).rooms[room] !== owned[room]) throw new Fault(`room ${room + 1}'s player is not the one the run started, so the run sent nothing`);
+        if ((await holders(sessions, rooms)).rooms[room] !== owned[room]) throw new Fault(notOurs(room, "the run sent nothing"));
         const where = await presence(discord, members[member], rooms[room]);
         if (where !== needs) throw new Fault(`presence was ${where}, the case needs ${needs}`);
         if (action === "play" && owned[room] === null) unsure.add(room);
@@ -484,7 +550,7 @@ export async function runCapacity({ revision, fixture, probe, sessions, discord 
           unsure.delete(room);
           if (takers.length) owned[room] = taker;
         }
-        if (action === "stop" && held !== null && stopped(answer, held) && queuesKept) owned[room] = null;
+        if (action === "stop" && held !== null && stopped(answer, held, revision) && queuesKept) owned[room] = null;
         before = queues(answer.players);
         const after = await presence(discord, members[member], rooms[room]);
         if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
@@ -499,25 +565,11 @@ export async function runCapacity({ revision, fixture, probe, sessions, discord 
   } finally {
     // Each room still the run's is stopped by its own member, and only while it is bound to the player the run started.
     for (const room of [0, 1, 2]) {
-      const identity = owned[room];
-      if (identity === null) continue;
-      // Unbound with its player's queue empty: the room is already as the run found it.
-      const absent = ({ rooms: now, queued }) => now[room] === null && queued[identity - 1] === 0;
-      let error = "the stop was not confirmed";
-      const restored = await (async () => {
-        const found = await holders(sessions, rooms);
-        if (absent(found)) return true;
-        if (found.rooms[room] !== identity) {
-          error = `room ${room + 1}'s player is not the one the run started, so the room was left as it is`;
-          return false;
-        }
-        return stopped(await call(room, room, "stop"), identity) && absent(await holders(sessions, rooms));
-      })().catch(() => false);
-      receipts.push({ case: `final stop: room ${room + 1}`, restored, ...(restored ? {} : { error }) });
+      if (owned[room] === null) continue;
+      const restored = await release({ sessions, channels: rooms, slot: room, identity: owned[room], stop: async () => (await seated(discord, members[room], rooms[room]), call(room, room, "stop")), revision });
+      receipts.push({ case: `final stop: room ${room + 1}`, ...restored });
     }
-    for (const room of [...unsure].sort()) {
-      receipts.push({ case: `final stop: room ${room + 1}`, restored: false, error: "the room's play has no answer the run can trust, so the room was left as it is" });
-    }
+    for (const room of [...unsure].sort()) receipts.push({ case: `final stop: room ${room + 1}`, restored: false, error: UNTRUSTED });
   }
   return receipts;
 }

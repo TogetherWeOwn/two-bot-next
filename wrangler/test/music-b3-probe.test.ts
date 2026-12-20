@@ -137,6 +137,9 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
   return { env, call, probe, control, sessions, discord, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
 }
 
+// The player a cut-off run started, released after its room's settings are restored.
+const RELEASED = { case: "final stop: room 1", restored: true };
+const named = (receipts: Record<string, unknown>[], name: string) => receipts.find(({ case: at }) => at === name);
 const existing = (run: ReturnType<typeof staging>) => assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), EXISTING);
 const restoredBy = async (...args: Parameters<typeof restore>) => (await restore(...args)).restored;
 
@@ -234,7 +237,8 @@ test("a failed setup, a failed call or a cut-off run still leaves the member's o
     return refusedSetup.discord.put(...args);
   } };
   const setup = await runCases({ ...refusedSetup, discord: flaky, revision: REVISION });
-  assert.deepEqual(setup.at(-2), { case: "present, Use Application Commands denied: play", action: "play", expected: REVISION === "candidate" ? "refused" : "allowed",
+  assert.deepEqual(setup.at(-1), RELEASED);
+  assert.deepEqual(named(setup, "present, Use Application Commands denied: play"), { case: "present, Use Application Commands denied: play", action: "play", expected: REVISION === "candidate" ? "refused" : "allowed",
     error: "the call failed", restored: true, ok: false });
   existing(refusedSetup);
 
@@ -245,6 +249,7 @@ test("a failed setup, a failed call or a cut-off run still leaves the member's o
   assert.deepEqual(receipts.map(({ case: name, restored, error }) => [name, restored, error]).slice(3), [
     ["present, Use Application Commands denied: play", true, "the call failed"],
     ["final restore", true, undefined],
+    ["final stop: room 1", true, undefined],
   ]);
   existing(failedCall);
 
@@ -293,7 +298,7 @@ test("a change to the listener's overwrite made outside the run stays, and the r
     assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), edited, `${label}: the edit stays`);
     assert.deepEqual(run.writes, writes, `${label}: the run wrote only its own denial`);
     assert.ok(receipts.some((receipt) => receipt.ok === false && receipt.case !== "final restore"), `${label}: a case fails`);
-    assert.deepEqual(receipts.at(-1), { case: "final restore", restored: false, error: kept }, label);
+    assert.deepEqual(receipts.slice(-2), [{ case: "final restore", restored: false, error: kept }, RELEASED], label);
     assert.notEqual(run.saved(), null, `${label}: the journal stays for an operator`);
     assert.deepEqual(await restore(run), { restored: false, error: kept }, `${label}: a repeat restore still writes nothing`);
     assert.deepEqual(run.writes, writes, `${label}: still only the run's own write`);
@@ -540,6 +545,7 @@ test("on either revision, a denial that is not in effect for the member before a
   assert.deepEqual(receipts.map(({ case: name, ok, error }) => [name, ok, error]).slice(3), [
     ["present, Use Application Commands denied: play", false, "the case's overwrite was not in effect before the call"],
     ["final restore", undefined, undefined],
+    ["final stop: room 1", undefined, undefined],
   ], "a denial write Discord ignored stops the run instead of passing as allowed");
   const elsewhere = staging(t);
   const misdirected = { ...elsewhere.discord, put: (room: string, _member: string, bits: { allow: string; deny: string }) => elsewhere.discord.put(room, ABSENT, bits) };
@@ -909,7 +915,10 @@ test("a late change counts only when the run saw it in Discord while the play wa
     const receipts = await runCases({ ...run, revision: REVISION, cases, ...change(run) });
     const held = heldCase(receipts);
     assert.deepEqual([held?.change, held?.outcome, held?.ok], ["unverified", "unverified", false], label);
-    assert.deepEqual(receipts.at(-1), { case: "final restore", restored: true }, label);
+    assert.deepEqual(named(receipts, "final restore"), { case: "final restore", restored: true }, label);
+    assert.ok(receipts.every(({ restored }) => restored !== false), `${label}: nothing is left unreleased`);
+    assert.deepEqual(await run.sessions([ROOM, OTHER], "af".repeat(16)), { request: { action: "rooms", channels: [ROOM, OTHER], nonce: "af".repeat(16) },
+      rooms: [null, null], players: [{ identity: 1, queued: 0 }] }, `${label}: no session is left`);
     assert.deepEqual([run.voice[MEMBER], run.saved()], [ROOM, null], `${label}: the member is back in the room, the journal cleared`);
     existing(run);
     noIds(receipts, label);
@@ -962,7 +971,7 @@ test("a late case that fails after its change, or a run cut off mid-move, still 
     } });
     const failed = heldCase(receipts);
     assert.deepEqual([failed?.error, failed?.restored, failed?.ok], ["the call failed", true, false]);
-    assert.deepEqual(receipts.at(-1), { case: "final restore", restored: true });
+    assert.deepEqual(receipts.slice(-2), [{ case: "final restore", restored: true }, RELEASED]);
     assert.deepEqual([run.voice[MEMBER], run.saved()], [ROOM, null]);
     existing(run);
     noIds(receipts);
@@ -1138,7 +1147,9 @@ test("a member moved by someone else after the run's move stays there, and the r
     ["unverified", false, "the listener was moved outside the run, so they were left where they are", false]);
   assert.deepEqual([run.voice[MEMBER], run.writes], [THIRD, ["move"]]);
   assert.notEqual(run.saved(), null, "the journal stays for the cleanup step and an operator");
-  assert.deepEqual(receipts.at(-1), { case: "final restore", restored: false, error: "the listener was moved outside the run, so they were left where they are" });
+  assert.deepEqual(receipts.slice(-2), [{ case: "final restore", restored: false, error: "the listener was moved outside the run, so they were left where they are" },
+    { case: "final stop: room 1", restored: false, error: "presence was elsewhere, so the room's session was left as it is" }]);
+  assert.deepEqual((await run.sessions([ROOM, OTHER], "af".repeat(16))).rooms, [1, null], "the session is left for an operator, not stopped from elsewhere");
 });
 
 test("a play that started before a failed read still has its player released, so the same fixture runs clean again", async (t) => {
@@ -1280,7 +1291,7 @@ test("a stop the run cannot confirm keeps its room until the final stop or a rea
 test("the hold ends before the play's 3 s lookup deadline, and a late release or a slow change is never evidence and changes nothing late", async (t) => {
   // Released after the hold ran out: the play went on before its deadline, so its answer is no 422 and proves nothing.
   const late = staging(t);
-  const answers: { status: number; hold: string }[] = [];
+  const answers: { status: number; hold: string; request: { hold?: true } }[] = [];
   let left = Infinity;
   const released = await runCases({ ...late, revision: REVISION, cases: [CASES[0]!, LATE],
     probe: async (...args: [string, string, string, string, boolean?]) => { const answer = await late.probe(...args); answers.push(answer); return answer; },
@@ -1291,7 +1302,8 @@ test("the hold ends before the play's 3 s lookup deadline, and a late release or
       return answer;
     } });
   assert.ok(left > 0 && left <= 2_000, "the probe holds a play for at most 2 s of the lookup's 3 s");
-  assert.deepEqual([answers.at(-1)?.hold, answers.at(-1)?.status === 422], ["expired", false]);
+  const answer = answers.find(({ request }) => request.hold);
+  assert.deepEqual([answer?.hold, answer?.status === 422], ["expired", false]);
   const held = heldCase(released);
   assert.deepEqual([held?.change, held?.outcome, held?.restored, held?.ok], ["unverified", "unverified", true, false]);
   existing(late);
@@ -1307,4 +1319,80 @@ test("the hold ends before the play's 3 s lookup deadline, and a late release or
   assert.deepEqual([slow.writes, slow.saved()], [[], null]);
   existing(slow);
   noIds([released, receipts]);
+});
+
+const EMPTY = (channels: string[], nonce: string, pool = 1) => ({ request: { action: "rooms", channels, nonce }, rooms: channels.map(() => null),
+  players: Array.from({ length: pool }, (_, at) => ({ identity: at + 1, queued: 0 })) });
+const STOP_CASES = [CASES[0]!, CASES[1]!, CASES.find(({ name }) => name === "present, permitted: stop")!, CASES.find(({ name }) => name === "after stop: resume")!];
+
+test("a normal or move run cut off after its play releases its own player, leaving the room empty and the next run clean", async (t) => {
+  for (const [mode, cases] of [["run", CASES], ["move", MOVE_CASES]] as const) {
+    const run = staging(t);
+    let fail = false;
+    const receipts = await runCases({ ...run, revision: REVISION, cases, probe: async (...args: [string, string, string, string, boolean?]) => {
+      const answer = await run.probe(...args) as { status: number };
+      if (args[0] === "play" && answer.status === 204) fail = true;
+      return answer;
+    }, discord: { ...run.discord, voice: async (id: string) => {
+      if (fail) { fail = false; throw Error(`read failed for ${id}`); }
+      return run.discord.voice(id);
+    } } });
+    assert.deepEqual(receipts.map(({ case: name, error, restored }) => [name, error ?? restored]), [
+      ["present, permitted: play", "presence changed to unknown during the call"], ["final restore", true], ["final stop: room 1", true]], mode);
+    assert.deepEqual(await run.sessions([ROOM, OTHER], "af".repeat(16)), EMPTY([ROOM, OTHER], "af".repeat(16)), `${mode}: the room is empty`);
+    const again = await runCases({ ...run, revision: REVISION, cases });
+    assert.deepEqual(again.filter(({ ok, restored }) => ok === false || restored === false), [], `${mode}: the next run is clean`);
+    assert.equal(again.at(-1)?.case, "final restore", `${mode}: and its own stop needed no final stop`);
+    existing(run);
+    noIds(receipts, mode);
+  }
+});
+
+test("a control or stop counts only from the run's own player, and a stop only when it empties the queue, whatever cleanup does after", async (t) => {
+  const swap = (a: Players) => ({ ...a, players: [{ ...a.players[1]!, identity: 1 }, { ...a.players[0]!, identity: 2 }] });
+  const full = (a: Players) => ({ ...a, players: a.players.map((p) => p.received.length ? { ...p, queued: 1 } : p) });
+  for (const [label, action, change, pool] of [["a resume shown on another player", "resume", swap, 2], ["a stop shown on another player", "stop", swap, 2],
+    ["a stop that leaves a queue", "stop", full, 1]] as const) {
+    const run = staging(t, { pool });
+    const receipts = await runCases({ ...run, revision: REVISION, cases: STOP_CASES, probe: async (...args: [string, string, string, string, boolean?]) => {
+      const answer = await run.probe(...args) as Players;
+      return args[0] === action ? change(answer) : answer;
+    } });
+    const changed = receipts.find((receipt) => receipt.action === action)!;
+    assert.deepEqual([changed.outcome, changed.ok], ["unproven", false], label);
+    assert.ok(receipts.every(({ restored }) => restored !== false), `${label}: the run's own player is still released`);
+    assert.deepEqual(await run.sessions([ROOM, OTHER], "af".repeat(16)), EMPTY([ROOM, OTHER], "af".repeat(16), pool), `${label}: the room is empty`);
+    noIds(receipts, label);
+  }
+});
+
+test("a normal run sends nothing more to a room bound to a player it did not start, and leaves a session it cannot name alone", async (t) => {
+  // Once the first play is proven the run's (preflight, the case's check and the proof are the first three reads), the
+  // room reads as bound to the other pool player: no later case and no final stop is sent.
+  const crossed = staging(t, { pool: 2 });
+  const sent: string[] = [];
+  let reads = 0;
+  const receipts = await runCases({ ...crossed, revision: REVISION, cases: STOP_CASES,
+    probe: async (...args: [string, string, string, string, boolean?]) => (sent.push(args[0]), crossed.probe(...args)),
+    sessions: async (channels: string[], nonce: string) => {
+      const answer = await crossed.sessions(channels, nonce) as { rooms: (number | null)[] };
+      return ++reads > 3 ? { ...answer, rooms: answer.rooms.map((identity) => identity && 3 - identity) } : answer;
+    } });
+  assert.deepEqual(receipts.slice(1).map(({ case: name, error, restored }) => [name, error ?? restored]), [
+    [CASES[1]!.name, NOT_OURS(1, "the run sent nothing")], ["final restore", true], ["final stop: room 1", NOT_OURS(1, "the room was left as it is")]]);
+  assert.deepEqual(sent, ["play"]);
+  // The play's answer is lost: the run cannot name the player it reached, so it reports the room and sends no stop.
+  const lost = staging(t);
+  const stops: string[] = [];
+  const unsure = await runCases({ ...lost, revision: REVISION, cases: STOP_CASES, probe: async (...args: [string, string, string, string, boolean?]) => {
+    if (args[0] === "stop") stops.push(args[1]);
+    const answer = await lost.probe(...args);
+    if (args[0] === "play") throw Error(`answer lost for ${args[1]}`);
+    return answer;
+  } });
+  assert.deepEqual(unsure.map(({ case: name, error, restored }) => [name, error ?? restored]), [[CASES[0]!.name, "the call failed"], ["final restore", true],
+    ["final stop: room 1", "the room's play has no answer the run can trust, so the room was left as it is"]]);
+  assert.deepEqual([stops, (await lost.sessions([ROOM], "af".repeat(16))).rooms], [[], [1]], "the session is left for an operator");
+  existing(lost);
+  noIds([receipts, unsure]);
 });
