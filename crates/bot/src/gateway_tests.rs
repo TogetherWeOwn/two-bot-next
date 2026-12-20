@@ -35,6 +35,7 @@ mod commands;
 mod custom_composition;
 mod dispatch_cause;
 mod duplicate_refusal;
+mod event_replay_bench;
 mod force_identify;
 mod guild_dispatch_capture;
 mod member_journey;
