@@ -17,8 +17,9 @@ use twilight_model::{
 use two_bot_core::{
     classify,
     community_store::{
-        member_join_fact, member_join_metadata, message_fact, rules_accepted_fact,
-        voice_ended_fact, voice_started_fact, CommunityStoreError, FactWrite, MessageFactInput,
+        member_join_fact, member_join_metadata, message_fact, record_facts_batch,
+        rules_accepted_fact, voice_ended_fact, voice_started_fact, CommunityStoreError, FactWrite,
+        MessageFactInput,
     },
     leveling::{
         leaderboard_reply_for_season, level_for_xp, plan_reward_roles, rank_text, season_id_for_ms,
@@ -630,6 +631,98 @@ impl DeferredCommunityFacts {
         guard.complete = true;
         Ok(inserted)
     }
+
+    /// True if any fact is queued or if the buffer mutex is poisoned (so the
+    /// caller still enters drain and observes the poison error).
+    pub fn has_pending_or_poisoned(&self) -> bool {
+        match self.0.lock() {
+            Ok(state) => {
+                !state.pending.is_empty() || !state.rules.is_empty() || !state.joins.is_empty()
+            }
+            Err(_) => true,
+        }
+    }
+
+    /// Persist every buffered fact in a single atomic transaction. Used by the
+    /// batched gateway writer; preserves identical requeue semantics on error or
+    /// cancellation.
+    pub async fn drain_batch(&self) -> Result<usize, CommunityFactsError> {
+        let (pool, config, mut guard) = {
+            let mut state = self.0.lock().map_err(|_| CommunityFactsError::Poisoned)?;
+            let Some(pool) = state.pool.clone() else {
+                if !state.capture_armed {
+                    state.pending.clear();
+                    state.rules.clear();
+                    state.joins.clear();
+                }
+                return Ok(0);
+            };
+            if state.pending.is_empty() && state.rules.is_empty() && state.joins.is_empty() {
+                return Ok(0);
+            }
+            let guard = DrainRequeue {
+                state: Arc::clone(&self.0),
+                pending: std::mem::take(&mut state.pending),
+                rules: std::mem::take(&mut state.rules),
+                joins: std::mem::take(&mut state.joins),
+                pending_done: 0,
+                rules_done: 0,
+                joins_done: 0,
+                complete: false,
+            };
+            (pool, state.config.clone(), guard)
+        };
+        let total = guard.pending.len() + guard.rules.len() + guard.joins.len();
+        let mut all = Vec::with_capacity(total);
+        all.extend(guard.pending.iter().cloned());
+        for write in &guard.rules {
+            let input = ClassifyInput {
+                guild_id: write.guild_id.to_string(),
+                actor_id: write.member_id.to_string(),
+                is_bot: write.is_bot,
+                webhook_id: None,
+                is_staff_automation: false,
+                is_raid: false,
+                is_staging: false,
+                is_test: false,
+            };
+            let verdict = classify(&config, &input);
+            all.push(rules_accepted_fact(
+                &input.guild_id,
+                &input,
+                &write.occurred_at,
+                &write.source_event_id,
+                &write.source,
+                verdict,
+                None,
+            ));
+        }
+        for write in &guard.joins {
+            let input = ClassifyInput {
+                guild_id: write.guild_id.to_string(),
+                actor_id: write.member_id.to_string(),
+                is_bot: write.is_bot,
+                webhook_id: None,
+                is_staff_automation: false,
+                is_raid: false,
+                is_staging: false,
+                is_test: false,
+            };
+            let verdict = classify(&config, &input);
+            all.push(member_join_fact(
+                &input.guild_id,
+                &input,
+                &write.occurred_at,
+                &write.source_event_id,
+                &write.source,
+                verdict,
+                member_join_metadata(write.inviter_id),
+            ));
+        }
+        let inserted = record_facts_batch(&pool, &all).await?;
+        guard.complete = true;
+        Ok(inserted)
+    }
 }
 
 fn voice_classify(
@@ -1202,6 +1295,23 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     /// move's end+start pair buffers two rows for one frame.
     pub async fn drain_facts(&self) -> Result<usize, CommunityFactsError> {
         self.facts.drain().await
+    }
+
+    /// Persist all buffered community facts in one atomic transaction.
+    pub async fn drain_facts_batch(&self) -> Result<usize, CommunityFactsError> {
+        self.facts.drain_batch().await
+    }
+
+    /// True if any community fact is buffered or the facts mutex is poisoned.
+    #[must_use]
+    pub fn has_pending_facts(&self) -> bool {
+        self.facts.has_pending_or_poisoned()
+    }
+
+    /// True when the async leveling XP runtime is configured.
+    #[must_use]
+    pub fn has_leveling_runtime(&self) -> bool {
+        self.runtime.is_some()
     }
 
     /// Whether a dispatch can write community facts or awards outside the

@@ -1638,20 +1638,22 @@ fn apply_dispatch<I: InviteSource>(
         // the buffer. A failed write never stalls the worker (audit
         // precedent): warn and continue; the scorecard fails closed on
         // missing coverage.
-        let drained = handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()));
-        count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
-        match drained {
-            Ok(Ok(_)) => {}
-            Ok(Err(error)) => {
-                if !hold_cursor_on_facts_poison(&error, &mut dispatch_error) {
-                    tracing::warn!(
-                        error = %error,
-                        "gateway community facts dispatch failed"
-                    );
+        if group.is_none() && pipeline.has_pending_facts() {
+            let drained = handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()));
+            count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
+            match drained {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => {
+                    if !hold_cursor_on_facts_poison(&error, &mut dispatch_error) {
+                        tracing::warn!(
+                            error = %error,
+                            "gateway community facts dispatch failed"
+                        );
+                    }
                 }
-            }
-            Err(_) => {
-                tracing::warn!("gateway community facts dispatch timed out");
+                Err(_) => {
+                    tracing::warn!("gateway community facts dispatch timed out");
+                }
             }
         }
         // A Blocked receipt-callback exhaustion leaves the command
@@ -2729,7 +2731,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
 
             let operation = (|| {
                 let queued = worker.queued_len().min(FunnelDispatch::MAX_BATCH_SIZE - 1);
-                if queued == 0 || pipeline.has_dispatch_side_effects() {
+                if queued == 0 || pipeline.has_leveling_runtime() {
                     return apply(work, None);
                 }
                 let group_messages = automod.is_none();
@@ -2780,6 +2782,30 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let deadline = pending.iter().fold(last.deadline, |earliest, pending| {
                     earliest.min(pending.deadline)
                 });
+                if pipeline.has_pending_facts() {
+                    let drained = handle
+                        .block_on(tokio::time::timeout(deadline, pipeline.drain_facts_batch()));
+                    count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
+                    match drained {
+                        Ok(Ok(_)) => {}
+                        Ok(Err(error)) => {
+                            let mut poison_error = None;
+                            if hold_cursor_on_facts_poison(&error, &mut poison_error) {
+                                two_bot_core::metrics::global().checkpoint_failure("pre_commit");
+                                return Err(
+                                    poison_error.unwrap_or_else(community_facts_poison_failure)
+                                );
+                            }
+                            tracing::warn!(
+                                error = %error,
+                                "gateway community facts batch dispatch failed"
+                            );
+                        }
+                        Err(_) => {
+                            tracing::warn!("gateway community facts batch dispatch timed out");
+                        }
+                    }
+                }
                 let mut writes = Vec::with_capacity(pending.len());
                 let mut timers = Vec::with_capacity(pending.len());
                 let mut deferred_voices = Vec::new();
