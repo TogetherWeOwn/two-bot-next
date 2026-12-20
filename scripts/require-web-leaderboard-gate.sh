@@ -36,7 +36,7 @@ for target in "${targets[@]}"; do
     if gated "$target"; then continue 2; fi
     if [ "$attempt" -lt 3 ]; then sleep 5; fi
   done
-  echo "::error::The website's leaderboard gate does not answer $target. Deploy the website first."
+  echo "::error::The website's leaderboard gate does not answer $target. Run the website's deploy first. It attaches the gate, then stops until this migration is applied."
   exit 1
 done
 echo "The website's leaderboard gate answers every address."

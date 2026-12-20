@@ -2658,35 +2658,40 @@ boards back: it would show members who chose to be hidden.
 
 #### First rollout
 
-The website goes first. Its older versions show members this release hides, and
-0511 does not change that. The website's deploy puts a permanent gate in front of
-its member board before anything else, so every older version is withheld from
-then on, also after a rollback or a revert.
+Each service proves its protection before the other one moves on. No step has a
+deadline, and no step relies on the next one being quick.
+
+Until 0511 applies, this bot shows members who hid only on the website, as it did
+before the rollout. 0511 ends that for every bot version. The website first has to
+hide its own board, because its older versions show members this release hides and
+0511 does not change that. So its deploy attaches a permanent gate, then refuses to
+send anyone to the new website until it reads proof of 0511 from this bot's database.
 
 1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark)
    is installed on both ends. Without it the boards stay unavailable.
-2. Merge the website. Its board answers 503 from then on. From a checkout of its
+2. Merge the website. **Its deploy stops on purpose**, after the gate is on. The old
+   website still serves and its member board answers 503. From a checkout of its
    `main`, `scripts/leaderboard-gate.sh verify` must pass. If it does not, stop
    here: do not merge the bot.
-3. Merge the bot soon after. Until then this bot's boards answer as they did
-   before, without the new hides, and the website pages `leaderboard:hides`
-   every 10 minutes because the live bot refuses its list. The deploy checks the
-   gate on the public site again and refuses 0511 without it. Then 0511 applies,
-   the live build stops answering the leaderboard commands, and the new build
-   withholds them until step 5.
+3. Merge the bot. The deploy checks the gate on the public site again and refuses
+   0511 without it. Then 0511 applies. From that moment the live build stops
+   answering the leaderboard commands, and the new build withholds them until step 6.
 4. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
-5. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
+5. Run the website's `Deploy production` workflow again from `main`. It now finds the
+   proof and finishes. If it stops at the same place, step 3 or 4 is not done.
+6. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
 
 No failed step shows more than before it. Fix the cause and repeat that step:
 
 | What failed | State | Do |
 | --- | --- | --- |
-| Website deploy, before the gate | Unchanged. The old board is still public. | Fix and deploy the website again. Do not merge the bot. |
-| Website deploy, after the gate | The old website serves. Its board is withheld. | Merge a website fix. The bot can wait. |
-| The gate check in `migrate_apply` | 0511 is not applied and the old bot serves. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
-| Bot deploy, after 0511 | See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
+| Website deploy, before the gate | Nothing changed on either service. | Fix and deploy the website again. Do not merge the bot. |
+| Website deploy, after the gate, before 0511 | Expected. The old website serves with its board withheld. The boards here are as before the rollout. | Go on with step 3. To give up instead, revert the website. Its gate stays. |
+| The gate check in `migrate_apply` | 0511 is not applied, the old bot serves, and the website cannot move on. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
+| Bot deploy, after 0511 | The boards here are withheld, whichever build runs. See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
+| Website deploy in step 5, or a website rollback | Both services withhold their boards. | Fix and deploy the website again. |
 
-Never skip the gate check or apply 0511 another way.
+Never skip either check, apply 0511 another way, or move website traffic by hand.
 
 ### Confirm support coverage
 
