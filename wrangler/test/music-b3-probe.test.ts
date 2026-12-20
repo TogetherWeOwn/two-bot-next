@@ -128,8 +128,13 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
     assert.equal(response.status, 200);
     return response.json();
   };
+  const sessions = async (channels: string[], nonce: string) => {
+    const response = await call({ action: "rooms", channels, nonce });
+    assert.equal(response.status, 200);
+    return response.json();
+  };
   const fixture = { guild: GUILD, room: ROOM, other: OTHER, member: MEMBER, absent: ABSENT };
-  return { env, call, probe, control, discord, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
+  return { env, call, probe, control, sessions, discord, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
 }
 
 const existing = (run: ReturnType<typeof staging>) => assert.deepEqual(run.overwrites.get(`${ROOM}:${MEMBER}`), EXISTING);
@@ -940,6 +945,7 @@ test("a late refusal counts only with every player's queue as it was and the hol
   assert.equal(lateOutcome(answer, seen, 1n << 10n), "unproven", "a refusal for another bit than the run denied");
   for (const missing of ["held", "confirmed", "kept"]) assert.equal(lateOutcome(answer, { ...seen, [missing]: false }, CONNECT), "unverified", missing);
   for (const hold of ["expired", "unused", null, undefined]) assert.equal(lateOutcome({ ...answer, hold } as never, seen, CONNECT), "unverified", `hold ${hold}`);
+  assert.equal(lateOutcome({ ...answer, status: 422 }, seen, CONNECT), "unverified", "a play whose lookup ran out under the hold");
   const started = { ...answer, status: 204, received: ["enqueue"] };
   assert.equal(lateOutcome(started, seen, CONNECT), "stale start");
   assert.equal(lateOutcome(started, { ...seen, confirmed: false }, CONNECT), "unverified", "a start after an unconfirmed change is no stale start");
@@ -1083,15 +1089,19 @@ test("the move and capacity commands print synthetic-player receipts that name n
   }
 });
 
-test("the probe holds only a play, and takes hold requests that name nothing but a nonce", async (t) => {
+test("the probe holds only a play, and takes hold requests that name nothing but a nonce and room reads that name only rooms", async (t) => {
   const run = staging(t);
   const body = { action: "resume", channel_id: ROOM, member_id: MEMBER, nonce: "0f".repeat(16) };
+  const rooms = { action: "rooms", channels: [ROOM], nonce: "0f".repeat(16) };
   for (const input of [{ ...body, hold: true }, { ...body, action: "play", hold: "yes" }, { ...body, action: "play", hold: false },
-    { action: "held", nonce: "0f".repeat(16), channel_id: ROOM }, { action: "release", nonce: "0f" }]) {
+    { action: "held", nonce: "0f".repeat(16), channel_id: ROOM }, { action: "release", nonce: "0f" },
+    { ...rooms, channels: [] }, { ...rooms, channels: [ROOM, ROOM] }, { ...rooms, channels: [ROOM, OTHER, THIRD, "200000000000000004"] },
+    { ...rooms, channels: ROOM }, { ...rooms, channels: [PAST_LAST_ID] }, { ...rooms, member_id: MEMBER }, { ...rooms, nonce: "0f" }]) {
     assert.equal((await run.call(input)).status, 400, JSON.stringify(input));
   }
   assert.deepEqual(await (await run.call({ action: "release", nonce: "0f".repeat(16) })).json(),
     { request: { action: "release", nonce: "0f".repeat(16) }, released: true });
+  assert.deepEqual(await (await run.call(rooms)).json(), { request: rooms, rooms: [null], players: [{ identity: 1, queued: 0 }] });
 });
 
 test("a member moved, gone or unreadable while the play is held is left where they are, and the run changes nothing", async (t) => {
@@ -1187,4 +1197,114 @@ test("a final stop counts only when the room's player took it and emptied its qu
     } });
     assert.deepEqual(receipts.slice(-2), [1, 2].map((room) => ({ case: `final stop: room ${room}`, restored: false, error: "the stop was not confirmed" })), label);
   }
+});
+
+const BUSY = "a fixture room already has a session or a player holds a queue, so the run touched nothing";
+const NOT_OURS = (room: number, sent: string) => `room ${room}'s player is not the one the run started, so ${sent}`;
+
+test("music already playing, in a fixture room or anywhere the pool serves, stops either run before it sends or writes anything", async (t) => {
+  const prior: [string, string, string][] = [[ROOM, MEMBER, "runCases"], [ROOM, MEMBER, "runCapacity"], [THIRD, THIRD_MEMBER, "runCases"]];
+  for (const [room, member, runner] of prior) {
+    const run = seated(staging(t, { pool: 2 }));
+    const label = `${runner}, music in ${room === ROOM ? "the fixture room" : "a room the cases never name"}`;
+    assert.equal((await run.probe("play", room, member, "ab".repeat(16)) as { status: number }).status, 204, label);
+    const read = async () => run.sessions([ROOM, OTHER, THIRD], "ad".repeat(16));
+    const found = await read();
+    let calls = 0;
+    const probe = async (...args: [string, string, string, string]) => (calls++, run.probe(...args));
+    const receipts = runner === "runCases" ? await runCases({ ...run, revision: REVISION, probe }) : await runCapacity({ ...run, revision: REVISION, fixture: ROOMS, probe });
+    assert.deepEqual(receipts, [{ case: "preflight", ok: false, error: BUSY }], label);
+    assert.deepEqual([calls, run.writes, run.saved()], [0, [], null], `${label}: nothing sent, written or journaled`);
+    assert.deepEqual(await read(), found, `${label}: the session and every queue are as they were`);
+    assert.equal((await run.probe("pause", room, member, "ac".repeat(16)) as { status: number }).status, 204, `${label}: the session still plays`);
+    existing(run);
+  }
+});
+
+test("the run controls and stops only the players it started, and counts a final stop only from the recorded player", async (t) => {
+  // Cut off at room 1's pause, with each stop's answer naming the other room's player.
+  const run = seated(staging(t, { pool: 2 }));
+  const swapped = await runCapacity({ ...run, revision: REVISION, fixture: ROOMS, probe: async (...args: [string, string, string, string]) => {
+    if (args[0] === "pause") throw Error("interrupted");
+    const answer = await run.probe(...args) as Players;
+    return args[0] === "stop" ? { ...answer, players: [{ ...answer.players[1]!, identity: 1 }, { ...answer.players[0]!, identity: 2 }] } : answer;
+  } });
+  assert.deepEqual(swapped.slice(2).map(({ case: name, error, restored }) => [name, error ?? restored]), [["room 1: pause", "the call failed"],
+    ["final stop: room 1", "the stop was not confirmed"], ["final stop: room 2", "the stop was not confirmed"]]);
+  noIds(swapped);
+  // After both plays the probe reads each room as bound to the other's player: no pause and no stop is sent.
+  const crossed = seated(staging(t, { pool: 2 }));
+  const sent: string[] = [];
+  let plays = 0;
+  const receipts = await runCapacity({ ...crossed, revision: REVISION, fixture: ROOMS,
+    probe: async (...args: [string, string, string, string]) => (sent.push(args[0]), args[0] === "play" && plays++, crossed.probe(...args)),
+    sessions: async (channels: string[], nonce: string) => {
+      const answer = await crossed.sessions(channels, nonce) as { rooms: (number | null)[] };
+      return plays < 2 ? answer : { ...answer, rooms: answer.rooms.map((identity) => identity && 3 - identity) };
+    } });
+  assert.deepEqual(receipts.slice(2).map(({ case: name, error, restored }) => [name, error ?? restored]), [
+    ["room 1: pause", NOT_OURS(1, "the run sent nothing")],
+    ["final stop: room 1", NOT_OURS(1, "the room was left as it is")], ["final stop: room 2", NOT_OURS(2, "the room was left as it is")]]);
+  assert.deepEqual(sent, ["play", "play"]);
+  noIds(receipts);
+});
+
+test("a stop the run cannot confirm keeps its room until the final stop or a read that shows it unbound and empty", async (t) => {
+  // The stop happened but its answer shows a queue: the final read finds room 1 unbound and its player empty.
+  const shown = seated(staging(t, { pool: 2 }));
+  const stops: string[] = [];
+  const full = await runCapacity({ ...shown, revision: REVISION, fixture: ROOMS, probe: async (...args: [string, string, string, string]) => {
+    const answer = await shown.probe(...args) as Players;
+    if (args[0] !== "stop") return answer;
+    stops.push(args[1]);
+    return stops.length === 1 ? { ...answer, players: answer.players.map((p) => p.received.length ? { ...p, queued: 1 } : p) } : answer;
+  } });
+  assert.deepEqual([full[8]?.outcome, full[8]?.ok], ["unproven", false]);
+  assert.deepEqual(full.slice(10), [{ case: "final stop: room 1", restored: true }, { case: "final stop: room 2", restored: true }]);
+  assert.deepEqual(stops, [ROOM, OTHER], "an unbound, empty room needs no second stop");
+  // The stop never reached the player and its answer says so: room 1 is still bound to it, so the final stop is sent.
+  const lost = seated(staging(t, { pool: 2 }));
+  let first = true;
+  const kept = await runCapacity({ ...lost, revision: REVISION, fixture: ROOMS, probe: async (...args: [string, string, string, string]) => {
+    if (args[0] !== "stop" || args[1] !== ROOM || !first) return lost.probe(...args);
+    first = false;
+    const answer = await lost.probe("pause", ...args.slice(1) as [string, string, string]) as Players & { request: object };
+    return { ...answer, request: { ...answer.request, action: "stop" }, players: answer.players.map((p) => p.received.length ? { ...p, received: ["stop"], queued: 1 } : p) };
+  } });
+  assert.deepEqual(kept.slice(8).map(({ case: name, ok, restored }) => [name, ok ?? restored]),
+    [["room 1: stop", false], ["room 2: stop", true], ["final stop: room 1", true]]);
+  assert.equal((await lost.probe("resume", ROOM, MEMBER, "ae".repeat(16)) as { status: number }).status, 404, "room 1's session is gone");
+  noIds([full, kept]);
+});
+
+test("the hold ends before the play's 3 s lookup deadline, and a late release or a slow change is never evidence and changes nothing late", async (t) => {
+  // Released after the hold ran out: the play went on before its deadline, so its answer is no 422 and proves nothing.
+  const late = staging(t);
+  const answers: { status: number; hold: string }[] = [];
+  let left = Infinity;
+  const released = await runCases({ ...late, revision: REVISION, cases: [CASES[0]!, LATE],
+    probe: async (...args: [string, string, string, string, boolean?]) => { const answer = await late.probe(...args); answers.push(answer); return answer; },
+    control: async (action: string, nonce: string) => {
+      if (action === "release") await new Promise((resolve) => setTimeout(resolve, 2_200));
+      const answer = await late.control(action, nonce);
+      if (action === "held") left = answer.remaining_ms;
+      return answer;
+    } });
+  assert.ok(left > 0 && left <= 2_000, "the probe holds a play for at most 2 s of the lookup's 3 s");
+  assert.deepEqual([answers.at(-1)?.hold, answers.at(-1)?.status === 422], ["expired", false]);
+  const held = heldCase(released);
+  assert.deepEqual([held?.change, held?.outcome, held?.restored, held?.ok], ["unverified", "unverified", true, false]);
+  existing(late);
+  // The held answer arrives too late to change Discord before the hold ends: the run writes nothing.
+  const slow = staging(t);
+  const receipts = await runCases({ ...slow, revision: REVISION, cases: [CASES[0]!, LATE], control: async (action: string, nonce: string) => {
+    const answer = await slow.control(action, nonce);
+    if (action === "held") await new Promise((resolve) => setTimeout(resolve, 1_600));
+    return answer;
+  } });
+  const missed = heldCase(receipts);
+  assert.deepEqual([missed?.error, missed?.restored, missed?.ok], ["the hold ended before the run could change Discord, so the run changed nothing", true, false]);
+  assert.deepEqual([slow.writes, slow.saved()], [[], null]);
+  existing(slow);
+  noIds([released, receipts]);
 });

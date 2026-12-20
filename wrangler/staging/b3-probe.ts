@@ -47,13 +47,17 @@ let playerAuthorizations = new Set<string>();
 
 /**
  * A play held at its track lookup. The runner asks whether it is held, changes Discord, confirms the change and releases
- * it; a hold nobody releases expires after HOLD_MS, so a lost runner never wedges the room. Holds live in the GuildMusic
- * object's isolate, where both the lookup and the runner's hold requests run.
+ * it. The lookup's own deadline (3 s in listenMetadata) runs during the hold, so a hold ends by HOLD_MS, or sooner if the
+ * lookup is aborted, and is then expired: the lookup goes on as it would have, and no answer it gives counts as evidence.
+ * Holds live in the GuildMusic object's isolate, where both the lookup and the runner's hold requests run.
  */
-type Hold = { state: "armed" | "held" | "released" | "expired"; claimed: boolean; reached: () => void; whenReached: Promise<void>;
+type Hold = { state: "armed" | "held" | "released" | "expired"; claimed: boolean; ends: number; reached: () => void; whenReached: Promise<void>;
   release: () => void; whenReleased: Promise<void> };
 const HOLD_ROUTE = "/b3-hold";
-const HOLD_MS = 10_000;
+const ROOMS_ROUTE = "/b3-rooms";
+const HOLD_MS = 2_000;
+// How long `held` waits for the play to reach its lookup.
+const REACH_MS = 5_000;
 const holds = new Map<string, Hold>();
 // The hold of the play in progress.
 let holding: Hold | undefined;
@@ -64,7 +68,7 @@ function holdFor(nonce: string): Hold {
     let reached = () => {}, release = () => {};
     const whenReached = new Promise<void>((resolve) => { reached = resolve; });
     const whenReleased = new Promise<void>((resolve) => { release = resolve; });
-    hold = { state: "armed", claimed: false, reached, whenReached, release, whenReleased };
+    hold = { state: "armed", claimed: false, ends: 0, reached, whenReached, release, whenReleased };
     holds.set(nonce, hold);
   }
   return hold;
@@ -80,14 +84,17 @@ async function within<T, U>(promise: Promise<T>, ms: number, value: U): Promise<
   }
 }
 
-/** The runner's hold requests: `held` waits up to HOLD_MS for the play to reach its lookup, `release` lets it go on. */
+/**
+ * The runner's hold requests: `held` waits up to REACH_MS for the play to reach its lookup and answers how long the hold
+ * has left, `release` lets it go on.
+ */
 async function holdRequest(request: Request): Promise<Response> {
   const { op, nonce } = await request.json() as { op: "held" | "release"; nonce: string };
   const hold = holdFor(nonce);
   if (op === "release") hold.release();
-  const held = op === "held" ? await within(hold.whenReached.then(() => true), HOLD_MS, false) : undefined;
+  const held = op === "held" ? await within(hold.whenReached.then(() => hold.state === "held"), REACH_MS, false) : undefined;
   if (!hold.claimed) holds.delete(nonce);
-  return Response.json(op === "held" ? { held } : { released: true });
+  return Response.json(op === "held" ? { held, remaining_ms: held ? Math.max(0, hold.ends - Date.now()) : 0 } : { released: true });
 }
 
 function readKind(path: string): Kind {
@@ -122,8 +129,14 @@ function patchFetch() {
       const hold = holding;
       if (hold?.state === "armed") {
         hold.state = "held";
+        hold.ends = Date.now() + HOLD_MS;
         hold.reached();
-        hold.state = await within(hold.whenReleased.then(() => "released" as const), HOLD_MS, "expired" as const);
+        const signal = init?.signal;
+        const aborted = new Promise<"expired">((resolve) => {
+          if (signal?.aborted) resolve("expired");
+          signal?.addEventListener("abort", () => resolve("expired"), { once: true });
+        });
+        hold.state = await within(Promise.race([hold.whenReleased.then(() => "released" as const), aborted]), HOLD_MS, "expired" as const);
       }
       return url.pathname === `/v1/tracks/${PROBE_RECORDING}`
         ? Response.json({ mbid: PROBE_RECORDING, title: "B3 probe tone", artist: "TWO Staging", duration_ms: 60_000 })
@@ -160,7 +173,9 @@ export class GuildMusic extends Guild {
 
   /** The pinned handler's answer, with the reads it and the players made, what each player received and the call's hold. */
   override async fetch(request: Request): Promise<Response> {
-    if (new URL(request.url).pathname === HOLD_ROUTE) return holdRequest(request);
+    const route = new URL(request.url).pathname;
+    if (route === HOLD_ROUTE) return holdRequest(request);
+    if (route === ROOMS_ROUTE) return this.#rooms(request);
     const nonce = request.headers.get("x-b3-hold");
     reads.length = 0;
     reader = "guild";
@@ -188,9 +203,29 @@ export class GuildMusic extends Guild {
     headers.set("x-b3-trace", JSON.stringify(trace));
     return new Response(answer.body, { status: answer.status, headers });
   }
+
+  /**
+   * Which player holds each named room and each player's queue, read without controlling anything. A slot bound to a room
+   * holds it in any state (starting, stopping or past its lease) until its release clears the binding.
+   */
+  async #rooms(request: Request): Promise<Response> {
+    const { channels } = await request.json() as { channels: string[] };
+    const bound = this.ctx.storage.sql.exec<{ identity: number; channel: string }>("SELECT identity, channel FROM slots WHERE channel IS NOT NULL").toArray();
+    const guild = (this.env as ProbeEnv).MUSIC_GUILD_ID ?? "";
+    const players = [];
+    for (let identity = 1; identity <= Math.max(poolSize(this.env), 1); identity++) {
+      players.push({ identity, queued: await (this.env.MUSIC_BOT.getByName(`${guild}:${identity}`) as unknown as { queued(): Promise<number> }).queued() });
+    }
+    return Response.json({ rooms: channels.map((channel) => bound.find((slot) => slot.channel === channel)?.identity ?? null), players });
+  }
 }
 
 export class MusicBot extends Bot {
+  /** The synthetic player's queue length, read without taking its trace. */
+  async queued(): Promise<number> {
+    return this.#queued;
+  }
+
   #received: string[] = [];
   #reads: Read[] = [];
   #queued = 0;
@@ -305,7 +340,7 @@ const ACTIONS = ["play", "resume", "previous", "pause", "skip", "stop"];
 /**
  * One direct test call: a play or a control from `member_id` in `channel_id`, signed as two-bot would sign it. A play with
  * `hold` waits at its track lookup until the runner releases it (`release`) after asking whether it is held there (`held`):
- * those two name only the play's nonce.
+ * those two name only the play's nonce. `rooms` names up to three rooms and reads who holds them, controlling nothing.
  */
 async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   const key = env.MUSIC_SMOKE_AUTH ?? "", guild = env.MUSIC_GUILD_ID ?? "";
@@ -317,6 +352,13 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   try { input = await request.json(); } catch { return new Response(null, { status: 400 }); }
   if (typeof input !== "object" || input === null) return new Response(null, { status: 400 });
   const { channel_id, member_id, action, nonce, hold } = input;
+  const { channels } = input as { channels?: unknown };
+  if (action === "rooms" && typeof nonce === "string" && NONCE.test(nonce) && Object.keys(input).length === 3 && Array.isArray(channels)
+    && channels.length > 0 && channels.length <= 3 && channels.every(snowflake) && new Set(channels).size === channels.length) {
+    const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${ROOMS_ROUTE}`,
+      { method: "POST", body: JSON.stringify({ channels }) }));
+    return Response.json({ request: { action, channels, nonce }, ...await answer.json() as object });
+  }
   if ((action === "held" || action === "release") && typeof nonce === "string" && NONCE.test(nonce) && Object.keys(input).length === 2) {
     const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${HOLD_ROUTE}`,
       { method: "POST", body: JSON.stringify({ op: action, nonce }) }));

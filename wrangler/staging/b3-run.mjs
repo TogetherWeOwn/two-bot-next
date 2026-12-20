@@ -119,14 +119,47 @@ const isPlayers = (players) => Array.isArray(players) && players.length > 0 && p
 const queues = (players) => players.map(({ queued }) => queued).join();
 
 /**
+ * Who holds each of `channels` and each player's queue, read from the probe without controlling anything: `rooms` names,
+ * per channel, the identity of the player bound to it or null. Throws unless the answer is for this read and whole.
+ */
+async function holders(sessions, channels) {
+  const nonce = randomBytes(16).toString("hex");
+  const answer = await sessions(channels, nonce);
+  const echoed = answer?.request;
+  const players = answer?.players;
+  if (!echoed || Object.keys(echoed).length !== 3 || echoed.action !== "rooms" || echoed.nonce !== nonce
+    || !Array.isArray(echoed.channels) || echoed.channels.length !== channels.length || !channels.every((channel, at) => echoed.channels[at] === channel)
+    || !Array.isArray(players) || players.length === 0 || !players.every((player, at) => player?.identity === at + 1 && isCount(player.queued))
+    || !Array.isArray(answer.rooms) || answer.rooms.length !== channels.length
+    || !answer.rooms.every((identity) => identity === null || Number.isInteger(identity) && identity >= 1 && identity <= players.length)) {
+    throw new Fault("the probe's room read is malformed");
+  }
+  return { rooms: answer.rooms, queued: players.map(({ queued }) => queued) };
+}
+/**
+ * Why the run must not start: a fixture room has a session or a player holds a queue, so something there is someone
+ * else's, or the read failed. Null when every room is unbound and every queue empty.
+ */
+const busy = async (sessions, channels) => {
+  try {
+    const { rooms, queued } = await holders(sessions, channels);
+    return rooms.every((identity) => identity === null) && queued.every((count) => count === 0) ? null : BUSY;
+  } catch (failure) {
+    return failure instanceof Fault ? failure.message : FAILED;
+  }
+};
+const BUSY = "a fixture room already has a session or a player holds a queue, so the run touched nothing";
+
+/**
  * What a call held at the probe while the run changed Discord proves. The change counts only when the call was held at
  * its lookup, which comes before every revision's last Discord reads; the run saw the change in Discord before releasing
  * it; the hold ended by that release; and the change was still in place after the answer. Anything less is unverified,
- * whatever the answer says. After a counted change any command the player received is a stale start. A refusal counts
+ * whatever the answer says, and so is a 422: the play's lookup ran out under the hold, so its answer says nothing about the
+ * change. After a counted change any command the player received is a stale start. A refusal counts
  * only as `outcome` proves it, so from reads that show the change, with no player's queue changed since `before`.
  */
 export function lateOutcome(answer, { held, confirmed, kept, before }, deny = 0n, revision = "candidate") {
-  if (!held || !confirmed || !kept || answer.hold !== "released") return "unverified";
+  if (!held || !confirmed || !kept || answer.hold !== "released" || answer.status === 422) return "unverified";
   if (!wellFormed(answer)) return "unproven";
   if (answer.received.length) return "stale start";
   const result = outcome(answer, deny, revision);
@@ -232,8 +265,11 @@ export async function restore({ discord, journal, fixture }) {
   }
 }
 
-/** Checks the fixture is TWO Staging's, snapshots the member's overwrite, then runs every case and restores after each. */
-export async function runCases({ revision, fixture, probe, control, discord, journal, cases = CASES }) {
+/**
+ * Checks the fixture is TWO Staging's and that neither room has a session nor any player a queue, snapshots the member's
+ * overwrite, then runs every case and restores after each.
+ */
+export async function runCases({ revision, fixture, probe, control, sessions, discord, journal, cases = CASES }) {
   const { guild, room, other, member, absent } = fixture;
   const [server, target, second] = await Promise.all([discord.guild(guild), discord.channel(room), discord.channel(other)])
     .catch(() => []);
@@ -247,6 +283,8 @@ export async function runCases({ revision, fixture, probe, control, discord, jou
   if (server?.id !== guild || server.name !== STAGING_NAME || room === other || member === absent || original === undefined) {
     return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
   }
+  const taken = await busy(sessions, [room, other]);
+  if (taken) return [{ case: "preflight", ok: false, error: taken }];
   await journal.write({ room, member, original, applied: null });
   // After a case's restore the run has nothing of its own in place, so the journal says so instead of being cleared.
   const settled = { ...journal, clear: () => journal.write({ room, member, original, applied: null }) };
@@ -318,10 +356,15 @@ export async function runCases({ revision, fixture, probe, control, discord, jou
   return receipts;
 }
 
+// How long before the probe's hold ends the run stops starting a change, so the read-back happens while the play waits.
+const MARGIN_MS = 500;
+const EXPIRED = "the hold ended before the run could change Discord, so the run changed nothing";
+
 /**
  * Waits until the probe holds `call` at its lookup, reads that the member is still in the fixture room, then journals and
  * makes the late change: the denial `late` names on the member's overwrite, or a move of the member to the other room. A
  * member anywhere else, or nowhere Discord can say, was moved by someone else: the run changes nothing and the case fails.
+ * So does a hold with too little of its time left, since a play the probe let go no longer waits for the change.
  * Reads Discord back while the call is still held, and releases it however that went. Answers what it saw; the caller
  * checks the change is still in place after the answer.
  */
@@ -331,16 +374,24 @@ async function changeWhileHeld({ late, nonce, call, control, discord, journal, f
   // The call's own failure is reported where it is awaited, not here.
   call.catch(() => {});
   try {
-    seen.held = (await control("held", nonce))?.held === true;
+    const asked = Date.now();
+    const hold = await control("held", nonce);
+    seen.held = hold?.held === true;
     if (!seen.held) return seen;
+    // The hold ends on its own before the lookup's deadline: a change made after that is not one the play waited for. Its
+    // time left is counted from when the run asked, so a slow answer only shortens it.
+    const until = asked + (isCount(hold.remaining_ms) ? hold.remaining_ms : 0) - MARGIN_MS;
+    const inTime = () => { if (Date.now() >= until) throw new Fault(EXPIRED); };
     const where = await presence(discord, member, room);
     if (where !== "room") throw new Fault(`presence was ${where} while the play was held, so the run changed nothing`);
     if (late === "move") {
+      inTime();
       await journal.write({ room, member, original, applied: null, moved: other });
       await discord.move(member, other);
       seen.confirmed = await discord.voice(member).catch(() => undefined) === other;
     } else {
       if (!same(overwriteIn(await discord.channel(room), fixture, member), original)) throw new Fault(KEPT.changed);
+      inTime();
       await journal.write({ room, member, original, applied: denying(late) });
       await discord.put(room, member, denying(late));
       seen.confirmed = same(overwriteIn(await discord.channel(room), fixture, member), denying(late));
@@ -371,25 +422,31 @@ export const CAPACITY = [
 ];
 
 /**
- * Runs CAPACITY and stops every room it started, from the play's answer on, whatever fails after it; a stop counts only
- * when the room's player took it and emptied its queue, or the room has no session. A room whose play has no answer the
- * run can trust is left as it is and reported unrestored, since the run cannot tell its player from anyone's. Beyond each outcome, the players must keep rooms apart: an allowed step is
- * taken by exactly one player, a first play by a player no other room holds and anything later by that room's player;
- * anything else is taken by none. Every queue but the taker's stays as it was, the taker's grows by a play and empties on
- * a stop, so a refused start never displaces or adds to a running room. The run writes nothing to Discord.
+ * Runs CAPACITY on rooms that have no session and players that hold no queue, then stops every room it started. A room is
+ * the run's only from a play whose answer names the one player that took it and every queue as it should be; the run
+ * records that player and, before each later step and the final stop, reads that the room is still bound to it, so it
+ * never controls a player it did not start. A stop clears the room only when its recorded player took exactly that stop
+ * and emptied its queue; otherwise the room stays for the final stop, which counts only that answer or a read showing
+ * the room unbound and its player's queue empty. A room bound to any other player is left as it is and reported, and so
+ * is a room whose play reached a player the run cannot name. Beyond each outcome, the players must keep rooms apart: an
+ * allowed step is taken by exactly one player, a first play by a player no other room holds and anything later by that
+ * room's player; anything else is taken by none. Every queue but the taker's stays as it was, the taker's grows by a play
+ * and empties on a stop, so a refused start never displaces or adds to a running room. The run writes nothing to Discord.
  */
-export async function runCapacity({ revision, fixture, probe, discord }) {
+export async function runCapacity({ revision, fixture, probe, sessions, discord }) {
   const { guild, rooms, members } = fixture;
   const unique = (list) => Array.isArray(list) && list.length === 3 && list.every(snowflake) && new Set(list).size === 3;
   const [server, ...answers] = unique(rooms) ? await Promise.all([discord.guild(guild), ...rooms.map((room) => discord.channel(room))]).catch(() => []) : [];
   let whole = server?.id === guild && server.name === STAGING_NAME && unique(members) && !members.some((member) => rooms.includes(member));
   try { if (whole) answers.forEach((answer, at) => voiceRoom(answer, guild, rooms[at])); } catch { whole = false; }
   if (!whole) return [{ case: "preflight", ok: false, error: "the fixture guild and rooms are not TWO Staging's voice rooms with whole permission data" }];
+  const taken = await busy(sessions, rooms);
+  if (taken) return [{ case: "preflight", ok: false, error: taken }];
   const receipts = [];
-  // The player each room's first play took, the rooms a player took a play for and has not stopped, the rooms whose play
-  // went out without an answer the run can trust, and each player's queue after the last answer (empty before the first).
-  const holder = [null, null, null];
-  const started = new Set(), unsure = new Set();
+  // The player the run started in each room and has not confirmed stopped, the rooms whose play reached a player the run
+  // cannot name, and each player's queue after the last answer (empty before the first, as the preflight read).
+  const owned = [null, null, null];
+  const unsure = new Set();
   let before;
   const call = async (room, member, action) => {
     const sent = { action, channel_id: rooms[room], member_id: members[member], guild_id: guild, nonce: randomBytes(16).toString("hex") };
@@ -398,32 +455,39 @@ export async function runCapacity({ revision, fixture, probe, discord }) {
     if (!wellFormed(answer) || !isPlayers(answer.players)) throw new Fault("the probe's answer is malformed");
     return answer;
   };
+  const stopped = (answer, identity) => {
+    const takers = answer.players.filter(({ received }) => received.length);
+    return outcome({ ...answer, action: "stop" }, 0n, revision) === "allowed" && takers.length === 1 && takers[0].identity === identity
+      && takers[0].received.join() === "stop" && takers[0].queued === 0;
+  };
   try {
     for (const { name, room, member, action, expect } of CAPACITY) {
       const needs = room === member ? "room" : "elsewhere";
       const receipt = { case: name, action, expected: expect };
       try {
+        if ((await holders(sessions, rooms)).rooms[room] !== owned[room]) throw new Fault(`room ${room + 1}'s player is not the one the run started, so the run sent nothing`);
         const where = await presence(discord, members[member], rooms[room]);
         if (where !== needs) throw new Fault(`presence was ${where}, the case needs ${needs}`);
-        if (action === "play") unsure.add(room);
+        if (action === "play" && owned[room] === null) unsure.add(room);
         const answer = await call(room, member, action);
         const result = outcome({ ...answer, action }, 0n, revision);
         const takers = answer.players.filter(({ received }) => received.length);
-        unsure.delete(room);
-        if (action === "play" && takers.length) started.add(room);
-        if (action === "stop" && result === "allowed") started.delete(room);
-        const after = await presence(discord, members[member], rooms[room]);
-        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
         const taker = takers.length === 1 && result === "allowed" ? takers[0].identity : null;
-        const held = holder[room], others = holder.filter((identity, at) => at !== room && identity !== null);
+        const held = owned[room], others = owned.filter((identity, at) => at !== room && identity !== null);
         const rightPlayer = result === "allowed"
           ? taker !== null && (held === null ? action === "play" && !others.includes(taker) : taker === held)
           : takers.length === 0;
         const was = before?.split(",").map(Number) ?? answer.players.map(() => 0);
         const queuesKept = answer.players.length === was.length && answer.players.every(({ identity, queued }) =>
           queued === (identity !== taker ? was[identity - 1] : action === "play" ? was[identity - 1] + 1 : action === "stop" ? 0 : was[identity - 1]));
-        if (rightPlayer && result === "allowed") holder[room] = action === "stop" ? null : taker;
+        if (unsure.has(room) && (takers.length === 0 || rightPlayer && queuesKept)) {
+          unsure.delete(room);
+          if (takers.length) owned[room] = taker;
+        }
+        if (action === "stop" && held !== null && stopped(answer, held) && queuesKept) owned[room] = null;
         before = queues(answer.players);
+        const after = await presence(discord, members[member], rooms[room]);
+        if (after !== needs) throw new Fault(`presence changed to ${after} during the call`);
         Object.assign(receipt, { presence: needs, status: answer.status, outcome: rightPlayer && queuesKept ? result : "unproven", player: taker });
       } catch (failure) {
         receipt.error = failure instanceof Fault ? failure.message : FAILED;
@@ -433,14 +497,23 @@ export async function runCapacity({ revision, fixture, probe, discord }) {
       if (receipt.error) break;
     }
   } finally {
-    // A room the run started and did not stop is stopped by its own member, so no player stays bound to the fixture.
-    for (const room of [...started].sort()) {
-      const stopped = await call(room, room, "stop").then((answer) => {
-        const result = outcome({ ...answer, action: "stop" }, 0n, revision);
-        const takers = answer.players.filter(({ received }) => received.length);
-        return result === "none" || result === "allowed" && takers.length === 1 && takers[0].received.join() === "stop" && takers[0].queued === 0;
-      }, () => false);
-      receipts.push({ case: `final stop: room ${room + 1}`, restored: stopped, ...(stopped ? {} : { error: "the stop was not confirmed" }) });
+    // Each room still the run's is stopped by its own member, and only while it is bound to the player the run started.
+    for (const room of [0, 1, 2]) {
+      const identity = owned[room];
+      if (identity === null) continue;
+      // Unbound with its player's queue empty: the room is already as the run found it.
+      const absent = ({ rooms: now, queued }) => now[room] === null && queued[identity - 1] === 0;
+      let error = "the stop was not confirmed";
+      const restored = await (async () => {
+        const found = await holders(sessions, rooms);
+        if (absent(found)) return true;
+        if (found.rooms[room] !== identity) {
+          error = `room ${room + 1}'s player is not the one the run started, so the room was left as it is`;
+          return false;
+        }
+        return stopped(await call(room, room, "stop"), identity) && absent(await holders(sessions, rooms));
+      })().catch(() => false);
+      receipts.push({ case: `final stop: room ${room + 1}`, restored, ...(restored ? {} : { error }) });
     }
     for (const room of [...unsure].sort()) {
       receipts.push({ case: `final stop: room ${room + 1}`, restored: false, error: "the room's play has no answer the run can trust, so the room was left as it is" });
@@ -538,8 +611,9 @@ export async function main(mode, env = process.env) {
   // A held play waits for the run's change and release, so it gets the probe's whole hold on top of the usual time.
   const probe = (action, channel_id, member_id, nonce, hold) => send({ action, channel_id, member_id, nonce, ...(hold ? { hold } : {}) }, hold ? 60_000 : 30_000);
   const control = (action, nonce) => send({ action, nonce });
-  const receipts = capacity ? await runCapacity({ revision: B3_REVISION, fixture, probe, discord })
-    : await runCases({ revision: B3_REVISION, fixture, probe, control, discord, journal, cases: mode === "move" ? MOVE_CASES : CASES });
+  const sessions = (channels, nonce) => send({ action: "rooms", channels, nonce });
+  const receipts = capacity ? await runCapacity({ revision: B3_REVISION, fixture, probe, sessions, discord })
+    : await runCases({ revision: B3_REVISION, fixture, probe, control, sessions, discord, journal, cases: mode === "move" ? MOVE_CASES : CASES });
   console.log(JSON.stringify({ revision: B3_REVISION, player: "synthetic", receipts }, null, 2));
   return receipts.every((receipt) => receipt.ok ?? receipt.restored) ? 0 : 1;
 }
