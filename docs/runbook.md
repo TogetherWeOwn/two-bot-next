@@ -2667,8 +2667,9 @@ While an older build runs:
 - Every saved hide stays as it was. The website's boards keep applying them.
 - Saving a hide on the website still hides the member there. The bot receives
   it after it rolls forward.
-- Member erasure, server data purges and the nightly backup refuse. Nothing is
-  deleted. Erasures finish after rolling forward, so do not stay rolled back.
+- Member erasure, server data purges and the nightly backup refuse without
+  changing anything. Run them again after rolling forward, and do not stay
+  rolled back longer than a fix needs.
 - The gateway, voice rooms, XP and role rewards keep working.
 
 Never restore the old table name, add a view under it, or undo 0511 to bring
