@@ -2656,13 +2656,37 @@ TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT +
 Never edit `leaderboard_hides` or `web_contract_meta` by hand to bring the
 boards back: it would show members who chose to be hidden.
 
-First rollout, in order:
+#### First rollout
 
-1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark) is installed on both ends. Without it the boards stay unavailable.
-2. Merge the bot. Migration 0511 applies, the live build stops answering the leaderboard commands, and the new build withholds them until step 4.
-3. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
-4. Merge the website. Its boards read the views and stay unavailable too.
+The website goes first. Its older versions show members this release hides, and
+0511 does not change that. The website's deploy puts a permanent gate in front of
+its member board before anything else, so every older version is withheld from
+then on, also after a rollback or a revert.
+
+1. Confirm the production [Web Jobs secret](internal-actions-receiver.md#web-jobs-event-sync-ingress-default-dark)
+   is installed on both ends. Without it the boards stay unavailable.
+2. Merge the website. Its board answers 503 from then on. From a checkout of its
+   `main`, `scripts/leaderboard-gate.sh verify` must pass. If it does not, stop
+   here: do not merge the bot.
+3. Merge the bot soon after. Until then this bot's boards answer as they did
+   before, without the new hides, and the website pages `leaderboard:hides`
+   every 10 minutes because the live bot refuses its list. The deploy checks the
+   gate on the public site again and refuses 0511 without it. Then 0511 applies,
+   the live build stops answering the leaderboard commands, and the new build
+   withholds them until step 5.
+4. Apply `sql/web_v1.sql` and the role plan so the website login can read `web_v1.leaderboard_hidden_members` and `web_v1.leaderboard_visibility`.
 5. [Confirm support coverage](#confirm-support-coverage). The website's boards return at once, and the boards here return after its next 10-minute job.
+
+No failed step shows more than before it. Fix the cause and repeat that step:
+
+| What failed | State | Do |
+| --- | --- | --- |
+| Website deploy, before the gate | Unchanged. The old board is still public. | Fix and deploy the website again. Do not merge the bot. |
+| Website deploy, after the gate | The old website serves. Its board is withheld. | Merge a website fix. The bot can wait. |
+| The gate check in `migrate_apply` | 0511 is not applied and the old bot serves. | Run `scripts/leaderboard-gate.sh verify` from the website's `main`. Fix what it names, then re-run the failed job. |
+| Bot deploy, after 0511 | See [Roll back past migration 0511](#roll-back-past-migration-0511). | Fix forward. |
+
+Never skip the gate check or apply 0511 another way.
 
 ### Confirm support coverage
 
@@ -2670,10 +2694,31 @@ Hides that members asked staff for before this release were never recorded. Unti
 server staff say that every one is on record, both services withhold every
 leaderboard, rank and count. An empty or short table is not proof.
 
-1. Staff who are allowed to read the earlier requests check all of them and
-   [record each hide](#hide-a-member-from-leaderboards). The Privacy owner agrees
-   that the check is complete.
-2. Dry run. It prints how many support hides are on record and whether coverage
+Only server staff who may already read those requests do the check. They keep the
+list where the requests are, and nothing from it goes into GitHub, chat, a log or
+a commit: no names, IDs, quotes or links. The Privacy owner names who checks. No
+member is asked to send a request again.
+
+1. List every place where staff could have received a request to be hidden, such
+   as tickets, staff inboxes and moderator notes. For each one, write down the
+   period it was in use and the period that can still be read.
+2. Read each place for its whole period, up to today. Note every request, and
+   every later message that withdraws it. The latest message counts. A member who
+   withdrew is not on the final list.
+3. Look for gaps: a place or period that was deleted, expired, cannot be opened
+   or was not read, a request without a clear member, or an unclear withdrawal.
+   **With any gap, stop. Leave coverage unconfirmed** and tell the Privacy owner
+   which period is missing. The boards stay unavailable. Do not guess, and do not
+   read a gap as "no request".
+4. Compare the final list with the stored choices. For each member on it, run the
+   [dry run](#hide-a-member-from-leaderboards) with `--hide`. It prints which hides
+   are stored. Where the support hide is missing, apply it. A hide from another
+   source does not replace it, because the member can clear that one alone. Where
+   a withdrawn request still has a support hide, apply `--clear`.
+5. A second member of staff repeats steps 1 to 4 from the sources, not from the
+   first list, and both lists must match. The Privacy owner agrees that the check
+   is complete.
+6. Dry run. It prints how many support hides are on record and whether coverage
    is confirmed, and writes nothing:
 
    ```sh
@@ -2681,10 +2726,14 @@ leaderboard, rank and count. An empty or short table is not proof.
      --guild "$GUILD_ID" --confirm-coverage
    ```
 
-3. Compare the count with the staff's own list, then run it again with `--apply`
-   (the live guild also needs `--allow-live-guild`).
-4. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
+7. That count must equal the number of members on the final list. If it does not,
+   go back to step 4. If it does, run it again with `--apply` (the live guild also
+   needs `--allow-live-guild`).
+8. Verify. Run the dry run again: it must say `coverage: confirmed`. Look up one
    member from the list on both services: nobody else may see them.
+
+Record only the sources and periods checked, the two counts, the gaps and who
+agreed, in the place the Privacy owner chooses.
 
 To withhold everything again, run the same command with `--withdraw-coverage`,
 first without and then with `--apply`. Do it as soon as a missed request turns
@@ -2717,8 +2766,9 @@ To recover, fix forward:
    saved on the website meanwhile withholds the boards until its next list.
 2. Check that `/leaderboard` answers within 10 minutes.
 
-Rolling the website back needs its own step first. See "Leaderboard fence" in
-the website's runbook.
+The website can be rolled back or reverted at any time without an extra step. Its
+gate withholds the member board until a version that applies every hide serves
+again. Never remove that gate. See "Leaderboard gate" in the website's runbook.
 
 ### Restore a backup
 
@@ -2728,8 +2778,8 @@ services withhold until the website sends its list and staff
 they were when the backup was made. Stop the bot first, so nobody saves a choice
 that the copy misses. Then copy the current `leaderboard_hides` and
 `privacy_opt_outs` rows from the old database and compare both sides before the
-bot or the website uses the restored one. If the old database cannot be read, turn on the website's
-leaderboard fence, keep its Jobs Worker stopped and ask the Privacy owner.
+bot or the website uses the restored one. If the old database cannot be read, keep the
+website's Jobs Worker stopped, leave coverage unconfirmed and ask the Privacy owner.
 
 On staging, hides the website mirrored before migration 0511 count as Discord
 hides. A tester stuck behind one clears it with `/privacy leaderboard-opt-in`.

@@ -30,7 +30,9 @@ even if several merges land close together.
    refuses unless the downloaded manifest and runner match the digest the plan
    job reported as a job output, then takes the host, database and branch from
    that manifest. So it applies only to the database the plan verified, and the
-   migrator login must point there.
+   migrator login must point there. When migration 0511 is pending it first
+   requires the website's leaderboard gate to answer on the public site
+   ([why](runbook.md#first-rollout)).
 4. **`deploy`** (environment `production`, 15-minute timeout) — renders the
    Wrangler config with `scripts/production_deploy.py render`, runs
    `wrangler deploy --env production`, takes over the gateway with

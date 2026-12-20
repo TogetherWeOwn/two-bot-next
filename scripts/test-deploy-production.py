@@ -253,6 +253,16 @@ print(json.dumps({
     "plan_manifest_sha256": "a" * 64, "store_plan_manifest_sha256": "b" * 64,
 }))
 """
+GATE_WITHHELD = "HTTP/2 503\r\ncache-control: private, no-store\r\nx-leaderboard-gate: withheld\r\n"
+GATE_PASSED = "HTTP/2 302\r\ncache-control: no-store, private\r\nx-leaderboard-gate: passed\r\n"
+FAKE_WEBSITE = """#!/bin/sh
+for url; do :; done
+echo "$url" >> "$FAKE_WEBSITE_LOG"
+case "$url" in
+  ${FAKE_BYPASS:-none}) printf 'HTTP/2 200\\r\\n' ;;
+  *) [ -n "$FAKE_WEBSITE" ] || exit 7; printf '%s' "$FAKE_WEBSITE" ;;
+esac
+"""
 PLAN_VARS = {"vars.TWO_BOT_PRODUCTION_HOST": "db.example.test", "vars.TWO_BOT_PRODUCTION_DATABASE": "synthetic",
              "vars.TWO_BOT_PRODUCTION_BRANCH_ID": "branch01"}
 EXPRESSION = re.compile(r"\$\{\{\s*([A-Za-z0-9_.]+)\s*\}\}")
@@ -273,8 +283,12 @@ class MigrationStepsRun(unittest.TestCase):
         tools.mkdir()
         (tools / "apt-get").write_text("#!/bin/sh\nexit 0\n")
         (tools / "apt-get").chmod(0o755)
+        for name, body in (("curl", FAKE_WEBSITE), ("sleep", "#!/bin/sh\n")):
+            (tools / name).write_text(body)
+            (tools / name).chmod(0o755)
         self.env = {"PATH": f"{tools}:{os.environ['PATH']}", "GITHUB_SHA": "c" * 40, "GITHUB_RUN_ID": "1",
-                    "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510"}
+                    "FAKE_RUNNER_LOG": str(self.tmp / "calls.jsonl"), "FAKE_PENDING": "509,510",
+                    "FAKE_WEBSITE": GATE_WITHHELD, "FAKE_WEBSITE_LOG": str(self.tmp / "website.log")}
 
     def run_step(self, job, name, cwd, settings):
         step = next(s for s in self.jobs[job]["steps"] if s.get("name") == name)
@@ -306,6 +320,8 @@ class MigrationStepsRun(unittest.TestCase):
         (work / "plan/target/debug").mkdir(parents=True)
         shutil.copyfile(plan_work / "production-migrate-manifest.json", work / "plan/production-migrate-manifest.json")
         shutil.copyfile(plan_work / "target/debug/staging-migrate", work / "plan/target/debug/staging-migrate")
+        (work / "scripts").mkdir()
+        shutil.copy(ROOT / "scripts/require-web-leaderboard-gate.sh", work / "scripts")
         if change:
             change(work / "plan")
         settings = {"secrets.TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL": "postgres://synthetic"}
@@ -355,6 +371,35 @@ class MigrationStepsRun(unittest.TestCase):
         outputs.pop("plan_sha256")
         self.assertNotEqual(self.apply(work, outputs), 0)
         self.assertEqual(len(self.calls()), 1, "apply must not start the runner")
+
+    def test_leaderboard_hides_wait_for_the_websites_gate(self):
+        site = "https://togetherweown.com"
+        cases = {
+            "withheld by the gate": (GATE_WITHHELD, "", True),
+            "passed by the gate": (GATE_PASSED, "", True),
+            "no gate": ("HTTP/2 200\r\ncache-control: private, no-store\r\n", "", False),
+            "website down": ("", "", False),
+            "a cached answer": (GATE_PASSED + "age: 30\r\n", "", False),
+            "a withheld answer that is not a 503": (GATE_WITHHELD.replace("503", "200"), "", False),
+            "a withheld answer a cache may keep": (GATE_WITHHELD.replace("private, no-store", "public"), "", False),
+            "data requests go around the gate": (GATE_PASSED, f"{site}/leaderboards/members/__data.json", False),
+            "encoded addresses go around the gate": (GATE_PASSED, f"{site}/leaderboards/%6Dembers", False),
+        }
+        for name, (website, bypass, applies) in cases.items():
+            with self.subTest(name):
+                Path(self.env["FAKE_RUNNER_LOG"]).unlink(missing_ok=True)
+                shutil.rmtree(self.tmp / "plan", ignore_errors=True)
+                shutil.rmtree(self.tmp / "apply", ignore_errors=True)
+                self.env |= {"FAKE_PENDING": "510,511", "FAKE_WEBSITE": website, "FAKE_BYPASS": bypass}
+                work, outputs = self.plan()
+                self.assertEqual(self.apply(work, outputs) == 0, applies)
+                self.assertEqual(len(self.calls()), 2 if applies else 1)
+
+    def test_other_migrations_do_not_wait_for_the_website(self):
+        self.env |= {"FAKE_PENDING": "512", "FAKE_WEBSITE": ""}
+        work, outputs = self.plan()
+        self.assertEqual(self.apply(work, outputs), 0)
+        self.assertFalse(Path(self.env["FAKE_WEBSITE_LOG"]).exists())
 
     def test_nothing_pending_skips_apply(self):
         self.env["FAKE_PENDING"] = ""
