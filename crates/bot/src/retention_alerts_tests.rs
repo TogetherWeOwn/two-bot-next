@@ -336,3 +336,35 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
     assert_eq!(sent.lock().unwrap().len(), 2, "no limit, no end");
     db.close().await.unwrap();
 }
+
+/// Alerts past a limit stay where a person finds them and never use up a pass.
+#[tokio::test]
+async fn alerts_past_a_limit_do_not_hold_up_a_new_one() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO retention_alerts
+             (guild_purges_unconfirmed, guild_purges_overdue, created_at, next_attempt_at)
+         SELECT 1, 0, now() - interval '2 days', now() - interval '1 day' FROM generate_series(1, 5)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let old = "SELECT string_agg(alert::text, ' ' ORDER BY id) FROM retention_alerts AS alert";
+    let before: String = sqlx::query_scalar(old).fetch_one(pool).await.unwrap();
+    retention(pool, 73, true).await;
+    let sent = Mutex::new(Vec::new());
+    let send = |_, body, _| {
+        sent.lock().unwrap().push(body);
+        std::future::ready(true)
+    };
+    let day = Some(Duration::from_secs(24 * HOURS));
+    assert_eq!(
+        drain(pool, day, OffsetDateTime::now_utc, send).await,
+        Err(ErrorClass::RecoveryRequired)
+    );
+    assert_eq!(*sent.lock().unwrap(), [body(0, 1)]);
+    let after: String = sqlx::query_scalar(old).fetch_one(pool).await.unwrap();
+    assert_eq!(after, before);
+    db.close().await.unwrap();
+}

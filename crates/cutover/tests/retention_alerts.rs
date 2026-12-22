@@ -141,7 +141,7 @@ async fn deletions_go_on_when_no_alert_can_be_recorded() {
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(raised(pool).await, [(1, 0)], "the next run raises it");
+    assert_eq!(raised(pool).await, [(1, 1)], "the next run raises both");
     db.close().await.unwrap();
 }
 
