@@ -5,17 +5,16 @@ Discord says which app a token belongs to. That takes one GET per token, which o
 Run logs are public, so the output is six fixed lines that end in `match`, `different` or `unknown`. No ID, token,
 status or reply is ever printed. Exit 0 needs six times `different`. It does not show that any player exited.
 """
-from contextlib import suppress
+from contextlib import closing, suppress
+import http.client
 from itertools import combinations
 import os
 from pathlib import Path
 import re
 import sys
-import urllib.error
-import urllib.request
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from script_intake import decode_json, no_redirect_opener, read_with_overflow
+from script_intake import decode_json
 
 # The ID of the Discord app that Music production plays as, which is not Owen's. Empty turns the check off.
 # Set it only in a reviewed pull request, to the ID that Discord returned for the token production uses. The holder of
@@ -25,59 +24,79 @@ STAGING = ("S1", "S2", "S3")
 ID = re.compile(r"[1-9][0-9]{16,19}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}")
 READ_LIMIT = 65536
-FRAMING = ("content-length", "transfer-encoding")
-CHUNK = re.compile(rb"([0-9A-Fa-f]+)(?:;.*)?\r\n")
+HEADER_LIMIT = 100
+STATUS = re.compile(rb"HTTP/(1\.[01]) 200(?: [\t -~]*)?\r\n")
+HEADER = re.compile(rb"(?:([!#$%&'*+.^_`|~0-9A-Za-z-]+):([\t -~\x80-\xff]*))?\r\n")
+CHUNK = re.compile(rb"([0-9A-Fa-f]+)(?:;[\t -~]*)?\r\n")
+FRAMING = (b"content-length", b"transfer-encoding")
 
 
 def app_id(value):
     return value if isinstance(value, str) and ID.fullmatch(value) else None
 
 
-def whole_body(response):
-    """The body of `response`, or None unless exactly one header says where it ends and it ends there.
+def next_line(stream, pattern):
+    """The match of `pattern` with the next line. Raises unless it matches all of the line, CR LF included."""
+    found = pattern.fullmatch(stream.readline(READ_LIMIT))
+    if not found:
+        raise ValueError("malformed line")
+    return found
 
-    http.client does not check that. It returns a short body, ignores a length beside chunks, drops all headers below a
-    broken line and accepts chunks with a wrong or missing end, each without an error.
+
+def next_bytes(stream, size, end=b""):
+    """The next `size` bytes. Raises unless all of them arrive and `end` follows."""
+    if size > READ_LIMIT:
+        raise ValueError("too long")
+    data = stream.read(size + len(end))
+    if len(data) != size + len(end) or not data.endswith(end):
+        raise ValueError("cut or malformed")
+    return data[:size]
+
+
+def framing(stream):
+    """The headers down to the next empty line that say where a body ends."""
+    found = []
+    for _ in range(HEADER_LIMIT):
+        name, value = next_line(stream, HEADER).groups()
+        if name is None:
+            return found
+        if name.lower() in FRAMING:
+            found.append((name.lower(), value.strip().lower()))
+    raise ValueError("too many headers")
+
+
+def whole_body(stream):
+    """The body of the reply in `stream`. Raises unless exactly one header says where it ends and it ends there.
+
+    This reads the reply itself because http.client accepts broken ones without an error. It returns a short body, ignores
+    a length beside chunks, does not check where a chunk ends and lets a lone CR hide a header or make one up.
     """
-    if response.headers.defects:
-        return None
-    framing = [(name.lower(), value.lower()) for name, value in response.headers.items() if name.lower() in FRAMING]
-    if framing != [("transfer-encoding", "chunked")]:
-        body = read_with_overflow(response, READ_LIMIT)
-        return body if framing == [("content-length", str(len(body)))] and len(body) <= READ_LIMIT else None
+    version = next_line(stream, STATUS)[1]
+    (name, value), = framing(stream)
+    if name == b"content-length" and value.isdigit():
+        return next_bytes(stream, int(value))
+    if (version, name, value) != (b"1.1", b"transfer-encoding", b"chunked"):
+        raise ValueError("unclear end")
     body = b""
-    while start := CHUNK.fullmatch(response.fp.readline(READ_LIMIT)):
-        size = int(start[1], 16)
-        if not size:
-            # More headers can follow the last chunk. Only an empty line ends the reply.
-            while (line := response.fp.readline(READ_LIMIT)) != b"\r\n":
-                if not line.endswith(b"\r\n"):
-                    return None
-            return body
-        if len(body) + size > READ_LIMIT:
-            return None
-        chunk = response.fp.read(size + 2)
-        if chunk[size:] != b"\r\n":
-            return None
-        body += chunk[:size]
-    return None
+    while size := int(next_line(stream, CHUNK)[1], 16):
+        body += next_bytes(stream, size, b"\r\n")
+        if len(body) > READ_LIMIT:
+            raise ValueError("too long")
+    if framing(stream):
+        raise ValueError("a second end below the chunks")
+    return body
 
 
-def discord_app(opener, token):
+def discord_app(token):
     """The ID of the app that `token` belongs to, or None unless a whole reply from Discord gives exactly one."""
     if not TOKEN.fullmatch(token):
         return None
-    request = urllib.request.Request("https://discord.com/api/v10/applications/@me", headers={
-        "Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)"})
-    with suppress(Exception):
-        try:
-            with opener.open(request, timeout=10) as response:
-                body = whole_body(response)
-                if response.status == 200 and body is not None:
-                    return app_id(decode_json(body.decode())["id"])
-        except urllib.error.HTTPError as error:
-            # An open one holds Discord's reply, and Python can print that when it cleans up.
-            error.close()
+    headers = {"Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)", "Connection": "close"}
+    # This connection follows no redirect and uses no proxy.
+    with suppress(Exception), closing(http.client.HTTPSConnection("discord.com", timeout=10)) as connection:
+        connection.request("GET", "/api/v10/applications/@me", headers=headers)
+        with connection.sock.makefile("rb") as reply:
+            return app_id(decode_json(whole_body(reply).decode())["id"])
     return None
 
 
@@ -88,11 +107,10 @@ def compare(one, other):
 
 
 def main():
-    opener = no_redirect_opener(use_proxy=False)
     apps = {"production": app_id(PRODUCTION_APP)}
     for name in STAGING:
         # No run can pass without production's ID, so Discord is not asked until there is one.
-        apps[name] = discord_app(opener, os.environ.get(f"MUSIC_STAGING_{name}_TOKEN", "")) if apps["production"] else None
+        apps[name] = discord_app(os.environ.get(f"MUSIC_STAGING_{name}_TOKEN", "")) if apps["production"] else None
     outcomes = {f"{one} and {other}": compare(apps[one], apps[other]) for one, other in combinations(apps, 2)}
     for pair, outcome in outcomes.items():
         print(f"{pair}: {outcome}")
