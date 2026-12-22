@@ -1,0 +1,44 @@
+[package]
+name = "invariants-3463"
+version = "0.0.0"
+edition = "2021"
+license = "BUSL-1.1"
+publish = false
+autotests = false
+
+# Separate workspace, like fuzz/: the root manifest, lock file and CI never see this crate.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[dependencies]
+rand = "0.10"
+serde_json = { version = "1", features = ["preserve_order"] }
+sqlx = { package = "two-bot-sqlx", path = "../../crates/sqlx" }
+time = "0.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+two-bot-core = { path = "../../crates/core", features = ["db"] }
+two-bot-cutover = { path = "../../crates/cutover" }
+music-core = { path = "../../crates/music-core" }
+two-bot-testsupport = { path = "../../crates/testsupport" }
+
+# The checks walk millions of cases. Overflow checks stay on.
+[profile.dev]
+opt-level = 2
+debug = 0
+
+[[test]]
+name = "holds"
+path = "checks/holds.rs"
+
+[[test]]
+name = "holds_db"
+path = "checks/holds_db.rs"
+
+[[test]]
+name = "broken"
+path = "checks/broken.rs"
+
+[[test]]
+name = "broken_db"
+path = "checks/broken_db.rs"
