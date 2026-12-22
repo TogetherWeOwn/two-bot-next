@@ -177,7 +177,7 @@ pub(crate) fn job_with_cutover(
                 let retention = run_retention_with_cutover(&pool, mode, cutover, |guilds| {
                     membership.confirmed_absent(guilds)
                 });
-                let publish = |report: RetentionReport| {
+                let publish = |report: &RetentionReport| {
                     metrics::global().set_retention_backlog(RetentionBacklog {
                         guild_purges_unconfirmed: report.guild_purges_unconfirmed,
                         guild_purges_overdue: report.guild_purges_overdue,
@@ -202,7 +202,7 @@ pub(crate) fn job_with_cutover(
                     );
                     ErrorClass::Database
                 })?;
-                publish(report);
+                publish(&report);
                 let game_expiry = expire_stale_game_aggregates(&pool, mode).await;
                 let heat_expiry = expire_stale_voice_heat(&pool, mode).await;
                 let failure = match (game_expiry.is_err(), heat_expiry.is_err()) {

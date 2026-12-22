@@ -145,13 +145,45 @@ async fn deletions_go_on_when_no_alert_can_be_recorded() {
     db.close().await.unwrap();
 }
 
+/// A purge without a trace of its deadline could never be found late.
+#[tokio::test]
+async fn a_purge_waits_while_its_deadline_cannot_be_stored() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    const QUEUED: &str = "SELECT enqueued_at::text FROM retention_guild_purge_queue";
+    removed(pool, LEFT, "-1 minute").await;
+    request_user_deletion(pool, HELD, "444444444444444444")
+        .await
+        .unwrap();
+    let since: String = sqlx::query_scalar(QUEUED).fetch_one(pool).await.unwrap();
+    sqlx::query("ALTER TABLE retention_finished_purges RENAME TO missing")
+        .execute(pool)
+        .await
+        .unwrap();
+    let report = run(pool).await;
+    assert_eq!(report.deletions_completed, 1);
+    assert_eq!(report.guild_purges_failed, 1);
+    assert_eq!(report.guild_purges_overdue, 1);
+    let still: String = sqlx::query_scalar(QUEUED).fetch_one(pool).await.unwrap();
+    assert_eq!(still, since, "the original time is kept");
+
+    sqlx::query("ALTER TABLE missing RENAME TO retention_finished_purges")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(raised(pool).await, [(0, 1)], "the next run finishes it");
+    let queued = sqlx::query_scalar::<_, String>(QUEUED).fetch_optional(pool);
+    assert_eq!(queued.await.unwrap(), None);
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn an_alert_is_leased_to_one_delivery() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     removed(pool, HELD, "-1 minute").await;
     run(pool).await;
-    let (one, other) = tokio::join!(claim(pool), claim(pool));
+    let (one, other) = tokio::join!(claim(pool, None), claim(pool, None));
     let bodies: Vec<String> = [one.unwrap(), other.unwrap()]
         .iter()
         .flatten()

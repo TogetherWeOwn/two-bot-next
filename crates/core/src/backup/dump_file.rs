@@ -308,6 +308,7 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "live_sequence_watermarks",
     "event_social_deliveries",
     "retention_alerts",
+    "retention_finished_purges",
     "gateway_onboarding_jobs",
     "automation_command_registry_resync",
     "rollback_journal",

@@ -56,15 +56,25 @@ fn delivery_job(pool: PgPool, client: ClientType, target: Destination) -> Job {
 }
 
 /// Send what is due. An alert leaves the queue only when the receiver has it. One
-/// that is older than `limit` stays for a person to settle.
+/// that is older than `limit` stays for a person to settle, and fails every pass.
 async fn drain<F: Future<Output = bool>>(
     pool: &PgPool,
     limit: Option<Duration>,
     now: impl Fn() -> OffsetDateTime,
     send: impl Fn(String, String, OffsetDateTime) -> F,
 ) -> Result<(), ErrorClass> {
+    let database = |_| ErrorClass::Database;
+    let after = limit.map(|limit| now() - limit);
     let mut result = Ok(());
-    for alert in store::claim(pool).await.map_err(|_| ErrorClass::Database)? {
+    if let Some(after) = after {
+        if store::any_left_behind(pool, after)
+            .await
+            .map_err(database)?
+        {
+            result = Err(ErrorClass::RecoveryRequired);
+        }
+    }
+    for alert in store::claim(pool, after).await.map_err(database)? {
         // The signature carries this time, so a pause before the send cannot get a
         // request past the limit and past the receiver.
         let at = now();
@@ -73,7 +83,7 @@ async fn drain<F: Future<Output = bool>>(
         } else if send(alert.id.clone(), alert.body(), at).await {
             store::acknowledge(pool, &alert.id)
                 .await
-                .map_err(|_| ErrorClass::Database)?;
+                .map_err(database)?;
         } else {
             result = result.and(Err(ErrorClass::Rest));
         }

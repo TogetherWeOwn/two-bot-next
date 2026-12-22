@@ -1824,9 +1824,10 @@ that is above 0:
 - `guild_purges_failed`: the purge hit an error or a schema gap.
 
 If all three are 0, the run finished the purge late or a return cancelled it. That
-purge has no queue row any more, so the log line is its only record. A row for the
-same server belongs to a newer removal. Save the line, then find out why no earlier
-run finished the purge.
+purge has no queue row any more. A row for the same server belongs to a newer
+removal. Its only records are the log line and, if the run finished it, an alert in
+`retention_alerts` until that is delivered. Neither names the server. Save the line,
+then find out why no earlier run finished the purge.
 
 If the run ended in `retention_raw_expiry_failed`, that line has the counts instead.
 
@@ -3294,10 +3295,16 @@ the `retention_alerts` job does not exist and nothing is sent. Alerts are kept e
 way.
 
 A retention run raises an alert when a server purge is newly held or newly past its
-72 hours. It stores the alert in `retention_alerts` in the same transaction, so a
-restart cannot lose it. The job looks for alerts every minute. It repeats each one
-every minute until the receiver returns 2xx, and then deletes the row. It holds no
-database lock while it waits for the receiver.
+72 hours. It does this right after it commits, from what is still stored: the purge
+queue, and the deadlines of finished purges in `retention_finished_purges`. A row
+there has no server and goes away as soon as it is judged. If the bot stops first, or
+the alert cannot be stored, the next run raises it. Nothing then shows when the purge
+finished, so it counts as late if its 72 hours are over by that run. If a deadline
+cannot be stored, the purge is undone and stays queued with its original time.
+
+The job looks for alerts every minute. It repeats each one every minute until the
+receiver returns 2xx, and then deletes the row. A pass sends at most four, the longest
+waiting first. It holds no database lock while it waits for the receiver.
 
 ```json
 {"guild_purges_unconfirmed":1,"guild_purges_overdue":2}
@@ -3323,27 +3330,41 @@ keep every ID that it completed. `RESEND_LIMIT` in `retention_alerts.rs` can end
 repeats, but no limit is approved. With a limit:
 
 - The age counts from `created_at`, which a restart or a restored database keeps.
-- The job fails with `recovery_required` while an older alert waits. It never deletes
-  one.
+- The job fails with `recovery_required` while an older alert waits. It never sends or
+  deletes one, and new alerts still go out.
 - The receiver may forget an ID once the limit, the five minutes for which a request
   is valid and the largest clock error have passed since it first got the ID.
 
+**Received, delivered and reviewed are three different things.**
+
+| What you see | What it shows |
+| --- | --- |
+| The row is gone from `retention_alerts` | The receiver returned 2xx, or a person deleted the row. The bot keeps no other record. |
+| The receiver has the ID as pending | It stored the alert. It may not have told anyone, even if that was long ago. |
+| The receiver has the ID as completed | Both private destinations accepted a task. Nobody has to have read it. |
+| The responsible person confirms the review | The review is done. Neither the bot nor the receiver records this. |
+
+The receiver's store is the only record that an alert was accepted. If that record is
+missing or in doubt, treat the alert as not reviewed.
+
 **Settle an alert by hand** only if the job cannot deliver it, or it is past a limit.
+It does not get too old for this.
 
 ```sql
 SELECT id, created_at, guild_purges_unconfirmed, guild_purges_overdue
 FROM retention_alerts ORDER BY created_at;
 ```
 
-1. Look for the ID at the receiver. An ID there shows only that the alert arrived.
-   Check that the responsible person finished the review.
-2. If nobody did, have that person review the held and overdue purges now, as in
-   [retention purge overdue](#alert-retention-purge-overdue).
+1. Ask the responsible person whether the review for this ID is finished. An ID at the
+   receiver, pending or completed, does not answer that.
+2. If it is not, or nobody knows, have that person review the held and overdue purges
+   now, as in [retention purge overdue](#alert-retention-purge-overdue).
 3. The Operator then deletes that one row, after the usual approval for a production
    write: `DELETE FROM retention_alerts WHERE id = '<id>';`
 
-Never change an ID, a count or `created_at`, and never change `enqueued_at` in the
-purge queue. The deadline stays 72 hours after the removal.
+Never send an alert by hand or put a deleted row back. Never change an ID, a count or
+`created_at`, and never change `enqueued_at` in the purge queue. The deadline stays 72
+hours after the removal.
 
 An archive restore keeps the `retention_alerts` rows of the target. The restored
 purges raise their alerts again under new IDs, because their data is back and must be

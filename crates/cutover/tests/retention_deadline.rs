@@ -140,12 +140,12 @@ async fn a_held_purge_is_reported_by_the_run_in_which_its_deadline_passes() {
     let still: String = sqlx::query_scalar(SINCE).fetch_one(pool).await.unwrap();
     assert_eq!(still, since, "the original time is kept");
     assert_eq!(report.guild_purges_overdue, 1);
-    assert_eq!(alerts(pool).await, [(1, 0, true)]);
+    assert_eq!(alerts(pool).await, [(1, 1, true)]);
     let held = |_: &[String]| HashSet::new();
     run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), held)
         .await
         .unwrap();
-    assert_eq!(alerts(pool).await, [(1, 0, true), (1, 1, true)]);
+    assert_eq!(alerts(pool).await, [(1, 1, true)], "no repeat");
     db.close().await.unwrap();
 }
 

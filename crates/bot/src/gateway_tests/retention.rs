@@ -741,7 +741,8 @@ mod returns {
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
     const BYSTANDER: &str = "777777777777777777";
-    const DEQUEUE: &str = "DELETE FROM retention_guild_purge_queue";
+    const CANCEL: &str = "DELETE FROM retention_guild_purge_queue";
+    const DEQUEUE: &str = "WITH dequeued AS";
 
     // The lock is for the runtime tests, which count the job's log lines in one
     // capture that every test writes to.
@@ -1055,7 +1056,7 @@ mod returns {
              WHERE datname = current_database() AND wait_event_type = 'Lock'
                AND starts_with(query, $1)",
         )
-        .bind(DEQUEUE)
+        .bind(CANCEL)
         .execute(pool)
         .await
         .unwrap();
