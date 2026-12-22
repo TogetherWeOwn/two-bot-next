@@ -1034,6 +1034,7 @@ mod returns {
 
         process.retention(pool).await;
         assert_eq!(rows(pool, guild).await, 3, "the gateway stopped");
+        until("the gateway to stop", async || gateway.task.is_finished()).await;
         assert!(gateway.task.await.unwrap().is_err());
         assert_eq!(gateway.store.load().await.unwrap().unwrap().sequence, 1);
         peer.close().await;
