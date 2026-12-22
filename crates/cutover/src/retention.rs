@@ -477,7 +477,9 @@ async fn run_retention_inner(
         if mode == RetentionMode::Execute {
             let mut stored = checks.settle(&mut conn).await;
             if stored.is_err() {
-                // The run may have failed because it lost this connection.
+                // The run may have failed because it lost this connection. Its place in the
+                // pool is free at once, even if the connection hangs.
+                drop(conn.detach());
                 stored = async { checks.settle(&mut *pool.acquire().await?).await }.await;
             }
             match begun.and(stored) {
