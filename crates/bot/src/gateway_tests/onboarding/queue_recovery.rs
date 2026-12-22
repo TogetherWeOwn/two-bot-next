@@ -209,6 +209,19 @@ impl Bench {
         (ws, runner)
     }
 
+    async fn erase(&self, member: u64) {
+        erase_member(
+            self.db.pool(),
+            &SERVER.to_string(),
+            &member.to_string(),
+            ErasureMode::Execute {
+                actor: "queue-recovery-test",
+            },
+        )
+        .await
+        .unwrap();
+    }
+
     async fn sequence(&self) -> u64 {
         self.store().load().await.unwrap().unwrap().sequence
     }
@@ -501,20 +514,8 @@ async fn erased_member_is_left_alone(running: bool) {
             bench.commit(n + 2, Some(welcome(MEMBER + n))).await;
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
-        let erase = async || {
-            erase_member(
-                bench.db.pool(),
-                &SERVER.to_string(),
-                &MEMBER.to_string(),
-                ErasureMode::Execute {
-                    actor: "queue-recovery-test",
-                },
-            )
-            .await
-            .unwrap();
-        };
         if !running {
-            erase().await;
+            bench.erase(MEMBER).await;
         }
         bench.world().read_delay = Duration::from_secs(1);
         let (ws, runner) = bench.start().await;
@@ -522,7 +523,7 @@ async fn erased_member_is_left_alone(running: bool) {
         if running {
             let recipient = format!("/api/v10/guilds/{SERVER}/members/{MEMBER}");
             wait_request(&bench.mock, "GET", &recipient).await;
-            erase().await;
+            bench.erase(MEMBER).await;
         }
         assert_eq!(bench.settled(3).await, ("completed".into(), 1));
         while bench.open_jobs().await != 0 {
@@ -562,6 +563,33 @@ async fn onboarding_queue_erasure_removes_a_pending_welcome() {
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_erasure_stops_a_welcome_that_is_not_sent_yet() {
     erased_member_is_left_alone(true).await;
+}
+
+/// Versions before this one erased the member and left the queued welcome.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_welcome_that_outlived_its_members_erasure_is_not_sent() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        bench.world().here.insert(MEMBER, JOINED_AT);
+        bench.erase(MEMBER).await;
+        bench.commit(2, Some(welcome(MEMBER))).await;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(3)).await;
+        assert_eq!(bench.settled(2).await, ("completed".into(), 1));
+        assert!(bench.welcomed().is_empty(), "the welcome is older");
+        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
+
+        bench.world().here.insert(MEMBER, REJOINED_AT);
+        ws.send(left(4, MEMBER)).await;
+        ws.send(join(5, MEMBER, REJOINED_AT)).await;
+        assert_eq!(bench.settled(5).await, ("completed".into(), 1));
+        assert_eq!(bench.welcomed(), [MEMBER], "a new stay is welcomed");
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
 }
 
 /// Discord got the welcome and no answer came back: the process ended, or the

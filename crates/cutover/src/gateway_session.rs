@@ -44,12 +44,18 @@ pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
 /// version treats a payload with this key as interrupted and never runs it.
 const SENDING: &str = r#"{"interrupted_interaction":"send","#;
 
-/// Record that the message of a running job is about to leave. False when the
-/// job is gone, because its member was erased: send nothing.
+/// Record that the message of a running job is about to leave. False when its
+/// member was erased since: send nothing. Erasure deletes the job, but versions
+/// before that rule left it, so the erasure cutoff is checked as well.
 pub async fn mark_onboarding_send(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
     let marked = sqlx::query(
-        "UPDATE gateway_onboarding_jobs SET payload = $2 || substr(payload, 2)
-         WHERE id = $1 AND state = 'running'",
+        "UPDATE gateway_onboarding_jobs AS job SET payload = $2 || substr(payload, 2)
+         WHERE id = $1 AND state = 'running' AND NOT EXISTS (
+             SELECT FROM steam_member_erasure_fences AS fence
+             WHERE fence.guild_id = job.guild_id
+               AND fence.member_key = sha256(convert_to(job.guild_id || ':' ||
+                   substring(job.payload FROM '\"member_id\":([0-9]+)'), 'UTF8'))
+               AND fence.erased_at >= to_timestamp(job.occurred_at_ms / 1000.0))",
     )
     .bind(id)
     .bind(SENDING)
