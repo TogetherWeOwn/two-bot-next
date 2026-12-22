@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention_with_cutover, RetentionMode,
-    RetentionReport, V12Cutover,
+    handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
+    RetentionMode, RetentionReport, V12Cutover,
 };
 use two_bot_cutover::retention_alerts::claim;
 use two_bot_testsupport::TestDatabase;
@@ -85,10 +85,8 @@ async fn each_new_problem_raises_one_alert() {
     assert_eq!(raised(pool).await, [(1, 2)]);
     assert_eq!(raised(pool).await, [], "no repeat");
 
-    sqlx::query("DELETE FROM retention_guild_purge_queue")
-        .execute(pool)
-        .await
-        .unwrap();
+    run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(raised(pool).await, [], "the held purge finished, no news");
     removed(pool, LEFT, "-1 minute").await;
     assert_eq!(raised(pool).await, [(0, 1)]);
     removed(pool, HELD, "71 hours").await;
