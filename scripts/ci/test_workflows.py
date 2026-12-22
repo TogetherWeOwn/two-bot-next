@@ -627,6 +627,53 @@ class WorkflowRuleTests(unittest.TestCase):
         self.assertIn('--arg member "$member"', disarm["run"])
         self.assertLess(disarm["run"].index("b3-run.mjs restore"), disarm["run"].index("--pool 0"))
 
+    def test_music_b3_probe_cleanup_reaches_the_armed_probe_and_disarms_whatever_happens(self):
+        steps = self.workflows["music-staging-b3-probe.yml"]["jobs"]["probe"]["steps"]
+        armed, cleanup = steps[3]["run"], steps[4]
+        written = armed.index('> "$RUNNER_TEMP/b3-probe-access.json"')
+        self.assertLess(armed.index("umask 077"), written, "only this user can read the probe's key")
+        self.assertLess(written, armed.index("b3-run.mjs run"), "a run cut off at any point leaves cleanup its access")
+        self.assertNotRegex("".join(line for line in armed.splitlines() if "GITHUB_" in line), "MUSIC_SMOKE_AUTH|probe-access")
+        # Cleanup stops every process with the journal in its environment, so the armed step's all have it and cleanup's shell does not.
+        self.assertEqual(steps[3]["env"]["B3_JOURNAL"], "${{ runner.temp }}/b3-journal.json")
+        self.assertNotIn("B3_JOURNAL", cleanup["env"])
+        # Every command that would leave the machine is a stub: node keeps what the runner was given and exits as told.
+        stub = """#!/bin/bash
+        case ${0##*/} in
+          curl) cat > /dev/null; echo '{"id": "3"}' ;;
+          openssl) echo disarmed-key ;;
+          grep) echo "$LEFT" ;;
+          sleep) ;;
+          node) printf '%s\\n' "$*" "$PROBE_URL" "$PROBE_KEY" "$B3_FIXTURE" > "$RUNNER_TEMP/node"; exit "$CLEANED" ;;
+          *) echo "$*" >> "$RUNNER_TEMP/deployed" ;;
+        esac
+        """
+        access = {"url": "https://two-music-staging.synthetic.workers.dev", "key": "ab" * 32}
+        # No process has this ID, so it cannot be stopped and every look still finds it.
+        stuck = "/proc/4194305/environ"
+        for given, cleaned, left in ((access, 0, ""), (access, 1, ""), (None, 1, ""), (access, 0, stuck)):
+            with self.subTest(access=bool(given), cleaned=cleaned, left=left), tempfile.TemporaryDirectory() as directory:
+                temp = Path(directory)
+                for name in ("curl", "openssl", "node", "npx", "python3", "grep", "sleep"):
+                    (temp / name).write_text(stub)
+                    (temp / name).chmod(0o755)
+                if given:
+                    (temp / "b3-probe-access.json").write_text(json.dumps(given))
+                env = {**dict.fromkeys(cleanup["env"], "synthetic"), "ROOM": "1", "OTHER": "2", "PATH": f"{temp}:/usr/bin:/bin",
+                       "RUNNER_TEMP": str(temp), "TMPDIR": str(temp), "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "1", "CLEANED": str(cleaned), "LEFT": left}
+                run = subprocess.run(["bash", "-e", "-c", cleanup["run"]], env=env, capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 1 if left else cleaned, run.stderr)
+                self.assertEqual("could not be stopped" in run.stdout, bool(left))
+                command, url, key, fixture = (temp / "node").read_text().splitlines()
+                self.assertEqual(command, "staging/b3-run.mjs restore")
+                self.assertEqual((url, key), (access["url"], access["key"]) if given else ("", ""))
+                self.assertEqual(json.loads(fixture), {"guild": "synthetic", "room": "1", "other": "2", "member": "3"})
+                deployed = (temp / "deployed").read_text()
+                self.assertIn("--var MUSIC_POOL_SIZE:0", deployed)
+                self.assertIn("music-deploy.py live --env staging", deployed)
+                self.assertFalse((temp / "b3-probe-access.json").exists())
+                self.assertNotIn(access["key"], run.stdout + run.stderr + deployed)
+
     def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
         jobs = self.workflows["staging-migrate.yml"]["jobs"]
         for job in jobs.values():

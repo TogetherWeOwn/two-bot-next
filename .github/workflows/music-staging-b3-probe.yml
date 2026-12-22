@@ -5,7 +5,8 @@ run-name: music B3 probe ${{ inputs.revision }} from ${{ github.sha }}
 # (wrangler/staging/b3-candidates.json) to two-music-staging behind wrangler/staging/b3-probe.ts,
 # whose player container is synthetic (no process, no audio). It runs the B3 cases from TWO Staging
 # with the S2 player identity's real Discord reads, S3 sitting in the fixture room as the member and
-# S2 as a member in no voice channel, then restores the fixture room and re-uploads main disarmed.
+# S2 as a member in no voice channel, then ends any session the run left, restores the fixture room and re-uploads main
+# disarmed. docs/staging-music-b3-probe.md says how to put the fixture room back by hand when that cleanup could not.
 on:
   workflow_dispatch:
     inputs:
@@ -64,6 +65,8 @@ jobs:
           ROOM: ${{ inputs.channel_id }}
           OTHER: ${{ inputs.other_channel_id }}
           WRANGLER_OUTPUT_FILE_PATH: ${{ runner.temp }}/two-music-wrangler.jsonl
+          # In the environment of every process this step starts, so cleanup can find the ones that outlive it.
+          B3_JOURNAL: ${{ runner.temp }}/b3-journal.json
         run: |
           set -euo pipefail
           snowflake='^[1-9][0-9]{16,19}$'
@@ -135,16 +138,21 @@ jobs:
           done
           # The deploy, readiness and the listener's join spend part of the armed window; the cases need the rest.
           if (( deadline - $(date +%s) < 10 * 60 )); then echo "::error::setup left less than 10 minutes of the armed window; no case ran"; exit 1; fi
+          # The cleanup step ends the sessions a cut-off run leaves, through the probe while it is still armed. It gets the
+          # probe's address and key from this file, readable only by this user, never from an output, and deletes it.
+          MUSIC_SMOKE_AUTH=$MUSIC_SMOKE_AUTH jq -n --arg url "$worker" '{url: $url, key: $ENV.MUSIC_SMOKE_AUTH}' > "$RUNNER_TEMP/b3-probe-access.json"
+          # The cases stop with three minutes of the window left, the longest that cleanup takes.
           B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" --arg other "$OTHER" --arg member "$member" --arg absent "$player" \
             '{guild: $guild, room: $room, other: $other, member: $member, absent: $absent}') \
-            PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION B3_JOURNAL=$RUNNER_TEMP/b3-journal.json \
-            node staging/b3-run.mjs run > "$scratch/receipts" && verdict=0 || verdict=$?
+            PROBE_URL=$worker PROBE_KEY=$MUSIC_SMOKE_AUTH B3_REVISION=$REVISION \
+            timeout --foreground --kill-after=5 $(( deadline - $(date +%s) - 180 )) node staging/b3-run.mjs run > "$scratch/receipts" && verdict=0 || verdict=$?
+          (( verdict != 124 )) || echo "::error::the cases did not finish within the armed window"
           { echo '```json'; cat "$scratch/receipts"; echo '```'
             echo "Direct calls prove the Worker's answers. What a member is shown for a 403 at this revision, from its source"
             echo "(a member running the command in a Discord client is the only client proof):"
             echo '```json'; python3 ../scripts/ci/music_candidate.py text "$REVISION"; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
           exit "$verdict"
-      - name: Restore the fixture room, re-upload main disarmed and verify the served pool
+      - name: End the run's sessions, restore the fixture room, re-upload main disarmed and verify the served pool
         if: always() && steps.armed.outputs.uploaded == 'true'
         env:
           CLOUDFLARE_API_TOKEN: ${{ secrets.STAGING_CLOUDFLARE_API_TOKEN }}
@@ -153,17 +161,40 @@ jobs:
           LISTENER_TOKEN: ${{ secrets.MUSIC_STAGING_S3_TOKEN }}
           MUSIC_GUILD_ID: ${{ vars.MUSIC_STAGING_GUILD_ID }}
           ROOM: ${{ inputs.channel_id }}
+          OTHER: ${{ inputs.other_channel_id }}
         run: |
           set -euo pipefail
-          # The runner keeps a journal (room, member, snapshot) from before its first change until its final restore
-          # succeeds. If one remains, a cut-off run or a failed restore, this puts the room back to that snapshot.
-          # The listener is read again from its own token, not from the journal: a journal for anyone else, or no listener,
-          # fails this step without a write and keeps the journal. No journal writes nothing. Disarming below runs either way.
           restore=0
+          journal=$RUNNER_TEMP/b3-journal.json
+          # A cancel signals only the step's shell. The case runner it started lives on, and could still deny the listener after
+          # the room is read below. So first stop whatever carries this job's journal in its environment, and nothing else:
+          # the armed step's processes, or the runner of a cleanup that was itself cut off.
+          for (( try = 1; ; try++ )); do
+            left=$(grep -lszxF "B3_JOURNAL=$journal" /proc/[0-9]*/environ | cut -d/ -f3) || true
+            [[ -n "$left" ]] || break
+            if (( try > 50 )); then
+              echo "::error::a process of the cancelled run could not be stopped and may still change the fixture room: follow docs/staging-music-b3-probe.md before the next run"
+              restore=1; break
+            fi
+            kill -KILL $left 2> /dev/null || true
+            sleep 0.1
+          done
+          # The runner journals its run's name and the room's snapshot before its first call and until each is cleaned up. If
+          # either remains, a cut-off run or a failed cleanup, this ends that run's sessions through the armed probe, then
+          # puts the room back to the snapshot. It fails, and keeps the journal, without proof that both happened: no probe
+          # access, an expired window, or music the run did not start, which it leaves playing. The listener is read again
+          # from its own token, not from the journal: a journal for anyone else, or no listener, changes no setting.
+          # Disarming below runs either way.
           member=$(printf 'header = "Authorization: Bot %s"\n' "$LISTENER_TOKEN" | \
             curl --config - --silent --fail --max-time 10 https://discord.com/api/v10/users/@me 2> /dev/null | jq -er '.id') || member=""
-          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" --arg member "$member" '{guild: $guild, room: $room, member: $member}') \
-            B3_JOURNAL=$RUNNER_TEMP/b3-journal.json node staging/b3-run.mjs restore || { echo "::error::the fixture room was not restored"; restore=1; }
+          access=$RUNNER_TEMP/b3-probe-access.json
+          url=$(jq -er '.url' "$access" 2> /dev/null) || url=""
+          key=$(jq -er '.key' "$access" 2> /dev/null) || key=""
+          rm -f -- "$access"
+          B3_FIXTURE=$(jq -nc --arg guild "$MUSIC_GUILD_ID" --arg room "$ROOM" --arg other "$OTHER" --arg member "$member" \
+            '{guild: $guild, room: $room, other: $other, member: $member}') \
+            PROBE_URL=$url PROBE_KEY=$key B3_JOURNAL=$journal \
+            timeout --foreground --kill-after=5 180 node staging/b3-run.mjs restore || { echo "::error::the run's sessions or the fixture room were not cleaned up: follow docs/staging-music-b3-probe.md before the next run"; restore=1; }
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -r -- "$scratch"' EXIT

@@ -78,6 +78,7 @@
 - [Slash smoke](staging-slash-smoke.md)
 - [Help](staging-help-embed-smoke.md)
 - [User flow](synthetic-user-flow.md)
+- [B3 probe reset](staging-music-b3-probe.md)
 
 ## Rollback and alerts
 
@@ -102,8 +103,7 @@ Start with the [development runbook](operations/00_development.md),
 
 Internal docs preserve architectural decisions, trust boundaries, conventions, and cross-cutting
 traps that the source alone does not explain. Most code changes do not need an internal
-documentation update. Follow the [documentation rules](../AGENTS.md#documentation) before adding
-anything.
+documentation update.
 
 ### Internals (in reading order)
 
