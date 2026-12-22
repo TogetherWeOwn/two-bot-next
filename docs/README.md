@@ -78,6 +78,7 @@
 - [Slash smoke](staging-slash-smoke.md)
 - [Help](staging-help-embed-smoke.md)
 - [User flow](synthetic-user-flow.md)
+- [B3 probe reset](staging-music-b3-probe.md)
 
 ## Rollback and alerts
 
