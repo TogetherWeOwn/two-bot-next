@@ -1,7 +1,8 @@
 // Runs the B3 cases against the probe (b3-probe.ts) and puts the fixture room back as it found it.
 // Receipts carry case names, statuses and outcomes only, never a room, member or guild ID.
 import { randomBytes } from "node:crypto";
-import { readFile, rm, writeFile } from "node:fs/promises";
+import { readFile, rename, rm, writeFile } from "node:fs/promises";
+import { setTimeout as sleep } from "node:timers/promises";
 
 const VIEW = 1n << 10n, CONNECT = 1n << 20n, APP_COMMANDS = 1n << 31n;
 export const STAGING_NAME = "TWO Staging";
@@ -574,6 +575,37 @@ export async function runCapacity({ revision, fixture, probe, sessions, discord 
   return receipts;
 }
 
+/**
+ * Ends every session the run `journal` names started, then reads the fixture rooms (`channels`) back. A run writes its
+ * name there before its first call to the probe, so without one there is nothing to end. The probe ends only sessions that
+ * run alone started and refuses the run from then on, so a play still on its way when the run was killed cannot start
+ * after this. Music left in a fixture room after that is someone else's: it is left playing and the cleanup fails. The
+ * name is cleared only once the rooms read empty, so this can be run again until they do.
+ */
+async function endSessions({ send, sessions, journal, channels }) {
+  try {
+    const saved = await journal.read().catch(() => ({}));
+    if (saved !== null && !/^[a-f0-9]{32}$/.test(saved.run)) throw new Fault("the run's name could not be read, so its sessions were left as they are");
+    if (!send) {
+      if (saved === null) return { restored: true };
+      throw new Fault("the run may have left sessions, and there is no probe to end them with");
+    }
+    if (saved !== null) {
+      const sent = { action: "end", run: saved.run, nonce: randomBytes(16).toString("hex") };
+      const answer = await send(sent, 60_000);
+      if (!echoes(answer, sent) || !isCount(answer.shared) || !isCount(answer.running)) throw new Fault("the probe's answer to the end is malformed");
+      if (answer.shared) throw new Fault("a session the run started also holds someone else's music, so it was left playing");
+      if (answer.running) throw new Fault("a session the run started is still bound to its room");
+    }
+    const { rooms } = await holders(sessions, channels);
+    if (rooms.some((identity) => identity !== null)) throw new Fault("a fixture room holds a session the run is not known to have started, so it was left playing");
+    await journal.clear();
+    return { restored: true };
+  } catch (failure) {
+    return { restored: false, error: failure instanceof Fault ? failure.message : FAILED };
+  }
+}
+
 /** A journal file the workflow's cleanup step reads if the run is cut off; it holds IDs, so it never reaches a log. */
 export function fileJournal(path) {
   return {
@@ -582,7 +614,11 @@ export function fileJournal(path) {
       const text = await readFile(path, "utf8").catch((error) => { if (error?.code === "ENOENT") return null; throw error; });
       return text === null ? null : JSON.parse(text) ?? {};
     },
-    write: (state) => writeFile(path, JSON.stringify(state), { mode: 0o600 }),
+    // Renamed into place, so a run killed while it writes leaves the last whole snapshot.
+    write: async (state) => {
+      await writeFile(`${path}.new`, JSON.stringify(state), { mode: 0o600 });
+      await rename(`${path}.new`, path);
+    },
     clear: () => rm(path, { force: true }),
   };
 }
@@ -624,48 +660,71 @@ export function discordClient(token, guild, send = (url, init) => fetch(url, ini
   };
 }
 
+// The longest the probe gives a play to start (its held plays' `expires_at_ms`).
+const PLAY_MS = 30_000;
+
 /**
  * `run` (CASES) and `move` (MOVE_CASES) need PROBE_URL, PROBE_KEY, B3_REVISION and B3_FIXTURE with guild, room, other,
  * member and absent. `capacity` needs the same but a B3_FIXTURE with guild, three rooms and their three members, and a
  * probe serving a pool of two.
- * `restore` needs B3_FIXTURE's guild and room, and its member (the listener) whenever a journal remains: the journal must
- * name that room and that member before its snapshot is restored.
+ * `restore` cleans up after any of them, however it ended. It ends the sessions the run left (see `endSessions`), which
+ * needs PROBE_URL and PROBE_KEY while the probe is armed, then puts the room's settings back. It needs B3_FIXTURE's guild,
+ * room and other room or, after `capacity`, its three rooms, and the member (the listener) whenever a journal remains: the
+ * journal must name that room and that member before its snapshot is restored.
  * All need ADMIN_TOKEN and B3_JOURNAL. Every player is synthetic: receipts prove Discord's answers and the Worker's, never audio.
  */
-export async function main(mode, env = process.env) {
+export async function main(mode, env = process.env, wait = sleep) {
   const { PROBE_URL, PROBE_KEY, B3_FIXTURE, ADMIN_TOKEN, B3_REVISION, B3_JOURNAL } = env;
   // A parse error quotes the text it failed on, which holds IDs: a malformed fixture is a configuration error, said plainly.
   const fixture = (() => { try { return JSON.parse(B3_FIXTURE ?? "null"); } catch { return null; } })();
-  if (!ADMIN_TOKEN || !B3_JOURNAL || !snowflake(fixture?.guild) || mode !== "capacity" && !snowflake(fixture.room)) {
+  const channels = fixture?.rooms ?? [fixture?.room, fixture?.other];
+  if (!ADMIN_TOKEN || !B3_JOURNAL || !snowflake(fixture?.guild) || !Array.isArray(channels) || channels.length < 2 || !channels.every(snowflake)) {
     console.error("b3: incomplete configuration");
     return 2;
   }
   const discord = discordClient(ADMIN_TOKEN, fixture.guild), journal = fileJournal(B3_JOURNAL);
+  // The run's name, kept apart from the room's settings: each is cleared only when its own cleanup is proven.
+  const run = randomBytes(16).toString("hex"), named = fileJournal(`${B3_JOURNAL}.run`);
+  const armed = PROBE_URL?.startsWith("https://") && /^[a-f0-9]{64}$/.test(PROBE_KEY ?? "");
+  const send = async (body, timeout = 30_000) => {
+    const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(timeout),
+      headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json", "x-b3-run": run }, body: JSON.stringify(body) });
+    if (response.status !== 200) throw new Fault(`probe answered ${response.status}`);
+    return response.json();
+  };
+  const sessions = (channels, nonce) => send({ action: "rooms", channels, nonce });
+  const ended = () => endSessions({ send: armed && send, sessions, journal: named, channels });
   if (mode === "restore") {
+    // Sessions first: putting the settings back would let a play the killed run left waiting start. If the probe did not
+    // confirm the run is over, that play is given time to run out before the settings change.
+    const over = await ended();
+    console.log(JSON.stringify({ case: "cleanup sessions", ...over }));
+    if (!over.restored) await wait(PLAY_MS);
     const result = await restore({ discord, journal, fixture: { guild: fixture.guild, room: fixture.room, member: fixture.member } });
     console.log(JSON.stringify({ case: "cleanup restore", ...result }));
-    return result.restored ? 0 : 1;
+    return result.restored && over.restored ? 0 : 1;
   }
   const capacity = mode === "capacity";
-  if (!PROBE_URL?.startsWith("https://") || !/^[a-f0-9]{64}$/.test(PROBE_KEY ?? "") || (B3_REVISION !== "baseline" && B3_REVISION !== "candidate")
+  if (!armed || (B3_REVISION !== "baseline" && B3_REVISION !== "candidate")
     || !["run", "move", "capacity"].includes(mode)
     || !(capacity ? ["rooms", "members"].every((key) => Array.isArray(fixture[key]) && fixture[key].every(snowflake))
       : ["room", "other", "member", "absent"].every((key) => snowflake(fixture[key])))) {
     console.error("b3: incomplete configuration");
     return 2;
   }
-  const send = async (body, timeout = 30_000) => {
-    const response = await fetch(`${PROBE_URL}/b3-probe`, { method: "POST", redirect: "manual", signal: AbortSignal.timeout(timeout),
-      headers: { authorization: `Bearer ${PROBE_KEY}`, "content-type": "application/json" }, body: JSON.stringify(body) });
-    if (response.status !== 200) throw new Fault(`probe answered ${response.status}`);
-    return response.json();
-  };
   // A held play waits for the run's change and release, so it gets the probe's whole hold on top of the usual time.
   const probe = (action, channel_id, member_id, nonce, hold) => send({ action, channel_id, member_id, nonce, ...(hold ? { hold } : {}) }, hold ? 60_000 : 30_000);
   const control = (action, nonce) => send({ action, nonce });
-  const sessions = (channels, nonce) => send({ action: "rooms", channels, nonce });
+  // A record an earlier run left is the only way to undo it, and its denial would read as the room's own settings.
+  const clean = await Promise.all([journal.read(), named.read()]).then((left) => left.every((saved) => saved === null), () => false);
+  if (!clean) {
+    console.log(JSON.stringify({ revision: B3_REVISION, player: "synthetic", receipts: [{ case: "preflight", ok: false, error: "an earlier run was not cleaned up, so the run touched nothing: run restore first" }] }, null, 2));
+    return 1;
+  }
+  await named.write({ run });
   const receipts = capacity ? await runCapacity({ revision: B3_REVISION, fixture, probe, sessions, discord })
     : await runCases({ revision: B3_REVISION, fixture, probe, control, sessions, discord, journal, cases: mode === "move" ? MOVE_CASES : CASES });
+  receipts.push({ case: "final sessions", ...await ended() });
   console.log(JSON.stringify({ revision: B3_REVISION, player: "synthetic", receipts }, null, 2));
   return receipts.every((receipt) => receipt.ok ?? receipt.restored) ? 0 : 1;
 }

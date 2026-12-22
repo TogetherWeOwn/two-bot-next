@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
 import { timingSafeEqual } from "node:crypto";
-import { existsSync } from "node:fs";
+import fs, { existsSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
+import { build } from "esbuild";
+import { Miniflare, Response as Answer, convertV4MiniflareOptions } from "miniflare";
 import probeWorker, { GuildMusic, MusicBot, probeEnv } from "../staging/b3-probe.ts";
 import { CAPACITY, CASES, discordClient, fileJournal, lateOutcome, main, MOVE_CASES, outcome, restore, runCapacity, runCases } from "../staging/b3-run.mjs";
 
@@ -112,8 +115,8 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
     } },
   };
   const music = new GuildMusic(objectState(t, GUILD) as never, env as never);
-  const call = (body: unknown, { key = KEY, method = "POST", path = "/b3-probe" } = {}) =>
-    probeWorker.fetch(new Request(`https://two-music-staging.example${path}`, { method, headers: { authorization: `Bearer ${key}` },
+  const call = (body: unknown, { key = KEY, method = "POST", path = "/b3-probe", headers = {} } = {}) =>
+    probeWorker.fetch(new Request(`https://two-music-staging.example${path}`, { method, headers: { authorization: `Bearer ${key}`, ...headers },
       ...(method === "POST" ? { body: JSON.stringify(body) } : {}) }), env as never);
   const discord = discordClient(RUNNER, GUILD, unrecorded);
   let saved: unknown = null;
@@ -747,7 +750,7 @@ test("the cleanup command restores only the listener the workflow names, and kee
     const path = join(dir, `${Math.random()}.json`);
     if (journal) await writeFile(path, JSON.stringify(journal));
     const code = await main("restore", { ADMIN_TOKEN: RUNNER, B3_JOURNAL: path,
-      B3_FIXTURE: JSON.stringify({ guild: GUILD, room: ROOM, ...(member === undefined ? {} : { member }) }) });
+      B3_FIXTURE: JSON.stringify({ guild: GUILD, room: ROOM, other: OTHER, ...(member === undefined ? {} : { member }) }) });
     return { code, writes: run.writes, kept: existsSync(path), listener: run.overwrites.get(`${ROOM}:${MEMBER}`),
       other: run.overwrites.get(`${ROOM}:${ABSENT}`) };
   };
@@ -823,6 +826,7 @@ test("what the commands print, which the workflow copies into its summary and lo
   assert.match(printed.join("\n"), /"error": "the call failed"/);
   existing(run);
   assert.equal(await main("restore", { ...env, B3_FIXTURE: `{"guild":"${GUILD}","room":${ROOM}x}` }), 2, "a malformed fixture is a configuration error");
+  assert.equal(await main("restore", { ...env, B3_FIXTURE: JSON.stringify({ guild: GUILD, room: ROOM, member: MEMBER }) }), 2, "cleanup must read both rooms");
   for (const key of ["guild", "room", "other", "member", "absent"]) {
     assert.equal(await main("run", { ...env, B3_FIXTURE: JSON.stringify({ ...run.fixture, [key]: PAST_LAST_ID }) }), 2, `a fixture ${key} past Discord's largest ID`);
   }
@@ -1351,10 +1355,10 @@ test("a normal or move run cut off after its play releases its own player, leavi
 test("a control or stop counts only from the run's own player, and a stop only when it empties the queue, whatever cleanup does after", async (t) => {
   const swap = (a: Players) => ({ ...a, players: [{ ...a.players[1]!, identity: 1 }, { ...a.players[0]!, identity: 2 }] });
   const full = (a: Players) => ({ ...a, players: a.players.map((p) => p.received.length ? { ...p, queued: 1 } : p) });
-  for (const [label, action, change, pool] of [["a resume shown on another player", "resume", swap, 2], ["a stop shown on another player", "stop", swap, 2],
-    ["a stop that leaves a queue", "stop", full, 1]] as const) {
+  for (const [label, action, change, pool, cases] of [["a resume shown on another player", "resume", swap, 2, STOP_CASES], ["a stop shown on another player", "stop", swap, 2, STOP_CASES],
+    ["a stop that leaves a queue", "stop", full, 1, STOP_CASES], ["a move run's stop that leaves a queue", "stop", full, 1, MOVE_CASES]] as const) {
     const run = staging(t, { pool });
-    const receipts = await runCases({ ...run, revision: REVISION, cases: STOP_CASES, probe: async (...args: [string, string, string, string, boolean?]) => {
+    const receipts = await runCases({ ...run, revision: REVISION, cases, probe: async (...args: [string, string, string, string, boolean?]) => {
       const answer = await run.probe(...args) as Players;
       return args[0] === action ? change(answer) : answer;
     } });
@@ -1395,4 +1399,152 @@ test("a normal run sends nothing more to a room bound to a player it did not sta
   assert.deepEqual([stops, (await lost.sessions([ROOM], "af".repeat(16))).rooms], [[], [1]], "the session is left for an operator");
   existing(lost);
   noIds([receipts, unsure]);
+});
+
+/**
+ * The commands as the workflow runs them, over `run`. `cutOff` runs one until it sends `action` for the `nth` time and never
+ * hears back, as if it were killed there; that call still reaches the probe if it `lands`. `order` keeps what cleanup did.
+ */
+async function commands(t: TestContext, run: ReturnType<typeof staging>, fixture: object = run.fixture) {
+  const dir = await mkdtemp(join(tmpdir(), "b3-command-"));
+  t.after(() => import("node:fs/promises").then(({ rm }) => rm(dir, { recursive: true, force: true })));
+  const journal = join(dir, "journal.json"), order: string[] = [], printed: string[] = [];
+  const discord = globalThis.fetch;
+  let headers = {}, reached = async (_: { action: string }) => true;
+  t.mock.method(console, "log", (line: string) => printed.push(line));
+  t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init: RequestInit = {}) => {
+    if (String(input) !== "https://probe.example/b3-probe") {
+      if (init.method) order.push(init.method);
+      return discord(input, init);
+    }
+    const body = JSON.parse(String(init.body));
+    headers = init.headers!;
+    if (!await reached(body)) return new Promise<Response>(() => {});
+    const answer = await run.call(body, { headers });
+    if (body.action === "end") order.push("end");
+    return answer;
+  });
+  const command = (mode: string, env = {}) => main(mode, { PROBE_URL: "https://probe.example", PROBE_KEY: KEY, B3_REVISION: REVISION, ADMIN_TOKEN: RUNNER,
+    B3_JOURNAL: journal, B3_FIXTURE: JSON.stringify(fixture), ...env }, async (ms: number) => { order.push(`wait ${ms}`); });
+  const cutOff = async (mode: string, action: string, nth: number, lands: boolean) => {
+    let left = nth;
+    await new Promise<void>((resolve, reject) => {
+      reached = async (body) => {
+        if (body.action !== action || --left) return true;
+        if (lands) await run.call(body, { headers });
+        resolve();
+        return false;
+      };
+      command(mode).then((code) => reject(Error(`${mode} ended with ${code} before it was cut off`)), reject);
+    });
+    reached = async () => true;
+    order.length = 0;
+    return headers;
+  };
+  return { command, cutOff, order, printed, journal };
+}
+const seen = async (run: ReturnType<typeof staging>) => {
+  const { rooms, players } = await run.sessions([ROOM, OTHER, THIRD], "af".repeat(16)) as { rooms: unknown[] } & Players;
+  return { rooms, queued: players.map(({ queued }) => queued) };
+};
+
+test("the Worker starts on workerd exactly as the workflow uploads it, takes a play and ends its run's session", { timeout: 30_000 }, async (t) => {
+  const bundle = await build({ entryPoints: [new URL("../staging/b3-probe.ts", import.meta.url).pathname], bundle: true, write: false, format: "esm",
+    platform: "neutral", mainFields: ["module", "main"], conditions: ["workerd", "worker", "browser"], external: ["cloudflare:workers", "node:*"] });
+  const discord: Record<string, object> = {
+    [`/guilds/${GUILD}/voice-states/${MEMBER}`]: { user_id: MEMBER, guild_id: GUILD, channel_id: ROOM },
+    [`/channels/${ROOM}`]: { id: ROOM, guild_id: GUILD, type: 2, permission_overwrites: [] },
+    [`/guilds/${GUILD}`]: { id: GUILD, owner_id: "1", roles: [{ id: GUILD, permissions: MUSIC }] },
+    [`/guilds/${GUILD}/members/${MEMBER}`]: { user: { id: MEMBER }, roles: [] },
+  };
+  const object = (className: string) => ({ className, useSQLite: true });
+  const mf = new Miniflare(convertV4MiniflareOptions({ modules: true, script: bundle.outputFiles[0]!.text, compatibilityDate: "2026-09-29",
+    durableObjects: { CATALOGUE: object("Catalogue"), GUILD_MUSIC: object("GuildMusic"), MUSIC_BOT: object("MusicBot") },
+    bindings: { MUSIC_SMOKE_AUTH: KEY, MUSIC_SMOKE_EXPIRES_AT: String(Date.now() + 60_000), MUSIC_GUILD_ID: GUILD, MUSIC_POOL_SIZE: "1", MUSIC_BOT_TOKEN_1: "player-one" },
+    outboundService: async (request) => {
+      const path = new URL(request.url).pathname.replace("/api/v10", "");
+      // Discord may answer the voice read last of those a start makes together; it still counts as asked first.
+      if (path.includes("/voice-states/")) await new Promise((resolve) => setTimeout(resolve, 50));
+      return discord[path] ? Answer.json(discord[path]) : new Answer(null, { status: 404 });
+    } }));
+  t.after(() => mf.dispose());
+  const run = "ab".repeat(16), nonce = "cd".repeat(16);
+  const ask = (body: object, authorization = `Bearer ${KEY}`) => mf.dispatchFetch("https://two-music-staging.example/b3-probe",
+    { method: "POST", headers: { authorization, "x-b3-run": run }, body: JSON.stringify(body) });
+  assert.equal((await ask({}, "")).status, 401, "what the workflow waits for before it runs the cases");
+  const play = await (await ask({ action: "play", channel_id: ROOM, member_id: MEMBER, nonce })).json() as object;
+  assert.equal(outcome({ ...play, action: "play" }, 0n, REVISION), "allowed", JSON.stringify(play));
+  assert.deepEqual(await (await ask({ action: "end", run, nonce })).json(), { request: { action: "end", run, nonce }, shared: 0, running: 0 });
+  assert.deepEqual(await (await ask({ action: "rooms", channels: [ROOM], nonce })).json(), EMPTY([ROOM], nonce));
+});
+
+test("cleanup after a killed run ends its sessions before its settings go back, starts nothing later and leaves the next run clean", async (t) => {
+  for (const [mode, action, nth, lands, changes] of [["run", "play", 1, true, []], ["run", "release", 1, false, ["PUT"]], ["move", "release", 1, false, ["PATCH"]],
+    ["capacity", "play", 2, true, []]] as const) {
+    const label = `${mode}, killed at its ${action}`, capacity = mode === "capacity";
+    const run = seated(staging(t, { pool: capacity ? 2 : 1 })), { command, cutOff, order, printed, journal } = await commands(t, run, capacity ? ROOMS : run.fixture);
+    const headers = await cutOff(mode, action, nth, lands);
+    if (lands) assert.deepEqual((await seen(run)).rooms, capacity ? [1, 2, null] : [1, null, null], `${label}: its music plays on`);
+    assert.equal(await command("restore"), 0, `${label}: ${printed.at(-1)}`);
+    assert.deepEqual(order, ["end", ...changes], label);
+    assert.equal(await command("restore"), 0, `${label}: cleanup again`);
+    assert.deepEqual(order, ["end", ...changes], `${label}: nothing is left to do`);
+    const late = await (await run.call({ action: "play", channel_id: ROOM, member_id: MEMBER, nonce: "ce".repeat(16) }, { headers })).json() as { status: number };
+    assert.equal(late.status, 409, `${label}: a play of the killed run that arrives late is refused`);
+    assert.deepEqual(await seen(run), { rooms: [null, null, null], queued: capacity ? [0, 0] : [0] }, label);
+    assert.deepEqual([run.voice[MEMBER], existsSync(journal), existsSync(`${journal}.run`)], [ROOM, false, false], label);
+    existing(run);
+    assert.equal(await command(mode), 0, `${label}: the next run is clean`);
+    noIds(printed, label);
+  }
+});
+
+test("cleanup without proof that a killed run's sessions are over fails, touches no one else's music and gives a held play time to run out", async (t) => {
+  type Run = ReturnType<typeof staging>;
+  const theirs = async (run: Run, action: string) => assert.equal((await run.probe(action, ROOM, SECOND, "ac".repeat(16)) as { status: number }).status, 204);
+  const cases: [string, (run: Run, journal: string) => unknown, object, RegExp][] = [
+    ["someone queued into its session", (run) => theirs(run, "play"), {}, /also holds someone else's music/],
+    ["someone's own session followed its session", async (run) => { await theirs(run, "stop"); await theirs(run, "play"); }, {}, /not known to have started/],
+    ["its name is lost", (_, journal) => fs.rmSync(`${journal}.run`), {}, /not known to have started/],
+    ["its name is unreadable", (_, journal) => fs.writeFileSync(`${journal}.run`, ""), {}, /name could not be read/],
+    ["the cleanup has no access to the probe", () => {}, { PROBE_URL: "", PROBE_KEY: "" }, /no probe to end them/],
+    ["the armed window is over", () => {}, { expired: true }, /probe answered 404/],
+  ];
+  for (const [label, happens, env, says] of cases) {
+    const run = staging(t), { command, cutOff, order, printed, journal } = await commands(t, run);
+    run.voice[SECOND] = ROOM;
+    // The second play is sent with the run's first denial in place.
+    await cutOff("run", "play", 2, false);
+    await happens(run, journal);
+    const before = await seen(run), open = run.env.MUSIC_SMOKE_EXPIRES_AT;
+    assert.equal(before.rooms[0], 1, label);
+    if ("expired" in env) run.env.MUSIC_SMOKE_EXPIRES_AT = "0";
+    assert.equal(await command("restore", env), 1, label);
+    run.env.MUSIC_SMOKE_EXPIRES_AT = open;
+    assert.match(printed.join("\n"), says, label);
+    assert.deepEqual(order.filter((step) => step !== "end"), ["wait 30000", "PUT"], label);
+    existing(run);
+    assert.deepEqual(await seen(run), before, `${label}: the music is as it was`);
+    noIds(printed, label);
+  }
+});
+
+test("a run touches nothing while an earlier run's record remains, and a journal write cut off midway keeps the last whole one", async (t) => {
+  for (const suffix of ["", ".run"]) {
+    const run = staging(t), { command, printed, journal } = await commands(t, run);
+    await writeFile(`${journal}${suffix}`, "{}");
+    let calls = 0;
+    const { call } = run;
+    run.call = (...args) => (calls++, call(...args));
+    assert.equal(await command("run"), 1);
+    assert.match(printed.join("\n"), /run restore first/);
+    assert.deepEqual([calls, run.writes], [0, []]);
+  }
+  const { journal } = await commands(t, staging(t)), kept = fileJournal(journal);
+  await kept.write({ room: ROOM });
+  const cut = t.mock.method(fs.promises, "writeFile", async (path: string) => { fs.writeFileSync(path, "{"); throw Error("cut off"); });
+  syncBuiltinESMExports();
+  t.after(() => { cut.mock.restore(); syncBuiltinESMExports(); });
+  await assert.rejects(kept.write({ room: OTHER }), /cut off/);
+  assert.deepEqual(await kept.read(), { room: ROOM });
 });

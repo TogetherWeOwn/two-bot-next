@@ -1,10 +1,12 @@
 // Staging-only entry for the B3 room-permission probe (music-staging-b3-probe.yml).
-// It serves the pinned music source unchanged around three isolating differences:
+// It serves the pinned music source unchanged but for these isolating differences:
 // - each Durable Object sees a per-run control key, no two-bot binding and an NNTune origin answered here;
 // - the player's container is synthetic: a session runs and answers commands, but no process or audio starts;
 // - every Discord read the music code makes is recorded with the identity that made it and what Discord answered;
 // - a play the runner asks to hold waits at its track lookup, which every revision makes before its last Discord reads,
-//   until the runner has made and confirmed a change in Discord and releases it.
+//   until the runner has made and confirmed a change in Discord and releases it;
+// - each session records the runs whose plays leased it, so a run controls and ends only sessions it alone started, and a
+//   later command can end a killed run's sessions (`end`) without a member in the room.
 // Recorded reads hold IDs only inside this Worker; the /b3-probe handler turns them into evidence about the call's
 // own member, room and guild, and computes the permissions those reads imply, before anything leaves.
 // The only route is POST /b3-probe. Nothing reaches two-bot or NNTune.
@@ -31,10 +33,15 @@ const id = (value: unknown): value is string => typeof value === "string" && ID.
 const snowflake = (value: unknown): value is string => id(value) && SNOWFLAKE.test(value);
 const BITS = /^[0-9]+$/;
 const NONCE = /^[a-f0-9]{32}$/;
+/** The runner names its run in this header on every request. A call without it is some other caller's. */
+const RUN_HEADER = "x-b3-run";
 // The music source accepts only nntune.com origins; this one is answered in-process and never resolved.
 const OFFLINE = "https://b3-offline.nntune.com";
-/** A synthetic recording the offline NNTune answers with a one-minute track, so an allowed start reaches the player. */
-export const PROBE_RECORDING = "00000000-0000-4000-8000-0000000000b3";
+/**
+ * A synthetic recording the offline NNTune answers with a one-minute track, so an allowed start reaches the player. Not
+ * exported: this file is the Worker's entry, and workerd refuses to start one that exports anything but handlers.
+ */
+const PROBE_RECORDING = "00000000-0000-4000-8000-0000000000b3";
 const utf8 = new TextEncoder();
 
 // The fetch this module installed, so a second probeEnv in the same isolate leaves it in place.
@@ -55,6 +62,7 @@ type Hold = { state: "armed" | "held" | "released" | "expired"; claimed: boolean
   release: () => void; whenReleased: Promise<void> };
 const HOLD_ROUTE = "/b3-hold";
 const ROOMS_ROUTE = "/b3-rooms";
+const END_ROUTE = "/b3-end";
 const HOLD_MS = 2_000;
 // How long `held` waits for the play to reach its lookup.
 const REACH_MS = 5_000;
@@ -142,15 +150,22 @@ function patchFetch() {
         ? Response.json({ mbid: PROBE_RECORDING, title: "B3 probe tone", artist: "TWO Staging", duration_ms: 60_000 })
         : new Response(null, { status: 404 });
     }
-    const by = reader;
-    const response = await upstream(input, init);
-    if (url.origin === "https://discord.com" && (init?.method ?? "GET") === "GET") {
-      const read = readKind(url.pathname);
-      const authorization = new Headers(input instanceof Request ? input.headers : init?.headers).get("authorization");
-      reads.push({ by, read, status: response.status, as: authorization !== null && playerAuthorizations.has(authorization) ? "player" : "other",
-        id: url.pathname.split("/").at(-1) ?? "", body: await fields(read, response) });
+    if (url.origin !== "https://discord.com" || (init?.method ?? "GET") !== "GET") return upstream(input, init);
+    // Recorded in the order asked, not answered: a start reads the member's room and permissions together, and the runner
+    // takes the permissions asked for after the last room read. Until Discord answers, status 0 proves nothing.
+    const authorization = new Headers(input instanceof Request ? input.headers : init?.headers).get("authorization");
+    const entry: Read = { by: reader, read: readKind(url.pathname), status: 0, as: authorization !== null && playerAuthorizations.has(authorization) ? "player" : "other",
+      id: url.pathname.split("/").at(-1) ?? "", body: null };
+    reads.push(entry);
+    try {
+      const response = await upstream(input, init);
+      entry.body = await fields(entry.read, response);
+      entry.status = response.status;
+      return response;
+    } catch (failure) {
+      if (reads.includes(entry)) reads.splice(reads.indexOf(entry), 1);
+      throw failure;
     }
-    return response;
   };
   installed = patched;
   globalThis.fetch = patched;
@@ -167,15 +182,86 @@ export function probeEnv<T extends ProbeEnv>(env: T): T {
 }
 
 export class GuildMusic extends Guild {
+  // The run whose call is in progress, or "" for any other caller and the alarm. They take turns (see `#turn`).
+  #run = "";
+  #last: Promise<unknown> = Promise.resolve();
+
   constructor(ctx: DurableObjectState, env: ProbeEnv) {
     super(ctx, probeEnv(env));
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS b3_sessions (identity INTEGER, epoch INTEGER, run TEXT, PRIMARY KEY (identity, epoch, run))");
+    ctx.storage.sql.exec("CREATE TABLE IF NOT EXISTS b3_ended (run TEXT PRIMARY KEY)");
   }
 
-  /** The pinned handler's answer, with the reads it and the players made, what each player received and the call's hold. */
+  /**
+   * Calls and the alarm, all that can lease a session here, run one at a time, so a session leased during a turn is its
+   * caller's and `end` finds every call before it finished. Each has its own deadlines, so a turn waits for the last without one.
+   */
+  #turn<T>(run: string, work: () => Promise<T>): Promise<T> {
+    const turn = this.#last.then(() => {
+      this.#run = run;
+      return work();
+    });
+    this.#last = turn.catch(() => {});
+    return turn;
+  }
+
+  override alarm(): Promise<void> {
+    return this.#turn("", () => super.alarm());
+  }
+
+  /** Every play leases its room's session before it reaches a player, so this records whose plays a session holds. */
+  override async lease(guild: string, channel: string) {
+    const grant = await super.lease(guild, channel);
+    if (!("busy" in grant)) this.ctx.storage.sql.exec("INSERT OR IGNORE INTO b3_sessions VALUES (?, ?, ?)", grant.identity, grant.epoch, this.#run);
+    return grant;
+  }
+
+  /** Every session bound to a room: `own` if `run` leased it, `shared` if any other caller did. An epoch is never reused. */
+  #bound(run: string) {
+    const leased = "EXISTS (SELECT 1 FROM b3_sessions AS b WHERE b.identity = slots.identity AND b.epoch = slots.epoch AND b.run";
+    return this.ctx.storage.sql.exec<{ identity: number; epoch: number; channel: string; own: number; shared: number }>(
+      `SELECT identity, epoch, channel, ${leased} = ?) AS own, ${leased} != ?) AS shared FROM slots WHERE channel IS NOT NULL`, run, run).toArray();
+  }
+
+  /**
+   * Ends every session `run` alone started, through the player's own stop for that epoch, so a later session of the same
+   * player is never touched. The run is refused from now on, and calls it already made finish first: nothing of it can
+   * start after this answer. A session another caller also played into is left playing. Safe to repeat.
+   */
+  async #end(request: Request): Promise<Response> {
+    const { run } = await request.json() as { run: string };
+    const { sql } = this.ctx.storage;
+    sql.exec("INSERT OR IGNORE INTO b3_ended VALUES (?)", run);
+    return this.#turn("", async () => {
+      const guild = (this.env as ProbeEnv).MUSIC_GUILD_ID ?? "";
+      for (const { identity, epoch, own, shared } of this.#bound(run)) {
+        if (own && !shared && await this.env.MUSIC_BOT.getByName(`${guild}:${identity}`).stopAndConfirm(epoch)) await this.release(identity, epoch);
+      }
+      const left = this.#bound(run).filter(({ own }) => own);
+      sql.exec("DELETE FROM b3_sessions WHERE NOT EXISTS (SELECT 1 FROM slots WHERE slots.identity = b3_sessions.identity AND slots.epoch = b3_sessions.epoch AND channel IS NOT NULL)");
+      return Response.json({ shared: left.filter(({ shared }) => shared).length, running: left.filter(({ shared }) => !shared).length });
+    });
+  }
+
+  /** Whether a call `run` names may go on: the run is not ended, and its room has no session but one it alone started. */
+  async #admits(run: string, request: Request): Promise<boolean> {
+    if (!run) return true;
+    const { channel_id } = await request.clone().json() as { channel_id: string };
+    return this.ctx.storage.sql.exec("SELECT run FROM b3_ended WHERE run = ?", run).toArray().length === 0
+      && this.#bound(run).every(({ channel, own, shared }) => channel !== channel_id || own && !shared);
+  }
+
   override async fetch(request: Request): Promise<Response> {
     const route = new URL(request.url).pathname;
     if (route === HOLD_ROUTE) return holdRequest(request);
     if (route === ROOMS_ROUTE) return this.#rooms(request);
+    if (route === END_ROUTE) return this.#end(request);
+    const run = request.headers.get(RUN_HEADER) ?? "";
+    return this.#turn(run, async () => await this.#admits(run, request) ? this.#call(request) : new Response(null, { status: 409 }));
+  }
+
+  /** The pinned handler's answer, with the reads it and the players made, what each player received and the call's hold. */
+  async #call(request: Request): Promise<Response> {
     const nonce = request.headers.get("x-b3-hold");
     reads.length = 0;
     reader = "guild";
@@ -236,13 +322,9 @@ export class MusicBot extends Bot {
   constructor(ctx: DurableObjectState<{}>, env: ProbeEnv) {
     const holder: { bot?: MusicBot } = {};
     const runtime = synthetic(() => holder.bot!);
-    super(new Proxy(ctx, {
-      get: (target, name) => {
-        if (name === "container") return runtime;
-        const value = Reflect.get(target, name, target);
-        return typeof value === "function" ? value.bind(target) : value;
-      },
-    }), probeEnv(env));
+    // Set on the runtime's own state object: workerd refuses to construct a Durable Object from a wrapper around it.
+    Object.defineProperty(ctx, "container", { value: runtime });
+    super(ctx, probeEnv(env));
     holder.bot = this;
     // The SDK's start would wait on a real process; the synthetic one is up at once.
     this.startAndWaitForPorts = (async () => { runtime.running = true; }) as Bot["startAndWaitForPorts"];
@@ -262,7 +344,12 @@ export class MusicBot extends Bot {
   received(action: string) {
     this.#received.push(action);
     if (action === "enqueue") this.#queued++;
-    if (action === "stop") this.#queued = 0;
+    if (action === "stop") this.exited();
+  }
+
+  /** The queue lives in the player's process: any exit empties it, a stop's or one the lease's end or `end` forces. */
+  exited() {
+    this.#queued = 0;
   }
 
   override async enqueue(...args: Parameters<Bot["enqueue"]>) {
@@ -291,8 +378,8 @@ function synthetic(bot: () => MusicBot) {
     running: false,
     start: () => { throw Error("the B3 probe never starts a player process"); },
     monitor: () => new Promise<never>(() => {}),
-    signal: () => { runtime.running = false; },
-    destroy: async () => { runtime.running = false; },
+    signal: () => { runtime.running = false; bot().exited(); },
+    destroy: async () => { runtime.running = false; bot().exited(); },
     setInactivityTimeout: async () => {},
     getTcpPort: () => ({
       fetch: async (_url: string, init: RequestInit = {}) => {
@@ -341,6 +428,7 @@ const ACTIONS = ["play", "resume", "previous", "pause", "skip", "stop"];
  * One direct test call: a play or a control from `member_id` in `channel_id`, signed as two-bot would sign it. A play with
  * `hold` waits at its track lookup until the runner releases it (`release`) after asking whether it is held there (`held`):
  * those two name only the play's nonce. `rooms` names up to three rooms and reads who holds them, controlling nothing.
+ * `end` names a run and ends the sessions it alone started.
  */
 async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   const key = env.MUSIC_SMOKE_AUTH ?? "", guild = env.MUSIC_GUILD_ID ?? "";
@@ -348,6 +436,8 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
   if (!KEY.test(key) || !snowflake(guild) || !(Date.now() < expires)) return new Response(null, { status: 404 });
   const supplied = /^Bearer ([a-f0-9]{64})$/.exec(request.headers.get("authorization") ?? "")?.[1];
   if (!supplied || !crypto.subtle.timingSafeEqual(utf8.encode(supplied), utf8.encode(key))) return new Response(null, { status: 401 });
+  const run = request.headers.get(RUN_HEADER);
+  if (run !== null && !NONCE.test(run)) return new Response(null, { status: 400 });
   let input: { channel_id?: unknown; member_id?: unknown; action?: unknown; nonce?: unknown; hold?: unknown } | null;
   try { input = await request.json(); } catch { return new Response(null, { status: 400 }); }
   if (typeof input !== "object" || input === null) return new Response(null, { status: 400 });
@@ -358,6 +448,12 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
     const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${ROOMS_ROUTE}`,
       { method: "POST", body: JSON.stringify({ channels }) }));
     return Response.json({ request: { action, channels, nonce }, ...await answer.json() as object });
+  }
+  const { run: ending } = input as { run?: unknown };
+  if (action === "end" && typeof nonce === "string" && NONCE.test(nonce) && Object.keys(input).length === 3 && typeof ending === "string" && NONCE.test(ending)) {
+    const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${END_ROUTE}`,
+      { method: "POST", body: JSON.stringify({ run: ending }) }));
+    return Response.json({ request: { action, run: ending, nonce }, ...await answer.json() as object });
   }
   if ((action === "held" || action === "release") && typeof nonce === "string" && NONCE.test(nonce) && Object.keys(input).length === 2) {
     const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${HOLD_ROUTE}`,
@@ -376,6 +472,7 @@ async function probe(request: Request, env: ProbeEnv): Promise<Response> {
     ...(play ? { recording_mbid: PROBE_RECORDING } : { action }) }));
   const headers = await signed(key, path, body);
   if (hold) headers.set("x-b3-hold", nonce);
+  if (run) headers.set(RUN_HEADER, run);
   const answer = await env.GUILD_MUSIC.getByName(guild).fetch(new Request(`https://two-music.internal${path}`, { method: "POST", body, headers }));
   const trace = JSON.parse(answer.headers.get("x-b3-trace") ?? '{"reads":[],"received":[],"players":[],"hold":null}') as Trace;
   const kind = answer.headers.get("content-type")?.includes("json") ? ((await answer.json()) as { kind?: string }).kind ?? null : null;
