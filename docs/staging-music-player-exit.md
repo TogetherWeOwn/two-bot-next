@@ -6,8 +6,9 @@
 - Is it one of staging's slots 1 to 3?
 - Does the runtime say that its container is not running now?
 
-**It has never run against Cloudflare.** Running it uploads to staging, so it needs Engineering's approval first. `promote` does
-not accept its verdict. Accepting it would be a separate reviewed change to the promotion rule.
+**It has never run against Cloudflare.** Running it uploads to staging and needs four workflows switched off, so it needs
+Engineering's approval first. `promote` does not accept its verdict. Accepting it would be a separate reviewed change to the
+promotion rule.
 
 ## Why it is a separate entry
 
@@ -22,60 +23,73 @@ service binding.
 ## What the verdict means
 
 [`player-exit-check.ts`](../wrangler/staging/player-exit-check.ts) reads twice and returns `exited: true` only when both readings
-are complete and equal. Otherwise it gives one reason:
+are valid, complete and equal. Otherwise it gives one reason:
 
 | Reason | Meaning |
 | --- | --- |
+| `wrong player` | Both readings compared the IDs, and the player is not slot 1, 2 or 3 of the guild in `MUSIC_GUILD_ID`. |
+| `running` | The container is up. |
+| `invalid` | A reading is malformed or contradicts itself, such as slot 4, slot `"1"` or a slot whose object has another ID. |
 | `absent` | Cloudflare does not list the player, or its object holds no run. |
 | `unavailable` | The call failed or timed out, staging has no guild ID, or the object has no container runtime. |
 | `stale` | The answer belongs to another request, or both readings took more than 30 seconds. |
 | `wrong version` | Something other than the uploaded reader answered. |
-| `wrong player` | The IDs were compared, and the player is not slot 1, 2 or 3 of the guild in `MUSIC_GUILD_ID`. |
-| `running` | The container is up. |
 | `ambiguous` | The container is down, but a session, an alarm, the SDK state or the pool is not settled. |
 | `changed` | The two readings differ. |
 
-Only `wrong player` is a proven mismatch. Every other refusal leaves open which player it is.
-
-## Limits
-
-- `running` follows Cloudflare's documentation. It was checked with local workerd and Docker, not on Cloudflare.
-- The verdict holds for the time of the read. Any later upload with a pool above 0 ends it.
-- The upload changes staging's serving version and restarts its Music objects. `GuildMusic` is unchanged, so its own pending
-  alarms still run. A pending player alarm fails and is retried, so keep the reader up only for the read.
+Only `wrong player` is a proven mismatch. `invalid` says that the evidence is bad, not that the player is another one.
 
 ## Run it
 
-Nothing else may upload staging Music between steps 1 and 4. A command in a shell is outside the `deploy-music` concurrency
-group, so hold merges to `main` and Music dispatches first. Run from `wrangler/` with a staging token.
+[`music-player-exit.py`](../wrangler/scripts/music-player-exit.py) does the whole read. It prints the verdict or a refusal, and
+never an ID. Do not run its steps by hand.
 
-1. Save the serving version: `npx wrangler deployments status --config music.wrangler.toml --env staging --json`.
-2. Upload the reader. `--containers-rollout=none` leaves the container application alone. The output ends with the version ID.
-
-   ```sh
-   npx wrangler deploy staging/player-exit.ts --config music.wrangler.toml --env staging --keep-vars \
-     --containers-rollout=none --var MUSIC_POOL_SIZE:0 --var MUSIC_SMOKE_EXPIRES_AT:0
-   ```
-
-3. Bind a local caller to the reader in `/tmp/player-exit.toml`, then ask. `KNOWN` holds the IDs with `hasStoredData` from
-   Cloudflare's list of the namespace's objects, separated by commas.
-
-   ```toml
-   name = "player-exit-caller"
-   compatibility_date = "2026-09-29"
-   services = [{ binding = "PLAYER_EXIT", service = "two-music-staging", entrypoint = "PlayerExit", remote = true }]
-   ```
+1. Get these from Engineering: approval, a staging token, the player's object ID and the version ID to restore. Tell the team
+   that Music releases and the production `drain` action are unavailable until step 4.
+2. Note which of these workflows are active, switch them off, and wait until none has an unfinished run. The script checks this
+   but does not change it.
 
    ```sh
-   PLAYER= VERSION= KNOWN= node -e '(async () => {
-     const { getPlatformProxy } = await import("wrangler");
-     const { playerExit } = await import("./staging/player-exit-check.ts");
-     const { PLAYER: player, VERSION: version, KNOWN } = process.env;
-     const { env, dispose } = await getPlatformProxy({ configPath: "/tmp/player-exit.toml" });
-     console.log(await playerExit(env.PLAYER_EXIT, { player, version, known: KNOWN.split(",") }));
-     await dispose();
-   })()'
+   for name in deploy-music-auto deploy-music-production deploy-music-staging music-staging-b3-probe; do
+     gh workflow disable "$name.yml"
+   done
    ```
 
-4. Put the saved version back, whatever the verdict:
-   `npx wrangler versions deploy <saved version ID>@100% --config music.wrangler.toml --env staging --yes`.
+3. Run the read from `wrangler/`, with `CLOUDFLARE_ACCOUNT_ID` and `CLOUDFLARE_API_TOKEN` set for staging. The journal is a
+   private file that holds the version IDs until staging is proven restored. Keep it outside the repository.
+
+   ```sh
+   read -rsp 'Player ID: ' PLAYER && read -rsp 'Saved version ID: ' SAVED_VERSION && export PLAYER SAVED_VERSION
+   python3 scripts/music-player-exit.py read --journal ~/music-player-exit.json; echo "exit $?"
+   ```
+
+4. After exit code 0 or 1, enable the workflows that were active. After exit code 3, leave them off and see below.
+
+| Exit code | Meaning |
+| --- | --- |
+| 0 | The player exited, and staging serves the saved version at pool 0. |
+| 1 | Refused. Staging is unchanged or serves the saved version again. |
+| 3 | Staging is not proven restored. |
+
+The script uploads nothing unless the workflows are off and idle, staging serves exactly the saved version, that version has pool 0
+and Cloudflare lists the player as stored. Right before it serves the reader, it checks again that the workflows are off and that
+nothing was deployed since. It puts the saved version back after a verdict, a refusal, a timeout, Ctrl-C or `SIGTERM`.
+
+## When staging is not proven restored
+
+- **The run was killed, or Cloudflare could not be reached.** Run
+  `python3 scripts/music-player-exit.py restore --journal ~/music-player-exit.json`. It is safe to repeat.
+- **Staging serves a version that this run did not upload.** The script left it alone. Find out who deployed it and let
+  Engineering decide what staging should serve. Keep the journal until then, and delete it afterwards.
+- **Another version may have been overwritten.** The saved version serves, but someone else's deployment was replaced. Tell its
+  owner before you delete the journal.
+
+## Limits
+
+- Cloudflare has no conditional deploy, so another deploy can still land between the last check and the script's own. That is why
+  the workflows must be off. The script then finds the other version in the deployment history and reports it.
+- `running` follows Cloudflare's documentation. It was checked with local workerd and Docker, not on Cloudflare.
+- The verdict holds for the time of the read. Any later upload with a pool above 0 ends it.
+- Serving the reader restarts staging's Music objects. `GuildMusic` is unchanged, so its own pending alarms still run. A pending
+  player alarm fails and is retried once the saved version is back.
+- Wrangler reaches the private entrypoint through a temporary preview session of its own on the same account.
