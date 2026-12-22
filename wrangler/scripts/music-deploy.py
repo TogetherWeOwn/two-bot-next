@@ -527,8 +527,11 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
     if not present:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
     known.update(present)
-    exits = {actor: terminal_record(row, actor, application) for actor, row in listed.items()}
-    missing = 0
+    missing, wait = 0, None
+    try:
+        exits = {actor: terminal_record(row, actor, application) for actor, row in listed.items()}
+    except Settling as settling:
+        wait = settling
     for actor in sorted(known):
         try:
             current = terminal_record(cloudflare_evidence(f"{path}/instances/{actor}").get("result"), actor, application)
@@ -536,12 +539,16 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
             missing += 1
             continue
         except Settling as settling:
-            # A wait cannot supply the record that another player lacks, or put this one back in Cloudflare's lists.
-            if missing:
-                continue
-            if actor not in present:
+            # A wait cannot put this player back in Cloudflare's lists.
+            if not wait and actor not in present:
                 raise Refused(str(settling)) from None
-            raise
+            wait = wait or settling
+        except Refused:
+            if not wait:
+                raise
+        # Nor can it supply a missing record, so the players after a settling one are still read, but only to find one.
+        if wait:
+            continue
         previous = exits.get(actor)
         if (current[0] == "inactive" or (previous and previous[0] == "inactive")) and current != previous:
             raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
@@ -550,6 +557,8 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
     if missing:
         raise Refused(f"Cloudflare has no instance record (HTTP 404) for {missing} of {len(known)} known staging music players, "
                       "which does not show that they exited; see TWO Music in docs/production-deploy.md")
+    if wait:
+        raise wait
 
 
 def is_discord_id(value: object) -> bool:

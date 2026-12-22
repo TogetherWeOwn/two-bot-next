@@ -139,9 +139,11 @@ it touches production unless Cloudflare returns a current exit record for every
 known staging player. A player is known when its object holds stored data or
 Cloudflare lists an instance for it. The stored data stays after a player's first
 run. Cloudflare does not document how long it keeps an instance record, so a
-known player can have none. `promote` can wait up to 10 minutes for a new record
-to settle. A player that it knew before the wait still needs its own record after
-it, also when Cloudflare no longer stores or lists that player.
+known player can have none. `promote` then refuses at once, also while another
+player's record settles, and a record that comes back later does not change that
+attempt. If no record is missing, `promote` can wait up to 10 minutes for a new
+record to settle. A player that it knew before the wait still needs its own
+record after it, also when Cloudflare no longer stores or lists that player.
 
 A release is never a diagnostic. Each attempt uploads `main` to staging again,
 and ships it to production if the check passes. Do not dispatch `release` to see
