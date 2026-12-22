@@ -48,7 +48,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from datetime import datetime, timedelta, timezone
-from http.client import HTTPException
+from http.client import HTTPException, IncompleteRead
 from pathlib import Path
 
 CONFIG = "music.wrangler.toml"
@@ -507,7 +507,7 @@ def production_absent() -> bool:
     try:
         with _response(settings_request("two-bot-next-production")):
             pass
-    except OSError as error:
+    except (OSError, HTTPException) as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
         with _open(settings_request("two-music-production")):
@@ -517,11 +517,17 @@ def production_absent() -> bool:
             if error.code != 404:
                 raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
             try:
-                errors = json.loads(error.read(65536)).get("errors")
-            except (ValueError, AttributeError) as bad:
+                body = error.read(65537)
+                # http.client returns a body that ends short of its declared length as if it were whole.
+                if len(body) > 65536 or len(body) != int(error.headers.get("Content-Length", len(body))):
+                    raise IncompleteRead(body)
+                errors = json.loads(body).get("errors")
+            except (OSError, HTTPException) as lost:
+                raise Refused("Cloudflare's 404 for the production music Worker did not arrive in full") from lost
+            except (ValueError, AttributeError, RecursionError) as bad:
                 raise Refused("Cloudflare's 404 carried no structured error") from bad
         return isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict) and errors[0].get("code") == 10007
-    except OSError as error:
+    except (OSError, HTTPException) as error:
         raise Refused("could not reach Cloudflare to prove production absent") from error
 
 
