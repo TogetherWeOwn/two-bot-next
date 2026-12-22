@@ -209,7 +209,6 @@ async fn gateway_task(
     tokio::pin!(gate);
     tokio::pin!(done);
 
-    // Phase 1: wait for Identify, answer heartbeats meanwhile.
     loop {
         tokio::select! {
             biased;
@@ -238,7 +237,6 @@ async fn gateway_task(
         }
     }
 
-    // Phase 2: wait for the interaction gate (or shutdown), answer heartbeats.
     loop {
         tokio::select! {
             biased;
@@ -262,7 +260,6 @@ async fn gateway_task(
         }
     }
 
-    // Phase 3: keep ACKing heartbeats until shutdown so the shard stays clean.
     loop {
         tokio::select! {
             biased;
@@ -295,7 +292,6 @@ async fn http_task(listener: TcpListener, recorded: Arc<Mutex<Vec<RecordedReques
 async fn handle_http(mut stream: TcpStream, recorded: Arc<Mutex<Vec<RecordedRequest>>>) {
     let mut buf = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
-    // Read until the end of the header block.
     loop {
         let Ok(n) = stream.read(&mut chunk).await else {
             return;
@@ -362,20 +358,6 @@ async fn handle_http(mut stream: TcpStream, recorded: Arc<Mutex<Vec<RecordedRequ
     let _ = stream.write_all(response.as_bytes()).await;
     let _ = stream.write_all(&payload).await;
 }
-
-// ── Scripted REST mock (TOG-10076) ───────────────────────────────────────
-// The REST side of the mock Discord double: a plain-HTTP listener that
-// replays a scripted response queue (status + headers + body + optional
-// delay) while recording every request — method, path, headers, body, and
-// mock-side arrival time — for assertions.
-//
-// The S4 executor points at this via `DISCORD_API_BASE`
-// (`ActionExecutor::with_proxy(token, Some(origin))`). Arrival times let
-// the acceptance tests pin pacing (110 ms / 350 ms), 429 waits
-// (`retry-after + 250 ms`) and 5xx backoff (`500 * 2^attempt`) on the wire
-// without trusting client-side timers.
-//
-// Dev-only test support: never ships in the release binary.
 
 /// One scripted HTTP response: popped in order, one per request.
 #[derive(Debug, Clone)]
@@ -783,9 +765,6 @@ async fn handle_rest(
     if !next.delay.is_zero() {
         tokio::time::sleep(next.delay).await;
     }
-    // A guild-command replace echoes the stored command list back (Discord's
-    // PUT contract) and the executor validates that receipt; a scripted bare
-    // 200 self-heals into the echo, while an explicit body wins.
     let scripted_body = std::mem::take(&mut next.body);
     let echo_self_heal = next.status == 200
         && method == "PUT"
@@ -796,8 +775,6 @@ async fn handle_rest(
         "HTTP/1.1 {} {}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n",
         next.status,
         reason_phrase(next.status),
-        // Fault injection: a scripted response may advertise more bytes than
-        // are ever sent, so the client sees a truncated body on close.
         next.declared_body_len.unwrap_or(body.len()),
     );
     for (name, value) in &next.headers {
@@ -807,8 +784,6 @@ async fn handle_rest(
     let _ = stream.write_all(head.as_bytes()).await;
     if !body.is_empty() && !echo_self_heal {
         let Some(body_delay) = body_delay else {
-            // Retain the socket without delivering bytes until the client
-            // disconnects. No timer/server-side completion can rescue the test.
             let _ = stream.read(&mut [0u8; 1]).await;
             return;
         };
@@ -816,14 +791,9 @@ async fn handle_rest(
             tokio::time::sleep(body_delay).await;
         }
     }
-    // Per-response fault injection after headers: a stalled/delayed body the
-    // receipt contract must treat as ambiguous, never as a verdict.
     if !next.body_delay.is_zero() {
         tokio::time::sleep(next.body_delay).await;
     }
-    // The echo self-heal above may replace an empty scripted body; deliver
-    // whichever body the receipt contract chose. A declared length beyond the
-    // delivered bytes truncates on connection close.
     if stream.write_all(&body).await.is_ok() {
         responses.lock().expect("responses").push(RestResponse {
             path,

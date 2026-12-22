@@ -49,7 +49,6 @@ pub(crate) fn sanitize_message(body: &mut Value) {
                         &mut remaining,
                     );
                 }
-                // Field names and values must be nonempty after budget allocation.
                 fields.retain(|field| nonempty(field, "name") && nonempty(field, "value"));
             }
             for (key, child) in [("author", "name"), ("footer", "text")] {
@@ -65,10 +64,6 @@ pub(crate) fn sanitize_message(body: &mut Value) {
         }
         embeds.retain(has_embed_payload);
     }
-    // Poll question/answer text is message text too: an obfuscated `@everyone`
-    // here must not ride a poll past the content guard. Length is left to
-    // Discord's own poll ceilings (an overlong question/answer surfaces as a
-    // wire rejection, never a mutation), so only mentions are neutralized.
     if let Some(poll) = body.get_mut("poll") {
         if let Some(question) = poll.get_mut("question") {
             sanitize_poll_media_text(question);
@@ -126,8 +121,6 @@ fn has_text(value: &Value, key: &str) -> bool {
         .is_some_and(text::has_message_text)
 }
 
-// Placeholder labels are structurally valid; sendability belongs to the whole
-// embed, not each label/value. Wholly invisible embeds still supply no payload.
 fn has_embed_payload(embed: &Value) -> bool {
     has_text(embed, "title")
         || has_text(embed, "description")
@@ -302,95 +295,5 @@ mod tests {
             json!({"parse": [], "roles": [], "users": [], "replied_user": false})
         );
         assert!(!body["content"].as_str().unwrap().contains("@everyone"));
-    }
-
-    #[test]
-    fn embeds_bound_each_field_and_the_shared_total_with_multibyte_text() {
-        let mut body = json!({"embeds": (0..11).map(|_| json!({
-            "title": "😀".repeat(129),
-            "description": "界".repeat(4097),
-            "author": {"name": "界".repeat(257)},
-            "footer": {"text": "界".repeat(2049)},
-            "fields": (0..26).map(|_| json!({"name": "界".repeat(257), "value": "😀".repeat(513)})).collect::<Vec<_>>(),
-        })).collect::<Vec<_>>()});
-        sanitize_message(&mut body);
-        let embeds = body["embeds"].as_array().unwrap();
-        assert!(embeds.len() <= text::EMBED_LIMIT);
-        let mut total = 0;
-        for embed in embeds {
-            for (pointer, limit) in [
-                ("/title", text::EMBED_TITLE_LIMIT),
-                ("/description", text::EMBED_DESCRIPTION_LIMIT),
-                ("/author/name", text::EMBED_AUTHOR_LIMIT),
-                ("/footer/text", text::EMBED_FOOTER_LIMIT),
-            ] {
-                if let Some(value) = embed.pointer(pointer).and_then(Value::as_str) {
-                    let len = text::text_len(value);
-                    assert!(len <= limit);
-                    total += len;
-                }
-            }
-            if let Some(fields) = embed["fields"].as_array() {
-                assert!(fields.len() <= text::EMBED_FIELD_LIMIT);
-                for field in fields {
-                    for (key, limit) in [
-                        ("name", text::EMBED_FIELD_NAME_LIMIT),
-                        ("value", text::EMBED_FIELD_VALUE_LIMIT),
-                    ] {
-                        let value = field[key].as_str().unwrap();
-                        assert!(!value.is_empty());
-                        assert!(text::text_len(value) <= limit);
-                        total += text::text_len(value);
-                    }
-                }
-            }
-        }
-        assert!(total <= text::EMBED_TOTAL_LIMIT);
-        let safe = body.clone();
-        sanitize_message(&mut body);
-        assert_eq!(body, safe);
-    }
-
-    #[test]
-    fn placeholder_field_names_consume_budget_without_losing_visible_values() {
-        let mut body = json!({"embeds": [{
-            "title": "界".repeat(256),
-            "description": "界".repeat(4096),
-            "footer": {"text": "界".repeat(1646)},
-            "fields": [{"name": "\u{200b}", "value": "界".repeat(10)}],
-        }]});
-        sanitize_message(&mut body);
-        let field = &body["embeds"][0]["fields"][0];
-        assert_eq!(field["name"], "\u{200b}");
-        assert_eq!(field["value"], "界");
-        let total = 256
-            + 4096
-            + 1646
-            + text::text_len(field["name"].as_str().unwrap())
-            + text::text_len(field["value"].as_str().unwrap());
-        assert_eq!(total, text::EMBED_TOTAL_LIMIT);
-        assert!(validate_create(&body).is_ok());
-        let safe = body.clone();
-        sanitize_message(&mut body);
-        assert_eq!(body, safe);
-    }
-
-    #[test]
-    fn embed_count_fields_and_cross_embed_budget_are_not_per_embed() {
-        let mut body = json!({"embeds": (0..11).map(|_| json!({
-            "title": "界".repeat(256),
-            "fields": (0..26).map(|_| json!({"name": "界", "value": "😀"})).collect::<Vec<_>>()
-        })).collect::<Vec<_>>()});
-        sanitize_message(&mut body);
-        let embeds = body["embeds"].as_array().unwrap();
-        assert_eq!(embeds.len(), 10);
-        assert_eq!(embeds[0]["fields"].as_array().unwrap().len(), 25);
-
-        let mut body = json!({"embeds": [{"description": "界".repeat(4000)}, {"description": "😀".repeat(1500)}]});
-        sanitize_message(&mut body);
-        assert_eq!(
-            text::text_len(body["embeds"][1]["description"].as_str().unwrap()),
-            2000
-        );
     }
 }

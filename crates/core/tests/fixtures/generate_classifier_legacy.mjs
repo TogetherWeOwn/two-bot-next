@@ -74,7 +74,6 @@ const categories = sources.map((source) => ({ source, expect: attributionCategor
 const splits = [
   [{ source: 'invite:aaa', n: 5 }, { source: 'ambiguous:aaa+bbb', n: 3 }, { source: 'ambiguous:ccc+ddd', n: 2 }, { source: 'unknown', n: 7 }, { source: 'vanity', n: 1 }],
   [],
-  // Quality counts include the population below the display's top-15 cutoff.
   [...Array.from({ length: 15 }, (_, i) => ({ source: `invite:cutoff-${i}`, n: '2' })), { source: 'unknown', n: '1' }, { source: 'ambiguous:a+b', n: '1' }],
   [...Array.from({ length: 15 }, (_, i) => ({ source: `invite:cutoff-${i}`, n: '2' })), { source: 'unknown', n: '40' }, { source: 'ambiguous:a+b', n: '10' }, { source: 'ambiguous', n: '1' }, { source: 'ambiguous:c+d', n: '1' }, { source: 'vanity', n: '1' }, { source: 'unknown:other', n: '1' }],
 ].map((input) => ({ input, expect: summarizeAttributionSplit(input) }));
@@ -84,7 +83,7 @@ let attendance;
 facts.record = async (fact) => { attendance = { input: attendanceInput, expect: { ...fact, metadata: JSON.stringify(fact.metadata) } }; return true; };
 await facts.recordAttendance(attendanceInput);
 const { setLogLevel } = await load('src/core/log.ts');
-setLogLevel('error'); // Keep stdout exclusively the reproducible fixture.
+setLogLevel('error');
 const { FunnelHandlers } = await load('src/core/handlers.ts');
 const voiceMetadata = [];
 for (const startedAt of ['2026-09-20T12:10:00.000Z', null]) {

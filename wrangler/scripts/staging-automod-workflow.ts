@@ -75,10 +75,6 @@ async function confirmed(action: ProtectedAutomodCall["action"], issuedLease: Le
   }
 }
 
-/** The caller supplies the protected run/build pin and the independently issued
- * lease. The invoker must authenticate each action separately. A local timeout
- * only ends the wait; the Worker must confirm drain, stop and same-lease retirement.
- */
 export async function runStagingAutomodDryRun(job: Job, issuedLease: Lease, invoke: Invoke) {
   if (!sameLease(issuedLease, issuedLease) || !hasKeys(issuedLease, LEASE_KEYS)
     || issuedLease.purpose !== AUTOMOD_STAGING_PURPOSE || issuedLease.runId !== job.runId

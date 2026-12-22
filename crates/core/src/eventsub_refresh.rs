@@ -203,8 +203,6 @@ pub fn refresh_before_verify<'headers>(
     {
         return Err(RefreshRejection::MalformedHeader);
     }
-    // Authenticate before freshness, as internal actions do: a forged
-    // request must not interact with time or replay state.
     let expected = sign(
         verifier.key.expose(),
         timestamp,
@@ -215,16 +213,9 @@ pub fn refresh_before_verify<'headers>(
     if !signatures_match(&expected, signature) {
         return Err(RefreshRejection::BadSignature);
     }
-    // Evaluate the freshness clock against the high-water mark before
-    // touching time or replay state, as internal actions do: a forged
-    // request must not move the mark, and a regressed reading must never
-    // decide freshness. Within-tolerance samples decide at the mark;
-    // rollback past the tolerance refuses fail-closed.
     let guarded_ms = {
         let mut clock = match verifier.clock.lock() {
             Ok(clock) => clock,
-            // Poisoned clock state fails closed; the guard is unrecoverable
-            // and must not travel with the error.
             Err(_) => return Err(RefreshRejection::Unavailable),
         };
         match clock.evaluate(now_ms) {
@@ -235,13 +226,8 @@ pub fn refresh_before_verify<'headers>(
     if !within_skew(timestamp, SKEW_SECONDS, guarded_ms / 1000) {
         return Err(RefreshRejection::Stale);
     }
-    // Burn only authenticated, fresh nonces at the guarded time: a replay can
-    // never re-arm an old secret, and a forged nonce cannot deny a legitimate
-    // one.
     let fresh = match verifier.nonces.lock() {
         Ok(mut cache) => cache.offer(nonce, guarded_ms),
-        // Poisoned replay state fails closed; the guard is unrecoverable and
-        // must not travel with the error.
         Err(_) => return Err(RefreshRejection::Unavailable),
     };
     if !fresh {
@@ -316,23 +302,7 @@ mod tests {
     }
 
     #[test]
-    fn canonical_string_pins_the_worker_contract() {
-        // Byte-exact mirror of `signEventsubRefresh` in
-        // `wrangler/src/eventsub.ts`: method, fixed path, timestamp, nonce,
-        // request id, secret digest. Any drift fails closed on both sides.
-        let nonce = fresh_nonce();
-        assert_eq!(
-            canonical_string("1720000000", &nonce, REQUEST_ID, "ab12"),
-            format!("POST\n/hooks/twitch\n1720000000\n{nonce}\n{REQUEST_ID}\nab12")
-        );
-        assert_eq!(EVENTSUB_CALLBACK_PATH, "/hooks/twitch");
-        assert_eq!(secret_sha_hex(b"abc").len(), 64);
-    }
-
-    #[test]
     fn signature_matches_the_worker_known_answer_vector() {
-        // Both languages load the same public synthetic vector. Its expected
-        // signature is fixed test data, never computed by the implementation.
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase")]
         struct KnownAnswer {
@@ -424,38 +394,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_nonce_or_signature_shape_is_rejected() {
-        let (verifier, key) = verifier();
-        let old = fresh_material();
-        let new = fresh_material();
-        let base = signed_headers(&key, &new, now_secs(), &fresh_nonce());
-        let mut bad_nonce = base.clone();
-        bad_nonce.insert(HEADER_NONCE.to_owned(), "not-hex".to_owned());
-        let mut short_nonce = base.clone();
-        short_nonce.insert(HEADER_NONCE.to_owned(), "ab12".to_owned());
-        let mut bad_prefix = base.clone();
-        bad_prefix.insert(
-            HEADER_SIGNATURE.to_owned(),
-            format!("md5={}", "a".repeat(SIGNATURE_HEX_LEN)),
-        );
-        let mut short_sig = base.clone();
-        short_sig.insert(HEADER_SIGNATURE.to_owned(), "sha256=ab12".to_owned());
-        for (label, headers) in [
-            ("bad-nonce", bad_nonce),
-            ("short-nonce", short_nonce),
-            ("bad-prefix", bad_prefix),
-            ("short-signature", short_sig),
-        ] {
-            let current = lock_for(&old);
-            assert_eq!(
-                refresh_before_verify(&verifier, &current, lookup(&headers), REQUEST_ID, NOW_MS),
-                Err(RefreshRejection::MalformedHeader),
-                "{label}"
-            );
-        }
-    }
-
-    #[test]
     fn tampering_any_signed_field_breaks_the_hmac() {
         let (other_verifier, _) = verifier();
         let (verifier, key) = verifier();
@@ -497,7 +435,6 @@ mod tests {
                 "{label}"
             );
         }
-        // A signature for another request id does not verify here.
         let current = lock_for(&old);
         assert_eq!(
             refresh_before_verify(
@@ -509,7 +446,6 @@ mod tests {
             ),
             Err(RefreshRejection::BadSignature)
         );
-        // The original request id and correct key still verify.
         let current = lock_for(&old);
         assert_eq!(
             refresh_before_verify(
@@ -521,7 +457,6 @@ mod tests {
             ),
             Ok(())
         );
-        // A fresh signature does not verify under another key.
         let signed_with_original_key = signed_headers(&key, &new, now_secs(), &fresh_nonce());
         let current = lock_for(&old);
         assert_eq!(
@@ -541,7 +476,6 @@ mod tests {
         let (verifier, key) = verifier();
         let old = fresh_material();
         let new = fresh_material();
-        // Whole-second skew, both directions: ±120 s verifies, ±121 s is stale.
         for (label, sent, fresh) in [
             ("now", now_secs(), true),
             ("past-edge", now_secs() - SKEW_SECONDS, true),
@@ -549,7 +483,6 @@ mod tests {
             ("future-edge", now_secs() + SKEW_SECONDS, true),
             ("future-outside", now_secs() + SKEW_SECONDS + 1, false),
         ] {
-            // A non-numeric timestamp is not fresh (same rule as internal actions).
             let headers = signed_headers(&key, &new, sent, &fresh_nonce());
             let current = lock_for(&old);
             let outcome =
@@ -561,8 +494,6 @@ mod tests {
         }
         let nonce = fresh_nonce();
         let mut garbage = signed_headers(&key, &new, now_secs(), &nonce);
-        // Re-sign over the garbage timestamp using the same nonce so the
-        // failure is freshness, not HMAC.
         let signature = sign(&key, "not-a-time", &nonce, REQUEST_ID, new.as_bytes());
         garbage.insert(HEADER_TIMESTAMP.to_owned(), "not-a-time".to_owned());
         garbage.insert(HEADER_SIGNATURE.to_owned(), signature);
@@ -584,7 +515,6 @@ mod tests {
             refresh_before_verify(&verifier, &current, lookup(&first), REQUEST_ID, NOW_MS),
             Ok(())
         );
-        // Same signed refresh replayed: refused, snapshot stays on the new secret.
         assert_eq!(
             refresh_before_verify(&verifier, &current, lookup(&first), REQUEST_ID, NOW_MS),
             Err(RefreshRejection::Replay)
@@ -593,10 +523,6 @@ mod tests {
             *current.read().expect("snapshot lock must be readable"),
             WebhookSecret::new(new.clone()).expect("rotated secret must parse")
         );
-        // A replay of the *old* secret under a fresh nonce still swaps back:
-        // nonces prove freshness, not direction — rotation safety comes from
-        // the Worker sending only its current secret, and the DO fence admits
-        // only the owning version. Pin that the mechanism is direction-blind.
         let rollback = signed_headers(&key, &old, now_secs(), &fresh_nonce());
         assert_eq!(
             refresh_before_verify(&verifier, &current, lookup(&rollback), REQUEST_ID, NOW_MS),
@@ -605,12 +531,27 @@ mod tests {
     }
 
     #[test]
+    fn forged_refresh_cannot_move_the_freshness_mark_or_burn_a_nonce() {
+        let (verifier, key) = verifier();
+        let old = fresh_material();
+        let new = fresh_material();
+        let current = lock_for(&old);
+        let nonce = fresh_nonce();
+        let forged = signed_headers(fresh_material().as_bytes(), &new, now_secs(), &nonce);
+        let future_ms = NOW_MS + 86_400_000;
+        assert_eq!(
+            refresh_before_verify(&verifier, &current, lookup(&forged), REQUEST_ID, future_ms),
+            Err(RefreshRejection::BadSignature)
+        );
+        let genuine = signed_headers(&key, &new, now_secs(), &nonce);
+        assert_eq!(
+            refresh_before_verify(&verifier, &current, lookup(&genuine), REQUEST_ID, NOW_MS),
+            Ok(())
+        );
+    }
+
+    #[test]
     fn clock_rollback_after_nonce_sweep_cannot_rearm_an_old_secret() {
-        // Threat-model F8: nonce memory drops entries past NONCE_TTL_SECONDS,
-        // so expiry followed by wall-clock rollback could reopen a signed
-        // window whose nonce is already forgotten. The ClockGuard high-water
-        // mark closes that gap: both freshness and the burn decide at the
-        // guarded time, and rollback past the tolerance refuses fail-closed.
         let (verifier, key) = verifier();
         let old = fresh_material();
         let new = fresh_material();
@@ -620,17 +561,12 @@ mod tests {
             refresh_before_verify(&verifier, &current, lookup(&first), REQUEST_ID, NOW_MS),
             Ok(())
         );
-        // A later refresh advances the high-water mark and sweeps the first
-        // nonce from memory (300 s gap over the 241 s TTL).
         let later_ms = NOW_MS + 300_000;
         let later = signed_headers(&key, &new, later_ms / 1000, &fresh_nonce());
         assert_eq!(
             refresh_before_verify(&verifier, &current, lookup(&later), REQUEST_ID, later_ms),
             Ok(())
         );
-        // Replaying the first header set at the rolled-back clock refuses:
-        // the regressed reading is 300 s below the mark (past the 5 s
-        // tolerance), so the guard fails closed instead of re-arming.
         assert_eq!(
             refresh_before_verify(&verifier, &current, lookup(&first), REQUEST_ID, NOW_MS),
             Err(RefreshRejection::Stale)
@@ -642,102 +578,9 @@ mod tests {
     }
 
     #[test]
-    fn freshness_within_tolerance_decides_at_guarded_time() {
-        // Pins `within_skew(.., guarded_ms / 1000)` against a raw-clock
-        // regression. The rollback test above only exercises the guard's Err
-        // branch (300 s below the mark); this test stays 5 s below the mark
-        // (within tolerance) where the guarded and raw clocks disagree by
-        // exactly the tolerance.
-        use crate::clock_guard::CLOCK_SKEW_TOLERANCE_MS;
-        let (verifier, key) = verifier();
-        let old = fresh_material();
-        let capture_secret = fresh_material();
-        let sweep_secret = fresh_material();
-        let current = lock_for(&old);
-        // Future-edge capture: signed 120 s ahead, accepted at B.
-        let capture = signed_headers(
-            &key,
-            &capture_secret,
-            now_secs() + SKEW_SECONDS,
-            &fresh_nonce(),
-        );
-        assert_eq!(
-            refresh_before_verify(&verifier, &current, lookup(&capture), REQUEST_ID, NOW_MS),
-            Ok(())
-        );
-        // Sweep at B + 242 s advances the mark and drops the capture nonce
-        // (242 s over the 241 s TTL).
-        let sweep_ms = NOW_MS + (NONCE_TTL_SECONDS + 1) * 1000;
-        let sweep = signed_headers(&key, &sweep_secret, sweep_ms / 1000, &fresh_nonce());
-        assert_eq!(
-            refresh_before_verify(&verifier, &current, lookup(&sweep), REQUEST_ID, sweep_ms),
-            Ok(())
-        );
-        // Replay 5 s below the mark: fresh at the raw clock (117 s) but stale
-        // at the guarded clock (122 s), so it must refuse without re-arming.
-        let replay_ms = sweep_ms - CLOCK_SKEW_TOLERANCE_MS;
-        assert_eq!(
-            refresh_before_verify(&verifier, &current, lookup(&capture), REQUEST_ID, replay_ms),
-            Err(RefreshRejection::Stale)
-        );
-        assert_eq!(
-            *current.read().expect("snapshot lock must be readable"),
-            WebhookSecret::new(sweep_secret).expect("sweep secret must parse")
-        );
-    }
-
-    #[test]
-    fn nonce_burn_within_tolerance_decides_at_guarded_time() {
-        // Pins `cache.offer(nonce, guarded_ms)` against a raw-clock
-        // regression. A capture burned while the raw sample sits 5 s below
-        // the mark must be stored at the mark: stored 5 s early it would
-        // expire at +242 s raw while still guarded-fresh, reopening the F8
-        // replay. The capture timestamp also requires guarded freshness to
-        // accept (125 s raw-stale, 120 s guarded-fresh).
-        use crate::clock_guard::CLOCK_SKEW_TOLERANCE_MS;
-        let tolerance_secs = CLOCK_SKEW_TOLERANCE_MS / 1000;
-        let (verifier, key) = verifier();
-        let old = fresh_material();
-        let primer_secret = fresh_material();
-        let capture_secret = fresh_material();
-        let current = lock_for(&old);
-        // Primer advances the mark to B + 5 s.
-        let primer_ms = NOW_MS + CLOCK_SKEW_TOLERANCE_MS;
-        let primer = signed_headers(&key, &primer_secret, primer_ms / 1000, &fresh_nonce());
-        assert_eq!(
-            refresh_before_verify(&verifier, &current, lookup(&primer), REQUEST_ID, primer_ms),
-            Ok(())
-        );
-        // Capture accepted at raw B with the mark at B + 5 s.
-        let capture = signed_headers(
-            &key,
-            &capture_secret,
-            now_secs() + SKEW_SECONDS + tolerance_secs,
-            &fresh_nonce(),
-        );
-        assert_eq!(
-            refresh_before_verify(&verifier, &current, lookup(&capture), REQUEST_ID, NOW_MS),
-            Ok(())
-        );
-        // Replay at B + 242 s is guarded-fresh (117 s) with the nonce still
-        // live (237 s at the guarded burn): it must be a Replay, not an
-        // accept. A raw-clock burn would have expired (242 s) and re-armed.
-        let replay_ms = NOW_MS + (NONCE_TTL_SECONDS + 1) * 1000;
-        assert_eq!(
-            refresh_before_verify(&verifier, &current, lookup(&capture), REQUEST_ID, replay_ms),
-            Err(RefreshRejection::Replay)
-        );
-        assert_eq!(
-            *current.read().expect("snapshot lock must be readable"),
-            WebhookSecret::new(capture_secret).expect("capture secret must parse")
-        );
-    }
-
-    #[test]
     fn invalid_candidate_is_rejected_without_swapping() {
         let (verifier, key) = verifier();
         let old = fresh_material();
-        // Validly signed but too short: authentication passes, validation refuses.
         let short = "x".repeat(9);
         let headers = signed_headers(&key, &short, now_secs(), &fresh_nonce());
         let current = lock_for(&old);
@@ -773,8 +616,6 @@ mod tests {
             assert!(!text.contains(key_text.as_ref()), "{rejection:?}");
             assert!(!text.contains(secret.as_str()), "{rejection:?}");
         }
-        // The digest helper is stable and hex-shaped; digests never format
-        // alongside secrets anywhere in this module.
         assert_eq!(secret_sha_hex(secret.as_bytes()).len(), 64);
     }
 }

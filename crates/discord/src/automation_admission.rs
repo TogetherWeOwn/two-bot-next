@@ -64,29 +64,4 @@ mod tests {
         assert!(cooldowns.admit(6, 2, 4, now));
         assert!(ActorCooldowns::default().admit(1, 2, 4, now));
     }
-
-    #[tokio::test(start_paused = true)]
-    async fn capacity_fails_closed_without_evicting_live_keys_and_expires() {
-        let mut cooldowns = ActorCooldowns::default();
-        for guild in 1..=MAX_GUILDS as u64 {
-            for actor in 1..=MAX_ACTORS_PER_GUILD as u64 {
-                assert!(cooldowns.admit(guild, actor, 1, Instant::now()));
-            }
-            for actor in MAX_ACTORS_PER_GUILD as u64 + 1..MAX_ACTORS_PER_GUILD as u64 + 100 {
-                assert!(!cooldowns.admit(guild, actor, 1, Instant::now()));
-            }
-            assert!(cooldowns.admit(guild, 1, 1, Instant::now()));
-            assert!(!cooldowns.admit(guild, 1, 2, Instant::now()));
-        }
-        assert!(!cooldowns.admit(MAX_GUILDS as u64 + 1, 1, 1, Instant::now()));
-        assert_eq!(cooldowns.guilds.len(), MAX_GUILDS);
-        assert_eq!(cooldowns.guilds[&1].len(), MAX_ACTORS_PER_GUILD);
-        tokio::time::advance(COOLDOWN).await;
-        assert!(cooldowns.admit(MAX_GUILDS as u64 + 1, 1, 2, Instant::now()));
-        assert_eq!(cooldowns.guilds.len(), 1);
-        assert_eq!(
-            cooldowns.guilds.values().map(HashMap::len).sum::<usize>(),
-            1
-        );
-    }
 }

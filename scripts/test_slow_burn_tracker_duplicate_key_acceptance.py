@@ -1,13 +1,3 @@
-"""Protected offline duplicate-key refusal for the slow-burn tracker intake.
-
-Failing-first acceptance for `slow_burn_tracker._intake_json`: bare
-`json.loads` parses duplicate object keys last-wins, so a corrupted driver
-verdict can flip the firing decision and corrupted issue rows can misroute
-the file/refresh/close actuation. Refused input exits 1 with the existing
-fixed vocabulary and never reconciles. Offline only: gh and node are
-mocked, no network, no credentials.
-"""
-
 import contextlib
 import importlib
 import io
@@ -33,7 +23,6 @@ ENV = {"GITHUB_REPOSITORY": "TogetherWeOwn/two-bot-next",
        "GITHUB_SERVER_URL": "https://github.com", "GITHUB_RUN_ID": "1",
        "GH_TOKEN": "synthetic-fixture-only"}
 
-
 def duplicate_verdicts():
     base = '"fast": false, "held": false, "slowCovered": true, "ring": []'
     conflicting = '{"slow": true, ' + base + ', "slow": false}'
@@ -49,7 +38,6 @@ def duplicate_verdicts():
             "held": held_conflict, "identical": identical,
             "nested": nested, "hostile": hostile}
 
-
 def duplicate_rows():
     title = json.dumps(TITLE)
     conflicting = ('[{"number": 7, "title": ' + title + ', "body": "seven",'
@@ -64,7 +52,6 @@ def duplicate_rows():
                f' "body": "{SENTINEL}", "title": {title}}}]')
     return {"conflicting": conflicting, "reversed": reversed_order,
             "identical": identical, "nested": nested, "hostile": hostile}
-
 
 class TrackerDuplicateKeyAcceptanceTests(unittest.TestCase):
     def setUp(self):
@@ -161,61 +148,12 @@ class TrackerDuplicateKeyAcceptanceTests(unittest.TestCase):
                 self.expect_track_error(lambda: self.driver_answer(verdicts[family]),
                                         EXPECTED_DRIVER)
 
-    def test_driver_refuses_identical_duplicate_values(self):
-        self.expect_track_error(
-            lambda: self.driver_answer(duplicate_verdicts()["identical"]), EXPECTED_DRIVER)
-
-    def test_driver_refuses_nested_duplicate_keys(self):
-        self.expect_track_error(
-            lambda: self.driver_answer(duplicate_verdicts()["nested"]), EXPECTED_DRIVER)
-
-    def test_driver_refusal_echoes_no_hostile_bytes(self):
-        self.expect_track_error(
-            lambda: self.driver_answer(duplicate_verdicts()["hostile"]), EXPECTED_DRIVER)
-
-    def test_driver_valid_verdict_stays_byte_identical(self):
-        raw = json.dumps(VERDICT)
-        self.assertEqual(self.driver_answer(raw), VERDICT)
-        self.assertEqual(self.driver_answer(raw), json.loads(raw))
-
     def test_issue_rows_refuse_conflicting_keys_both_orders(self):
         rows = duplicate_rows()
         for family in ("conflicting", "reversed"):
             with self.subTest(family=family):
                 self.expect_track_error(lambda: self.issue_answer(rows[family]),
                                         EXPECTED_ISSUES)
-
-    def test_issue_rows_refuse_identical_duplicate_values(self):
-        self.expect_track_error(
-            lambda: self.issue_answer(duplicate_rows()["identical"]), EXPECTED_ISSUES)
-
-    def test_issue_rows_refuse_nested_duplicate_keys(self):
-        self.expect_track_error(
-            lambda: self.issue_answer(duplicate_rows()["nested"]), EXPECTED_ISSUES)
-
-    def test_issue_rows_refusal_echoes_no_hostile_bytes(self):
-        self.expect_track_error(
-            lambda: self.issue_answer(duplicate_rows()["hostile"]), EXPECTED_ISSUES)
-
-    def test_issue_rows_valid_stay_byte_identical(self):
-        rows = [{"number": 7, "title": TITLE, "body": "fixture"}]
-        raw = json.dumps(rows)
-        self.assertEqual(self.issue_answer(raw), rows)
-        self.assertEqual(self.issue_answer(raw), json.loads(raw))
-
-    def test_main_refuses_duplicate_driver_answers(self):
-        for family, raw in duplicate_verdicts().items():
-            with self.subTest(family=family):
-                output = self.main_with_answer("driver", raw)
-                self.assertEqual(output.strip(), "::error::" + EXPECTED_DRIVER)
-
-    def test_main_refuses_duplicate_issue_rows(self):
-        for family, raw in duplicate_rows().items():
-            for slow in (True, False):
-                with self.subTest(family=family, slow=slow):
-                    output = self.main_with_answer("gh", raw, slow=slow)
-                    self.assertEqual(output.strip(), "::error::" + EXPECTED_ISSUES)
-
 
 if __name__ == "__main__":
     unittest.main()

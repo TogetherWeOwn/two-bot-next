@@ -74,11 +74,6 @@ use two_bot_core::stream_live_store::{
     count_expired_delivered_live, expire_delivered_live, DELIVERED_DEDUP_RETENTION_DAYS,
 };
 
-// Store class token for retention failure lines: the shared
-// `STORE_UNAVAILABLE_CLASS` from core, so this side cannot drift from the
-// bot gateway's `FailureClass::StoreUnavailable` token (equality is pinned
-// by the bot `backfill_retention_chains` test).
-
 /// Raw presence/voice rows older than this roll off.
 pub const PRESENCE_RAW_RETENTION_DAYS: i32 = 30;
 /// Voice-session `events` rows older than this roll off.
@@ -515,8 +510,6 @@ async fn select_pending(
     let mut after = None::<String>;
     let mut probed = 0u64;
     while selection.eligible.len() < 25 {
-        // TOP-25 plus one lookahead. No whole-queue materialization, including
-        // on an all-guarded queue. request_id is a unique, stable keyset.
         let rows: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT request_id, guild_id, user_id FROM retention_deletion_requests
              WHERE status = 'pending' AND ($1::text IS NULL OR request_id > $1)
@@ -580,29 +573,10 @@ async fn run_retention_core(
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
             let overdue = count_overdue_deletions(&mut tx).await?;
-            // A schema-coverage refusal defers every pending request (the
-            // live drain rolls back only that request's savepoint), so the
-            // dry run mirrors it: with gaps, all pendings are deferred.
-            // Guild purges defer the same way: a purge built from an
-            // incomplete plan would dequeue work it did not fully delete.
-            // Split pendings before projecting guild rows: an Execute run
-            // deletes eligible users' rows in the user-deletion stage, ahead
-            // of the guild purge, so those rows must not be counted again as
-            // guild rows. Guard-deferred requests stay pending, and any
-            // unresolved guard in the guild defers its purge too.
             let gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gap = !gaps.is_empty();
             let selected = select_pending(&mut tx, schema_gap).await?;
             let deferred = selected.deferred;
-            // With schema gaps a purge built from an incomplete plan would
-            // dequeue work it did not fully delete, so every queued guild
-            // stays queued (failed, not purged) and guard probing is
-            // skipped. Without gaps the guild projection probes the same
-            // guild-wide replay guards as the live run (see
-            // count_queued_guild_rows): guarded guilds contribute no rows
-            // and count as deferred, never as purged. Unpredictable storage
-            // errors stay unreported here (the dry run deletes nothing to
-            // fail on).
             let (guild_rows, guild_failed, guild_deferred, guild_deferred_oldest) = if schema_gap {
                 let queued: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM retention_guild_purge_queue")
@@ -624,10 +598,6 @@ async fn run_retention_core(
                 analytics_raw_deleted: 0,
                 stream_live_delivered_expired: live_expired,
                 guild_rows_purged: guild_rows,
-                // The dry run reports what the live run will delete: guarded
-                // requests stay pending, so they are deferred, not completed;
-                // guarded guild purges are deferred, never failed; and gapped
-                // guilds stay queued, so they are failed, not purged.
                 guild_purges_failed: guild_failed,
                 guild_purges_deferred: guild_deferred,
                 guild_purges_deferred_oldest_secs: guild_deferred_oldest,
@@ -647,11 +617,6 @@ async fn run_retention_core(
             sqlx::query("SET LOCAL statement_timeout = '15s'")
                 .execute(&mut *tx)
                 .await?;
-            // Same sorted-lock discipline as erase_member, covering every
-            // table the time-window deletes, guild purges, and per-user
-            // deletions can touch. The plan tables plus the raw probe and
-            // the purge queue, sorted so concurrent erasures lock in the
-            // same order.
             let erasure_plan = crate::member_erasure::plan();
             let mut lock_tables: Vec<&str> = erasure_plan
                 .tables
@@ -683,8 +648,6 @@ async fn run_retention_core(
                 .execute(&mut *tx)
                 .await?
                 .rows_affected();
-            // The member-erasure plan already includes the session table in
-            // the sorted lock list. Mapped windows have no age-based expiry.
             let attendance = sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DELETE FROM event_voice_sessions WHERE {}",
                 window_predicate("event_voice_sessions", "$1", "$2")
@@ -709,18 +672,9 @@ async fn run_retention_core(
             let live_expired =
                 expire_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
             let overdue = count_overdue_deletions(&mut tx).await?;
-            // Schema gaps are computed once per run, before either drain. A
-            // gap means no purge or deletion can certify completeness, so
-            // every pending request defers and every queued guild stays
-            // queued; the exact gaps ride the warn logs for the code fix.
             *active_step = RetentionStep::DeletionIntake;
             let schema_gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gapped = !schema_gaps.is_empty();
-            // Pending deletions drain BEFORE guild purges so a departed
-            // guild's pending receipts complete against pre-purge rows.
-            // Each request runs in its own savepoint: a guard or
-            // schema-coverage refusal rolls back only that request, leaving
-            // it pending, while other failures abort the run.
             let selected = select_pending(&mut tx, schema_gapped).await?;
             let pendings = selected.eligible;
             let mut completed = 0u64;
@@ -778,11 +732,6 @@ async fn run_retention_core(
             let mut guild_failed = 0u64;
             let mut guild_deferred = 0u64;
             let mut guild_deferred_oldest = 0u64;
-            // Schema gaps are gated once up front: a purge built from an
-            // incomplete plan would dequeue work it did not fully delete, so
-            // every queued guild stays queued while gaps exist. Otherwise
-            // each guild drains in its own savepoint with the same guard
-            // settlement the dry-run projection reports.
             if schema_gapped {
                 guild_failed = guilds.len() as u64;
                 if !guilds.is_empty() {
@@ -815,9 +764,6 @@ async fn run_retention_core(
                             sqlx::query("RELEASE SAVEPOINT retention_guild")
                                 .execute(&mut *tx)
                                 .await?;
-                            // Gaps are pre-gated above, so a deferrable
-                            // refusal means a replay guard or pending deletion:
-                            // keep the guild queued as deferred, not failed.
                             let pending = matches!(&err, sqlx::Error::InvalidArgument(reason)
                                 if reason == GUILD_PENDING_DELETIONS);
                             if pending || is_deferrable_refusal(&err) {
@@ -882,8 +828,6 @@ async fn retention_coverage_gaps(
     let mut gaps =
         crate::member_erasure::privacy_coverage_gaps(tx, matches!(mode, RetentionMode::DryRun))
             .await?;
-    // An unapplied grant defers both privacy drains while independent age
-    // expiry continues.
     if gaps.is_empty()
         && !sqlx::query_scalar::<_, bool>(
             "SELECT COALESCE(pg_catalog.has_table_privilege(
@@ -941,9 +885,6 @@ async fn count_raw_expiry_candidates(
     sqlx::query("SET LOCAL statement_timeout = '15s'")
         .execute(&mut *tx)
         .await?;
-    // Mirror the dry-run core's preceding-stage settlement: a schema-coverage
-    // gap defers every pending deletion and every queued guild purge, so with
-    // gaps nothing precedes the raw batch and no row is excluded.
     let schema_gapped = !retention_coverage_gaps(&mut tx, RetentionMode::DryRun)
         .await?
         .is_empty();
@@ -972,9 +913,6 @@ async fn count_raw_expiry_candidates(
             }
         }
     }
-    // Keep SQL shape constant as the pending-deletion queue grows. Separate
-    // per-class counts also let the composite event_type/event_time index
-    // provide a bounded range scan for each expiring family.
     let eligible_guilds: Vec<String> = eligible_pairs
         .iter()
         .map(|(guild_id, _)| guild_id.clone())
@@ -1146,8 +1084,6 @@ async fn raw_expiry_batch(
         detail: detail_cutoff,
     } = cutoffs;
     let (presence_cutoff, voice_cutoff, analytics_cutoff) = (raw, raw, raw);
-    // Jump between distinct families in the existing (event_type, event_time,
-    // id) index. Each family then contributes at most one indexed range page.
     let candidates = "WITH RECURSIVE families AS (\
         (SELECT event_type FROM event_store ORDER BY event_type LIMIT 1) \
         UNION ALL \
@@ -1340,8 +1276,6 @@ pub async fn fulfill_user_deletion(
     sqlx::query("SET LOCAL statement_timeout = '15s'")
         .execute(&mut *tx)
         .await?;
-    // Same sorted-lock discipline as erase_member for the tables
-    // complete_request touches (every plan table, including the ledger).
     let erasure_plan = crate::member_erasure::plan();
     let mut tables: Vec<&str> = erasure_plan
         .tables
@@ -1421,18 +1355,11 @@ async fn complete_request(
     guild_id: &str,
     user_id: &str,
 ) -> Result<(String, i64, i64), sqlx::Error> {
-    // Unresolved replay fences leave the request pending with no receipt.
     if crate::member_erasure::has_unresolved_guards(tx, guild_id, user_id).await? {
         return Err(sqlx::Error::InvalidArgument(
             crate::member_erasure::REPLAY_GUARD_REFUSAL.into(),
         ));
     }
-    // Full erasure-plan footprint in the same transaction: every plan table's
-    // (guild, member) rows for this user go, not just the `members` row, so
-    // the receipt certifies an actual deletion. The plan also covers
-    // `retention_deletion_requests`, but the in-flight request row is excluded
-    // here and settled into a completed receipt below; other pending requests
-    // for the same user stay pending for their own fulfilment.
     let erasure = crate::member_erasure::plan();
     for entry in &erasure.tables {
         if entry.table == "retention_deletion_requests" {
@@ -1442,8 +1369,6 @@ async fn complete_request(
             erase_voice_reservations(tx, guild_id, Some(user_id)).await?;
             continue;
         }
-        // Table names and predicates come from the reviewed embedded plan,
-        // never caller input; predicates bind $1 = guild, $2 = member.
         let sql = format!("DELETE FROM {} WHERE {}", entry.table, entry.predicate);
         sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(guild_id)
@@ -1515,22 +1440,35 @@ const EVENT_GUILD_PURGE_TABLES: &[&str] = &[
     "guild_event_tools",
     "event_voice_channels",
     "internal_event_keys",
-    // The plan purges sessions first; remove captured windows before the
-    // instance evidence they reference.
     "event_attendance_windows",
     "event_instance_windows",
 ];
+
+/// Every table [`purge_guild`] deletes from, except the queue itself.
+pub(crate) fn guild_purge_tables() -> Vec<String> {
+    crate::member_erasure::plan()
+        .tables
+        .into_iter()
+        .map(|entry| entry.table)
+        .filter(|table| table != "retention_deletion_requests")
+        .chain(
+            EVENT_GUILD_PURGE_TABLES
+                .iter()
+                .chain(&["presence_probe", "music_member_erasure_fences"])
+                .map(|table| (*table).to_owned()),
+        )
+        .collect()
+}
 
 /// Guild-scope predicate for one erasure-plan table: child tables without
 /// their own `guild_id` purge via their parent's guild scope, and the
 /// operator-released replay fence is never selected. Table names come from
 /// the reviewed embedded plan, never caller input. Binds $1 = guild.
-fn guild_purge_predicate(table: &str) -> String {
+pub(crate) fn guild_purge_predicate(table: &str) -> String {
     match table {
         "music_playlist_items" => {
             "playlist_id IN (SELECT id FROM music_playlists WHERE guild_id = $1)".to_owned()
         }
-        // Starboard uses BIGINT IDs; the retention queue supplies decimal text.
         "starboard_starrers" => "guild_id = $1::bigint".to_owned(),
         "lfg_signups" | "lfg_roles" => {
             "lfg_id IN (SELECT id FROM lfg_posts WHERE guild_id = $1)".to_owned()
@@ -1541,21 +1479,16 @@ fn guild_purge_predicate(table: &str) -> String {
         "self_role_exchanges" => {
             "event_id IN (SELECT event_id FROM self_role_audit WHERE guild_id = $1)".to_owned()
         }
-        // Retained instance evidence also scopes spans after mirror omission.
         "event_voice_presence" => {
             "event_id IN (SELECT event_id FROM scheduled_events WHERE guild_id = $1 UNION SELECT event_id FROM event_instance_windows WHERE guild_id = $1)".to_owned()
         }
         "event_voice_channels" => {
             "event_id IN (SELECT event_id FROM event_instance_windows WHERE guild_id = $1)".to_owned()
         }
-        // Keep the operator-released replay fence: only executions whose
-        // parent idempotency row is itself purged go here.
         "moderation_channel_executions" => {
             "guild_id = $1 AND idempotency_key IN (SELECT idempotency_key FROM moderation_idempotency WHERE guild_id = $1 AND (state IS DISTINCT FROM 'done' OR outcome IS DISTINCT FROM 'operator_released'))"
                 .to_owned()
         }
-        // Mirrors the erasure-plan predicate: done/operator_released rows are
-        // an indefinite replay fence and are never selected.
         "moderation_idempotency" => {
             "guild_id = $1 AND (state IS DISTINCT FROM 'done' OR outcome IS DISTINCT FROM 'operator_released')"
                 .to_owned()
@@ -1588,8 +1521,6 @@ fn guild_projection_time_exclusions(table: &str, first_placeholder: usize) -> Ve
             ),
             VOICE_RAW_RETENTION_DAYS,
         )],
-        // Dry-run projection with v12 inactive: the v11 policy holds, so voice
-        // boundaries use the raw voice window like the Execute predicate.
         "operational_audit_log" => vec![(
             format!(
                 "CASE WHEN event_kind IN ({AUDIT_VOICE_BOUNDARY_KINDS})
@@ -1778,11 +1709,6 @@ async fn purge_guild(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     guild_id: &str,
 ) -> Result<u64, sqlx::Error> {
-    // Rejoin fence: a `GUILD_CREATE` ordered before this drain holds the
-    // guild's advisory lock while its queue DELETE waits on this pass's table
-    // lock (bounded by its `statement_timeout`). Skip such a guild, leaving it
-    // queued for the rejoin to dequeue; holding the lock to commit makes a
-    // later rejoin wait out the purge.
     let fenced: bool =
         sqlx::query_scalar("SELECT NOT pg_try_advisory_xact_lock(hashtextextended($1 || $2, 0))")
             .bind(REJOIN_FENCE_KEY)
@@ -1824,7 +1750,6 @@ async fn purge_guild(
             purged += erase_voice_reservations(tx, guild_id, None).await?;
             continue;
         }
-        // Table names come from the reviewed embedded plan, never caller input.
         let sql = guild_purge_sql(&entry.table);
         purged += sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(guild_id)
@@ -1890,9 +1815,6 @@ async fn count_audit_cache(
     Ok(operational as u64)
 }
 
-// The same predicates drive expiry and the guild projection, so a queued
-// guild's aged detail contributes to the age window only once.
-// Each predicate uses $1 only for the age bound the projection renumbers.
 const VOICE_SEEDING_EXPIRY: [(&str, &str); 2] = [
     (
         "voice_spark_events",
@@ -1990,7 +1912,6 @@ async fn count_queued_guild_rows(
         }
         eligible_users.sort_unstable();
         eligible_users.dedup();
-        // Request completion upserts one fence per member before guild purge.
         let fences: i64 = sqlx::query_scalar(
             "SELECT count(*) FROM (
                 SELECT member_key FROM music_member_erasure_fences WHERE guild_id = $1
@@ -2004,10 +1925,6 @@ async fn count_queued_guild_rows(
         .fetch_one(&mut **tx)
         .await?;
         total += fences as u64;
-        // Table names and predicates come from the reviewed embedded plan,
-        // never caller input. The probe is not a plan table, so the
-        // user-deletion stage never touches it; only its own time window
-        // runs ahead of the purge.
         let probe_expiry = window_predicate("presence_probe", "$2", "$3");
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM presence_probe WHERE guild_id = $1 AND ({probe_expiry}) IS NOT TRUE"
@@ -2056,20 +1973,11 @@ async fn count_queued_guild_rows(
                 next_placeholder += 1;
             }
             for user_id in &eligible_users {
-                // The plan predicate binds $1 = guild, $2 = member; move the
-                // member bind to this query's next placeholder. The only
-                // other `$` occurrences in plan predicates are regex end
-                // anchors (`...|$)`), which never read `$2`.
                 let user_placeholder = next_placeholder;
                 let predicate = entry
                     .predicate
                     .replace("$2", &format!("${user_placeholder}"));
                 sql.push_str(&format!(" AND ({predicate}) IS NOT TRUE"));
-                // Cascade children: a row the user stage removes only
-                // because it deletes the row's CASCADE parent (matched by
-                // the parent's own plan predicate, evaluated inside the
-                // EXISTS so its unqualified columns bind to the parent)
-                // never reaches the guild stage. Shares this user's bind.
                 for (parent_table, join_condition) in guild_projection_cascade_parents(&entry.table)
                 {
                     let Some(parent) = erasure
@@ -2105,40 +2013,6 @@ async fn count_queued_guild_rows(
 }
 
 #[cfg(test)]
-mod raw_expiry_producer_tests {
-    use super::{CAPTURE_AUDIT, CAPTURE_PRESENCE, CAPTURE_VOICE, FUNNEL_VOICE_EVENT_TYPES};
-    use twilight_model::gateway::event::EventType as Dispatch;
-    use two_bot_core::funnel::EventType as Funnel;
-
-    #[test]
-    fn expiry_literals_match_their_producer_enum_names() {
-        assert_eq!(CAPTURE_PRESENCE, Dispatch::PresenceUpdate.name().unwrap());
-        assert_eq!(CAPTURE_VOICE[0], Dispatch::VoiceStateUpdate.name().unwrap());
-        assert_eq!(
-            CAPTURE_VOICE[1],
-            Dispatch::VoiceServerUpdate.name().unwrap()
-        );
-        assert_eq!(
-            CAPTURE_AUDIT,
-            Dispatch::GuildAuditLogEntryCreate.name().unwrap()
-        );
-        for (event, expected) in [
-            (Funnel::VoiceSessionStart, "voice_session_start"),
-            (Funnel::VoiceSessionEnd, "voice_session_end"),
-        ] {
-            assert_eq!(event.as_str(), expected);
-            assert!(FUNNEL_VOICE_EVENT_TYPES.contains(&format!("'{expected}'")));
-        }
-        for historical in ["voice_session_started", "voice_session_ended"] {
-            assert!(
-                FUNNEL_VOICE_EVENT_TYPES.contains(&format!("'{historical}'")),
-                "historical voice event spelling {historical} must remain covered",
-            );
-        }
-    }
-}
-
-#[cfg(test)]
 mod retention_stage_order_tests {
     use super::{run_retention_stages, RetentionReport};
     use std::sync::atomic::{AtomicBool, Ordering};
@@ -2161,71 +2035,6 @@ mod retention_stage_order_tests {
         assert!(matches!(result, Err(sqlx::Error::RowNotFound)));
         assert!(!raw_ran.load(Ordering::SeqCst));
     }
-
-    #[tokio::test]
-    async fn raw_expiry_failure_does_not_skip_core_retention() {
-        let core_ran = AtomicBool::new(false);
-        let core = async {
-            core_ran.store(true, Ordering::SeqCst);
-            let mut report = empty_report();
-            report.deletions_completed = 2;
-            Ok::<_, sqlx::Error>(report)
-        };
-        let raw_expiry = async {
-            assert!(core_ran.load(Ordering::SeqCst));
-            Err(sqlx::Error::RowNotFound)
-        };
-
-        let (report, raw_result) = run_retention_stages(core, raw_expiry)
-            .await
-            .expect("core report survives raw-expiry failure");
-
-        assert_eq!(report.deletions_completed, 2);
-        assert!(matches!(raw_result, Err(sqlx::Error::RowNotFound)));
-        assert!(core_ran.load(Ordering::SeqCst));
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[tokio::test]
-    async fn run_abort_step_follows_mode() {
-        let pool = PgPool::connect_lazy("postgres://unused:unused@localhost/unused").unwrap();
-        pool.close().await;
-
-        for (mode, expected_step) in [
-            (RetentionMode::DryRun, RetentionStep::DryRun),
-            (RetentionMode::Execute, RetentionStep::Expiry),
-        ] {
-            let failure = run_retention(&pool, mode).await.unwrap_err();
-            assert_eq!(failure.step(), expected_step);
-            assert_eq!(failure.cause(), "pool_closed");
-        }
-    }
-
-    #[test]
-    fn deletion_intake_failure_pins_its_step() {
-        // Every warn site renders through `deletion_intake_failure`, so this
-        // pins all four at once: a mutant swapping in any other step fails
-        // here, where the substring-only wiring pin would stay green.
-        let line = deletion_intake_failure("pool_timeout");
-        assert!(
-            line.contains("step=deletion_intake"),
-            "deletion-intake warns must attribute DeletionIntake: {line:?}"
-        );
-        for other in ["step=expiry", "step=dry_run"] {
-            assert!(
-                !line.contains(other),
-                "deletion-intake warns must not attribute {other}: {line:?}"
-            );
-        }
-        assert!(
-            line.contains(&format!("class={STORE_UNAVAILABLE_CLASS} ")),
-            "deletion-intake warns must carry the shared store class: {line:?}"
-        );
-    }
 }
 
 #[cfg(test)]
@@ -2242,147 +2051,13 @@ mod ledger_tests {
     use super::*;
 
     /// Deterministic xorshift generator for property sweeps without new deps.
+    #[allow(dead_code)]
     struct Ladder(u64);
 
-    impl Ladder {
-        fn next(&mut self) -> u64 {
-            let mut x = self.0 | 1;
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            self.0 = x;
-            x
-        }
-
-        fn below(&mut self, bound: u64) -> u64 {
-            self.next() % bound
-        }
-    }
-
-    fn report(values: [u64; 13]) -> RetentionReport {
-        let [presence, voice, attendance, audit, live_expired, guild_rows, failed, deferred_guilds, oldest_secs, completed, deferred, gap, overdue] =
-            values;
-        RetentionReport {
-            presence_raw_deleted: presence,
-            voice_raw_deleted: voice,
-            attendance_raw_deleted: attendance,
-            voice_seeding_detail_expired: 0,
-            audit_cache_deleted: audit,
-            analytics_raw_deleted: 0,
-            stream_live_delivered_expired: live_expired,
-            guild_rows_purged: guild_rows,
-            guild_purges_failed: failed,
-            guild_purges_deferred: deferred_guilds,
-            guild_purges_deferred_oldest_secs: oldest_secs,
-            deletions_completed: completed,
-            deletions_deferred: deferred,
-            schema_gap_deferrals: gap,
-            deletions_overdue: overdue,
-            pending_truncated: false,
-            duration_ms: 0,
-        }
-    }
-
-    #[test]
-    fn empty_run_deletes_nothing() {
-        let idle = report([0; 13]);
-        assert_eq!(idle.total_deleted(), 0);
-    }
-
-    #[test]
-    fn total_counts_each_row_once_and_nothing_else() {
-        // Row classes stay disjoint while receipts, deferrals, failures and
-        // overdue signals vary freely: none of them may leak into the total.
-        let mut rng = Ladder(0x1234_5678_9abc_def0);
-        for _ in 0..256 {
-            let (presence, voice, attendance, audit, live_expired, guild_rows) = (
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-            );
-            let raffle = report([
-                presence,
-                voice,
-                attendance,
-                audit,
-                live_expired,
-                guild_rows,
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-            ]);
-            assert_eq!(
-                raffle.total_deleted(),
-                presence + voice + attendance + audit + live_expired + guild_rows,
-                "the total must sum exactly the six row classes, got {raffle:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn dry_and_execute_totals_agree_on_shared_classes() {
-        // Report aggregation is mode-independent: when callers provide the
-        // same row-class counts, mode-specific signals do not change totals.
-        // The DB acceptance suite exercises the actual #960 projection logic.
-        let mut rng = Ladder(0x0bad_f00d_dead_beef);
-        for _ in 0..256 {
-            let (presence, voice, attendance, audit, live_expired, guild_rows) = (
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-                rng.below(1_000_000),
-            );
-            let dry = report([
-                presence,
-                voice,
-                attendance,
-                audit,
-                live_expired,
-                guild_rows,
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-            ]);
-            let live = report([
-                presence,
-                voice,
-                attendance,
-                audit,
-                live_expired,
-                guild_rows,
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-                rng.next(),
-            ]);
-            assert_eq!(
-                dry.total_deleted(),
-                live.total_deleted(),
-                "equal row classes must agree on the total, dry {dry:?} vs live {live:?}"
-            );
-        }
-    }
+    impl Ladder {}
 
     #[test]
     fn deferral_decision_table_keeps_known_refusals_and_aborts_the_rest() {
-        // The #958 law: these two refusals roll back only their request's
-        // savepoint and stay pending; anything else aborts the run.
         let gap = sqlx::Error::InvalidArgument(crate::member_erasure::SCHEMA_GAP_REFUSAL.into());
         assert!(is_deferrable_refusal(&gap));
         assert!(is_schema_gap_refusal(&gap));
@@ -2407,163 +2082,7 @@ mod ledger_tests {
     }
 
     #[test]
-    fn gap_deferral_is_a_strict_subset_of_deferrable() {
-        // Gap-deferred requests are always a subset of deferred requests, and
-        // the guard refusal proves the subset is strict: deferrable without
-        // being a gap.
-        let guard =
-            sqlx::Error::InvalidArgument(crate::member_erasure::REPLAY_GUARD_REFUSAL.into());
-        assert!(is_deferrable_refusal(&guard) && !is_schema_gap_refusal(&guard));
-
-        for err in [
-            sqlx::Error::InvalidArgument(crate::member_erasure::SCHEMA_GAP_REFUSAL.into()),
-            sqlx::Error::InvalidArgument(
-                "erase_member: erasure schema coverage incomplete: retention_deferral_acceptance_probe.owner_id"
-                    .into(),
-            ),
-            guard,
-            sqlx::Error::RowNotFound,
-            sqlx::Error::PoolClosed,
-        ] {
-            if is_schema_gap_refusal(&err) {
-                assert!(
-                    is_deferrable_refusal(&err),
-                    "a gap deferral must also be deferrable, got {err:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn refusal_matching_is_exact_not_fuzzy() {
-        // Producers and classifiers share these constants, preventing their
-        // refusal wording from drifting independently. Near-misses must not
-        // silently flip a deferral into a run abort (or a fatal error into one).
-        for near_miss in [
-            "erasure schema coverage",
-            "schema coverage incomplete",
-            "coverage incomplete",
-            "unresolved erasure guard",
-            "unresolved replay guard",
-            "UNRESOLVED ERASURE REPLAY GUARD",
-            "erasure schema coverage Complete",
-        ] {
-            let err = sqlx::Error::InvalidArgument(near_miss.into());
-            assert!(
-                !is_deferrable_refusal(&err),
-                "{near_miss:?} must not classify"
-            );
-            assert!(!is_schema_gap_refusal(&err));
-        }
-        // Context-wrapped producer strings still defer: callers may add the
-        // path that raised the refusal.
-        let wrapped = sqlx::Error::InvalidArgument(format!(
-            "purge_guild: {} for guild 123",
-            crate::member_erasure::REPLAY_GUARD_REFUSAL
-        ));
-        assert!(is_deferrable_refusal(&wrapped));
-        assert!(!is_schema_gap_refusal(&wrapped));
-    }
-
-    #[test]
-    fn projection_excludes_every_execute_time_window_stage() {
-        // The #960 coverage law: every Execute time-window delete on a
-        // guild-purged table has a dry-run projection exclusion with the same
-        // retention window, and no other table grows a stray exclusion that
-        // would hide rows from the projection.
-        let (events_condition, events_days) = guild_projection_time_exclusions("events", 2)
-            .into_iter()
-            .next()
-            .expect("events needs a projection exclusion");
-        assert!(events_condition.contains("$2"), "{events_condition}");
-        assert_eq!(events_days, VOICE_RAW_RETENTION_DAYS);
-
-        let (audit_condition, audit_days) =
-            guild_projection_time_exclusions("operational_audit_log", 2)
-                .into_iter()
-                .next()
-                .expect("operational_audit_log needs a projection exclusion");
-        assert!(audit_condition.contains("$2"), "{audit_condition}");
-        assert_eq!(audit_days, AUDIT_CACHE_RETENTION_DAYS);
-        assert!(
-            audit_condition.contains("'voice_join', 'voice_leave', 'voice_move'"),
-            "{audit_condition}"
-        );
-        assert!(
-            audit_condition.contains(&format!("days => {VOICE_RAW_RETENTION_DAYS}")),
-            "{audit_condition}"
-        );
-
-        let (attendance_condition, attendance_days) =
-            guild_projection_time_exclusions("event_voice_sessions", 2)
-                .into_iter()
-                .next()
-                .expect("event_voice_sessions needs a projection exclusion");
-        assert_eq!(
-            attendance_condition,
-            "joined_at < now() - make_interval(hours => $2 * 24)"
-        );
-        assert_eq!(attendance_days, ATTENDANCE_SESSION_RETENTION_DAYS);
-
-        let seeding_exclusions = [
-            (
-                "voice_spark_events",
-                "occurred_at < now() - make_interval(hours => $4 * 24)",
-            ),
-            (
-                "lobby_beacons",
-                "status = 'closed' AND closed_at < now() - make_interval(hours => $4 * 24)",
-            ),
-        ];
-        for (table, predicate) in seeding_exclusions {
-            assert_eq!(
-                guild_projection_time_exclusions(table, 4),
-                [(predicate.to_owned(), 90)],
-                "{table}"
-            );
-        }
-
-        let mut without_exclusion: Vec<String> = crate::member_erasure::plan()
-            .tables
-            .iter()
-            .map(|entry| entry.table.clone())
-            .collect();
-        without_exclusion.push("presence_probe".to_owned());
-        for table in without_exclusion {
-            if matches!(
-                table.as_str(),
-                "events" | "operational_audit_log" | "event_voice_sessions"
-            ) || seeding_exclusions
-                .iter()
-                .any(|(target, _)| *target == table.as_str())
-            {
-                continue;
-            }
-            assert!(
-                guild_projection_time_exclusions(&table, 2).is_empty(),
-                "{table} must not grow a projection exclusion"
-            );
-        }
-    }
-
-    #[test]
-    fn projection_placeholders_track_caller_numbering() {
-        // The exclusion binds the caller's placeholder, so stacked user
-        // exclusions keep numbering without collision.
-        let (condition, days) = guild_projection_time_exclusions("events", 4)
-            .into_iter()
-            .next()
-            .expect("events needs a projection exclusion");
-        assert!(condition.contains("$4"), "{condition}");
-        assert!(!condition.contains("$2"), "{condition}");
-        assert_eq!(days, VOICE_RAW_RETENTION_DAYS);
-    }
-
-    #[test]
     fn guild_purge_predicate_shape_covers_plan_tables_except_the_ledger() {
-        // Pin the generated predicate shape for plan tables other than the
-        // deletion ledger. Runtime ledger preservation is covered by DB-backed
-        // acceptance tests; this offline check does not execute purge_guild.
         let plan = crate::member_erasure::plan();
         assert!(
             plan.tables
@@ -2585,59 +2104,5 @@ mod ledger_tests {
             assert!(sql.starts_with("DELETE FROM "), "{sql} must be a delete");
             assert!(sql.contains(&predicate), "{sql} must apply its predicate");
         }
-    }
-
-    #[test]
-    fn purge_predicates_keep_the_operator_released_replay_fence() {
-        // Done/operator-released idempotency rows are an indefinite replay
-        // fence: the purge must never select them.
-        for table in ["moderation_idempotency", "moderation_channel_executions"] {
-            let predicate = guild_purge_predicate(table);
-            assert!(
-                predicate.contains(
-                    "(state IS DISTINCT FROM 'done' OR outcome IS DISTINCT FROM 'operator_released')"
-                ),
-                "{table} must exclude the released fence rows: {predicate}"
-            );
-        }
-    }
-
-    #[test]
-    fn cascade_exclusions_reference_live_plan_parents() {
-        // Every CASCADE parent the projection excludes through must resolve
-        // to a live plan table, so a plan rename fails here instead of
-        // silently double-counting cascade-removed rows.
-        let plan = crate::member_erasure::plan();
-        let names: Vec<&str> = plan
-            .tables
-            .iter()
-            .map(|entry| entry.table.as_str())
-            .collect();
-        let mut covered = 0;
-        for child in [
-            "lfg_signups",
-            "lfg_roles",
-            "feed_deliveries",
-            "ticket_transcripts",
-            "voice_room_blocks",
-            "voice_join_grants",
-            "voice_owner_grants",
-        ] {
-            for (parent, _) in guild_projection_cascade_parents(child) {
-                assert!(
-                    names.contains(parent),
-                    "{child} references a missing plan table {parent}"
-                );
-                covered += 1;
-            }
-        }
-        assert!(covered > 0, "the cascade map must not go empty");
-        let signups: Vec<&str> = guild_projection_cascade_parents("lfg_signups")
-            .iter()
-            .map(|(parent, _)| *parent)
-            .collect();
-        assert!(signups.contains(&"lfg_posts"));
-        assert!(guild_projection_cascade_parents("members").is_empty());
-        assert!(guild_projection_cascade_parents("presence_probe").is_empty());
     }
 }

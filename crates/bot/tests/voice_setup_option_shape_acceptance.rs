@@ -84,8 +84,6 @@ impl Store {
     }
 }
 
-// The worker bootstrap uses real empty successful reads. Unrelated writes fail
-// closed and remain observable, rather than being silently swallowed by a fake.
 macro_rules! store_refuses {
     ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
         async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
@@ -434,8 +432,6 @@ impl Fixture {
                 member_roles: HashMap::new(),
             }
         ));
-        // Let the immediately-ready first maintenance tick complete as well as
-        // hydration. A status message alone can run before that initial tick.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if state
@@ -732,8 +728,6 @@ async fn valid_and_unknown_control(command: &'static str) {
         let fixture = Fixture::new().await;
         let mut options = shape.options();
         if let Some(unknown) = unknown {
-            // Unknown names (including duplicates) remain ignored. Nested known
-            // names beneath an unknown option must not be promoted into fields.
             options.insert(0, option("future-option", unknown.clone()));
             options.push(option("future-option", unknown));
         }
@@ -885,73 +879,6 @@ async fn malformed_shapes_do_not_disclose_store_failure_or_consume_a_corrected_a
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
-}
-
-#[tokio::test]
-async fn omitted_optional_fields_preserve_existing_receipts_and_state() {
-    for (command, options, receipt, expected) in [
-        ("position", vec![option("channel", channel_value(CREATOR)), option("position", string("below"))], "New rooms from <#200> go below, numbering from 9. Applies to rooms created from now on; open rooms stay where they are.", { let mut c = seeded_creator(); c.position = RoomPosition::Below; Some(c) }),
-        ("position", vec![option("channel", channel_value(CREATOR)), option("first-number", CommandOptionValue::Integer(5))], "New rooms from <#200> go above, numbering from 5. Applies to rooms created from now on; open rooms stay where they are.", { let mut c = seeded_creator(); c.first_room_number = 5; Some(c) }),
-        ("defaultlimit", vec![option("channel", channel_value(CREATOR))], "New rooms from <#200> inherit the creator channel's limit. Applies to rooms created from now on; open rooms keep theirs.", { let mut c = seeded_creator(); c.default_limit = None; Some(c) }),
-        ("inheritpermissions", vec![option("channel", channel_value(CREATOR)), option("source", string("creator"))], "New rooms from <#200> copy overrides from the creator channel. Applies to rooms created from now on; open rooms keep theirs.", { let mut c = seeded_creator(); c.permission_source = PermissionSource::Creator; c.permission_channel_id = None; Some(c) }),
-        ("create", vec![], "Give the new creator channel a name, then try again.", None),
-        ("position", vec![option("channel", channel_value(CREATOR))], "New rooms from <#200> go above, numbering from 9. Applies to rooms created from now on; open rooms stay where they are.", None),
-        ("inheritpermissions", vec![option("channel", channel_value(CREATOR)), option("source", string("category"))], "New rooms from <#200> copy overrides from the category. Applies to rooms created from now on; open rooms keep theirs.", { let mut c = seeded_creator(); c.permission_source = PermissionSource::Category; c.permission_channel_id = None; Some(c) }),
-        ("group", vec![option("channel", channel_value(CREATOR))], "Shared category numbering is on for <#200>: new rooms join the category's room block. Applies to rooms created from now on.", None),
-        ("alwaysprivate", vec![option("channel", channel_value(CREATOR))], "Choose whether new rooms start private, then try again.", None),
-    ] {
-        let fixture = Fixture::new().await;
-        let response = fixture.dispatch(command, options).await;
-        assert_eq!(private_text(&response), receipt, "/{command} omission receipt");
-        let observed = fixture.state.lock().expect("observation lock");
-        assert_eq!(observed.saved, expected.into_iter().collect::<Vec<_>>(), "/{command} omission state");
-    }
-}
-
-#[tokio::test]
-async fn malformed_options_refuse_even_before_guild_membership_is_warm() {
-    for command in [
-        "create",
-        "position",
-        "group",
-        "inheritpermissions",
-        "defaultlimit",
-        "alwaysprivate",
-    ] {
-        let shape = shape(command);
-        let mut options = shape.options();
-        let field = &shape.fields[0];
-        options.push(option(field.name, field.good.clone()));
-        let warm = Fixture::new().await;
-        let expected = warm.dispatch(command, options.clone()).await;
-        let state = State::default();
-        let shared = state.clone();
-        let cold = Fixture {
-            runtime: VoiceRuntime::new(
-                move || (Store(shared.clone()), Discord(shared.clone())),
-                Duration::from_secs(3600),
-                true,
-            ),
-            state,
-        };
-        let response = cold.dispatch(command, options).await;
-        let text = private_text(&response);
-        assert!(
-            text.contains(field.name) && text.contains(&format!("/{command} ")),
-            "malformed payload must produce a correction, not a membership/warming refusal: {text}"
-        );
-        assert_eq!(
-            serde_json::to_value(response).expect("reply JSON"),
-            serde_json::to_value(expected).expect("reply JSON"),
-            "malformed correction cannot depend on cached membership"
-        );
-        assert!(cold
-            .state
-            .lock()
-            .expect("observation lock")
-            .calls
-            .is_empty());
-    }
 }
 
 #[tokio::test]

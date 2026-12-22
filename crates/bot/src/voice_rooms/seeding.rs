@@ -34,8 +34,6 @@ impl Seeding {
         while let Some(batch) = claims.recv().await {
             for claim in batch {
                 let write = || claim.persist(&pool, guild);
-                // Retry once with the original timestamps. Both writes dedupe
-                // in the database even when a timed-out commit landed.
                 let deadline = Duration::from_secs(5);
                 if !matches!(tokio::time::timeout(deadline, write()).await, Ok(Ok(())))
                     && !matches!(tokio::time::timeout(deadline, write()).await, Ok(Ok(())))
@@ -64,8 +62,6 @@ impl Seeding {
         let mut observer = self.observer.lock().expect("voice seeding lock");
         let claims = observer.observe(self.guild, event, cache, live, now);
         if !claims.is_empty() && self.credits.try_send(claims).is_err() {
-            // The gateway must not wait on the database. Throw away interval
-            // evidence on overload rather than growing an unbounded backlog.
             observer.clear();
             warn!("voice seeding credit queue unavailable; discarded unflushed intervals");
         }

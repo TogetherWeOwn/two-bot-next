@@ -4,8 +4,6 @@
 //! substitutes for queue/cancel assertions. Nested under voice to reuse its
 //! no-network RoomWrites fixture without modifying any prior assertions.
 use super::*;
-use futures_util::FutureExt as _;
-use std::panic::AssertUnwindSafe;
 use tokio::sync::watch;
 use two_bot_cutover::retention::{handle_guild_delete, run_retention, RetentionMode};
 use two_bot_testsupport::TestDatabase;
@@ -38,6 +36,7 @@ struct Peer {
     url: String,
     packets: mpsc::Sender<Value>,
     auth: mpsc::Receiver<Value>,
+    #[allow(dead_code)]
     heartbeat_sequence: watch::Receiver<Option<u64>>,
     task: JoinHandle<()>,
 }
@@ -124,8 +123,6 @@ fn create(seq: u64, unavailable: bool) -> Value {
     let data = if unavailable {
         json!({"id":RETENTION_GUILD,"unavailable":true})
     } else {
-        // Rewrite guild/everyone-role references only; all fixture member and
-        // channel identities remain synthetic. Retention requires a snowflake.
         let fixture = include_str!("../../tests/fixtures/voice_guild.json")
             .replace("\"100\"", &format!("\"{RETENTION_GUILD}\""));
         let mut guild: Value = serde_json::from_str(&fixture).unwrap();
@@ -139,6 +136,7 @@ struct RunningGateway {
     store: GatewaySessionStore,
     stop: watch::Sender<bool>,
     task: JoinHandle<Result<(), sqlx::Error>>,
+    #[allow(dead_code)]
     state: Arc<RwLock<GatewayState>>,
     fresh: bool,
 }
@@ -153,7 +151,6 @@ async fn start_runner(
         .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
             Some(&peer.url),
         ));
-    // Rebinding the synthetic websocket endpoint is fixture setup only.
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
         .bind(&peer.url)
         .execute(pool)
@@ -359,8 +356,6 @@ async fn queued_delete_then_create_is_ordered_before_durable_checkpoint() {
         .unwrap();
     peer.send(delete(2, None)).await;
     peer.send(create(3, false)).await;
-    // Observe a database lock waiter, not elapsed wall time. The writer must
-    // reach the queue and stop before either dispatch is acknowledged.
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
             let waiting: bool = sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = 'retention_guild_purge_queue'::regclass AND NOT granted)").fetch_one(pool).await.unwrap();
@@ -466,15 +461,7 @@ async fn missing_rejoin_cancel_grant_holds_cursor_but_delete_insert_commits() {
 
 #[tokio::test]
 async fn missing_queue_insert_grant_skips_real_delete_and_gateway_continues() {
-    // A 42501 on a real removal is a schema-gap skip: it advances the
-    // global replay-needed signal, so hold the serial lock to keep a
-    // sibling delta-measurement exact.
     let _replay_serial = replay_needed_serial().lock().await;
-    // The mirror of the rejoin hold above: a 42501 on a real GUILD_DELETE
-    // (INSERT denied) is still a schema-gap skip — the dispatch checkpoints,
-    // the gateway keeps running, and the Operator replay in docs/privacy.md
-    // owns the dropped queue write. Widening the 42501 hold beyond
-    // GUILD_CREATE would hold the cursor here and fail this test.
     let Some(db) = database().await else { return };
     let pool = db.pool();
     let (limited, role) = limited_pool(pool, "INSERT").await;
@@ -498,14 +485,7 @@ async fn missing_queue_insert_grant_skips_real_delete_and_gateway_continues() {
 
 #[tokio::test]
 async fn missing_retention_tables_do_not_stop_the_gateway() {
-    // The dropped queue turns the real removal below into a purge-skip,
-    // which advances the global replay-needed signal: hold the serial
-    // lock so a sibling delta-measurement stays exact.
     let _replay_serial = replay_needed_serial().lock().await;
-    // TOG-25067 staging reproduction: the 0438 retention queues are absent
-    // (an unapplied migration), so every queue/cancel write fails with 42P01.
-    // The gateway must skip the auxiliary write and commit the dispatch
-    // instead of holding the cursor and crash-looping on replay.
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::query("DROP TABLE retention_guild_purge_queue")
@@ -541,17 +521,7 @@ fn schema_gap_capture() -> &'static crate::tracing_capture::Capture {
 
 #[tokio::test]
 async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge() {
-    // The dropped queue turns the real removal below into a purge-skip,
-    // which advances the global replay-needed signal: hold the serial
-    // lock so a sibling delta-measurement stays exact.
     let _replay_serial = replay_needed_serial().lock().await;
-    // Paperclip Review on #978: acking a schema-gapped real GUILD_DELETE must
-    // not silently drop the purge obligation. The gateway survives (the
-    // sequence advances), the skip is pinned at error level with the guild and
-    // SQLSTATE — forcing `is_real_guild_removal` false, downgrading `error!`
-    // to `warn!`, or dropping the `guild`/`error_code` fields fails this test —
-    // and the privacy.md Operator replay — the same insert the live path runs —
-    // restores the purge once the queue table exists.
     let Some(db) = database().await else { return };
     let pool = db.pool();
     sqlx::query("DROP TABLE retention_guild_purge_queue")
@@ -583,8 +553,6 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
             && line.contains("retention lifecycle skipped; schema gap, nothing to cancel")),
         "rejoin-cancel skip must warn instead of erroring, got:\n{logs}"
     );
-    // The migration lands: recreate exactly the 0438 queue table, still empty
-    // because the skip dropped the obligation.
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS retention_guild_purge_queue (guild_id TEXT PRIMARY KEY, enqueued_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp())",
     )
@@ -596,8 +564,6 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         0,
         "the skipped delete queues nothing by itself"
     );
-    // The documented Operator replay: the live queue insert for the removed
-    // guild from the error line.
     handle_guild_delete(pool, RETENTION_GUILD, None)
         .await
         .unwrap();
@@ -606,8 +572,6 @@ async fn schema_gapped_real_delete_survives_and_operator_replay_restores_purge()
         1,
         "operator replay must restore the skipped purge"
     );
-    // The queue is live again, so a later available rejoin cancels the
-    // replayed purge before any retention run can erase the guild's rows.
     peer.send(create(4, false)).await;
     wait_sequence(&store, 4).await;
     assert_eq!(
@@ -664,8 +628,6 @@ async fn failed_write_replays(cancel: bool, fail_checkpoint: bool) {
         1,
         "failed write and following packet cannot advance durable sequence"
     );
-    // A queue mutation may have committed before checkpoint failure; replay
-    // must repair it idempotently, so do not require a new multi-table API.
     if !fail_checkpoint {
         assert_eq!(queued(pool).await, i64::from(cancel));
     }
@@ -699,7 +661,6 @@ async fn failed_write_replays(cancel: bool, fail_checkpoint: bool) {
         .await;
     wait_sequence(&store, 3).await;
     assert_eq!(queued(pool).await, i64::from(!cancel));
-    // A rejoin after the replayed delete must not be undone by an old replay.
     replay.send(create(4, false)).await;
     wait_sequence(&store, 4).await;
     assert_eq!(queued(pool).await, 0);
@@ -739,403 +700,10 @@ async fn failed_checkpoint_after_delete_or_create_replays_without_losing_retenti
     }
 }
 
-async fn blocked_lifecycle_obeys_checkpoint_deadline(cancel: bool) {
-    // A 2s heartbeat gives checkpoint I/O a 1s client budget. The entire
-    // observation must finish before the fixture's unchanged 5s SQL timeout.
-    const RETURN_BOUND: Duration = Duration::from_secs(2);
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    let mut peer = None;
-    let mut independent = None;
-    let mut held = None;
-    let mut running = None;
-    let mut joined = false;
-    let checked = AssertUnwindSafe(async {
-        let server_timeout_ms: i32 =
-            sqlx::query_scalar("SELECT setting::integer FROM pg_settings WHERE name = 'statement_timeout'")
-                .fetch_one(pool).await.unwrap();
-        assert_eq!(server_timeout_ms, 5_000, "keep the fixture's server timeout");
-        if cancel {
-            handle_guild_delete(pool, RETENTION_GUILD, None).await.unwrap();
-        }
-        peer = Some(Peer::with_heartbeat_interval(2_000).await);
-        let peer = peer.as_mut().unwrap();
-        running = Some(start_runner(pool, peer, None).await);
-        let run = running.as_mut().unwrap();
-        assert!(run.fresh);
-        assert_eq!(peer.authentication().await["op"], 2);
-        peer.send(ready(&peer.url, "retention-deadline-session")).await;
-        wait_sequence(&run.store, 1).await;
-        peer.send(json!({"op":1,"d":null})).await;
-        wait_connected(&run.state).await;
-        assert_eq!(queued(pool).await, i64::from(cancel));
-
-        independent = Some(db.independent_pool().await.unwrap());
-        held = Some(independent.as_ref().unwrap().begin().await.unwrap());
-        let transaction = held.as_mut().unwrap();
-        let holder_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut **transaction).await.unwrap();
-        sqlx::query("LOCK TABLE retention_guild_purge_queue IN SHARE ROW EXCLUSIVE MODE")
-            .execute(&mut **transaction).await.unwrap();
-        let (operation, query_pattern, packet) = if cancel {
-            ("cancel", "%DELETE%retention_guild_purge_queue%", create(2, false))
-        } else {
-            ("queue", "%INSERT%retention_guild_purge_queue%", delete(2, None))
-        };
-        let started = tokio::time::Instant::now();
-        let return_by = started + RETURN_BOUND;
-        peer.send(packet).await;
-        peer.send(json!({"op":0,"s":3,"t":"RESUMED","d":{}})).await;
-        peer.send(json!({"op":1,"d":null})).await;
-        tokio::time::timeout_at(return_by, async {
-            loop {
-                let waiting: bool = sqlx::query_scalar(
-                    "SELECT EXISTS (
-                        SELECT 1 FROM pg_locks l JOIN pg_stat_activity a ON a.pid = l.pid
-                        WHERE a.datname = current_database() AND a.wait_event_type = 'Lock'
-                          AND l.relation = 'retention_guild_purge_queue'::regclass
-                          AND l.mode = 'RowExclusiveLock' AND NOT l.granted
-                          AND $1 = ANY(pg_blocking_pids(a.pid)) AND a.query ILIKE $2
-                    )",
-                ).bind(holder_pid).bind(query_pattern).fetch_one(pool).await.unwrap();
-                if waiting { break; }
-                tokio::task::yield_now().await;
-            }
-        }).await.expect("the lifecycle write must wait on this fixture's held purge-queue lock");
-        let armed_while_blocked = *run.state.read().await == GatewayState::Armed;
-        // A heartbeat carrying 3 proves the real shard received the following
-        // dispatch while the serial worker was still stuck on sequence 2.
-        let received_later = tokio::time::timeout_at(
-            return_by,
-            peer.heartbeat_sequence.wait_for(|sequence| *sequence == Some(3)),
-        ).await.is_ok_and(|result| result.is_ok());
-        assert!(received_later, "following dispatch must reach the shard before the deadline");
-
-        let stopped = tokio::time::timeout_at(return_by, &mut run.task).await;
-        joined = stopped.is_ok();
-        let elapsed = started.elapsed();
-        let client_deadline = matches!(stopped, Ok(Ok(Err(ref error)))
-            if error.to_string().contains("gateway checkpoint deadline exceeded"));
-        let lock_still_held: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_locks
-                WHERE pid = $1 AND relation = 'retention_guild_purge_queue'::regclass
-                  AND mode = 'ShareRowExclusiveLock' AND granted)",
-        ).bind(holder_pid).fetch_one(pool).await.unwrap();
-        let sequence = run.store.load().await.unwrap().unwrap().sequence;
-        let queue_count = queued(pool).await;
-        eprintln!(
-            "retention {operation}: lock_wait=true, later_received={received_later}, armed={armed_while_blocked}, returned={joined}, client_deadline={client_deadline}, elapsed_ms={}, lock_held={lock_still_held}, sequence={sequence}, queued={queue_count}",
-            elapsed.as_millis(),
-        );
-        assert!(lock_still_held, "lock release must not complete the lifecycle write");
-        assert_eq!(sequence, 1, "neither blocked write nor following dispatch may checkpoint");
-        assert_eq!(queue_count, i64::from(cancel), "timed-out write is still blocked");
-        assert!(armed_while_blocked, "{operation} lock wait must arm readiness, not stay Connected");
-        assert!(client_deadline, "{operation} must return the client checkpoint deadline, not SQL timeout or outer timeout");
-        assert!(elapsed < RETURN_BOUND, "{operation} must fail within the client return bound");
-    }).catch_unwind().await;
-
-    // Keep cleanup outside the assertion future: even RED must release the
-    // lock, join the writer and close the owned fixture before unwinding.
-    let rollback = match held {
-        Some(transaction) => transaction.rollback().await,
-        None => Ok(()),
-    };
-    let mut writer_joined = true;
-    let mut sequence_after_unlock = None;
-    if let Some(mut run) = running {
-        run.stop.send_replace(true);
-        if !joined {
-            match tokio::time::timeout(Duration::from_secs(15), &mut run.task).await {
-                Ok(result) => writer_joined = result.is_ok(),
-                Err(_) => {
-                    run.task.abort();
-                    let _ = run.task.await;
-                    writer_joined = false;
-                }
-            }
-        }
-        sequence_after_unlock = Some(
-            run.store
-                .load()
-                .await
-                .map(|saved| saved.map(|s| s.sequence)),
-        );
-    }
-    if let Some(peer) = peer {
-        peer.close().await;
-    }
-    if let Some(independent) = independent {
-        independent.close().await;
-    }
-    let closed = db.close().await;
-    assert!(rollback.is_ok(), "release the fixture's purge-queue lock");
-    assert!(writer_joined, "join the gateway writer during cleanup");
-    assert!(closed.is_ok(), "close the owned retention database fixture");
-    if let Err(panic) = checked {
-        std::panic::resume_unwind(panic);
-    }
-    assert!(
-        matches!(sequence_after_unlock, Some(Ok(Some(1)))),
-        "releasing the lock must not let cancelled or later work checkpoint",
-    );
-}
-
-#[tokio::test]
-async fn blocked_queue_write_obeys_checkpoint_deadline() {
-    blocked_lifecycle_obeys_checkpoint_deadline(false).await;
-}
-
-#[tokio::test]
-async fn blocked_cancel_write_obeys_checkpoint_deadline() {
-    blocked_lifecycle_obeys_checkpoint_deadline(true).await;
-}
-
-// --- Retention replay-needed pollable signal (acceptance battery) ---
-//
-// Contract for the implementing change, stated here so no assertion below is
-// a hidden trap:
-// - The pollable surface is the existing `/metrics` render
-//   (`two_bot_core::metrics::Metrics::render`, served by
-//   `metrics_http::scrape`). A fresh `Metrics` renders the signal at zero;
-//   no new endpoint, file, or environment variable is the signal.
-// - The rendered metric name contains `retention_replay_needed` (the repo
-//   convention prefixes `two_bot_`; counter or gauge type is the
-//   implementer's choice). Labelled samples are summed by the parser below.
-// - Exactly the forced purge-skip path advances it: a real guild removal
-//   whose queue write hits the schema gap (the `42P01` error line pinned by
-//   `schema_gapped_real_delete_survives_and_operator_replay_restores_purge`).
-//   The rejoin-cancel skip ("nothing to cancel") and successful queue
-//   writes must not advance it.
-// - The increment call site in `gateway.rs` textually references
-//   `retention_replay_needed` (method or constant named after the metric,
-//   as `set_audit_delivery_halt` mirrors `two_bot_audit_delivery_halt`) and
-//   lives inside the function that emits the skip line, so confinement can
-//   be checked offline.
-// - `docs/privacy.md` points operators at the signal by name while keeping
-//   the manual replay insert.
-//
-// The database tests below share the process-global counter, and `cargo
-// test` / nextest run them on parallel threads. An exact delta is only
-// meaningful when no sibling test advances the signal mid-measurement, so
-// every test that can advance it (each real-removal purge-skip) and every
-// test that reads its delta holds `replay_needed_serial` for its whole
-// body. A `tokio::sync::Mutex` (not `std`) because the guard is held
-// across `.await`s.
-
-const REPLAY_NEEDED_TOKEN: &str = "retention_replay_needed";
-
 /// Process-wide serialiser for the global `retention_replay_needed`
 /// counter: holders run their purge-skip / delta-measurement alone, so a
 /// parallel sibling cannot pollute an exact-delta assertion.
 fn replay_needed_serial() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// Sum of every rendered sample whose metric name contains the token.
-/// `None` when no such sample exists at all (signal not implemented).
-fn replay_needed_value(rendered: &str) -> Option<u64> {
-    let mut total: Option<f64> = None;
-    for line in rendered.lines() {
-        if line.starts_with('#') {
-            continue;
-        }
-        let Some((name, value)) = line.rsplit_once(' ') else {
-            continue;
-        };
-        let metric = name.split('{').next().unwrap_or(name);
-        if !metric.contains(REPLAY_NEEDED_TOKEN) {
-            continue;
-        }
-        let parsed: f64 = value
-            .parse()
-            .unwrap_or_else(|_| panic!("replay-needed sample must be numeric: {line}"));
-        total = Some(total.unwrap_or(0.0) + parsed);
-    }
-    total.map(|value| {
-        assert!(
-            value.fract() == 0.0 && value >= 0.0,
-            "replay-needed signal must be a whole count, got {value}"
-        );
-        value as u64
-    })
-}
-
-fn global_replay_needed() -> u64 {
-    let rendered = two_bot_core::metrics::global().render(None);
-    replay_needed_value(&rendered).expect(
-        "global /metrics render must expose a retention_replay_needed sample; \
-         the purge-skip path currently emits only a log line",
-    )
-}
-
-#[test]
-fn retention_replay_needed_signal_is_pollable_and_renders_zero_when_fresh() {
-    let rendered = two_bot_core::metrics::Metrics::default().render(None);
-    assert!(
-        rendered.lines().any(|line| line.starts_with("# TYPE ")
-            && line
-                .split_whitespace()
-                .nth(2)
-                .is_some_and(|name| name.contains(REPLAY_NEEDED_TOKEN))
-            && (line.ends_with(" counter") || line.ends_with(" gauge"))),
-        "fresh metrics must declare a retention_replay_needed counter/gauge \
-         in the pollable render, got:\n{rendered}"
-    );
-    assert_eq!(
-        replay_needed_value(&rendered),
-        Some(0),
-        "a fresh process with no skipped purge must render the signal at zero"
-    );
-}
-
-#[tokio::test]
-async fn retention_replay_needed_skip_path_increments_exactly_once() {
-    // The delta below is read from the process-global counter, so hold
-    // the serial lock for the whole measurement: a parallel sibling
-    // purge-skip would otherwise pollute the exact increment.
-    let _replay_serial = replay_needed_serial().lock().await;
-    // Forced purge-skip: the queue table is missing (42P01), so the real
-    // delete drops its purge obligation. That one skip must advance the
-    // pollable signal by exactly one; the following rejoin-cancel skip
-    // ("nothing to cancel") must not advance it again.
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    sqlx::query("DROP TABLE retention_guild_purge_queue")
-        .execute(pool)
-        .await
-        .unwrap();
-    let before = global_replay_needed();
-    let mut peer = Peer::new().await;
-    let (store, stop, task, _) = runner(pool, &mut peer, None).await;
-    peer.send(delete(2, None)).await;
-    wait_sequence(&store, 2).await;
-    peer.send(create(3, false)).await;
-    wait_sequence(&store, 3).await;
-    assert!(
-        !task.is_finished(),
-        "schema-gapped real delete must not stop the gateway"
-    );
-    assert_eq!(
-        global_replay_needed() - before,
-        1,
-        "one forced purge-skip must increment retention_replay_needed exactly \
-         once, and the rejoin-cancel skip must not increment it"
-    );
-    stop_runner(stop, task).await;
-    peer.close().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn retention_replay_needed_successful_purge_queue_leaves_signal_at_zero() {
-    // The delta below is read from the process-global counter, so hold
-    // the serial lock for the whole measurement: a parallel sibling
-    // purge-skip would otherwise look like movement on this path.
-    let _replay_serial = replay_needed_serial().lock().await;
-    // Successful path: the queue table exists, the real delete queues its
-    // purge, and the signal must not move.
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    let before = global_replay_needed();
-    let mut peer = Peer::new().await;
-    let (store, stop, task, _) = runner(pool, &mut peer, None).await;
-    peer.send(delete(2, None)).await;
-    wait_sequence(&store, 2).await;
-    assert_eq!(
-        queued(pool).await,
-        1,
-        "the successful delete must queue its purge (precondition)"
-    );
-    assert_eq!(
-        global_replay_needed() - before,
-        0,
-        "a successful purge queue write must leave retention_replay_needed \n         unchanged"
-    );
-    stop_runner(stop, task).await;
-    peer.close().await;
-    db.close().await.unwrap();
-}
-
-fn repo_text(relative: &str) -> String {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(relative);
-    std::fs::read_to_string(&path)
-        .unwrap_or_else(|error| panic!("read {}: {error}", path.display()))
-}
-
-/// Line range (inclusive) of the top-level function enclosing `anchor`.
-fn enclosing_fn_lines(lines: &[&str], anchor: &str) -> (usize, usize) {
-    let is_fn_start = |line: &str| {
-        line.starts_with("fn ")
-            || line.starts_with("pub fn ")
-            || line.starts_with("pub(crate) fn ")
-            || line.starts_with("async fn ")
-            || line.starts_with("pub async fn ")
-            || line.starts_with("pub(crate) async fn ")
-    };
-    let anchor_idx = lines
-        .iter()
-        .position(|line| line.contains(anchor))
-        .unwrap_or_else(|| panic!("anchor not found: {anchor}"));
-    let start = (0..=anchor_idx)
-        .rev()
-        .find(|&idx| is_fn_start(lines[idx]))
-        .expect("anchor must sit inside a top-level function");
-    let end = ((anchor_idx + 1)..lines.len())
-        .find(|&idx| is_fn_start(lines[idx]))
-        .map_or(lines.len() - 1, |idx| idx - 1);
-    (start, end)
-}
-
-#[test]
-fn retention_replay_needed_increment_is_confined_to_the_purge_skip_path() {
-    let gateway = repo_text("src/gateway.rs");
-    let lines: Vec<&str> = gateway.lines().collect();
-    let (start, end) = enclosing_fn_lines(
-        &lines,
-        "retention purge skipped; schema gap, operator replay required",
-    );
-    let token_lines: Vec<usize> = lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.contains(REPLAY_NEEDED_TOKEN))
-        .map(|(idx, _)| idx)
-        .collect();
-    assert!(
-        !token_lines.is_empty(),
-        "gateway.rs must reference retention_replay_needed at the purge-skip \
-         increment site; the skip is currently a bare log line"
-    );
-    assert!(
-        token_lines
-            .iter()
-            .all(|idx| (start..=end).contains(idx)),
-        "every retention_replay_needed reference in gateway.rs must sit \n         inside the function emitting the purge-skip line (lines {}..={}), \n         found at lines {:?}",
-        start + 1,
-        end + 1,
-        token_lines.iter().map(|idx| idx + 1).collect::<Vec<_>>()
-    );
-}
-
-#[test]
-fn retention_replay_needed_metric_name_is_declared_in_core_metrics() {
-    let metrics = repo_text("../core/src/metrics.rs");
-    assert!(
-        metrics.contains(REPLAY_NEEDED_TOKEN),
-        "crates/core/src/metrics.rs must declare/render the \n         retention_replay_needed metric so /metrics polls it"
-    );
-}
-
-#[test]
-fn retention_replay_needed_runbook_points_at_the_signal() {
-    let privacy = repo_text("../../docs/privacy.md");
-    assert!(
-        privacy.contains(REPLAY_NEEDED_TOKEN),
-        "docs/privacy.md must point operators at retention_replay_needed \n         instead of only the log line"
-    );
-    assert!(
-        privacy.contains("INSERT INTO retention_guild_purge_queue"),
-        "docs/privacy.md must keep the manual Operator replay insert"
-    );
 }

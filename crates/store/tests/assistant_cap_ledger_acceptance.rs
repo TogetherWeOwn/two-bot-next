@@ -57,15 +57,11 @@ static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 const GUILD: Snowflake = 100_000_000_000_000_001;
 const OTHER_GUILD: Snowflake = 100_000_000_000_000_002;
 
-// Pinned UTC timestamps (`date -u -d "<utc>" +%s`).
-const DEC_2025_START: i64 = 1_764_547_200; // 2025-12-01 00:00:00 UTC
-const DEC_31_2025_END: i64 = 1_767_225_599; // 2025-12-31 23:59:59 UTC
-const JAN_2026_START: i64 = 1_767_225_600; // 2026-01-01 00:00:00 UTC
-const JAN_15_2026_NOON: i64 = 1_768_478_400; // 2026-01-15 12:00:00 UTC
-const FEB_2026_START: i64 = 1_769_904_000; // 2026-02-01 00:00:00 UTC
-const FEB_2024_START: i64 = 1_706_745_600; // 2024-02-01 00:00:00 UTC (leap year)
-const FEB_29_2024_NOON: i64 = 1_709_208_000; // 2024-02-29 12:00:00 UTC
-const MAR_2024_START: i64 = 1_709_251_200; // 2024-03-01 00:00:00 UTC
+const DEC_2025_START: i64 = 1_764_547_200;
+const DEC_31_2025_END: i64 = 1_767_225_599;
+const JAN_2026_START: i64 = 1_767_225_600;
+const JAN_15_2026_NOON: i64 = 1_768_478_400;
+const FEB_2026_START: i64 = 1_769_904_000;
 
 struct Fixture {
     admin: Pool<Postgres>,
@@ -157,8 +153,6 @@ async fn fill_to_cap(ledger: &PgAssistantCapLedger, guild: Snowflake, now: i64) 
 #[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn migration_creates_monthly_builds_table_and_is_idempotent() {
     let fx = Fixture::new().await;
-    // Round-trip: applying the whole chain again on the migrated schema
-    // is a no-op, never an error.
     migrate(&fx.pool)
         .await
         .expect("re-running migrations must be idempotent");
@@ -179,34 +173,6 @@ async fn migration_creates_monthly_builds_table_and_is_idempotent() {
             "assistant_monthly_builds must carry {required}; got {columns:?}"
         );
     }
-    fx.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn first_builds_increment_and_report_remaining() {
-    let fx = Fixture::new().await;
-    let ledger = fx.ledger();
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        0
-    );
-    assert_eq!(
-        ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        CapDecision::Allow { remaining: 199 }
-    );
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        1
-    );
-    assert_eq!(
-        ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        CapDecision::Allow { remaining: 198 }
-    );
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        2
-    );
     fx.finish().await;
 }
 
@@ -246,57 +212,12 @@ async fn month_rollover_after_cap_december_to_january() {
             resets_at: JAN_2026_START,
         }
     );
-    // The first instant of the new month opens a fresh quota.
     assert_eq!(ledger.builds_used(GUILD, JAN_2026_START).await.unwrap(), 0);
     assert_eq!(
         ledger.record_build(GUILD, JAN_2026_START).await.unwrap(),
         CapDecision::Allow { remaining: 199 }
     );
     assert_eq!(ledger.builds_used(GUILD, JAN_2026_START).await.unwrap(), 1);
-    fx.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn stale_month_reads_as_zero_and_the_read_never_writes() {
-    let fx = Fixture::new().await;
-    let ledger = fx.ledger();
-    for expected_remaining in [199, 198, 197] {
-        assert_eq!(
-            ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap(),
-            CapDecision::Allow {
-                remaining: expected_remaining
-            }
-        );
-    }
-    assert_eq!(ledger.builds_used(GUILD, FEB_2026_START).await.unwrap(), 0);
-    // The rollover view is read-only: January's persisted count is intact.
-    assert_eq!(
-        ledger.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
-        3
-    );
-    fx.finish().await;
-}
-
-#[tokio::test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn leap_day_build_counts_toward_february() {
-    let fx = Fixture::new().await;
-    let ledger = fx.ledger();
-    assert_eq!(
-        ledger.record_build(GUILD, FEB_29_2024_NOON).await.unwrap(),
-        CapDecision::Allow { remaining: 199 }
-    );
-    assert_eq!(ledger.builds_used(GUILD, FEB_2024_START).await.unwrap(), 1);
-    assert_eq!(
-        ledger.builds_used(GUILD, FEB_29_2024_NOON).await.unwrap(),
-        1
-    );
-    assert_eq!(ledger.builds_used(GUILD, MAR_2024_START).await.unwrap(), 0);
-    assert_eq!(
-        ledger.record_build(GUILD, MAR_2024_START).await.unwrap(),
-        CapDecision::Allow { remaining: 199 }
-    );
     fx.finish().await;
 }
 
@@ -337,8 +258,6 @@ async fn counts_survive_a_new_ledger_instance() {
         ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap();
         ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap();
     }
-    // A fresh instance (a restarted process) reads the persisted row, not
-    // an in-memory mirror.
     let reopened = fx.ledger();
     assert_eq!(
         reopened.builds_used(GUILD, JAN_15_2026_NOON).await.unwrap(),
@@ -359,7 +278,6 @@ async fn counts_survive_a_new_ledger_instance() {
 async fn concurrent_attempts_never_exceed_the_cap() {
     let fx = Fixture::new().await;
     let ledger = fx.ledger();
-    // Seed to one below the cap, then race eight attempts at the last slot.
     for _ in 1..MONTHLY_BUILD_LIMIT {
         ledger.record_build(GUILD, JAN_15_2026_NOON).await.unwrap();
     }

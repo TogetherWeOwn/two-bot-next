@@ -1,6 +1,3 @@
-// Match the existing staging plan's sorted, compact target JSON. The staging
-// runtime proof supports the approved direct PlanetScale target. Fail closed on other URL
-// shapes, including connection options that can override the effective target.
 const REQUEST_FINGERPRINT = /^\?runtime_db_fingerprint=([0-9a-f]{64})$/;
 
 async function stagingDatabaseFingerprint(raw: string | undefined): Promise<string | null> {
@@ -39,7 +36,5 @@ export async function stagingDatabaseEvidence(search: string, raw: string | unde
   const expected = REQUEST_FINGERPRINT.exec(search)?.[1];
   if (!expected) return {};
   const actual = await stagingDatabaseFingerprint(raw);
-  // Only publish the approved digest on an exact match. A refusal never
-  // exposes the other target's digest or any part of the credential.
   return { runtimeDatabaseFingerprint: actual === expected ? expected : null };
 }

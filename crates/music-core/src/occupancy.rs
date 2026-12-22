@@ -58,15 +58,11 @@ pub enum Action {
 /// a `next_wake` timer, passes its current reading.
 pub struct Occupancy {
     epoch: u64,
-    // Reconcile slots fall every `RECONCILE` after this.
     started: u64,
     verified_at: u64,
     next_check: u64,
-    // The latest request, when it was sent, and whether an empty signal followed it. Every
-    // other answer is stale.
     pending: Option<(Request, u64, bool)>,
     requests: u64,
-    // The final check's time while paused for the grace.
     grace: Option<u64>,
     parked: bool,
     mode: EmptyMode,
@@ -116,7 +112,6 @@ impl Occupancy {
         }
         let (_, sent, signalled) = self.pending.filter(|(pending, ..)| *pending == request)?;
         self.pending = None;
-        // An `Occupied` sample that a later empty signal contradicts proves nothing.
         if presence == Presence::Empty || (presence == Presence::Occupied && !signalled) {
             self.verified_at = self.verified_at.max(sent);
         }
@@ -161,7 +156,6 @@ impl Occupancy {
         }
         let final_due = self.final_due(now);
         if now >= self.next_check {
-            // A late timer keeps the fixed slots: advance to the first one after `now`.
             let slots = now.saturating_sub(self.started) / RECONCILE;
             self.next_check = self
                 .started
@@ -170,13 +164,10 @@ impl Occupancy {
             return None;
         }
         match self.pending {
-            // A request in flight serves a reconcile until it has had a full interval.
-            // Replace it as soon as it has had that interval, not a slot later.
             Some((_, sent, _)) if !final_due && now < sent.saturating_add(RECONCILE) => {
                 self.next_check = self.next_check.min(sent.saturating_add(RECONCILE));
                 None
             }
-            // An unanswered request counts as unverifiable before the next one replaces it.
             Some((request, ..)) => self
                 .answer(now, request, Presence::Unverifiable)
                 .or_else(|| self.check(now)),
@@ -197,7 +188,6 @@ impl Occupancy {
         (!self.ended).then_some(wake.min(self.next_check))
     }
 
-    // `Some(None)` once ended, so a caller returns without acting.
     fn overdue(&mut self, now: u64) -> Option<Option<Action>> {
         if self.ended {
             return Some(None);
@@ -205,7 +195,6 @@ impl Occupancy {
         (now >= self.limit()).then(|| self.end(End::Unverified))
     }
 
-    // The two-minute limit, or a fixed reply deadline one grace after the final check is due.
     fn limit(&self) -> u64 {
         let limit = self.verified_at.saturating_add(UNVERIFIED_LIMIT);
         self.grace

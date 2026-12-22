@@ -22,7 +22,6 @@
 //!   Env: TWO_DATABASE_URL. Exit 0 on a report (including clean), 1 on
 //!   database failure, 2 on usage errors.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::cli::{open_db, require_guild_read, Args};
@@ -65,10 +64,6 @@ async fn stuck_report(
     guild: &str,
     threshold: i64,
 ) -> Vec<StuckRow> {
-    // One statement: stuck rows carry their join time as pending-since;
-    // rows with no join timestamp ride along as unknown. Bots and members
-    // who left are out of scope (legacy scanned the live roster, where
-    // neither appears as a pending target).
     let rows: Vec<(String, Option<String>)> = sqlx::query_as(
         "SELECT member_id,
                 to_char(joined_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
@@ -103,8 +98,6 @@ async fn main() {
     if args.has("help") {
         usage();
     }
-    // Read-only inventory of member metadata: like the rewards probe's
-    // stock-take, no live-guild refusal.
     let guild = require_guild_read(&args, "guild");
     let threshold = threshold_days(&args);
     let db = open_db(&args, true).await;

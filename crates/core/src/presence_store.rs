@@ -203,8 +203,6 @@ mod tests {
             return;
         };
         let pool = db.pool().clone();
-        // A skipped decision writes nothing — the series reads as the times
-        // we successfully looked.
         assert!(!record_reading(
             &pool,
             "guild-a",
@@ -226,20 +224,17 @@ mod tests {
                 .unwrap(),
             HourlyWrite::CheckFloor { last_scan_at: None }
         );
-        // First cycle: no floor observed yet, so the rescan lands on the row.
         let first = decide_probe_cycle(Some(42), None, Some(BotFloorScan::Complete(23)), 1_000);
         assert!(
             record_reading(&pool, "guild-a", first, "2026-09-07T06:15:00.000Z")
                 .await
                 .expect("record first")
         );
-        // Retried cycle: the (guild, observed_at) key dedupes.
         assert!(
             !record_reading(&pool, "guild-a", first, "2026-09-07T06:15:00.000Z")
                 .await
                 .expect("retry dedupes")
         );
-        // Hourly tick without a rescan: floor stays NULL, not zero.
         let second_at = first_at + 3_600_000;
         assert_eq!(
             record_hourly_if_floor_current(&pool, "guild-a", 30, second_at)
@@ -263,7 +258,6 @@ mod tests {
                 .expect("floor lookup"),
             Some("2026-09-07T06:15:00.000Z".to_owned())
         );
-        // Guild isolation: another guild reads an empty series.
         assert_eq!(
             record_hourly_if_floor_current(&pool, "guild-b", 30, second_at)
                 .await
@@ -309,7 +303,6 @@ mod tests {
         assert!(bot_floor_due(last_ms, now + age, BOT_FLOOR_MAX_AGE_MS));
         assert_eq!(last_bot_floor_at(&pool, "guild-b").await.unwrap(), None);
 
-        // Later hourly readings/failures must not reset the scan timestamp.
         assert_eq!(
             record_hourly_if_floor_current(&pool, "guild-a", 43, now + age - 1)
                 .await
@@ -381,7 +374,6 @@ mod tests {
             return;
         };
         let pool = db.pool().clone();
-        // Every 12th hour for two years from 2024-08-26: 1460 rows.
         let start = super::super::funnel::parse_iso_millis("2024-08-26T00:00:00.000Z")
             .expect("start parses");
         for slot in 0..1460_i64 {
@@ -412,7 +404,6 @@ mod tests {
             .expect("windowed read");
         let whole = read_series(&pool, "guild-a").await.expect("whole read");
         assert_eq!(whole.len(), 1460);
-        // 14 days x 2 readings a day, lower bound inclusive.
         assert_eq!(windowed.len(), 28);
         assert!(windowed
             .iter()
@@ -420,9 +411,6 @@ mod tests {
         assert!(windowed
             .windows(2)
             .all(|w| w[0].observed_at_ms < w[1].observed_at_ms));
-        // The other guild's row sits inside the window: it is neither in
-        // guild-a's 28 rows nor hidden from its own read, and an absent bound
-        // is the old whole-series read.
         for bound in [None, Some(since.as_str())] {
             assert_eq!(
                 read_series_since(&pool, "guild-b", bound)
@@ -442,8 +430,6 @@ mod tests {
             return;
         };
         let pool = db.pool().clone();
-        // Ten daily readings, every third day at the threshold: 4 qualifying
-        // days in the window, so the trigger arms (web_v1 not live).
         for day in 0..10 {
             let presence = if day % 3 == 0 {
                 REOPEN_PEAK_THRESHOLD

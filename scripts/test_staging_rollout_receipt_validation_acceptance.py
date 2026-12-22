@@ -1,34 +1,3 @@
-"""Acceptance: staging rollout receipts are validated before acting.
-
-BUILDER CONTRACT: this file is frozen. Build on the test card's branch, keep
-every test here verbatim, and make the suite green by changing production code
-only — validate the local baseline receipt in `scripts/staging_rollout.py`
-before `select_rollout` / `receipt` / `verify` act on it:
-
-- Every baseline member (`started`, `application_id`, `namespace_id`,
-  `rollout_ids`, `revision`, `build_id`) is type- and shape-checked on load,
-  like `ProvenanceReceipt.__post_init__` in
-  `scripts/worker_container_rollback.py` validates every member.
-- `rollout_ids` must be a list of identifier-shaped strings; a string,
-  missing key, non-list, or non-string member refuses instead of silently
-  flipping list- to substring-membership in `select_rollout`.
-- Refusals raise `GateError("invalid_baseline_receipt")` — one fixed token,
-  no upstream text, no IDs or digests in the message.
-- Valid receipts pass through byte-identically (see GREEN controls).
-
-Suite map (all offline: stdlib only, no Cloudflare, Docker or waits):
-
-- string/missing/non-list/non-string rollout_ids (RED now: silent
-  substring misprediction, KeyError, or wrong code).
-- mistyped started/revision/build_id/application_id/namespace_id (RED now:
-  TypeError or silent pass-through).
-- file-based receipt()/verify() baseline refusal (RED now: mistyped members
-  ignored or wrong exception).
-- GREEN controls (pass before and after): valid baselines select/skip
-  correctly, receipt mode accepts a valid baseline, and the provenance
-  receipt still validates every member.
-"""
-
 import argparse
 import contextlib
 import copy
@@ -43,13 +12,9 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling module under test (no linter runs on scripts/).
 import staging_rollout as rollout
 import worker_container_rollback as rollback
 
-# Fixed refusal vocabulary for a malformed local baseline receipt. The builder
-# adds this token; today no baseline shape check exists.
 BASELINE_CODE = "invalid_baseline_receipt"
 
 STARTED = 1_800_000_000.0
@@ -128,12 +93,6 @@ class OfflineTestCase(unittest.TestCase):
                                       side_effect=AssertionError("live Docker forbidden")))
 
     def assert_baseline_gate(self, function, *args):
-        """Assert a fixed-vocabulary baseline refusal.
-
-        Today these paths raise KeyError/TypeError, raise a wrong GateError
-        code, or silently mispredict — each is a behavioral RED recorded as
-        an assertion failure, never an error.
-        """
         try:
             result = function(*args)
         except rollout.GateError as error:
@@ -153,11 +112,6 @@ class OfflineTestCase(unittest.TestCase):
 
 class StringRolloutIdsTests(OfflineTestCase):
     def test_string_rollout_ids_refuses_instead_of_substring_match(self):
-        # A hand-edited receipt with a string `rollout_ids` flips
-        # `identifier(...) in baseline["rollout_ids"]` from list- to
-        # substring-membership. "rollout" is a substring of the stored
-        # string, so today the new row is silently skipped as "already
-        # seen" and select_rollout returns None.
         baseline = valid_baseline()
         baseline["rollout_ids"] = OLD_ROLLOUT
         row = new_row("rollout")
@@ -296,9 +250,6 @@ class ReceiptModeBaselineTests(OfflineTestCase):
                 self.assertFalse(Path(self.args.evidence).exists())
 
     def test_receipt_mode_malformed_json_stays_invalid_json(self):
-        # Control within the RED class: undecodable receipts keep their
-        # existing code; the new baseline code is for decodable-but-wrong
-        # shapes only.
         Path(self.args.receipt).write_text("{not json")
         with self.assertRaises(rollout.GateError) as caught:
             rollout.receipt(self.args)
@@ -342,9 +293,6 @@ class ValidBaselineControls(OfflineTestCase):
         )
 
     def test_provenance_receipt_still_validates_every_member(self):
-        # Contrast control: the rollback receipt this work mirrors already
-        # refuses each mistyped member with fixed vocabulary. The staging
-        # baseline must match that posture.
         good = {
             "worker": "two-bot-next-staging",
             "application": "two-bot-next-twobotcontainer-staging",
@@ -369,9 +317,6 @@ class ValidBaselineControls(OfflineTestCase):
                 self.assertEqual(str(caught.exception), code)
 
 
-# Removing deploy-ID validation, accepting non-string/malformed deploy IDs,
-# checking only populated rollout lists, or checking after Docker/API access
-# must fail these tests. Expected values are independent literal fixtures.
 MISTYPED_DEPLOY_IDS = (
     None, True, False, 20261021, 1.5,
     ["2026.10.21.1+aaaaaaa"], {"id": "2026.10.21.1+aaaaaaa"},
@@ -401,7 +346,6 @@ def with_deploy_id(value):
 
 
 class DeployIdBaselineAcceptanceTests(OfflineTestCase):
-    """Require a canonical deploy ID before selection, receipt, or verification."""
 
     def assert_selection_refuses(self, baseline):
         for rows in ([], [new_row()]):

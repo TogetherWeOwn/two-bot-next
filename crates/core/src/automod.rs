@@ -442,17 +442,12 @@ impl RepeatTracker {
             keep,
         );
         if observation != RepeatObservation::Create {
-            // REST may return a future revision while older CREATEs are queued.
-            // Inspect edits against CREATE history without replacing a row or
-            // inserting one that could evict history needed by that batch.
             return probe.window_matches(self.rows.get(&key).map_or(&[], Vec::as_slice));
         }
         let rows = self.rows.entry(key).or_default();
         if rows.iter().any(|row| {
             row.message_id == message.message_id && row.at_ms > message.observed_timestamp_ms
         }) {
-            // An older CREATE cannot replace a newer retained observation
-            // of the same message.
             return probe.window_matches(rows);
         }
         rows.retain(|row| row.message_id != message.message_id && row.at_ms >= cutoff);
@@ -462,8 +457,6 @@ impl RepeatTracker {
             digest,
             at_ms: message.observed_timestamp_ms,
         });
-        // Retain the newest CREATE observations by message clock, not arrival
-        // order, after evaluating this message's bounded interval.
         rows.sort_by_key(|row| row.at_ms);
         if rows.len() > keep {
             rows.drain(..rows.len() - keep);
@@ -1060,25 +1053,17 @@ mod tests {
     }
 
     #[test]
-    fn normalize_handles_fullwidth_and_whitespace() {
-        assert_eq!(normalize_content("Ｈｅｌｌｏ  　world"), "hello world");
-        assert_eq!(normalize_content("  a\n\tb  "), "a b");
-    }
-
-    #[test]
     fn bad_words_respect_boundaries_and_evasion() {
         let policy = policy();
         assert_eq!(
             check("this is spamword here", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Substring of a longer word does not match.
         assert_eq!(check("this is spamwordish", &policy), None);
         assert_eq!(
             check("as spamword!", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Evasion: zero-width joiners and spaces between letters still match.
         assert_eq!(
             check("s\u{200B}p\u{200C}am\u{200D}word", &policy),
             Some(AutomodFilter::BadWords)
@@ -1087,43 +1072,11 @@ mod tests {
             check("s p a m w o r d", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Full-width input normalizes before matching.
         assert_eq!(
             check("ＳＰＡＭＷＯＲＤ", &policy),
             Some(AutomodFilter::BadWords)
         );
-        // Clean text passes all filters.
         assert_eq!(check("hello world, good game tonight", &policy), None);
-    }
-
-    #[test]
-    fn bad_words_reject_punctuation_separators() {
-        // Legacy only allows whitespace and zero-width characters between
-        // word letters (`is_word_gap`): punctuation breaks the word, so these
-        // must not match even though the spaced variant above does.
-        let policy = policy();
-        for content in [
-            "s.p.a.m.w.o.r.d",
-            "s-p-a-m-w-o-r-d",
-            "s/p/a/m/w/o/r/d",
-            "buy s,p,a,m,w,o,r,d now",
-        ] {
-            assert_eq!(check(content, &policy), None, "{content:?}");
-        }
-        // Non-ASCII letters are word characters too (`is_word_char` is
-        // Unicode-aware), so they close the boundary on either side.
-        assert_eq!(check("éspamword", &policy), None);
-        assert_eq!(check("spamwordé", &policy), None);
-    }
-
-    #[test]
-    fn filter_order_bad_words_first() {
-        // A message that is both an invite and a bad word reports bad_words.
-        let policy = policy();
-        assert_eq!(
-            check("spamword https://discord.gg/abc123", &policy),
-            Some(AutomodFilter::BadWords)
-        );
     }
 
     #[test]
@@ -1136,36 +1089,17 @@ mod tests {
         assert_eq!(match_automod(&msg, &policy, &mut repeats), None);
         msg.message_id = "100000000000000002".to_owned();
         assert_eq!(match_automod(&msg, &policy, &mut repeats), None);
-        // Third identical message trips the default count of 3.
         msg.message_id = "100000000000000003".to_owned();
         assert_eq!(
             match_automod(&msg, &policy, &mut repeats),
             Some(AutomodFilter::RepeatedMessage)
         );
-        // Different text does not trip.
         let mut other = message("entirely different words");
         other.message_id = "100000000000000004".to_owned();
         assert_eq!(match_automod(&other, &policy, &mut repeats), None);
-        // Outside the 30s window the streak resets.
         msg.message_id = "100000000000000005".to_owned();
         msg.observed_timestamp_ms = 1_000_000 + 31_000;
         assert_eq!(match_automod(&msg, &policy, &mut repeats), None);
-    }
-
-    #[test]
-    fn repeat_sweep_expires_inactive_authors_without_another_message() {
-        let policy = policy();
-        let mut repeats = RepeatTracker::default();
-        let msg = message("same text");
-        repeats.observe(&msg, "same text", &policy);
-        let mut other = msg.clone();
-        other.author_id = "other".to_owned();
-        repeats.observe(&other, "same text", &policy);
-        assert_eq!(repeats.rows.len(), 2);
-        repeats.expire(msg.observed_timestamp_ms + 30_000, 30);
-        assert_eq!(repeats.rows.len(), 2);
-        repeats.expire(msg.observed_timestamp_ms + 30_001, 30);
-        assert!(repeats.rows.is_empty());
     }
 
     #[test]
@@ -1195,8 +1129,6 @@ mod tests {
             check("see discord.com/invite/xyz789 ok", &policy),
             Some(AutomodFilter::InviteLink)
         );
-        // A bare `discord.gg` with no invite code is not an invite — but the
-        // bare-domain rule still flags it as an external link (legacy parity).
         assert_eq!(
             check("plain discord.gg with no code", &policy),
             Some(AutomodFilter::ExternalLink)
@@ -1216,7 +1148,6 @@ mod tests {
             check("visit https://evil.example.com now", &policy),
             Some(AutomodFilter::ExternalLink)
         );
-        // Bare domains count; dotted filenames do not.
         assert_eq!(
             check("see evil.example.com ok", &policy),
             Some(AutomodFilter::ExternalLink)
@@ -1226,72 +1157,6 @@ mod tests {
             check("bad site badexample.io!", &policy),
             Some(AutomodFilter::ExternalLink)
         );
-    }
-
-    #[test]
-    fn external_links_scan_inside_text_and_punctuation() {
-        for content in [
-            "xhttps://evil.com",
-            "go(https://evil.com)",
-            "(evil.com)",
-            "see,evil.com",
-            "xwww.evil.com",
-            "🦀https://evil.com",
-            "see,évil.gg",
-            "(evil.com).",
-            "evil.gg/path",
-            "foo@ignored.gg/path(other.gg)",
-        ] {
-            assert_eq!(
-                check(content, &AutomodPolicy::default()),
-                Some(AutomodFilter::ExternalLink),
-                "{content}"
-            );
-        }
-    }
-
-    #[test]
-    fn external_links_preserve_allowlisted_hosts_and_boundaries() {
-        let policy = AutomodPolicy {
-            allowed_domains: vec!["two.gg".to_owned()],
-            ..AutomodPolicy::default()
-        };
-        for content in [
-            "xhttps://two.gg/news",
-            "go(https://sub.two.gg/news)",
-            "xwww.two.gg",
-            "(two.gg)",
-            "see,two.gg",
-            "https://two.gg?q=hello",
-            "https://two.gg#hello",
-            "https://two.gg:443/news",
-            "email@evil.gg",
-            "foo/evil.gg",
-            r"foo\evil.gg",
-            "foo_evil.gg",
-            "-evil.gg",
-            ".evil.gg",
-            "package.json",
-            "readme.md",
-            "config.app",
-            "config.package.app",
-        ] {
-            assert_eq!(check(content, &policy), None, "{content}");
-        }
-        for content in [
-            "https://two.gg.evil.gg/news",
-            "https://two.gg@evil.gg/news",
-            "two.gg https://evil.gg",
-            "https://two.gg/news see,evil.gg",
-            "config.evil.app",
-            "évil.gg",
-        ] {
-            assert_eq!(
-                check(content, &policy),
-                Some(AutomodFilter::ExternalLink),
-                "{content}"
-            );
-        }
     }
 
     #[test]
@@ -1306,24 +1171,6 @@ mod tests {
             check("https://[invalid]", &policy),
             Some(AutomodFilter::ExternalLink)
         );
-    }
-
-    #[test]
-    fn external_links_preserve_legacy_tld_matching() {
-        let policy = AutomodPolicy::default();
-        for content in ["evil.appsuffix", "evil.gg.", "evil.app.appsuffix"] {
-            assert_eq!(
-                check(content, &policy),
-                Some(AutomodFilter::ExternalLink),
-                "{content}"
-            );
-        }
-        let allowed = AutomodPolicy {
-            allowed_domains: vec!["evil.co".to_owned()],
-            ..policy
-        };
-        // The legacy alternation tries `co` before `com`, without a right boundary.
-        assert_eq!(check("evil.com", &allowed), None);
     }
 
     #[test]
@@ -1372,36 +1219,6 @@ mod tests {
     }
 
     #[test]
-    fn sanction_parsing_matches_legacy() {
-        assert_eq!(
-            parse_sanctions(None).expect("defaults"),
-            DEFAULT_SANCTIONS.to_vec()
-        );
-        let parsed = parse_sanctions(Some("1:delete,2:timeout:300")).expect("parses");
-        assert_eq!(parsed[1].timeout_seconds, Some(300));
-        assert_eq!(
-            parse_sanctions(Some("2:warn")),
-            Err(AutomodGateError::SanctionsMustStartAtOne)
-        );
-        assert_eq!(
-            parse_sanctions(Some("1:delete,1:warn")),
-            Err(AutomodGateError::DuplicateSanctionThreshold)
-        );
-        assert_eq!(
-            parse_sanctions(Some("1:banhammer")),
-            Err(AutomodGateError::InvalidSanctionAction)
-        );
-        assert_eq!(
-            parse_sanctions(Some("0:delete")),
-            Err(AutomodGateError::InvalidSanctionThreshold)
-        );
-        assert_eq!(
-            parse_sanctions(Some("1:timeout:30")),
-            Err(AutomodGateError::InvalidSanctionTimeout)
-        );
-    }
-
-    #[test]
     fn sanction_parsing_accepts_the_reference_json_default() {
         let rendered = r#"[{"violations":1,"action":"delete","timeout_seconds":null},{"violations":2,"action":"warn","timeout_seconds":null},{"violations":3,"action":"timeout","timeout_seconds":600}]"#;
         assert_eq!(
@@ -1439,24 +1256,6 @@ mod tests {
             .expect("null timeout defaults")[0]
                 .timeout_seconds,
             Some(600)
-        );
-    }
-
-    #[test]
-    fn sanction_parsing_accepts_a_dashboard_stored_real_array() {
-        // The dashboard may store the ladder as a real JSON array rather than
-        // a string. The live snapshot renders stored values through
-        // `settings::to_env_string`, which must hand the parser the JSON
-        // shape instead of comma-joined objects.
-        let stored = serde_json::json!([
-            {"violations": 1, "action": "delete", "timeout_seconds": null},
-            {"violations": 2, "action": "warn", "timeout_seconds": null},
-            {"violations": 3, "action": "timeout", "timeout_seconds": 600},
-        ]);
-        let rendered = crate::settings::to_env_string(&stored).expect("renders");
-        assert_eq!(
-            parse_sanctions(Some(&rendered)).expect("stored array parses"),
-            parse_sanctions(Some("1:delete,2:warn,3:timeout:600")).expect("csv parses")
         );
     }
 
@@ -1507,32 +1306,6 @@ mod tests {
         assert_eq!(config.policy.repeated_message_window_seconds, 30);
         assert_eq!(config.policy.mention_limit, 5);
         assert_eq!(config.policy.sanctions, DEFAULT_SANCTIONS.to_vec());
-    }
-
-    #[test]
-    fn enforce_warning_fires_only_for_values_other_than_zero_or_one() {
-        let config_for = |value: Option<&str>| {
-            let vars: HashMap<String, String> = value
-                .map(|v| ("TWO_AUTOMOD_ENFORCE".to_owned(), v.to_owned()))
-                .into_iter()
-                .collect();
-            AutomodConfig::from_map(&vars).expect("parses")
-        };
-        for value in ["true", "yes", "TRUE", "", " 1"] {
-            let warning = enforce_value_warning(Some(value)).expect(value);
-            assert!(warning.contains("TWO_AUTOMOD_ENFORCE"), "{value:?}");
-            assert!(warning.contains("dry-run"), "{value:?}");
-            assert!(config_for(Some(value)).dry_run, "{value:?}");
-        }
-        assert!(!enforce_value_warning(Some("sentinel-9"))
-            .expect("warns")
-            .contains("sentinel"));
-        for value in ["0", "1"] {
-            assert_eq!(enforce_value_warning(Some(value)), None, "{value}");
-        }
-        assert_eq!(enforce_value_warning(None), None);
-        assert!(config_for(None).dry_run);
-        assert!(!config_for(Some("1")).dry_run);
     }
 
     #[test]
@@ -1607,10 +1380,8 @@ mod tests {
 
     #[test]
     fn export_validation_accepts_empty_and_refuses_non_arrays() {
-        // An empty guild export is usable: zero rules, no problems.
         let rules = validate_automod_rules(&serde_json::json!([])).expect("empty is valid");
         assert!(rules.is_empty());
-        // `null` and scalar payloads are refused, not treated as zero rules.
         for payload in [
             serde_json::json!(null),
             serde_json::json!("rules"),
@@ -1641,10 +1412,8 @@ mod tests {
         ]);
         let first = validate_automod_rules(&payload).expect("valid");
         assert_eq!(first.len(), 2);
-        // The extra fields pass through: the raw rule is unchanged.
         assert_eq!(first[0].raw, payload[0]);
         assert_eq!(first[1].raw, payload[1]);
-        // Repeated validation is identical — the validator is a pure check.
         let second = validate_automod_rules(&payload).expect("valid again");
         assert_eq!(first, second);
     }

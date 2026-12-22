@@ -41,8 +41,6 @@ async fn database() -> Option<TestDatabase> {
 }
 
 async fn create_gap_probe(pool: &sqlx::PgPool) {
-    // `owner_id` trips the identity-column tripwire while the table stays
-    // outside the erasure plan, so `schema_gaps` is nonempty for this run.
     sqlx::query(
         "CREATE TABLE retention_gap_acceptance_probe (guild_id TEXT NOT NULL, owner_id TEXT NOT NULL)",
     )
@@ -83,8 +81,6 @@ async fn schema_gapped_deletion_defers_instead_of_aborting() {
         "dry run must not promise a completion while gapped, got {dry:?}"
     );
 
-    // Pre-fix this returns Err (the schema refusal aborts the run); post-fix
-    // it returns a deferral report.
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(
         live.deletions_completed, 0,
@@ -136,8 +132,6 @@ async fn schema_gap_does_not_roll_back_completed_time_window_work() {
         .unwrap();
     create_gap_probe(pool).await;
 
-    // Pre-fix this returns Err and rolls the audit delete back; post-fix it
-    // commits the time window and defers only the gapped request.
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(
         live.audit_cache_deleted, 1,
@@ -200,8 +194,6 @@ async fn gapped_run_completes_and_settles_after_gap_removal() {
     assert!(handle_guild_delete(pool, GONE_GUILD, None).await.unwrap());
     create_gap_probe(pool).await;
 
-    // Pre-fix this returns Err; post-fix the run completes with everything
-    // gapped deferred and queued.
     let live = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(
         live.deletions_deferred, 1,

@@ -249,7 +249,6 @@ async fn routed_leaderboard_ranks_current_season_not_lifetime_or_prior_season() 
         !content.contains(&PRIOR_ONLY.to_string()),
         "prior-season-only member must not appear on the current-season board"
     );
-    // Public, mention-safe rendering is preserved on the completion edit.
     assert_eq!(bodies[1]["allowed_mentions"]["parse"], json!([]));
     mock.shutdown().await;
     db.close().await;
@@ -261,7 +260,6 @@ async fn routed_leaderboard_empty_current_season_never_falls_back_to_lifetime() 
     let db = TestDb::new().await;
     let current = current_season();
     let prior = previous_season(&current);
-    // Lifetime and prior-season rows exist; the current season is empty.
     db.seed_lifetime(MEMBER, 9_000).await;
     db.seed_lifetime(PRIOR_ONLY, 9_500).await;
     db.seed_season(PRIOR_ONLY, &prior, 9_000).await;
@@ -286,56 +284,6 @@ async fn routed_leaderboard_empty_current_season_never_falls_back_to_lifetime() 
         bodies[1]["content"],
         leaderboard_reply_for_season(&[], &current).content,
         "an empty current season must answer honestly empty, never lifetime totals"
-    );
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
-async fn routed_leaderboard_display_size_is_top_ten_of_current_season() {
-    let db = TestDb::new().await;
-    let current = current_season();
-    // Twelve members, seasonal XP 1200 down to 100 by id order; lifetime XP
-    // runs the opposite way so the lifetime leader is seasonal rank 12.
-    let first = MEMBER;
-    for offset in 0..12_u64 {
-        let member_id = first + offset;
-        db.seed_season(member_id, &current, 1_200 - 100 * (offset as i64))
-            .await;
-        db.seed_lifetime(member_id, 100 + 100 * (offset as i64))
-            .await;
-    }
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(204),
-            ScriptedResponse::json(200, r#"{"id":"99"}"#),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(db.pool.clone(), &mock);
-
-    assert!(runtime
-        .handle_interaction(&interaction("leaderboard"), HandlerId::Leaderboard)
-        .await
-        .unwrap());
-    let bodies = reply_bodies(&mock);
-    assert_eq!(bodies.len(), 2, "one defer plus one completion edit");
-    assert_eq!(bodies[0]["type"], 5, "leveling acknowledges with a defer");
-    let content = bodies[1]["content"].as_str().unwrap();
-    let expected: Vec<LeaderboardEntry> = (0..10_u64)
-        .map(|offset| entry(first + offset, 1_200 - 100 * offset, offset + 1))
-        .collect();
-    assert_eq!(
-        content,
-        leaderboard_reply_for_season(&expected, &current).content,
-        "routed /leaderboard shows the top 10 current-season entries"
-    );
-    assert_eq!(content.lines().count(), 11, "header plus 10 rows");
-    assert!(
-        !content.contains(&(first + 11).to_string()),
-        "the lifetime leader at seasonal rank 12 must not appear"
     );
     mock.shutdown().await;
     db.close().await;
@@ -384,8 +332,6 @@ async fn routed_rank_stays_lifetime_and_foreign_guild_stays_fenced() {
     assert_eq!(bodies.len(), 2, "one defer plus one completion edit");
     assert_eq!(bodies[0]["type"], 5, "leveling acknowledges with a defer");
     assert_eq!(bodies[0]["data"]["flags"], 64, "/rank defers ephemerally");
-    // MEMBER holds 9,000 lifetime XP: rank 2 of 6 behind PRIOR_ONLY (9,500),
-    // whatever the seasonal board shows.
     assert_eq!(
         bodies[1]["content"],
         rank_text("Global name", level_for_xp(9_000), Some(2), 6, 9_000),

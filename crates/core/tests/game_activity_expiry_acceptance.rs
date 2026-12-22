@@ -132,7 +132,6 @@ async fn old_rows_expire_per_guild_while_fresh_rows_survive() {
     backdate(pool, "guild-a", "Apex", 100).await;
     backdate(pool, "guild-b", "Apex", 100).await;
 
-    // Dry-run preview names only the stale guilds with their stale counts.
     assert_eq!(
         list_aggregate_guilds(pool, 90)
             .await
@@ -141,7 +140,6 @@ async fn old_rows_expire_per_guild_while_fresh_rows_survive() {
         "fresh-only guild-c must never appear in the sweep listing"
     );
 
-    // Expiring guild-a deletes only its stale row.
     assert_eq!(
         expire_stale_guild_aggregates(pool, "guild-a", 90)
             .await
@@ -163,7 +161,6 @@ async fn old_rows_expire_per_guild_while_fresh_rows_survive() {
         "guild-b keeps its equally stale row until its own expiry"
     );
 
-    // Guild-b's own expiry clears it; re-expiring a fresh guild deletes nothing.
     assert_eq!(
         expire_stale_guild_aggregates(pool, "guild-b", 90)
             .await
@@ -200,7 +197,6 @@ async fn expiry_leaves_opt_out_filtering_unchanged() {
     };
     let pool = db.pool();
 
-    // Guild-a suppresses user-optout; guild-b suppresses nobody.
     sqlx::query(
         "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('guild-a', 'user-optout')",
     )
@@ -215,8 +211,6 @@ async fn expiry_leaves_opt_out_filtering_unchanged() {
         "suppression is guild-scoped and exact before expiry"
     );
 
-    // The opted-out member plays 30 minutes in voice; the kept member plays
-    // 10 minutes with no voice. Only the kept member's session aggregates.
     let deltas = vec![
         playing_delta("user-optout", T0, "Apex"),
         playing_delta("user-kept", T0, "Apex"),
@@ -234,8 +228,6 @@ async fn expiry_leaves_opt_out_filtering_unchanged() {
         "the opted-out voice span must not leak into the kept session"
     );
 
-    // Persist the filtered flush, plus one row for guild-b, then age only
-    // guild-a's row past the horizon.
     upsert_guild_aggregates(pool, &filtered)
         .await
         .expect("persist filtered flush");
@@ -256,8 +248,6 @@ async fn expiry_leaves_opt_out_filtering_unchanged() {
         .expect("read expired guild")
         .is_empty());
 
-    // The suppression table is untouched by the delete: same member still
-    // suppressed in guild-a, guild-b still empty.
     assert_eq!(
         opted_out_user_keys(pool, "guild-a")
             .await
@@ -280,8 +270,6 @@ async fn expiry_leaves_opt_out_filtering_unchanged() {
         "exactly the one suppression row remains"
     );
 
-    // The filter still excludes the opted-out member when run after expiry,
-    // with identical output: filtering semantics did not change.
     let refiltered = aggregate_filtered("guild-a", &deltas, &spans, 60 * MIN_MS, &opted_out);
     assert_eq!(
         refiltered, filtered,

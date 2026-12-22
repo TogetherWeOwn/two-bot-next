@@ -2,10 +2,6 @@ import { boundRead } from "./internal-actions.ts";
 
 const READ_TIMEOUT_MS = 2_000;
 
-/** Wrap authenticated, read-only provider callbacks for readStagingAutomodJobInputs.
- * Each read gets its own deadline. The issuer still validates every returned record
- * and treats a failed lookup as unavailable for that read alone.
- */
 export function boundStagingAutomodAuthority<Context, Lease, Action, Approval>(
   provider: Readonly<{
     readIssuedLease: (context: Context, signal: AbortSignal) => Promise<Lease | undefined>;

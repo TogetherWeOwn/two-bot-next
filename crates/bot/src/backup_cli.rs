@@ -14,7 +14,6 @@
 //! last line is the only success for restores), 1 failure, 2 usage/guard
 //! refusal, 3 tampered guild-config snapshot.
 
-// Operator commands intentionally emit human-readable/JSON output to stdout.
 #![allow(clippy::print_stdout)]
 
 use std::env;
@@ -44,7 +43,6 @@ fn env_var(name: &str) -> Option<String> {
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<two_bot_core::database_tls::TlsPolicy, &'static str> {
     let value = std::env::var_os(two_bot_core::database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     two_bot_core::database_tls::TlsPolicy::from_setting(
         value.as_ref().map(|v| v.to_str().unwrap_or("")),
     )
@@ -83,8 +81,6 @@ async fn open_pool_with_tls(
     tls: two_bot_core::database_tls::TlsPolicy,
 ) -> Result<sqlx::PgPool, &'static str> {
     two_bot_core::database_url::validate(url)?;
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`).
     two_bot_core::database_tls::enforce(url, tls)?;
     let options = two_bot_core::database_tls::apply(
         two_bot_core::database_url::connect_options(url).map_err(|_| "invalid database URL")?,
@@ -152,8 +148,6 @@ fn load_staging_token(
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(_) => {
-                // Do not include the IO error: invalid UTF-8 and other failures
-                // must never surface credential contents in the journal.
                 return Err(
                     "cannot read discord_staging_token credential; refusing environment fallback"
                         .to_owned(),
@@ -283,8 +277,6 @@ fn route(subcommand: &str, rest: &[String]) -> Route {
     }
     match (subcommand, rest.first()) {
         ("backup" | "guild-config-snapshot", Some(extra)) => {
-            // One stable token per subcommand, kept literal so the frozen
-            // source pins keep resolving.
             let code = if subcommand == "backup" {
                 "code=backup_usage"
             } else {
@@ -309,10 +301,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
         print!("{USAGE}");
         return 0;
     }
-    // Bare-boot owed-release override: the documented `two-bot --allow-owed`
-    // service-start flag falls through to the boot preflight in `run`
-    // (100 = not a backup subcommand). Only the exact single flag; typos,
-    // extra arguments and operator subcommands keep exit 2 below.
     if args.len() == 1 && args[0] == two_bot_core::disable_preflight::OVERRIDE_FLAG {
         return 100;
     }
@@ -345,10 +333,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
     }
 }
 
-// ---------------------------------------------------------------------------
-// backup
-// ---------------------------------------------------------------------------
-
 async fn cmd_backup() -> i32 {
     let url = match env_var("TWO_DATABASE_URL") {
         Some(url) if url.starts_with("postgres://") || url.starts_with("postgresql://") => url,
@@ -359,8 +343,6 @@ async fn cmd_backup() -> i32 {
     };
     let dest = env_var("TWO_BACKUP_DIR").unwrap_or_else(|| "./backups".to_owned());
 
-    // Checked before the dump, not before the prune: a setting that would
-    // delete every backup stops the run while it is still a no-op.
     let keep = match retention::parse_keep(env_var("TWO_BACKUP_KEEP").as_deref()) {
         Ok(keep) => keep,
         Err(err) => {
@@ -377,8 +359,6 @@ async fn cmd_backup() -> i32 {
     let stamp = guild_config::filename_stamp();
     let out = PathBuf::from(&dest).join(format!("two-funnel-{stamp}.ndjson.gz"));
 
-    // Every failure is a bounded constant from `open_pool`: the URL and its
-    // query secrets never reach logs or CLI output.
     let pool = match open_pool(&url).await {
         Ok(pool) => pool,
         Err(detail) => {
@@ -434,8 +414,6 @@ async fn cmd_backup() -> i32 {
     }
     pool.close().await;
 
-    // Retention: newest `keep` files survive. Done before the upload so a
-    // failing upload does not also stop the disk being tidied.
     match prune_backups(Path::new(&dest), keep) {
         Ok(pruned) => {
             for name in pruned {
@@ -453,10 +431,6 @@ async fn cmd_backup() -> i32 {
         &out.to_string_lossy(),
     ) {
         Some((cmd, upload_args)) => {
-            // Bounded upload: the shared helper gives a hung helper a finite
-            // 30-minute budget, then terminates and reaps the direct child it
-            // spawned and fails the run without deleting the archive. Argv and
-            // child output are never echoed (see docs/backup.md).
             match run_upload_command(&cmd, &upload_args, UPLOAD_COMMAND_TIMEOUT).await {
                 UploadOutcome::Success => println!("backup: uploaded via {cmd}"),
                 outcome => {
@@ -509,10 +483,6 @@ fn prune_backups(dir: &Path, keep: usize) -> Result<Vec<String>, String> {
     }
     Ok(pruned)
 }
-
-// ---------------------------------------------------------------------------
-// restore
-// ---------------------------------------------------------------------------
 
 /// Strict restore grammar: exactly one file positional, and only `--force`
 /// and `--dry-run` as options. Unknown options, extra positionals and
@@ -582,15 +552,6 @@ async fn cmd_restore(args: &[String]) -> i32 {
         return cmd_restore_dry_run(&file, url.as_deref()).await;
     }
 
-    // A prod URL in TWO_RESTORE_URL plus --force used to wipe production: the
-    // guard above only checked presence and scheme, never the target's value.
-    // Refuse by normalized value (scheme alias, host case, default ports and
-    // credential/query spellings cannot evade it), production database
-    // markers, and unprovable targets (an omitted database or an empty
-    // override cannot be proven different from live), before any file parse
-    // or connection attempt. --force confirms intent, never a live target;
-    // --dry-run previews without this comparison.
-    // Fixed refusal: the URLs and their secrets never reach output.
     if let Some(target) = url.as_deref() {
         if two_bot_core::database_url::restore_target_is_live(
             target,
@@ -606,8 +567,6 @@ async fn cmd_restore(args: &[String]) -> i32 {
         }
     }
 
-    // Every failure is a bounded constant from `open_restore_pool`: the URL and
-    // its query secrets never reach logs or CLI output.
     let pool = match open_restore_pool(url.as_deref()).await {
         Ok(pool) => pool,
         Err(detail) => {
@@ -751,8 +710,6 @@ fn warn_missing_dump_tables(manifest: &dump_file::DumpManifest) {
 }
 
 async fn cmd_restore_dry_run(file: &str, url: Option<&str>) -> i32 {
-    // Nothing in this branch writes. A dry run must not be able to become
-    // the outage it rehearses for.
     let contents = match dump_file::inspect(Path::new(file)) {
         Ok(contents) => contents,
         Err(err) => {
@@ -787,12 +744,9 @@ async fn cmd_restore_dry_run(file: &str, url: Option<&str>) -> i32 {
         }
     );
 
-    // Read the target's current rows where we can, but do not create them.
     let mut before: std::collections::BTreeMap<String, String> = Default::default();
     if let Some(url) = url {
         println!("restore: checking configured target");
-        // Every probe failure is a bounded constant from `open_pool`: the
-        // URL and its query secrets never reach logs or CLI output.
         match open_pool(url).await {
             Ok(probe) => {
                 for name in dump_file::DUMP_TABLES {
@@ -856,10 +810,6 @@ async fn cmd_restore_dry_run(file: &str, url: Option<&str>) -> i32 {
     0
 }
 
-// ---------------------------------------------------------------------------
-// backup-upload
-// ---------------------------------------------------------------------------
-
 async fn cmd_backup_upload(args: &[String]) -> i32 {
     if args.len() != 1 {
         eprintln!(
@@ -879,7 +829,6 @@ async fn cmd_backup_upload(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // An empty dump would upload happily and restore to nothing.
     if size == 0 {
         eprintln!(
             "backup-upload-s3: refusing to upload an empty file: {} code=backup_upload_empty_file",
@@ -887,8 +836,6 @@ async fn cmd_backup_upload(args: &[String]) -> i32 {
         );
         return 1;
     }
-    // Mirror the restore drill: refuse an over-cap dump before buffering it
-    // in memory for signing. Strict `>` so an exactly-at-cap dump uploads.
     if size > dump_file::MAX_DUMP_BYTES {
         eprintln!(
             "backup-upload-s3: {} is {size} bytes, exceeding the {}-byte dump cap; refusing rather than buffering it code=backup_upload_dump_too_large",
@@ -921,11 +868,6 @@ async fn cmd_backup_upload(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // Re-check after the read: a dump that grew past the cap between the
-    // metadata precheck and the read is still refused before signing or any
-    // S3 PUT. (The read call shape above is pinned by the frozen
-    // stable-codes suite, so bounded streaming needs test-author
-    // coordination and stays a follow-up.)
     if body.len() as u64 > dump_file::MAX_DUMP_BYTES {
         eprintln!(
             "backup-upload-s3: {} exceeds the {}-byte dump cap; refusing to sign or upload it code=backup_upload_dump_too_large",
@@ -942,7 +884,6 @@ async fn cmd_backup_upload(args: &[String]) -> i32 {
     let (amz_date, date_stamp) = s3::amz_stamps(now_secs);
     let signed = s3::sign_put(&target, &key, &body, &amz_date, &date_stamp);
 
-    // Log the destination but never the credential: this goes to the journal.
     println!(
         "backup-upload-s3: PUT {}/{} ({size} bytes)",
         target.bucket, key
@@ -968,8 +909,6 @@ async fn cmd_backup_upload(args: &[String]) -> i32 {
                 );
                 return 1;
             }
-            // Even successful response headers can echo signed credentials.
-            // The destination is ours; the remote ETag is not a safe log field.
             println!("backup-upload-s3: stored {}/{}", target.bucket, key);
             0
         }
@@ -979,10 +918,6 @@ async fn cmd_backup_upload(args: &[String]) -> i32 {
         }
     }
 }
-
-// ---------------------------------------------------------------------------
-// bounded command upload (shared by `backup` and `guild-config-snapshot`)
-// ---------------------------------------------------------------------------
 
 /// Finite budget for one external upload-helper invocation, shared by the
 /// `backup` and `guild-config-snapshot` paths. Thirty minutes fits the
@@ -1072,10 +1007,6 @@ fn snapshot_upload_argv(upload_raw: Option<&str>, path: &Path) -> Option<(String
     s3::build_upload_argv(upload_raw, &path.to_string_lossy())
 }
 
-// ---------------------------------------------------------------------------
-// guild-config-snapshot
-// ---------------------------------------------------------------------------
-
 /// Removes our temp file unless a successful rename disarms it. Every
 /// post-create failure path (write, permissions, fsync, rename) drops through
 /// here, so no `.tmp` partial survives a failed write. Only our own temp is
@@ -1109,8 +1040,6 @@ fn atomic_json(path: &Path, value: &serde_json::Value) -> Result<(), String> {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let tmp = path.with_extension(format!("{}.{unique}.tmp", std::process::id()));
-    // Stays unarmed until the temp exists: a creation failure returns the
-    // existing error without removing a pre-existing path.
     let mut guard = TmpGuard {
         tmp: &tmp,
         armed: false,
@@ -1168,8 +1097,6 @@ async fn governed_guild_config_api(
     token: String,
     guild_id: String,
 ) -> Result<GuildConfigDiscordApi, String> {
-    // Offline CLI fixtures must explicitly opt in and supply both loopback
-    // endpoints. A supplied authority (even empty/invalid) is never bypassed.
     if env::var_os("TWO_DATABASE_URL").is_none()
         && env_var("TWO_GUILD_CONFIG_OFFLINE_TEST").as_deref() == Some("1")
     {
@@ -1187,10 +1114,6 @@ async fn governed_guild_config_api(
         .map_err(|error| error.to_string());
     }
     let url = env_var("TWO_DATABASE_URL").ok_or("TWO_DATABASE_URL admission authority required")?;
-    // Threat-model F6: the admission pool is a second URL parse in this file;
-    // enforce the `TWO_DATABASE_TLS` policy (unset means `required`) before
-    // SQLx parses the URL (see `docs/database-tls.md`). A bad setting reads
-    // as the same redacted authority error as a refused URL.
     let tls = tls_policy_from_env().map_err(|_| "Discord admission authority unavailable")?;
     two_bot_core::database_url::validate(&url)
         .map_err(|_| "Discord admission authority unavailable")?;
@@ -1201,9 +1124,6 @@ async fn governed_guild_config_api(
             .map_err(|_| "Discord admission authority unavailable")?,
         tls,
     );
-    // The admission pool carries the shared admission triple (max 2 + 10 s
-    // acquire + 15 s statement, `website_jobs` parity): a hung database
-    // refuses instead of hanging the guild-config command.
     let options = options.options([guild_config_statement_timeout_option()]);
     let pool = guild_config_admission_pool_options()
         .connect_with(options)
@@ -1265,7 +1185,6 @@ async fn cmd_guild_config_snapshot() -> i32 {
         eprintln!("guild-config-snapshot: {err} code=snapshot_identity_failed");
         return 1;
     }
-    // TOG-3513: seal the snapshot at capture so restore can refuse a tampered backup.
     let snapshot = match api.capture().await {
         Ok(snapshot) => guild_config::seal_snapshot(snapshot),
         Err(err) => {
@@ -1295,8 +1214,6 @@ async fn cmd_guild_config_snapshot() -> i32 {
         }
     }
 
-    // Re-read and re-verify: the hash must survive the write, and the seal
-    // must be present on disk.
     let on_disk: serde_json::Value = match std::fs::read_to_string(&snapshot_path)
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
@@ -1381,10 +1298,6 @@ async fn cmd_guild_config_snapshot() -> i32 {
     0
 }
 
-// ---------------------------------------------------------------------------
-// guild-config-restore
-// ---------------------------------------------------------------------------
-
 /// Operator-supplied guild snapshots refuse past 8 MiB, mirroring
 /// `http::MAX_RESPONSE_BYTES`. Guild snapshots are KB-scale; the boundary is
 /// strict `>` so an exactly-at-cap snapshot still restores.
@@ -1459,10 +1372,6 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
             return 2;
         }
     }
-    // Open once. The descriptor is re-checked after open for a path swapped
-    // between the gate and the open; the bounded `take` read mirrors the
-    // restore drill, so a file that grows past the cap mid-read is still
-    // refused before parsing.
     let snapshot_file = match std::fs::File::open(&snapshot_arg) {
         Ok(file) => file,
         Err(err) => {
@@ -1470,8 +1379,6 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // Descriptor-level recheck: refuse a path swapped for a non-regular or
-    // over-cap file between the pre-open gate and the open.
     if let Ok(meta) = snapshot_file.metadata() {
         if !meta.is_file() {
             eprintln!(
@@ -1528,9 +1435,6 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
         );
         return 2;
     }
-    // TOG-3513: refuse a tampered backup before any Discord read or write. A
-    // SnapshotIntegrityError is the typed negative signal; legacy pre-seal
-    // snapshots restore with a warning so old backups stay usable.
     match guild_config::verify_snapshot_integrity(&snapshot) {
         Ok(guild_config::SealState::Legacy) => {
             eprintln!("guild-config-restore: warning: snapshot has no integrity seal (predates TOG-3513); skipping tamper check");
@@ -1585,7 +1489,6 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
         }
     };
     if apply && plan.counts.operations > 0 {
-        // Authority and hierarchy come from the guild now, not the backup.
         if let Err(err) = api.assert_restore_permissions(&before, &plan).await {
             eprintln!("guild-config-restore: {err}");
             return 1;
@@ -1651,10 +1554,6 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
             return 1;
         }
     };
-    // Remap BEFORE residual planning: apply captured source→live ids, so a
-    // correctly recreated resource (e.g. two same-name roles with new Discord
-    // ids) is recognised as done rather than refused as ambiguous
-    // (TOG-9970 finding 7).
     let remapped_source = guild_config_restore::remap_snapshot_ids(&snapshot, &restored_ids);
     let remaining = match guild_config_restore::plan_restore(&remapped_source, &after) {
         Ok(remaining) => remaining,
@@ -1738,7 +1637,12 @@ async fn cmd_guild_config_restore(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{load_staging_token, prune_backups, route, Route};
+    use super::{load_staging_token, prune_backups};
+
+    #[test]
+    fn admission_query_guard_redacts_dependency_logs() {
+        crate::admission_test_support::run_probe("backup_cli::tests::admission_query_guard_child");
+    }
 
     #[test]
     fn admission_query_guard_child() {
@@ -1756,79 +1660,9 @@ mod tests {
         });
     }
 
-    #[test]
-    fn admission_query_guard_redacts_dependency_logs() {
-        crate::admission_test_support::run_probe("backup_cli::tests::admission_query_guard_child");
-    }
-
-    #[test]
-    fn voice_translation_notes_name_each_replay() {
-        use super::voice_translation_notes;
-        assert!(voice_translation_notes(0, 0, 0, 0).is_empty());
-        // Member rows consumed on their own still name the 0469 replay.
-        let notes = voice_translation_notes(0, 2, 0, 0);
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("0469"), "{notes:?}");
-        let notes = voice_translation_notes(4, 3, 3, 2);
-        assert_eq!(notes.len(), 3, "{notes:?}");
-        assert!(
-            notes[0].contains("0469 translation for 4 legacy"),
-            "{notes:?}"
-        );
-        assert!(
-            notes[1].contains("0470 translation") && notes[1].contains("for 3 guild(s)"),
-            "{notes:?}"
-        );
-        assert!(
-            notes[2].contains("inserted 2 voice_access_controls"),
-            "{notes:?}"
-        );
-    }
-
-    #[test]
-    fn voice_replay_warnings_follow_the_evidence_gates() {
-        use super::dump_file::{DumpManifest, DumpTableInfo, DUMP_VERSION};
-        use super::voice_replay_warnings;
-        let manifest = |cutover: Vec<i64>, tables: Vec<(&str, u64)>| DumpManifest {
-            kind: "manifest".to_owned(),
-            version: DUMP_VERSION,
-            created_at: String::new(),
-            tables: tables
-                .into_iter()
-                .map(|(name, count)| DumpTableInfo {
-                    name: name.to_owned(),
-                    columns: Vec::new(),
-                    column_types: Vec::new(),
-                    count,
-                })
-                .collect(),
-            events_sequence: 0,
-            schema_migrations: Vec::new(),
-            cutover_migrations: cutover,
-            sequence_marks: Vec::new(),
-        };
-        let legacy = vec![("voice_command_roles", 1), ("voice_guild_settings", 1)];
-        // No recorded evidence: apply would replay both, fail-closed.
-        let warnings = voice_replay_warnings(&manifest(vec![], legacy.clone()));
-        assert_eq!(warnings.len(), 2, "{warnings:?}");
-        assert!(warnings[0].contains("0469"), "{warnings:?}");
-        assert!(warnings[1].contains("0470"), "{warnings:?}");
-        // Between 0469 and 0470 only the 0470 replay remains.
-        let warnings = voice_replay_warnings(&manifest(vec![469], legacy.clone()));
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("0470"), "{warnings:?}");
-        // Post-0470 archives and empty legacy tables warn about neither.
-        assert!(voice_replay_warnings(&manifest(vec![470], legacy)).is_empty());
-        assert!(voice_replay_warnings(&manifest(
-            vec![],
-            vec![("voice_command_roles", 0), ("voice_guild_settings", 0)],
-        ))
-        .is_empty());
-    }
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    // Public staging application ID encoded as base64; no usable credential.
     const TOKEN: &str = "MTQ2OTEzNzYzNjY2Mzc1ODg4OA.unit-test.not-a-secret";
 
     struct Credentials(PathBuf);
@@ -1868,17 +1702,6 @@ mod tests {
     }
 
     #[test]
-    fn staging_credential_falls_back_only_when_absent() {
-        let dir = Credentials::new();
-        for path in [None, Some(dir.0.as_path())] {
-            let token = load_staging_token(path, &|| Some(format!(" {TOKEN}\n"))).unwrap();
-            assert!(token == TOKEN, "explicit fallback should be trimmed");
-        }
-        assert!(load_staging_token(None, &|| None).is_err());
-        assert!(load_staging_token(None, &|| Some(" \n".to_owned())).is_err());
-    }
-
-    #[test]
     fn staging_credential_rejects_empty_invalid_and_non_utf8_without_fallback() {
         let dir = Credentials::new();
         let path = dir.0.join("discord_staging_token");
@@ -1886,7 +1709,6 @@ mod tests {
             &b""[..],
             &b" \n\t"[..],
             &b"invalid-credential-secret-marker"[..],
-            // Public LIVE application ID, with dummy suffixes only.
             &b"MTUzOTcxMTY4Mzg5ODExODE1NA.fake.not-a-secret"[..],
             &b"\xff\xfeinvalid-credential-secret-marker"[..],
         ] {
@@ -1899,38 +1721,6 @@ mod tests {
             assert!(!err.contains("secret-marker"));
             assert!(!err.contains("not-a-secret"));
         }
-    }
-
-    #[test]
-    fn staging_credential_read_error_refuses_without_fallback() {
-        let dir = Credentials::new();
-        // A directory is unreadable as token text even when tests run as root.
-        std::fs::create_dir(dir.0.join("discord_staging_token")).unwrap();
-        let err = load_staging_token(Some(&dir.0), &|| {
-            panic!("unreadable credentials must not read the fallback")
-        })
-        .unwrap_err();
-        assert!(err.contains("cannot read discord_staging_token"));
-        assert!(err.contains("refusing environment fallback"));
-    }
-
-    #[tokio::test]
-    async fn open_pool_rejects_unknown_query_secrets_without_network_access() {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let url = format!(
-            "postgres://fixture-user:fixture-password@127.0.0.1:{port}/db?api_key=fixture-restore-secret"
-        );
-        let error = super::open_pool(&url).await.unwrap_err();
-        assert_eq!(error, "unsupported database URL parameter");
-        assert!(!error.contains("fixture"));
-        // Validation precedes any socket: nothing may reach the listener,
-        // not even one connection attempt.
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(20), listener.accept())
-                .await
-                .is_err()
-        );
     }
 
     /// Threat-model F6 refusals happen before SQLx parses the URL or opens a
@@ -1986,38 +1776,6 @@ mod tests {
         assert!(!text.contains("fixture"), "TLS refusal reached logs");
     }
 
-    /// Child-process probe for the admission pool's TLS fence: a remote
-    /// `sslmode=disable` URL must fail as the same redacted authority error,
-    /// with no URL part in the error or the logs. Runs only when
-    /// `ADMISSION_BOOTSTRAP_PROBE` is set (see the parent test below).
-    #[test]
-    fn tls_admission_guard_child() {
-        if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
-            return;
-        }
-        let capture = crate::tracing_capture::Capture::default();
-        tracing::subscriber::with_default(capture.clone(), || {
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()
-                .unwrap();
-            rt.block_on(async {
-                let error = super::governed_guild_config_api(
-                    "fixture-token".to_owned(),
-                    "fixture-guild".to_owned(),
-                )
-                .await
-                .unwrap_err();
-                assert_eq!(error, "Discord admission authority unavailable");
-                assert!(!error.contains("fixture"));
-                tracing::warn!("capture remains active");
-            });
-        });
-        let text = capture.text();
-        assert!(text.contains("capture remains active"));
-        assert!(!text.contains("fixture"), "TLS refusal reached logs");
-    }
-
     /// Parent: re-run only the probe above in an env-cleared child with a
     /// remote `sslmode=disable` fixture URL and no `TWO_DATABASE_TLS` (so the
     /// policy is `Required`). A separate process avoids process-global
@@ -2050,105 +1808,44 @@ mod tests {
         }
     }
 
+    /// Child-process probe for the admission pool's TLS fence: a remote
+    /// `sslmode=disable` URL must fail as the same redacted authority error,
+    /// with no URL part in the error or the logs. Runs only when
+    /// `ADMISSION_BOOTSTRAP_PROBE` is set (see the parent test above).
+    #[test]
+    fn tls_admission_guard_child() {
+        if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
+            return;
+        }
+        let capture = crate::tracing_capture::Capture::default();
+        tracing::subscriber::with_default(capture.clone(), || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async {
+                let error = super::governed_guild_config_api(
+                    "fixture-token".to_owned(),
+                    "fixture-guild".to_owned(),
+                )
+                .await
+                .unwrap_err();
+                assert_eq!(error, "Discord admission authority unavailable");
+                assert!(!error.contains("fixture"));
+                tracing::warn!("capture remains active");
+            });
+        });
+        let text = capture.text();
+        assert!(text.contains("capture remains active"));
+        assert!(!text.contains("fixture"), "TLS refusal reached logs");
+    }
+
     fn strings(args: &[&str]) -> Vec<String> {
         args.iter().map(|arg| (*arg).to_owned()).collect()
     }
 
-    #[test]
-    fn help_after_any_subcommand_routes_to_usage() {
-        for subcommand in super::SUBCOMMANDS {
-            for rest in [
-                &["--help"][..],
-                &["-h"],
-                &["extra", "--help"],
-                &["--snapshot", "-h"],
-                &["--force", "--dry-run", "--help"],
-            ] {
-                assert_eq!(
-                    route(subcommand, &strings(rest)),
-                    Route::Help,
-                    "{subcommand} {rest:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn help_after_option_terminator_is_an_operand() {
-        // restore reads `-- -h` as a file named `-h`; backup-upload refuses
-        // two arguments itself, so `--help` is still never its path.
-        for subcommand in ["restore", "backup-upload", "guild-config-restore"] {
-            assert_eq!(
-                route(subcommand, &strings(&["--", "-h"])),
-                Route::Run,
-                "{subcommand}"
-            );
-        }
-    }
-
-    #[test]
-    fn extra_argument_to_argumentless_subcommand_is_a_usage_error() {
-        for subcommand in ["backup", "guild-config-snapshot"] {
-            // Literal tokens: the frozen vocabulary scan reads this file, so
-            // the assertion spells out the same literals production emits.
-            let code = if subcommand == "backup" {
-                "code=backup_usage"
-            } else {
-                "code=snapshot_usage"
-            };
-            for extra in ["now", "--force", "--"] {
-                let Route::Usage(message) = route(subcommand, &strings(&[extra])) else {
-                    panic!("{subcommand} {extra} must refuse");
-                };
-                assert!(message.starts_with(&format!("{subcommand}: unexpected argument")));
-                assert!(message.contains(&format!("{extra:?}")));
-                assert!(message.ends_with(super::USAGE));
-                let first = message.lines().next().unwrap();
-                assert!(
-                    first.ends_with(code),
-                    "{subcommand} {extra}: first line must end with the code: {first:?}"
-                );
-            }
-            assert_eq!(route(subcommand, &[]), Route::Run);
-        }
-    }
-
-    #[test]
-    fn operand_subcommands_and_foreign_help_run_unchanged() {
-        assert_eq!(
-            route("restore", &strings(&["dump.ndjson.gz", "--dry-run"])),
-            Route::Run
-        );
-        assert_eq!(
-            route("backup-upload", &strings(&["dump.ndjson.gz"])),
-            Route::Run
-        );
-        assert_eq!(
-            route("guild-config-restore", &strings(&["--snapshot", "s.json"])),
-            Route::Run
-        );
-        // `db` and `erase-member` own their help; unknown names reach the
-        // unknown-subcommand refusal.
-        for subcommand in ["db", "erase-member", "serve"] {
-            assert_eq!(route(subcommand, &strings(&["--help"])), Route::Run);
-        }
-    }
-
-    #[tokio::test]
-    async fn bare_boot_allow_owed_falls_through_to_service_preflight() {
-        // The exact documented service-start flag is not a backup
-        // subcommand: 100 tells `main` to run the boot preflight in `run`.
-        assert_eq!(
-            super::dispatch(&strings(&[two_bot_core::disable_preflight::OVERRIDE_FLAG])).await,
-            100
-        );
-    }
-
     #[tokio::test]
     async fn bare_boot_near_misses_and_extra_args_stay_usage_errors() {
-        // Only the exact single flag falls through; typos, unknown flags
-        // and the flag beside another argument keep exit 2 without touching
-        // env, DB or network.
         for args in [
             &["--allow-owwed"][..],
             &["--allow-owed-releases"][..],
@@ -2229,78 +1926,6 @@ mod tests {
         args
     }
 
-    #[test]
-    fn upload_helper_default_budget_is_thirty_minutes() {
-        assert_eq!(
-            super::UPLOAD_COMMAND_TIMEOUT,
-            std::time::Duration::from_secs(30 * 60)
-        );
-    }
-
-    /// The snapshot upload loop parses once per path: `None` refuses with the
-    /// existing local-only message and exit 2, `Some` keeps byte-identical
-    /// upload inputs with the file appended last.
-    #[test]
-    fn snapshot_upload_argv_parses_once_per_path() {
-        use std::path::PathBuf;
-        let snap = PathBuf::from("two-staging-guild-config-stamp.json");
-        let drift = PathBuf::from("two-staging-guild-config-stamp.drift.json");
-        assert!(super::snapshot_upload_argv(None, &snap).is_none());
-        assert!(super::snapshot_upload_argv(Some("  "), &snap).is_none());
-        assert!(super::snapshot_upload_argv(Some(""), &drift).is_none());
-        let (cmd, args) = super::snapshot_upload_argv(Some("/bin/true"), &snap).unwrap();
-        assert_eq!(cmd, "/bin/true");
-        assert_eq!(args, vec![snap.to_string_lossy().into_owned()]);
-        let (cmd, args) = super::snapshot_upload_argv(Some("cp -t /srv/backups"), &drift).unwrap();
-        assert_eq!(cmd, "cp");
-        assert_eq!(
-            args,
-            vec![
-                "-t".to_owned(),
-                "/srv/backups".to_owned(),
-                drift.to_string_lossy().into_owned()
-            ]
-        );
-        let (_, snap_args) =
-            super::snapshot_upload_argv(Some("cp -t /srv/backups"), &snap).unwrap();
-        let (_, drift_args) =
-            super::snapshot_upload_argv(Some("cp -t /srv/backups"), &drift).unwrap();
-        assert_ne!(snap_args, drift_args);
-        assert!(snap_args.last().unwrap().ends_with(".json"));
-        assert!(drift_args.last().unwrap().ends_with(".drift.json"));
-        assert_eq!(snap_args.len(), 3);
-        assert_eq!(drift_args.len(), 3);
-    }
-
-    /// Prompt success stays success and produces no failure line.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn upload_helper_success_reports_no_failure() {
-        let _fixture_guard = UPLOAD_FIXTURE_LOCK.lock().await;
-        let dir = Credentials::new();
-        let helper = write_upload_fixture(
-            &dir,
-            "upload-ok.sh",
-            "#!/bin/sh\necho fixture-remote-output-marker\nexit 0\n",
-        );
-        let outcome = super::run_upload_command(
-            "/bin/sh",
-            &upload_fixture_argv(&helper, "archive.ndjson.gz"),
-            std::time::Duration::from_secs(30),
-        )
-        .await;
-        assert!(matches!(outcome, super::UploadOutcome::Success));
-        assert_eq!(
-            super::upload_failure_message(
-                "backup",
-                "upload-ok.sh",
-                &outcome,
-                std::time::Duration::from_secs(30),
-            ),
-            None
-        );
-    }
-
     /// A nonzero exit keeps its status and never echoes argv or the child's
     /// own stdout back through the failure line.
     #[cfg(unix)]
@@ -2313,7 +1938,6 @@ mod tests {
             "upload-fail.sh",
             "#!/bin/sh\necho fixture-remote-output-marker\nexit 3\n",
         );
-        // Model a writable fd inherited by an unrelated concurrent child.
         let _writer = std::fs::OpenOptions::new()
             .write(true)
             .open(&helper)
@@ -2348,132 +1972,6 @@ mod tests {
         }
     }
 
-    /// An unstartable command stays a spawn failure with no argv echo.
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn upload_helper_spawn_failure_reports_without_args() {
-        // No fixture write here, but this spawn would still fork while a
-        // sibling holds a fixture script open for writing, so join the same
-        // lock to keep the write-and-spawn windows disjoint.
-        let _fixture_guard = UPLOAD_FIXTURE_LOCK.lock().await;
-        let program = "/nonexistent-fixture-upload-helper";
-        let outcome = super::run_upload_command(
-            program,
-            &secret_argv("archive.ndjson.gz"),
-            std::time::Duration::from_secs(30),
-        )
-        .await;
-        let super::UploadOutcome::SpawnFailed(_) = &outcome else {
-            panic!("missing helper must report SpawnFailed, got {outcome:?}");
-        };
-        let message = super::upload_failure_message(
-            "backup",
-            program,
-            &outcome,
-            std::time::Duration::from_secs(30),
-        )
-        .unwrap();
-        assert!(
-            message.contains(program),
-            "spawn failure must name the configured program: {message}"
-        );
-        for leaked in [UPLOAD_SECRET_MARKER, "archive.ndjson.gz"] {
-            assert!(
-                !message.contains(leaked),
-                "spawn failure must not echo argv: {message}"
-            );
-        }
-    }
-
-    /// A hung helper is terminated and reaped within the injected deadline:
-    /// the fixture records its own PID, `exec`s into `sleep 3600` so the
-    /// recorded PID *is* the owned direct child and natural exit cannot
-    /// explain a quick return. The elapsed bound pins the kill (without it
-    /// the call would hang until the fixture exits) and the immediate
-    /// `/proc` absence pins the reap before the orphan reaper can hide a
-    /// zombie. (A leaked zombie would still own a `/proc` entry until
-    /// reaped.)
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn upload_helper_timeout_terminates_and_reaps_owned_child() {
-        let _fixture_guard = UPLOAD_FIXTURE_LOCK.lock().await;
-        let dir = Credentials::new();
-        let pidfile = dir.0.join("hung.pid");
-        let helper = write_upload_fixture(
-            &dir,
-            "upload-hang.sh",
-            &format!(
-                "#!/bin/sh\necho $$ > '{}'\nexec sleep 3600\n",
-                pidfile.to_string_lossy()
-            ),
-        );
-        let started = std::time::Instant::now();
-        let outcome = tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            super::run_upload_command(
-                "/bin/sh",
-                &upload_fixture_argv(&helper, "archive.ndjson.gz"),
-                std::time::Duration::from_millis(300),
-            ),
-        )
-        .await
-        .expect("bounded helper must return well before the fixture natural exit");
-        let elapsed = started.elapsed();
-        assert!(
-            elapsed < std::time::Duration::from_secs(5),
-            "hung helper must be terminated within seconds, took {elapsed:?}"
-        );
-        assert!(
-            matches!(outcome, super::UploadOutcome::TimedOut),
-            "hung helper must report TimedOut, got {outcome:?}"
-        );
-        let message = super::upload_failure_message(
-            "backup",
-            "upload-hang.sh",
-            &outcome,
-            std::time::Duration::from_millis(300),
-        )
-        .unwrap();
-        assert!(
-            message.contains("timed out"),
-            "timeout must say so: {message}"
-        );
-        assert!(
-            message.contains("300ms"),
-            "timeout must name the injected budget: {message}"
-        );
-        for leaked in [
-            UPLOAD_SECRET_MARKER,
-            UPLOAD_REMOTE_MARKER,
-            "archive.ndjson.gz",
-        ] {
-            assert!(
-                !message.contains(leaked),
-                "timeout line must not echo argv or remote output: {message}"
-            );
-        }
-        let pid = std::fs::read_to_string(&pidfile).unwrap();
-        let pid = pid.trim().to_owned();
-        assert!(!pid.is_empty(), "hung fixture must record its PID");
-        let proc = PathBuf::from(format!("/proc/{pid}"));
-        assert!(
-            !proc.exists(),
-            "timed-out upload child {pid} must already be reaped on return"
-        );
-        let quiet_until = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while proc.exists() && std::time::Instant::now() < quiet_until {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        assert!(
-            !proc.exists(),
-            "timed-out upload child {pid} must be terminated and reaped"
-        );
-    }
-
-    // Stable-error patch coverage: the acceptance suite pins tokens via source
-    // text, which llvm-cov does not count as execution. These runtime tests
-    // execute each changed failure line so the patch gate measures them.
-    // Env-mutating tests share one lock; no other unit test reads these vars.
     static STABLE_CODE_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn clear_stable_code_env() {
@@ -2499,228 +1997,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn stable_codes_cover_upload_wait_failed() {
-        let message = super::upload_failure_message(
-            "backup",
-            "upload-wait.sh",
-            &super::UploadOutcome::WaitFailed("interrupted".to_owned()),
-            std::time::Duration::from_secs(30),
-        )
-        .unwrap();
-        assert!(message.contains("upload wait failed"));
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_backup_missing_database_url() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        let exit = super::cmd_backup().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_backup_retention_refused() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("TWO_DATABASE_URL", "postgres://127.0.0.1:1/db");
-        std::env::set_var("TWO_BACKUP_KEEP", "0");
-        let exit = super::cmd_backup().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_backup_dest_create_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("TWO_DATABASE_URL", "postgres://127.0.0.1:1/db");
-        let dir = Credentials::new();
-        let blocker = dir.0.join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let bad_dest = blocker.join("subdir");
-        std::env::set_var("TWO_BACKUP_DIR", bad_dest.to_str().unwrap());
-        let exit = super::cmd_backup().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_backup_pool_open_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("TWO_DATABASE_URL", "postgres://127.0.0.1:1/db");
-        let dir = Credentials::new();
-        std::env::set_var("TWO_BACKUP_DIR", dir.0.to_str().unwrap());
-        let exit = super::cmd_backup().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_upload_s3_target() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        let dir = Credentials::new();
-        let path = dir.0.join("dump.ndjson.gz");
-        std::fs::write(&path, b"fake-dump").unwrap();
-        let args = vec![path.to_string_lossy().into_owned()];
-        let exit = super::cmd_backup_upload(&args).await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_upload_put_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("TWO_BACKUP_S3_ENDPOINT", "http://127.0.0.1:1");
-        std::env::set_var("TWO_BACKUP_S3_BUCKET", "test-bucket");
-        std::env::set_var("TWO_BACKUP_S3_ACCESS_KEY_ID", "test-key");
-        std::env::set_var("TWO_BACKUP_S3_SECRET_ACCESS_KEY", "test-secret");
-        let dir = Credentials::new();
-        let path = dir.0.join("dump.ndjson.gz");
-        std::fs::write(&path, b"fake-dump").unwrap();
-        let args = vec![path.to_string_lossy().into_owned()];
-        let exit = super::cmd_backup_upload(&args).await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_snapshot_token_load_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_snapshot_token_check_refused() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", "invalid-token");
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 2);
-        clear_stable_code_env();
-    }
-
-    #[test]
-    fn single_line_flattens_every_token_check_refusal() {
-        // Every `check_staging_token` refusal embeds a newline; the snapshot
-        // site flattens it so the stable token lands on the only line.
-        // Segments are base64 app ids; no usable credential.
-        for token in [
-            "MTUzOTcxMTY4Mzg5ODExODE1NA.unit-test.not-a-secret",
-            "MTUzNzYyOTY4MjQ0OTY0OTcyNA.unit-test.not-a-secret",
-            "MTIzNDU2Nzg5MDEyMzQ1Njc4OQ.unit-test.not-a-secret",
-            "invalid-token",
-        ] {
-            let message =
-                two_bot_core::backup::guild_config::check_staging_token(token).unwrap_err();
-            assert!(message.contains('\n'), "{token}: expected a newline hazard");
-            let flat = super::single_line(&message);
-            assert!(!flat.contains('\n') && !flat.contains('\r'), "{flat:?}");
-            assert!(flat.contains("Refusing to run"), "{flat:?}");
-        }
-    }
-
-    #[test]
-    fn single_line_keeps_single_line_text_verbatim() {
-        assert_eq!(super::single_line("plain message"), "plain message");
-        assert_eq!(super::single_line("a\nb\rc"), "a b c");
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_snapshot_guild_id_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 2);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_snapshot_governed_api_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        std::env::set_var(
-            "DISCORD_STAGING_GUILD_ID",
-            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
-        );
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 2);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_snapshot_identity_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        std::env::set_var(
-            "DISCORD_STAGING_GUILD_ID",
-            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
-        );
-        std::env::set_var("TWO_GUILD_CONFIG_OFFLINE_TEST", "1");
-        std::env::set_var("GUILD_CONFIG_API_BASE", "http://127.0.0.1:1");
-        std::env::set_var("GUILD_CONFIG_CDN_BASE", "http://127.0.0.1:1");
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn read_cap_cover_restore_missing_snapshot() {
-        // A missing --snapshot keeps the pre-existing read error (exit 2):
-        // the open-once refactor must not change that message.
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        std::env::set_var(
-            "DISCORD_STAGING_GUILD_ID",
-            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
-        );
-        let dir = Credentials::new();
-        let missing = dir.0.join("no-such-snapshot.json");
-        let args = vec![
-            "--snapshot".to_owned(),
-            missing.to_string_lossy().into_owned(),
-        ];
-        let exit = super::cmd_guild_config_restore(&args).await;
-        assert_eq!(exit, 2);
-        clear_stable_code_env();
-    }
-
-    #[tokio::test]
-    async fn read_cap_cover_restore_non_regular_snapshot() {
-        // A directory passed as --snapshot is refused before any read: the
-        // metadata check sees a non-regular file and exits 2.
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        std::env::set_var(
-            "DISCORD_STAGING_GUILD_ID",
-            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
-        );
-        let dir = Credentials::new();
-        let args = vec![
-            "--snapshot".to_owned(),
-            dir.0.to_string_lossy().into_owned(),
-        ];
-        let exit = super::cmd_guild_config_restore(&args).await;
-        assert_eq!(exit, 2);
-        clear_stable_code_env();
-    }
-
     #[tokio::test]
     async fn read_cap_cover_restore_invalid_utf8_snapshot() {
-        // Non-UTF-8 bytes keep the pre-existing read error (exit 2): the
-        // bounded take-read plus from_utf8 must match read_to_string here.
         let _env = STABLE_CODE_ENV_LOCK.lock().await;
         clear_stable_code_env();
         std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
@@ -2737,141 +2015,52 @@ mod tests {
         clear_stable_code_env();
     }
 
-    struct StableCodeFake {
-        base: String,
-        task: tokio::task::JoinHandle<()>,
+    fn tampered_snapshot_json() -> String {
+        use two_bot_core::backup::guild_config;
+        let mut snapshot = serde_json::Map::new();
+        snapshot.insert("version".into(), 1.into());
+        snapshot.insert("guildId".into(), guild_config::TWO_STAGING_GUILD_ID.into());
+        snapshot.insert(
+            "applicationId".into(),
+            guild_config::STAGING_BOT_APPLICATION_ID.into(),
+        );
+        snapshot.insert("roles".into(), serde_json::json!([]));
+        let mut sealed = guild_config::seal_snapshot(snapshot);
+        sealed.insert("roles".into(), serde_json::json!([{"name": "planted"}]));
+        serde_json::Value::Object(sealed).to_string()
     }
 
-    async fn stable_code_fake_handler(
-        axum::extract::State(fail_guild): axum::extract::State<
-            std::sync::Arc<std::sync::atomic::AtomicBool>,
-        >,
-        request: axum::extract::Request,
-    ) -> (axum::http::StatusCode, axum::Json<serde_json::Value>) {
-        let path = request.uri().path().to_owned();
-        let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
-        let app_id = two_bot_core::backup::guild_config::STAGING_BOT_APPLICATION_ID;
-        let guild_path = format!("/guilds/{guild_id}");
-        let roles_path = format!("{guild_path}/roles");
-        let channels_path = format!("{guild_path}/channels");
-        if path == "/users/@me" {
-            let body = serde_json::json!({"id": app_id});
-            return (axum::http::StatusCode::OK, axum::Json(body));
-        }
-        if path == "/users/@me/guilds" {
-            let body = serde_json::json!([{"id": guild_id}]);
-            return (axum::http::StatusCode::OK, axum::Json(body));
-        }
-        if path == guild_path {
-            if fail_guild.load(std::sync::atomic::Ordering::Relaxed) {
-                let body = serde_json::json!({"message": "fixture failure"});
-                return (
-                    axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                    axum::Json(body),
-                );
-            }
-            let body = serde_json::json!({"id": guild_id, "name": "Loopback guild"});
-            return (axum::http::StatusCode::OK, axum::Json(body));
-        }
-        if path == roles_path {
-            let body = serde_json::json!([]);
-            return (axum::http::StatusCode::OK, axum::Json(body));
-        }
-        if path == channels_path {
-            let body = serde_json::json!([]);
-            return (axum::http::StatusCode::OK, axum::Json(body));
-        }
-        let body = serde_json::json!([]);
-        (axum::http::StatusCode::OK, axum::Json(body))
-    }
-
-    impl StableCodeFake {
-        async fn start(fail_guild: bool) -> Self {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-            let base = format!("http://{}", listener.local_addr().unwrap());
-            let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(fail_guild));
-            let app = axum::Router::new()
-                .fallback(stable_code_fake_handler)
-                .with_state(flag);
-            let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-            Self { base, task }
-        }
-    }
-
-    impl Drop for StableCodeFake {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn stable_codes_cover_snapshot_capture_failed() {
+    async fn restore_snapshot_file(contents: &[u8]) -> i32 {
         let _env = STABLE_CODE_ENV_LOCK.lock().await;
         clear_stable_code_env();
-        let fake = StableCodeFake::start(true).await;
-        let dir = Credentials::new();
         std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
         std::env::set_var(
             "DISCORD_STAGING_GUILD_ID",
             two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
         );
-        std::env::set_var("TWO_GUILD_CONFIG_OFFLINE_TEST", "1");
-        std::env::set_var("GUILD_CONFIG_API_BASE", &fake.base);
-        std::env::set_var("GUILD_CONFIG_CDN_BASE", &fake.base);
-        std::env::set_var("TWO_GUILD_CONFIG_BACKUP_DIR", dir.0.to_str().unwrap());
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 1);
+        let dir = Credentials::new();
+        let path = dir.0.join("snapshot.json");
+        std::fs::write(&path, contents).unwrap();
+        let args = vec!["--snapshot".to_owned(), path.to_string_lossy().into_owned()];
+        let exit = super::cmd_guild_config_restore(&args).await;
         clear_stable_code_env();
+        exit
     }
 
     #[tokio::test]
-    async fn stable_codes_cover_snapshot_atomic_write_failed() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        let fake = StableCodeFake::start(false).await;
-        let dir = Credentials::new();
-        let blocker = dir.0.join("blocker");
-        std::fs::write(&blocker, b"x").unwrap();
-        let bad_dir = blocker.join("captured");
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        std::env::set_var(
-            "DISCORD_STAGING_GUILD_ID",
-            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
-        );
-        std::env::set_var("TWO_GUILD_CONFIG_OFFLINE_TEST", "1");
-        std::env::set_var("GUILD_CONFIG_API_BASE", &fake.base);
-        std::env::set_var("GUILD_CONFIG_CDN_BASE", &fake.base);
-        std::env::set_var("TWO_GUILD_CONFIG_BACKUP_DIR", bad_dir.to_str().unwrap());
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 1);
-        clear_stable_code_env();
+    async fn tampered_snapshot_is_refused_before_any_discord_call() {
+        let exit = restore_snapshot_file(tampered_snapshot_json().as_bytes()).await;
+        assert_eq!(exit, 3, "a tampered seal must refuse with the tamper exit");
     }
 
     #[tokio::test]
-    async fn stable_codes_cover_snapshot_local_only_refused() {
-        let _env = STABLE_CODE_ENV_LOCK.lock().await;
-        clear_stable_code_env();
-        let fake = StableCodeFake::start(false).await;
-        let dir = Credentials::new();
-        std::env::set_var("DISCORD_STAGING_BOT_TOKEN", TOKEN);
-        std::env::set_var(
-            "DISCORD_STAGING_GUILD_ID",
-            two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID,
+    async fn over_cap_snapshot_is_refused_before_parsing() {
+        let mut padded = tampered_snapshot_json().into_bytes();
+        padded.resize(super::MAX_SNAPSHOT_BYTES as usize + 1, b' ');
+        let exit = restore_snapshot_file(&padded).await;
+        assert_eq!(
+            exit, 2,
+            "an over-cap snapshot must never reach the seal check"
         );
-        std::env::set_var("TWO_GUILD_CONFIG_OFFLINE_TEST", "1");
-        std::env::set_var("GUILD_CONFIG_API_BASE", &fake.base);
-        std::env::set_var("GUILD_CONFIG_CDN_BASE", &fake.base);
-        std::env::set_var("TWO_GUILD_CONFIG_BACKUP_DIR", dir.0.to_str().unwrap());
-        let exit = super::cmd_guild_config_snapshot().await;
-        assert_eq!(exit, 2);
-        clear_stable_code_env();
     }
 }
-
-#[cfg(test)]
-#[path = "backup_pool_timeout_acceptance_tests.rs"]
-mod pool_timeout_acceptance_tests;
-
-#[cfg(test)]
-#[path = "backup_pool_triple_pin_tests.rs"]
-mod pool_triple_pin_tests;

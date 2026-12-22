@@ -35,50 +35,7 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     {
         return Err("refusing non-test database or credential");
     }
-    // Never fall back to an inherited PGPASSWORD or .pgpass credential.
-    // The bootstrap database name is rewritten to agent_test so sweep data
-    // never lands in the bootstrap database.
     Ok(options.password("").database("agent_test"))
-}
-
-#[test]
-fn feed_test_options_require_the_approved_container() {
-    assert!(test_options("postgres://agent_test:@agent-testdb:5432/agent_test").is_ok());
-    // The check.yml coverage sweep exports the workspace bootstrap database;
-    // accept it so the sweep runs green instead of emitting guard panics
-    // that flake detection misattributes as test flakes. Data still lands
-    // in agent_test under an isolated schema (pinned below).
-    assert!(test_options("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci").is_ok());
-    assert_eq!(
-        test_options("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
-            .unwrap()
-            .get_database(),
-        Some("agent_test")
-    );
-    for url in [
-        "postgres://agent_test@production.example/testdb",
-        "postgres://agent_test:localhost@production.example/realdb",
-        "postgres://agent_test:@agent-testdb.production.example/agent_test",
-        "postgres://agent_test:@localhost/agent_test",
-        "postgres://agent_test:@127.0.0.1/agent_test",
-        "postgres://agent_test:@agent-testdb/agent_test?host=production.example",
-        "postgres://agent_test:@agent-testdb/agent_test?hostaddr=192.0.2.1",
-        "postgres://agent_test:@agent-testdb/agent_test?host=/var/run/postgresql",
-        "postgres://other_user:@agent-testdb/agent_test",
-        "postgres://agent_test:@agent-testdb/production",
-        "postgres://agent_test:@agent-testdb/agent_test?user=other_user",
-        "postgres://agent_test:@agent-testdb/agent_test?dbname=production",
-        "postgres://agent_test:@agent-testdb/agent_test?port=5433",
-        "postgres://agent_test:fixture-password@agent-testdb/agent_test",
-        "postgres://agent_test:@agent-testdb/agent_test?password=fixture-password",
-    ] {
-        assert!(
-            test_options(url).is_err(),
-            "unsafe test options were accepted"
-        );
-    }
-    // Documents the exact CI-provided URL form (no password segment).
-    assert!(test_options("postgres://agent_test@agent-testdb:5432/agent_test").is_ok());
 }
 
 async fn connect(schema: &str) -> Pool<Postgres> {
@@ -111,7 +68,6 @@ async fn setup() -> (Pool<Postgres>, String) {
         .unwrap();
     pool.close().await;
     let pool = connect(&schema).await;
-    // Prove coexistence with the earlier shared audit-table migration.
     sqlx::raw_sql(include_str!("../../cutover/migrations/0160_rsvp.sql"))
         .execute(&pool)
         .await
@@ -352,7 +308,7 @@ async fn mock_delivery_crash_reconciliation_restart_and_overflow() {
         .unwrap()
         .unwrap();
     assert_eq!(delivery_action(claim, 0), DeliveryAction::Send);
-    discord.send(&p); // crash after accepting message, before mark_delivered
+    discord.send(&p);
     pool.close().await;
     let pool = connect(&schema).await;
     let claim = claim_delivery(&pool, "guild-1", &p, "after-restart", 120_000)

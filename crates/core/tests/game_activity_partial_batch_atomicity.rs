@@ -67,7 +67,6 @@ async fn partial_batch_failure_leaves_no_rows_committed_and_retry_counts_once() 
     let Some(db) = fixture().await else { return };
     let pool = db.pool();
 
-    // Empty input writes nothing; preserved while the retry contract lands.
     assert_eq!(
         upsert_guild_aggregates(pool, &[])
             .await
@@ -76,7 +75,6 @@ async fn partial_batch_failure_leaves_no_rows_committed_and_retry_counts_once() 
         "empty flush writes nothing"
     );
 
-    // Seed baseline: one titled row plus one untitled row for the guild.
     assert_eq!(
         upsert_guild_aggregates(
             pool,
@@ -95,8 +93,6 @@ async fn partial_batch_failure_leaves_no_rows_committed_and_retry_counts_once() 
         .expect("read baseline");
     assert_eq!(baseline.len(), 2, "baseline holds both seeded rows");
 
-    // Fixture-only failure: the later row is rejected after the earlier row
-    // would have committed under a row-at-a-time write.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "ALTER TABLE game_activity_guild_aggregates \
          ADD CONSTRAINT {FIXTURE_CONSTRAINT} CHECK (game <> '{POISON_GAME}')"
@@ -121,8 +117,6 @@ async fn partial_batch_failure_leaves_no_rows_committed_and_retry_counts_once() 
          or the whole-batch retry double-counts it"
     );
 
-    // Lift the transient failure and retry the identical batch: exactly one
-    // batch of counters lands, never the partial row plus the retry.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "ALTER TABLE game_activity_guild_aggregates DROP CONSTRAINT {FIXTURE_CONSTRAINT}"
     )))

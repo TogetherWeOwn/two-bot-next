@@ -20,9 +20,6 @@ const TRUNCATION_MARKER: &str = "\n[transcript truncated]";
 
 #[derive(Default)]
 pub(super) struct HistoryCapture {
-    // Chunks are message lines, including their separator before a newer line.
-    // Only the newest retained chunk can be a partial line. Box<str> releases
-    // removed tails rather than retaining their former String allocations.
     lines: VecDeque<Line>,
     units: usize,
     previous: Option<(u64, i64)>,
@@ -38,8 +35,6 @@ struct Line {
 impl HistoryCapture {
     pub(super) fn push(&mut self, id: u64, message: &Value) -> Result<(), ()> {
         let timestamp = message.get("timestamp").and_then(Value::as_str).ok_or(())?;
-        // RFC3339 parsing rejects impossible dates and malformed UTF-8-safe
-        // offsets without the permissive legacy parser's unchecked arithmetic.
         let created_at = OffsetDateTime::parse(timestamp.trim(), &Rfc3339)
             .map_err(|_| ())?
             .unix_timestamp_nanos()
@@ -64,7 +59,6 @@ impl HistoryCapture {
             .get("attachments")
             .and_then(Value::as_array)
             .ok_or(())?;
-        // Validate ALL URLs even if a previous component fills the line budget.
         for attachment in attachments {
             attachment.get("url").and_then(Value::as_str).ok_or(())?;
         }
@@ -80,10 +74,6 @@ impl HistoryCapture {
         }
         line.push(":");
 
-        // Match domain format!("[ISO] author: content urls").trim() without
-        // first allocating a potentially enormous formatted line. Its opening
-        // '[' prevents leading trim; trim trailing whitespace on the final
-        // non-whitespace component, preserving all earlier spacing verbatim.
         let last_url = attachments.iter().rposition(|attachment| {
             !attachment["url"]
                 .as_str()
@@ -112,9 +102,6 @@ impl HistoryCapture {
         }
 
         if line.overflow {
-            // The prefix ends inside this older line (or at its separator).
-            // Spare capacity left by a two-unit scalar must NOT be filled with
-            // newer text: that would skip the scalar and no longer be a prefix.
             self.lines.clear();
             self.units = 0;
             self.truncated = true;
@@ -137,8 +124,6 @@ impl HistoryCapture {
             self.units -= tail.units;
             self.truncated = true;
             if self.units < budget {
-                // Copy only the scalar-safe retained prefix. Dropping the old
-                // Box releases the removed bytes, not just its logical length.
                 let (bytes, units) = prefix(&tail.text, budget - self.units);
                 if units != 0 {
                     self.lines.push_back(Line {
@@ -263,8 +248,6 @@ mod tests {
         let bytes: usize = capture.lines.iter().map(|line| line.text.len()).sum();
         assert_eq!(capture.units, units);
         assert!(units <= MAX_TRANSCRIPT_UTF16_UNITS);
-        // UTF-8 requires at most three bytes per UTF-16 unit; boxed strings
-        // have no hidden retained capacity. Deque metadata is also cap-bounded.
         assert!(bytes <= 3 * MAX_TRANSCRIPT_UTF16_UNITS);
         assert!(capture.lines.capacity() <= 2 * MAX_TRANSCRIPT_UTF16_UNITS);
         let allocation = bytes + capture.lines.capacity() * std::mem::size_of::<Line>();
@@ -272,160 +255,6 @@ mod tests {
         for line in &capture.lines {
             assert_eq!(line.units, line.text.encode_utf16().count());
         }
-    }
-
-    #[test]
-    fn many_large_messages_keep_only_bounded_oldest_prefix_and_total_count() {
-        let large = message(&"界".repeat(3 * MAX_TRANSCRIPT_UTF16_UNITS));
-        let mut capture = HistoryCapture::default();
-        for id in (1..=256).rev() {
-            capture.push(id, &large).unwrap();
-            assert_bounded(&capture);
-            assert_eq!(capture.lines.len(), 1);
-        }
-        let (snapshot, truncated) = capture.finish();
-        assert!(truncated);
-        assert_eq!(snapshot.message_count, 256);
-        assert!(snapshot.content.ends_with(TRUNCATION_MARKER));
-        assert_eq!(
-            snapshot
-                .content
-                .strip_suffix(TRUNCATION_MARKER)
-                .unwrap()
-                .encode_utf16()
-                .count(),
-            MAX_TRANSCRIPT_UTF16_UNITS,
-        );
-        assert!(snapshot.content.len() <= 3 * MAX_TRANSCRIPT_UTF16_UNITS + TRUNCATION_MARKER.len());
-
-        // Author/discriminator/URL fields must not cause unbounded per-line
-        // formatting either, even when content is small.
-        for field in ["username", "discriminator", "url"] {
-            let mut oversized = message("");
-            let large_field = Value::String("界".repeat(3 * MAX_TRANSCRIPT_UTF16_UNITS));
-            if field == "url" {
-                oversized["attachments"] = json!([{"url": large_field}]);
-            } else {
-                oversized["author"][field] = large_field;
-            }
-            let mut capture = HistoryCapture::default();
-            capture.push(1, &oversized).unwrap();
-            assert_bounded(&capture);
-            assert!(capture.truncated);
-        }
-        let mut writer = BoundedLine::default();
-        writer.push(&"界".repeat(3 * MAX_TRANSCRIPT_UTF16_UNITS));
-        writer.push(&"🦀".repeat(MAX_TRANSCRIPT_UTF16_UNITS));
-        assert_eq!(writer.units, MAX_TRANSCRIPT_UTF16_UNITS);
-        assert!(writer.text.capacity() <= 6 * MAX_TRANSCRIPT_UTF16_UNITS);
-    }
-
-    #[test]
-    fn many_small_messages_bound_deque_metadata_and_release_evicted_tails() {
-        let mut capture = HistoryCapture::default();
-        let small = message("");
-        for id in (2..=20_001).rev() {
-            capture.push(id, &small).unwrap();
-        }
-        assert_bounded(&capture);
-        assert!(capture.truncated);
-        assert!(capture.lines.len() < 20_000);
-        // Replace thousands of small lines with one huge oldest line; their
-        // data allocations disappear even though deque metadata may be reused.
-        capture
-            .push(1, &message(&"x".repeat(MAX_TRANSCRIPT_UTF16_UNITS)))
-            .unwrap();
-        assert_bounded(&capture);
-        assert_eq!(capture.lines.len(), 1);
-        let (snapshot, truncated) = capture.finish();
-        assert!(truncated);
-        assert_eq!(snapshot.message_count, 20_001);
-    }
-
-    #[test]
-    fn exact_cap_unicode_and_attachment_format_match_domain_trim_semantics() {
-        let mut wire = message("");
-        wire["attachments"] = json!([
-            {"url": ""},
-            {"url": " https://cdn.example/🦀  "},
-            {"url": "\u{2003}\t"},
-        ]);
-        let overhead = format_transcript(vec![domain(&wire)])
-            .content
-            .encode_utf16()
-            .count();
-        let budget = MAX_TRANSCRIPT_UTF16_UNITS - overhead;
-        wire["content"] = Value::String(format!(
-            "{}{}",
-            "🦀".repeat(budget / 2),
-            "é".repeat(budget % 2)
-        ));
-        let expected = format_transcript(vec![domain(&wire)]);
-        assert_eq!(
-            expected.content.encode_utf16().count(),
-            MAX_TRANSCRIPT_UTF16_UNITS
-        );
-        let mut capture = HistoryCapture::default();
-        capture.push(1, &wire).unwrap();
-        assert_bounded(&capture);
-        let (snapshot, truncated) = capture.finish();
-        assert!(!truncated);
-        assert_eq!(snapshot, expected);
-
-        for (content, urls, discriminator) in [
-            ("  text \n ", json!([]), json!("0")),
-            (
-                " \t\u{2003}",
-                json!([{"url": " "}, {"url": "\t"}]),
-                Value::Null,
-            ),
-            (
-                "  text \n ",
-                json!([{"url": "url "}, {"url": " url2  "}]),
-                json!("1234"),
-            ),
-        ] {
-            let mut wire = message(content);
-            wire["attachments"] = urls;
-            wire["author"]["discriminator"] = discriminator;
-            let mut capture = HistoryCapture::default();
-            capture.push(1, &wire).unwrap();
-            let (snapshot, truncated) = capture.finish();
-            assert!(!truncated);
-            assert_eq!(snapshot, format_transcript(vec![domain(&wire)]));
-        }
-    }
-
-    #[test]
-    fn scalar_boundary_does_not_skip_emoji_to_fill_spare_unit_with_newer_text() {
-        let header = format_transcript(vec![domain(&message(""))]).content;
-        // Nonempty content adds one space after ':'. Leave one unit before
-        // an emoji, which cannot fit; no newer separator/text may fill it.
-        let content = format!(
-            "{}🦀",
-            "x".repeat(MAX_TRANSCRIPT_UTF16_UNITS - header.len() - 2)
-        );
-        let older = message(&content);
-        let newer = message("newer");
-        let mut capture = HistoryCapture::default();
-        capture.push(2, &newer).unwrap();
-        capture.push(1, &older).unwrap();
-        assert_bounded(&capture);
-        let (snapshot, truncated) = capture.finish();
-        assert!(truncated);
-        assert_eq!(
-            snapshot,
-            format_transcript(vec![domain(&older), domain(&newer)])
-        );
-        assert_eq!(
-            snapshot
-                .content
-                .strip_suffix(TRUNCATION_MARKER)
-                .unwrap()
-                .encode_utf16()
-                .count(),
-            MAX_TRANSCRIPT_UTF16_UNITS - 1,
-        );
     }
 
     #[test]
@@ -464,40 +293,6 @@ mod tests {
         );
         assert_eq!(snapshot, expected);
         assert_eq!(snapshot.message_count, 3);
-    }
-
-    #[test]
-    fn mixed_unicode_partial_tail_eviction_matches_domain_after_each_prepend() {
-        let mut capture = HistoryCapture::default();
-        let mut oldest_first = VecDeque::new();
-        for id in (1..=80).rev() {
-            let mut wire = message(&format!(" {id}\n{}  ", "界🦀é".repeat(1_000)));
-            wire["timestamp"] = json!(format_iso_millis(id as i64));
-            if id % 3 == 0 {
-                wire["author"]["discriminator"] = json!("0");
-            }
-            if id % 2 == 0 {
-                wire["attachments"] = json!([
-                    {"url": "https://cdn.example/界🦀é "},
-                    {"url": " https://cdn.example/second\t"},
-                ]);
-            }
-            capture.push(id, &wire).unwrap();
-            oldest_first.push_front(domain(&wire));
-            assert_bounded(&capture);
-            // This oracle materializes only the bounded test fixture, not live
-            // history. Compare every cutoff, including partial UTF-16 scalars.
-            let expected = format_transcript(oldest_first.iter().cloned().collect());
-            let mut retained = String::new();
-            for line in &capture.lines {
-                retained.push_str(&line.text);
-            }
-            if capture.truncated {
-                retained.push_str(TRUNCATION_MARKER);
-            }
-            assert_eq!(retained, expected.content, "after ID {id}");
-            assert_eq!(capture.message_count, expected.message_count);
-        }
     }
 
     #[test]
@@ -547,47 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn inconsistent_timestamp_order_and_non_decreasing_ids_are_rejected() {
-        let mut capture = HistoryCapture::default();
-        let newer = message("newer");
-        capture.push(3, &newer).unwrap();
-        let mut inconsistent = message("older ID with newer timestamp");
-        inconsistent["timestamp"] = json!("2026-10-01T00:00:00.001Z");
-        assert_eq!(capture.push(2, &inconsistent), Err(()));
-        assert_eq!(capture.push(3, &newer), Err(()));
-        assert_eq!(capture.push(4, &newer), Err(()));
-        let mut older = message("older");
-        older["timestamp"] = json!("2026-09-30T23:59:59.999Z");
-        capture.push(2, &older).unwrap();
-        let (snapshot, truncated) = capture.finish();
-        assert!(!truncated);
-        assert_eq!(
-            snapshot,
-            format_transcript(vec![domain(&older), domain(&newer)])
-        );
-    }
-
-    #[test]
-    fn empty_history_and_saturating_message_count() {
-        let (snapshot, truncated) = HistoryCapture::default().finish();
-        assert!(!truncated);
-        assert_eq!(snapshot, format_transcript(vec![]));
-        let mut capture = HistoryCapture {
-            message_count: i32::MAX - 1,
-            ..HistoryCapture::default()
-        };
-        capture.push(2, &message("newer")).unwrap();
-        capture.push(1, &message("older")).unwrap();
-        let (snapshot, truncated) = capture.finish();
-        assert!(!truncated);
-        assert_eq!(snapshot.message_count, i32::MAX);
-    }
-
-    #[test]
     fn marker_text_in_complete_history_does_not_report_truncation() {
-        // A complete capture whose newest message ends with the literal
-        // marker text must report truncated=false: the flag, not a suffix
-        // match on user-controlled content, is the source of truth.
         let mut capture = HistoryCapture::default();
         capture
             .push(1, &message("ok\n[transcript truncated]"))

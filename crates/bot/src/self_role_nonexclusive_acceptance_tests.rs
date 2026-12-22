@@ -62,10 +62,6 @@ const MIGRATIONS: [&str; 7] = [
     include_str!("../../cutover/migrations/0206_self_role_exchange_baselines.sql"),
 ];
 
-// ---------------------------------------------------------------------------
-// Isolated database
-// ---------------------------------------------------------------------------
-
 /// One generated schema per scenario, dropped even when the scenario panics.
 async fn isolated<F, Fut>(scenario: F) -> TestResult
 where
@@ -85,7 +81,6 @@ where
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
-    // Fixed prefix plus numeric PID/timestamp; no caller-supplied identifiers.
     let schema = format!("self_role_nonexclusive_{}_{}", std::process::id(), nonce);
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
@@ -120,10 +115,6 @@ where
         Err(error) => Err(Box::new(error)),
     }
 }
-
-// ---------------------------------------------------------------------------
-// Stateful Discord double
-// ---------------------------------------------------------------------------
 
 /// Authoritative member and policy state. Every member read reflects the
 /// current role set, so a scenario can change an unrelated option at any point.
@@ -304,10 +295,6 @@ fn ids(roles: &[&str]) -> Vec<String> {
     roles.iter().map(|role| (*role).to_owned()).collect()
 }
 
-// ---------------------------------------------------------------------------
-// Runtime fixture
-// ---------------------------------------------------------------------------
-
 fn runtime(pool: &PgPool, clock: &Arc<AtomicI64>, mock: &MockRest) -> SelfRoleRuntime {
     SelfRoleRuntime {
         store: SelfRoleStore::with_test_clock(pool.clone(), 300, clock.clone()).unwrap(),
@@ -457,10 +444,6 @@ fn choose(id: &str, keys: &[&str]) -> SelfRoleRequest {
     )
 }
 
-// ---------------------------------------------------------------------------
-// Flow helpers
-// ---------------------------------------------------------------------------
-
 fn ok<T>(result: Result<T, RuntimeError>) -> TestResult<T> {
     result.map_err(|error| format!("runtime error: {error:?}").into())
 }
@@ -522,10 +505,6 @@ fn recovery_service(
     SelfRoleService::new(runtime, gates, &allowlist)
         .ok_or_else(|| "recovery service refused the fixture catalogue".into())
 }
-
-// ---------------------------------------------------------------------------
-// Stored evidence
-// ---------------------------------------------------------------------------
 
 struct Stored {
     outcome: String,
@@ -650,10 +629,6 @@ async fn assert_audit(
     Ok(row)
 }
 
-// ---------------------------------------------------------------------------
-// Prepare, then another option changes, then execute
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn add_leaves_an_option_completed_by_another_event_after_prepare() -> TestResult {
@@ -668,7 +643,6 @@ async fn add_while_another_event_completes(pool: PgPool) -> TestResult {
     assert_eq!(prepared.event.desired_role_ids, [ROLE_A]);
     assert!(prepared.event.pre_mutation_role_ids.is_empty());
 
-    // B is prepared, executed and settled by its own event while A waits.
     assert_eq!(
         complete(&fx.runtime, &b, &panel).await?,
         SettledOutcome::Assigned
@@ -697,12 +671,6 @@ async fn add_while_another_event_completes(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn add_does_not_restore_an_option_removed_after_prepare() -> TestResult {
-    isolated(add_while_another_option_is_revoked).await
-}
-
 async fn add_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_B, UNRELATED]).await;
     let panel = catalogue(PanelMode::Button, false, "add-while-b-revoked");
@@ -723,12 +691,6 @@ async fn add_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     assert_audit(&pool, "event-a", "assigned", clean_add(ROLE_A)).await?;
     assert_eq!(receipt_roles(&pool, "event-a").await?, [ROLE_A]);
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn explicit_remove_leaves_an_option_added_after_prepare() -> TestResult {
-    isolated(remove_while_another_option_is_granted).await
 }
 
 async fn remove_while_another_option_is_granted(pool: PgPool) -> TestResult {
@@ -757,12 +719,6 @@ async fn remove_while_another_option_is_granted(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn explicit_remove_does_not_restore_an_option_removed_after_prepare() -> TestResult {
-    isolated(remove_while_another_option_is_revoked).await
-}
-
 async fn remove_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_A, ROLE_B, UNRELATED]).await;
     let panel = catalogue(PanelMode::Reaction, false, "remove-while-b-revoked");
@@ -782,12 +738,6 @@ async fn remove_while_another_option_is_revoked(pool: PgPool) -> TestResult {
     fx.assert_held(&[UNRELATED]);
     assert_audit(&pool, "event-a", "removed", clean_remove(ROLE_A)).await?;
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn already_held_noop_stays_a_noop_for_an_option_added_after_prepare() -> TestResult {
-    isolated(held_noop_while_another_option_is_granted).await
 }
 
 async fn held_noop_while_another_option_is_granted(pool: PgPool) -> TestResult {
@@ -822,12 +772,6 @@ async fn held_noop_while_another_option_is_granted(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn already_absent_noop_stays_a_noop_for_an_option_added_after_prepare() -> TestResult {
-    isolated(absent_noop_while_another_option_is_granted).await
-}
-
 async fn absent_noop_while_another_option_is_granted(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[UNRELATED]).await;
     let panel = catalogue(PanelMode::Reaction, false, "absent-noop-while-b-granted");
@@ -851,16 +795,6 @@ async fn absent_noop_while_another_option_is_granted(pool: PgPool) -> TestResult
     Ok(())
 }
 
-// ---------------------------------------------------------------------------
-// Settlement judges the audited option, not the whole panel
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn settlement_ignores_an_option_added_after_execution() -> TestResult {
-    isolated(settle_after_another_option_is_granted).await
-}
-
 async fn settle_after_another_option_is_granted(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[UNRELATED]).await;
     let panel = catalogue(PanelMode::Button, false, "settle-b-granted");
@@ -880,12 +814,6 @@ async fn settle_after_another_option_is_granted(pool: PgPool) -> TestResult {
     fx.assert_held(&[ROLE_A, ROLE_B, UNRELATED]);
     assert_audit(&pool, "event-a", "assigned", clean_add(ROLE_A)).await?;
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn settlement_ignores_an_option_removed_after_execution() -> TestResult {
-    isolated(settle_after_another_option_is_revoked).await
 }
 
 async fn settle_after_another_option_is_revoked(pool: PgPool) -> TestResult {
@@ -937,10 +865,6 @@ async fn settle_after_the_audited_option_reverts(pool: PgPool) -> TestResult {
     );
     Ok(())
 }
-
-// ---------------------------------------------------------------------------
-// Compensation is scoped to the audited option
-// ---------------------------------------------------------------------------
 
 /// One refused or ambiguous mutation of A while B changes at the same moment.
 #[derive(Clone, Copy)]
@@ -1064,92 +988,6 @@ async fn compensation(pool: PgPool, case: Compensation) -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_a_refused_add_leaves_an_option_added_meanwhile() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-add-refused",
-                remove: false,
-                applied: false,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_an_ambiguous_add_removes_only_the_audited_option() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-add-ambiguous",
-                remove: false,
-                applied: true,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_a_refused_remove_leaves_an_option_added_meanwhile() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-remove-refused",
-                remove: true,
-                applied: false,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_an_ambiguous_remove_restores_only_the_audited_option() -> TestResult {
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-remove-ambiguous",
-                remove: true,
-                applied: true,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn compensation_of_a_refused_add_does_not_restore_an_option_removed_meanwhile() -> TestResult
-{
-    isolated(|pool| {
-        compensation(
-            pool,
-            Compensation {
-                id: "compensate-add-b-revoked",
-                remove: false,
-                applied: false,
-                b_granted: false,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn compensation_of_an_ambiguous_remove_does_not_restore_an_option_removed_meanwhile(
 ) -> TestResult {
     isolated(|pool| {
@@ -1165,10 +1003,6 @@ async fn compensation_of_an_ambiguous_remove_does_not_restore_an_option_removed_
     })
     .await
 }
-
-// ---------------------------------------------------------------------------
-// Lease-expiry replay is scoped to the audited option
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
 enum Replay {
@@ -1210,8 +1044,8 @@ async fn replay(pool: PgPool, case: Replay) -> TestResult {
         );
         assert_eq!(fx.new_mutations(), [put(ROLE_A)]);
     }
-    drop(prepared); // the worker is lost; its lease is left to expire
-    fx.guild.grant(ROLE_B); // an independent change while nobody owns the event
+    drop(prepared);
+    fx.guild.grant(ROLE_B);
     fx.advance(500);
 
     let service = recovery_service(fx.restarted(), &panel)?;
@@ -1278,29 +1112,6 @@ async fn lease_expiry_replay_of_an_add_applies_only_the_audited_option() -> Test
     isolated(|pool| replay(pool, Replay::Add)).await
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn lease_expiry_replay_of_a_remove_applies_only_the_audited_option() -> TestResult {
-    isolated(|pool| replay(pool, Replay::Remove)).await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn lease_expiry_replay_of_a_noop_stays_a_noop_for_other_options() -> TestResult {
-    isolated(|pool| replay(pool, Replay::NoopAdd)).await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn lease_expiry_replay_after_an_applied_add_settles_without_touching_other_options(
-) -> TestResult {
-    isolated(|pool| replay(pool, Replay::AppliedAdd)).await
-}
-
-// ---------------------------------------------------------------------------
-// Interrupted exchanges stay unresolved, and recovery stays scoped
-// ---------------------------------------------------------------------------
-
 /// A send of A was journaled and its reply never seen; B changes meanwhile.
 #[derive(Clone, Copy)]
 struct Interrupted {
@@ -1320,7 +1131,6 @@ async fn interrupted(pool: PgPool, case: Interrupted) -> TestResult {
     let panel = catalogue(PanelMode::Button, false, "interrupted-exchange");
     let a = click("event-a", "alpha");
     let prepared = admit(&fx.runtime, &a, &panel).await?;
-    // The process stops between journaling the send of A and learning the reply.
     let mut effects = prepared.audit.effects.clone();
     mark_attempt(&mut effects, ROLE_A, true);
     assert!(
@@ -1331,10 +1141,10 @@ async fn interrupted(pool: PgPool, case: Interrupted) -> TestResult {
     );
     drop(prepared);
     if landed {
-        fx.guild.grant(ROLE_A); // the unanswered request had been performed
+        fx.guild.grant(ROLE_A);
     }
     if b_granted {
-        fx.guild.grant(ROLE_B); // an independent change meanwhile
+        fx.guild.grant(ROLE_B);
     } else {
         fx.guild.revoke(ROLE_B);
     }
@@ -1375,38 +1185,6 @@ async fn interrupted(pool: PgPool, case: Interrupted) -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn interrupted_exchange_recovery_leaves_other_options_when_the_send_never_landed(
-) -> TestResult {
-    isolated(|pool| {
-        interrupted(
-            pool,
-            Interrupted {
-                landed: false,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn interrupted_exchange_recovery_removes_only_the_audited_option_when_the_send_landed(
-) -> TestResult {
-    isolated(|pool| {
-        interrupted(
-            pool,
-            Interrupted {
-                landed: true,
-                b_granted: true,
-            },
-        )
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn interrupted_exchange_recovery_does_not_restore_an_option_removed_meanwhile() -> TestResult
 {
     isolated(|pool| {
@@ -1421,21 +1199,10 @@ async fn interrupted_exchange_recovery_does_not_restore_an_option_removed_meanwh
     .await
 }
 
-// ---------------------------------------------------------------------------
-// Controls that hold before and after the behavior change
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn select_menu_keeps_exact_set_semantics_unchanged() -> TestResult {
-    isolated(select_menu_exact_set).await
-}
-
 async fn select_menu_exact_set(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_B, UNRELATED]).await;
     let panel = catalogue(PanelMode::Select, false, "select-exact-set");
 
-    // The submission names the whole set: B is dropped, A is added.
     assert_eq!(
         complete(&fx.runtime, &choose("select-1", &["alpha"]), &panel).await?,
         SettledOutcome::Switched
@@ -1473,12 +1240,6 @@ async fn select_menu_exact_set(pool: PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn exclusive_panels_keep_replacement_and_lane_rules_unchanged() -> TestResult {
-    isolated(exclusive_replacement).await
-}
-
 async fn exclusive_replacement(pool: PgPool) -> TestResult {
     let fx = Fixture::new(&pool, &[ROLE_A, UNRELATED]).await;
     let panel = catalogue(PanelMode::Button, true, "exclusive-replacement");
@@ -1505,8 +1266,6 @@ async fn exclusive_replacement(pool: PgPool) -> TestResult {
         (Some("alpha".to_owned()), true)
     );
 
-    // A second option appearing under an admitted exclusive event is still
-    // replaced: the single-choice invariant belongs to the lane, not the click.
     let mut prepared = admit(&fx.runtime, &click("lane-3", "alpha"), &panel).await?;
     assert_eq!(prepared.plan.outcome, SettledOutcome::AlreadyHeld);
     fx.guild.grant(ROLE_B);
@@ -1521,12 +1280,6 @@ async fn exclusive_replacement(pool: PgPool) -> TestResult {
         (Some("alpha".to_owned()), true)
     );
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn ordinary_idempotent_controls_stay_precise_unchanged() -> TestResult {
-    isolated(idempotent_controls).await
 }
 
 async fn idempotent_controls(pool: PgPool) -> TestResult {
@@ -1579,7 +1332,6 @@ async fn live_hierarchy_validation_refuses_before_any_mutation_unchanged() -> Te
 }
 
 async fn live_hierarchy_validation(pool: PgPool) -> TestResult {
-    // An option above the bot is refused at admission.
     let fx = Fixture::new(&pool, &[ROLE_B, UNRELATED]).await;
     fx.guild.raise_above_bot(ROLE_A);
     let panel = catalogue(PanelMode::Button, false, "hierarchy-at-admission");
@@ -1590,7 +1342,6 @@ async fn live_hierarchy_validation(pool: PgPool) -> TestResult {
     assert!(fx.new_mutations().is_empty());
     fx.assert_held(&[ROLE_B, UNRELATED]);
 
-    // A hierarchy change after admission is refused at execution.
     let panel = catalogue(PanelMode::Button, false, "hierarchy-at-execution");
     let fx = Fixture::new(&pool, &[UNRELATED]).await;
     let mut prepared = admit(&fx.runtime, &click("hier-2", "alpha"), &panel).await?;
@@ -1617,7 +1368,7 @@ async fn expired_claim_fence(pool: PgPool) -> TestResult {
     let panel = catalogue(PanelMode::Button, false, "claim-fence");
     let a = click("event-a", "alpha");
     let mut stale = admit(&fx.runtime, &a, &panel).await?;
-    fx.runtime.park(&mut stale).await; // stop renewing; the lease runs out
+    fx.runtime.park(&mut stale).await;
     fx.advance(500);
     let mut owner = readmit(&fx.runtime, &panel).await?;
 

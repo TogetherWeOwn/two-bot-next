@@ -1,5 +1,4 @@
 #!/usr/bin/env python3
-"""Resolve a digest's production SHA using passive /readyz or recorded Deployments."""
 
 import json
 import os
@@ -16,7 +15,6 @@ SHA = re.compile(r"[0-9a-f]{40}")
 
 
 def live_revision(worker_url):
-    """The live /readyz build revision, or an empty string when unreadable."""
     worker_url = worker_url.strip().rstrip("/")
     try:
         parsed = urllib.parse.urlsplit(worker_url)

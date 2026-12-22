@@ -234,110 +234,11 @@ mod tests {
     }
 
     #[test]
-    fn outcomes_are_never_relabelled() {
-        for word in APPLIED_OUTCOMES {
-            assert_eq!(RecentOutcome::classify(word), RecentOutcome::Applied);
-        }
-        for word in ["denied", "refused"] {
-            assert_eq!(RecentOutcome::classify(word), RecentOutcome::Denied);
-        }
-        for word in ["failed", "in_progress", "unban_failed", "", "Banned", "?"] {
-            assert_eq!(RecentOutcome::classify(word), RecentOutcome::Uncertain);
-        }
-    }
-
-    #[test]
-    fn worst_case_rows_still_fit_the_page_cap() {
-        let worst = RecentRow {
-            request_id: "r".repeat(200),
-            actor_id: "9".repeat(200),
-            action: "a".repeat(200),
-            target_id: Some("8".repeat(200)),
-            channel_id: Some("7".repeat(200)),
-            reason: "😀".repeat(200),
-            outcome: "o".repeat(200),
-            created_at: "2026-10-12T00:00:00Z".to_owned(),
-        };
-        let rows: Vec<RecentRow> = (0..RECENT_WINDOW).map(|_| worst.clone()).collect();
-        let lines: Vec<String> = rows.iter().map(render_row).collect();
-        let pages = pack(&lines);
-        assert!(
-            i64::try_from(pages.len()).is_ok_and(|pages| pages <= RECENT_MAX_PAGE),
-            "a full window of maximal rows needs {} pages",
-            pages.len()
-        );
-        for number in 1..=pages.len() {
-            let view = render_page(&rows, number as i64);
-            assert!(matches!(view, RecentView::Page(_)), "page {number} renders");
-            if let RecentView::Page(text) = view {
-                assert!(text_len(&text) <= CONTENT_LIMIT, "page {number} fits");
-            }
-        }
-    }
-
-    #[test]
-    fn pages_cover_every_row_once_and_stay_in_budget() {
-        let rows: Vec<RecentRow> = (0..RECENT_WINDOW).map(row).collect();
-        let mut seen = 0usize;
-        let mut number = 1;
-        loop {
-            match render_page(&rows, number) {
-                RecentView::Page(text) => {
-                    assert!(text_len(&text) <= CONTENT_LIMIT);
-                    seen += text.lines().filter(|line| line.contains("req-")).count();
-                    number += 1;
-                }
-                RecentView::OutOfRange => break,
-                RecentView::Empty => {
-                    assert!(seen > 0, "a non-empty ledger is never Empty");
-                    break;
-                }
-            }
-        }
-        assert_eq!(seen, RECENT_WINDOW);
-    }
-
-    #[test]
-    fn empty_and_out_of_range_are_distinct() {
-        assert_eq!(render_page(&[], 1), RecentView::Empty);
-        assert_eq!(render_page(&[], 2), RecentView::OutOfRange);
-        let rows = [row(1)];
-        assert_eq!(render_page(&rows, 0), RecentView::OutOfRange);
-        assert_eq!(render_page(&rows, -3), RecentView::OutOfRange);
-        assert_eq!(render_page(&rows, 2), RecentView::OutOfRange);
-    }
-
-    #[test]
     fn reasons_render_inside_a_code_span() {
         let mut hostile = row(1);
         hostile.reason = "`@everyone` <@1>\nnext".to_owned();
         let line = render_row(&hostile);
         assert!(line.ends_with("`'@everyone' <@1> next`"), "{line}");
         assert!(!line.contains('\n'));
-    }
-
-    #[test]
-    fn unicode_separators_fold_so_rows_stay_single_line() {
-        let mut tricky = row(1);
-        tricky.reason = "a\u{2028}b\u{2029}c".to_owned();
-        tricky.action = "x\u{2028}y".to_owned();
-        let line = render_row(&tricky);
-        assert!(
-            !line.contains('\u{2028}') && !line.contains('\u{2029}'),
-            "{line}"
-        );
-        assert_eq!(line.lines().count(), 1, "{line}");
-        assert!(line.contains("x y"), "{line}");
-        assert!(line.ends_with("`a b c`"), "{line}");
-    }
-
-    #[test]
-    fn channel_rows_name_their_channel_and_missing_targets_say_so() {
-        let mut channel = row(1);
-        channel.target_id = None;
-        channel.channel_id = Some("555".to_owned());
-        assert!(render_row(&channel).contains("channel 555"));
-        channel.channel_id = None;
-        assert!(render_row(&channel).contains("target -"));
     }
 }

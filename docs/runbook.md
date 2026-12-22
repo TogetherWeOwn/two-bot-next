@@ -115,8 +115,8 @@ it runs the gateway/HTTP service; there is **no `serve` or `restart` subcommand*
 Use the top-level help above: backup subcommands do not implement per-command
 `--help`, despite the old comment in `backup_cli.rs`.
 
-For read-only admin change history, see the compact [ops audit contract](ops-control.md)
-(response allowlist, byte/row bounds, refusal actions and offline checks).
+For read-only admin change history, see the `/ops/audit` contract in
+[ops-control.ts](../wrangler/src/ops-control.ts).
 
 ## Is it alive?
 
@@ -206,9 +206,7 @@ read-only `CLOUDFLARE_API_TOKEN` can query without starting the container:
 `python3 scripts/container_stdout_read.py --service <container-application-id>`
 (see [Reading container stdout](startup-diagnostics.md#reading-container-stdout)).
 That script keeps each line's message and a fixed allowlist of fields that excludes
-`voice_event`; it can find a voice line by message, and the
-[staging voice-event verification](staging-voice-event-verification.md) dashboard procedure
-reads the `voice_event` field.
+`voice_event`; it can find a voice line by message but cannot show that field.
 
 Rust uses JSON `tracing` logs, configured by `RUST_LOG`, fallback
 `error,two_bot={LOG_LEVEL:-info}` (dependency crates stay ERROR-only unless
@@ -244,8 +242,7 @@ The DO renews activity and probes `/readyz` every `KEEPALIVE_SECONDS` (default
 60); `sleepAfter` is 30 minutes. Outbound gateway traffic alone does not keep
 an idle container awake. Do not disable the keepalive or increase capacity
 without measured evidence. `lite`, `max_instances=1` is the declared placement,
-not a measurement or B2 acceptance criterion. B2 requires flat memory and has
-no accepted numeric RSS threshold; see [staging soak](staging-soak.md).
+not a measurement. There is no accepted numeric RSS threshold.
 
 ### Sustained-unready alerts
 
@@ -418,30 +415,17 @@ headers) are not counted here; they surface through job timeout classes.
 
 First response: read the hot route from the `route` label on
 `two_bot_rest_requests_total{route,result="5xx"}` via the authorized
-`/ops/metrics` scrape; confirm whether a deploy or promotion is in progress
-(check the staging workflow result and recent merges — a fresh deploy can
+`/ops/metrics` scrape; confirm whether a deploy is in progress
+(check the `deploy-production` run and recent merges — a fresh deploy can
 explain a new hot route). Do not replay uncertain writes: a 5xx leaves the
 effect unknown, so reconcile through the recorded disposition before retrying
 anything the burst may have executed twice.
 
 Evaluate rollback when the burst starts with the deployed revision: compare the
-alert's first-firing window with the staging-rollout evidence (or the gated
-production run) for that SHA. A 5xx share introduced by a promotion stage
-requires a manual rollback decision unless the staging `error_rate_gate`
-step invokes the `evaluatePromotionGate` helper
-(`wrangler/src/alert-rules.ts`, 5xx-only, via
-`wrangler/scripts/promotion-error-gate.mjs`) and fails on its verdict. When
-that gate fails, the existing staging auto-rollback restores the recorded
-pre-promote Worker version and container image; a manual rollback names the
-recorded Worker version and container image from the failed run's snapshot.
-The gate enforces live traffic only once the `STAGING_METRICS_SCRAPE_TOKEN`
-secret is provisioned — without it the step records a skip, and the
-dispatch-only `inject_error_rate_spike` input judges a rehearsal firing to
-prove the rollback chain (see `docs/runbook-observability.md` for the exact
-coverage limits). A live window with fewer than 10 REST requests records
-`insufficient_data`, never a pass, so only a `pass` with `rest_requests >= 10`
-counts as enforcement proof. Production has no error-rate gate: a burst on the
-production revision still needs a manual rollback decision. A burst on an
+alert's first-firing window with the merge that deployed that SHA. Only a failed
+deploy rolls back on its own (the `rollback` job in `deploy-production.yml`); a
+burst after a successful deploy needs a manual rollback decision (see
+[Redeploy and rollback](#redeploy-and-rollback)). A burst on an
 unchanged revision is a Discord incident or a dependency regression, not a
 rollback.
 
@@ -480,7 +464,7 @@ component separately. That fatal latch refuses all new REST attempts, including
 essential acknowledgements. Once outstanding responses finish and the window
 drains, the breaker closes and this ticket resolves even while the token latch
 stays set and readiness stays **503**. **Ticket resolution is not REST recovery.**
-Follow the [fatal-token procedure](rest-guard.md#fatal-bot-token-and-readiness):
+Follow the fatal-token procedure:
 the authorized credential operator verifies provisioning/token validity, then
 restarts with corrected configuration. Waiting for the window cannot clear
 the token latch; never automatically rotate a token or bypass the guard.
@@ -508,8 +492,7 @@ malformed or failed scrapes hold the page without manufacturing recovery.
 First response: stop retries at once — every retry refuses and burns no
 budget, but it pages the same incident. Read the `discord_token_invalid` log
 line and confirm `/readyz` shows `token_invalid` down via the keepalive
-breakdown. Then follow the [fatal-token
-procedure](rest-guard.md#fatal-bot-token-and-readiness): the authorized
+breakdown. Then follow the fatal-token procedure: the authorized
 credential operator verifies provisioning/token validity under the normal
 credential approval procedure, then restarts with the corrected configuration.
 Never log, swap in an unrelated credential, or automatically rotate a token.
@@ -614,8 +597,8 @@ It means every checkout is held — new queries wait rather than fail fast —
 not proof that the database itself is down (pool gauges
 sample SQLx bookkeeping, not DB reachability).
 
-First response: check the affected provider's status (PlanetScale for
-production, Neon for staging) before touching the bot; then look at recent
+First response: check PlanetScale's status (staging and production both run
+on it) before touching the bot; then look at recent
 deploys for a change that could hold checkouts open (new query path, widened
 job fan-out, a job whose cadence no longer matches its duration). Compare
 against the scrape window — a short burst that self-clears across the next
@@ -641,8 +624,8 @@ than firing, and a slow trickle below threshold stays silent. Failed jobs
 may also surface through `job_consecutive_failures`; that rule does not
 cover every storage path.
 
-First response: check the affected provider's status (PlanetScale for
-production, Neon for staging) before touching the bot; then correlate with
+First response: check PlanetScale's status (staging and production both run
+on it) before touching the bot; then correlate with
 the `op` label and recent deploys (a new query path or migration can explain
 a fresh error burst). For voice actor load failures, read `voice actor load
 failed; retrying with capped backoff` in container stdout (or `voice actor
@@ -688,9 +671,7 @@ fix belongs to the on-call engineer, not another redeploy.
 Voice room lifecycle failures between two keepalive samples
 (`two_bot_voice_operations_total`, `two_bot_voice_dead_letters_total`,
 `two_bot_voice_orphans_total`, `two_bot_voice_vote_kick_total`). Fires when failed operations exceed 5% of
-room operations with at least 10 operations in the window (the T3 room
-create/move/delete budget in
-[voice-cutover-rollback-triggers.md](voice-cutover-rollback-triggers.md)),
+room operations with at least 10 operations in the window,
 when any new dead-letter (a queue write that exhausted 10 attempts) or
 orphan (an untracked creator-channel orphan needing manual deletion)
 appears — so a low-volume stranded-member failure still pages — or when any
@@ -718,9 +699,7 @@ First response: scope the failing operation from the `op`/`outcome` labels
 on `two_bot_voice_operations_total` and the `outcome` label on
 `two_bot_voice_vote_kick_total` via the authorized `/ops/metrics`
 scrape; confirm no deploy is in progress; then read the container logs for
-the matching `voice_event="voice_operation"` warn lines (see the lifecycle
-signal inventory in
-[voice-lifecycle-alert-drill.md](voice-lifecycle-alert-drill.md)). Do not
+the matching `voice_event="voice_operation"` warn lines. Do not
 retry uncertain room writes, replay member moves, or delete untracked
 channels by hand — untracked-channel deletion by the bot is never allowed.
 
@@ -739,8 +718,9 @@ Creator joins are burning the 99.5%-moved-within-5 s error budget faster than
 refusal, failed move and slow (>5 s) move is burn. Each window needs at least
 10 genuine joins and two bad moves; one event alone cannot page or ticket.
 Receive counters lag one scrape so an in-flight move can complete. After startup
-or restart, a window stays inactive until its full history is available; a
-counter reset rebuilds the ring instead of firing.
+or restart, or after a scrape gap, a window stays inactive until a sample lies
+within 10 minutes of its start; a gap holds a firing alert instead of resolving
+it, and a counter reset rebuilds the ring instead of firing.
 
 First response: confirm the spike is joins, not moves, via the authorized
 `/ops/metrics` scrape — compare `joins_received` growth against
@@ -823,8 +803,8 @@ full history before clearing a burn. A running container after expiry/release,
 malformed authority or a failed control read fails closed, not idle/healthy.
 The existing `STAGING_OWNERSHIP_CONTROL_TOKEN` is isolated in the observer step;
 it never reaches the scrape/evaluator. This integration is not verified
-until the [lifecycle activation gates](staging-rollout-gate.md#first-activation-roll-forward-bootstrap)
-pass; an idle receipt proves neither database suspension nor zero billed usage.
+until the lifecycle activation gates pass; an idle receipt proves neither
+database suspension nor zero billed usage.
 
 #### Alert: voice creator-map stale
 
@@ -1072,8 +1052,7 @@ recoveries (`two_bot_gateway_resumes_total` plus fresh READY from
 `two_bot_gateway_events_total{event="READY"}`) have not caught up for 3
 consecutive completed samples. Every disconnect should pair with a later
 RESUMED or fresh READY; an unpaired one means the gateway never came back.
-This is page severity (SEV-1 in the
-[watch escalation path](watch-escalation-path.md)).
+This is page severity.
 
 The bound is 3 samples. Samples arrive about every 60 s and a normal reconnect
 resumes within seconds. A RESUMED that lands before the next sample or the one
@@ -1088,8 +1067,7 @@ the outstanding loss at once, even when the same window also added
 disconnects: the disconnect series counts every failed Twilight retry, close
 frame, op 9 invalid session and cold-resume IDENTIFY, so one recovered outage
 routinely adds several disconnects against a single recovery, and subtracting
-the growths would page forever on the leftover (see the pairing warning in
-[cutover dashboard queries](cutover-dashboard-queries.md)). The alert fires
+the growths would page forever on the leftover. The alert fires
 when a loss stays outstanding for 3 consecutive samples and resolves on the
 first sample with recovery growth. The first sample only stores the baseline. A
 missing, duplicated, mislabeled, or invalid counter sample changes nothing and
@@ -1145,8 +1123,7 @@ The scraped `/readyz` gateway component stayed non-ready (`starting` or
 needs no disconnect edge: it catches a gateway stuck starting (Armed,
 reconnecting but never connecting), parked (Unconfigured, so the shard never
 starts) or draining, where `two_bot_gateway_disconnects_total` never grows
-and the pairing rule stays silent. This is page severity (SEV-1 in the
-[watch escalation path](watch-escalation-path.md)).
+and the pairing rule stays silent. This is page severity.
 
 The bound is 3 samples. Samples arrive about every 60 s, so the third
 consecutive non-ready sample comes about two to three minutes after the
@@ -1215,9 +1192,8 @@ at once. A clean boot (Connected within ~1 min, first ACK within another
 interval) never reaches the third sample. The first valid sample only stores
 the baseline and never fires; malformed rows (duplicated, labeled, negative,
 infinite) and missing rows hold the previous state, and a failed scrape
-re-baselines the streak while holding a firing page. This is page severity
-(SEV-1 in the [watch escalation path](watch-escalation-path.md)). The firing
-key is the constant `gateway_latency_dead`.
+re-baselines the streak while holding a firing page. This is page severity.
+The firing key is the constant `gateway_latency_dead`.
 
 Read this page beside [`gateway_not_ready`](#alert-gateway-not-ready): both
 firing together mean the gateway never connected (follow the not-ready
@@ -1259,8 +1235,7 @@ three consecutive rising windows (~2-3 min, the sibling gateway bound). A
 flat window resolves at once, a backwards counter (process restart)
 re-baselines, the first valid sample only stores the baseline and never
 fires, and missing or malformed samples hold a firing page without
-manufacturing evidence. This is page severity (SEV-1 in the [watch
-escalation path](watch-escalation-path.md)). The firing key is the constant
+manufacturing evidence. This is page severity. The firing key is the constant
 `gateway_reconnect_flapping`.
 
 A flapping transport usually pairs with climbing disconnects; what it does
@@ -1371,7 +1346,7 @@ class, failing step and SQLSTATE code plus the `release`/`worker_version` tags
 — both checkpoint stages map to `gateway_runtime_failed` — but never the
 checkpoint `stage`. Once the process has restarted, the stage is not
 recoverable: the counter resets to zero. Do not wait for the stage then; check
-the `gateway` component on `/readyz` and the Neon status for the staging branch
+the `gateway` component on `/readyz` and PlanetScale's status
 instead: a `commit` failure next to DB-error or pool alerts points at the
 database, not the gateway. Do not restart manually: the process exits on its own
 after
@@ -1568,8 +1543,7 @@ through the existing authorized `/ops/metrics` path and correlate the window
 with `eventsub_receiver` log lines; do not re-post announcements, touch the
 durable ledger, retry sends, or reconcile subscriptions from this alert. No
 broadcaster, body, token or free-text label ever reaches the alert. For delivery
-shape and subscription health, follow the existing [stream funnel](stream-funnel.md#transport-webhook)
-transport/webhook section and the [EventSub operator runbook](eventsub-runbook.md)
+shape and subscription health, follow the [EventSub operator runbook](eventsub-runbook.md)
 (refusal matrix, challenge verification, dark-unless-enabled behavior) through
 their authorized read paths. Record only fixed outcome names and sanitized
 counts, never broadcaster IDs, tokens, bodies or scrape secrets.
@@ -1615,7 +1589,7 @@ load test is authorized.
 
 The Container DO failed the container-internal `/metrics` scrape on 3 consecutive scheduled keepalive ticks. This is a **ticket, not a page**: the observer itself is blind, so every metric-rule alert is missing evidence while this fires. One failed scrape stays quiet and three consecutive failures ticket exactly once; further failures do not re-ticket while the incident fires.
 
-First response: read the scrape through the existing authorized `/ops/metrics` path, check container `/readyz` and Worker/container logs for `two-bot metrics scrape failed`. Timeouts (6 s deadline), non-OK status, oversized bodies (96 KiB cap) and invalid exposition all count as failure. Notifications and logs carry only this runbook link and build context, never response bodies.
+First response: read the scrape through the existing authorized `/ops/metrics` path, check container `/readyz` and Worker/container logs for `two-bot metrics scrape failed`. Timeouts (6 s deadline), non-OK status, oversized bodies (128 KiB cap) and invalid exposition all count as failure. Notifications and logs carry only this runbook link and build context, never response bodies.
 
 A lost scrape never resolves any metric-rule incident: missing evidence is not recovery evidence, so previously firing alerts stay firing through the loss, and the existing dispatch-drop interruption still applies. The first complete valid scrape after the incident resolves only the scrape-loss ticket; metric rules re-evaluate on that same scrape and resolve only on their own evidence. A valid scrape before the third failure silently resets the streak with no resolve.
 
@@ -1655,8 +1629,7 @@ Confirm a healthy readable sweep.
 Unhalt only through the existing durable store contract, after the authorized
 operator confirms the hold is no longer needed: `delivery_halt()` reads its
 presence and `disengage_halt()` clears it under the store's existing fence.
-See the [audit control boundary](#containment-kill-switches-and-feature-flags) and
-[audit store protocol](audit-store.md#crash-and-halt-protocol-for-the-service-slice).
+See the [audit control boundary](#containment-kill-switches-and-feature-flags).
 There is **no supported binary audit-halt/unhalt command or operator HTTP
 endpoint** here; do not invent one, issue ad hoc SQL, clear pending/quarantined
 rows, or reset accepted-send evidence. If that execution path is unavailable,
@@ -1813,6 +1786,261 @@ with DB-error or pool-saturation alerts suggesting a wider database incident.
 When coverage is otherwise complete, `privacy DELETE unavailable: voice_create_reservations` identifies a grant missing from the scheduled drain.
 Escalate overdue requests to the Operator and keep their queue evidence intact.
 
+#### Data kept for servers the bot left
+
+A removal while the bot is down can leave no log line and no queue row, and container logs expire after seven days.
+No log, counter or queue count can then show that nothing was missed. This compares the servers the bot is in now
+with the servers the database holds data for. It changes no data of a member or a server:
+
+```sh
+staging-migrate --target staging --absent-servers --application-id <bot id> ...   # other arguments as for --deletion-status
+```
+
+It refuses any other target before it connects to anything. It needs all of these:
+
+- a login that belongs to `two_bot_migrator_ro` only, in the plan login's variable
+- the `DISCORD_TOKEN` of the bot that uses that database, pinned by `--application-id`
+- in `TWO_DATABASE_URL`, a second login to the same database that can use the bot's send lane and nothing else. Every
+  request to Discord takes that [lane](discord-send-admission.md), so it never overlaps one of the bot's, and the bot
+  waits after a rate limit that the check runs into. That takes a write to the lane's one row for this token, which is
+  the only thing the check writes.
+- in `STAGING_ABSENCE_SERVERS`, the comma-separated IDs of the servers it may look at. If the bot is in any other server,
+  or the database holds anything of one, the check stops with exit 3 and no reading, before it asks about any server.
+
+Keep the output private. It names no server and holds no count.
+
+**Where it may run.** Only in the [staging check for servers the bot left](#staging-check-for-servers-the-bot-left), for
+synthetic test servers. Never add a Discord token to `staging-migrate-plan` or `production-migrate-plan`, and never give
+this check a login that can write anything but the send lane. There is no approved way to run it against production. The
+session that reads members' data starts read-only, whatever the URL or the login says. If the server does not apply
+that, it refuses with exit 2 and gives no reading.
+
+**What `clear` means.** A reading is not one moment. The check reads Discord's list of the bot's servers, then one
+snapshot of the database at `as_of`, then asks Discord about each server in that snapshot. A reading that takes
+more than five minutes is never `clear`: it is `open` if it found something and `unverified` if it did not.
+`state: clear` with exit 0 means that both answers from Discord had the
+bot in every server whose data a purge would delete, and that no purge was waiting at `as_of`. It does not show that the
+bot was in those servers at `as_of`. A server that left and came back between the two answers reads as one that never
+left. `unverified` is never clear. `reasons` says what could not be shown, and `membership_unavailable` can also mean
+that the bot was using the lane at that moment. Any other exit is no reading, and the command says nothing about any
+server:
+
+- `database unreadable` means the login cannot read the queue, a table a purge deletes from or looks a server up in, or
+  any other table with a `guild_id` column. An undeclared server could be in it, so no server is asked about.
+- `database shape unsupported` means the database's tables are not exactly the ones this source's migrations create. A
+  key may have been renamed or replaced, or there may be a table or column the check does not know, such as a backup
+  copy. A removed server's rows could be there. Finish or undo the schema change, then read again. Run the check from
+  the commit whose migrations the database has, and not while a migration is being applied.
+
+`clear` covers only a database with exactly those tables and columns. A fresh, upgraded or dump-restored one qualifies.
+It cannot show that someone changed values inside that layout, such as overwriting a server id, or that data was moved to
+another database.
+
+| `findings` | Meaning |
+| --- | --- |
+| `absent_not_queued` | A server the bot is not in has data and no queue row. Read again first: a removal from the last few seconds may still be on its way to the queue. |
+| `absent_queued` | Its purge is waiting. [Pending deletion counts](#pending-deletion-counts) shows for how long it has been queued, which can be less than how long ago it left. |
+| `member_queued` | The bot is in a server whose purge is still waiting, so the next `execute` run can delete a live server's data. Stop the retention job first, as described below. |
+
+- **It never says when a server left.** Nothing in the database records that. Without the original removal time, treat
+  the 72 hours as already over. Never use the time of this check or the queue's default time as the removal time.
+- **A return does not prove that the purge was cancelled.** Only the bot handling an available `GUILD_CREATE` for that
+  server cancels it, and only once the queue row's deletion is committed. A return the bot has not handled yet, an
+  outage payload or a failed write cancels nothing.
+- **`clear` never shows unbroken membership.** It cannot tell a server that never left from one that returned, before or
+  during the reading, or whether a cancellation is on its way. `member_queued` can be a purge that was cancelled after
+  `as_of`. Treat it as waiting until a new reading shows otherwise. A later reading without `member_queued`, even `clear`, does not prove a cancellation
+  either. The purge may have run, which removes the queue row together with the server's data.
+- **On `member_queued`, the retention job of the bot that uses this database has to stop before its next run.** Escalate
+  to the Operator at once. The job runs every 15 minutes while `TWO_RETENTION_MODE` is exactly `execute`, as it is on
+  staging and production. The bot reads that setting only when it starts, so treat the job as running until the bot has
+  restarted with it changed. Nothing stops the purge of one server alone. Stopping the job also stops member deletions,
+  and their 72 hours keep running.
+- `kept_after_purge: present` means a server the bot left has rows that a purge does not delete, such as settings.
+  Queueing it again does not remove them. `none` covers tables with a `guild_id` column only. `unknown` means that
+  the reading could not be completed, and `reasons` says why.
+
+`queue_access` is the evidence for the past. Postgres keeps no history of grants, so a correct grant today does not show
+that there was one last week.
+
+| Evidence | Shows | Does not show |
+| --- | --- | --- |
+| `migration_started_at` | When the ledger says the migration that creates the queue began. The table appeared after that. | When the table was ready, that it stayed, or that anyone could write to it. |
+| `runtime_group_now` | The runtime group can read, insert and delete queue rows now, directly or through another role. | That the bot's login is in that group. |
+| `runtime_group_since` | The group's own grants on the queue table and its schema have been in place since then, on the database's clock. It is rounded up to the next second. A commit can take effect a moment after its recorded time. | Anything earlier, or that the bot's login was in the group at any time. |
+| `retention_run` log line | The bot's login could read the queue then, and lock it in `execute` mode. | That it could insert a row. |
+| `operator replay required` log line | A removal was missed at that time. | That none was missed when the line is absent. |
+
+`runtime_group_since` is null when the server does not record commit times or the group has a grant only through another
+role. Changes to who is in the group are not dated at all. Evidence from two moments proves nothing about the time
+between them, so for any time these lines do not cover, access is unknown.
+
+#### Pending deletion counts
+
+`retention_run` reports one run, not the queue. A run that finishes 25 of 60 requests logs zero deferrals
+with `pending_truncated` true. To see what is still waiting, a repository admin runs this from a current checkout:
+
+```sh
+python3 scripts/deletion_status.py production   # or staging
+```
+
+It starts `deletion-status.yml` on `main`, which reads through the existing read-only plan login. Run logs and
+artifacts here are public, so the counts come back sealed to a key that exists only for that command. Keep the
+output private.
+
+- `pending` and `oldest_age_minutes` cover each queue. Age runs from the original request and rounds up. 4320
+  minutes is the 72-hour deadline.
+- Exit 0 is the only reading. `unavailable` and `stale` carry no counts and never mean zero. A reading is good for
+  10 minutes, so take a new one right before a decision.
+- A guild removal that logged `operator replay required` never reached the queue. Search for that line too.
+
+`level_role_choices.state` says whether saved choices rule out a build that does not enforce them:
+
+| State | Meaning |
+| --- | --- |
+| `pre_migration` | The choice table does not exist yet. |
+| `precludes_rollback` | At least one member has a saved choice, including a withdrawal. |
+| `unknown` | The table is empty. Erasure deletes choices, so this does not show that nobody chose. Treat it as ruling out rollback unless the release record shows that no build that lets members choose ever served. |
+| `unavailable` | The table exists but the plan login cannot read it. Treat it as ruling out rollback. |
+
+#### Staging check for servers the bot left
+
+A queue count misses a server that removed the bot while it was down. `staging-absence-check.yml` runs
+`staging-migrate --absent-servers` once against TWO Staging, for synthetic test servers only. It takes no input and
+has no production path. Run logs are public, so it prints one fixed line and uploads nothing:
+
+```sh
+gh workflow run staging-absence-check.yml --ref main
+```
+
+A green run means one thing: in that one reading of staging, no missed server removal was found. It says nothing about
+earlier removals, about production, or about whether a deletion ran.
+
+**A green run is not clearance.** It does not look at member deletion requests. A request can be past its 72 hours, for
+a server the bot left, while this check is green. Before any clearance, a separate, current check of staging's queues
+must pass as well: `python3 scripts/deletion_status.py staging`, described in
+[Pending deletion counts](#pending-deletion-counts). It passes only if all of this is true:
+
+- It exits 0 and the reading is less than 10 minutes old when you decide.
+- `oldest_age_minutes` is not above 4320, the 72-hour deadline, in either queue.
+
+A pass means that nothing in the queues is overdue. Requests that are still `pending` have not been carried out. If
+either check fails, is missing or is too old, there is no clearance. Neither check can allow a deletion.
+
+A run uses two logins. The first reads the database. Every transaction it opens is read-only, and it has no write access
+to the bot's tables, views and sequences. The second one only takes the bot's send lane around each request to Discord
+and gives it back. It cannot read or change anything else, so a run changes one row: the lane's. Discord only receives
+`GET` requests. If a run is killed in the middle of a request, the lane frees itself within about a minute. Both logins
+can do more than a run does. Whoever holds a password can turn read-only off, create large objects, and change that
+login's own settings and password, because PostgreSQL allows that to every login. Whoever holds the second one can also
+stop the bot from sending. Treat both passwords as ones that can change staging.
+
+| Refusal | Meaning |
+| --- | --- |
+| `open` | Staging holds data, or a waiting purge, that does not fit the servers the bot is in. |
+| `missing_input`, `malformed_input` | A secret is missing or is not written as in step 4 below. |
+| `unverified`, `malformed_report`, `stale_reading` | There is no usable reading. Never treat this as clear. `unverified` can mean that the bot was using the send lane. Start a new run. |
+| `read_failed` | The command refused or failed. Never treat this as clear. Verify the send lane login as in step 2 below. |
+| `stale_revision`, `dispatch_is_not_current_main`, `dispatch_again` | `main` moved or the run was a re-run. Start a new run. |
+| `target_not_pinned`, `wrong_target` | No database is pinned, or one of the logins is for another one. |
+| `login_not_read_only` | The login can write to the bot's tables, owns something, or belongs to a role other than `two_bot_migrator_ro`. Or the server did not apply the read-only setting. |
+| `not_synthetic` | The bot is in a server that is not declared as a synthetic test server, or staging holds data of one. No server was asked about. If it is a test server that left, declare it and run again. Otherwise find out whose data it is. |
+| `environment_not_protected`, `invalid_api_schema`, `read_client_failed` | The Environment is missing, unreadable or not protected exactly as in step 3 below. |
+
+**Set up.** Until every step is done, each run refuses.
+
+1. Create a staging database login that belongs to `two_bot_migrator_ro` and to no other role. Read
+   [when to stop](#staging-check-login-when-to-stop) first.
+2. Verify that login before you store it. Run this from a checkout of `main` with `psql` 16 or later. It asks for the
+   password. `<login>` includes the branch ID, as in `name.branch`. Go on only if it exits 0 and prints exactly one
+   line, `t`. Otherwise stop and remove the login:
+
+   ```sh
+   PGSSLMODE=verify-full PGSSLROOTCERT=system PGOPTIONS='-c default_transaction_read_only=on' psql -X -q -At -v ON_ERROR_STOP=1 -h <host> -p 5432 -U <login> -d <database> -f sql/verify_read_only_login.sql
+   ```
+
+   Then create the send lane login. It is the one login that belongs to none of the
+   [role groups](database-roles.md), because the only group that can use the lane can also change members' data. It must
+   not get any other right. The same stop conditions apply to it. As the owner of the lane's table:
+
+   ```sql
+   GRANT CONNECT ON DATABASE <database> TO <lane login>;
+   GRANT USAGE ON SCHEMA public TO <lane login>;
+   GRANT SELECT, INSERT, UPDATE ON public.discord_send_admission TO <lane login>;
+   ```
+
+   Verify it with the same command, with its name and `sql/verify_send_admission_login.sql`. The same rule applies: go on
+   only with exit 0 and exactly one line, `t`. The check repeats this on every run.
+3. Create the GitHub Environment `staging-absence-check`. Allow deployments from the branch `main` only, and do not let
+   administrators bypass the rules. Turn on "Required reviewers" and "Prevent self-review", so that whoever starts a
+   run cannot approve it. Name people as reviewers, not a team, because the check cannot see who is in a team. Name
+   at least one person who will not start runs.
+4. Add four Environment secrets. Use secrets, not variables, because Actions prints variables in the log.
+   `STAGING_ABSENCE_DATABASE_URL` is the login from step 2, with the same host and database:
+   `postgresql://<login>:<password>@<host>:5432/<database>?sslmode=verify-full`. Percent-encode special characters in
+   the password. `sslmode=verify-full` is required and no other setting may be in the URL, because it could name
+   another login, host or database than the one that was verified.
+   `STAGING_ABSENCE_LANE_DATABASE_URL` is the send lane login, written the same way.
+   `STAGING_ABSENCE_DISCORD_TOKEN` is the staging bot's token. `STAGING_ABSENCE_SERVERS` is the comma-separated IDs of
+   the synthetic test servers.
+5. Set `STAGING_TARGET` in `scripts/ci/staging_absence_check.py` in a reviewed pull request. Print the value with the
+   host, database and branch ID from the reviewed staging migration plan:
+
+   ```sh
+   PYTHONPATH=scripts python3 -c 'import sys; from runtime_database_access import target_of; print(target_of(sys.argv[1], 5432, *sys.argv[2:]))' <host> <database> <branch id>
+   ```
+
+Never add a Discord token to a `*-migrate-plan` Environment, and never reuse this Environment for another job. Discord
+has no read-only bot tokens. The check only sends `GET` requests, but the token itself can do more, so the required
+review is what protects it. The check reads the Environment's rules before the approval, so do not change them while a
+run is waiting. Do not start a run while a staging migration is being applied.
+
+**Turn it off.** Run `gh workflow disable staging-absence-check.yml`, delete the Environment, which deletes its
+secrets, and remove both logins as described next. To turn it off in code, set `STAGING_TARGET` back to `""`. Nothing
+else uses any of these.
+
+##### Staging check login: when to stop
+
+This applies to both logins. Creating and removing them was rehearsed on one PostgreSQL 18.6 server without replicas,
+never on managed staging. Run `SHOW server_version` and `SELECT pg_is_in_recovery()`, and ask the provider whether the branch has
+replicas.
+
+**Before creating it,** record all roles, memberships and grants. Stop, and create nothing, if:
+
+- the server is not PostgreSQL 18, is itself a replica, or you cannot tell whether it has replicas
+- a role with that name exists, even if it looks like an earlier attempt
+- you cannot grant `two_bot_migrator_ro` or the send lane, or the provider adds any other role or attribute to a new login
+
+**To remove it,** always take its access away first. Both statements can be undone. The second one only warns if
+someone else made the grant, so check that the membership is gone:
+
+```sql
+ALTER ROLE <login> NOLOGIN;
+REVOKE two_bot_migrator_ro FROM <login>;
+```
+
+For the send lane login, the second statement is the three grants from step 2 as `REVOKE ... FROM <lane login>`.
+
+Then end its connections and look again in `pg_stat_activity`. A connection that was logging in at that moment shows
+no role until it has finished, so look more than once. Stop there, and leave the login disabled, if:
+
+- a connection of it is still open, or you cannot end it
+- the server is not PostgreSQL 18, or has or may have replicas. Each replica has its own connections, which the primary
+  does not show
+- `DROP ROLE <login>` fails because objects depend on it
+
+**If the login owns an object,** do not use `DROP OWNED` or `REASSIGN OWNED`, and do not drop the object to make the
+error go away. The check never creates anything, so something else did. Keep the login disabled, treat the password as
+leaked, and find out what the object is. This lists what the login owns in every database on the server:
+
+```sql
+SELECT datname, classid::regclass, objid FROM pg_shdepend LEFT JOIN pg_database d ON d.oid = dbid
+WHERE refclassid = 'pg_authid'::regclass AND refobjid = '<login>'::regrole AND deptype = 'o';
+```
+
+Drop the role only after the owner of staging has decided about each object. Then compare the roles, memberships and
+grants with the record from before.
+
 #### Alert: voice dispatch timeouts
 
 `two_bot_voice_dispatch_timeouts_total` increased between two keepalive
@@ -1926,8 +2154,8 @@ There is no manual breaker reset: do not restart the container to "clear" it —
 a restart only resets the counters and destroys the evidence. As with the
 sustained-open ticket, check `two_bot_rest_guard_token_invalid` separately:
 ticket resolution on a cooled window is not REST recovery while the fatal
-token latch stays set — follow the
-[fatal-token procedure](rest-guard.md#fatal-bot-token-and-readiness).
+token latch stays set — follow the fatal-token procedure under
+[Alert: REST token invalid](#alert-rest-token-invalid).
 
 Escalate when trips repeat across windows after the rolling window should have
 cleared, when invalid requests keep arriving with no suspect deploy (a caller
@@ -2281,32 +2509,24 @@ manual.
 
 #### Staging fault injector drill
 
-**Unsupported on bounded staging.** Do not run a standalone arm/observe/disarm
-sequence. `deploy-staging` releases its run-owned staging window in
-`staging-use-release` after its jobs finish, even if the pinned-history guard
-rejects a prior-SHA run. The 120-minute expiry is a ceiling, not a reservation.
-`STAGING_SOAK_HOLD_UNTIL` can defer rollback rehearsals; it does not keep the
-container running. No supported workflow owns both the fault observation and
-30-minute clear window. Do not extend the window or bypass cleanup to run the
-standalone drill.
+**Unsupported.** This drill's acceptance evidence (`staging-use-release`,
+the pinned-history guard, the `staging-rollout-evidence` artifact and its
+`error-rate-gate.json`) all came from `deploy-staging.yml`, which is removed.
+Nothing currently deploys staging on a schedule or owns a staging use window
+with an "intended rollout gate" measuring a live REST 5xx rate, so there is no
+supported way to run the full arm/observe/disarm sequence end to end. Do not
+improvise a substitute window.
 
-The staging-only injector (`wrangler/src/staging-fault.ts`) exercises the
+The staging-only injector (`wrangler/src/staging-fault.ts`) still exercises the
 voice-stall and unpaired-disconnect recommendations; both inputs default off.
 At a 60-second keepalive cadence, a voice stall fires on the first armed tick,
 while an unpaired disconnect needs a baseline and three outstanding ticks.
 The full observation needs R1, R2 at least 30 minutes later, STOP at least 30
 minutes after R2, then disarm and another 30 minutes of clear observations.
-The Worker only recommends remediation; it does not execute it.
-
-For an existing arm or disarm run, a successful **wrangler deploy + intended
-rollout gate** job, skipped auto-rollback, and the operation-specific deploy
-ID in `staging-rollout-evidence` show the intended deployment applied without
-an automatic rollback. A failed pinned-history guard still prevents staging
-qualification, and rollout evidence does not prove the container stayed up.
-Separately, only `error-rate-gate.json` in the same artifact with `mode: live`
-and `verdict: pass` proves a measured REST 5xx pass. A green step with `skip`
-or `insufficient_data` does not. For staging qualification or recovery, use
-[the bounded workflow procedure](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
+The Worker only recommends remediation; it does not execute it. A reviewer
+who needs this drill back must first decide what now owns a bounded staging
+use window with that measurement (see [production-deploy.md](production-deploy.md)
+for the current deploy model).
 
 #### Staging guard receipts (persisted remediation evidence)
 
@@ -2428,8 +2648,7 @@ persisted `deploymentId + epoch + phase` grants ownership. Missing/unreadable
 storage fails closed. Startup/proxy/keepalive gates cover the pinned SDK's
 separate auto-start paths. A changed version stops an inactive reattached
 process and cannot auto-claim the record. The fence coordinates **only one shared
-DO namespace/singleton**, not legacy or another namespace. See the full
-[control protocol and staging rehearsal](cutover.md#workerdo-ownership-fence-implemented-rehearsal-still-required).
+DO namespace/singleton**, not legacy or another namespace.
 
 The staging-only client validates a `two-bot-next-staging.<subdomain>.workers.dev`
 HTTPS origin, refuses redirects, reads the dedicated `OWNERSHIP_CONTROL_TOKEN`
@@ -2465,7 +2684,10 @@ deploy path mints a new version id, so the verify gate is unaffected.
 Durable revocation is written before awaited native destruction;
 `running=false` is required before active release. A crash, storage-write failure
 or unconfirmed shutdown leaves denial; do not assume a 503 stopped the old
-process. Preserve maintenance until teardown is confirmed. 401/auth failure is
+process. Preserve maintenance until teardown is confirmed: the automatic
+rollback fails with `owner_stop_unconfirmed` when the parked owner still
+reports `running`, and a fence is confirmed only by its own POST answer, never
+by a retry that finds another actor's active owner. 401/auth failure is
 a stop, 409 requires state reconciliation, and 503 is never permission to clear
 storage/alarms. No operation clears SDK state or changes guild/database bindings.
 The deployment-takeover client re-reads the fresh epoch on every retry, so reads
@@ -2485,23 +2707,6 @@ prove readiness, not accept the ownership receipt as a gateway-ready event.
 Production control uses B4's separately reviewed execution sheet/API contract;
 this client rejects production origins. Never roll back to an unfenced wrapper.
 
-### Reconcile ownership after a Worker-only rollout
-
-A Worker-only configuration rollout can leave staging traffic on a new
-version while the prior version still owns the stopped singleton. Confirm
-that the last staging window ended, record its stopped owner and epoch, and
-retain exclusive staging use. Verify the 100%-serving Worker version and
-Container digest through read-only provider inventory.
-
-Dispatch `staging-ownership-reconcile` from protected `main` with that
-serving Worker and digest, prior owner and epoch, and a successful staging plan run ID.
-The workflow checks the stopped owner and the pinned database binding before
-transferring ownership under the staging lifecycle lock. It reads back the new
-epoch and stopped state without starting the container. Run
-`staging-ownership-status` in inventory mode with the plan to refresh the
-full recovery tuple before exact staging qualification. If the handoff does
-not confirm, reconcile the live state before dispatching again.
-
 ## Redeploy and rollback
 
 ### Before changing anything
@@ -2511,11 +2716,10 @@ not confirm, reconcile the live state before dispatching again.
 - Record current deployment and known-good **Worker version + Git SHA + image**.
   Versions are not Git SHAs. Check whether migrations or resource changes make
   the old code incompatible; rollback does not rewind Postgres or DO storage.
-- Check the current staging workflow result and the triggers at the relevant
-  ref. A merge does not establish a deploy or exact-SHA qualification; keep
-  promotion held without qualifying evidence and follow the separately
-  authorized [qualification/recovery procedure](staging-rollout-gate.md#full-window-workflow-and-recovery-semantics).
-  Rollout verification requires `/readyz` to return `200` for the exact build.
+- Production deploys automatically on every merge to `main`
+  ([production-deploy.md](production-deploy.md)); there is no separate staging
+  qualification step gating it. Rollout verification requires `/readyz` to
+  return `200` for the exact build.
   Warming may return `503`, but that response cannot pass verification. A
   successful rollout verifies readiness at rollout time, not current readiness
   or feature coverage. Independently verify a current `/readyz` `200` for the
@@ -2635,7 +2839,7 @@ plan login also holds `two_bot_migrator`, a reference is missing, `--apply` has 
 has no producing-run manifest or that manifest does not carry the bound hashes,
 or either ledger has a failed/incomplete
 row, a SHA-384 mismatch or a version unknown to the source. The database name needs no `staging`
-substring (the verified shared-Neon staging database is `two_bot`); the pinned
+substring; the pinned
 host plus the binding-match check is the staging identity. It never resets,
 reverts, restores, creates roles or grants. The sanitized JSON manifest (source
 SHA, per-migration SHA-384, ledger before/after, applied count, plus its own
@@ -2653,14 +2857,14 @@ SHA-256 of the JSON or ZIP.
 Before dispatching **apply**, verify the pinned staging identity and the
 complete pre-change recovery set: the Next schema, both migration ledgers,
 object ownership, ACLs and logins. The generic legacy backup omits Next tables
-and the SQLx history, and unverified Neon PITR is not a working recovery. Bind
+and the SQLx history, and unverified provider point-in-time recovery is not a
+working recovery. Bind
 that recovery evidence and the [reviewed ACL sequence](database-roles.md) to the
 producing read-only plan. Before submitting `mode: apply`, compare its inputs with
 the authenticated manifest and run ID, including
 the pinned staging host, database and branch ID, `recovery_evidence_ref` and
 `acl_plan_ref`. Stop for mismatched inputs or a hold. Follow the
 [staging approval procedure](staging-migrate-claim.md#verify-the-plan-before-dispatch-and-the-claim-after-dispatch).
-For a reviewer-free Environment, see [protected request merges](staging-migrate-claim.md#authorize-one-apply-through-a-protected-merge).
 
 For `mode: apply`, the `claim` job validates the dispatch against its fresh
 read-only plan and uploads `staging-migrate-apply-claim.json` as the
@@ -2685,269 +2889,47 @@ pre-split runner, which looks for `TWO_BOT_STAGING_MIGRATOR_DATABASE_URL`; the
 connection (fail closed). Dispatch plan and apply with a `source_sha` at or
 after the split.
 
-### Automatic pre-deploy drift gate in deploy-staging
+### Production migrations and redeploy
 
-`deploy-staging` runs the read-only plan above before every deploy: its
-`schema-gate` job (in the `staging-migrate-plan` environment, `contents: read`
-only) builds `staging-migrate` at the deploy SHA and runs
-`scripts/ci/staging_schema_gate.py --binary ./target/debug/staging-migrate
---source-sha <deploy SHA>`. The `deploy` job needs `schema-gate`, so a failed
-or skipped gate means no deploy. The gate reads only the plan binding
-(`TWO_BOT_STAGING_PLAN_DATABASE_URL`); it has no apply path, no migrator
-binding and no role/grant step.
+Production migrations and the production deploy are no longer separate manual
+workflows. `deploy-production.yml` runs `migrate_plan`/`migrate_apply` itself
+before `deploy`, on every merge to `main` that touches
+`crates/cutover/migrations`, `crates/store/migrations` or `migrations.lock`;
+there is no reviewed claim/apply step and no separate dispatch. See
+[production-deploy.md](production-deploy.md) for the job breakdown, the
+`/health`/`/readyz` build-identity gate and the environments/secrets table.
 
-Before connecting, the gate compares the secret binding against the
-non-secret expected staging identity in the `staging-migrate-plan`
-environment variables `TWO_BOT_STAGING_HOST`, `TWO_BOT_STAGING_DATABASE` and
-`TWO_BOT_STAGING_BRANCH_ID` (Operator-owned; never derived from the binding
-itself). Host and database must match exactly (host case-insensitively); on
-PlanetScale hosts the binding username's `{role}.{branch_id}` suffix must
-match the branch pin, and a PlanetScale pin without a branch id refuses.
-Pooler hosts/ports and production-like or empty pins refuse with fixed,
-secret-free messages. When the three variables are unset the gate fails
-closed, so set and verify them in the environment before relying on deploys.
+There is no SHA or rollback dispatch input and no manual "redeploy the
+approved revision" workflow for production: merge a revert PR to undo a bad
+change (it deploys automatically like any other merge), or re-run
+`workflow_dispatch` on `deploy-production.yml` from `main` to redeploy the
+current head. A failed post-deploy readiness check rolls back the Worker
+version and container image automatically in the `rollback` job
+([production-deploy.md#recovery](production-deploy.md#recovery)); no dispatch,
+input or reviewer is needed for that.
 
-The gate first binds the returned read-only report to the requested SHA and
-verified identity (the [evidence contract](#schema-gate-evidence-and-terminal-results)
-below applies to both targets). Only then do `pending_before` and
-`pending_store_before` both empty print `schema gate clean` and allow the
-deploy; either non-empty exits 1 with
-`schema drift: staging database is behind source <sha>: pending versions [...]`
-— fix it with the manual `staging-migrate` apply dispatch for that source
-(reviewed plan, exact `expected_pending` plus `expected_store_pending` when
-the store chain is behind). When applying the store chain, the apply creates a
-new ledger whose default privileges do not automatically grant the plan login
-read access: reapply the full reviewed role plan (`two-bot db roles plan`), run
-`verify` and require 0 findings, then re-run `deploy-staging`. The drift output
-prints this sequence. For cutover-only apply, re-run `deploy-staging` after
-apply. The gate never fixes drift itself. The plan manifest is written to
-`staging-schema-gate-manifest.json`
-in the job workspace; its `audit.connection_usage` (sessions summed from
-`pg_stat_database.numbackends`, readable in full by the plan login) warns —
-never fails — when usage is strictly above 80% of the non-superuser ceiling
-(`effective_max_connections`, else `max_connections` minus
-`superuser_reserved_connections`, else raw `max_connections` for older
-manifests, labelled as such). A saturated staging database (logins refused)
-therefore shows in the gate log before the deploy hits it.
-
-#### Schema-gate evidence and terminal results
-
-Both schema gates require a canonical lowercase 40-hex `--source-sha` before
-running a plan or writing evidence. The existing report must have strict integer
-`runner_version=1`, `mode=plan`, the exact `migration_target` (`staging` or
-`production`), the exact requested `source_sha`, `role=two_bot_migrator_ro`,
-and strict integer zero `applied_count` and `applied_store_count`. No new
-schema-version field is used. `target` must contain string `host`, `database`
-and `branch_id` fields matching the independently verified, trimmed environment
-pins: host and branch case-insensitively, database exactly. The manifest cannot
-choose replacement pins. Missing/minimal/contradictory reports refuse.
-
-Both pending arrays are required, strictly increasing, unique positive i64
-integers (no booleans, floats or strings). Duplicate JSON fields, non-JSON,
-nonfinite numbers and malformed shapes refuse **before** publishing any plan.
-Validated clean and drift reports are saved atomically in `--manifest-out`;
-refused/error runs publish no new manifest. An output failure leaves prior
-evidence untouched; do not consume a pre-existing file as evidence of this run.
-The production script's existing guard-validated rollback/live-SHA exemptions
-still record `waived` evidence without reading the database; these are not clean
-plan attestations or new waiver authority. Valid connection-usage warnings stay
-advisory and do not change the verdict.
-
-The **last nonempty stdout line** is a single-line JSON object with `verdict`,
-`code` and `next_action`. Earlier human-readable drift/warning lines remain;
-parse the terminal object, not those lines. Codes/actions are fixed tokens:
-
-| Code | Verdict / exit | `next_action` | Meaning |
-| --- | --- | --- | --- |
-| `schema_clean` | `clean` / 0 | `proceed_with_deploy` | Bound read-only report; both chains clean. |
-| `schema_drift` | `drift` / 1 | `run_reviewed_migration_then_retry` | Follow the target's reviewed manual migration and role-restore procedure above. |
-| `recovery_waived` | `waived` / 0 | `continue_guard_validated_recovery` | Existing production recovery exemption only. |
-| `arguments_invalid` | `refused` / 2 | `correct_gate_arguments` | Repair the CLI invocation. |
-| `source_sha_invalid` | `refused` / 2 | `supply_canonical_source_sha` | Supply the resolved lowercase full commit SHA. |
-| `binding_refused` | `refused` / 2 | `repair_plan_binding_and_pins` | Operator verifies the existing direct read-only binding and independent pins. |
-| `manifest_invalid` | `refused` / 2 | `rebuild_reviewed_plan_runner_and_retry` | Runner output is malformed, unsupported or not this read-only request. |
-| `plan_process_failed` | `error` / 3 | `inspect_plan_runner_failure_and_retry` | Plan subprocess exited nonzero. |
-| `plan_execution_failed` | `error` / 3 | `repair_plan_runner_execution_and_retry` | Plan subprocess could not execute. |
-| `plan_timeout` | `error` / 3 | `investigate_plan_timeout_and_retry` | Plan exceeded its 600-second limit. |
-| `manifest_write_failed` | `error` / 3 | `repair_evidence_output_and_retry` | Evidence serialization/output publication failed. |
-| `gate_internal_error` | `error` / 3 | `inspect_gate_implementation_before_retry` | Unexpected gate fault; no deploy authorization. |
-
-Failures never relay raw child stdout/stderr, rejected values, filesystem paths,
-exception text or tracebacks. Investigate within the existing authorized runner
-and credential boundaries; do not bypass the gate or retry with another binding.
-
-### Production migration runner
-
-`.github/workflows/production-migrate.yml` (manual, production-only) is the
-exact mirror of the staging runner for post-cutover releases that carry a new
-migration. It runs the same `staging-migrate` binary with
-`--target production` from `crates/cutover/src/bin/staging_migrate.rs`, embeds
-the same crate migrations through SQLx **0.9.0**, keeps the same ledger and
-`SET ROLE` behavior, and keeps every staging refusal (pooler, `SET ROLE`
-membership, `expected_pending`, manifest hash, `plan_run_id` provenance).
-Invocation (secret-free; each URL comes only from its existing binding):
-
-```text
-staging-migrate --target production --plan --source-sha <40hex> \
-  --production-host <host> --production-database <db> \
-  [--production-branch-id <branch>] \
-  --recovery-evidence-ref <ref> --acl-plan-ref <ref> \
-  [--expected-pending <ascending,comma-separated versions>]
-staging-migrate --target production --apply <same flags> --expected-pending <list> \
-  --expected-store-pending <store list> \
-  --plan-manifest-sha256 <64hex> --store-plan-manifest-sha256 <64hex> \
-  --plan-run-id <run id> \
-  --plan-manifest-path <producing run's downloaded manifest>
-```
-
-`--production-branch-id` pins the PlanetScale branch id (non-secret). It is
-required when `--production-host` ends in `.psdb.cloud` (PlanetScale routes
-branches by the binding username's `{role}.{branch_id}` suffix, while every
-branch shares `postgres` as the database name); other hosts leave it empty.
-
-`--target` is explicit with no default: a run without it refuses, a staging
-run never reads a production pin or binding, and a production run never reads
-a staging pin or binding. Production reads only
-`TWO_BOT_PRODUCTION_PLAN_DATABASE_URL` (plan, read-only
-`two_bot_migrator_ro`) and `TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL` (apply,
-`two_bot_migrator`); staging keeps its own pair. The production target drops
-the `prod`-substring refusal (the production host and `two_bot` database are
-production-like by construction) and instead refuses any staging host pin
-(fixture hosts, any `staging` label, any Neon endpoint) at both validation and
-the binding-host check, so a mistaken production pin aimed at staging still
-fails closed before any DDL. The binding-host check additionally refuses any
-non-`5432` port and any pooled (`|…`) login on production, so a binding
-copied from the app's pooled connection string still fails closed (pooler
-`SET ROLE` and the migrator lock need the direct endpoint). A `*.psdb.cloud`
-pin without `--production-branch-id`, a malformed pin, or a binding whose
-username branch suffix does not match the pin refuses the same way, in both
-gates. The manifest carries `migration_target`
-(`staging` or `production`); the claim publisher requires the matching value.
-
-The workflow mirrors the staging shape with the `production-migrate-` prefix:
-three jobs (`plan`, `claim`, `apply`), environments
-`production-migrate-plan` (no reviewer, plan only) and
-`production-migrate-apply` (main-only, administrator bypass disabled), the same pinned
-actions, explicit `ubuntu-latest` runner, pipefail shell, and artifact names
-(`production-migrate-manifest`, `production-migrate-apply-claim`, 14-day
-retention, stored ZIP entries). The `claim` job runs
-`scripts/ci/production_migrate_claim.py`, which binds the same projection hash
-but requires the production workflow path, environment, and
-`PRODUCTION_HOST`/`PRODUCTION_DATABASE`/`PRODUCTION_BRANCH_ID` pins (the
-claim refuses a PlanetScale plan without the pinned branch id, or a request
-pin that does not match the plan). Both environments
-and both secrets must exist before dispatch; the host provisions them after
-this change merges. The cutover itself does not need this path: the fresh
-`two_bot` bootstrap uses the tested provisioner flow.
-
-#### Disable administrator bypass for migration apply
-
-1. Follow GitHub's documented Settings procedure. Sign in as a repository
-   administrator and open the existing environment under **Settings →
-   Environments → production-migrate-apply**. [GitHub environment settings](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments#creating-an-environment)
-2. Immediately before the save, read these GitHub REST endpoints using the
-   target repository in place of `OWNER/REPO`.
-
-   - `GET /repos/OWNER/REPO/environments/production-migrate-apply` for the
-     environment identity, `can_admins_bypass`, branch policy mode, and
-     built-in rules such as reviewers and wait timers. [Get an environment](https://docs.github.com/en/rest/deployments/environments#get-an-environment)
-   - `GET /repos/OWNER/REPO/environments/production-migrate-apply/deployment-branch-policies?per_page=2`
-     for the count and typed branch policy. [List deployment branch policies](https://docs.github.com/en/rest/deployments/branch-policies#list-deployment-branch-policies)
-   - `GET /repos/OWNER/REPO/environments/production-migrate-apply/deployment_protection_rules`
-     for enabled custom protection rules. [List enabled custom protection rules](https://docs.github.com/en/rest/deployments/protection-rules#get-all-deployment-protection-rules-for-an-environment)
-
-   Compare the controls with the approved setup baseline. The expected branch mode
-   is custom policies with one `branch_policy` rule and one typed entry for
-   branch `main`. If readback is incomplete, any other control has drifted,
-   or the setting is unavailable, stop and keep apply on hold for review.
-   If `can_admins_bypass` is already `false` and the controls match, record
-   that no save was needed.
-3. If bypass is `true`, deselect only **Allow administrators to bypass configured
-   protection rules** and click **Save protection rules** once. Repeat the
-   same reads immediately. Verify `can_admins_bypass` is `false` and compare
-   the environment identity and all other controls with the pre-save readback.
-   Stop and keep apply on hold if the readback fails or anything else changed.
-
-These synthetic, redacted response excerpts show the expected environment and
-typed policy after a successful save. In this example, the environment excerpt
-before the save differs only in `can_admins_bypass` (`true`).
-
-```json
-{
-  "name": "production-migrate-apply",
-  "can_admins_bypass": false,
-  "deployment_branch_policy": {"custom_branch_policies": true, "protected_branches": false},
-  "protection_rules": [{"type": "branch_policy"}]
-}
-```
-
-```json
-{"total_count": 1, "branch_policies": [{"type": "branch", "name": "main"}]}
-```
-
-If the existing guard reports `production_migration_environment_unprotected`,
-keep apply on hold. Report the exact refusal code, UTC check times, and a
-redacted before/after summary or the missing check to the release operator.
-Keep raw responses, screenshots, IDs, and credentials out of the report.
-
-#### Approve the reviewed plan
-
-After the independent release review, the designated App operator publishes
-a successful `production-migration-approval` check on the protected apply
-workflow SHA with external ID `production-apply:<plan run ID>:<archive SHA-256 without prefix>`.
-Use a fresh attempt-one plan-only run. Approval expires after 23 hours and
-30 minutes. The workflow compares the fresh ledgers and role audit and
-rechecks approval immediately before DDL. After an intervening apply,
-reconcile both ledgers and use a fresh plan and approval.
-
-The ordinary production migration workflow refuses plans that apply
-Cutover 0480, including the exact Cutover 0475/0479–0482 and Store 0478
-bundle. Rehearsal runs that bundle as one transaction across both migration
-chains, the voice heat contract and the new-object grants. If the commit
-outcome is uncertain, reconcile both ledgers and role state before retrying.
-The database inverse verifies both ledgers and role state and retains 0475.
-Live use requires a protected release path that authenticates a stopped
-writer and ties the verified inverse to the prior Worker and image takeover.
-
-### Redeploy the approved revision
-
-With the correct revision already selected in a separate clean operator checkout,
-installed dependencies, and Docker available to build `../Dockerfile`:
+For staging, the manual `npm --prefix wrangler run deploy -- --env staging`
+and `npm --prefix wrangler run rollback -- "${VERSION_ID}" --env staging`
+commands below still work the same way Wrangler always worked; nothing in
+this migration changed Wrangler's version/rollback semantics, only which
+workflow drives staging routinely (`deploy-preview.yml` /
+`deploy-preview-cleanup.yml` — see [production-deploy.md#previews-replace-staging](production-deploy.md#previews-replace-staging)).
 
 ```bash
 npm --prefix wrangler run deploy -- --env staging
-```
-
-This is the same full Worker + Container deploy used by staging CI. Keep named
-environment bindings explicit. Do **not** use versions upload/deploy as a
-substitute for a full container-image deploy. Deployment is not transactional:
-Worker activation can succeed while a later image/rollout step fails. Recheck
-both Worker version and running image. Unlike CI's explicit handoff step, the
-bare deploy command does **not** transfer ownership: read control state, confirm
-old-process teardown, and perform the authorized takeover with its current epoch
-before any startup-capable probe. Then check `/health`, `/readyz` and startup
-logs; record finish-to-first-ready as a separate deployment/workflow interval.
-It is not the B2 outage-start-to-verified-recovery measure. A container
-replacement can restart the shard; there is no promise of zero downtime.
-
-### Worker-version rollback
-
-For a Worker-only regression with compatible current image/resources:
-
-```bash
 npm --prefix wrangler run rollback -- "${VERSION_ID}" --env staging
 npm --prefix wrangler run deployments -- list --env staging
 ```
 
-Read the interactive target and confirm the incident's known-good version.
-Do not add `--yes` or override warnings. Wrangler 4.152 updates Durable Object
+Read the interactive target and confirm the incident's known-good version. Do
+not add `--yes` or override warnings. Wrangler 4.152 updates Durable Object
 code with `deferred` mode and a 300 s maximum delay by default, so a bare
-rollback can leave the old code serving for up to five minutes. For a manual
-incident rollback add `--durable-objects-code-update-mode immediate`, and expect
-a time-to-ready that includes the restart. If Wrangler reports changed secrets,
-DO lifecycle changes, missing bindings, or an access denial, **stop**; do not
-force the rollback or revive/replace credentials. Escalate the compatibility
-or authorization decision with names and the error code, never secret values.
+rollback can leave the old code serving for up to five minutes; for a manual
+incident rollback add `--durable-objects-code-update-mode immediate`. If
+Wrangler reports changed secrets, DO lifecycle changes, missing bindings, or
+an access denial, **stop**; do not force the rollback or revive/replace
+credentials. Escalate the compatibility or authorization decision with names
+and the error code, never secret values.
 
 **Worker rollback is not a container-image or data rollback.** The pinned
 Wrangler rollback handler creates a Worker deployment; it does not rebuild an
@@ -2958,122 +2940,17 @@ current schema and bindings. Confirm the running image separately. If no safe
 pair is known, contain and escalate instead of guessing.
 
 Before rollback, persist a parking fence and confirm native destruction. Roll
-back **only to another fence-capable version**; an unfenced baseline ignores this
-record and could restart an unauthorized gateway. After either recovery, read
-ownership, explicitly take over the current epoch under the incident's handoff
-authorization, then repeat health/readiness/log observations. Confirm only one
-gateway session and record version, image, first ready time and remaining
-limitations. None of these examples were a live rollback drill.
+back **only to another fence-capable version**; an unfenced baseline ignores
+this record and could restart an unauthorized gateway. After either recovery,
+read ownership, explicitly take over the current epoch under the incident's
+handoff authorization, then repeat health/readiness/log observations. Confirm
+only one gateway session and record version, image, first ready time and
+remaining limitations.
 
-**Staging drill.** The manual Worker-only option of `staging-rollback-drill`
-(dispatch from `main`, input `target_version`) runs this procedure end to end in the protected
-`staging` environment: fence, one unforced Cloudflare deployment of the target
-with `code_update_strategy: immediate`, epoch-checked takeover, a 2 s
-`/readyz` + `/health` poll, then the same sequence back to the original version.
-Pick the target from the deployment list: a version that already served staging
-traffic, not the serving one, compatible with the current schema (the script
-refuses an unknown or never-deployed id). The job summary and evidence file hold
-the fence, rollback, takeover and first-ready times, the time-to-ready against
-the workflow's 60 s budget, probe counts, the container image digest and
-instance counts. This workflow interval is not an outage-start recovery
-measurement and cannot prove B2's under-60-second recovery criterion. An empty
-`target_version` instead selects the [on-demand automatic rollback proof](production-deploy.md#on-demand-staging-proof),
-which verifies both Worker and image restoration.
-Gateway-session count is not observable from probes; read the Worker logs for it.
-
-The finite-use implementation (see the [first-activation bootstrap](staging-rollout-gate.md#first-activation-roll-forward-bootstrap) and its unmet live gates)
-validates immutable bounded-policy/environment/SHA bindings on **both** Worker
-versions before startup. Both must stamp the same compiled-image SHA: a
-Worker-only rollback cannot change the image. Old always-on, unstamped or
-incompatible versions refuse; do not substitute them to get a green drill.
-Live use acquires at most 25 minutes and verifies the exact baseline before the
-first fence. Each takeover rebinds the same run/attempt/absolute expiry before
-readiness probes; restoring after a partial fenced leg retains the original
-authorization and deadline, never mints recovery time. The original outage and
-readiness budgets still apply. Final release confirms native stop. The separate
-`staging-worker-drill-use.ndjson` artifact records acquire/readiness/rebind/release;
-runner loss and cancellation rely on persisted native expiry, not a host timer.
-`--dry-run` remains read-only: it validates the same target policies but acquires
-nothing, so an idle baseline refuses rather than waking it for a plan.
-
-Any lifecycle-control refusal conservatively stops later controls and leaves
-native expiry responsible for teardown; a refusal is not stop confirmation.
-If the run stops on a 401/403 it skips the restore: recover with a
-`deploy-staging` dispatch with `release_fence=true` after the binding is fixed.
-
-**Container-image backout/restore drill.** The manual `staging-container-drill`
-workflow (dispatch from `main` only) backouts staging to a previously reviewed
-Rust source/image pair and restores the baseline through the FULL container
-rollout path. It is the answer to the Worker-only drill's gap (same image on
-both legs, no session witness): every leg fences the singleton, runs a full
-`wrangler deploy` of the pinned pre-built image, takes over with an
-epoch-checked handoff, and verifies a converged `full_auto` rollout plus the
-exact Worker version, source revision, build id and running image digest
-before timing first ready. Old source is never checked out and no Dockerfile
-is rebuilt: the deploy config is generated from the reviewed `wrangler.toml`
-on `main` with the staging image overridden to the digest-pinned registry
-reference plus the bounded-policy/environment/image-SHA bindings described
-below (every other relative image path is absolutized, because
-the generated file lives outside the wrangler directory and wrangler
-resolves config-relative paths against it).
-
-Finite use follows the same [roll-forward bootstrap](staging-rollout-gate.md#first-activation-roll-forward-bootstrap): the pre-policy v875-v877 versions are never restore targets, and only B1 or later bounded builds are.
-Both historical Worker targets must prove immutable bounded/staging/SHA
-bindings before any startup; an indefinite rollback target is refused. The
-live drill acquires one 25-minute run/attempt grant and exact-SHA baseline
-readiness before fencing. A full deploy creates a **new Worker version UUID**:
-the generated staging config binds the intended image SHA and bounded policy,
-and the script proves the new version's immutable bindings and namespace
-before pinning takeover to it. Each takeover reacquires at its new epoch with
-the **original absolute expiry**, then runs the original rollout, readiness
-and session-witness checks. A partial fenced leg can restore only within that
-original grant; no recovery window is minted. Expiry also bounds confirmation
-probes. Final release must confirm native stop or the drill fails; control or
-authentication refusal stops subsequent controls/restore and leaves native
-expiry responsible, never claims stop. The always-uploaded
-`staging-container-drill-use.ndjson` and drill evidence retain the lifecycle
-and original expiry even on failed runs; runner loss/cancellation still rely
-on runtime expiry. `--dry-run` proves policy and pins but acquires nothing
-and refuses an idle baseline. Production configuration and behavior are
-unchanged, and this drill does not record or authorize activation.
-
-Dispatch contract (all pins immutable; `latest` and mutable tags are refused):
-`backout_source_sha` (40-hex), `backout_build_id`, `backout_image`
-(`registry...@sha256:...`), `backout_worker_version` (UUID),
-`backout_rollout_id` (prior completed staging rollout that served the image),
-`backout_review_ref` (format `PR-<n>:ci-ok-<shortsha>`, strict tokens only),
-`backout_staging_run_id` (prior successful staging deployment run),
-`compatibility_note` (format `schema-<id>+DO-<state>+flags-<state>`, strict
-tokens only), and optional `session_attestation` (counts and windows only;
-see below). Before dispatch, recheck the pair with read-only calls: the
-source commit is on `main` with green required checks and an independent
-review; the staging run's evidence shows the same digest serving; the schema,
-Durable Object state, bindings and enabled flags are unchanged since that
-pair (no DB or storage rewind and no migrations happen in the drill, by
-construction). The script cross-checks live what it can (prior rollout
-completed with the image, Worker version served traffic, same namespace
-binding, baseline healthy with a proven revision) and refuses same-image,
-never-served and incompatible pairs before any change.
-
-Session witness: one healthy instance or `/readyz` is not acceptance. The
-script records a temporally complete probe timeline per leg and requires a
-covering operator log-count attestation of exactly one distinct gateway
-session across each handoff window (`fenced` to `first_ready` in the
-evidence). Obtain the counts from the staging Worker logs over those UTC
-windows and record only the counts, never session identifiers, tokens,
-bodies or member content. Without that attestation the witness is
-NOT_PROVEN and the drill fails acceptance while still restoring the
-baseline; mark missing coverage NOT_PROVEN, never PASS. Same-image evidence
-is rejected as container-drill acceptance. On a 401/403 the restore is
-skipped with no credential fallback: recover with a `deploy-staging`
-dispatch with `release_fence=true` after the binding is fixed.
-
-Cloudflare references:
-[Worker rollbacks and resource limits](https://developers.cloudflare.com/workers/versions-and-deployments/rollbacks/),
-[Container rollout semantics](https://developers.cloudflare.com/containers/configuration/rollouts/).
-Local contract: [`wrangler.toml`](../wrangler/wrangler.toml),
-[`package.json`](../wrangler/package.json),
-[`deploy-staging.yml`](../.github/workflows/deploy-staging.yml).
+The standalone staging rollback/container-backout drill workflows
+(`staging-rollback-drill.yml`, `staging-container-drill.yml`) and the
+reviewed `production-migrate.yml` plan/claim/apply chain this section used to
+describe are removed; there is no replacement drill.
 
 ## Restart semantics: durable RESUME, not full state recovery
 
@@ -3115,19 +2992,16 @@ Caches and open voice durations are not full durable recovery; READY/RESUMED
 clears open voice sessions. There is no operator command to restore them.
 Source: [`gateway.rs`](../crates/bot/src/gateway.rs),
 [`gateway_session.rs`](../crates/core/src/gateway_session.rs),
-[`durable store`](../crates/cutover/src/gateway_session.rs),
-[recovery notes](gateway-recovery.md).
+[`durable store`](../crates/cutover/src/gateway_session.rs).
 
 ### Force-fresh IDENTIFY (first production boot only)
 
 First production boot only: the age policy above alone would RESUME a
 checkpoint up to 15 minutes old, so the first production boot arms a one-shot
-directive to force a fresh IDENTIFY instead. Authority and full contract:
-[Force-fresh IDENTIFY](gateway-recovery.md#force-fresh-identify-first-production-boot).
+directive to force a fresh IDENTIFY instead.
 `TWO_DATABASE_URL` is the bot database the target Container uses; `GUILD_ID`
-is that Container's configured guild, and `--guild` must equal it. Quoted
-verbatim from the authority (only the `two-bot` binary ships in the image;
-run from an operator checkout):
+is that Container's configured guild, and `--guild` must equal it. Run from an
+operator checkout (only the `two-bot` binary ships in the image):
 
 ```sh
 # 1. Dry run (default): prints guild, shard 0, checkpoint age and directive; writes nothing.
@@ -3144,6 +3018,15 @@ directive; the directive never deletes or rewrites `gateway_sessions` — the
 bot's existing discard path clears the checkpoint before IDENTIFY, and the
 next boot after READY has no directive and RESUMEs normally.
 
+Then confirm the first READY: `/readyz` reports the gateway connected, and the
+dry run shows a checkpoint with a small age whose `seq` restarted below the
+value printed in step 1 (a RESUME would continue above it). Residual window:
+the directive is consumed when the boot read commits, so if the process dies
+before the discard and READY commit, a restart within 15 minutes could RESUME
+the old checkpoint. After every armed boot, run the dry run; if the directive
+is consumed but no new READY checkpoint was recorded, arm again before the
+next start.
+
 ## Containment, kill switches and feature flags
 
 **Do not confuse a feature gate with a bot-wide stop control.** Moderation and
@@ -3157,7 +3040,7 @@ do not prove every builtin has a handler. Internal-action HTTP is the
 dark-by-default private announcement receiver (see the Internal actions row).
 There is no settings hot-reload/admin endpoint to recommend; the audit halt
 handle for disposable agent-testdb fixtures is the `audit_switch` operator
-binary ([usage](audit-store.md#operator-handle)). No halt command for a
+binary (usage in `crates/cutover/src/bin/audit_switch.rs`). No halt command for a
 deployed staging/production store is provided. See the
 [incident playbooks](#incident-playbooks) for persistent
 ownership containment, actual degradation and stop boundaries.
@@ -3170,12 +3053,12 @@ tokens, or redeploy with an unreviewed wiring change during this docs procedure.
 
 | Control | Ported contract | Current operational boundary |
 |---|---|---|
-| Audit kill switch | Durable `audit_kill_switch`, singleton `id=1`; `engage_halt(actor_id)` / `disengage_halt()` library methods. Halt blocks queue discovery/claim/preparation, not fact recording or an already prepared/in-flight send. | Store and delivery sweep exist (`crates/bot/src/website_jobs.rs:294` registers `audit_runtime`; `crates/bot/src/audit_runtime.rs:141-159` installs the `audit_retry` sweep). Operator handle for disposable agent-testdb fixtures is the `audit_switch` binary ([usage](audit-store.md#operator-handle)); no command in the bot binary itself, and no halt command for a deployed staging/production store. Durable DB errors propagate; legacy pure-model read-fail-open is **not** send authorization. See [audit store](audit-store.md). |
+| Audit kill switch | Durable `audit_kill_switch`, singleton `id=1`; `engage_halt(actor_id)` / `disengage_halt()` library methods. Halt blocks queue discovery/claim/preparation, not fact recording or an already prepared/in-flight send. | Store and delivery sweep exist (`crates/bot/src/website_jobs.rs:294` registers `audit_runtime`; `crates/bot/src/audit_runtime.rs:141-159` installs the `audit_retry` sweep). Operator handle for disposable agent-testdb fixtures is the `audit_switch` binary; no command in the bot binary itself, and no halt command for a deployed staging/production store. Durable DB errors propagate; legacy pure-model read-fail-open is **not** send authorization. |
 | Automod | Exact `TWO_AUTOMOD=1` enables config. Dry-run by default; exact `TWO_AUTOMOD_ENFORCE=1` selects enforce. | Forwarded and composed into the gateway when activation/configuration permit. Requires valid Owen/protected-role configuration; enforcement can sanction. `TWO_AUTOMOD=1` requests MESSAGE_CONTENT intent. Flags alone do not override identity/permission gates or stop the bot. Filter/effect semantics, repeat expiry, corpus care and triage: [automod operator guide](automod-operator-guide.md). |
 | Moderation | Exact `TWO_MODERATION=1`; enabled config requires `TWO_OWEN_USER_ID`; protected-role policy applies. | Forwarded; channel handlers `/purge`, `/slowmode`, `/lockdown`, `/unlock` are registered and subject to activation and permission checks. Do not infer every member-moderation builtin executes. No config toggle demonstrated as an emergency stop. |
 | Automations/announcements/text | `TWO_AUTOMATIONS=1`, `TWO_ANNOUNCEMENTS=1`; text needs automations **and** `TWO_TEXT_COMMANDS=1`. | Per-feature gates, not operational containment. Verify the affected deployed handler; registry publishing or a periodic job alone does not prove a specific action is active. |
 | Onboarding | `TWO_ONBOARDING_MODE=legacy|session|anchor`, default legacy; `TWO_ONBOARDING_DRY_RUN=1`. | Mode/dry-run contracts are feature-scoped, not bot-wide stop controls. Verify the affected handler and staging evidence; a catalogue value alone is not a runtime activation or reload receipt. |
-| Community scorecard | `TWO_COMMUNITY_SCORECARD=1`; recommendations on unless `TWO_COMMUNITY_RECOMMENDATIONS=0`. | Conditionally registered supervised job; durable retry budget and completion rules apply. A successful/no-op tick is not fresh publication proof. See the [database playbook](#neon-or-hyperdrive-outage). |
+| Community scorecard | `TWO_COMMUNITY_SCORECARD=1`; recommendations on unless `TWO_COMMUNITY_RECOMMENDATIONS=0`. | Conditionally registered supervised job; durable retry budget and completion rules apply. A successful/no-op tick is not fresh publication proof. See the [database playbook](#database-or-hyperdrive-outage). |
 | Internal actions | Direct-container support and optional gates are described in the [receiver contract](internal-actions-receiver.md#implementation-and-deployment-boundary), not proof of shipped Worker capabilities. | Staging-only and default dark under both ingress gates. The Worker does not forward role keys or optional receiver capability gates; adding secrets cannot enable them. Use the [single wiring table](internal-actions-receiver.md#container-wiring) and [intake/forwarding recovery contract](internal-actions-receiver.md#intake-forwarding-and-correlation). Production has no ingress. |
 | Settings hot reload | Typed catalogue/store with env-only secret/moderation keys. | Poller/runtime rebuilding remains follow-up; no promise of changes applying without restart. |
 
@@ -3318,7 +3201,7 @@ the running container keeps the sender it registered at startup.
 - **Stop the sender itself.** Use the protected
   [production deploy workflow](production-deploy.md#production-worker-deploy)
   (a Worker-only change, so it skips the
-  [shared production window](production-deploy.md#shared-bot-and-web-production-window)):
+  [shared production window](production-deploy.md)):
   its **Roll back** dispatch to a verified
   snapshot whose Worker version has neither binding, or a reviewed change
   that adds a protected off path. Verify that `/readyz` reports the expected build SHA and that the
@@ -3422,7 +3305,7 @@ or existing operator handoff; see [backup.md](backup.md) for unit contracts.
 |---|---|
 | Token missing / invalid | Missing `DISCORD_TOKEN` parks the gateway. A present rejected token can produce generic gateway failure rather than a dedicated invalid-token log. Confirm the expected secret **name/environment** with its provisioner; stop on rejection. Do not use legacy `DISCORD_BOT_TOKEN` as an automatic replacement or rotate credentials in this procedure. |
 | Missing Discord intents | GUILD_MEMBERS is always requested. MESSAGE_CONTENT is conditional on automod or all three ticket identifiers. Check the intended bot's Developer Portal intent grants and runtime configuration through the authorized actor; no speculative privilege expansion or token switch. There is no separate intents health component. |
-| DB unreachable / missing schema or grants | `DATABASE_URL` is required. Gateway connect/hydration/checkpoint failure can exit the process; its SQL error is withheld. Gateway and lazy jobs are DML-only; runtime will not provision schema. Job failures may coexist with ready gateway state, while the live `database` ping can independently make `/readyz` 503. Follow the [database outage playbook](#neon-or-hyperdrive-outage); repair the named dependency through its owner, not another credential, SQL probe or widened grant. |
+| DB unreachable / missing schema or grants | `DATABASE_URL` is required. Gateway connect/hydration/checkpoint failure can exit the process; its SQL error is withheld. Gateway and lazy jobs are DML-only; runtime will not provision schema. Job failures may coexist with ready gateway state, while the live `database` ping can independently make `/readyz` 503. Follow the [database outage playbook](#database-or-hyperdrive-outage); repair the named dependency through its owner, not another credential, SQL probe or widened grant. |
 | HTTP 200 health but persistent 503 ready | Listener works; inspect `gateway`, `database` and `token_invalid` state and sanitized logs. A database failure or rejected-token latch need not be a gateway transport outage. Never soften readiness or count the scaffold-era deploy gate as recovery. |
 | Reconnect / RESUME refused | Follow [restart semantics](#restart-semantics-durable-resume-not-full-state-recovery); 4007/4009 force fresh IDENTIFY. Preserve the durable checkpoint, don't hand-edit sequence or start another shard. |
 | Discord REST 429 / suspected breaker | Separate token-wide durable admission, executor-local pacing, process-wide global pause/invalid-request breaker, and the private announcement governor. Refusal can precede HTTP; retry bounds vary by action. There is no manual reset endpoint. Do not hammer Discord, replay uncertain moderation writes or restart/delete state to clear a hold. Identify the actual writer and use verified containment; see the [Discord playbook](#discord-gateway-or-api-outage). |
@@ -3454,16 +3337,9 @@ never change credentials or bypass the gate.
 
 A dry-run walkthrough is non-disruptive: observe the authorized staging
 baseline, walk the hypothetical outage branches below, and record what evidence
-would permit recovery. Do not actually disconnect Discord, change a Neon/
-Hyperdrive binding, delete a checkpoint, send a moderation action, or stop the
-staging container. [Tabletop evidence](incident-tabletop-2026-10-01.md) separates
-local source rehearsal, actual staging observations and unfinished acceptance.
-The [October-6 staging record](incident-tabletop-2026-10-06.md) is the Discord and
-Neon dry run against the live staging baseline, with its open evidence gaps.
-The [October-15 production postmortem](production-incident-2026-10-15-postmortem.md)
-records the production gateway crash-loop, its provisional schema-gap cause, and
-the rollback receipts; read it before any production gateway recovery.
-A denied observation or successful offline test is not a completed staging drill.
+would permit recovery. Do not actually disconnect Discord, change a database
+binding, delete a checkpoint, send a moderation action, or stop the staging
+container. A denied observation or successful offline test is not a completed staging drill.
 
 ### Discord gateway or API outage
 
@@ -3568,8 +3444,7 @@ redacted evidence, admission/retry decisions, uncertain effects, lost-event/
 voice-duration limitations, verification and follow-up owner. Separate observed
 facts from inferred cause and from the hypothetical tabletop.
 
-Source: [gateway and durable recovery](gateway-recovery.md),
-[`gateway.rs`](../crates/bot/src/gateway.rs),
+Source: [`gateway.rs`](../crates/bot/src/gateway.rs),
 [`gateway_metrics.rs`](../crates/bot/src/gateway_metrics.rs),
 [`metrics.rs`](../crates/core/src/metrics.rs),
 [`command_runtime.rs` admission wiring](../crates/bot/src/command_runtime.rs),
@@ -3581,10 +3456,9 @@ Source: [gateway and durable recovery](gateway-recovery.md),
 [`announcement cooldown governor`](../crates/discord/src/internal_actions/governor.rs),
 [Discord connection lifecycle](https://docs.discord.com/developers/events/gateway#connections).
 
-### Neon or Hyperdrive outage
+### Database or Hyperdrive outage
 
-**Detection.** Production is live on PlanetScale; Neon hosts the staging
-database. Gateway Postgres uses the forwarded `DATABASE_URL` directly.
+**Detection.** Staging and production run on PlanetScale. Gateway Postgres uses the forwarded `DATABASE_URL` directly.
 Hyperdrive `REDIRECT_DB` is a separate redirect binding, **not** the Rust
 connection path. With `REDIRECT_DB`, the Worker supplies `connectPostgres` to
 `RedirectStore`: live lookup and click insertion are implemented. Without that
@@ -3619,7 +3493,7 @@ The `/readyz` `database` component performs a bounded live ping (two-second
 probe timeout) against the registered Store pool. Missing pool, failed ping or
 timeout produces `database=down` and HTTP 503 even when `gateway=ready`.
 `token_invalid` is also a readiness component; `down` means a bot-authenticated
-401 has latched refusal, not a Neon outage. The ping does not validate every
+401 has latched refusal, not a database outage. The ping does not validate every
 feature's schema/grants or another pool. Use the actual component breakdown and
 existing authorized [metrics exposure](#is-it-alive); never expose metrics
 publicly. Preserve sanitized evidence, not URLs or unredacted SQL errors.
@@ -3627,14 +3501,11 @@ publicly. Preserve sanitized evidence, not URLs or unredacted SQL errors.
 **First five minutes.**
 
 1. Identify the affected dependency from approved non-secret deployment
-   metadata. For staging, [staging configuration](staging-soak.md#provisioning-operator-once)
-   records the dedicated `two_bot` DB/role on Neon, separate from the web's
-   `two`/`two_app`; production uses PlanetScale. Never derive a replacement URL
-   from another application's secrets. The deployed binding must be confirmed,
-   not merely assumed from this configuration document.
+   metadata. Staging and production both use PlanetScale. Never derive a
+   replacement URL from another application's secrets. Confirm the deployed
+   binding; do not assume it.
 2. Save both bot health responses and available sanitized startup/checkpoint
-   logs. Check the affected provider's status—[Neon](https://neonstatus.com/)
-   for staging or PlanetScale for production—and
+   logs. Check PlanetScale's status and
    [Cloudflare status](https://www.cloudflarestatus.com/) alongside the actual
    dependency owner's evidence. Missing schema/grants, rejected credentials,
    startup failure and provider unavailability require different repairs.
@@ -3690,7 +3561,7 @@ funnel/projections. The first 22 tables are the frozen **v3 prefix**, not the
 current coverage limit. Inspect the actual archive version, complete manifest,
 column/type metadata and counts; do not infer coverage from its filename.
 Derived views and website-owned data are not included, and this is not a full
-Neon, Discord or Hyperdrive configuration restore. See [backup formats](backup.md).
+database-provider, Discord or Hyperdrive configuration restore. See [backup formats](backup.md).
 Never restore over the affected DB as a connectivity fix. File-only archive
 verification and a prepared **agent-testdb** restore rehearsal are available in
 [backup/restore](#backup-restore-and-drill-commands); no staging/production restore
@@ -3864,7 +3735,7 @@ into this Rust binary without an implemented dispatch path.
 | Redeploy/rollback/Coolify deployment | Replaced by explicit Wrangler environment/version/image procedure. Current production cutover remains separate; no Coolify action is prescribed here. |
 | Backup/restore, off-box storage, timers | Ported CLI/unit templates; [backup.md](backup.md). Only test-container rehearsals authorized here; no assertion timers are installed. |
 | Guild-config snapshot/restore/seal/drift | Ported staging-guarded CLI; not permission to run a real restore or use a live token. |
-| Operational audit kill switch/MAC reasons | Core/store port exists; delivery sweep wired (`crates/bot/src/website_jobs.rs:294`, `crates/bot/src/audit_runtime.rs:141-159`); operator handle for disposable agent-testdb fixtures is the `audit_switch` binary ([usage](audit-store.md#operator-handle)); no halt command for a deployed staging/production store. No fake SQL replacement. |
+| Operational audit kill switch/MAC reasons | Core/store port exists; delivery sweep wired (`crates/bot/src/website_jobs.rs:294`, `crates/bot/src/audit_runtime.rs:141-159`); operator handle for disposable agent-testdb fixtures is the `audit_switch` binary; no halt command for a deployed staging/production store. No fake SQL replacement. |
 | Automod, moderation, feature toggles | Forwarded gates, channel-command handlers and gateway automod are implemented and identity/permission gated. This is not blanket builtin coverage or cutover approval; use the current containment table and verify the deployed writer. |
 | Health/REST rate limits/429 breaker | Liveness/readiness, durable token admission, executor-local pacing and process-wide guard are implemented. They differ from the legacy control topology; no manual reset endpoint. The private announcement receiver has a separate governor; a legacy writer uses its own runbook. |
 | Attribution/scorecard/plan/onboarding/automation reports | Legacy read-only reporting CLIs intentionally dropped by parity decision; core calculations/store presence does not add operator commands. |
@@ -3901,9 +3772,8 @@ It checks example flags against that command's advertised flag sections because
 and malformed-alias fixtures verify refusal.
 It runs in `worker check` without credentials or deployed services. It verifies
 command existence, **not authorization, successful deployment, backup custody,
-Discord effects, or a live rollback**. Required exact-head merge gates remain
-`ci-ok` (the full verdict over lint, worker checks and all selected Rust/DB test
-lanes), `worker check`, `pr-lint`, and `gitleaks`; a docs test is not a waiver.
+Discord effects, or a live rollback**. The required exact-head merge gate remains
+`Check` (which includes `worker check`); a docs test is not a waiver.
 
 ## Giveaways
 

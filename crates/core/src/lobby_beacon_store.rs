@@ -98,7 +98,6 @@ pub async fn reserve(
     channel: u64,
     starter: u64,
 ) -> Result<Option<bool>, sqlx::Error> {
-    // Until Discord confirms the message, its column carries the reservation ID.
     let mut tx = pool.begin().await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("lobby-beacon:{}", scope.guild))

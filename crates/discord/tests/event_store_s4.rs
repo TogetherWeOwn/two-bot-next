@@ -400,9 +400,6 @@ async fn event_store_s4_voice_server_update_persists_ids_without_token_or_endpoi
         json!(TOKEN_SENTINEL),
         "fixture models the real gateway handshake payload"
     );
-    // A server update names no channel of its own: the capture binds the
-    // joining user's ids with a NULL channel and the session under
-    // negotiation. The token and endpoint have no binding.
     let event = VoiceEvent {
         event_type: "VOICE_SERVER_UPDATE",
         guild_id: GUILD,
@@ -458,7 +455,6 @@ async fn event_store_s4_duplicate_delivery_inserts_once() {
         .await
         .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_voice_event(&db.pool, &event)
         .await
         .expect("duplicate delivery is resume-safe");
@@ -477,7 +473,6 @@ async fn event_store_s4_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s4_privacy_tripwire_rejects_effect_and_status_text() {
     let db = TestDb::new().await;
-    // Tripwire part 1: no free-text column may exist to hold the payload.
     let columns = table_columns(&db.pool).await;
     assert!(
         !columns.is_empty(),
@@ -489,8 +484,6 @@ async fn event_store_s4_privacy_tripwire_rejects_effect_and_status_text() {
             "privacy fence: no {forbidden} column; has {columns:?}"
         );
     }
-    // Tripwire part 2: a fixture carrying effect + status free text persists
-    // its ids and flags only; the sentinels appear in no stored row.
     let event = VoiceEvent {
         event_type: "VOICE_STATE_UPDATE",
         guild_id: GUILD,

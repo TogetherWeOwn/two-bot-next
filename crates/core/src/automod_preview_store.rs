@@ -48,7 +48,6 @@ impl PreviewClaim {
             committed,
         };
         let interaction_id = interaction_id.to_owned();
-        // Keep the connection and its borrowing transaction in the same task.
         tokio::spawn(async move {
             let attempt = timeout_at(deadline, async move {
                 let mut conn = BeginGuard::new(conn);
@@ -133,7 +132,6 @@ fn check_deadline(deadline: Instant) -> Result<(), sqlx::Error> {
         .ok_or_else(deadline_error)
 }
 
-// Server-side backstops are installed as part of guarded startup.
 const BEGIN_PREVIEW: &str = "BEGIN ISOLATION LEVEL READ COMMITTED;
     SET LOCAL statement_timeout = '1s';
     SET LOCAL idle_in_transaction_session_timeout = '2s';
@@ -256,7 +254,6 @@ mod tests {
         let pid = "SELECT pg_backend_pid()";
         let mut conn = BeginGuard::new(pool.acquire().await?);
         let old: i32 = sqlx::query_scalar(pid).fetch_one(&mut *conn.conn).await?;
-        // Delay the startup acknowledgment on the disposable database.
         let mut begin = Box::pin(conn.begin("BEGIN; SELECT pg_sleep(1)"));
         assert!(futures_util::poll!(&mut begin).is_pending());
         drop(begin);

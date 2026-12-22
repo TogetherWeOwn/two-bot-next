@@ -17,9 +17,6 @@ function fixedTarget(target: Context["target"]): boolean {
   return target?.applicationId === STAGING_AUTOMOD_TARGET.applicationId && target.guildId === STAGING_AUTOMOD_TARGET.guildId;
 }
 
-/** In-process only. The protected caller supplies an independently authenticated
- * approval reader and resolves lifecycle reads under the Container ownership gate.
- * Wrap the returned callbacks with boundStagingAutomodAuthority at the job. */
 export function bindStagingAutomodAuthorityProvider(request: Request, env: AuthorityEnv,
   readLifecycleLease: (context: Context, signal: AbortSignal) => Promise<Lease | undefined>,
   readProtectedApproval: ReadProtectedAutomodApproval,
@@ -47,7 +44,6 @@ export function bindStagingAutomodAuthorityProvider(request: Request, env: Autho
     const approval = await readProtectedApproval(action, issued, signal);
     if (approval?.action !== action || !fixedTarget(approval.target) || approval.issuedLease?.purpose !== AUTOMOD_STAGING_PURPOSE
       || !sameLease(issued, approval.issuedLease)) return;
-    // The external approval lookup does not hold the ownership gate.
     const current = await readIssuedLease(context, signal);
     if (current && sameLease(current, issued) && (action === "recover" || Date.now() < current.expiresAt)) return approval;
   }

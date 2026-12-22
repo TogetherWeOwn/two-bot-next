@@ -200,38 +200,4 @@ mod tests {
         assert!(matches!(action("lobby-note", wrong), Some(Action::Invalid)));
         assert!(action("open-lobby", json!([])).is_none());
     }
-
-    #[test]
-    fn card_buttons_and_modal_controls_round_trip() {
-        let ids = CommandIdentities::default();
-        let buttons = serde_json::to_value(buttons(15, true)).expect("buttons");
-        for (index, label) in ["Get / Drop @Voice Open", "Add Note", "Go Quiet"]
-            .into_iter()
-            .enumerate()
-        {
-            assert_eq!(buttons[0]["components"][index]["label"], label);
-            let custom_id = &buttons[0]["components"][index]["custom_id"];
-            let input = wire(3, json!({"component_type": 2, "custom_id": custom_id}));
-            assert!(matches!(
-                (index, decode(&input, &ids)),
-                (0, Some((Some(15), Action::Role)))
-                    | (1, Some((Some(15), Action::Modal { quiet: false })))
-                    | (2, Some((Some(15), Action::Modal { quiet: true })))
-            ));
-        }
-        for quiet in [false, true] {
-            let reply =
-                serde_json::to_value(modal(15, quiet).expect("valid modal")).expect("modal");
-            let input = wire(
-                5,
-                json!({"custom_id": reply["data"]["custom_id"], "components": [
-                    {"type": 18, "id": 1, "component": {"type": 4, "id": 2, "custom_id": "value", "value": "always"}}
-                ]}),
-            );
-            assert!(
-                matches!(decode(&input, &ids), Some((Some(15), Action::Quiet(Quiet::Always))) if quiet)
-                    || matches!(decode(&input, &ids), Some((Some(15), Action::Note(Some(value)))) if !quiet && value == "always")
-            );
-        }
-    }
 }

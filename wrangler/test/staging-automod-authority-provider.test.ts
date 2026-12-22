@@ -117,7 +117,6 @@ test("recovery at lease expiry refuses a record if the issued identity rolls dur
 
   const replacement = { ...h.issued, epoch: epoch + 1 };
   const rolled = h.bind(async action => {
-    // Model a replacement snapshot that still resolves for the same run scope.
     h.identity.owner = { ...owner, epoch: replacement.epoch, oldEpoch: epoch };
     h.records.set(STAGING_USE_KEY, replacement);
     return h.approvals[action];
@@ -149,7 +148,6 @@ test("Container authority reads under the gate and refuses a fenced owner", asyn
       sync: async () => {},
     },
     blockConcurrencyWhile<T>(operation: () => Promise<T>) {
-      // Serialize the real SDK and Bot constructor gates as a DO does.
       const result = Promise.all(initialization.slice(-1)).then(async () => {
         insideGate = true;
         try { return await operation(); }

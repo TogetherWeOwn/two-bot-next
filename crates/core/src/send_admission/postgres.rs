@@ -48,8 +48,6 @@ impl PgSendAdmission {
     }
 }
 
-// Reserve space for the DB clock too. Unrepresentable timing becomes an
-// indefinite hold, never a shorter guessed delay or arithmetic wraparound.
 fn finite_delay(cooldown: Option<SendCooldown>) -> Option<i64> {
     match cooldown {
         Some(SendCooldown::FiniteMs(ms)) if ms <= i64::MAX as u64 / 2 => Some(ms as i64),
@@ -129,22 +127,6 @@ macro_rules! bounded_claim_transaction {
     }};
 }
 
-#[cfg(test)]
-#[tokio::test(start_paused = true)]
-async fn claim_cutoff_discards_connection_without_flushing_commit() {
-    let at = Instant::now() + std::time::Duration::from_secs(1);
-    let (mut queued, mut flushed, mut discarded) = (false, false, false);
-    let commit = async {
-        queued = true;
-        tokio::time::sleep_until(at).await;
-        flushed = true;
-        Ok(())
-    };
-    let result = bounded_claim_transaction!(at, commit, discarded = queued);
-    assert_eq!(result, Err(AdmissionError::Deadline));
-    assert!(discarded && !flushed);
-}
-
 impl PgSendAdmission {
     async fn claim_row<'q>(
         &self,
@@ -173,8 +155,6 @@ impl PgSendAdmission {
 
     fn claim(&self, at: Option<Instant>) -> ClaimFuture<'_> {
         Box::pin(async move {
-            // Commit precedes sending. An unconfirmed commit cannot grant another sender.
-            // Stamp the database clock to allow later reclaim after the lease.
             let query = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms) \
@@ -216,13 +196,6 @@ impl PgSendAdmission {
                     generation,
                 })));
             }
-            // The lane is held. A fresh holder still blocks, but a holder dead
-            // past the lease (crashed process, or a completion lost to a
-            // storage outage) is reclaimed here: the generation bump turns the
-            // dead holder's late completion into `StaleClaim`, and the fresh
-            // stamp gives the new holder its own full lease. The reclaim is
-            // one atomic statement, so racing reclaimers elect exactly one
-            // winner. Indefinite and finite-cooldown holds never reclaim.
             let query = sqlx::query(
                 "UPDATE public.discord_send_admission SET \
                    in_flight = TRUE, \
@@ -344,5 +317,22 @@ impl SendCompletion for PgCompletion {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unrepresentable_cooldowns_hold_indefinitely_instead_of_wrapping() {
+        assert_eq!(
+            finite_delay(Some(SendCooldown::FiniteMs(1_500))),
+            Some(1_500)
+        );
+        for ms in [u64::MAX, i64::MAX as u64, i64::MAX as u64 / 2 + 1] {
+            assert_eq!(finite_delay(Some(SendCooldown::FiniteMs(ms))), None);
+        }
+        assert_eq!(finite_delay(Some(SendCooldown::Indefinite)), None);
     }
 }

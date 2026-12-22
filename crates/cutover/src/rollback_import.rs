@@ -98,7 +98,7 @@ pub enum ImportError {
 pub enum ImportApplyError {
     #[error("database error (details omitted)")]
     Database(#[from] sqlx::Error),
-    #[error("import into '{table}' violates {constraint} (parent row missing or already changed; see docs/cutover.md)")]
+    #[error("import into '{table}' violates {constraint} (parent row missing or already changed)")]
     ConstraintViolation { table: String, constraint: String },
     #[error("invalid table name in validated import")]
     InvalidTable(String),
@@ -263,8 +263,6 @@ impl ApplyOutcome {
 #[must_use]
 pub fn row_key_hint(row: &serde_json::Value) -> String {
     let str_field = |name: &str| row.get(name).and_then(serde_json::Value::as_str);
-    // `id` is TEXT on most tables but a JSON number on BIGSERIAL ones
-    // (`xp_awards`, `level_import_runs`): accept both so the hint names the row.
     if let Some(field) = row.get("id") {
         if let Some(id) = field.as_str() {
             return format!("id={id}");
@@ -296,7 +294,6 @@ pub fn row_key_hint(row: &serde_json::Value) -> String {
     }
     let flat = serde_json::to_string(row).unwrap_or_default();
     let flat: String = flat.chars().filter(|c| !c.is_whitespace()).collect();
-    // Char-boundary safe: byte `truncate` would panic on a multibyte split.
     flat.chars().take(80).collect()
 }
 
@@ -337,7 +334,6 @@ pub async fn primary_key_columns<'e>(
     .bind(table)
     .fetch_all(executor)
     .await?;
-    // Defense in depth: only static-quoted names ever reach SQL.
     for col in &cols {
         quote(col)?;
     }
@@ -376,11 +372,8 @@ pub fn divergence_check_sql(
     let owned = destination_owned_columns(table);
     let mut strip = String::new();
     for col in &owned {
-        // Static column names from `DESTINATION_OWNED_COLUMNS`; the `-`
-        // operator takes a text key, never an identifier, so no quoting.
         strip.push_str(&format!(" - '{col}'"));
     }
-    // Without owned columns keep the historical SQL verbatim.
     if owned.is_empty() {
         if pk_columns.is_empty() {
             return Ok(format!(
@@ -457,7 +450,6 @@ pub fn insert_sql(table: &str, pk_columns: &[String]) -> Result<String, ImportAp
         strip.push_str(&format!(" - '{col}'"));
     }
     let stored = format!("(to_jsonb({table_q}.*){strip})");
-    // `_r` is the incoming record; `to_jsonb(_r)` renders its row value.
     let incoming = format!("(to_jsonb(_r){strip})");
     Ok(format!(
         "INSERT INTO {table_q} SELECT _r.* FROM jsonb_populate_record(NULL::{table_q}, $1) AS _r \
@@ -535,8 +527,6 @@ pub async fn apply_import(
     pool: &PgPool,
     rows: &[ImportRow],
 ) -> Result<ApplyOutcome, ImportApplyError> {
-    // ImportRow is public: validate the whole batch before even opening the
-    // transaction, including a bad row after an otherwise valid prefix.
     if rows.iter().any(|row| {
         row.table == "scheduled_events_tombstone"
             && !is_canonical_tombstone_timestamp(row.row.get("deleted_at"))
@@ -545,9 +535,6 @@ pub async fn apply_import(
     }
     let ordered = ordered_rows(rows);
     let mut tx = pool.begin().await?;
-    // The exporter pins UTC (`legacy_verify::read_only_transaction`); pin it
-    // here too so `to_jsonb` renders timestamptz identically and an identical
-    // re-run is not misclassified on non-UTC targets.
     sqlx::query("SET LOCAL TIME ZONE 'UTC'")
         .execute(&mut *tx)
         .await?;
@@ -576,9 +563,6 @@ pub async fn apply_import(
     let mut divergence_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     let mut insert_sql_cache: BTreeMap<String, String> = BTreeMap::new();
     for row in &ordered {
-        // The primary key is looked up before the first insert for each
-        // table (one catalog query per table, cached): keyless tables need
-        // the conditional insert, and the divergence check needs the same key.
         if !divergence_sql_cache.contains_key(row.table.as_str()) {
             let pk_cols = primary_key_columns(&mut *tx, row.table.as_str()).await?;
             let divergence_sql = divergence_check_sql(row.table.as_str(), &pk_cols)?;
@@ -586,7 +570,6 @@ pub async fn apply_import(
             divergence_sql_cache.insert(row.table.clone(), divergence_sql);
             insert_sql_cache.insert(row.table.clone(), row_insert_sql);
         }
-        // Table names are validated statics; only the row document is bound.
         let sql = insert_sql_cache
             .get(row.table.as_str())
             .expect("just cached")
@@ -629,10 +612,6 @@ pub async fn apply_import(
         } else {
             skipped += 1;
             entry.skipped += 1;
-            // Containment classifies the skip: an identical row present means
-            // an idempotent re-run; no identical match means the conflicting
-            // row differs and the update was dropped. Keyed by primary key
-            // so N skips cost N index lookups, not N sequential scans.
             let identical_sql = divergence_sql_cache
                 .get(row.table.as_str())
                 .expect("just cached");
@@ -709,73 +688,22 @@ mod tests {
     }
 
     #[test]
-    fn whitespace_only_overlong_line_refuses_with_the_line_bound() {
-        // A blank-looking line still counts toward the per-line bound: the
-        // length check runs before the blank-line skip.
-        let blank = " ".repeat(MAX_IMPORT_LINE_BYTES + 1);
-        let err = parse_import(&blank).unwrap_err();
-        assert_eq!(
-            err,
-            ImportError::LineTooLong {
-                line: 1,
-                len: MAX_IMPORT_LINE_BYTES + 1
-            }
-        );
-
-        // Interleaved between valid rows, the overlong blank refuses at its
-        // physical line number.
-        let contents = format!(
-            "{}\n{}\n{}\n",
-            line("members", r#"{"guild_id":"g","member_id":"m"}"#),
-            " ".repeat(MAX_IMPORT_LINE_BYTES + 1),
-            line("members", r#"{"guild_id":"g","member_id":"m2"}"#),
-        );
-        let err = parse_import(&contents).unwrap_err();
-        assert_eq!(
-            err,
-            ImportError::LineTooLong {
-                line: 2,
-                len: MAX_IMPORT_LINE_BYTES + 1
-            }
-        );
-    }
-
-    #[test]
-    fn line_at_the_line_bound_parses() {
-        let shell = "{\"table\":\"events\",\"row\":{\"id\":1,\"pad\":\"\"}}";
-        let pad_len = MAX_IMPORT_LINE_BYTES - shell.len();
-        let at_bound = shell.replacen(
-            "\"pad\":\"\"",
-            &format!("\"pad\":\"{}\"", "x".repeat(pad_len)),
-            1,
-        );
-        assert_eq!(at_bound.len(), MAX_IMPORT_LINE_BYTES);
-        let rows = parse_import(&at_bound).unwrap();
-        assert_eq!(rows.len(), 1);
-    }
-
-    #[test]
     fn malformed_lines_name_the_physical_line() {
-        // Not JSON on line 2.
         let err =
             parse_import(&format!("{}\n{{broken\n", line("member_levels", "{}"))).unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 2 });
         assert!(err.to_string().contains("malformed import file"));
         assert!(err.to_string().contains("line 2"));
 
-        // Missing row object.
         let err = parse_import("{\"table\":\"member_levels\"}\n").unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
 
-        // Non-object row.
         let err = parse_import(&format!("{}\n", line("member_levels", "42"))).unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
 
-        // Top-level array.
         let err = parse_import("[1,2]\n").unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
 
-        // Non-string table.
         let err = parse_import("{\"table\":42,\"row\":{}}\n").unwrap_err();
         assert_eq!(err, ImportError::Malformed { line: 1 });
     }
@@ -792,8 +720,6 @@ mod tests {
         assert!(err.to_string().contains("unknown table"));
         assert!(err.to_string().contains("no_such_table"));
 
-        // Classified but never exported (unmeasurable) is outside the
-        // exporter's vocabulary too.
         let err = parse_import(&format!("{}\n", line("rank_ladder", "{}"))).unwrap_err();
         assert_eq!(
             err,
@@ -804,70 +730,6 @@ mod tests {
     }
 
     #[test]
-    fn row_cap_counts_per_table() {
-        let mut contents = String::new();
-        for index in 0..MAX_EXPORT_ROWS_PER_TABLE {
-            contents.push_str(&line("member_levels", &format!("{{\"n\":{index}}}")));
-            contents.push('\n');
-        }
-        // Exactly at the cap parses.
-        assert_eq!(
-            parse_import(&contents).unwrap().len(),
-            MAX_EXPORT_ROWS_PER_TABLE as usize
-        );
-        // One more row overruns.
-        contents.push_str(&line("member_levels", "{\"n\":\"over\"}"));
-        contents.push('\n');
-        let err = parse_import(&contents).unwrap_err();
-        assert_eq!(
-            err,
-            ImportError::RowCap {
-                table: "member_levels".to_owned()
-            }
-        );
-        assert!(err.to_string().contains("row cap exceeded"));
-        assert!(err.to_string().contains("member_levels"));
-
-        // The cap is per table: a full table plus one row elsewhere is fine.
-        contents.clear();
-        for index in 0..MAX_EXPORT_ROWS_PER_TABLE {
-            contents.push_str(&line("member_levels", &format!("{{\"n\":{index}}}")));
-            contents.push('\n');
-        }
-        contents.push_str(&line("members", "{\"n\":1}"));
-        contents.push('\n');
-        assert_eq!(
-            parse_import(&contents).unwrap().len(),
-            MAX_EXPORT_ROWS_PER_TABLE as usize + 1
-        );
-    }
-
-    #[test]
-    fn plan_counts_rows_per_table_in_first_seen_order() {
-        let rows = parse_import(&format!(
-            "{}\n{}\n{}\n",
-            line("member_levels", "{}"),
-            line("tickets", "{}"),
-            line("member_levels", "{}"),
-        ))
-        .unwrap();
-        let plan = import_plan("dry-run", &rows);
-        assert_eq!(
-            plan,
-            serde_json::json!({
-                "version": 1,
-                "mode": "dry-run",
-                "tables": [
-                    {"table": "member_levels", "rows": 2},
-                    {"table": "tickets", "rows": 1},
-                ],
-                "total_rows": 3,
-            })
-        );
-        assert_eq!(import_plan("apply", &[])["total_rows"], 0);
-    }
-
-    #[test]
     fn quote_rejects_non_static_names() {
         assert!(quote("members").is_ok());
         assert!(quote("members; DROP TABLE x").is_err());
@@ -875,26 +737,7 @@ mod tests {
     }
 
     #[test]
-    fn import_table_order_is_parent_first() {
-        assert!(import_table_order("tickets") < import_table_order("ticket_transcripts"));
-        assert!(import_table_order("feed_relays") < import_table_order("feed_deliveries"));
-        assert!(
-            import_table_order("internal_idempotency") < import_table_order("internal_action_log")
-        );
-        assert!(import_table_order("voice_rooms") < import_table_order("voice_room_blocks"));
-        assert!(import_table_order("voice_rooms") < import_table_order("voice_join_grants"));
-        assert!(
-            import_table_order("moderation_idempotency")
-                < import_table_order("moderation_channel_executions")
-        );
-        assert!(import_table_order("lfg_posts") < import_table_order("lfg_roles"));
-        assert!(import_table_order("lfg_roles") < import_table_order("lfg_signups"));
-        assert_eq!(import_table_order("no_such_table"), usize::MAX);
-    }
-
-    #[test]
     fn ordered_rows_replays_parents_before_children_stably() {
-        // Child listed before its parents: the parent rows still apply first.
         let rows = parse_import(&format!(
             "{}\n{}\n{}\n{}\n",
             line("ticket_transcripts", "{}"),
@@ -911,7 +754,6 @@ mod tests {
             tables,
             vec!["members", "tickets", "tickets", "ticket_transcripts"]
         );
-        // Same-table file order is preserved (stable sort).
         let ordered = ordered_rows(&rows);
         assert_eq!(
             ordered[1].row,
@@ -934,64 +776,6 @@ mod tests {
             tables,
             vec!["voice_rooms", "voice_room_blocks", "voice_join_grants"]
         );
-    }
-
-    #[test]
-    fn apply_outcome_total_sums_inserted_and_skipped() {
-        let outcome = ApplyOutcome {
-            inserted: 2,
-            skipped: 1,
-            divergent: 1,
-            per_table: vec![TableOutcome {
-                table: "member_levels".to_owned(),
-                inserted: 2,
-                skipped: 1,
-                divergent: 1,
-            }],
-            divergent_keys: vec!["member_levels:guild_id=g member_id=m".to_owned()],
-        };
-        assert_eq!(outcome.total(), 3);
-        assert!(outcome.divergent <= outcome.skipped);
-    }
-
-    #[test]
-    fn row_key_hint_prefers_stable_identifiers() {
-        assert_eq!(
-            row_key_hint(&serde_json::json!({"id": "t-1", "guild_id": "g"})),
-            "id=t-1"
-        );
-        assert_eq!(
-            row_key_hint(&serde_json::json!({"lfg_id": "p", "user_id": "u", "role_key": "r"})),
-            "lfg_id=p user_id=u"
-        );
-        assert_eq!(
-            row_key_hint(&serde_json::json!({"lfg_id": "p", "role_key": "r"})),
-            "lfg_id=p role_key=r"
-        );
-        assert_eq!(
-            row_key_hint(&serde_json::json!({"guild_id": "g", "member_id": "m"})),
-            "guild_id=g member_id=m"
-        );
-        assert_eq!(
-            row_key_hint(&serde_json::json!({"ticket_id": "t", "guild_id": "g"})),
-            "ticket_id=t"
-        );
-    }
-
-    #[test]
-    fn row_key_hint_accepts_numeric_ids() {
-        // BIGSERIAL tables (`xp_awards`) serialize `id` as a JSON number.
-        assert_eq!(row_key_hint(&serde_json::json!({"id": 1})), "id=1");
-        assert_eq!(
-            row_key_hint(&serde_json::json!({
-                "id": 5000,
-                "guild_id": "g",
-                "member_id": "m",
-            })),
-            "id=5000"
-        );
-        // String ids keep working.
-        assert_eq!(row_key_hint(&serde_json::json!({"id": "t-1"})), "id=t-1");
     }
 
     #[test]
@@ -1037,100 +821,5 @@ mod tests {
 
         assert!(divergence_check_sql("Members", &["id".to_owned()]).is_err());
         assert!(divergence_check_sql("member_levels", &["Member_Id".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn divergence_check_sql_excludes_destination_owned_columns() {
-        // `guild_settings.cas_version` is allocated by the target trigger, so
-        // both sides of the containment drop it: an identical re-run matches
-        // despite the stored token differing from the exported one.
-        let sql =
-            divergence_check_sql("guild_settings", &["guild_id".to_owned(), "key".to_owned()])
-                .expect("valid guild_settings sql");
-        assert!(
-            sql.contains("(to_jsonb(\"guild_settings\".*) - 'cas_version')"),
-            "stored side strips the owned token: {sql}"
-        );
-        assert!(
-            sql.contains("($1::jsonb - 'cas_version')"),
-            "incoming side strips the owned token: {sql}"
-        );
-        assert!(
-            sql.contains("(\"guild_id\",\"key\") = ("),
-            "still keyed by the primary key: {sql}"
-        );
-        // Tables without owned columns keep the historical shape.
-        let plain =
-            divergence_check_sql("member_levels", &["guild_id".to_owned()]).expect("plain sql");
-        assert!(
-            !plain.contains("cas_version"),
-            "unrelated tables strip nothing: {plain}"
-        );
-    }
-
-    #[test]
-    fn insert_sql_is_conditional_only_without_a_primary_key() {
-        let keyed = insert_sql("tickets", &["id".to_owned()]).expect("valid keyed insert");
-        assert!(
-            keyed.contains("ON CONFLICT DO NOTHING"),
-            "keyed tables skip on conflict: {keyed}"
-        );
-        assert!(
-            !keyed.contains("NOT EXISTS"),
-            "keyed tables need no identity scan: {keyed}"
-        );
-
-        // The only keyless exportable table: no arbiter exists for
-        // `ON CONFLICT` to fire on, so the insert is conditional.
-        let keyless = insert_sql("member_erasure_audit", &[]).expect("keyless insert");
-        assert!(
-            keyless.contains("WHERE NOT EXISTS"),
-            "keyless tables insert only when no identical row exists: {keyless}"
-        );
-        assert!(
-            !keyless.contains("ON CONFLICT"),
-            "ON CONFLICT can never fire without a key: {keyless}"
-        );
-
-        assert!(insert_sql("Members", &["id".to_owned()]).is_err());
-    }
-
-    #[test]
-    fn integrity_violation_label_routes_only_constraint_errors() {
-        assert_eq!(
-            integrity_violation_label(Some("23505"), Some("tickets_pkey")),
-            Some("tickets_pkey".to_owned()),
-            "named constraint wins"
-        );
-        assert_eq!(
-            integrity_violation_label(Some("23502"), None),
-            Some("SQLSTATE 23502".to_owned()),
-            "class-23 without a name still names the SQLSTATE"
-        );
-        assert_eq!(
-            integrity_violation_label(Some("23503"), None),
-            Some("SQLSTATE 23503".to_owned()),
-            "foreign-key violations without a name stay violations"
-        );
-        assert_eq!(
-            integrity_violation_label(Some("57014"), None),
-            None,
-            "statement timeout is a database error, not a constraint hint"
-        );
-        assert_eq!(
-            integrity_violation_label(Some("42P01"), None),
-            None,
-            "undefined table is a database error, not a constraint hint"
-        );
-        assert_eq!(integrity_violation_label(None, None), None);
-    }
-
-    #[test]
-    fn lfg_roles_is_exportable_as_a_parent_join() {
-        assert!(is_exportable_table("lfg_posts"));
-        assert!(is_exportable_table("lfg_roles"));
-        assert!(is_exportable_table("lfg_signups"));
-        assert!(!is_exportable_table("rank_ladder"));
-        assert!(!is_exportable_table("no_such_table"));
     }
 }

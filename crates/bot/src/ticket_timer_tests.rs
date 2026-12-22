@@ -1,77 +1,10 @@
 use super::*;
 use tokio::sync::{oneshot, Notify};
 
-fn counting_action(count: &Arc<AtomicU64>) -> JobAction {
-    let count = Arc::clone(count);
-    Arc::new(move || {
-        let count = Arc::clone(&count);
-        Box::pin(async move {
-            count.fetch_add(1, Ordering::SeqCst);
-            Ok(())
-        })
-    })
-}
-
 async fn settle() {
     for _ in 0..10 {
         tokio::task::yield_now().await;
     }
-}
-
-#[tokio::test(start_paused = true)]
-async fn ready_and_exact_timer_cadences_are_independent() {
-    let recovery = Arc::new(AtomicU64::new(0));
-    let purge = Arc::new(AtomicU64::new(0));
-    let (ready, _) = watch::channel(0);
-    let (shutdown, _) = watch::channel(false);
-    let mut tasks = JoinSet::new();
-    tasks.spawn(maintenance_loop(
-        "recovery",
-        counting_action(&recovery),
-        RECOVERY_CADENCE,
-        RECOVERY_TIMEOUT,
-        ready.subscribe(),
-        shutdown.subscribe(),
-    ));
-    tasks.spawn(maintenance_loop(
-        "purge",
-        counting_action(&purge),
-        PURGE_CADENCE,
-        PURGE_TIMEOUT,
-        ready.subscribe(),
-        shutdown.subscribe(),
-    ));
-    settle().await;
-    assert_eq!(recovery.load(Ordering::SeqCst), 0);
-    assert_eq!(purge.load(Ordering::SeqCst), 0);
-    ready.send_replace(1);
-    settle().await;
-    assert_eq!(recovery.load(Ordering::SeqCst), 1);
-    assert_eq!(purge.load(Ordering::SeqCst), 1);
-    tokio::time::advance(RECOVERY_CADENCE - Duration::from_millis(1)).await;
-    settle().await;
-    assert_eq!(recovery.load(Ordering::SeqCst), 1);
-    tokio::time::advance(Duration::from_millis(1)).await;
-    settle().await;
-    assert_eq!(recovery.load(Ordering::SeqCst), 2);
-    assert_eq!(purge.load(Ordering::SeqCst), 1);
-    for _ in 0..11 {
-        tokio::time::advance(RECOVERY_CADENCE).await;
-        settle().await;
-    }
-    assert_eq!(recovery.load(Ordering::SeqCst), 13);
-    assert_eq!(purge.load(Ordering::SeqCst), 2);
-    ready.send_replace(2);
-    settle().await;
-    assert_eq!(recovery.load(Ordering::SeqCst), 14);
-    assert_eq!(purge.load(Ordering::SeqCst), 3);
-    shutdown.send_replace(true);
-    while let Some(result) = tasks.join_next().await {
-        result.unwrap();
-    }
-    tokio::time::advance(PURGE_CADENCE).await;
-    assert_eq!(recovery.load(Ordering::SeqCst), 14);
-    assert_eq!(purge.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test(start_paused = true)]

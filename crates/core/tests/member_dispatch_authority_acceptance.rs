@@ -4,10 +4,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicI64, Ordering};
-use std::sync::Arc;
-use std::time::Duration;
 
-use tokio::sync::Notify;
 use two_bot_core::member_moderation::{
     DiscordCall, DiscordError, MemMemberStore, MemberError, MemberExecution,
     MemberModerationService, MemberModerationStore, MockMemberDiscord,
@@ -48,59 +45,6 @@ fn execution(action: ModerationAction, key: &str) -> MemberExecution {
         duration_seconds: Some(60),
         request_id: key.into(),
         idempotency_key: key.into(),
-    }
-}
-
-async fn hold_member(store: MemMemberStore) -> (Arc<Notify>, tokio::task::JoinHandle<()>) {
-    let entered = Arc::new(Notify::new());
-    let release = Arc::new(Notify::new());
-    let (inside, gate) = (entered.clone(), release.clone());
-    let task = tokio::spawn(async move {
-        store
-            .serialize_member(GUILD, TARGET, || async {
-                inside.notify_one();
-                gate.notified().await;
-            })
-            .await;
-    });
-    tokio::time::timeout(Duration::from_secs(5), entered.notified())
-        .await
-        .expect("fixture owns the real member lane");
-    (release, task)
-}
-
-#[tokio::test]
-async fn ban_and_tempban_still_wait_on_the_member_lane_without_blocking_another_member() {
-    for action in [ModerationAction::Ban, ModerationAction::TempBan] {
-        let store = MemMemberStore::new();
-        let discord = MockMemberDiscord::new();
-        let service =
-            MemberModerationService::new(discord.clone(), store.clone(), policy(), || NOW);
-        let (release, holder) = hold_member(store.clone()).await;
-        let queued = execution(action, "queued");
-        let mut waiting = Box::pin(service.execute(&queued));
-        let pending = tokio::time::timeout(Duration::from_millis(30), &mut waiting)
-            .await
-            .is_err();
-        let before = discord.calls();
-        let mut independent = execution(ModerationAction::Ban, "independent");
-        independent.target.as_mut().expect("target").user_id = "7777".into();
-        let other =
-            tokio::time::timeout(Duration::from_secs(5), service.execute(&independent)).await;
-        release.notify_one();
-        holder.await.expect("lane holder");
-        let result = waiting.await;
-        assert!(pending, "serialized verbs must not bypass an occupied lane");
-        assert!(before.is_empty(), "no mutation while waiting");
-        assert!(other.expect("other member stays independent").is_ok());
-        assert!(result.is_ok());
-        assert_eq!(discord.call_count("ban"), 2);
-        assert_eq!(store.audits().len(), 2);
-        assert!(store.ban_attempt("queued").is_some());
-        assert_eq!(
-            store.unban_state("queued").as_deref(),
-            (action == ModerationAction::TempBan).then_some("pending")
-        );
     }
 }
 

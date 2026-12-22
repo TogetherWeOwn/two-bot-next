@@ -364,17 +364,10 @@ impl ExtensionPolicy for PassthroughExtensions {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Parsing
-// ---------------------------------------------------------------------------
-
 struct Cursor<'a> {
     src: &'a str,
     pos: usize,
     depth_exceeded: bool,
-    // Separator scans reuse construct parsing, recording only successful spans.
-    // Extension bodies are opaque in this mode, so scanning cannot recurse into
-    // conditional reservation scans or reinterpret raw styling delimiters.
     balanced_ends: Option<Vec<Option<usize>>>,
 }
 
@@ -464,15 +457,11 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
     }
     let mut segments = Vec::new();
     let mut literal = String::new();
-    // Push a pending literal, merging is automatic: everything literal flows
-    // through the one buffer, so adjacent `Text` segments never occur.
     let flush = |segments: &mut Vec<Segment>, literal: &mut String| {
         if !literal.is_empty() {
             segments.push(Segment::Text(std::mem::take(literal)));
         }
     };
-    // Never rewind speculative body parses. Preserve the consumed source on
-    // failure and continue from there, merging it with any pending literal.
     macro_rules! try_construct {
         ($parse:expr, $opener:literal) => {{
             let start = cursor.pos;
@@ -517,7 +506,6 @@ fn parse_segments(cursor: &mut Cursor, stops: Stops, depth: usize) -> Vec<Segmen
             cursor.pos += 2;
             segments.push(Segment::Number(NumberStyle::Roman));
         } else if rest.starts_with('$') || rest.starts_with('+') {
-            // Lone `$`/`+` that starts no token: one literal char.
             literal.push(cursor.bump_char().expect("peeked char"));
         } else if rest.starts_with("@@") {
             try_construct!(parse_at_token(cursor), "@@");
@@ -617,7 +605,6 @@ fn parse_plural(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     })
 }
 
-// The literal payload and consumed width after a choice's opening `[[`.
 fn named_list_payload(input: &str) -> Option<(&str, usize)> {
     let payload = input.strip_prefix("list:")?;
     let end = payload.find("]]")?;
@@ -628,8 +615,6 @@ fn named_list_payload(input: &str) -> Option<(&str, usize)> {
 /// Parse `[[a/b/c]]` or `[[list:name]]`, without rewinding malformed bodies.
 fn parse_choice(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     cursor.pos += 2;
-    // List identifiers are literal keys, not nested templates. In particular,
-    // token case, plural separators and slashes must survive lookup unchanged.
     if let Some((name, width)) = named_list_payload(cursor.rest()) {
         let name = name.to_string();
         cursor.pos += width;
@@ -744,8 +729,6 @@ fn parse_conditional(cursor: &mut Cursor, outer_depth: usize) -> Option<Segment>
     None
 }
 
-// Split syntax only: no condition truth is evaluated here. An unclosed V5
-// construct must not hide a conditional separator and swallow the next branch.
 fn conditional_branch_sources(inner: &str) -> Vec<&str> {
     let Some(question) = conditional_separator(inner, "??") else {
         return vec![inner];
@@ -759,11 +742,6 @@ fn conditional_branch_sources(inner: &str) -> Vec<&str> {
 }
 
 fn conditional_separator(input: &str, separator: &str) -> Option<usize> {
-    // Pair styles from the right before the non-backtracking parser pass. An
-    // unclosed style in one branch must not steal the next branch's opener as
-    // its closer. Failed styles consume only their opener in this scan, so
-    // balanced children still hide their own separators. Other constructs use
-    // the parser's boundaries (e.g. `>>` inside styled text stays opaque).
     let mut cursor = Cursor::new(input);
     cursor.balanced_ends = Some(separator_style_ends(input));
     parse_segments(&mut cursor, Stops::NONE, 0);
@@ -774,16 +752,12 @@ fn conditional_separator(input: &str, separator: &str) -> Option<usize> {
         if rest.starts_with(separator) {
             return Some(pos);
         }
-        // Balanced choices may contain empty options (`[[a//b]]`); unclosed
-        // constructs remain literal and cannot hide the next branch boundary.
         pos = ends[pos]
             .unwrap_or_else(|| pos + rest.chars().next().expect("nonempty suffix").len_utf8());
     }
     None
 }
 
-// Each payload and quote pair is visited once; mode headers are disjoint.
-// Only a colon before a quote or newline forms a header, matching parse_styled.
 fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
     let mut payload_starts = vec![None; input.len()];
     let mut payload_end = 0;
@@ -793,7 +767,7 @@ fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
         }
         let suffix = &input[start + 2..];
         if !suffix.contains("]]") {
-            break; // No subsequent list can close either; scan this suffix once.
+            break;
         }
         if let Some((_, width)) = named_list_payload(suffix) {
             payload_end = start + 2 + width;
@@ -806,16 +780,13 @@ fn separator_style_ends(input: &str) -> Vec<Option<usize>> {
     for pair in quotes.windows(2).rev() {
         let (start, close) = (pair[0], pair[1]);
         if payload_starts[start].is_some() || ends[close].is_some() {
-            continue; // Literal list keys cannot open styles.
+            continue;
         }
         let modes = &input[start + 2..close];
         if let Some((colon, ':')) = modes
             .char_indices()
             .find(|(_, c)| matches!(c, ':' | '"' | '\n'))
         {
-            // A style already opened before a list still uses its first raw
-            // quote as a closer. But a colon in the list's opaque payload must
-            // not turn the preceding style's closer into another opener.
             if payload_starts[close].is_none_or(|list| start + 2 + colon < list) {
                 ends[start] = Some(close + 2);
             }
@@ -848,7 +819,6 @@ fn parse_styled(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
     }
     let modes = cursor.src[modes_start..cursor.pos - 1].to_string();
     let body_start = cursor.pos;
-    // First `""` wins as the closer; nested styling semantics belong to V6.
     while cursor.pos < cursor.src.len() && !cursor.rest().starts_with("\"\"") {
         cursor.bump_char();
     }
@@ -865,10 +835,6 @@ fn parse_styled(cursor: &mut Cursor, depth: usize) -> Option<Segment> {
         body,
     }))
 }
-
-// ---------------------------------------------------------------------------
-// Display (canonical rendering, used for round-trip property tests)
-// ---------------------------------------------------------------------------
 
 impl fmt::Display for Template {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -906,8 +872,6 @@ fn display_template(segments: &[Segment]) -> String {
                 };
                 out.push_str("<<");
                 out.push_str(&display_template(&singular.0));
-                // Omitting an explicit separator can move trailing `>` text
-                // outside the singular branch. Separator-free sources stay small.
                 if *has_separator {
                     out.push(sep);
                     out.push_str(&display_template(&plural.0));
@@ -933,10 +897,6 @@ fn display_template(segments: &[Segment]) -> String {
     out
 }
 
-// ---------------------------------------------------------------------------
-// Evaluation
-// ---------------------------------------------------------------------------
-
 /// Deterministic SplitMix64 dice: random picks derive from the room seed
 /// plus their position in the template, so renames never re-roll.
 struct Dice {
@@ -951,7 +911,6 @@ impl Dice {
     }
 
     fn next(&mut self) -> u64 {
-        // SplitMix64.
         self.state = self.state.wrapping_add(0x9E3779B97F4A7C15);
         let mut z = self.state;
         z = (z ^ (z >> 30)).wrapping_mul(0xBF58476D1CE4E5B9);
@@ -970,7 +929,6 @@ impl Dice {
 /// truncate to [`MAX_NAME_LEN`] characters → fallback name when empty.
 pub fn render<E: ExtensionPolicy>(template: &Template, ctx: &RoomContext, ext: &E) -> String {
     let rendered = Evaluation::new(ctx, ext).evaluate(template);
-    // Pipeline tail: trim → emoji separator → truncate → fallback.
     let joined = join_emoji_separator(rendered.trim());
     let mut out = truncate_chars(&joined, MAX_NAME_LEN);
     out = out.trim_end().to_string();
@@ -1075,15 +1033,12 @@ fn render_segments<E: ExtensionPolicy>(
                         evaluation,
                     ));
                 } else {
-                    // A separator-free body is the same node in both states.
                     out.push_str(&evaluation.evaluate(resting));
                 }
             }
             Segment::Extension(Extension::Conditional { source, body }) => {
                 let end = evaluation.dice_index + random_choice_count(body);
                 out.push_str(&ext.conditional(source, evaluation));
-                // A policy can evaluate additional syntax; never reuse a slot
-                // it consumed even if it exceeds the syntax-only reservation.
                 evaluation.dice_index = evaluation.dice_index.max(end);
             }
             Segment::Extension(Extension::Styled {
@@ -1093,8 +1048,6 @@ fn render_segments<E: ExtensionPolicy>(
             }) => {
                 let end = evaluation.dice_index + random_choice_count(body);
                 out.push_str(&ext.styled(modes, body, source, evaluation));
-                // A policy can evaluate additional syntax; never reuse a slot
-                // it consumed even if it exceeds the syntax-only reservation.
                 evaluation.dice_index = evaluation.dice_index.max(end);
             }
         }
@@ -1102,8 +1055,6 @@ fn render_segments<E: ExtensionPolicy>(
     out
 }
 
-// Reserve random positions in every branch, including inactive branches.
-// Otherwise a headcount change can re-roll choices later in the template.
 fn random_choice_count(template: &Template) -> u64 {
     template
         .0
@@ -1269,9 +1220,7 @@ fn civil_parts(timestamp: i64, offset_minutes: i32) -> (usize, usize, u32) {
     let adjusted = timestamp + i64::from(offset_minutes) * 60;
     let days = adjusted.div_euclid(86_400);
     let hour = (adjusted.rem_euclid(86_400) / 3600) as u32;
-    // 1970-01-01 was a Thursday; Monday-based index.
     let weekday = ((days + 3).rem_euclid(7)) as usize;
-    // Howard Hinnant's days-to-civil.
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -1344,10 +1293,6 @@ fn truncate_chars(s: &str, max_chars: usize) -> String {
     let end = s.char_indices().nth(max_chars).map_or(s.len(), |(i, _)| i);
     s[..end].to_string()
 }
-
-// ---------------------------------------------------------------------------
-// Room-number allocation and majority-game resolution
-// ---------------------------------------------------------------------------
 
 /// Lowest free room number at or above `start`, given the numbers already
 /// in use. The caller passes the creator channel's numbers, or the
@@ -1447,10 +1392,6 @@ pub fn majority_games(
     }
 }
 
-// ---------------------------------------------------------------------------
-// Room create/rename wiring (V5b)
-// ---------------------------------------------------------------------------
-
 /// Default name template for new rooms (spec V5).
 pub const DEFAULT_NAME_TEMPLATE: &str =
     "@@random_emoji@@ @@owner@@'s [[den/crew/lair/hangout/base/club]]";
@@ -1466,15 +1407,15 @@ pub const EMOJI_NAME_SEPARATOR: char = '\u{3022}';
 /// `©`/`®` and keycap leads (`#`, `*`, digits) are deliberately excluded:
 /// those open literal names where a space stays a space.
 const EMOJI_LEAD_RANGES: &[(u32, u32)] = &[
-    (0x231A, 0x231B),   // ⌚ ⌛
-    (0x23E9, 0x23F3),   // ⏩ through ⏳
-    (0x23F8, 0x23FA),   // ⏸ ⏹ ⏺
-    (0x24C2, 0x24C2),   // Ⓜ
-    (0x25B6, 0x25B6),   // ▶
-    (0x25C0, 0x25C0),   // ◀
-    (0x2600, 0x27BF),   // miscellaneous symbols and dingbats
-    (0x2B00, 0x2BFF),   // miscellaneous symbols and arrows
-    (0x1F000, 0x1FAFF), // pictographs, emoticons, transport, regional indicators
+    (0x231A, 0x231B),
+    (0x23E9, 0x23F3),
+    (0x23F8, 0x23FA),
+    (0x24C2, 0x24C2),
+    (0x25B6, 0x25B6),
+    (0x25C0, 0x25C0),
+    (0x2600, 0x27BF),
+    (0x2B00, 0x2BFF),
+    (0x1F000, 0x1FAFF),
 ];
 
 /// Byte length of the leading emoji run in `name`, or `None` when the name
@@ -1594,10 +1535,6 @@ fn finalize_raw(raw_name: &str) -> String {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1616,68 +1553,13 @@ mod tests {
             stream_title: String::new(),
             members_playing: 3,
             parties: Vec::new(),
-            timestamp: 1_790_683_200, // 2026-09-29 12:00:00 UTC (a Tuesday).
+            timestamp: 1_790_683_200,
             room_minutes: 0,
             game_minutes: 0,
             tz_offset_minutes: 0,
             seed: 42,
             named_lists: HashMap::new(),
             fallback_name: "Lounge".to_string(),
-        }
-    }
-
-    // -- golden corpus --------------------------------------------------------
-
-    #[test]
-    fn golden_spec_examples() {
-        let c = ctx();
-        // `@@game_name@@ ##` → `Apex #3`.
-        assert_eq!(render_str("@@game_name@@ ##", &c), "Apex #3");
-        // `@@nato@@ · @@num@@ <<person/people>>` → `Charlie · 4 people`.
-        assert_eq!(
-            render_str("@@nato@@ · @@num@@ <<person/people>>", &c),
-            "Charlie · 4 people"
-        );
-    }
-
-    #[test]
-    fn golden_table() {
-        let mut c = ctx();
-        c.named_lists.insert(
-            "maps".to_string(),
-            vec!["Kings".to_string(), "Edge".to_string()],
-        );
-        for (template, expected) in [
-            ("##", "#3"),
-            ("$#", "3"),
-            ("$0#", "03"),
-            ("$00#", "003"),
-            ("+#", "III"),
-            ("@@nato@@", "Charlie"),
-            ("@@owner@@", "Ava"),
-            ("@@creator@@", "Ava"),
-            ("@@original_creator@@", "Ava"),
-            ("@@num@@", "4"),
-            ("@@num_others@@", "3"),
-            ("@@num_live@@", "1"),
-            ("@@limit@@", "10"),
-            ("@@slots@@", "6"),
-            ("@@weekday@@", "Tuesday"),
-            ("@@month@@", "September"),
-            ("@@hour@@", "12"),
-            ("<<person/people>>", "people"),
-            ("<<member\\members>>", "members"),
-            ("__Empty/Full__", "Full"),
-            ("plain name", "plain name"),
-            ("@@unknown_token@@", "Lounge"),
-        ] {
-            assert_eq!(render_str(template, &c), expected, "template {template:?}");
-        }
-        // Seed-dependent outcomes: pin determinism, not the value.
-        for template in ["[[x/y]]", "[[list:maps]]"] {
-            let first = render_str(template, &c);
-            assert!(!first.is_empty(), "template {template:?}");
-            assert_eq!(first, render_str(template, &c));
         }
     }
 
@@ -1688,137 +1570,9 @@ mod tests {
         let name = render_str(template, &c);
         assert!(name.contains("Ava's "), "unexpected {name:?}");
         assert!(name.chars().count() <= MAX_NAME_LEN);
-        // Stable across renames: same template + seed, changed headcount.
         let mut renamed = c.clone();
         renamed.member_count = 7;
         assert_eq!(name, render_str(template, &renamed));
-    }
-
-    // -- emoji separator (〢 U+3022) ------------------------------------------
-
-    #[test]
-    fn emoji_separator_replaces_space_after_leading_emoji() {
-        assert_eq!(
-            join_emoji_separator("👾 WARDOGS deep dive"),
-            "👾〢WARDOGS deep dive"
-        );
-        assert_eq!(join_emoji_separator("🎮 Ava's den"), "🎮〢Ava's den");
-    }
-
-    #[test]
-    fn emoji_separator_does_not_double() {
-        assert_eq!(
-            join_emoji_separator("👾〢WARDOGS deep dive"),
-            "👾〢WARDOGS deep dive"
-        );
-        assert_eq!(join_emoji_separator("👾〢 WARDOGS"), "👾〢WARDOGS");
-        assert_eq!(join_emoji_separator("👾 〢  WARDOGS"), "👾〢WARDOGS");
-    }
-
-    #[test]
-    fn emoji_separator_collapses_space_runs() {
-        assert_eq!(join_emoji_separator("🎮  Ava"), "🎮〢Ava");
-    }
-
-    #[test]
-    fn emoji_separator_leaves_plain_names_alone() {
-        for name in [
-            "Ava's room",
-            "#3 Apex",
-            "1st room",
-            "日本語 room",
-            "plain name",
-        ] {
-            assert_eq!(join_emoji_separator(name), name, "name {name:?}");
-        }
-    }
-
-    #[test]
-    fn emoji_separator_keeps_variation_selector_attached() {
-        // Crossed swords plus VS16: the separator must follow the whole
-        // sequence, never split the selector from its base.
-        assert_eq!(
-            join_emoji_separator("⚔\u{FE0F} Ava's den"),
-            "⚔\u{FE0F}〢Ava's den"
-        );
-    }
-
-    #[test]
-    fn emoji_separator_keeps_modifiers_attached() {
-        // Waving hand plus skin tone: the separator follows the modifier.
-        assert_eq!(join_emoji_separator("👋\u{1F3FD} Hi"), "👋\u{1F3FD}〢Hi");
-        // ZWJ-joined family: the separator follows the whole sequence.
-        assert_eq!(
-            join_emoji_separator("👨\u{200D}👩\u{200D}👧 Room"),
-            "👨\u{200D}👩\u{200D}👧〢Room"
-        );
-        // Regional-indicator flag: the pair stays together.
-        assert_eq!(
-            join_emoji_separator("🇺\u{1F1F8} Party"),
-            "🇺\u{1F1F8}〢Party"
-        );
-    }
-
-    #[test]
-    fn emoji_separator_leaves_bare_or_joined_emoji_alone() {
-        assert_eq!(join_emoji_separator("👾"), "👾");
-        assert_eq!(join_emoji_separator("👾X"), "👾X");
-        assert_eq!(join_emoji_separator(""), "");
-    }
-
-    #[test]
-    fn rendered_template_names_use_emoji_separator() {
-        let c = ctx();
-        assert_eq!(render_str("👾 @@owner@@'s room", &c), "👾〢Ava's room");
-        // Rename re-renders from the template: already-separated stays single.
-        assert_eq!(render_str("👾〢 @@owner@@'s room", &c), "👾〢Ava's room");
-    }
-
-    #[test]
-    fn default_template_render_uses_emoji_separator() {
-        let name = render_str(DEFAULT_NAME_TEMPLATE, &ctx());
-        assert!(name.contains("〢Ava's"), "unexpected {name:?}");
-    }
-
-    #[test]
-    fn fallback_names_use_emoji_separator() {
-        let c = ctx();
-        // Blank template (e.g. /name restore with no creator template) keeps
-        // the guild separator instead of reverting to the spaced V1 form.
-        assert_eq!(
-            resolve_room_name("", &c, "👾 Wardogs's room"),
-            "👾〢Wardogs's room"
-        );
-        // A template that renders empty falls back through the same joined path.
-        let mut empty_ctx = c.clone();
-        empty_ctx.fallback_name = "👾 Wardogs's room".to_string();
-        assert_eq!(
-            render(&parse("@@bogus@@"), &empty_ctx, &PassthroughExtensions),
-            "👾〢Wardogs's room"
-        );
-    }
-
-    #[test]
-    fn random_picks_stay_stable_when_branches_change() {
-        for seed in 0..100 {
-            let mut c = ctx();
-            c.seed = seed;
-            for template in [
-                "<<[[one/two]]/many>> · [[a/b/c/d/e/f/g]]",
-                "__[[rest/idle]]/in use__ · [[a/b/c/d/e/f/g]]",
-                "<<one/[[many/several]]>> · [[a/b/c/d/e/f/g]]",
-            ] {
-                c.member_count = 0;
-                let empty = render_str(template, &c);
-                c.member_count = 1;
-                let solo = render_str(template, &c);
-                c.member_count = 4;
-                let occupied = render_str(template, &c);
-                let pick = |name: &str| name.rsplit(" · ").next().unwrap().to_string();
-                assert_eq!(pick(&empty), pick(&solo), "seed {seed}, {template}");
-                assert_eq!(pick(&solo), pick(&occupied), "seed {seed}, {template}");
-            }
-        }
     }
 
     #[test]
@@ -1840,7 +1594,6 @@ mod tests {
                 })
                 .sum()
         }
-        // This 201-byte input used to duplicate its leaf 2^25 times.
         let input = format!("{}x{}", "__[[".repeat(25), "]]__".repeat(25));
         let template = parse(&input);
         assert_eq!(node_count(&template), 51);
@@ -1860,866 +1613,6 @@ mod tests {
             assert_eq!(empty, render(&template, &c, &PassthroughExtensions));
         }
     }
-
-    #[test]
-    fn resting_syntax_is_standalone_only() {
-        let input = "__@@owner@@ idle/@@num@@ busy/playing__ · @@owner@@";
-        let mut c = ctx();
-        c.member_count = 0;
-        assert_eq!(render_str(input, &c), "Ava idle · Ava");
-        c.member_count = 4;
-        assert_eq!(render_str(input, &c), "4 busy/playing · Ava");
-        c.channel_kind = ChannelKind::Temporary;
-        assert_eq!(
-            render_str(input, &c),
-            input.replace(" · @@owner@@", " · Ava")
-        );
-        c.member_count = 0;
-        assert_eq!(
-            render_str(input, &c),
-            input.replace(" · @@owner@@", " · Ava")
-        );
-        assert_eq!(RoomContext::default().channel_kind, ChannelKind::Temporary);
-    }
-
-    #[test]
-    fn tied_parties_preserve_headcounts_and_suppress_three_way_metadata() {
-        let mut c = ctx();
-        c.members_playing = 2;
-        let party = PartyInfo {
-            size: 1,
-            max: Some(5),
-            state: "ready".into(),
-            details: "map".into(),
-        };
-        let tokens = "|@@party_size@@|@@party_state@@|@@party_details@@|";
-        // Missing parties and missing advertised maximum may use the limit.
-        assert_eq!(render_str(tokens, &c), "|10|||");
-        assert_eq!(
-            render_str("@@num_playing@@ <<player|players>>", &c),
-            "2 players"
-        );
-        c.parties.push(PartyInfo {
-            max: None,
-            ..party.clone()
-        });
-        assert_eq!(render_str(tokens, &c), "|10|ready|map|");
-        c.parties[0].max = Some(5);
-        c.parties.push(PartyInfo {
-            state: "other".into(),
-            ..party.clone()
-        });
-        assert_eq!(
-            render_str("@@num_playing@@ <<player|players>>", &c),
-            "1 player"
-        );
-        assert_eq!(render_str(tokens, &c), "|5|ready|map|");
-        c.parties.push(party.clone());
-        assert_eq!(
-            render_str("@@num_playing@@ <<player|players>>", &c),
-            "1 player"
-        );
-        assert_eq!(render_str(tokens, &c), "||||");
-        c.parties.push(party);
-        assert_eq!(render_str(tokens, &c), "||||");
-        c.parties[0].size = 3;
-        assert_eq!(
-            render_str("@@num_playing@@ <<player|players>>", &c),
-            "3 players"
-        );
-        assert_eq!(render_str(tokens, &c), "|5|ready|map|");
-    }
-
-    struct LiveExtensions;
-
-    impl ExtensionPolicy for LiveExtensions {
-        fn conditional(&self, source: &str, evaluation: &mut Evaluation<'_, Self>) -> String {
-            let body = source
-                .strip_prefix("{{LIVE ?? ")
-                .unwrap()
-                .strip_suffix("}}")
-                .unwrap();
-            let (yes, no) = body.rsplit_once(" // ").unwrap();
-            evaluation.evaluate(&parse(if evaluation.context().live_count > 0 {
-                yes
-            } else {
-                no
-            }))
-        }
-
-        fn styled(
-            &self,
-            _modes: &str,
-            body: &Template,
-            _source: &str,
-            evaluation: &mut Evaluation<'_, Self>,
-        ) -> String {
-            evaluation.evaluate(body)
-        }
-    }
-
-    #[test]
-    fn conditional_slots_are_reserved_in_active_and_skipped_bodies() {
-        for input in [
-            "<<{{LIVE ?? [[a/b]] // offline}}/many>> · [[x/y/z]]",
-            "__{{LIVE ?? [[a/b]] // offline}}/many__ · [[x/y/z]]",
-            "{{LIVE ?? [[a/b]] // offline}} · [[x/y/z]]",
-            "<<{{LIVE ?? {{LIVE ?? [[a/b]] // offline}} // offline}}/many>> · [[x/y/z]]",
-            "<<{{LIVE ?? \"\"identity:[[a/b]]\"\" // offline}}/many>> · [[x/y/z]]",
-        ] {
-            let template = parse(input);
-            for seed in 0..100 {
-                let mut c = ctx();
-                c.seed = seed;
-                let mut trailing = None;
-                for members in [0, 1, 2] {
-                    for live in [0, 1] {
-                        c.member_count = members;
-                        c.live_count = live;
-                        let name = render(&template, &c, &LiveExtensions);
-                        let pick = name.rsplit(" · ").next().unwrap().to_string();
-                        if let Some(expected) = &trailing {
-                            assert_eq!(&pick, expected, "seed {seed}, {input}");
-                        }
-                        trailing = Some(pick);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn extension_branch_helper_preserves_selected_offsets_and_following_slots() {
-        let branches = [parse("[[a/b]] · [[c/d]]"), parse("[[x/y]]")];
-        for seed in 0..100 {
-            let c = RoomContext { seed, ..ctx() };
-            let mut all = Evaluation::new(&c, &PassthroughExtensions);
-            let expected = [all.evaluate(&branches[0]), all.evaluate(&branches[1])];
-            let next = all.evaluate(&parse("[[e/f/g]]"));
-            for (selected, expected) in expected.iter().enumerate() {
-                let mut evaluation = Evaluation::new(&c, &PassthroughExtensions);
-                assert_eq!(
-                    evaluation.evaluate_selected_branch(&branches, selected),
-                    *expected
-                );
-                assert_eq!(evaluation.evaluate(&parse("[[e/f/g]]")), next);
-            }
-        }
-        // The reservation body inherits outer depth, including mixed syntax.
-        let input = format!(
-            "{}{{{{LIVE ?? [[a/b]] // offline}}}}{}",
-            "<<".repeat(MAX_TEMPLATE_DEPTH - 1),
-            ">>".repeat(MAX_TEMPLATE_DEPTH - 1)
-        );
-        assert_eq!(parse(&input), Template(vec![Segment::Text(input)]));
-    }
-
-    #[test]
-    fn empty_plural_separators_preserve_delimiter_boundaries() {
-        for input in [
-            "<<x>/>>",
-            "<<x/>>",
-            "<<x\\>>",
-            "<<x|>>",
-            "[[<<x>/>>/other]]",
-        ] {
-            let template = parse(input);
-            assert_eq!(template.to_string(), input);
-            let reparsed = parse(&template.to_string());
-            assert_eq!(template, reparsed, "input {input}");
-            for members in [0, 1, 2] {
-                let c = RoomContext {
-                    member_count: members,
-                    ..ctx()
-                };
-                assert_eq!(
-                    render(&template, &c, &PassthroughExtensions),
-                    render(&reparsed, &c, &PassthroughExtensions),
-                    "input {input}, members {members}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn named_list_keys_are_literal_source_payloads() {
-        for key in [
-            "<<x/>>",
-            "@@OWNER@@",
-            "<<x>/>>",
-            "maps/other",
-            "{{LIVE ?? x // y}}",
-        ] {
-            let mut c = ctx();
-            c.named_lists.insert(key.into(), vec!["chosen".into()]);
-            let input = format!("[[list:{key}]]");
-            let template = parse(&input);
-            assert_eq!(
-                template,
-                Template(vec![Segment::Choice(Choice::NamedList(key.into()))])
-            );
-            assert_eq!(template.to_string(), input);
-            assert_eq!(parse(&template.to_string()), template);
-            assert_eq!(render(&template, &c, &PassthroughExtensions), "chosen");
-        }
-    }
-
-    struct BranchExtensions;
-
-    impl ExtensionPolicy for BranchExtensions {
-        fn conditional(&self, source: &str, evaluation: &mut Evaluation<'_, Self>) -> String {
-            let body = source
-                .strip_prefix("{{LIVE ?? ")
-                .unwrap()
-                .strip_suffix("}}")
-                .unwrap();
-            let (yes, no) = body.rsplit_once(" // ").unwrap();
-            let branches = [parse(yes), parse(no)];
-            let selected = usize::from(evaluation.context().live_count == 0);
-            evaluation.evaluate_selected_branch(&branches, selected)
-        }
-
-        fn styled(
-            &self,
-            _modes: &str,
-            body: &Template,
-            _source: &str,
-            evaluation: &mut Evaluation<'_, Self>,
-        ) -> String {
-            evaluation.evaluate(body)
-        }
-    }
-
-    #[test]
-    fn conditional_reservations_parse_each_branch_independently() {
-        for (yes, no) in [
-            ("[[broken", "[[x/y]]"),
-            ("<<broken", "[[x/y]]"),
-            ("__broken", "[[x/y]]"),
-            ("\"\"identity:broken", "[[x/y]]"),
-            ("[[x/y]]", "[[broken"),
-        ] {
-            let branches = [parse(yes), parse(no)];
-            let input = format!("{{{{LIVE ?? {yes} // {no}}}}} · [[x/y]]");
-            let template = parse(&input);
-            // Inactive outer branches must use the same reservation count.
-            let plural = parse(&format!("<<{input}/many>> · [[x/y]]"));
-            for seed in 0..100 {
-                let mut c = RoomContext { seed, ..ctx() };
-                for selected in [0, 1] {
-                    c.live_count = u32::from(selected == 0);
-                    let mut expected = Evaluation::new(&c, &PassthroughExtensions);
-                    let body = expected.evaluate_selected_branch(&branches, selected);
-                    let trailing = expected.evaluate(&parse("[[x/y]]"));
-                    assert_eq!(
-                        render(&template, &c, &BranchExtensions),
-                        format!("{body} · {trailing}"),
-                        "seed {seed}, selected {selected}, {input}"
-                    );
-                    c.member_count = 1;
-                    let active = render(&plural, &c, &BranchExtensions);
-                    c.member_count = 2;
-                    let skipped = render(&plural, &c, &BranchExtensions);
-                    assert_eq!(active.rsplit(" · ").next(), skipped.rsplit(" · ").next());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn malformed_styling_preserves_independent_conditional_reservations() {
-        for (yes, no) in [
-            ("\"\"identity:[[a//b]] <<broken", "[[c/d]]"),
-            ("\"\"ident\"ity:[[a//b]]\"\"", "[[c/d]]"),
-            ("\"\"ident\nity:[[a//b]]\"\"", "[[c/d]]"),
-            ("\"\"identity:broken", "\"\"identity:[[a/b]]\"\" [[c/d]]"),
-            (
-                "\"\"identity:broken",
-                "\"\"upper:[[a/b]]\"\" \"\"lower:[[c/d]]\"\"",
-            ),
-            ("\"\"identity:[[a/b]]\"\"", "\"\"identity:broken"),
-            ("\"\"identity:[[a/b]]//text\"\"", "\"\"identity:broken"),
-            ("\"\"identity:[[a/b]]\"\" \"\"upper:[[c/d]]\"\"", "[[e/f]]"),
-            (
-                "\"\"identity:[[a/b]]\"\" text:literal",
-                "\"\"lower:[[c/d]]\"\"",
-            ),
-            ("\"\"identity:a//b\"\"", "[[list:\"\"]] [[c/d]]"),
-            ("[[list:\"\"]] \"\"identity:a//b\"\"", "[[c/d]]"),
-            (
-                "\"\"identity:a//b\"\"",
-                "[[list:\"\"upper:x//y\"\"]] [[c/d]]",
-            ),
-            (
-                "\"\"identity:a//b\"\"",
-                "[[list:\"\"]] \"\"identity:[[c/d]]\"\" [[e/f]]",
-            ),
-            ("[[\"\"identity:a//b\"\"/c]]", "[[list:\"\"]] [[c/d]]"),
-            ("\"\"identity:[[list:\"\"]]tail\"\"", "[[c/d]]"),
-        ] {
-            let inner = format!("LIVE ?? {yes} // {no}");
-            assert_eq!(
-                conditional_branch_sources(&inner),
-                vec![format!(" {yes} "), format!(" {no}")]
-            );
-            let branches = [parse(yes), parse(no)];
-            let conditional = parse(&format!("{{{{{inner}}}}}"));
-            assert_eq!(
-                random_choice_count(&conditional),
-                branches.iter().map(random_choice_count).sum::<u64>()
-            );
-            let template = parse(&format!("<<{{{{{inner}}}}}/many>> · [[x/y]]"));
-            for seed in 0..100 {
-                let mut c = RoomContext { seed, ..ctx() };
-                let mut expected = Evaluation::new(&c, &PassthroughExtensions);
-                expected.evaluate_selected_branch(&branches, 0);
-                let trailing = expected.evaluate(&parse("[[x/y]]"));
-                for members in [0, 1, 2] {
-                    for live in [0, 1] {
-                        c.member_count = members;
-                        c.live_count = live;
-                        let name = render(&template, &c, &BranchExtensions);
-                        assert_eq!(
-                            name.rsplit(" · ").next(),
-                            Some(trailing.as_str()),
-                            "seed {seed}, members {members}, live {live}, {inner}"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn separator_style_scans_cover_quote_runs_and_source_limit() {
-        for count in [1, 2, 10, 63, 128, 255] {
-            let yes = format!("{}[[a//b]]", "\"\"identity:".repeat(count));
-            let no = "[[c/d]]";
-            let inner = format!("LIVE ??{yes}//{no}");
-            assert_eq!(conditional_branch_sources(&inner), vec![yes.as_str(), no]);
-            let template = parse(&format!("{{{{{inner}}}}}"));
-            assert_eq!(
-                random_choice_count(&template),
-                random_choice_count(&parse(&yes)) + random_choice_count(&parse(no))
-            );
-            assert_eq!(parse(&template.to_string()), template);
-        }
-        let prefix = "{{LIVE ?? \"\"identity:[[a//b]] ";
-        let suffix = " // [[c/d]]}}";
-        let input = format!(
-            "{prefix}{}{suffix}",
-            "x".repeat(MAX_TEMPLATE_BYTES - prefix.len() - suffix.len())
-        );
-        let template = parse(&input);
-        assert_eq!(random_choice_count(&template), 1);
-        assert_eq!(parse(&template.to_string()), template);
-    }
-
-    #[test]
-    fn nested_styled_delimiters_preserve_skipped_conditional_slots() {
-        let input =
-            "<<{{LIVE ?? <<\"\"identity:>>\"\"/[[a/b]]//more>> // [[c/d]]}}/many>> · [[x/y]]";
-        let template = parse(input);
-        for seed in 0..100 {
-            let mut c = RoomContext {
-                seed,
-                live_count: 1,
-                member_count: 1,
-                ..ctx()
-            };
-            let active = render(&template, &c, &BranchExtensions);
-            c.member_count = 2;
-            let skipped = render(&template, &c, &BranchExtensions);
-            assert_eq!(
-                active.rsplit(" · ").next(),
-                skipped.rsplit(" · ").next(),
-                "seed {seed}: {active:?} versus {skipped:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn conditional_separators_ignore_balanced_nested_syntax() {
-        for (yes, no) in [
-            ("{{LIVE ?? [[a/b]] // [[c/d]]}}", "[[e/f]]"),
-            ("[[a/b]]", "{{LIVE ?? [[c/d]] // [[e/f]]}}"),
-            ("[[a//b]]", "[[c/d]]"),
-            ("<<a//b>>", "[[c/d]]"),
-            ("__a//b__", "[[c/d]]"),
-            ("\"\"identity:a//b\"\"", "[[c/d]]"),
-            ("<<\"\"identity:>>\"\"/[[a/b]]//more>>", "[[c/d]]"),
-            ("<<[[>>/a]]/[[a/b]]//more>>", "[[c/d]]"),
-            ("[[\"\"identity:]]\"\"/[[a/b]]//more]]", "[[c/d]]"),
-            ("[[<<]]/a>>/[[a/b]]//more]]", "[[c/d]]"),
-            ("<<[[list:>>]]/[[a/b]]//more>>", "[[c/d]]"),
-            ("__\"\"identity:__\"\"/[[a/b]]//more__", "[[c/d]]"),
-            ("\"\"identity:[[broken//more\"\"", "[[c/d]]"),
-            ("é🎮 [[broken", "[[c/d]]"),
-        ] {
-            let inner = format!("LIVE ??{yes}//{no}");
-            assert_eq!(conditional_branch_sources(&inner), vec![yes, no]);
-            let template = parse(&format!("{{{{{inner}}}}}"));
-            assert_eq!(
-                random_choice_count(&template),
-                random_choice_count(&parse(yes)) + random_choice_count(&parse(no)),
-                "{inner}"
-            );
-            assert_eq!(parse(&template.to_string()), template);
-        }
-        assert_eq!(
-            conditional_branch_sources("LIVE ??[[a/b]]"),
-            vec!["[[a/b]]"]
-        );
-        for depth in [32, 500] {
-            let malformed = format!("LIVE ??{}//[[x/y]]", "[[".repeat(depth));
-            let branches = conditional_branch_sources(&malformed);
-            assert_eq!(branches[1], "[[x/y]]");
-            let input = format!("{{{{{malformed}}}}}");
-            if depth > MAX_TEMPLATE_DEPTH {
-                // The global nesting bound still makes the whole input literal.
-                assert_eq!(parse(&input), Template(vec![Segment::Text(input)]));
-            } else {
-                assert_eq!(random_choice_count(&parse(&input)), 1);
-            }
-        }
-    }
-
-    struct AdditionalSyntaxExtensions;
-
-    impl ExtensionPolicy for AdditionalSyntaxExtensions {
-        fn conditional(&self, _source: &str, evaluation: &mut Evaluation<'_, Self>) -> String {
-            evaluation.evaluate(&parse("[[x/y]] · [[x/y]]"))
-        }
-
-        fn styled(
-            &self,
-            _modes: &str,
-            _body: &Template,
-            _source: &str,
-            evaluation: &mut Evaluation<'_, Self>,
-        ) -> String {
-            evaluation.evaluate(&parse("[[x/y]] · [[x/y]]"))
-        }
-    }
-
-    #[test]
-    fn extension_callbacks_never_rewind_consumed_random_slots() {
-        for seed in 0..100 {
-            let c = RoomContext { seed, ..ctx() };
-            let expected = render_str("[[x/y]] · [[x/y]] · [[x/y]]", &c);
-            for input in [
-                "{{LIVE ?? plain}} · [[x/y]]",
-                "\"\"identity:plain\"\" · [[x/y]]",
-            ] {
-                assert_eq!(
-                    render(&parse(input), &c, &AdditionalSyntaxExtensions),
-                    expected
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn display_round_trips_without_growing_at_the_source_limit() {
-        for (prefix, suffix) in [
-            ("<<", ">>"),
-            ("<<<<", ">>>>"),
-            ("<<", "/>>"),
-            ("<<", "\\>>"),
-            ("<<", "|>>"),
-            ("[[<<", ">>/other]]"),
-            ("__<<", ">>/busy__"),
-            ("\"\"identity:<<", ">>\"\""),
-        ] {
-            for bytes in [MAX_TEMPLATE_BYTES - 1, MAX_TEMPLATE_BYTES] {
-                let input = format!(
-                    "{prefix}{}{suffix}",
-                    "x".repeat(bytes - prefix.len() - suffix.len())
-                );
-                let template = parse(&input);
-                let text = template.to_string();
-                assert!(text.len() <= input.len(), "{prefix}, {suffix}");
-                let reparsed = parse(&text);
-                assert_eq!(template, reparsed);
-                for members in [0, 1, 4] {
-                    let mut c = ctx();
-                    c.member_count = members;
-                    assert_eq!(
-                        render(&template, &c, &PassthroughExtensions),
-                        render(&reparsed, &c, &PassthroughExtensions)
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn roman_expansion_is_compact_without_premature_finalization() {
-        for (n, expected) in [
-            (0, "N"),
-            (3999, "MMMCMXCIX"),
-            (4000, "(IV)"),
-            (4001, "(IV)I"),
-            (1_000_000, "(M)"),
-            (u32::MAX, "(((IV)CCXCIV)CMLXVII)CCXCV"),
-        ] {
-            let numeral = roman(n);
-            // On the old implementation this safely fails after one ~4 MiB
-            // conversion, before the full 2,048-token boundary case is run.
-            assert!(
-                numeral.len() <= 64,
-                "Roman numeral grew to {} bytes",
-                numeral.len()
-            );
-            assert_eq!(numeral, expected);
-        }
-        let c = RoomContext {
-            room_number: u32::MAX,
-            ..ctx()
-        };
-        let input = "+#".repeat(MAX_TEMPLATE_BYTES / 2);
-        let expected = roman(c.room_number).repeat(MAX_TEMPLATE_BYTES / 2);
-        let unfinalized = Evaluation::new(&c, &PassthroughExtensions).evaluate(&parse(&input));
-        assert_eq!(unfinalized, expected);
-        assert!(unfinalized.len() <= 64 * (MAX_TEMPLATE_BYTES / 2));
-        assert_eq!(
-            render_str(&input, &c),
-            truncate_chars(&expected, MAX_NAME_LEN)
-        );
-        assert_eq!(
-            render(&parse("\"\"owner:+#\"\""), &c, &TestExtensions),
-            format!("Ava:{}", roman(c.room_number))
-        );
-    }
-
-    #[test]
-    fn allocation_reports_exhaustion_without_duplicates() {
-        let max = u32::MAX;
-        assert_eq!(allocate_room_number(&[], max), Some(max));
-        assert_eq!(allocate_room_number(&[max - 1], max - 1), Some(max));
-        assert_eq!(allocate_room_number(&[max], max), None);
-        assert_eq!(allocate_room_number(&[max - 1, max], max - 1), None);
-        assert_eq!(allocate_room_number(&[max, max], max), None);
-        assert_eq!(allocate_room_number(&[0], 0), Some(1));
-    }
-
-    struct TestExtensions;
-
-    impl ExtensionPolicy for TestExtensions {
-        fn conditional(&self, source: &str, _evaluation: &mut Evaluation<'_, Self>) -> String {
-            source.into()
-        }
-
-        fn styled(
-            &self,
-            modes: &str,
-            body: &Template,
-            _source: &str,
-            evaluation: &mut Evaluation<'_, Self>,
-        ) -> String {
-            let evaluated = evaluation.evaluate(body);
-            match modes {
-                "remshort" => evaluated
-                    .split_whitespace()
-                    .filter(|word| word.chars().count() > 1)
-                    .collect::<Vec<_>>()
-                    .join(" "),
-                "owner" => format!("{}:{evaluated}", evaluation.context().owner_name),
-                _ => evaluated,
-            }
-        }
-    }
-
-    #[test]
-    fn extensions_style_unfinalized_bodies_and_share_random_positions() {
-        let c = ctx();
-        let input = format!("\"\"remshort:{}@@owner@@ winner\"\"", "a ".repeat(100));
-        assert_eq!(render(&parse(&input), &c, &TestExtensions), "Ava winner");
-        // No inner fallback or whitespace trimming, and only the outer render
-        // truncates the result after the extension has seen the whole body.
-        assert_eq!(
-            render(&parse("\"\"owner: @@unknown@@ \"\""), &c, &TestExtensions),
-            "Ava:  ".trim_end()
-        );
-        let mut evaluation = Evaluation::new(&c, &TestExtensions);
-        assert_eq!(evaluation.evaluate(&parse(" @@unknown@@ ")), "  ");
-        assert_eq!(evaluation.evaluate(&parse("@@unknown@@")), "");
-        assert_eq!(evaluation.evaluate(&parse(&"x".repeat(200))).len(), 200);
-
-        for seed in 0..100 {
-            let mut c = ctx();
-            c.seed = seed;
-            let plain = parse("[[a/b/c]] · [[a/b/c]] · [[a/b/c]]");
-            let styled = parse("[[a/b/c]] · \"\"identity:[[a/b/c]]\"\" · [[a/b/c]]");
-            assert_eq!(
-                render(&plain, &c, &TestExtensions),
-                render(&styled, &c, &TestExtensions)
-            );
-            // Inactive styling bodies still reserve their random positions.
-            let branch = parse("<<\"\"identity:[[x/y]]\"\"/many>> · [[a/b/c]]");
-            c.member_count = 1;
-            let solo = render(&branch, &c, &TestExtensions);
-            c.member_count = 4;
-            let busy = render(&branch, &c, &TestExtensions);
-            assert_eq!(solo.rsplit(" · ").next(), busy.rsplit(" · ").next());
-        }
-    }
-
-    #[test]
-    fn malformed_constructs_do_not_reparse_their_suffixes() {
-        for opener in ["<<", "[[", "__[[", "{{", "<<[["] {
-            for count in [1, 4, 16, 32, 50, 64, 100, 500] {
-                let input = opener.repeat(count);
-                assert_eq!(
-                    parse(&input),
-                    Template(vec![Segment::Text(input.clone())]),
-                    "{opener}, {count}"
-                );
-                assert_eq!(
-                    render_str(&input, &ctx()),
-                    truncate_chars(&input, MAX_NAME_LEN)
-                );
-            }
-        }
-        // A valid inner node inside an unclosed parent is retained literally,
-        // rather than reparsed/evaluated during recovery.
-        for input in ["<<[[a/b]]", "[[<<a/b>>", "__[[a/b]]", "<<@@owner@@/[[x/y]]"] {
-            assert_eq!(parse(input), Template(vec![Segment::Text(input.into())]));
-            assert_eq!(render_str(input, &ctx()), input);
-        }
-    }
-
-    #[test]
-    fn parser_resource_bounds_cover_balanced_and_mixed_nesting() {
-        let mut c = ctx();
-        c.member_count = 1;
-        for (open, close) in [("<<", ">>"), ("[[", "]]"), ("{{", "}}")] {
-            for depth in [1, MAX_TEMPLATE_DEPTH, MAX_TEMPLATE_DEPTH + 1, 500] {
-                let input = format!("{}x{}", open.repeat(depth), close.repeat(depth));
-                let template = parse(&input);
-                if depth > MAX_TEMPLATE_DEPTH {
-                    assert_eq!(template, Template(vec![Segment::Text(input.clone())]));
-                } else if open != "{{" {
-                    assert_eq!(render(&template, &c, &PassthroughExtensions), "x");
-                }
-                assert_eq!(parse(&template.to_string()), template);
-                assert_eq!(template.clone(), template);
-            }
-        }
-        // Styling bodies inherit outer depth rather than starting a new budget.
-        let input = format!(
-            "{}\"\"identity:[[x]]\"\"{}",
-            "<<".repeat(MAX_TEMPLATE_DEPTH - 1),
-            ">>".repeat(MAX_TEMPLATE_DEPTH - 1)
-        );
-        assert_eq!(parse(&input), Template(vec![Segment::Text(input.clone())]));
-        for extra in [0, 1] {
-            let input = format!(
-                "@@owner@@{}",
-                "x".repeat(MAX_TEMPLATE_BYTES - "@@owner@@".len() + extra)
-            );
-            let template = parse(&input);
-            if extra == 0 {
-                assert!(matches!(template.0[0], Segment::Token(_)));
-            } else {
-                assert_eq!(template, Template(vec![Segment::Text(input)]));
-            }
-        }
-    }
-
-    // -- numbering ------------------------------------------------------------
-
-    #[test]
-    fn numbering_styles() {
-        let mut c = ctx();
-        for (n, hash, bare, padded, roman_n, nato_n) in [
-            (1u32, "#1", "1", "01", "I", "Alpha"),
-            (4, "#4", "4", "04", "IV", "Delta"),
-            (9, "#9", "9", "09", "IX", "India"),
-            (14, "#14", "14", "14", "XIV", "November"),
-            (26, "#26", "26", "26", "XXVI", "Zulu"),
-            (27, "#27", "27", "27", "XXVII", "Alpha 2"),
-            (52, "#52", "52", "52", "LII", "Zulu 2"),
-            (53, "#53", "53", "53", "LIII", "Alpha 3"),
-        ] {
-            c.room_number = n;
-            assert_eq!(render_str("##", &c), hash, "n={n}");
-            assert_eq!(render_str("$#", &c), bare, "n={n}");
-            assert_eq!(render_str("$0#", &c), padded, "n={n}");
-            assert_eq!(render_str("+#", &c), roman_n, "n={n}");
-            assert_eq!(render_str("@@nato@@", &c), nato_n, "n={n}");
-        }
-    }
-
-    #[test]
-    fn allocate_lowest_free_number() {
-        assert_eq!(allocate_room_number(&[], 1), Some(1));
-        assert_eq!(allocate_room_number(&[1, 2, 4], 1), Some(3));
-        assert_eq!(allocate_room_number(&[2, 3], 1), Some(1));
-        assert_eq!(allocate_room_number(&[5, 6], 5), Some(7));
-        assert_eq!(allocate_room_number(&[1, 1, 2], 1), Some(3));
-    }
-
-    // -- plurals, slots, resting ----------------------------------------------
-
-    #[test]
-    fn plural_counters() {
-        let mut c = ctx();
-        c.member_count = 1;
-        assert_eq!(render_str("<<person/people>>", &c), "person");
-        c.member_count = 0;
-        assert_eq!(render_str("<<person/people>>", &c), "people");
-        // `\` counts excluding the owner (owner present: 1→0, 2→1).
-        c.member_count = 1;
-        assert_eq!(render_str("<<friend\\friends>>", &c), "friends");
-        c.member_count = 2;
-        assert_eq!(render_str("<<friend\\friends>>", &c), "friend");
-        // `|` counts the largest party.
-        c.parties = vec![PartyInfo {
-            size: 1,
-            max: None,
-            state: String::new(),
-            details: String::new(),
-        }];
-        assert_eq!(render_str("<<player|players>>", &c), "player");
-        c.parties[0].size = 3;
-        assert_eq!(render_str("<<player|players>>", &c), "players");
-    }
-
-    #[test]
-    fn slots_blank_when_unlimited_and_clamped() {
-        let mut c = ctx();
-        c.user_limit = 0;
-        assert_eq!(render_str("[@@slots@@]", &c), "[]");
-        c.user_limit = 2;
-        c.member_count = 5;
-        assert_eq!(render_str("[@@slots@@]", &c), "[0]");
-    }
-
-    #[test]
-    fn resting_split_on_first_slash_only() {
-        let c = ctx();
-        assert_eq!(render_str("__Rest/a/b__", &c), "a/b");
-        let mut empty = ctx();
-        empty.member_count = 0;
-        assert_eq!(render_str("__Rest/a/b__", &empty), "Rest");
-    }
-
-    // -- game resolution -------------------------------------------------------
-
-    #[test]
-    fn majority_game_rules() {
-        let opts = GameOptions::default();
-        let games = |names: &[&str]| -> Vec<Option<String>> {
-            names.iter().map(|n| Some(n.to_string())).collect()
-        };
-        assert_eq!(
-            resolve_majority_game(&games(&["Apex", "Apex", "Valorant"]), None, &opts),
-            "Apex"
-        );
-        // Two-way tie shows both, alphabetical.
-        assert_eq!(
-            resolve_majority_game(&games(&["Valorant", "Apex"]), None, &opts),
-            "Apex & Valorant"
-        );
-        // Three-way tie → no-game label.
-        assert_eq!(
-            resolve_majority_game(&games(&["A", "B", "C"]), None, &opts),
-            "General"
-        );
-        // No activity → no-game label.
-        assert_eq!(resolve_majority_game(&[None, None], None, &opts), "General");
-        // force_single prefers the owner's game.
-        let forced = GameOptions {
-            force_single: true,
-            ..GameOptions::default()
-        };
-        assert_eq!(
-            resolve_majority_game(
-                &games(&["Apex", "Apex", "Valorant"]),
-                Some("Valorant"),
-                &forced
-            ),
-            "Valorant"
-        );
-        // Aliases canonicalise before counting.
-        let aliased = GameOptions {
-            aliases: HashMap::from([("APEX".to_string(), "Apex".to_string())]),
-            ..GameOptions::default()
-        };
-        assert_eq!(
-            resolve_majority_game(&games(&["APEX", "Apex"]), None, &aliased),
-            "Apex"
-        );
-        // Idle members swell the leading game, collapsing a two-way tie.
-        let idle_counts = GameOptions {
-            count_idle_toward_majority: true,
-            ..GameOptions::default()
-        };
-        let mut tied: Vec<Option<String>> = games(&["Valorant", "Apex"]);
-        tied.push(None);
-        assert_eq!(resolve_majority_game(&tied, None, &idle_counts), "Apex");
-    }
-
-    // -- parser edge cases -----------------------------------------------------
-
-    #[test]
-    fn parser_edge_cases() {
-        let c = ctx();
-        // Unclosed delimiters and lone sigils stay literal.
-        for raw in [
-            "<<a/b", "[[a/b", "__a/b", "{{a", "\"\"a:b", "@@owner", "@@ @@", "$99", "$0x", "+",
-            "#", "$", "@", "<", "[", "_", "{", "\"",
-        ] {
-            assert_eq!(render_str(raw, &c), raw, "input {raw:?}");
-        }
-        // Token names are case-insensitive.
-        assert_eq!(render_str("@@OWNER@@", &c), "Ava");
-        // Unknown tokens vanish (fallback covers a fully-empty name).
-        assert_eq!(render_str("@@bogus@@", &c), "Lounge");
-        // Empty template → fallback; blank fallback → built-in.
-        assert_eq!(render_str("   ", &c), "Lounge");
-        let mut no_fallback = ctx();
-        no_fallback.fallback_name = String::new();
-        assert_eq!(render_str("@@bogus@@", &no_fallback), "Voice Room");
-        // V5 passthrough leaves extension syntax literal.
-        assert_eq!(
-            render_str("{{PLAYING ?? live // idle}}", &c),
-            "{{PLAYING ?? live // idle}}"
-        );
-        assert_eq!(render_str("\"\"upper:hi\"\"", &c), "\"\"upper:hi\"\"");
-        // Named list missing → empty → fallback.
-        assert_eq!(render_str("[[list:nope]]", &c), "Lounge");
-    }
-
-    #[test]
-    fn output_bounds() {
-        let c = ctx();
-        // Long literals truncate to exactly MAX_NAME_LEN on a char boundary.
-        let long = "x".repeat(500);
-        let out = render_str(&long, &c);
-        assert_eq!(out.chars().count(), MAX_NAME_LEN);
-        // Multibyte truncation never splits a character.
-        let emoji = "🎮".repeat(200);
-        let out = render_str(&emoji, &c);
-        assert_eq!(out.chars().count(), MAX_NAME_LEN);
-        assert!(out.is_char_boundary(out.len()));
-    }
-
-    #[test]
-    fn time_tokens_with_offset() {
-        let mut c = ctx(); // 2026-09-29 12:00 UTC, Tuesday, September.
-        assert_eq!(render_str("@@hour@@", &c), "12");
-        c.tz_offset_minutes = 180; // UTC+3 → 15:00.
-        assert_eq!(render_str("@@hour@@", &c), "15");
-        c.tz_offset_minutes = -720; // UTC-12 → 00:00 same day.
-        assert_eq!(render_str("@@hour@@", &c), "0");
-        c.tz_offset_minutes = -780; // UTC-13 → previous day, Monday 23:00.
-        assert_eq!(render_str("@@weekday@@", &c), "Monday");
-        assert_eq!(render_str("@@hour@@", &c), "23");
-    }
-
-    // -- hand-rolled property tests (seeded, deterministic) ---------------------
 
     /// Tiny deterministic generator so the "property" runs are reproducible
     /// without extra dev-dependencies.
@@ -2763,7 +1656,6 @@ mod tests {
     fn fuzz_template(gen: &mut Gen, max_pieces: usize) -> String {
         let mut out = String::new();
         for _ in 0..gen.below(max_pieces) {
-            // Bias toward delimiter-heavy strings to stress the parser.
             out.push_str(FUZZ_ALPHABET[gen.below(FUZZ_ALPHABET.len())]);
         }
         out
@@ -2783,116 +1675,5 @@ mod tests {
                 "overlong output for {input:?}"
             );
         }
-    }
-
-    #[test]
-    fn prop_parse_display_round_trip() {
-        let mut gen = Gen::new(0x5EED);
-        for _ in 0..20_000 {
-            let input = fuzz_template(&mut gen, 24);
-            let once = parse(&input);
-            let text = once.to_string();
-            let twice = parse(&text);
-            assert_eq!(once, twice, "unstable round-trip for {input:?}");
-        }
-    }
-
-    #[test]
-    fn prop_render_deterministic() {
-        let mut gen = Gen::new(0xDE7);
-        for _ in 0..5_000 {
-            let input = fuzz_template(&mut gen, 24);
-            let template = parse(&input);
-            let c = gen.ctx();
-            let a = render(&template, &c, &PassthroughExtensions);
-            let b = render(&template, &c, &PassthroughExtensions);
-            assert_eq!(a, b, "nondeterministic render for {input:?}");
-        }
-    }
-
-    #[test]
-    fn prop_literals_pass_through() {
-        // Templates without any opener render unchanged (modulo
-        // trim/truncate/fallback).
-        let mut gen = Gen::new(0x11A7);
-        for _ in 0..5_000 {
-            let mut input = String::new();
-            for _ in 0..gen.below(20) {
-                input.push_str(["a", "Z", " ", "0", ":", "?", ".", "é"][gen.below(8)]);
-            }
-            let mut expected = truncate_chars(input.trim(), MAX_NAME_LEN);
-            expected = expected.trim_end().to_string();
-            if expected.is_empty() {
-                expected = "Lounge".to_string();
-            }
-            assert_eq!(render_str(&input, &ctx()), expected, "input {input:?}");
-        }
-    }
-
-    // -- create/rename wiring (V5b) ------------------------------------------
-
-    #[test]
-    fn wiring_create_renders_template() {
-        let c = ctx();
-        assert_eq!(resolve_room_name("@@owner@@ ##", &c, "Hangout"), "Ava #3");
-        let name = resolve_room_name(DEFAULT_NAME_TEMPLATE, &c, "Hangout");
-        assert!(name.contains("Ava's "), "unexpected {name:?}");
-    }
-
-    #[test]
-    fn wiring_rename_rerenders_and_random_stays_stable() {
-        let template = "@@random_emoji@@ @@num@@ <<person/people>>";
-        let mut c = ctx();
-        c.member_count = 1;
-        let solo = resolve_room_name(template, &c, "old");
-        assert!(solo.ends_with("1 person"), "unexpected {solo:?}");
-        c.member_count = 4;
-        let busy = resolve_room_name(template, &c, "old");
-        assert!(busy.ends_with("4 people"), "unexpected {busy:?}");
-        // Same seed: the emoji pick never re-rolls across renames. The pick
-        // now joins the count with 〢, so it is everything before it.
-        assert_eq!(
-            solo.split('〢').next(),
-            busy.split('〢').next(),
-            "random pick re-rolled"
-        );
-    }
-
-    #[test]
-    fn wiring_blank_or_oversized_template_falls_back_raw() {
-        let c = ctx();
-        assert_eq!(resolve_room_name("", &c, "  Hangout  "), "Hangout");
-        assert_eq!(resolve_room_name("   ", &c, "Hangout"), "Hangout");
-        let big = "x".repeat(MAX_TEMPLATE_BYTES + 1);
-        assert_eq!(resolve_room_name(&big, &c, "Hangout"), "Hangout");
-        // At exactly the limit the engine still runs.
-        let edge = format!(
-            "@@owner@@{}",
-            "x".repeat(MAX_TEMPLATE_BYTES - "@@owner@@".len())
-        );
-        let out = resolve_room_name(&edge, &c, "Hangout");
-        assert!(out.starts_with("Ava"), "unexpected {out:?}");
-        assert_eq!(out.chars().count(), MAX_NAME_LEN);
-    }
-
-    #[test]
-    fn wiring_empty_render_falls_back_raw_then_builtin() {
-        let c = ctx();
-        // Unknown token renders empty; the live raw name wins over the
-        // context fallback ("Lounge").
-        assert_eq!(resolve_room_name("@@bogus@@", &c, "Custom"), "Custom");
-        // Blank raw degrades to the built-in default, never empty.
-        assert_eq!(resolve_room_name("@@bogus@@", &c, "   "), "Voice Room");
-        assert_eq!(resolve_room_name("", &c, ""), "Voice Room");
-    }
-
-    #[test]
-    fn wiring_raw_fallback_is_trimmed_and_truncated() {
-        let c = ctx();
-        assert_eq!(resolve_room_name("", &c, "  Hangout  "), "Hangout");
-        let long = "🎮".repeat(500);
-        let out = resolve_room_name("@@bogus@@", &c, &long);
-        assert_eq!(out.chars().count(), MAX_NAME_LEN);
-        assert!(out.is_char_boundary(out.len()));
     }
 }

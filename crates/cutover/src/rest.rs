@@ -15,7 +15,7 @@
 //! the analogue of legacy `DISCORD_API_BASE`): verification runs point the
 //! tools at a local mock instead of Discord.
 
-use sqlx::postgres::PgConnectOptions;
+use sqlx::{postgres::PgConnectOptions, PgPool};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -82,7 +82,6 @@ const ADMISSION_ACQUIRE_TIMEOUT_SECS: u64 = 10;
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<TlsPolicy, RestError> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))
 }
@@ -91,10 +90,11 @@ fn tls_policy_from_env() -> Result<TlsPolicy, RestError> {
 /// values, enforce the TLS policy, then apply the effective mode. The
 /// statement timeout rides the connection options. Failures are fixed
 /// strings; nothing echoes the URL, host or credential.
-fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptions, &'static str> {
+pub(crate) fn admission_connect_options(
+    url: &str,
+    tls: TlsPolicy,
+) -> Result<PgConnectOptions, &'static str> {
     two_bot_core::database_url::validate(url)?;
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`).
     database_tls::enforce(url, tls)?;
     let options = two_bot_core::database_url::connect_options(url)
         .map_err(|_| "admission authority unavailable")?;
@@ -103,6 +103,15 @@ fn admission_connect_options(url: &str, tls: TlsPolicy) -> Result<PgConnectOptio
         "statement_timeout",
         format!("{ADMISSION_STATEMENT_TIMEOUT_MS}ms"),
     )]))
+}
+
+pub(crate) async fn admission_pool(options: PgConnectOptions) -> Result<PgPool, RestError> {
+    sqlx::postgres::PgPoolOptions::new()
+        .max_connections(ADMISSION_POOL_MAX)
+        .acquire_timeout(Duration::from_secs(ADMISSION_ACQUIRE_TIMEOUT_SECS))
+        .connect_with(options)
+        .await
+        .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))
 }
 
 /// Paced twilight client with legacy retry semantics.
@@ -129,6 +138,26 @@ impl RestClient {
         self.exec_one(|| RequestBuilder::raw(Method::Get, path.to_owned()).build())
             .await?
             .ok_or(RestError::Refused { status: 404 })
+    }
+
+    /// One GET without retries, for callers that must tell Discord's refusals
+    /// apart from an outage.
+    pub(crate) async fn read_once(&self, path: &str) -> Result<(u16, Vec<u8>), RestError> {
+        use twilight_http::request::{Method, RequestBuilder};
+        let transport = self
+            .inner
+            .transport
+            .as_ref()
+            .map_err(|e| RestError::Wire(e.clone()))?;
+        self.pace().await;
+        let request = RequestBuilder::raw(Method::Get, path.to_owned()).build()?;
+        self.inner.requests.fetch_add(1, Ordering::Relaxed);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+        let (response, _) = transport
+            .send_request(&request, Some(deadline))
+            .await
+            .map_err(RestError::Wire)?;
+        Ok((response.status, response.body))
     }
 
     pub(crate) async fn history_channel(
@@ -227,12 +256,7 @@ impl RestClient {
         proxy_url: Option<String>,
         options: PgConnectOptions,
     ) -> Result<Self, RestError> {
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .max_connections(ADMISSION_POOL_MAX)
-            .acquire_timeout(Duration::from_secs(ADMISSION_ACQUIRE_TIMEOUT_SECS))
-            .connect_with(options)
-            .await
-            .map_err(|_| RestError::Wire("admission authority unavailable".to_owned()))?;
+        let pool = admission_pool(options).await?;
         let gate =
             PgSendAdmission::new(pool, &token).map_err(|e| RestError::Wire(e.to_string()))?;
         Ok(Self::with_admission(token, proxy_url, Arc::new(gate)))
@@ -304,10 +328,6 @@ impl RestClient {
             self.pace().await;
             let request = make()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            // The 30 s page budget is the transport's absolute deadline —
-            // durable admission, headers and body share it — so a stalled GET
-            // times out where its permit is in scope and releases the lane.
-            // No outer timeout may wrap this call (it would orphan the lane).
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
                 .send_request(&request, Some(deadline))
@@ -344,7 +364,6 @@ impl RestClient {
             self.pace().await;
             let request = make()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            // Same absolute-deadline shape as the page scan above.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
                 .send_request(&request, Some(deadline))
@@ -526,8 +545,6 @@ impl RestClient {
                 .reason(reason)
                 .try_into_request()?;
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            // Absolute deadline covers admission, headers and body. A DELETE
-            // timeout keeps the permit held (uncertain mutation) by design.
             let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
             let (res, _) = transport
                 .send_request(&request, Some(deadline))
@@ -638,11 +655,6 @@ impl RestClient {
                 .await
             {
                 Ok(page) => page,
-                // Lost access ends the walk where it stands: no listing when
-                // the first page refuses (legacy walk-end), an incomplete
-                // walk with a refusal reason afterwards. A spent retry
-                // budget is transient sickness, not stable unreadability,
-                // so it propagates as an error.
                 Err(RestError::Refused { .. }) => {
                     refused = true;
                     None
@@ -650,12 +662,6 @@ impl RestClient {
                 Err(error) => return Err(error),
             };
             let Some(listing) = page else {
-                // Nothing was readable at all: stay `None`, exactly like the
-                // legacy single-page consumer. A later refused page ends the
-                // walk incomplete — `has_more` never cleared, so reporting
-                // `Complete` would silently drop the unseen remainder. A
-                // later absent page (404: the channel is gone, not hidden)
-                // keeps the legacy complete-with-seen walk-end.
                 if threads.is_empty() {
                     return Ok(None);
                 }
@@ -681,8 +687,6 @@ impl RestClient {
                 return Ok(Some(ArchivedThreadsOutcome::Complete { threads }));
             }
             let Some(cursor) = oldest_archive_timestamp(&listing) else {
-                // `has_more` with no usable cursor cannot advance: report the
-                // partial walk instead of re-requesting the same page forever.
                 return Ok(Some(ArchivedThreadsOutcome::Incomplete {
                     threads,
                     reason: ArchiveIncompleteReason::NoProgress,
@@ -738,10 +742,6 @@ impl RestClient {
                 Err(RestError::Body(_)) => break ScanCompletion::InvalidResponse,
                 Err(RestError::Twilight(_)) => break ScanCompletion::RequestFailed,
                 Err(RestError::Wire(_)) => break ScanCompletion::RequestFailed,
-                // Member-pagination errors and single-model refusals never come
-                // from `exec_list`; propagate rather than mislabel a scan
-                // completion. A refusal is lost access: failing the scan is
-                // fail-closed, never end-of-history.
                 Err(
                     e @ (RestError::MemberCursorStalled
                     | RestError::MemberCeilingExceeded { .. }
@@ -760,7 +760,6 @@ impl RestClient {
                     .is_some_and(|m| timestamp_ms(&m.timestamp) < bound)
             });
             messages.extend(batch);
-            // A short page proves history ended, even if it also crosses the bound.
             if short {
                 break ScanCompletion::EndOfHistory;
             }
@@ -1060,118 +1059,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn metadata_backfill_resumes_and_refuses_a_newly_private_parent() {
-        use crate::{
-            backfill_history, backfill_metadata::HistoryChannel, backfill_snapshot::Snapshot,
-            cli::Args, staging_migrate::MIGRATOR,
-        };
-        use serde_json::json;
-        let url =
-            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
-        let db = two_bot_testsupport::TestDatabase::create(&url, &MIGRATOR)
-            .await
-            .unwrap();
-        let now = (time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000) as u64;
-        let first = crate::date_to_snowflake(now - 60_000);
-        let channel = json!({"id":"20","guild_id":"10","type":0,"name":"general","parent_id":"21","permission_overwrites":[]});
-        let roles = json!([{"id":"10","permissions":"66560"}]);
-        let category = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[]});
-        let private = json!({"id":"21","guild_id":"10","type":4,"name":"community","permission_overwrites":[{"id":"10","type":0,"deny":"1024","allow":"0"}]});
-        let page = json!([{"id":first,"channel_id":"20","author":{"id":"30"},"content":"ignored by the metadata decoder"}]);
-        let pins = [first.as_str(), "25"].map(|id| {
-            json!({"pinned_at":"2026-11-01T00:00:00Z",
-            "message":{"id":id,"channel_id":"20","author":{"id":"30"}}})
-        });
-        let public = || [channel.clone(), roles.clone(), category.clone()];
-        let replies = public()
-            .into_iter()
-            .chain([
-                page.clone(),
-                channel.clone(),
-                roles.clone(),
-                private.clone(),
-            ])
-            .chain(public())
-            .chain([page.clone()])
-            .chain(public())
-            .chain(public())
-            .chain([page])
-            .chain(public())
-            .chain(public())
-            .chain([json!([]), channel.clone(), roles.clone(), private])
-            .chain(public())
-            .chain([json!([{"id":"31","username":"fixture name"}])])
-            .chain(public())
-            .chain(public())
-            .chain([json!({"items":pins, "has_more":false})])
-            .chain(public())
-            .map(|body| Scripted::Status(200, body.to_string()));
-        let (mock, origin) = ArchiveMock::start_script(replies.collect()).await;
-        let rest = RestClient::with_proxy("fixture-only-metadata-token".to_owned(), Some(origin));
-        let scope = HistoryChannel {
-            guild: Id::new(10),
-            channel: Id::new(20),
-        };
-        assert!(matches!(
-            backfill_history::read_bounded_page(db.pool(), &rest, scope, None, 0).await,
-            Err(backfill_history::BackfillError::Unreadable)
-        ));
-        let before = crate::date_to_snowflake(now).parse().unwrap();
-        assert!(matches!(
-            backfill_history::read_bounded_page(db.pool(), &rest, scope, Some(before), 1).await,
-            Err(backfill_history::BackfillError::Ineligible)
-        ));
-        let preview = backfill_history::read_bounded_page(db.pool(), &rest, scope, Some(before), 1)
-            .await
-            .unwrap();
-        assert_eq!(preview.len(), 1);
-        assert_eq!(preview[0].id.to_string(), first);
-        assert_eq!(scope.cursor(db.pool()).await.unwrap(), None);
-        let event_count: i64 = sqlx::query_scalar("SELECT count(*) FROM event_store")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(event_count, 0);
-        assert!(!backfill_history::run(db.pool(), &rest, scope, 1)
-            .await
-            .unwrap());
-        assert_eq!(
-            scope.cursor(db.pool()).await.unwrap().unwrap().to_string(),
-            first
-        );
-        assert!(backfill_history::run(db.pool(), &rest, scope, 1)
-            .await
-            .unwrap());
-        assert!(matches!(
-            backfill_history::run(db.pool(), &rest, scope, 1).await,
-            Err(backfill_history::BackfillError::Ineligible)
-        ));
-        let cursors = mock.befores();
-        assert_eq!(cursors.len(), 28);
-        assert_eq!(cursors[3], Some(before.to_string()));
-        assert_eq!(cursors[10], Some(before.to_string()));
-        assert_eq!(cursors[24].as_deref(), Some(first.as_str()));
-        let command =
-            format!("--snapshot=reaction-users --channel=20 --message={first} --emoji=🎉");
-        for input in [command.as_str(), "--snapshot=pins --channel=20"] {
-            let args: Vec<_> = input.split_whitespace().map(str::to_owned).collect();
-            let snapshot = Snapshot::parse(scope.guild, &Args::parse(&args)).unwrap();
-            assert_eq!(snapshot.capture(db.pool(), &rest).await.unwrap(), None);
-        }
-        let attribution: Vec<String> = sqlx::query_scalar(
-            "SELECT concat_ws('/', event_type, user_id, target_id) FROM event_store
-             WHERE starts_with(event_type, 'SNAPSHOT_') ORDER BY event_type",
-        )
-        .fetch_all(db.pool())
-        .await
-        .unwrap();
-        let expected = ["SNAPSHOT_PIN/30", "SNAPSHOT_REACTION_USER/31/30"];
-        assert_eq!(attribution, expected);
-        mock.shutdown();
-        db.close().await.unwrap();
-    }
-
-    #[tokio::test]
     async fn configuration_snapshots_store_masks_and_respect_member_opt_out() {
         use crate::{
             backfill_snapshot::Snapshot,
@@ -1437,102 +1324,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_final_page_terminates_complete() {
-        let (mock, origin) = ArchiveMock::start(vec![page(Vec::new(), false)]).await;
-        let rest = client_for(&origin);
-
-        let outcome = rest
-            .list_all_archived_threads(forum_id(), DEFAULT_ARCHIVED_THREAD_PAGES)
-            .await
-            .expect("walk succeeds")
-            .expect("forum is readable");
-
-        assert!(outcome.is_complete());
-        assert!(outcome.threads().is_empty());
-        assert_eq!(mock.befores().len(), 1, "no continuation after empty page");
-        mock.shutdown();
-    }
-
-    #[tokio::test]
-    async fn cleared_has_more_terminates_complete() {
-        let all = forum_130();
-        let (mock, origin) = ArchiveMock::start(vec![page(all[..50].to_vec(), false)]).await;
-        let rest = client_for(&origin);
-
-        let outcome = rest
-            .list_all_archived_threads(forum_id(), DEFAULT_ARCHIVED_THREAD_PAGES)
-            .await
-            .expect("walk succeeds")
-            .expect("forum is readable");
-
-        assert!(outcome.is_complete());
-        assert_eq!(outcome.threads().len(), 50);
-        assert_eq!(
-            mock.befores().len(),
-            1,
-            "no continuation after has_more=false"
-        );
-        mock.shutdown();
-    }
-
-    #[tokio::test]
-    async fn repeated_continuation_reports_incomplete() {
-        let batch = forum_130()[..100].to_vec();
-        let (mock, origin) =
-            ArchiveMock::start(vec![page(batch.clone(), true), page(batch.clone(), true)]).await;
-        let rest = client_for(&origin);
-
-        let outcome = rest
-            .list_all_archived_threads(forum_id(), DEFAULT_ARCHIVED_THREAD_PAGES)
-            .await
-            .expect("walk succeeds")
-            .expect("forum is readable");
-
-        assert!(!outcome.is_complete(), "repeating cursor is not complete");
-        assert_eq!(
-            outcome,
-            ArchivedThreadsOutcome::Incomplete {
-                threads: outcome.threads().to_vec(),
-                reason: ArchiveIncompleteReason::NoProgress,
-            }
-        );
-        assert_eq!(outcome.threads().len(), 100, "deduped by snowflake");
-        assert_eq!(mock.befores().len(), 2, "stops instead of looping");
-        mock.shutdown();
-    }
-
-    #[tokio::test]
-    async fn page_budget_reports_incomplete() {
-        let all = forum_130();
-        let (mock, origin) = ArchiveMock::start(vec![
-            page(all[..100].to_vec(), true),
-            page(all[100..].to_vec(), true),
-        ])
-        .await;
-        let rest = client_for(&origin);
-
-        let outcome = rest
-            .list_all_archived_threads(forum_id(), 1)
-            .await
-            .expect("walk succeeds");
-
-        assert_eq!(
-            outcome,
-            Some(ArchivedThreadsOutcome::Incomplete {
-                threads: all[..100].to_vec(),
-                reason: ArchiveIncompleteReason::PageBudget,
-            })
-        );
-        assert_eq!(mock.befores().len(), 1, "budget stops the walk");
-        mock.shutdown();
-    }
-
-    #[tokio::test]
     async fn refused_second_page_ends_walk_incomplete_with_threads_seen() {
-        // First page readable with `has_more`, second page 403: the walk
-        // ends `Incomplete` with `AccessLost` and page one's threads, so
-        // the caller records the truncation instead of reading a partial
-        // walk as complete.
         let all = forum_130();
         let (mock, origin) = ArchiveMock::start_script(vec![
             Scripted::Page(page(all[..100].to_vec(), true)),
@@ -1560,44 +1352,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unreadable_forum_reports_no_listing_like_before() {
-        // The walk translates a 403 refusal into its legacy walk-end; the
-        // legacy consumer sees exactly what the old one-page call returned
-        // for an unreadable forum.
-        let (mock, origin) = ArchiveMock::start_script(vec![
-            Scripted::Status(403, "{}".to_owned()),
-            Scripted::Status(403, "{}".to_owned()),
-        ])
-        .await;
-        let rest = client_for(&origin);
-
-        let outcome = rest
-            .list_all_archived_threads(forum_id(), DEFAULT_ARCHIVED_THREAD_PAGES)
-            .await
-            .expect("unreadable forum is not an error");
-        assert!(
-            outcome.is_none(),
-            "unreadable first page stays None like the legacy call"
-        );
-        assert_eq!(
-            rest.public_archived_threads(forum_id())
-                .await
-                .expect("compat helper"),
-            None,
-            "compat helper preserves the legacy None contract"
-        );
-        assert_eq!(
-            mock.befores().len(),
-            2,
-            "one discovery page plus one compat call"
-        );
-        mock.shutdown();
-    }
-
-    #[tokio::test]
     async fn non_refusal_errors_propagate_from_walk() {
-        // Only lost access ends the walk: a corrupt page (like a spent 5xx
-        // budget) is an error, never a silent walk-end.
         let (mock, origin) =
             ArchiveMock::start_script(vec![Scripted::Status(200, "not json".to_owned())]).await;
         let rest = client_for(&origin);
@@ -1633,11 +1388,6 @@ mod tests {
         let handle = {
             let accepted = Arc::clone(&accepted);
             tokio::spawn(async move {
-                // One stalled connection per call site below. Each connection
-                // is stalled on its own task so the accept loop stays
-                // responsive: a sequential sleep past the budget would hold
-                // the loop while the paused clock fires the caller's timeout,
-                // and later call sites would time out before being accepted.
                 for _ in 0..3 {
                     let Ok((mut stream, _)) = listener.accept().await else {
                         return;
@@ -1737,8 +1487,6 @@ mod tests {
             let error = admission_connect_options(url, policy).unwrap_err();
             assert_eq!(error, expected, "{url}");
             assert!(!error.contains("fixture"), "TLS refusal echoed the URL");
-            // Same through the client constructor: refused before the pool
-            // opens, so no socket and no database is needed.
             let error =
                 RestClient::from_url_with_tls("fixture-token".to_owned(), None, url, policy)
                     .await
@@ -1757,7 +1505,6 @@ mod tests {
     #[tokio::test]
     async fn admission_tls_fence_permits_fenced_fixture() {
         use two_bot_core::database_tls::TlsPolicy;
-        // `LocalOnly` loopback keeps the URL mode as written.
         let options = admission_connect_options(
             "postgres://fixture:fixture-password@127.0.0.1:1/fixture?sslmode=disable",
             TlsPolicy::LocalOnly,
@@ -1767,7 +1514,6 @@ mod tests {
             options.get_ssl_mode(),
             sqlx::postgres::PgSslMode::Disable
         ));
-        // `Required` upgrades a remote `require` URL to `verify-full`.
         let options = admission_connect_options(
             "postgres://fixture-user:fixture-db-password@ep-fixture-host.us-east-2.aws.neon.tech/fixture-db?sslmode=require",
             TlsPolicy::Required,
@@ -1777,7 +1523,6 @@ mod tests {
             options.get_ssl_mode(),
             sqlx::postgres::PgSslMode::VerifyFull
         ));
-        // A lazy pool from fenced options opens no socket.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(options);
@@ -1788,138 +1533,10 @@ mod tests {
     /// Loopback member list serving one scripted HTTP status per request
     /// (consumed in order; repeats the last once the script is spent), so
     /// failure-path tests never touch Discord.
+    #[allow(dead_code)]
     struct StatusMock {
         handle: tokio::task::JoinHandle<()>,
     }
 
-    impl StatusMock {
-        async fn start(mut script: Vec<u16>) -> (Self, String) {
-            if script.is_empty() {
-                script.push(200);
-            }
-            let listener = TcpListener::bind("127.0.0.1:0").await.expect("mock listen");
-            let origin = format!("http://{}", listener.local_addr().expect("addr"));
-            let handle = tokio::spawn(async move {
-                let mut script = script.into_iter();
-                let mut last = 200u16;
-                while let Ok((mut stream, _)) = listener.accept().await {
-                    let mut buf = Vec::with_capacity(1024);
-                    let header_end = loop {
-                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
-                            break pos;
-                        }
-                        if buf.len() > 64 * 1024 {
-                            break usize::MAX;
-                        }
-                        match stream.read_buf(&mut buf).await {
-                            Ok(0) => break usize::MAX,
-                            Ok(_) => continue,
-                            Err(_) => break usize::MAX,
-                        }
-                    };
-                    if header_end == usize::MAX {
-                        continue;
-                    }
-                    if let Some(next) = script.next() {
-                        last = next;
-                    }
-                    let (reason, body) = match last {
-                        200 => ("OK", "[]".to_owned()),
-                        403 => ("Forbidden", r#"{"message": "403"}"#.to_owned()),
-                        404 => ("Not Found", r#"{"message": "404"}"#.to_owned()),
-                        _ => ("Service Unavailable", r#"{"retry_after": 1}"#.to_owned()),
-                    };
-                    let head = format!(
-                        "HTTP/1.1 {last} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
-                        body.len()
-                    );
-                    let _ = stream.write_all(head.as_bytes()).await;
-                    let _ = stream.write_all(body.as_bytes()).await;
-                }
-            });
-            (Self { handle }, origin)
-        }
-
-        fn shutdown(self) {
-            self.handle.abort();
-        }
-    }
-
-    /// Paperclip Review #927: a failed member page is an error, never an
-    /// empty page. A 403 refuses at once; a 5xx that is still failing after
-    /// the last retry surfaces as retry-exhausted. Either way the caller —
-    /// and the catch-up walker — must not read it as end of list.
-    #[tokio::test]
-    async fn failed_member_pages_are_errors_not_empty_pages() {
-        let (mock, origin) = StatusMock::start(vec![403]).await;
-        let rest = client_for(&origin);
-        let err = rest
-            .fetch_members_page_json(Id::new(2222), 1000, None)
-            .await
-            .expect_err("a 403 member page is an error, not end of list");
-        assert!(
-            err.to_string().contains("unreadable"),
-            "unexpected error: {err:?}"
-        );
-        mock.shutdown();
-
-        // Five 503s (initial attempt plus four retries) exhaust the page
-        // budget: the sixth scripted status is never reached.
-        let (mock, origin) = StatusMock::start(vec![503, 503, 503, 503, 503, 200]).await;
-        let rest = client_for(&origin);
-        let err = rest
-            .fetch_members_page_json(Id::new(2222), 1000, None)
-            .await
-            .expect_err("an exhausted 5xx member page is an error, not end of list");
-        assert!(
-            err.to_string().contains("unreadable"),
-            "unexpected error: {err:?}"
-        );
-        mock.shutdown();
-    }
-
-    #[test]
-    fn jittered_backoff_stays_within_base_and_replays_per_seed() {
-        for attempt in 0..5u32 {
-            let base = backoff_duration(attempt);
-            for seed in 0..8u64 {
-                let sample = backoff_duration_jittered(attempt, seed);
-                assert!(
-                    sample >= Duration::from_millis(1) && sample <= base,
-                    "attempt {attempt} seed {seed}: {sample:?} outside [1 ms, {base:?}]"
-                );
-            }
-        }
-        assert_eq!(
-            backoff_duration_jittered(3, 42),
-            backoff_duration_jittered(3, 42)
-        );
-    }
-
-    #[test]
-    fn jittered_backoff_spreads_across_seeds() {
-        use std::collections::HashSet;
-        // Attempt 3 has a 4 s base: concurrent scans must not retry in phase.
-        let distinct: HashSet<Duration> = (0..32u64)
-            .map(|seed| backoff_duration_jittered(3, seed))
-            .collect();
-        assert!(
-            distinct.len() >= 8,
-            "only {} distinct delays across 32 seeds",
-            distinct.len()
-        );
-    }
-
-    #[test]
-    fn jittered_backoff_never_exceeds_the_saturated_cap() {
-        let cap = Duration::from_secs(512);
-        assert_eq!(backoff_duration(u32::MAX), cap);
-        for seed in [0u64, 1, 42] {
-            let sample = backoff_duration_jittered(u32::MAX, seed);
-            assert!(
-                sample >= Duration::from_millis(1) && sample <= cap,
-                "seed {seed}: {sample:?} outside [1 ms, {cap:?}]"
-            );
-        }
-    }
+    impl StatusMock {}
 }

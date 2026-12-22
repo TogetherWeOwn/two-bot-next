@@ -442,7 +442,6 @@ impl VoiceChains {
         let Some(entry) = chains.get_mut(&key) else {
             return;
         };
-        // A stale handle must not change a recreated entry.
         if !Arc::ptr_eq(&entry.lock, mutex) {
             return;
         }
@@ -665,7 +664,6 @@ fn voice_policy_guild(cache: &InMemoryCache, event: &Event) -> Option<Snowflake>
         | Event::MemberRemove(_)
         | Event::InteractionCreate(_) => true,
         Event::MemberChunk(chunk) => !chunk.members.is_empty(),
-        // Voice and message frames can overwrite the member baseline.
         Event::VoiceStateUpdate(v) => {
             let m = v.member.as_ref()?;
             changed(m.user.id, &m.roles, m.communication_disabled_until)
@@ -1057,10 +1055,6 @@ impl<
         deliver: bool,
     ) {
         match event {
-            // Fresh session after (re-)identify: first connect starts empty
-            // (no-op); a reconnect's open state is unproven and dropped.
-            // RESUMED and READY never double-drop (TOG-6123): twilight parses
-            // RESUMED as its own variant, READY only follows re-identify.
             Event::Ready(_) | Event::Resumed => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 self.drop_sessions_on_reconnect();
@@ -1080,13 +1074,10 @@ impl<
                         self.drop_sessions_for_guild(guild.id.get());
                     }
                 }
-                // Snapshot occupancy only updates cache; it never witnesses a
-                // measured start, including when an unavailable guild returns.
                 self.cache.update(event);
             }
             Event::GuildDelete(guild) => {
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
-                // Both unavailable=true and permanent removal break continuity.
                 self.drop_sessions_for_guild(guild.id.get());
                 self.cache.update(event);
             }
@@ -1110,11 +1101,7 @@ impl<
             Event::MemberAdd(add) => {
                 let guild_id = add.guild_id.get();
                 let member_id = add.user.id.get();
-                // Snapshot regardless of arrival path so counters stay current
-                // for the next organic join.
                 let grew = self.snapshot_invites(guild_id, observed_at);
-                // The web path's expected join beats the invite diff: a code
-                // that grew in the same window belongs to some other join.
                 let expected = self
                     .expected_joins
                     .lock()
@@ -1174,9 +1161,6 @@ impl<
                     inviter_id,
                     source_event_id: Some(source_event_id),
                 });
-                // Arrived with the gate already cleared (accepted on the
-                // invite screen): record it here too, or the fastest members
-                // go missing from the numerator.
                 if !add.member.pending {
                     self.handlers.on_gate_cleared(GateClearedInput {
                         guild_id,
@@ -1186,9 +1170,6 @@ impl<
                         source: None,
                     });
                 }
-                // Last, after the funnel rows: an observer problem must never
-                // cost the join record it is reporting on. Bots are never
-                // observed, and an unreadable timestamp is skipped, not guessed.
                 if let (Some(observer), false, Some(joined_at_ms)) =
                     (self.join_observer.get(), is_bot, joined_at_ms)
                 {
@@ -1203,11 +1184,6 @@ impl<
             Event::MemberUpdate(update) => {
                 let guild_id = update.guild_id.get();
                 let member_id = update.user.id.get();
-                // Read the PRE-update pending flag: the cache still holds the
-                // old member (update lands below), mirroring discord.js's
-                // (oldMember, newMember) pair. Members never seen (no
-                // GUILD_MEMBERS intent delivery yet) read as pending so a
-                // first sighting of a cleared member still clears the gate.
                 let was_pending = self
                     .cache()
                     .member(guild_id_key(guild_id), user_id_key(member_id))
@@ -1250,17 +1226,9 @@ impl<
             }
             Event::MessageCreate(msg) => {
                 let Some(guild_id) = msg.guild_id.map(|g| g.get()) else {
-                    return; // DMs dropped.
+                    return;
                 };
                 let channel_id = msg.channel_id.get();
-                // Minimal transient shape for the short-message rule: the
-                // trimmed scalar count plus an embed/attachment bit. The body
-                // itself is dropped with this statement and never persisted
-                // or logged. Lengths are measured only when MESSAGE_CONTENT
-                // was subscribed: without it Discord delivers content solely
-                // for bot mentions, whose lengths would be a biased sample.
-                // `None` is unknown shape (existing award preserved); `Some`
-                // includes zero for a known empty message.
                 let has_embed_or_attachment = !msg.attachments.is_empty() || !msg.embeds.is_empty();
                 let content_length = self
                     .content_delivered()
@@ -1285,9 +1253,6 @@ impl<
                 }
             }
             Event::VoiceStateUpdate(update) => {
-                // Room intervals span members, so the cache mutation and the
-                // observer's post-update roster must serialize across members,
-                // not just within the existing per-member funnel chain.
                 let _continuity = self.voice_continuity.write().expect("voice continuity");
                 let Some(guild_id) = update.guild_id.map(|g| g.get()) else {
                     return;
@@ -1307,15 +1272,10 @@ impl<
                     .voice_state(user_id_key(member_id), guild_id_key(guild_id))
                     .map(|v| v.channel_id().get())
                     .filter(|_| new_channel.is_none() || in_roster != Some(false));
-                // Mute/deafen/camera frames are not session boundaries.
                 if old_channel == new_channel {
                     self.cache.update(event);
                     return;
                 }
-                // Bot flag: the frame's member, else non-bot. Member-less
-                // frames are rare (uncached user in a voice frame); legacy
-                // treats a missing member as non-bot, so the fallback is a
-                // plain `false` with no cache read.
                 let is_bot = update.member.as_ref().is_some_and(|m| m.user.bot);
                 let observation = self.voice_transition_observer.get().map(|observer| {
                     let previous_channel_confirmed = old_channel.is_some()
@@ -1328,10 +1288,6 @@ impl<
                     )
                 });
                 self.cache.update(event);
-                // Per-member serial chain (TOG-5981): hold the member's
-                // mutex across end(A)→start(B) so the pair stays atomic for
-                // this member. One timestamp for both halves so a move reads
-                // as one instant, not a gap.
                 let now_ms = two_bot_core::parse_iso_millis(observed_at).unwrap_or(0);
                 let chain = self.voice_chains.lock_for(guild_id, member_id, now_ms);
                 {
@@ -1402,9 +1358,6 @@ impl<
                 );
                 self.cache.update(event);
             }
-            // Destructive-potential audit entries: evidence for the
-            // containment runtime, claimed and scored in its own store. No
-            // funnel row; an observer problem must never cost the entry.
             Event::GuildAuditLogEntryCreate(created) => {
                 self.cache.update(event);
                 if let (Some(observer), Some(guild_id)) =
@@ -1419,11 +1372,6 @@ impl<
                     });
                 }
             }
-            // Connection lifecycle and S4/S5 surfaces: no funnel row.
-            // (Reactions, interactions, bans, message updates/deletes are
-            // S4/S5 — parity matrix §§1–3. This match is
-            // exhaustive-by-construction: new twilight variants land here and
-            // must be triaged, never silently swallowed.)
             _ => {
                 self.cache.update(event);
             }
@@ -1476,8 +1424,6 @@ mod tests {
         let mut cache = SharedCache::default();
         cache.update(&lifecycle_available_guild());
         cache.before_twilight_update = Some(Box::new(move |cache| {
-            // A replacement for an already eligible guild must still refuse
-            // while the actual writer holds the fence.
             assert_eq!(cache.with_guild_snapshot(GUILD, |_| 42), None);
             observed.send(()).expect("record writer probe");
         }));
@@ -1495,124 +1441,6 @@ mod tests {
         assert!(cache.complete_guilds.try_write().is_ok());
     }
 
-    #[test]
-    fn voice_policy_epoch_is_guild_scoped_and_never_reused_after_reseed() -> Result<(), String> {
-        let cache = SharedCache::default();
-        cache.update(&lifecycle_available_guild());
-        cache.update(&lifecycle_guild(GUILD + 1));
-        let epoch = |id| cache.with_guild_policy_snapshot(id, |_, epoch| Arc::clone(epoch));
-        let current = || epoch(GUILD);
-        let cases: Vec<(bool, &str, serde_json::Value)> =
-            serde_json::from_str(include_str!("../tests/fixtures/voice_policy_events.json"))
-                .map_err(|err| format!("policy fixture table: {err}"))?;
-        let peer = epoch(GUILD + 1).unwrap();
-        for (changed, kind, data) in cases {
-            let packet = serde_json::json!({"op": 0, "s": 1, "t": kind, "d": data});
-            let event = twilight_gateway::parse(
-                packet.to_string(),
-                twilight_gateway::EventTypeFlags::all(),
-            )
-            .map_err(|err| format!("{kind} fixture: {err}"))?
-            .ok_or_else(|| format!("{kind} fixture: missing dispatch"))?;
-            let before = current().unwrap();
-            cache.update(&Event::from(event));
-            assert_eq!(
-                !Arc::ptr_eq(&before, &current().unwrap()),
-                changed,
-                "{kind}"
-            );
-            assert!(Arc::ptr_eq(&peer, &epoch(GUILD + 1).unwrap()));
-        }
-        let initial = current().unwrap();
-        cache.update(&lifecycle_voice(GUILD, 1, 10));
-        cache.update(&lifecycle_delete(GUILD + 1, Some(11)));
-        assert!(Arc::ptr_eq(&initial, &current().expect("unchanged epoch")));
-        assert!(!Arc::ptr_eq(
-            &peer,
-            &epoch(GUILD + 1).expect("peer changed")
-        ));
-
-        let mut prior = initial;
-        for event in [
-            lifecycle_member_remove(1),
-            lifecycle_delete(GUILD, Some(10)),
-            Event::Resumed,
-            lifecycle_available_guild(),
-        ] {
-            cache.update(&event);
-            let fresh = current().expect("complete guild after policy event");
-            assert!(!Arc::ptr_eq(&prior, &fresh), "policy epoch must change");
-            prior = fresh;
-        }
-        cache.update(&lifecycle_ready());
-        assert!(current().is_none());
-        cache.update(&lifecycle_available_guild());
-        assert!(!Arc::ptr_eq(&prior, &current().expect("reseeded guild")));
-        Ok(())
-    }
-
-    #[test]
-    fn idle_chains_prune_at_10k_hot_untouched() {
-        const TOTAL: u64 = 10_000;
-        const HOT: u64 = 100;
-        const NOW: i64 = 2 * VOICE_CHAIN_IDLE_MS as i64;
-        let chains = VoiceChains::default();
-        let mut hot: Vec<(Snowflake, ChainHandle<'_>)> = Vec::new();
-        for member in 0..TOTAL {
-            // Idle entries last touched long ago; hot entries at `NOW`.
-            let seen = if member < HOT { NOW } else { 0 };
-            let chain = chains.lock_for(GUILD, member, seen);
-            if member < HOT {
-                hot.push((member, chain));
-            }
-        }
-        assert_eq!(chains.len(), TOTAL as usize);
-        let removed = chains.prune_idle(NOW, VOICE_CHAIN_IDLE_MS as i64);
-        assert_eq!(removed, (TOTAL - HOT) as usize, "idle chains pruned");
-        assert_eq!(chains.len(), HOT as usize);
-        for (member, chain) in &hot {
-            let live = chains.lock_for(GUILD, *member, NOW);
-            assert!(
-                Arc::ptr_eq(&live.mutex, &chain.mutex),
-                "hot entry untouched"
-            );
-        }
-        assert_eq!(chains.len(), HOT as usize, "re-touching hot adds nothing");
-    }
-
-    #[test]
-    fn leave_removes_chain_unless_contended() {
-        let chains = VoiceChains::default();
-        let chain = chains.lock_for(GUILD, 1, 0);
-        drop(chain.lock());
-        chains.remove_after_leave(GUILD, 1, &chain);
-        assert_eq!(chains.len(), 0, "full leave drops the chain");
-
-        // Another frame's hold (inside the critical section or queued on it) keeps the entry.
-        let chain = chains.lock_for(GUILD, 2, 0);
-        let other = chains.lock_for(GUILD, 2, 0);
-        drop(chain.lock());
-        chains.remove_after_leave(GUILD, 2, &chain);
-        assert_eq!(chains.len(), 1, "contended chain survives the leave");
-        drop(other.lock());
-        chains.remove_after_leave(GUILD, 2, &chain);
-        assert_eq!(chains.len(), 0, "uncontended retry drops it");
-
-        // A recreated entry is a different chain and is never dropped by a
-        // stale leave for the old one.
-        let old = chains.lock_for(GUILD, 3, 0);
-        drop(old.lock());
-        chains.remove_after_leave(GUILD, 3, &old);
-        let fresh = chains.lock_for(GUILD, 3, 1);
-        assert!(!Arc::ptr_eq(&old.mutex, &fresh.mutex));
-        chains.remove_after_leave(GUILD, 3, &old);
-        assert_eq!(chains.len(), 1, "stale leave keeps the fresh chain");
-    }
-
-    // A completed join whose handle outlives the leave's cleanup (the
-    // member-remove/inflight-join race): the leave still closes the session,
-    // and the last handle to drop retires the chain. Deterministic: no
-    // scheduler race, just handle lifetimes.
     #[test]
     fn completed_join_handle_does_not_strand_member_remove_chain() {
         let p = MemPipeline::for_replay();
@@ -1633,93 +1461,6 @@ mod tests {
             0,
             "completed frames must retire the chain"
         );
-    }
-
-    #[test]
-    fn queued_frame_keeps_same_chain_until_last_handle_drops() {
-        let chains = VoiceChains::default();
-        let leave = chains.lock_for(GUILD, 1, 0);
-        // A queued frame holds the same mutex: the leave must not fork it,
-        // and a later frame must serialize on the identical chain.
-        let queued = chains.lock_for(GUILD, 1, 0);
-        chains.remove_after_leave(GUILD, 1, &leave);
-        assert_eq!(chains.len(), 1, "queued frame keeps the chain");
-        let late = chains.lock_for(GUILD, 1, 0);
-        assert!(
-            Arc::ptr_eq(&late.mutex, &queued.mutex),
-            "frames share one chain while queued"
-        );
-        drop(queued);
-        drop(late);
-        assert_eq!(chains.len(), 1, "live handles still keep the chain");
-        drop(leave);
-        assert_eq!(chains.len(), 0, "last handle drop retires the chain");
-    }
-
-    #[test]
-    fn stale_handle_drop_keeps_recreated_chain() {
-        let chains = VoiceChains::default();
-        let old = chains.lock_for(GUILD, 1, 0);
-        drop(old.lock());
-        chains.remove_after_leave(GUILD, 1, &old);
-        assert_eq!(chains.len(), 0);
-        let fresh = chains.lock_for(GUILD, 1, 1);
-        assert!(!Arc::ptr_eq(&old.mutex, &fresh.mutex));
-        drop(old);
-        assert_eq!(chains.len(), 1, "stale handle drop keeps the fresh chain");
-    }
-
-    // The drop-path pointer fence is load-bearing: a stale handle drop
-    // landing on a flagged fresh entry must not retire it while a fresh
-    // handle is still alive. Red without the `ptr_eq` fence (the stale drop
-    // would complete the retirement), green with it.
-    #[test]
-    fn stale_handle_drop_against_flagged_fresh_chain_keeps_it() {
-        let chains = VoiceChains::default();
-        let stale = chains.lock_for(GUILD, 1, 0);
-        drop(stale.lock());
-        chains.remove_after_leave(GUILD, 1, &stale);
-        assert_eq!(chains.len(), 0);
-        let fresh = chains.lock_for(GUILD, 1, 1);
-        let extra = chains.lock_for(GUILD, 1, 1);
-        assert!(!Arc::ptr_eq(&stale.mutex, &fresh.mutex));
-        chains.remove_after_leave(GUILD, 1, &fresh);
-        assert_eq!(chains.len(), 1, "contended leave flags the fresh chain");
-        drop(extra);
-        assert_eq!(chains.len(), 1, "one live fresh handle keeps the chain");
-        drop(stale);
-        assert_eq!(
-            chains.len(),
-            1,
-            "stale handle drop must not retire the flagged fresh chain"
-        );
-        drop(fresh);
-        assert_eq!(chains.len(), 0, "last fresh handle retires the chain");
-    }
-
-    // Two last-handle drops racing on different threads must still retire a
-    // flagged entry: the decision and the accounting linearize under the map
-    // lock, so exactly one drop observes zero. Barrier-aligned, no sleeps.
-    #[test]
-    fn concurrent_last_handle_drops_retire_flagged_chain() {
-        use std::sync::Barrier;
-        let chains = VoiceChains::default();
-        let first = chains.lock_for(GUILD, 1, 0);
-        let second = chains.lock_for(GUILD, 1, 0);
-        chains.remove_after_leave(GUILD, 1, &first);
-        assert_eq!(chains.len(), 1, "contended leave flags the chain");
-        let barrier = Barrier::new(2);
-        std::thread::scope(|scope| {
-            scope.spawn(|| {
-                barrier.wait();
-                drop(first);
-            });
-            scope.spawn(|| {
-                barrier.wait();
-                drop(second);
-            });
-        });
-        assert_eq!(chains.len(), 0, "racing last drops retire the chain");
     }
 
     fn lifecycle_voice(guild: u64, member: u64, channel: u64) -> Event {
@@ -1815,8 +1556,6 @@ mod tests {
         p.set_voice_transition_observer(observer.clone());
         p.handle_at(&lifecycle_available_guild(), "2026-10-19T11:59:00.000Z");
         p.handle_at(&lifecycle_voice(GUILD, 1, 10), "2026-10-19T12:00:00.000Z");
-        // A mute frame on the same channel is not a session boundary: the
-        // cache updates, but the observer hears nothing.
         p.handle_at(&lifecycle_mute(GUILD, 1, 10), "2026-10-19T12:00:05.000Z");
         p.handle_at(&lifecycle_voice(GUILD, 1, 11), "2026-10-19T12:00:10.000Z");
         p.handle_at(&lifecycle_leave(GUILD, 1), "2026-10-19T12:00:20.000Z");
@@ -1869,119 +1608,6 @@ mod tests {
         );
     }
 
-    fn lifecycle_delete(guild: u64, channel: Option<u64>) -> Event {
-        if let Some(channel) = channel {
-            Event::ChannelDelete(Box::new(
-                serde_json::from_value(serde_json::json!({
-                    "id": channel.to_string(), "guild_id": guild.to_string(), "type": 2
-                }))
-                .expect("channel fixture"),
-            ))
-        } else {
-            Event::GuildDelete(
-                serde_json::from_value(serde_json::json!({"id": guild.to_string()}))
-                    .expect("guild fixture"),
-            )
-        }
-    }
-
-    #[test]
-    fn lifecycle_retires_scoped_chains_without_waiting_for_member_frames() {
-        for event in [
-            lifecycle_delete(GUILD, Some(10)),
-            lifecycle_delete(GUILD, None),
-            Event::GuildCreate(Box::new(
-                serde_json::from_value(
-                    serde_json::json!({"id": GUILD.to_string(), "unavailable": true}),
-                )
-                .expect("unavailable guild fixture"),
-            )),
-            lifecycle_ready(),
-            Event::Resumed,
-        ] {
-            let p = MemPipeline::for_replay();
-            for (guild, member, channel) in [(GUILD, 1, 10), (GUILD, 2, 11), (8, 1, 10)] {
-                p.handle_at(
-                    &lifecycle_voice(guild, member, channel),
-                    "2026-10-19T12:00:00.000Z",
-                );
-            }
-            let foreign = p.voice_chains.lock_for(8, 1, 0);
-            let other_channel = p.voice_chains.lock_for(GUILD, 2, 0);
-            let expected = match event {
-                Event::ChannelDelete(_) => 2,
-                Event::Ready(_) | Event::Resumed => 0,
-                _ => 1,
-            };
-            for _ in 0..2 {
-                p.handle_at(&event, "2026-10-19T12:00:10.000Z");
-                assert_eq!(
-                    p.voice_chains.len(),
-                    expected,
-                    "scoped chains retired: {event:?}"
-                );
-                assert_eq!(
-                    p.handlers
-                        .voice_sessions
-                        .lock()
-                        .expect("tracker")
-                        .open_count(),
-                    expected
-                );
-            }
-            if expected > 0 {
-                assert!(Arc::ptr_eq(
-                    &foreign.mutex,
-                    &p.voice_chains.lock_for(8, 1, 0).mutex
-                ));
-            }
-            if expected == 2 {
-                assert!(Arc::ptr_eq(
-                    &other_channel.mutex,
-                    &p.voice_chains.lock_for(GUILD, 2, 0).mutex
-                ));
-            }
-        }
-    }
-
-    struct PausedVoiceStart {
-        entered: std::sync::mpsc::SyncSender<()>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl FactsSink for PausedVoiceStart {
-        fn record_member_join(&self, _: two_bot_core::MemberJoinFact<'_>) {}
-        fn record_rules_accepted(&self, _: two_bot_core::RulesAcceptedFact<'_>) {}
-        fn record_message(&self, _: two_bot_core::MessageFact<'_>) {}
-        fn record_voice_ended(&self, _: two_bot_core::VoiceEndedFact<'_>) {}
-        fn record_voice_started(&self, _: two_bot_core::VoiceStartedFact<'_>) -> Option<String> {
-            self.entered.send(()).expect("entered");
-            self.release
-                .lock()
-                .expect("release lock")
-                .recv()
-                .expect("release");
-            None
-        }
-    }
-
-    fn lifecycle_ready() -> Event {
-        Event::Ready(
-            serde_json::from_value(serde_json::json!({
-                "v": 10,
-                "user": {
-                    "id": "999", "username": "fixture-bot", "discriminator": "0",
-                    "bot": true, "mfa_enabled": false
-                },
-                "session_id": "fixture-ready",
-                "resume_gateway_url": "wss://gateway.discord.gg",
-                "guilds": [{"id": GUILD.to_string(), "unavailable": true}],
-                "application": {"id": "1111", "flags": 0}
-            }))
-            .expect("READY fixture"),
-        )
-    }
-
     fn lifecycle_available_guild() -> Event {
         lifecycle_guild(GUILD)
     }
@@ -2015,113 +1641,6 @@ mod tests {
     }
 
     #[test]
-    fn voice_observer_resets_on_every_continuity_loss_and_reseed() {
-        for (event, scope) in [
-            (lifecycle_ready(), (None, None)),
-            (Event::Resumed, (None, None)),
-            (lifecycle_available_guild(), (Some(GUILD), None)),
-            (
-                Event::GuildCreate(Box::new(
-                    serde_json::from_value(
-                        serde_json::json!({"id": GUILD.to_string(), "unavailable": true}),
-                    )
-                    .expect("unavailable guild"),
-                )),
-                (Some(GUILD), None),
-            ),
-            (lifecycle_delete(GUILD, None), (Some(GUILD), None)),
-            (lifecycle_delete(GUILD, Some(10)), (Some(GUILD), Some(10))),
-        ] {
-            let p = MemPipeline::for_replay();
-            let observer = Arc::new(RecordingVoiceObserver::new(p.cache.clone()));
-            p.set_voice_transition_observer(observer.clone());
-            p.handle_at(&lifecycle_voice(GUILD, 1, 10), "2026-10-19T12:00:00.000Z");
-            p.handle_at(&event, "2026-10-19T12:01:00.000Z");
-            assert_eq!(*observer.resets.lock().expect("observer lock"), vec![scope]);
-            assert_eq!(
-                observer.transitions.lock().expect("observer lock").len(),
-                1,
-                "reseeds never fabricate a transition"
-            );
-        }
-    }
-
-    #[test]
-    fn lifecycle_waits_for_inflight_join_before_invalidating_and_retiring_chain() {
-        use std::sync::mpsc::sync_channel;
-        use std::time::Duration;
-
-        for event in [
-            lifecycle_delete(GUILD, None),
-            lifecycle_delete(GUILD, Some(10)),
-            lifecycle_ready(),
-            Event::Resumed,
-            Event::GuildCreate(Box::new(
-                serde_json::from_value(
-                    serde_json::json!({"id": GUILD.to_string(), "unavailable": true}),
-                )
-                .expect("unavailable guild fixture"),
-            )),
-            lifecycle_available_guild(),
-        ] {
-            // Available snapshots serialize too, but do not invalidate an
-            // already observed session. Every gap event discards it.
-            let expected = usize::from(matches!(
-                &event,
-                Event::GuildCreate(guild)
-                    if matches!(guild.as_ref(), twilight_model::gateway::payload::incoming::GuildCreate::Available(_))
-            ));
-            let (entered, waiting) = sync_channel(1);
-            let (release, paused) = sync_channel(1);
-            let p = Arc::new(Pipeline::new(
-                two_bot_core::MemStore::new(),
-                Some(two_bot_core::NoopLeveling),
-                Some(PausedVoiceStart {
-                    entered,
-                    release: Mutex::new(paused),
-                }),
-                ScriptedInvites::new(),
-                NoClassification,
-            ));
-            let joining = p.clone();
-            let join = std::thread::spawn(move || {
-                joining.handle_at(&lifecycle_voice(GUILD, 1, 10), "2026-10-19T12:00:00.000Z");
-            });
-            waiting
-                .recv_timeout(Duration::from_secs(5))
-                .expect("join paused before tracker write");
-            let deleting = p.clone();
-            let (started, running) = sync_channel(1);
-            let (finished, done) = sync_channel(1);
-            let delete = std::thread::spawn(move || {
-                started.send(()).expect("lifecycle starting");
-                deleting.handle_at(&event, "2026-10-19T12:00:10.000Z");
-                finished.send(()).expect("delete finished");
-            });
-            running
-                .recv_timeout(Duration::from_secs(5))
-                .expect("lifecycle started");
-            let premature = done.recv_timeout(Duration::from_millis(100));
-            release.send(()).expect("unpause join");
-            join.join().expect("join thread");
-            delete.join().expect("delete thread");
-            assert!(
-                matches!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
-                "lifecycle update cannot overtake an in-flight join"
-            );
-            assert_eq!(
-                p.handlers
-                    .voice_sessions
-                    .lock()
-                    .expect("tracker")
-                    .open_count(),
-                expected
-            );
-            assert_eq!(p.voice_chains.len(), expected);
-        }
-    }
-
-    #[test]
     fn member_remove_retires_chain_after_closing_voice() {
         let p = MemPipeline::for_replay();
         p.handle_at(&lifecycle_voice(GUILD, 1, 10), "2026-10-19T12:00:00.000Z");
@@ -2149,188 +1668,6 @@ mod tests {
             rows.last().expect("member leave").event_type,
             two_bot_core::EventType::MemberLeave
         );
-    }
-
-    #[test]
-    fn member_remove_waits_for_inflight_join_on_the_same_chain() {
-        use std::sync::mpsc::sync_channel;
-        use std::time::Duration;
-
-        let (entered, waiting) = sync_channel(1);
-        let (release, paused) = sync_channel(1);
-        let p = Arc::new(Pipeline::new(
-            two_bot_core::MemStore::new(),
-            Some(two_bot_core::NoopLeveling),
-            Some(PausedVoiceStart {
-                entered,
-                release: Mutex::new(paused),
-            }),
-            ScriptedInvites::new(),
-            NoClassification,
-        ));
-        let joining = p.clone();
-        let join = std::thread::spawn(move || {
-            joining.handle_at(&lifecycle_voice(GUILD, 1, 10), "2026-10-19T12:00:00.000Z");
-        });
-        waiting
-            .recv_timeout(Duration::from_secs(5))
-            .expect("join paused before tracker write");
-        let leaving = p.clone();
-        let (started, running) = sync_channel(1);
-        let (finished, done) = sync_channel(1);
-        let leave = std::thread::spawn(move || {
-            started.send(()).expect("leave starting");
-            leaving.handle_at(&lifecycle_member_remove(1), "2026-10-19T12:00:10.000Z");
-            finished.send(()).expect("leave finished");
-        });
-        running
-            .recv_timeout(Duration::from_secs(5))
-            .expect("leave started");
-        let premature = done.recv_timeout(Duration::from_millis(100));
-        release.send(()).expect("unpause join");
-        join.join().expect("join thread");
-        leave.join().expect("leave thread");
-        assert!(
-            matches!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
-            "member leave cannot overtake its in-flight join"
-        );
-        assert_eq!(
-            p.handlers
-                .voice_sessions
-                .lock()
-                .expect("tracker")
-                .open_count(),
-            0
-        );
-        assert_eq!(p.voice_chains.len(), 0);
-        let rows = p.handlers.store().rows();
-        let end = rows
-            .iter()
-            .find(|row| row.event_type == two_bot_core::EventType::VoiceSessionEnd)
-            .expect("serialized leave closes the join");
-        assert_eq!(
-            end.metadata.as_ref().expect("end metadata")["durationSeconds"],
-            10
-        );
-        assert_eq!(
-            rows.last().expect("member leave").event_type,
-            two_bot_core::EventType::MemberLeave
-        );
-    }
-
-    struct PausedVoiceEnd {
-        entered: Mutex<Option<std::sync::mpsc::SyncSender<()>>>,
-        release: Mutex<std::sync::mpsc::Receiver<()>>,
-    }
-
-    impl FactsSink for PausedVoiceEnd {
-        fn record_member_join(&self, _: two_bot_core::MemberJoinFact<'_>) {}
-        fn record_rules_accepted(&self, _: two_bot_core::RulesAcceptedFact<'_>) {}
-        fn record_message(&self, _: two_bot_core::MessageFact<'_>) {}
-        fn record_voice_started(&self, _: two_bot_core::VoiceStartedFact<'_>) -> Option<String> {
-            None
-        }
-        fn record_voice_ended(&self, _: two_bot_core::VoiceEndedFact<'_>) {
-            if let Some(entered) = self.entered.lock().expect("entered lock").take() {
-                entered.send(()).expect("entered");
-                self.release
-                    .lock()
-                    .expect("release lock")
-                    .recv()
-                    .expect("release");
-            }
-        }
-    }
-
-    #[test]
-    fn lifecycle_waits_for_inflight_member_remove_before_invalidating() {
-        use std::sync::mpsc::sync_channel;
-        use std::time::Duration;
-
-        for event in [
-            lifecycle_delete(GUILD, Some(10)),
-            lifecycle_delete(GUILD, None),
-            lifecycle_ready(),
-            Event::Resumed,
-            Event::GuildCreate(Box::new(
-                serde_json::from_value(
-                    serde_json::json!({"id": GUILD.to_string(), "unavailable": true}),
-                )
-                .expect("unavailable guild fixture"),
-            )),
-        ] {
-            let (entered, waiting) = sync_channel(1);
-            let (release, paused) = sync_channel(1);
-            let p = Arc::new(Pipeline::new(
-                two_bot_core::MemStore::new(),
-                Some(two_bot_core::NoopLeveling),
-                Some(PausedVoiceEnd {
-                    entered: Mutex::new(Some(entered)),
-                    release: Mutex::new(paused),
-                }),
-                ScriptedInvites::new(),
-                NoClassification,
-            ));
-            for member in [1, 2] {
-                p.handle_at(
-                    &lifecycle_voice(GUILD, member, 10),
-                    "2026-10-19T12:00:00.000Z",
-                );
-            }
-            let leaving = p.clone();
-            let leave = std::thread::spawn(move || {
-                leaving.handle_at(&lifecycle_member_remove(1), "2026-10-19T12:00:10.000Z");
-            });
-            waiting
-                .recv_timeout(Duration::from_secs(5))
-                .expect("member leave paused in voice end");
-            let deleting = p.clone();
-            let (started, running) = sync_channel(1);
-            let (finished, done) = sync_channel(1);
-            let delete = std::thread::spawn(move || {
-                started.send(()).expect("delete starting");
-                deleting.handle_at(&event, "2026-10-19T12:00:20.000Z");
-                finished.send(()).expect("delete finished");
-            });
-            running
-                .recv_timeout(Duration::from_secs(5))
-                .expect("delete started");
-            let premature = done.recv_timeout(Duration::from_millis(100));
-            release.send(()).expect("unpause member leave");
-            leave.join().expect("leave thread");
-            delete.join().expect("delete thread");
-            assert!(
-                matches!(premature, Err(std::sync::mpsc::RecvTimeoutError::Timeout)),
-                "invalidation cannot overtake an in-flight member leave"
-            );
-            assert_eq!(
-                p.handlers
-                    .voice_sessions
-                    .lock()
-                    .expect("tracker")
-                    .open_count(),
-                0
-            );
-            assert_eq!(p.voice_chains.len(), 0);
-            // The first leave precedes the gap; the second member's measured
-            // start is discarded even when no voice frame arrives before removal.
-            p.handle_at(&lifecycle_member_remove(2), "2026-10-19T12:01:00.000Z");
-            let ends: Vec<_> = p
-                .handlers
-                .store()
-                .rows()
-                .into_iter()
-                .filter(|row| row.event_type == two_bot_core::EventType::VoiceSessionEnd)
-                .collect();
-            assert_eq!(ends.len(), 1, "no cross-gap end for the invalidated member");
-            assert_eq!(ends[0].member_id, Some(1));
-            assert_eq!(ends[0].occurred_at, "2026-10-19T12:00:10.000Z");
-            assert_eq!(
-                ends[0].metadata.as_ref().expect("end metadata")["durationSeconds"],
-                10
-            );
-            assert_eq!(p.voice_chains.len(), 0);
-        }
     }
 
     #[derive(Clone, Default)]

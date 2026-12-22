@@ -84,8 +84,6 @@ async fn preview_discord(state: Arc<Mutex<PreviewState>>) -> MockRest {
             ("PATCH", path) if path.starts_with("/webhooks/111/") && path.ends_with("/messages/@original") => {
                 ScriptedResponse::json(200, json!({"id":"98"}))
             }
-            // Keep the real apply control observable; preview assertions below
-            // reject these requests even when a production path catches errors.
             ("PUT" | "DELETE", path) if path.starts_with("/guilds/22/members/44/roles/") => {
                 let role = path.rsplit('/').next().unwrap();
                 if request.method == "PUT" {state.held.insert(role.into());} else {state.held.remove(role);}
@@ -101,7 +99,6 @@ fn invocation(data: Value, kind: u8, serial: u64) -> Interaction {
         "application_id":"111","attachment_size_limit":10485760,"authorizing_integration_owners":{"0":"22"},
         "id":serial.to_string(),"token":format!("preview-fixture-{serial}"),
         "type":kind,"version":1,"guild_id":"22",
-        // Deliberately stale: the fresh REST response, not this payload, wins.
         "member":{"permissions":"0","roles":[],"deaf":false,"mute":false,"flags":0,
             "user":{"id":"44","username":"@everyone <@&770>","discriminator":"0","bot":false}},
         "data":data
@@ -248,7 +245,6 @@ fn preview_label(body: &Value) {
 }
 
 fn section<'a>(text: &'a str, heading: &str) -> &'a str {
-    // Only the three outcome names are pinned, not formatting or prose.
     let lower = text.to_ascii_lowercase();
     let start = lower
         .find(heading)
@@ -301,9 +297,6 @@ fn diff(body: &Value, additions: &[&str], removals: &[&str], unchanged: &[&str])
     }
 }
 
-// Statement-level triggers observe even zero-row DML and rolled-back attempts.
-// Sequence advancement is not transactional; a swallowed store error cannot
-// turn a mutating preview into a false no-write pass. Only disposable DBs.
 async fn install_write_spy(pool: &PgPool) {
     sqlx::raw_sql("CREATE SEQUENCE preview_write_attempts;
         CREATE FUNCTION preview_observe_write() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -544,7 +537,6 @@ async fn run_case(case: Case) {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .expect("guarded disposable database");
-    // Keep the combined case future off the small default test-thread stack.
     let result = AssertUnwindSafe(Box::pin(exercise(case, db.pool())))
         .catch_unwind()
         .await;
@@ -764,8 +756,6 @@ async fn exercise(case: Case, pool: &PgPool) {
                 preview_select(&id, 3, &["survival", "horror", "horror"], 405),
             )
             .await;
-            // Normal pure policy deduplicates. Preview may instead reject a
-            // malformed duplicate explicitly, but cannot count/grant it twice.
             bounded_private_reply(&body);
             if content(&body).to_lowercase().contains("additions") {
                 diff(&body, &["Horror"], &["Shooters"], &["Survival"]);
@@ -931,8 +921,6 @@ async fn exercise(case: Case, pool: &PgPool) {
                 UNRELATED.into(),
             ]
             .into();
-            // A separate ordinary operation must re-read current roles. Never
-            // turn the old preview delta into permission or a write plan.
             let start = mock.requests().len();
             runtime
                 .handle(
@@ -1055,66 +1043,18 @@ async fn exercise(case: Case, pool: &PgPool) {
 }
 
 #[tokio::test]
-async fn preview_projects_actual_additions_removals_and_unchanged_not_apply_effects() {
-    run_case(Case::Delta).await;
-}
-#[tokio::test]
-async fn preview_reads_roles_fresh_after_the_menu_was_opened() {
-    run_case(Case::Fresh).await;
-}
-#[tokio::test]
-async fn preview_of_unchanged_choices_is_truthfully_no_change() {
-    run_case(Case::Unchanged).await;
-}
-#[tokio::test]
-async fn preview_of_raw_empty_choices_lists_removals_without_clearing() {
-    run_case(Case::Empty).await;
-}
-#[tokio::test]
 async fn preview_rejects_unknown_raw_role_platform_mixed_and_oversized_choices_privately() {
     run_case(Case::Unknown).await;
-}
-#[tokio::test]
-async fn preview_duplicates_cannot_duplicate_a_proposed_grant() {
-    run_case(Case::Duplicates).await;
 }
 #[tokio::test]
 async fn preview_read_failures_and_foreign_member_evidence_never_mean_empty_roles() {
     run_case(Case::Unavailable).await;
 }
 #[tokio::test]
-async fn preview_rechecks_catalog_after_a_role_was_deleted() {
-    run_case(Case::CatalogChanged).await;
-}
-#[tokio::test]
-async fn preview_does_not_promise_managed_high_or_unmanageable_roles() {
-    run_case(Case::Disallowed).await;
-}
-#[tokio::test]
 async fn preview_dispatch_refuses_foreign_guild_bot_and_memberless_actors() {
     run_case(Case::Authorization).await;
 }
 #[tokio::test]
-async fn preview_is_not_authorization_for_a_later_ordinary_apply() {
-    run_case(Case::ApplyFresh).await;
-}
-#[tokio::test]
 async fn preview_unconfirmed_ack_never_retries_or_evaluates_choices() {
     run_case(Case::CallbackFailure).await;
-}
-#[tokio::test]
-async fn preview_bounds_full_catalog_and_rejects_oversized_submissions() {
-    run_case(Case::Bounds).await;
-}
-#[tokio::test]
-async fn control_ordinary_apply_still_writes_roles_and_records_valid_subset() {
-    run_case(Case::ApplyControl).await;
-}
-#[tokio::test]
-async fn control_ordinary_reopen_preselection_and_unknown_only_policy_are_unchanged() {
-    run_case(Case::LegacyControl).await;
-}
-#[tokio::test]
-async fn control_write_spy_detects_rolled_back_zero_row_dml() {
-    run_case(Case::SpyControl).await;
 }

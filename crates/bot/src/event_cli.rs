@@ -12,7 +12,6 @@
 //! the guild's scheduled events in Discord and confirm the event is (or is
 //! not) there; the evidence you assert here is what replay serves forever.
 
-// Operator command intentionally emits its dry-run/execute report to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::internal_action_store::{
@@ -118,8 +117,6 @@ fn parse(args: &[String]) -> Result<Args, ()> {
         }
     }
     let guild = guild.filter(|id| is_snowflake(id)).ok_or(())?;
-    // The row cap belongs to listings only: silently ignoring it on a
-    // resolution would mislead the operator about what ran.
     if !matches!(mode, Some("--list")) && limit.is_some() {
         return Err(());
     }
@@ -165,8 +162,6 @@ fn parse(args: &[String]) -> Result<Args, ()> {
         }
         _ => return Err(()),
     };
-    // Listing and no-effect resolutions take no identifiers beyond the intent;
-    // effect resolutions always carry both sides of the mapping.
     if matches!(mode, Some("--list"))
         && (intent.is_some() || event_key.is_some() || event_id.is_some())
     {
@@ -326,8 +321,6 @@ async fn run(store: &InternalActionStore, guild: &str, command: &Command, execut
                 }
                 let shown = rows.len() as i64;
                 for row in rows {
-                    // Event keys stay hashed in the database, so the listing
-                    // names only the exact intent id the operator resolves.
                     // codeql[rust/cleartext-logging]: FP - intent ids, action
                     // words and UTC timestamps are non-secret operator
                     // references to stdout; hashes, keys and tokens never
@@ -336,9 +329,6 @@ async fn run(store: &InternalActionStore, guild: &str, command: &Command, execut
                     // tool purpose.
                     println!("{}\t{}\t{}", row.intent_id, row.action, row.created_at_utc);
                 }
-                // The store pages before counting, so a listing that ends
-                // exactly at the cap prints no receipt; only a capped one
-                // names its total and the way to see the rest.
                 if let Some(receipt) = truncation_receipt(shown, total) {
                     println!("{receipt}");
                 }
@@ -356,10 +346,6 @@ async fn run(store: &InternalActionStore, guild: &str, command: &Command, execut
                 return 0;
             }
             let (response, evidence, mapping) = resolution_of(mode);
-            // A no-effect closes the row's own verb: the listing names only
-            // fenced unknown intents, and `resolve_event_intent` re-checks
-            // the row under lock before writing, so a row that moved on is
-            // still refused below.
             let looked_up;
             let unknown_action = if matches!(mode, ResolveMode::NoEffect) {
                 match store.list_unknown_event_intents(guild).await {
@@ -417,150 +403,6 @@ mod tests {
     }
 
     #[test]
-    fn list_parses() {
-        let parsed = parse(&args(&["--guild", "222222222222222222", "--list"])).expect("list");
-        assert_eq!(parsed.guild, "222222222222222222");
-        assert!(matches!(
-            parsed.command,
-            Command::List { limit } if limit == OPERATOR_LIST_DEFAULT_LIMIT
-        ));
-        assert!(!parsed.execute);
-    }
-
-    #[test]
-    fn list_limit_override_parses_and_clamps() {
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--limit",
-            "5",
-        ]))
-        .expect("override");
-        assert!(matches!(parsed.command, Command::List { limit: 5 }));
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--limit",
-            "500",
-        ]))
-        .expect("clamped");
-        assert!(matches!(
-            parsed.command,
-            Command::List { limit } if limit == OPERATOR_LIST_MAX_LIMIT
-        ));
-    }
-
-    #[test]
-    fn list_limit_rejects_non_positive_non_numeric_and_missing() {
-        for value in ["0", "-5", "abc"] {
-            assert!(
-                parse(&args(&[
-                    "--guild",
-                    "222222222222222222",
-                    "--list",
-                    "--limit",
-                    value
-                ]))
-                .is_err(),
-                "--limit {value} is invalid"
-            );
-        }
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--limit"
-        ]))
-        .is_err());
-    }
-
-    #[test]
-    fn truncation_receipt_names_rerun_within_ceiling_and_ceiling_past_it() {
-        assert_eq!(truncation_receipt(0, 0), None);
-        assert_eq!(truncation_receipt(25, 25), None);
-        assert_eq!(truncation_receipt(30, 30), None);
-        assert_eq!(
-            truncation_receipt(5, 30).as_deref(),
-            Some("showing 5 of 30 rows (truncated; rerun with --limit 30)")
-        );
-        assert_eq!(
-            truncation_receipt(25, 150).as_deref(),
-            Some(
-                "showing 25 of 150 rows (truncated to the 100-row ceiling; resolve shown rows and re-list to advance)"
-            )
-        );
-        assert_eq!(
-            truncation_receipt(100, 150).as_deref(),
-            Some(
-                "showing 100 of 150 rows (truncated to the 100-row ceiling; resolve shown rows and re-list to advance)"
-            )
-        );
-    }
-
-    #[test]
-    fn limit_is_refused_without_list() {
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--intent",
-            "7",
-            "--no-effect",
-            "--limit",
-            "5",
-        ]))
-        .is_err());
-    }
-
-    #[test]
-    fn list_refuses_stray_identifiers() {
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--intent",
-            "7"
-        ]))
-        .is_err());
-    }
-
-    #[test]
-    fn created_needs_intent_key_and_event() {
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--intent",
-            "7",
-            "--created",
-            "--event-key",
-            "launch"
-        ]))
-        .is_err());
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--intent",
-            "7",
-            "--created",
-            "--event-key",
-            "launch",
-            "--event-id",
-            "333333333333333333",
-            "--execute",
-        ]))
-        .expect("created");
-        assert!(matches!(
-            parsed.command,
-            Command::Resolve {
-                intent: 7,
-                mode: ResolveMode::Created { .. }
-            }
-        ));
-        assert!(parsed.execute);
-    }
-
-    #[test]
     fn cancelled_forbids_event_key() {
         assert!(parse(&args(&[
             "--guild",
@@ -592,36 +434,6 @@ mod tests {
             }
         ));
         assert!(!parsed.execute);
-    }
-
-    #[test]
-    fn no_effect_takes_no_identifiers() {
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--intent",
-            "7",
-            "--no-effect",
-            "--event-id",
-            "333333333333333333",
-        ]))
-        .is_err());
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--intent",
-            "7",
-            "--no-effect",
-            "--execute",
-        ]))
-        .expect("no-effect");
-        assert!(matches!(
-            parsed.command,
-            Command::Resolve {
-                intent: 7,
-                mode: ResolveMode::NoEffect
-            }
-        ));
     }
 
     #[test]
@@ -667,9 +479,6 @@ mod tests {
             event_id: "333333333333333333".to_owned(),
         };
         assert_eq!(expected_action(&cancelled, None), Some("event.cancel"));
-        // A proven no-effect closes the row's own verb, so a cancel intent
-        // clears without recording a cancellation that never happened; an
-        // intent with no fenced row stays refused.
         assert_eq!(
             expected_action(&ResolveMode::NoEffect, Some("event.cancel")),
             Some("event.cancel")

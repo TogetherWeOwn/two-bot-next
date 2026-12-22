@@ -59,9 +59,6 @@ pub(crate) async fn reply(executor: &ActionExecutor, interaction: &Interaction) 
         let (facts, actor, bot) = read_authorities(executor, &guild, &actor, deadline).await?;
         let doc = match executor.get_channel_json_until(channel.id, deadline).await {
             Ok(Some(doc)) => doc,
-            // Discord evaluated both principals in this channel when it
-            // dispatched the command. Corroborate the bot's View denial with
-            // Missing Access and use the fresh guild membership check above.
             Err(ChannelReadError::MissingAccess)
                 if member.permissions.is_some_and(actor_can_use_channel)
                     && interaction.app_permissions.is_some_and(|bits| {

@@ -13,8 +13,6 @@ test("a retained Rust halt gauge beside unreadable-sweep failures neither fires 
   let state = EMPTY_STATE;
   for (let i = 0; i < 2; i++) state = evaluateMetrics(samples(1, 0), state, i * 60).state;
   for (let i = 2; i < 6; i++) {
-    // audit_runtime::sweep returns Database before updating the halt gauge;
-    // the supervisor increments the consecutive-failure series instead.
     state = evaluateMetrics(samples(1, 1), state, i * 60).state;
     assert.deepEqual(state.firing, []);
     assert.equal(state.auditHaltStreak, 0);

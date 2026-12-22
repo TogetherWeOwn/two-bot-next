@@ -116,8 +116,6 @@ async fn probe(pool: &PgPool) -> Result<(), sqlx::Error> {
         .execute(&mut *tx)
         .await?;
 
-    // Positive control: the runtime can create and read the exact row the
-    // member and guild paths must erase. No probe runs as the DB owner.
     sqlx::query(
         "INSERT INTO public.voice_create_reservations (guild_id, user_id, created_at)
          VALUES ('1', '2', now())",
@@ -290,7 +288,6 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
     let err = result.unwrap_err();
     assert_eq!((err.step().as_str(), err.cause()), ("expiry", "database"));
     assert_preserved(&runtime).await;
-    // Cutover commits before Store, web contract and grants.
     through(&CUTOVER, 480).run(&migrator).await.unwrap();
     assert_ledgers(&migrator, 480, 465).await;
     assert_counts(&migrator, &[(SESSIONS, 0), (WINDOWS, 0)]).await;
@@ -298,7 +295,6 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         let error = sqlx::query(query).execute(&runtime).await.unwrap_err();
         assert_sqlstate(&error, "42501");
     }
-    // The sorted lock encounters the ungranted attendance table first.
     assert_runtime_refusal(&runtime, &request, "42501").await;
     let result = run_retention(&runtime, RetentionMode::Execute).await;
     let err = result.unwrap_err();
@@ -400,8 +396,6 @@ async fn exercise_transition(pool: &PgPool, name: &str) {
         .await
         .unwrap_err();
     assert_sqlstate(&error, "42501");
-    // Model a grant missing on an upgraded installation. The scheduler
-    // must keep both queues until the scoped ACL has been repaired.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "REVOKE INSERT ON public.voice_create_reservation_deletions FROM {name}_b"
     )))
@@ -532,7 +526,6 @@ async fn assert_unsettled_reservations_defer(runtime: &PgPool) {
         orphan,
         [("member-orphan".to_owned(), CHANNEL.parse::<u64>().unwrap())]
     );
-    // Model confirmed channel absence and a definitively refused create.
     for id in ["member-orphan", "guild-unbound"] {
         assert!(rooms.settle_create(id).await.unwrap());
     }
@@ -636,8 +629,6 @@ async fn assert_unverifiable_history(admin: &PgPool, operator: &PgPool, name: &s
     );
     assert_preserved(operator).await;
 
-    // The next run has scanned coverage and is waiting for SHARE while the
-    // writer is still invisible. Commit before SHARE is granted.
     let drain = operator.clone();
     let pending = tokio::spawn(async move { run_retention(&drain, RetentionMode::Execute).await });
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
@@ -721,11 +712,9 @@ async fn exercise_schema_undo(migrator: &PgPool) {
         "INSERT INTO event_attendance_windows
            (guild_id, event_key, event_id, instance_starts_at, starts_at, ends_at)
          VALUES ('1', 'fixture', '2', now(), now(), now() + interval '1 hour')",
-        // An explicit ID keeps the sequence uncalled in the disposable probe.
         "INSERT INTO event_voice_sessions (id, guild_id, member_id, channel_id, joined_at)
          VALUES (1, '1', '2', '3', now())",
         "INSERT INTO live_sequence_watermarks (guild_id, seq) VALUES ('1', 1)",
-        // RESTART is transactional, so each probe leaves the sequence untouched.
         "ALTER SEQUENCE public.event_voice_sessions_id_seq RESTART WITH 1;
          SELECT nextval('public.event_voice_sessions_id_seq')",
         "ALTER SEQUENCE public.event_voice_sessions_id_seq RESTART WITH 2",
@@ -739,8 +728,6 @@ async fn exercise_schema_undo(migrator: &PgPool) {
         "from_channel_id = '100000000000000001'",
         "request_id = repeat('A', 26)",
     ] {
-        // Isolate each condition, including shapes normally excluded by the
-        // forward receipt CHECK. The test transaction never reaches commit.
         let seed = format!(
             "ALTER TABLE internal_action_log DROP CONSTRAINT internal_action_log_receipt_check;
              UPDATE internal_action_log SET {assignment}"
@@ -809,7 +796,6 @@ impl CandidateReadout {
             image_digest: pin.image_digest,
             cutover: &self.cutover,
             store: &self.store,
-            // The fixture substitutes only role identifiers in the canonical SQL.
             roles: Some((roles, self.roles_match)),
             history_rows_present: Some(self.history_rows_present),
         }
@@ -951,8 +937,6 @@ async fn verify_rollback_candidate(
     evidence.history_rows_present = None;
     assert_eq!(verify(&pin, &artifact, &evidence), Err(Refusal::History));
 
-    // These observations exercise the no-link, apparent exact match,
-    // conflicting and ambiguous cases. None supplies a guild for 0409.
     sqlx::query(WRITE_HISTORY).execute(migrator).await.unwrap();
     for observations in [
         &[][..],
@@ -1090,7 +1074,6 @@ async fn assert_hidden_schema_and_replay_refusals(
         );
     }
     assert_preserved(runtime).await;
-    // Isolate the role and replay controls after proving full-schema refusal.
     sqlx::raw_sql(
         "DROP TABLE privacy_hidden_fixture;
          INSERT INTO moderation_idempotency

@@ -165,12 +165,8 @@ Nine endpoint families share one vocabulary
   page (`backfill-metadata --protected-history`) is the exception: it commits
   its own per-channel cursor in family `history-metadata:<guild>:<channel>`
   (see [Production](#production) below).
-- The member-catchup module defines a separate
-  `member_catchup_cursors` resume table (`member_catchup.rs:156-199`); its
-  database operations are exercised by tests, but no shipped binary or
-  runtime job currently invokes that worker path. The `members` row in
-  `backfill_cursors` is only a progress mirror in the module contract, not
-  the member worker's resume state.
+- The `member_catchup_cursors` table has no code reader or writer; the
+  `members` row in `backfill_cursors` is not a resume point.
 - The `backfill_cursors` SQL is byte-for-byte the acceptance target's
   literals (`PUT_SQL:43-46`, `GET_SQL:49`). Database fence:
   `cursor TEXT NOT NULL CHECK (length(cursor) > 0 AND cursor <> '0')` in
@@ -267,7 +263,7 @@ Safety rails, verified in code:
   rejects `TWO_DB_POOL_MAX` outside `1..=32` (absent defaults to 5) before
   admission, file or database I/O, including rollback import plan output.
   These fixed refusals exit 2, name `code=` and `next_action=`, and never echo
-  rejected values. See [input preflight](cutover.md#cutover-cli-input-preflight).
+  rejected values.
 
 Staging-name-only recipe (no secrets, no live run performed for this
 doc; Operator cards own execution and bindings):
@@ -371,6 +367,11 @@ Dispatch `dry-run` first through the live bot's Discord REST admission lane.
 Pin the capture-start snowflake as the exclusive `before` in the Environment
 and dispatch to keep history behind live capture.
 Use `start` for the first apply and the exact stored checkpoint for later pages.
+Every dry-run line ends `Stored cursor: start (unset).`, `Stored cursor: <id> (in progress).`
+or `Stored cursor: <id> (done).` (the channel start or the 365-day window was reached;
+apply nothing more). Pass `<id>` as the next `cursor`. An apply report names the cursor
+it committed (`New cursor: <id> (in progress).`) before its restore receipt, and the
+pending step receipt repeats it. The cursor is only a message ID and a fixed state word.
 Each dispatch caps at 100 source rows and 120 seconds. The page and cursor
 commit together. After a failure, compare the cursor's `updated_at` with the
 pending step receipt before retrying. Keep the receipt and backup reference.
@@ -382,7 +383,7 @@ backup and count raw rows and daily buckets using the
 
 Before apply, restore a fresh backup to an isolated PlanetScale branch with
 fresh credentials. Pin the backup reference, UTC time, branch ID and copy
-credential. Follow the [restore evidence procedure](production-deploy.md#restore-evidence-for-release-approval)
+credential. Follow the [restore evidence procedure](production-deploy.md)
 for isolated Bot and Web readbacks and same-day cleanup. The runner rehearses
 the page and inverse, compares the cursor and daily preimage, raw keys and daily
 projection, and refuses a live commit on mismatch. The report includes counts

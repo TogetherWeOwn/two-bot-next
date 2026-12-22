@@ -40,18 +40,12 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
     {
         return Err("refusing non-test database or credential");
     }
-    // Never fall back to an inherited PGPASSWORD or .pgpass credential.
-    // The bootstrap database name is rewritten to agent_test so sweep data
-    // never lands in the bootstrap database.
     Ok(options.password("").database("agent_test"))
 }
 
 #[test]
 fn live_test_options_require_the_approved_container() {
     assert!(test_options("postgres://agent_test:@agent-testdb:5432/agent_test").is_ok());
-    // The check.yml coverage sweep exports the workspace bootstrap database.
-    // Accept it so the sweep runs these tests instead of panicking in the
-    // guard. Data still lands in agent_test under an isolated schema.
     assert!(test_options("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci").is_ok());
     assert_eq!(
         test_options("postgres://agent_test:@agent-testdb:5432/two_bot_test_ci")
@@ -111,13 +105,10 @@ async fn setup() -> (Pool<Postgres>, String) {
         .unwrap();
     pool.close().await;
     let pool = connect(&schema).await;
-    // The ledger migrations are `IF NOT EXISTS` throughout: run each twice
-    // to prove re-runnability inside one schema.
     for migration in [
         "../../cutover/migrations/0440_stream_live_claims.sql",
         "../../cutover/migrations/0443_stream_live_send_started.sql",
     ] {
-        // `include_str!` needs a literal path, so match the two known files.
         if migration.ends_with("0440_stream_live_claims.sql") {
             sqlx::raw_sql(include_str!(
                 "../../cutover/migrations/0440_stream_live_claims.sql"
@@ -191,13 +182,10 @@ async fn claim_is_owned_once_then_in_flight() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9e17bfa9a053696fu64);
     claimed(claim_live(&pool, &claim(&key)).await.expect("claim"));
-    // The composed receiver entry point: a second delivery of the same
-    // fresh never-started claim is InFlight (5xx), not Duplicate (200).
     assert_eq!(
         claim_live(&pool, &claim(&key)).await.expect("retry"),
         ClaimOutcome::InFlight
     );
-    // A new instant is a new go-live.
     let mut later = claim(&key);
     later.dedup_key = format!("{:064x}", 0xdeadbeefu64);
     later.started_at = "2026-10-19T20:00:00Z".to_owned();
@@ -211,7 +199,6 @@ async fn failed_send_releases_the_claim_for_the_retry() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9e17bfa9a053696fu64);
     let token = claimed(claim_live(&pool, &claim(&key)).await.expect("claim"));
-    // Only the token-holding owner can release its never-started row.
     assert!(
         !release_live(&pool, &key, "stale-owner-token")
             .await
@@ -266,10 +253,6 @@ async fn fresh_claim_cannot_be_reclaimed() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x51e551u64);
     let token = claimed(claim_live(&pool, &claim(&key)).await.expect("claim"));
-    // Fresh (unexpired) unposted claim: the retry is InFlight, so the
-    // receiver answers 5xx, asking Twitch to retry instead of treating
-    // the go-live as delivered. Both the direct reclaim and the composed
-    // `claim_live` entry point must give that same answer.
     assert_eq!(
         reclaim_stale_live(&pool, &claim(&key), STALE_CLAIM_LEASE_SECS)
             .await
@@ -280,9 +263,6 @@ async fn fresh_claim_cannot_be_reclaimed() {
         claim_live(&pool, &claim(&key)).await.expect("retry"),
         ClaimOutcome::InFlight
     );
-    // Once the owner starts sending, the same row is permanently fenced:
-    // retries are Duplicate (200), never InFlight, through both calls.
-    // A foreign token cannot start the row first.
     assert!(
         !mark_live_send_started(&pool, &key, "stale-owner-token")
             .await
@@ -314,12 +294,8 @@ async fn stale_unposted_claim_is_taken_over_atomically() {
     let key = format!("{:064x}", 0x57a1eu64);
     let old_token = claimed(claim_live(&pool, &claim(&key)).await.expect("claim"));
     age_claim(&pool, &key, STALE_CLAIM_LEASE_SECS + 60).await;
-    // Crash-before-send: never started, lease expired, so the retry owns
-    // it — through the composed `claim_live` entry point alone.
     let new_token = claimed(claim_live(&pool, &claim(&key)).await.expect("takeover"));
     assert_ne!(new_token, old_token, "takeover must rotate the claim token");
-    // The fenced-out original owner can no longer start, release or stamp
-    // the row the new owner holds.
     assert!(
         !mark_live_send_started(&pool, &key, &old_token)
             .await
@@ -338,8 +314,6 @@ async fn stale_unposted_claim_is_taken_over_atomically() {
             .expect("stamp old owner"),
         "a stale owner must not stamp a taken-over claim"
     );
-    // Takeover refreshes the lease: an immediate second retry loses and is
-    // InFlight (fresh, never started), so it is answered 5xx, not 200.
     assert_eq!(
         reclaim_stale_live(&pool, &claim(&key), STALE_CLAIM_LEASE_SECS)
             .await
@@ -350,7 +324,6 @@ async fn stale_unposted_claim_is_taken_over_atomically() {
         claim_live(&pool, &claim(&key)).await.expect("retry"),
         ClaimOutcome::InFlight
     );
-    // The new owner completes the normal path: start, then stamp.
     assert!(mark_live_send_started(&pool, &key, &new_token)
         .await
         .expect("start"));
@@ -377,19 +350,12 @@ async fn started_claim_is_never_reclaimed_even_when_stale() {
             .expect("restart"),
         "send start must be idempotent"
     );
-    // A started row can never be released via `release_live`, even by
-    // its owner: after a stamp failure the send may already have reached
-    // Discord, so the row stays fenced instead of freeing a retry to
-    // double-post. (`release_started_live` exists only for a provably
-    // unsent `SendFailed`; this stamp-failed path must never call it.)
     assert!(
         !release_live(&pool, &key, &token)
             .await
             .expect("release started"),
         "a started row must survive release_live"
     );
-    // Send-succeeded/stamp-failed: Discord may already have the post, so
-    // ageing the row must NOT make it reclaimable.
     age_claim(&pool, &key, STALE_CLAIM_LEASE_SECS + 3600).await;
     assert_eq!(
         reclaim_stale_live(&pool, &claim(&key), STALE_CLAIM_LEASE_SECS)
@@ -401,7 +367,6 @@ async fn started_claim_is_never_reclaimed_even_when_stale() {
         claim_live(&pool, &claim(&key)).await.expect("retry"),
         ClaimOutcome::Duplicate
     );
-    // The ambiguous row stays stampable by its owner; it never auto-frees.
     assert!(
         mark_live_delivered(&pool, &key, &token, "100000000000000006")
             .await
@@ -447,7 +412,6 @@ async fn delivered_rows_are_never_reclaimed() {
             .expect("restamp"),
         "a delivered row must not restamp"
     );
-    // Ageing a delivered fence must never make it reclaimable.
     age_claim(&pool, &key, STALE_CLAIM_LEASE_SECS + 3600).await;
     assert_eq!(
         reclaim_stale_live(&pool, &claim(&key), STALE_CLAIM_LEASE_SECS)
@@ -470,9 +434,6 @@ async fn started_send_that_provably_failed_releases_for_the_retry() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x5e1dfa11u64);
     let token = claimed(claim_live(&pool, &claim(&key)).await.expect("claim"));
-    // The receiver starts the send, then Discord provably rejects it
-    // (SendFailed): the started row must be releasable by its owner so
-    // the Twitch retry can claim and post.
     assert!(mark_live_send_started(&pool, &key, &token)
         .await
         .expect("start"));
@@ -492,7 +453,6 @@ async fn started_send_that_provably_failed_releases_for_the_retry() {
             .expect("release started"),
         "a provably-unsent started row must release for its owner"
     );
-    // The retry now owns the go-live fresh, with a rotated token.
     let retry_token = claimed(claim_live(&pool, &claim(&key)).await.expect("retry"));
     assert_ne!(retry_token, token, "a fresh claim must mint a new token");
     cleanup(pool, &schema).await;
@@ -503,8 +463,6 @@ async fn started_send_that_provably_failed_releases_for_the_retry() {
 async fn reclaiming_a_missing_key_claims_it_fresh() {
     let (pool, schema) = setup().await;
     let key = format!("{:064x}", 0x9155119u64);
-    // No row exists: reclaim must claim it fresh (the vanished-row arm),
-    // not answer Duplicate for a go-live nobody posted.
     claimed(
         reclaim_stale_live(&pool, &claim(&key), STALE_CLAIM_LEASE_SECS)
             .await
@@ -527,7 +485,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
     let old_started = format!("{:064x}", 0x0333u64);
     let old_claimed = format!("{:064x}", 0x0444u64);
 
-    // Delivered long ago: the only row the purge may take.
     let token = claimed(
         claim_live(&pool, &claim(&old_delivered))
             .await
@@ -539,7 +496,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
             .expect("stamp old delivered")
     );
     age_delivered(&pool, &old_delivered, (HORIZON_DAYS + 1).into()).await;
-    // Delivered just now: the fence must hold, so a retry dedups.
     let fresh_token = claimed(
         claim_live(&pool, &claim(&fresh_delivered))
             .await
@@ -550,8 +506,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
             .await
             .expect("stamp fresh delivered")
     );
-    // Started but never stamped (a send may already have reached Discord):
-    // ambiguous rows are never eligible, however stale.
     let started_token = claimed(
         claim_live(&pool, &claim(&old_started))
             .await
@@ -566,8 +520,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
         (i64::from(HORIZON_DAYS) + 1) * 24 * 3600,
     )
     .await;
-    // Never started and long past the stale lease: reclaimable, but never
-    // expirable by the purge.
     claimed(
         claim_live(&pool, &claim(&old_claimed))
             .await
@@ -580,7 +532,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
     )
     .await;
 
-    // The dry-run projection sees exactly the one eligible row.
     assert_eq!(
         count_expired_delivered_live(&pool, HORIZON_DAYS)
             .await
@@ -595,7 +546,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
         1,
         "exactly the eligible set is deleted"
     );
-    // Privacy: the purge deletes the full row, leaving no tombstone behind.
     assert_eq!(row_count(&pool, &old_delivered).await, 0);
     for key in [&fresh_delivered, &old_started, &old_claimed] {
         assert_eq!(
@@ -611,8 +561,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
         0,
         "a second run must find nothing eligible"
     );
-    // Dedup still holds inside the horizon: retries of the surviving
-    // delivered and ambiguous rows cannot double-post.
     assert_eq!(
         claim_live(&pool, &claim(&fresh_delivered))
             .await
@@ -625,8 +573,6 @@ async fn delivered_rows_expire_only_past_the_horizon_with_the_fence_intact() {
             .expect("retry old started"),
         ClaimOutcome::Duplicate
     );
-    // The never-started row keeps its lease semantics: the purge left it
-    // alone, so the stale retry takes it over instead of finding it gone.
     match claim_live(&pool, &claim(&old_claimed))
         .await
         .expect("retry old claimed")

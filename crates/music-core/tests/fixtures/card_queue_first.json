@@ -6,7 +6,6 @@
   "components": [
     {
       "type": 17,
-      "accent_color": 3903319,
       "components": [
         {
           "type": 1,
@@ -17,19 +16,28 @@
               "placeholder": "Manage queue",
               "options": [
                 {
-                  "label": "Reverse queue",
+                  "label": "Reverse Queue",
                   "value": "reverse_queue",
-                  "description": "Play the queue in the opposite order"
+                  "emoji": {
+                    "id": "9031",
+                    "name": "ReverseOrder"
+                  }
                 },
                 {
-                  "label": "Clear queue",
+                  "label": "Clear Queue",
                   "value": "clear_queue",
-                  "description": "Remove every waiting song"
+                  "emoji": {
+                    "id": "9032",
+                    "name": "DeleteQueue"
+                  }
                 },
                 {
-                  "label": "Clear history",
+                  "label": "Clear History",
                   "value": "clear_history",
-                  "description": "Forget this server's played songs"
+                  "emoji": {
+                    "id": "9033",
+                    "name": "HistoryDelete"
+                  }
                 }
               ]
             }
@@ -41,43 +49,87 @@
             {
               "type": 2,
               "style": 2,
-              "label": "History",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:history",
-              "disabled": false
+              "emoji": {
+                "id": "9030",
+                "name": "History"
+              },
+              "label": "History"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Previous",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue_prev",
-              "disabled": true
-            },
-            {
-              "type": 2,
-              "style": 2,
-              "label": "Next",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue_next",
+              "emoji": {
+                "id": "9026",
+                "name": "PageUp"
+              },
               "disabled": false
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Last page",
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue_next",
+              "emoji": {
+                "id": "9027",
+                "name": "PageDown"
+              },
+              "disabled": false
+            },
+            {
+              "type": 2,
+              "style": 2,
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue_last",
+              "emoji": {
+                "id": "9029",
+                "name": "PageBottom"
+              },
               "disabled": false
             }
           ]
+        },
+        {
+          "type": 10,
+          "content": "QUEUE・8 songs"
+        },
+        {
+          "type": 14
+        },
+        {
+          "type": 9,
+          "components": [
+            {
+              "type": 10,
+              "content": "### <:NowPlaying:9034>  Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>\n1\\. The Example & Friend\n-# 4:05\n-# `03`・Autoplay"
+            }
+          ],
+          "accessory": {
+            "type": 11,
+            "media": {
+              "url": "https://img.nntune.example/v1/art/9f3c?w=600&sig=a%2Bb"
+            }
+          }
         },
         {
           "type": 14
         },
         {
           "type": 10,
-          "content": "**QUEUE** · 12 songs · page 1/3"
+          "content": "**A Rather Long Song Title Th...** - Short\n-# `04`・<@123456789012345678>"
+        },
+        {
+          "type": 14
         },
         {
           "type": 10,
-          "content": "`03` ▶ **Night \\<\\@123\\> Drive \\@everyone \\<t\\:1\\:R\\>** — 1\\. The Example & Friend\n`04` Second Song\n`05` Third \\*Song\\*\n`06` Fourth Song\n`07` Fifth Song"
+          "content": "**A Rather Long Song Title Th...** - Short\n-# `05`"
+        },
+        {
+          "type": 14
+        },
+        {
+          "type": 10,
+          "content": "**A Rather Long Song Title Th...** - Short\n-# `06`・<@123456789012345678>"
         },
         {
           "type": 14
@@ -88,52 +140,48 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Back",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
-              "disabled": false,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
               "emoji": {
-                "id": "9005",
-                "name": "nt_previous",
-                "animated": false
-              }
-            },
-            {
-              "type": 2,
-              "style": 1,
-              "label": "Pause",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:pause",
-              "disabled": false,
-              "emoji": {
-                "id": "9003",
-                "name": "nt_pause",
-                "animated": false
+                "id": "9001",
+                "name": "Shuffle"
               }
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Skip",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:skip",
-              "disabled": false,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:previous",
               "emoji": {
-                "id": "9006",
-                "name": "nt_skip",
-                "animated": false
+                "id": "9002",
+                "name": "Previous"
+              },
+              "disabled": false
+            },
+            {
+              "type": 2,
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:pause",
+              "emoji": {
+                "id": "9003",
+                "name": "Pause"
               }
             },
             {
               "type": 2,
-              "style": 4,
-              "label": "Stop",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:stop",
-              "disabled": false
+              "style": 2,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:skip",
+              "emoji": {
+                "id": "9005",
+                "name": "SkipNext"
+              }
             },
             {
               "type": 2,
               "style": 3,
-              "label": "Queue",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:queue",
-              "disabled": false
+              "emoji": {
+                "id": "9006",
+                "name": "Queue"
+              }
             }
           ]
         },
@@ -146,34 +194,92 @@
               "placeholder": "Player options",
               "options": [
                 {
-                  "label": "Add to favorites",
-                  "value": "favorite",
-                  "description": "Save this song to your favorites"
+                  "label": "Add song to playlist",
+                  "value": "add_song",
+                  "emoji": {
+                    "id": "9007",
+                    "name": "AddSong"
+                  }
                 },
                 {
-                  "label": "Loop: off",
-                  "value": "loop_off",
-                  "description": "Current setting"
+                  "label": "Lyrics",
+                  "value": "lyrics",
+                  "emoji": {
+                    "id": "9008",
+                    "name": "Lyrics"
+                  }
                 },
                 {
-                  "label": "Loop: track",
-                  "value": "loop_track",
-                  "description": "Repeat this song"
+                  "label": "Synced lyrics",
+                  "value": "synced_lyrics",
+                  "emoji": {
+                    "id": "9008",
+                    "name": "Lyrics"
+                  }
                 },
                 {
-                  "label": "Loop: queue",
+                  "label": "Autoplay",
+                  "value": "autoplay",
+                  "emoji": {
+                    "id": "9009",
+                    "name": "Autoplay"
+                  }
+                },
+                {
+                  "label": "Loop queue",
                   "value": "loop_queue",
-                  "description": "Repeat the whole queue"
+                  "emoji": {
+                    "id": "9010",
+                    "name": "LoopQueue"
+                  }
                 },
                 {
-                  "label": "Back 10 seconds",
-                  "value": "seek_back",
-                  "description": "Rewind a little"
+                  "label": "Smart Shuffle",
+                  "value": "smart_shuffle",
+                  "emoji": {
+                    "id": "9012",
+                    "name": "SmartShuffle"
+                  }
                 },
                 {
-                  "label": "Forward 30 seconds",
-                  "value": "seek_forward",
-                  "description": "Skip ahead"
+                  "label": "Start radio: 1. The Example & Friend",
+                  "value": "radio",
+                  "emoji": {
+                    "id": "9013",
+                    "name": "Artist"
+                  }
+                },
+                {
+                  "label": "Loop song",
+                  "value": "loop_track",
+                  "emoji": {
+                    "id": "9014",
+                    "name": "LoopSong"
+                  }
+                },
+                {
+                  "label": "Seek Controls",
+                  "value": "seek",
+                  "emoji": {
+                    "id": "9016",
+                    "name": "SeekForward30"
+                  }
+                },
+                {
+                  "label": "Reconnect",
+                  "value": "reconnect",
+                  "emoji": {
+                    "id": "9017",
+                    "name": "ResetBot"
+                  }
+                },
+                {
+                  "label": "Stop",
+                  "value": "stop",
+                  "emoji": {
+                    "id": "9018",
+                    "name": "Stop"
+                  }
                 }
               ]
             }
@@ -185,35 +291,37 @@
             {
               "type": 2,
               "style": 2,
-              "label": "Shuffle",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:shuffle",
-              "disabled": false,
+              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:playlists",
               "emoji": {
-                "id": "9010",
-                "name": "nt_shuffle_off",
-                "animated": false
-              }
+                "id": "9019",
+                "name": "MyLibrary"
+              },
+              "label": "Playlists"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Favorite",
-              "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:favorite",
-              "disabled": false
-            },
-            {
-              "type": 2,
-              "style": 2,
-              "label": "Browse",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:browse",
-              "disabled": false
+              "emoji": {
+                "id": "9020",
+                "name": "Browse"
+              },
+              "label": "Browse"
+            },
+            {
+              "type": 2,
+              "style": 5,
+              "label": "Player",
+              "url": "https://two.gg/"
             },
             {
               "type": 2,
               "style": 2,
-              "label": "Settings",
               "custom_id": "twm:k3v9q2m7x4c8b1n5z6w0:41:settings",
-              "disabled": false
+              "emoji": {
+                "id": "9021",
+                "name": "Settings"
+              }
             }
           ]
         }

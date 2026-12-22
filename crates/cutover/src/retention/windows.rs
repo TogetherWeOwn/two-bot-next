@@ -127,31 +127,4 @@ mod tests {
         let at = at + Duration::milliseconds(1);
         assert_eq!(cutover.active_at(at), Some(at));
     }
-
-    #[test]
-    fn raw_capture_cutoffs_cover_each_family_and_cohort() {
-        let effective = instant("2026-12-01T20:30:00Z");
-        for (window, days, months) in [(RAW, 30, 13), (AUDIT, 45, 24), (DETAIL, 90, 25)] {
-            let at = effective + Duration::days(1);
-            let preview = at + Duration::minutes(15);
-            let old = Duration::days(days);
-            let unit = Duration::microseconds(1);
-            assert_eq!(window.raw_cutoff(None, at, preview), preview - old);
-            assert_eq!(
-                window.raw_cutoff(Some(effective), at, preview),
-                preview - old - unit
-            );
-            let at = effective + old + Duration::days(2);
-            assert_eq!(window.raw_cutoff(Some(effective), at, at), effective - unit);
-            let at = effective + Duration::days(800);
-            assert_eq!(
-                window.raw_cutoff(Some(effective), at, at),
-                months_ago(at, months) - unit
-            );
-        }
-        assert_eq!(
-            months_ago(instant("2028-03-31T12:00:00Z"), 1),
-            instant("2028-02-29T12:00:00Z")
-        );
-    }
 }

@@ -10,7 +10,6 @@ use two_bot_cutover::staging_migrate::MIGRATOR;
 
 const WARNING_INDEX_SQL: &str =
     include_str!("../../migration-candidates/moderation_warning_history_order.sql");
-// Outside the bot allocation. Only the disposable migrator can discover it.
 const FIXTURE_VERSION: i64 = 10_000;
 
 const INSERT_WARNING: &str = "INSERT INTO public.moderation_warnings
@@ -19,7 +18,6 @@ const INSERT_WARNING: &str = "INSERT INTO public.moderation_warnings
             'fixture-request', '2026-10-01T12:34:56-05:00')";
 
 async fn warnings(conn: &mut PgConnection) -> Result<Vec<Value>, sqlx::Error> {
-    // Compare the instant even across the retained TEXT-to-timestamptz upgrade.
     sqlx::query_scalar(
         "SELECT to_jsonb(w) || jsonb_build_object('created_at',
                     extract(epoch FROM created_at::timestamptz))
@@ -52,8 +50,6 @@ async fn attempt(migrator: &Migrator, pool: &PgPool) -> Result<(), MigrateError>
     let mut conn = pool.acquire().await?;
     conn.execute("SET statement_timeout = '15s'").await?;
     conn.execute("SET lock_timeout = '2s'").await?;
-    // SQLx's direct entry point avoids the generic Acquire lifetime in the
-    // spawned rehearsal and keeps the session settings in force.
     let result = migrator.run_direct(None, &mut *conn, false).await;
     // On an error SQLx can leave its session advisory lock held. Close the
     // session as a failed migration process would before inspecting or retrying.
@@ -132,7 +128,6 @@ async fn rehearse(pool: PgPool, mut blocker: PgConnection, retained: bool) -> Te
     assert_eq!(warnings(&mut conn).await?, original_warning);
     drop(conn);
 
-    // A blind retry refuses the existing name instead of recording success.
     expect_candidate_failure(attempt(&migrator, &pool).await, "42P07");
     let mut conn = pool.acquire().await?;
     assert_eq!(index_state(&mut conn).await?, Some((false, false)));

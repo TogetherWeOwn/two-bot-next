@@ -1,5 +1,3 @@
-"""Synthetic GitHub Environment approvals for the staging migration gate."""
-
 from copy import deepcopy
 from datetime import datetime, timezone
 import json

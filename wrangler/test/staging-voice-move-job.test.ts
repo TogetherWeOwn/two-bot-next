@@ -21,8 +21,6 @@ function beginFixture(ready: ReturnType<typeof mockVoiceMoveWindow>["args"]["rea
   const path = join(dir, "start.jsonl");
   const output = join(dir, "output");
   const run = { GITHUB_RUN_ID: use.runId, GITHUB_RUN_ATTEMPT: String(use.runAttempt) };
-  // Replace fetch before loading the real CLI. Only synthetic responses exist
-  // in this child. Begin writes the actual receipt and GitHub output files.
   const transport = `
     import assert from "node:assert/strict";
     const use = ${JSON.stringify(use)};
@@ -116,8 +114,6 @@ function jobInputs(
     assert.equal(off.running, false);
   }
   async function finish(control = args.control) {
-    // The workflow contract pins this as an always() step with the original
-    // expiry from begin, independent of the proof's exit status.
     const off = await pipelineUse({
       action: "finish", voiceMove: true, runId: env.GITHUB_RUN_ID,
       runAttempt: Number(env.GITHUB_RUN_ATTEMPT), expiresAt: Number(env.STAGING_USE_EXPIRES_AT),
@@ -159,7 +155,6 @@ test("selected job refuses incomplete or mismatched inputs before any self-move"
   ]) {
     assert.equal(await runStagingVoiceMoveJob(env, { ...inputs, ...change }), "failed");
   }
-  // A ready line followed by a failure or malformed row must not authorize the proof.
   const beginReceipt = readFileSync(env.STAGING_USE_RECEIPT, "utf8");
   for (const invalidRow of ['{"action":"failed"}', "{"]) {
     writeFileSync(env.STAGING_USE_RECEIPT, beginReceipt + invalidRow + "\n");
@@ -216,7 +211,6 @@ test("protected entry refuses unconfirmed inputs and leaves the original lease t
     { STAGING_USE_DEPLOYMENT: "other-deployment" },
     { STAGING_USE_EXPIRES_AT: String(Number(env.STAGING_USE_EXPIRES_AT) + 1) },
   ]) {
-    // Even a provider carrying the correct lease cannot replace mismatched job outputs.
     assert.equal(await runStagingVoiceMoveEntry({ ...env, ...mismatch }, () => ({
       ...inputs, ready, window: ready.use,
     })), "failed");
@@ -274,7 +268,6 @@ test("protected entry finishes a cancelled pending move and refuses the same att
   const moveCall = t.mock.method(webSession, "move", async function (this: typeof webSession, args: Parameters<typeof move>[0]) {
     assert.equal(this, webSession);
     const response = await move.call(this, args);
-    // Model Web cancelling its own pending reply after the synthetic move took effect.
     const cancelled = new Promise<never>((_, reject) => {
       web.signal.addEventListener("abort", () => reject(web.signal.reason), { once: true });
     });
@@ -320,7 +313,6 @@ test("protected entry finishes a cancelled pending move and refuses the same att
     assertOff(controlReadbacks.at(-1)!);
 
     lateReply.resolve(response);
-    // Isolate the released-window guard from the first move's occupancy change.
     restoreSource();
     assert.equal(await runStagingVoiceMoveEntry(env, provider), "failed");
     assert.deepEqual(reads, ["session", "channels", "session", "channels"]);
@@ -388,7 +380,6 @@ test("bound provider skips disabled selection and refuses incomplete dependencie
 });
 
 test("rehearsal entry requires the immutable fixture and Web session from this run", async (t) => {
-  // Supply the final ready row directly. The local rehearsal has no begin transport.
   const { env, inputs, signed, moves, calls, reads, finish } = jobInputs(t, (ready, dir) => {
     const { runId, runAttempt, expiresAt, sha, deploymentId } = ready.use;
     const path = join(dir, "ready.jsonl");
@@ -444,7 +435,6 @@ function mockWebHandoff(inputs: ReturnType<typeof jobInputs>["inputs"]) {
   const { now, ...dependencies } = inputs;
   const { commit, version_id: workerVersion } = dependencies.expectedRevision;
   const sampledAt = now() - 60_000;
-  // The Web producer retains this shape. Web Operations issues its separate decision after validation.
   const soakReceipt = {
     schema: "staging-soak/1", status: "sampled", sha: commit, workerVersion,
     deployedAt: new Date(sampledAt - 31 * 60_000).toISOString(), deployRunId: 100, deployAttempt: 1,
@@ -491,7 +481,6 @@ function mockWebHandoff(inputs: ReturnType<typeof jobInputs>["inputs"]) {
 
 test("qualified Web handoff reaches the existing mock proof with a fresh preflight", async (t) => {
   const { env, inputs, signed, calls, finish } = jobInputs(t);
-  // Earlier readbacks can be followed by a fresh qualification of the restored Worker.
   let now = inputs.now() - 35 * 60_000;
   t.mock.method(Date, "now", () => now);
   const web = mockWebHandoff(inputs);
@@ -548,8 +537,6 @@ test("qualified same-session Web handoff refuses a replaced voice fixture assign
         const webHandoff = await web.complete(t.signal);
         assert.equal(web.readCount(), 2);
         web.enableCompanion();
-        // The session, qualified build, and Bot lease are identical. Only the
-        // destination in the assignment supplied to Bot Operations changes.
         const provider = bindStagingVoiceMoveHandoffProvider({
           ...web.scopedInputs,
           fixture: replaced ? { ...fixture, channelIds: [source, "999000000000000001"] } : fixture,
@@ -609,8 +596,6 @@ test("an earlier Web handoff requires a fresh companion match in the next reserv
         firstOff = await first.finish();
       }
 
-      // The old match is only seconds old, but it precedes the next acquisition.
-      // Keep the build, ordered fixture, handoff, and request/move functions identical.
       const second = jobInputs(t, mockVoiceMoveWindow(1000, { acquiredAt: now + 1000, runId: "12346" }));
       try {
         now = second.inputs.now();
@@ -700,7 +685,6 @@ test("Web handoff refuses invalid readiness and disabled responses with a fixed 
     }
     web.reply.body = valid;
     const ready = await web.readReady(t.signal);
-    // An enabled match, a different refusal, or an identity-bearing extra field cannot complete the handoff.
     await assert.rejects(ready.confirmDisabled({ signal: t.signal }), refused);
     web.reply.status = 404;
     for (const body of [{ error: "forbidden" }, { error: "not_found", member: "synthetic-only" }]) {

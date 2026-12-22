@@ -1,5 +1,3 @@
-"""Offline regression pins for deploy IDs in local rollout baselines."""
-
 import argparse
 import contextlib
 import io

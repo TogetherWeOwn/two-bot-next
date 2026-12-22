@@ -1,27 +1,3 @@
-/**
- * TOG-28739 acceptance: request-span container correlation.
- *
- * Span/dispatch lines (`internal_actions_ingress`, `eventsub_ingress`) must
- * carry the container Git SHA and a working log-query URL, mirroring what
- * alert lines already carry via TOG-26876 (`release` + `log_url` on
- * `container_gateway_failure` / `metrics_alert`). This is the test half of
- * the R4 pair: the builder (TOG-28743) implements against this file and
- * never edits it.
- *
- * Current status: RED. Both `refuse()` formatters
- * (`wrangler/src/internal-actions.ts:127`,
- * `wrangler/src/eventsub.ts:137`) log only
- * `{event, status, error_class, request_id}`. These tests fail until the
- * builder stamps `release` + `log_url` on those lines.
- *
- * NOTE to the builder: the exact-keys assertions in
- * `test/internal-actions.test.ts` ("logs carry only scalar event, status,
- * error class and request id") and `test/eventsub.test.ts` (same name) pin
- * the old 4-key shape. Update those two assertions to the new 6-key shape
- * when you wire the fields through; this file stays frozen.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/span-correlation.test.ts
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
@@ -36,7 +12,6 @@ import {
 import { LOG_QUERY_URL, alertContextSuffix } from "../src/alert-rules.ts";
 import { isRequestId } from "../src/request-id.ts";
 
-/** Container SHA or the visible unknown bucket (mirrors error-events.ts). */
 const SHA_OR_UNKNOWN = /^(?:[0-9a-f]{7,40}|unknown)$/;
 
 const ACTIONS_SIGNED: Record<string, string> = {
@@ -136,9 +111,6 @@ test("eventsub_ingress span lines carry container SHA and log-query URL", async 
 });
 
 test("alert-line correlation shape stays frozen (TOG-26876)", () => {
-  // The log-query URL stamped on span lines must be the same stable docs
-  // URL the alerts carry: a dashboard-scoped link would leak account
-  // context into public-safe log lines.
   assert.equal(
     LOG_QUERY_URL,
     "https://developers.cloudflare.com/workers/observability/logs/workers-logs/",

@@ -35,7 +35,6 @@ struct GuildScope {
 #[derive(Deserialize)]
 struct GuildRows<'a> {
     owner_id: Id<UserMarker>,
-    // Nullable, but absence does not prove there is no AFK channel.
     #[serde(deserialize_with = "Deserialize::deserialize")]
     afk_channel_id: Option<Id<ChannelMarker>>,
     #[serde(borrow)]

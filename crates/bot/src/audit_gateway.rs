@@ -80,7 +80,6 @@ pub(crate) fn translate_with(
             let member_id = update.user.id.get();
             let new_roles: Vec<String> = update.roles.iter().map(ToString::to_string).collect();
             let Some(old) = cache.member(update.guild_id, update.user.id) else {
-                // No baseline: reporting current roles as granted would lie.
                 return Vec::new();
             };
             let old_roles: Vec<String> = old.roles().iter().map(ToString::to_string).collect();
@@ -94,8 +93,6 @@ pub(crate) fn translate_with(
             let Some(guild) = update.guild_id else {
                 return Vec::new();
             };
-            // Pre-update channel: mute/deafen/camera frames carry no channel
-            // change and are not session boundaries (mirrors the funnel read).
             let old_channel = cache
                 .voice_state(update.user_id, guild)
                 .map(|state| state.channel_id().get());

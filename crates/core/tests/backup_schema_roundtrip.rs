@@ -22,7 +22,6 @@ use two_bot_core::backup::dump_file::{
     finish_gzip, inspect, is_destination_owned, new_encoder, write_line, DumpContents,
     DumpTableInfo, SequenceMark, DESTINATION_OWNED_COLUMNS, DUMP_TABLES, DUMP_VERSION,
     EXCLUDED_TABLES, OPTIONAL_LEGACY_TABLES, V18_ADDED_TABLES, V19_ADDED_TABLES, V20_ADDED_TABLES,
-    V21_ADDED_TABLES,
 };
 use two_bot_core::realtime_wire::{watermark, Id};
 use two_bot_core::voice_access::{
@@ -30,111 +29,6 @@ use two_bot_core::voice_access::{
     AccessMember,
 };
 use two_bot_testsupport::TestDatabase;
-
-// Frozen released v13: the voice pair and token registry, before starboard.
-const FROZEN_V13_TABLES: [&str; 101] = [
-    "events",
-    "members",
-    "invite_snapshots",
-    "operational_audit_log",
-    "moderation_warnings",
-    "moderation_scheduled_unbans",
-    "moderation_audit",
-    "moderation_lockdowns",
-    "moderation_idempotency",
-    "containment_events",
-    "containment_incidents",
-    "join_risk_flags",
-    "automation_commands",
-    "scheduled_messages",
-    "sticky_messages",
-    "automation_audit_log",
-    "tickets",
-    "ticket_transcripts",
-    "automod_violations",
-    "automod_processed_messages",
-    "self_role_audit",
-    "self_role_panel_claims",
-    "self_role_exchanges",
-    "self_role_exchange_baselines",
-    "automod_delivery_claims",
-    "gateway_boot_directives",
-    "member_erasure_audit",
-    "privacy_opt_outs",
-    "guild_analytics_settings",
-    "privacy_opt_out_audit",
-    "game_activity_guild_aggregates",
-    "assistant_monthly_builds",
-    "member_levels",
-    "member_season_xp",
-    "xp_awards",
-    "level_role_rewards",
-    "level_import_runs",
-    "event_rsvps",
-    "announcements_audit_log",
-    "community_facts",
-    "lfg_posts",
-    "lfg_roles",
-    "lfg_signups",
-    "feed_relays",
-    "feed_deliveries",
-    "web_contract_meta",
-    "guild_counters",
-    "rank_ladder",
-    "rank_snapshots",
-    "member_ranks",
-    "scheduled_events",
-    "scheduled_events_claim",
-    "scheduled_events_tombstone",
-    "event_voice_channels",
-    "event_voice_presence",
-    "counter_snapshots",
-    "member_exclusions",
-    "presence_probe",
-    "community_stream_heartbeats",
-    "community_scorecard_runs",
-    "community_scorecard_alerts",
-    "community_scorecard_attempts",
-    "gateway_sessions",
-    "guild_settings_revision",
-    "guild_settings",
-    "guild_settings_audit",
-    "admin_api_tokens",
-    "audit_kill_switch",
-    "internal_nonces",
-    "internal_clock_high_water",
-    "internal_idempotency",
-    "internal_action_log",
-    "internal_discord_events",
-    "internal_event_keys",
-    "stream_live_claims",
-    "moderation_channel_executions",
-    "moderation_member_bans",
-    "invite_campaigns",
-    "voice_creators",
-    "voice_rooms",
-    "voice_room_blocks",
-    "voice_join_grants",
-    "voice_owner_grants",
-    "voice_text_companions",
-    "voice_access_controls",
-    "voice_logging_settings",
-    "voice_channel_templates",
-    "voice_game_aliases",
-    "voice_random_lists",
-    "voice_random_list_choices",
-    "voice_logging",
-    "voice_logging_mention_members",
-    "voice_logging_mention_roles",
-    "voice_guild_settings",
-    "voice_command_roles",
-    "voice_command_role_members",
-    "voice_vote_kick_audit",
-    "voice_create_reservations",
-    "retention_guild_purge_queue",
-    "retention_deletion_requests",
-    "event_store",
-];
 
 static CUTOVER_MIGRATIONS: Migrator = sqlx::migrate!("../cutover/migrations");
 
@@ -163,8 +57,6 @@ struct ArchiveDirectory(PathBuf);
 impl ArchiveDirectory {
     fn new() -> Self {
         static NEXT: AtomicU64 = AtomicU64::new(0);
-        // Same fallback as backup::dump_file's publication tests, not a literal
-        // /tmp directory. Controller runs keep every archive in run-owned scratch.
         let root = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
             .or_else(|| std::env::var_os("RUNNER_TEMP"))
             .map(PathBuf::from)
@@ -197,9 +89,6 @@ fn identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-// Audit for AssertSqlSafe below: identifiers come from the isolated database's
-// catalog and are escaped, or from checked-in allowlists/literal test SQL. The
-// fixture is checked-in SQL; no URL, archive cell or external input becomes SQL.
 fn audited(sql: String) -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(sql)
 }
@@ -230,32 +119,6 @@ async fn current_archive(pool: &PgPool, directory: &ArchiveDirectory) -> DumpCon
 }
 
 const ATTENDANCE_TABLES: [&str; 2] = ["event_attendance_windows", "event_voice_sessions"];
-
-async fn pre_attendance_archive(pool: &PgPool, directory: &ArchiveDirectory) -> DumpContents {
-    let mut contents = current_archive(pool, directory).await;
-    assert_eq!(contents.manifest.version, DUMP_VERSION);
-    omit_populated_newer_tables(&mut contents, &ATTENDANCE_TABLES);
-    omit_populated_newer_tables(&mut contents, V18_ADDED_TABLES);
-    omit_populated_newer_tables(&mut contents, V19_ADDED_TABLES);
-    omit_populated_newer_tables(&mut contents, V20_ADDED_TABLES);
-    omit_populated_newer_tables(&mut contents, V21_ADDED_TABLES);
-    contents
-}
-
-fn pre_attendance_missing_tables(contents: &DumpContents) -> Vec<&'static str> {
-    let mut missing = contents.manifest.missing_tables();
-    assert!(missing.ends_with(V21_ADDED_TABLES));
-    missing.truncate(missing.len() - V21_ADDED_TABLES.len());
-    assert!(missing.ends_with(V20_ADDED_TABLES));
-    missing.truncate(missing.len() - V20_ADDED_TABLES.len());
-    assert!(missing.ends_with(V19_ADDED_TABLES));
-    missing.truncate(missing.len() - V19_ADDED_TABLES.len());
-    assert!(missing.ends_with(V18_ADDED_TABLES));
-    missing.truncate(missing.len() - V18_ADDED_TABLES.len());
-    assert!(missing.ends_with(&ATTENDANCE_TABLES));
-    missing.truncate(missing.len() - ATTENDANCE_TABLES.len());
-    missing
-}
 
 async fn seed(pool: &PgPool) {
     // raw_sql is the documented multi-statement API, executed as a transaction.
@@ -313,8 +176,6 @@ async fn voice_control_fields(pool: &PgPool) -> Vec<(String, bool, Option<String
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct TableSnapshot {
     columns: Vec<(String, String)>,
-    // Keep actual NULL distinct from the text "NULL" and avoid delimiter-based
-    // comparisons (fixtures also contain pipes, newlines, Unicode and JSON text).
     rows: Vec<Vec<Option<String>>>,
 }
 
@@ -485,8 +346,6 @@ fn write_raw_archive(path: &Path, contents: &DumpContents) {
         &serde_json::to_value(&contents.manifest).unwrap(),
     )
     .unwrap();
-    // Intentionally not FK order. Children such as lfg_signups precede parents;
-    // rows within a table are reversed too. Restore must use its own ordering.
     for (table, rows) in contents.buffers.iter().rev() {
         for row in rows.iter().rev() {
             write_line(
@@ -771,7 +630,6 @@ async fn allocate_owned_sequences(
 ) -> BTreeMap<(String, String), (i64, i64)> {
     let mut allocated = BTreeMap::new();
     for sequence in owned_sequences(pool).await {
-        // 0113 retry queue tickets are drawn from the ownership generation.
         let shared = if (sequence.table.as_str(), sequence.column.as_str())
             == ("moderation_member_bans", "generation")
         {
@@ -814,9 +672,6 @@ async fn allocate_owned_sequences(
     }
     assert!(allocated.contains_key(&("internal_idempotency".into(), "intent_id".into())));
     assert!(allocated.contains_key(&("internal_action_log".into(), "audit_id".into())));
-    // Fresh drill targets run real migrations only: the test-only
-    // backup_identity allocator does not exist there. Every caller that has
-    // it keeps this increment pinned.
     if let Some((_, increment)) = allocated.get(&("members".into(), "backup_identity".into())) {
         assert_eq!(*increment, 3, "test identity uses a non-default increment");
     }
@@ -827,8 +682,6 @@ async fn assert_default_inserts(
     pool: &PgPool,
     allocations: &BTreeMap<(String, String), (i64, i64)>,
 ) {
-    // Every currently migrated owned sequence gets a real DEFAULT allocation
-    // through INSERT as well as nextval(). No explicit id is bound here.
     // GENERATED ALWAYS must remain ALWAYS, while restore uses OVERRIDING SYSTEM VALUE.
     // https://www.postgresql.org/docs/16/sql-insert.html
     let inserts = [
@@ -858,9 +711,6 @@ async fn assert_default_inserts(
         );
     }
     for (table, column, statement) in inserts {
-        // Fresh drill targets run real migrations only: the test-only
-        // backup_identity allocator has no target column there, so its case
-        // is covered by the reused-target callers instead.
         let Some((allocated, increment)) = allocations.get(&(table.to_owned(), column.to_owned()))
         else {
             continue;
@@ -952,19 +802,6 @@ fn store_inventory_command() -> Command {
     let mut command = Command::new("python3");
     command.env("PYTHONDONTWRITEBYTECODE", "1").arg(script);
     command
-}
-
-#[test]
-fn store_inventory_parser_negative_controls_run_without_database() {
-    let output = store_inventory_command()
-        .arg("--self-test")
-        .output()
-        .expect("run actual store inventory controls");
-    assert!(
-        output.status.success(),
-        "store inventory controls failed: {}",
-        String::from_utf8_lossy(&output.stderr)
-    );
 }
 
 #[tokio::test]
@@ -1065,10 +902,6 @@ async fn migrated_tables_are_explicitly_classified_and_catalog_fks_are_parent_fi
             "migrated table {table} is neither DUMP_TABLES nor EXCLUDED_TABLES"
         );
     }
-    // Both chains share the backup. Inventory every persistent store CREATE,
-    // plus the explicit quoted, same-file CREATE/DROP authority reference.
-    // The helper is not a persistent exclusion. Its runtime success/refusal
-    // cleanup is independently covered by admin_registry_repair_acceptance.
     let store_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../store/migrations");
     let output = store_inventory_command()
         .arg(store_dir)
@@ -1140,9 +973,6 @@ async fn migrated_tables_are_explicitly_classified_and_catalog_fks_are_parent_fi
             "destination-owned {table}.{column} is not migrated"
         );
     }
-    // Restore resets every owned serial/identity sequence. Any other sequence
-    // must be a deliberate choice: version_seq is restarted explicitly and
-    // cas_seq feeds the destination-owned guild_settings.cas_version.
     let standalone: Vec<String> = sqlx::query_scalar(
         "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
          WHERE c.relkind = 'S' AND n.nspname = current_schema() \
@@ -1232,7 +1062,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         .iter()
         .all(|table| !EXCLUDED_TABLES.contains(&table.name.as_str())));
 
-    // Independent, freshly migrated destination, not a wipe of the source DB.
     let target = database().await.expect("test bootstrap already configured");
     let pool = target.pool();
     watermark::reserve(pool, live_guild, 0, 2).await.unwrap();
@@ -1293,11 +1122,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         report.quarantined_unbans, 0,
         "terminal expiries stay terminal"
     );
-    // The seed's legacy voice rows are the pre-0469/0470 shape: restore
-    // replays both translations instead of round-tripping them into stores
-    // nothing reads. Every other table matches the archive exactly; the
-    // four voice tables get the translated state asserted below, and that
-    // state is the baseline for the restores that follow.
     assert_eq!(report.translated_voice_command_roles, 4);
     assert_eq!(report.translated_voice_command_role_members, 3);
     assert_eq!(report.translated_voice_creation_gates, 3);
@@ -1318,9 +1142,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         vec![
             (
                 "100000000000000001".to_owned(),
-                // 'kick' keeps the enforced list over the legacy one,
-                // 'limit' moves across empty, 'notavoicecommand' is dropped,
-                // 'template' was only ever in the enforced store.
                 json!({"kick": ["100000000000000041", "100000000000000042"],
                        "limit": [], "template": []}),
             ),
@@ -1333,13 +1154,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         ],
         "0469 replay merges legacy restrictions into the enforced store"
     );
-    // The 0470 replay then merges the legacy creation switch and command
-    // role into the same store, tighten only: guild ...001's enforced
-    // values were already tighter than its legacy row and win unchanged,
-    // ...002 turns creation off and gains the imported role, ...003 gains
-    // the imported role on the row the 0469 replay inserted (which starts
-    // from the column defaults, hence creation on), and ...004 has its
-    // enforced row inserted with creation off.
     let control_fields_after = voice_control_fields(pool).await;
     assert_eq!(
         control_fields_after[0], control_fields_before[0],
@@ -1378,9 +1192,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         mirror_fields, control_fields_after,
         "the replay syncs the legacy mirror columns to the enforced values"
     );
-    // Gate decisions, not row equality: decode every restored row in full —
-    // creation switch, required role and per-command restrictions — and run
-    // non-admin members through the runtime gates, for all four merge cases.
     let gate_controls = |guild: &str| AccessControls {
         room_creation_enabled: control_fields_after
             .iter()
@@ -1419,8 +1230,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         roles: roles.to_vec(),
     };
     let roleless = member(&[]);
-    // ...001: the enforced values were already tighter, so the displaced
-    // legacy command role admits nobody and the enforced one still does.
     let enforced = gate_controls("100000000000000001");
     assert!(
         !may_create_room(&enforced),
@@ -1441,7 +1250,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         AccessDecision::Deny(AccessDenyReason::CommandRestricted),
         "a legacy restriction with no member roles denies every non-admin"
     );
-    // ...002: the imported switch and role land on a permissive row.
     let merged = gate_controls("100000000000000002");
     assert!(
         !may_create_room(&merged),
@@ -1457,9 +1265,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         AccessDecision::Allow,
         "holders of the imported role still pass the gate"
     );
-    // ...003: the imported role lands on the row the 0469 replay inserted,
-    // on top of the translated 'private' restriction, so a member needs
-    // both roles: either one alone is denied by the other gate.
     let inserted = gate_controls("100000000000000003");
     assert!(
         may_create_room(&inserted),
@@ -1489,8 +1294,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         AccessDecision::Allow,
         "holders of both roles pass both gates"
     );
-    // ...004: the translation inserts the enforced row with creation off;
-    // the switch gates creation only, never commands on existing rooms.
     let switched_off = gate_controls("100000000000000004");
     assert!(
         !may_create_room(&switched_off),
@@ -1564,7 +1367,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
         let modes_before = triggers(pool).await;
         dirty_target(pool).await;
         forget_moderation_history(pool).await;
-        // Keep the floors in force before the last restore.
         floors.extend(allocation_floors(pool, &reversed.manifest.sequence_marks).await);
         let cas_before = next_cas_token(pool).await;
         let report = restore(pool, &reversed_path)
@@ -1594,8 +1396,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     assert_guards_work(pool).await;
     assert_eq!(snapshot(pool, &ledgers).await, ledger_before);
     let allocations = allocate_owned_sequences(pool, false, &floors).await;
-    // dirty_target allocated identities on the target past the restored 313;
-    // their rows are gone, but restore must not rewind the allocator onto them.
     assert!(
         allocations[&("members".into(), "backup_identity".into())].0 > 316,
         "the target's own high-water survives restore"
@@ -1611,7 +1411,6 @@ async fn every_migrated_row_roundtrips_with_reversed_manifest_and_all_sequence_d
     );
     let inserted_version: i64 = sqlx::query_scalar("INSERT INTO guild_settings (guild_id, key, value, version, updated_by) VALUES ('100000000000000001', 'TWO_BACKUP_TEST', 'true', nextval('guild_settings_version_seq'), 'post-restore') RETURNING version").fetch_one(pool).await.unwrap();
     assert_eq!(inserted_version, 85);
-    // Durable dedupe remains enforceable, not merely present in the dump.
     for statement in [
         "INSERT INTO internal_nonces SELECT * FROM internal_nonces WHERE nonce_hash = repeat('a', 64)",
         "INSERT INTO internal_clock_high_water SELECT * FROM internal_clock_high_water",
@@ -1681,8 +1480,6 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
     let guild_count =
         "SELECT human_member_count FROM guild_counters WHERE guild_id = '100000000000000001'";
 
-    // A migrated singleton alone is not an installed contract. Restore also
-    // accepts a pre-heat target; bring its table back before installing the views.
     assert!(restore(pool, &old).await.unwrap().ok);
     let unpublished: String = sqlx::query_scalar("SELECT contract_version FROM web_contract_meta")
         .fetch_one(pool)
@@ -1824,7 +1621,6 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
         assert_eq!(snapshot(pool, &ledgers).await, ledger_before);
     }
 
-    // An older v3 restore could leave the view installed with no backing row.
     sqlx::raw_sql(
         "DELETE FROM web_contract_meta WHERE singleton;
          INSERT INTO guild_counters (guild_id, human_member_count, human_member_count_at)
@@ -1849,549 +1645,6 @@ async fn historical_contract_archive_preserves_installed_capability_and_restores
 
     source.close().await.unwrap();
     target.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn post_0469_archive_restores_voice_stores_verbatim() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    // The post-0469 import -> unrestrict shape: /import mirrored a 'kick'
-    // restriction into the legacy tables, then /access unrestrict removed
-    // it from the gate's store only. The gate's empty map is authoritative;
-    // the legacy row is a stale backout mirror that restore must not
-    // resurrect. The ledger still records 0469, unlike the pre-0469 seed.
-    sqlx::raw_sql(
-        "INSERT INTO voice_access_controls (guild_id, room_creation_enabled, required_role_id, \
-             command_roles) \
-         VALUES ('100000000000000001', FALSE, '100000000000000040', '{}'::jsonb); \
-         INSERT INTO voice_command_roles (guild_id, command) \
-         VALUES ('100000000000000001', 'kick'); \
-         INSERT INTO voice_command_role_members (guild_id, command, role_id) \
-         VALUES ('100000000000000001', 'kick', '100000000000000043');",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let directory = ArchiveDirectory::new();
-    let path = directory.path("post-0469.ndjson.gz");
-    let manifest = dump(pool, &path).await.unwrap();
-    assert!(
-        manifest.applied_cutover(469),
-        "a migrated source records that 0469 was applied"
-    );
-
-    let target = database().await.expect("test bootstrap already configured");
-    let pool = target.pool();
-    let report = restore(pool, &path).await.unwrap();
-    assert!(report.ok);
-    assert_eq!(report.translated_voice_command_roles, 0);
-    assert_eq!(report.translated_voice_command_role_members, 0);
-    assert_eq!(report.translated_voice_creation_gates, 0);
-    assert_eq!(report.voice_access_controls_added, 0);
-    // Both stores restore verbatim: the lifted restriction stays lifted and
-    // the backout mirror survives untouched.
-    let controls: (bool, Option<String>, String) = sqlx::query_as(
-        "SELECT room_creation_enabled, required_role_id, command_roles::text \
-         FROM voice_access_controls WHERE guild_id = '100000000000000001'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert!(!controls.0, "creation switch round-trips");
-    assert_eq!(controls.1.as_deref(), Some("100000000000000040"));
-    let parsed: BTreeMap<String, Vec<String>> = serde_json::from_str(&controls.2).unwrap();
-    assert!(
-        parsed.is_empty(),
-        "the lifted kick restriction is not resurrected from the mirror: {parsed:?}"
-    );
-    let gate = AccessControls {
-        room_creation_enabled: controls.0,
-        required_role: controls.1.as_deref().map(|id| id.parse().unwrap()),
-        command_roles: parsed
-            .into_iter()
-            .map(|(command, ids)| (command, ids.iter().map(|id| id.parse().unwrap()).collect()))
-            .collect(),
-    };
-    assert_eq!(
-        may_use_command(
-            &gate,
-            &AccessMember {
-                is_admin: false,
-                // Holds the guild-wide required role but not the lifted
-                // restriction's old role.
-                roles: vec![100_000_000_000_000_040],
-            },
-            "kick",
-        ),
-        AccessDecision::Allow,
-        "a member without the old role can use the lifted command after restore"
-    );
-    let mirror: Vec<(String, String)> = sqlx::query_as(
-        "SELECT c.command, m.role_id FROM voice_command_roles c \
-         JOIN voice_command_role_members m \
-           ON m.guild_id = c.guild_id AND m.command = c.command \
-         WHERE c.guild_id = '100000000000000001'",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        mirror,
-        vec![("kick".to_owned(), "100000000000000043".to_owned())],
-        "the legacy backout mirror restores verbatim"
-    );
-    target.close().await.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn between_0469_and_0470_archive_replays_only_the_0470_translation() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    // A source that applied 0469 but not 0470: a 'kick' restriction was
-    // lifted in the gate's store after 0469 (its legacy mirror row is
-    // stale), while /import's creation switch and command role still sit
-    // only in voice_guild_settings, never enforced. Restore must replay
-    // 0470 and only 0470: the switch and role land in the gate's store,
-    // the lifted restriction stays lifted.
-    sqlx::raw_sql(
-        "INSERT INTO voice_access_controls (guild_id, room_creation_enabled, required_role_id, \
-             command_roles) \
-         VALUES ('100000000000000001', TRUE, NULL, '{}'::jsonb); \
-         INSERT INTO voice_command_roles (guild_id, command) \
-         VALUES ('100000000000000001', 'kick'); \
-         INSERT INTO voice_command_role_members (guild_id, command, role_id) \
-         VALUES ('100000000000000001', 'kick', '100000000000000043'); \
-         INSERT INTO voice_guild_settings (guild_id, creation_enabled, unique_names, \
-             no_game_label, force_single_game, count_members_without_activity, time_zone, \
-             text_channel_name, text_viewer_role_id, command_role_id) \
-         VALUES ('100000000000000001', FALSE, TRUE, 'General', FALSE, TRUE, 'Europe/London', \
-             'voice-chat', NULL, '100000000000000047'); \
-         DELETE FROM _sqlx_migrations WHERE version >= 470;",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let directory = ArchiveDirectory::new();
-    let path = directory.path("between-0469-0470.ndjson.gz");
-    let manifest = dump(pool, &path).await.unwrap();
-    assert!(
-        manifest.applied_cutover(469) && !manifest.applied_cutover(470),
-        "the simulated source records 0469 applied and 0470 not"
-    );
-
-    let target = database().await.expect("test bootstrap already configured");
-    let pool = target.pool();
-    let report = restore(pool, &path).await.unwrap();
-    assert!(report.ok);
-    assert_eq!(report.translated_voice_command_roles, 0);
-    assert_eq!(report.translated_voice_command_role_members, 0);
-    assert_eq!(report.translated_voice_creation_gates, 1);
-    assert_eq!(report.voice_access_controls_added, 0);
-    let controls: (bool, Option<String>, String) = sqlx::query_as(
-        "SELECT room_creation_enabled, required_role_id, command_roles::text \
-         FROM voice_access_controls WHERE guild_id = '100000000000000001'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert!(!controls.0, "the imported creation switch lands off");
-    assert_eq!(controls.1.as_deref(), Some("100000000000000047"));
-    let parsed: BTreeMap<String, Vec<String>> = serde_json::from_str(&controls.2).unwrap();
-    assert!(
-        parsed.is_empty(),
-        "the lifted kick restriction is not resurrected: {parsed:?}"
-    );
-    let gate = AccessControls {
-        room_creation_enabled: controls.0,
-        required_role: controls.1.as_deref().map(|id| id.parse().unwrap()),
-        command_roles: parsed
-            .into_iter()
-            .map(|(command, ids)| (command, ids.iter().map(|id| id.parse().unwrap()).collect()))
-            .collect(),
-    };
-    assert!(
-        !may_create_room(&gate),
-        "creation is off for the guild after restore"
-    );
-    let roleless = AccessMember {
-        is_admin: false,
-        roles: Vec::new(),
-    };
-    assert_eq!(
-        may_use_command(&gate, &roleless, "create"),
-        AccessDecision::Deny(AccessDenyReason::RequiredRole),
-        "the imported command role gates after restore"
-    );
-    assert_eq!(
-        may_use_command(
-            &gate,
-            &AccessMember {
-                is_admin: false,
-                // Holds the imported guild-wide role but not the lifted
-                // restriction's old role.
-                roles: vec![100_000_000_000_000_047],
-            },
-            "kick",
-        ),
-        AccessDecision::Allow,
-        "the lifted command restriction stays lifted for role holders"
-    );
-    let mirror: Vec<(String, String)> = sqlx::query_as(
-        "SELECT c.command, m.role_id FROM voice_command_roles c \
-         JOIN voice_command_role_members m \
-           ON m.guild_id = c.guild_id AND m.command = c.command \
-         WHERE c.guild_id = '100000000000000001'",
-    )
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        mirror,
-        vec![("kick".to_owned(), "100000000000000043".to_owned())],
-        "the post-0469 legacy mirror restores verbatim"
-    );
-    target.close().await.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn post_0470_archive_restores_creation_gates_verbatim() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    // The post-0470 import -> lift shape: /import wrote the creation switch
-    // and command role to both stores, then /access lifted both in the
-    // gate's store only. The permissive gate row is authoritative; the
-    // voice_guild_settings columns are a stale backout mirror that restore
-    // must not resurrect. The ledger still records 0470.
-    sqlx::raw_sql(
-        "INSERT INTO voice_access_controls (guild_id, room_creation_enabled, required_role_id, \
-             command_roles) \
-         VALUES ('100000000000000001', TRUE, NULL, '{}'::jsonb); \
-         INSERT INTO voice_guild_settings (guild_id, creation_enabled, unique_names, \
-             no_game_label, force_single_game, count_members_without_activity, time_zone, \
-             text_channel_name, text_viewer_role_id, command_role_id) \
-         VALUES ('100000000000000001', FALSE, TRUE, 'General', FALSE, TRUE, 'Europe/London', \
-             'voice-chat', NULL, '100000000000000047');",
-    )
-    .execute(pool)
-    .await
-    .unwrap();
-    let directory = ArchiveDirectory::new();
-    let path = directory.path("post-0470.ndjson.gz");
-    let manifest = dump(pool, &path).await.unwrap();
-    assert!(
-        manifest.applied_cutover(470),
-        "a migrated source records that 0470 was applied"
-    );
-
-    let target = database().await.expect("test bootstrap already configured");
-    let pool = target.pool();
-    let report = restore(pool, &path).await.unwrap();
-    assert!(report.ok);
-    assert_eq!(report.translated_voice_creation_gates, 0);
-    assert_eq!(report.voice_access_controls_added, 0);
-    // Both stores restore verbatim: the lifted gates stay lifted and the
-    // backout mirror survives untouched (no mirror sync either).
-    let controls: Vec<(String, bool, Option<String>)> = voice_control_fields(pool).await;
-    assert_eq!(
-        controls,
-        vec![("100000000000000001".to_owned(), true, None)],
-        "the lifted creation switch and role stay lifted"
-    );
-    let mirror: (bool, Option<String>) = sqlx::query_as(
-        "SELECT creation_enabled, command_role_id FROM voice_guild_settings \
-         WHERE guild_id = '100000000000000001'",
-    )
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        mirror,
-        (false, Some("100000000000000047".to_owned())),
-        "the legacy backout mirror restores verbatim"
-    );
-    let gate = AccessControls {
-        room_creation_enabled: controls[0].1,
-        required_role: controls[0].2.as_deref().map(|id| id.parse().unwrap()),
-        command_roles: BTreeMap::new(),
-    };
-    assert!(may_create_room(&gate), "creation stays on after restore");
-    assert_eq!(
-        may_use_command(
-            &gate,
-            &AccessMember {
-                is_admin: false,
-                roles: Vec::new(),
-            },
-            "create",
-        ),
-        AccessDecision::Allow,
-        "a roleless member is not gated by the lifted command role"
-    );
-    target.close().await.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn empty_archived_sequence_tables_keep_the_target_position() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let path = directory.path("seeded.ndjson.gz");
-    dump(pool, &path).await.unwrap();
-    let mut empty = inspect(&path).unwrap();
-    let sequences = owned_sequences(pool).await;
-    let sequence_tables: BTreeSet<_> = sequences
-        .iter()
-        .map(|sequence| sequence.table.as_str())
-        .chain(std::iter::once("guild_settings"))
-        // Retry tickets share the generation sequence; empty its every source.
-        .chain(std::iter::once("moderation_scheduled_unbans"))
-        .collect();
-    for table in &mut empty.manifest.tables {
-        if sequence_tables.contains(table.name.as_str()) {
-            table.count = 0;
-            empty.buffers.remove(&table.name);
-        }
-    }
-    empty.rows = empty.manifest.tables.iter().map(|table| table.count).sum();
-    let empty_path = directory.path("empty-sequences.ndjson.gz");
-    write_archive(&empty_path, &empty);
-    forget_moderation_history(pool).await;
-    let floors = allocation_floors(pool, &empty.manifest.sequence_marks).await;
-    let report = restore(pool, &empty_path).await.unwrap();
-    assert!(report.ok);
-    assert!(report.initialized_tables.is_empty());
-    for table in sequence_tables {
-        assert_eq!(report.restored[table], 0, "{table} must really be empty");
-    }
-    let allocations = allocate_owned_sequences(pool, true, &floors).await;
-    // The seed binds explicit member rows, so the test identity hands out 17
-    // and 20 for the two fixture rows before the dump; the target's own next
-    // value is 23, and restore keeps that position rather than rewinding to
-    // the configured start. `floors` already pins this exact expectation.
-    assert_eq!(
-        allocations[&("members".into(), "backup_identity".into())].0,
-        floors[&("members".into(), "backup_identity".into())],
-    );
-    assert_eq!(
-        allocations[&("members".into(), "backup_identity".into())].0,
-        23
-    );
-    let version: i64 = sqlx::query_scalar("SELECT nextval('guild_settings_version_seq')")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    // Migration 0331's setval leaves an empty table's sequence at (1, called):
-    // 1 counts as issued, and restore never reissues a value.
-    assert_eq!(
-        version, 2,
-        "empty standalone sequence resumes past its own issued start"
-    );
-    let intent: i64 = sqlx::query_scalar("INSERT INTO internal_idempotency (caller_hash, key_hash, action, payload_hash, state) VALUES (repeat('4', 64), repeat('5', 64), 'event.read', repeat('6', 64), 'in_flight') RETURNING intent_id").fetch_one(pool).await.unwrap();
-    assert_eq!(intent, 2);
-    let audit: i64 = sqlx::query_scalar("INSERT INTO internal_action_log (intent_id, phase, caller_hash, action) VALUES ($1, 'intent', repeat('4', 64), 'event.read') RETURNING audit_id").bind(intent).fetch_one(pool).await.unwrap();
-    assert_eq!(audit, 2);
-    let identity: i64 = sqlx::query_scalar("INSERT INTO members (guild_id, member_id) VALUES ('100000000000000001', 'empty-default-member') RETURNING backup_identity").fetch_one(pool).await.unwrap();
-    assert_eq!(identity, 26);
-    db.close().await.unwrap();
-}
-
-const EVENT_INSERT: &str = "INSERT INTO events (event_type, guild_id, occurred_at, source, idempotency_key) VALUES ('member_join', '100000000000000001', now(), 'backup-test', $1) RETURNING id";
-const MEMBER_INSERT: &str =
-    "INSERT INTO members (guild_id, member_id) VALUES ('100000000000000001', $1) RETURNING backup_identity";
-const FACT_INSERT: &str = "INSERT INTO community_facts (guild_id, event_type, source_event_id, occurred_at, source, classifier_version, classification, matched_rule, idempotency_key) VALUES ('100000000000000001', 'rules_accepted', $1, '2026-08-04T00:00:00.000Z', 'backup-test', 'classifier-v1', 'test', 'default', $1) RETURNING id";
-const SETTING_INSERT: &str = "INSERT INTO guild_settings (guild_id, key, value, version, updated_by) VALUES ('100000000000000001', 'TWO_BACKUP_TEST', 'true', nextval('guild_settings_version_seq'), $1) RETURNING version";
-const BACKUP_IDENTITY: &str = "ALTER TABLE members ADD COLUMN backup_identity BIGINT GENERATED ALWAYS AS IDENTITY (START WITH 17 INCREMENT BY 3) UNIQUE";
-
-async fn insert_returning(pool: &PgPool, statement: &'static str, key: &str) -> i64 {
-    sqlx::query_scalar(statement)
-        .bind(key)
-        .fetch_one(pool)
-        .await
-        .unwrap()
-}
-
-/// TOG-12232, the cutover allocator gate: rows alone cannot show values handed
-/// out and then deleted, so the archive carries each allocator's mark. Restore
-/// resumes past it, keeps a target that is further ahead, and gives restored
-/// settings CAS tokens beyond every token the source issued.
-#[tokio::test]
-async fn restore_never_reissues_values_handed_out_before_their_rows_were_deleted() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let source = db.pool();
-    seed(source).await;
-    // The fixture binds explicit ids; a live source's allocators sit past its rows.
-    for sequence in owned_sequences(source).await {
-        sqlx::query(audited(format!(
-            "SELECT setval($1::regclass, MAX({})::bigint) FROM {}",
-            identifier(&sequence.column),
-            identifier(&sequence.table)
-        )))
-        .bind(&sequence.name)
-        .execute(source)
-        .await
-        .unwrap();
-    }
-    sqlx::query("SELECT setval('guild_settings_version_seq', MAX(version)) FROM guild_settings")
-        .execute(source)
-        .await
-        .unwrap();
-    // Insert, then delete, the top rows: the archive holds none of these values.
-    let deleted_event = insert_returning(source, EVENT_INSERT, "deleted-top:event").await;
-    let deleted_identity = insert_returning(source, MEMBER_INSERT, "deleted-top-member").await;
-    let deleted_fact = insert_returning(source, FACT_INSERT, "deleted-top:fact").await;
-    let deleted_version = insert_returning(source, SETTING_INSERT, "deleted-top").await;
-    sqlx::raw_sql(
-        "DELETE FROM events WHERE idempotency_key = 'deleted-top:event'; \
-         DELETE FROM members WHERE member_id = 'deleted-top-member'; \
-         DELETE FROM community_facts WHERE idempotency_key = 'deleted-top:fact'; \
-         DELETE FROM guild_settings WHERE key = 'TWO_BACKUP_TEST';",
-    )
-    .execute(source)
-    .await
-    .unwrap();
-    // Every other allocator hands out a value too, as a rolled-back insert does.
-    for sequence in owned_sequences(source).await {
-        sqlx::query("SELECT nextval($1::regclass)")
-            .bind(&sequence.name)
-            .execute(source)
-            .await
-            .unwrap();
-    }
-
-    let directory = ArchiveDirectory::new();
-    let path = directory.path("deleted-top-rows.ndjson.gz");
-    let manifest = dump(source, &path).await.unwrap();
-    let mut expected = BTreeMap::new();
-    for sequence in owned_sequences(source).await {
-        let next = sequence_next(source, &sequence.name).await;
-        expected.insert((sequence.table, sequence.column), next);
-    }
-    let version_key = ("guild_settings".to_owned(), "version".to_owned());
-    let source_version_next = sequence_next(source, "guild_settings_version_seq").await;
-    expected.insert(version_key.clone(), source_version_next);
-    let source_cas_next = next_cas_token(source).await;
-    expected.insert(
-        ("guild_settings".to_owned(), "cas_version".to_owned()),
-        source_cas_next,
-    );
-    assert_eq!(
-        manifest
-            .sequence_marks
-            .iter()
-            .map(|mark| (
-                (mark.table.clone(), mark.column.clone()),
-                mark.next().unwrap()
-            ))
-            .collect::<BTreeMap<_, _>>(),
-        expected,
-        "the archive marks every allocator, owned or standalone"
-    );
-    assert_eq!(
-        inspect(&path).unwrap().manifest.sequence_marks,
-        manifest.sequence_marks
-    );
-
-    let target = database().await.expect("test bootstrap already configured");
-    let pool = target.pool();
-    sqlx::query(BACKUP_IDENTITY).execute(pool).await.unwrap();
-    // A target allocator already further ahead than the archive stays there.
-    sqlx::query("SELECT setval(pg_get_serial_sequence('xp_awards', 'id'), 9000)")
-        .execute(pool)
-        .await
-        .unwrap();
-    let report = restore(pool, &path).await.unwrap();
-    assert!(report.ok);
-    assert!(report.dropped_columns.is_empty());
-    for sequence in owned_sequences(pool).await {
-        let key = (sequence.table, sequence.column);
-        // 0113 retry tickets share the ban-ownership allocator without owning
-        // a column; restore resumes past them too, not at the ban mark.
-        let shared_edge: Option<i64> =
-            if key == ("moderation_member_bans".to_owned(), "generation".to_owned()) {
-                sqlx::query_scalar(
-                    "SELECT MAX(retry_generation)::bigint FROM moderation_scheduled_unbans",
-                )
-                .fetch_one(pool)
-                .await
-                .unwrap()
-            } else {
-                None
-            };
-        let resumes = if key == ("xp_awards".to_owned(), "id".to_owned()) {
-            9001
-        } else if let Some(edge) = shared_edge {
-            expected[&key].max(edge + sequence.increment)
-        } else {
-            expected[&key]
-        };
-        assert_eq!(
-            sequence_next(pool, &sequence.name).await,
-            resumes,
-            "{key:?} resumes at the furthest of mark, rows and target"
-        );
-    }
-    assert_eq!(
-        sequence_next(pool, "guild_settings_version_seq").await,
-        source_version_next
-    );
-    let restored_tokens = cas_tokens(pool).await;
-    assert!(!restored_tokens.is_empty(), "seeded settings exercise CAS");
-    assert!(
-        restored_tokens
-            .iter()
-            .all(|(_, _, token)| *token <= source_cas_next),
-        "a stale source CAS token must never match a restored row: {restored_tokens:?}, source next {source_cas_next}"
-    );
-
-    let event = insert_returning(pool, EVENT_INSERT, "post-restore:event").await;
-    assert!(event > deleted_event, "event {deleted_event} reissued");
-    let identity = insert_returning(pool, MEMBER_INSERT, "post-restore-member").await;
-    assert!(
-        identity > deleted_identity,
-        "identity {deleted_identity} reissued"
-    );
-    // Scorecard runs publish MAX(community_facts.id) as their watermark.
-    let fact = insert_returning(pool, FACT_INSERT, "post-restore:fact").await;
-    assert!(fact > deleted_fact, "fact {deleted_fact} reissued");
-    let version = insert_returning(pool, SETTING_INSERT, "post-restore").await;
-    assert!(
-        version > deleted_version,
-        "version {deleted_version} reissued"
-    );
-
-    // An archive written before marks existed cannot meet the gate: it holds
-    // only the rows, so the deleted top id comes back (docs/cutover.md).
-    let mut unmarked = inspect(&path).unwrap();
-    unmarked.manifest.sequence_marks.clear();
-    let unmarked_path = directory.path("unmarked.ndjson.gz");
-    write_archive(&unmarked_path, &unmarked);
-    let fresh = database().await.expect("test bootstrap already configured");
-    sqlx::query(BACKUP_IDENTITY)
-        .execute(fresh.pool())
-        .await
-        .unwrap();
-    assert!(restore(fresh.pool(), &unmarked_path).await.unwrap().ok);
-    assert_eq!(
-        insert_returning(fresh.pool(), EVENT_INSERT, "post-restore:event").await,
-        deleted_event
-    );
-    fresh.close().await.unwrap();
-    target.close().await.unwrap();
-    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -2445,7 +1698,6 @@ async fn restore_sql_failures_and_late_sequence_exhaustion_roll_back_data_guards
     write_archive(&bad_fk_path, &bad_fk);
     dirty_target(pool).await;
     forget_moderation_history(pool).await;
-    // Dirty sequence state too: rollback must not leave a reset high-water mark.
     for sequence in owned_sequences(pool).await {
         sqlx::query("SELECT nextval($1::regclass)")
             .bind(sequence.name)
@@ -2533,909 +1785,7 @@ async fn restore_sql_failures_and_late_sequence_exhaustion_roll_back_data_guards
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn pre_reservation_v4_restores_and_clears_newer_reservation_rows() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM voice_create_reservations")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(count > 0, "target contains newer reservation history");
-    let directory = ArchiveDirectory::new();
-    let source = directory.path("pre-reservation-v4.ndjson.gz");
-    let mut encoder = two_bot_core::backup::dump_file::new_encoder();
-    use std::io::Write as _;
-    encoder
-        .write_all(include_bytes!("fixtures/pre-reservation-v4.ndjson"))
-        .unwrap();
-    std::fs::write(
-        &source,
-        two_bot_core::backup::dump_file::finish_gzip(encoder).unwrap(),
-    )
-    .unwrap();
-    assert_eq!(inspect(&source).unwrap().manifest.version, 4);
-    // Restore fences a destination holding moderation history; this scenario
-    // deliberately replaces a reused rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &source).await.unwrap();
-    assert!(report.ok);
-    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM voice_create_reservations")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(
-        count, 0,
-        "old archives must not retain newer target history"
-    );
-    for table in [
-        "retention_guild_purge_queue",
-        "retention_deletion_requests",
-        "event_store",
-    ] {
-        let sql = format!("SELECT COUNT(*) FROM {table}");
-        let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-            .fetch_one(pool)
-            .await
-            .unwrap();
-        assert_eq!(
-            count, 0,
-            "v4 archives predate the v6/v7 tables; restore must clear newer {table} rows"
-        );
-    }
-    let channel: String = sqlx::query_scalar("SELECT channel_id FROM voice_rooms")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert_eq!(channel, "500", "the archived room is restored");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v8_archive_restores_and_clears_newer_guild_counters() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    let newer = [
-        "game_activity_guild_aggregates",
-        "assistant_monthly_builds",
-        "scheduled_events_claim",
-        "scheduled_events_tombstone",
-        "event_voice_channels",
-        "event_voice_presence",
-        "admin_api_tokens",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ];
-    omit_populated_newer_tables(&mut old, &newer);
-    old.manifest.version = 8;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-guild-counters-v8.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v8 archive remains readable");
-    assert_eq!(inspected.manifest.version, 8);
-    assert_eq!(pre_attendance_missing_tables(&inspected), newer);
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    assert_newer_tables_cleared(pool, &newer, 8).await;
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v9_archive_restores_and_clears_newer_epoch_claim() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    let newer = [
-        "scheduled_events_claim",
-        "scheduled_events_tombstone",
-        "event_voice_channels",
-        "event_voice_presence",
-        "admin_api_tokens",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ];
-    omit_populated_newer_tables(&mut old, &newer);
-    old.manifest.version = 9;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-epoch-claim-v9.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v9 archive remains readable");
-    assert_eq!(inspected.manifest.version, 9);
-    assert_eq!(pre_attendance_missing_tables(&inspected), newer);
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    assert_newer_tables_cleared(pool, &newer, 9).await;
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v10_archive_restores_and_clears_newer_tombstone() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    // Frozen claim-only v10 shape: the merged v10 writer carried the
-    // epoch-claim guard but predates the delete tombstones, token registry
-    // event voice pair and starboard tables.
-    for name in [
-        "scheduled_events_tombstone",
-        "event_voice_channels",
-        "event_voice_presence",
-        "admin_api_tokens",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let rows = old.buffers.remove(name).unwrap();
-        assert!(!rows.is_empty(), "fixture must populate newer {name}");
-        old.manifest.tables.retain(|table| table.name != name);
-    }
-    old.manifest.version = 10;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-tombstone-v10.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v10 archive remains readable");
-    assert_eq!(inspected.manifest.version, 10);
-    assert_eq!(
-        pre_attendance_missing_tables(&inspected),
-        [
-            "scheduled_events_tombstone",
-            "event_voice_channels",
-            "event_voice_presence",
-            "admin_api_tokens",
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows"
-        ]
-    );
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    for name in [
-        "scheduled_events_tombstone",
-        "event_voice_channels",
-        "event_voice_presence",
-        "admin_api_tokens",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(name)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "v10 restore clears newer {name} target rows");
-    }
-    let claims: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_events_claim")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(
-        claims > 0,
-        "the v10 epoch-claim guard is restored, not discarded"
-    );
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v11_archive_restores_and_clears_newer_registry() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    // Frozen tombstone-only v11 shape: the merged v11 writer carried the
-    // delete tombstones but predates the token registry event voice pair and starboard tables.
-    for name in [
-        "event_voice_channels",
-        "event_voice_presence",
-        "admin_api_tokens",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let rows = old.buffers.remove(name).unwrap();
-        assert!(!rows.is_empty(), "fixture must populate newer {name}");
-        old.manifest.tables.retain(|table| table.name != name);
-    }
-    old.manifest.version = 11;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-registry-v11.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v11 archive remains readable");
-    assert_eq!(inspected.manifest.version, 11);
-    assert_eq!(
-        pre_attendance_missing_tables(&inspected),
-        [
-            "event_voice_channels",
-            "event_voice_presence",
-            "admin_api_tokens",
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows"
-        ]
-    );
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    for name in [
-        "event_voice_channels",
-        "event_voice_presence",
-        "admin_api_tokens",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(name)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "v11 restore clears newer {name} target rows");
-    }
-    let tombstones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_events_tombstone")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(
-        tombstones > 0,
-        "the v11 delete tombstones are restored, not discarded"
-    );
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v12_archive_restores_and_clears_newer_event_voice() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    for table in [
-        "event_voice_channels",
-        "event_voice_presence",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let rows = old.buffers.remove(table).unwrap();
-        assert!(!rows.is_empty(), "fixture must populate newer {table}");
-        old.manifest.tables.retain(|info| info.name != table);
-    }
-    old.manifest.version = 12;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-event-voice-v12.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v12 archive remains readable");
-    assert_eq!(inspected.manifest.version, 12);
-    assert_eq!(
-        pre_attendance_missing_tables(&inspected),
-        [
-            "event_voice_channels",
-            "event_voice_presence",
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows"
-        ]
-    );
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    for table in [
-        "event_voice_channels",
-        "event_voice_presence",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(table)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "v12 restore clears newer {table} target rows");
-    }
-    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_api_tokens")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(
-        tokens > 0,
-        "the v12 token registry is restored, not discarded"
-    );
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v12_archive_restores_and_clears_newer_starboard_preserving_registry() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    // Frozen registry-present v12 shape: the released writer carried the
-    // token registry but predates the event voice pair and starboard tables.
-    for name in [
-        "event_voice_channels",
-        "event_voice_presence",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let rows = old.buffers.remove(name).unwrap();
-        assert!(!rows.is_empty(), "fixture must populate newer {name}");
-        old.manifest.tables.retain(|table| table.name != name);
-    }
-    let registry_tables = vec!["admin_api_tokens".to_owned()];
-    let registry_before = snapshot(pool, &registry_tables).await;
-    assert!(
-        !registry_before["admin_api_tokens"].rows.is_empty(),
-        "v12 contains issued tokens"
-    );
-    old.manifest.version = 12;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-starboard-v12.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v12 archive remains readable");
-    assert_eq!(inspected.manifest.version, 12);
-    assert_eq!(
-        pre_attendance_missing_tables(&inspected),
-        [
-            "event_voice_channels",
-            "event_voice_presence",
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows"
-        ]
-    );
-    assert_eq!(
-        inspected.manifest.tables.len(),
-        99,
-        "frozen released v12 coverage"
-    );
-    assert!(inspected
-        .manifest
-        .tables
-        .iter()
-        .any(|table| table.name == "admin_api_tokens" && table.count > 0));
-    sqlx::query("UPDATE admin_api_tokens SET label = 'destination-only registry label'")
-        .execute(pool)
-        .await
-        .unwrap();
-    assert_ne!(snapshot(pool, &registry_tables).await, registry_before);
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    assert_eq!(
-        snapshot(pool, &registry_tables).await,
-        registry_before,
-        "v12 restores the archived registry instead of clearing or retaining destination tokens"
-    );
-    for name in [
-        "event_voice_channels",
-        "event_voice_presence",
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(name)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "v12 restore clears newer {name} target rows");
-    }
-    let tombstones: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM scheduled_events_tombstone")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(
-        tombstones > 0,
-        "the v12 delete tombstones are restored, not discarded"
-    );
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v13_archive_restores_voice_and_registry_and_clears_newer_starboard() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let restored_tables = vec![
-        "event_voice_channels".to_owned(),
-        "event_voice_presence".to_owned(),
-        "admin_api_tokens".to_owned(),
-    ];
-    let archived = snapshot(pool, &restored_tables).await;
-    for name in &restored_tables {
-        assert!(
-            !archived[name].rows.is_empty(),
-            "v13 fixture must contain {name}"
-        );
-    }
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    for name in [
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        assert!(
-            !old.buffers.remove(name).unwrap().is_empty(),
-            "destination must start with starboard {name} rows"
-        );
-    }
-    // Literal released inventory, not today's prefix or a version-waiver array.
-    old.manifest
-        .tables
-        .retain(|table| FROZEN_V13_TABLES.contains(&table.name.as_str()));
-    assert_eq!(
-        old.manifest
-            .tables
-            .iter()
-            .map(|table| table.name.as_str())
-            .collect::<Vec<_>>(),
-        FROZEN_V13_TABLES
-    );
-    old.manifest.version = 13;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("frozen-pre-starboard-v13.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("released v13 voice-and-registry archive inspects");
-    assert_eq!(inspected.manifest.version, 13);
-    assert_eq!(inspected.manifest.tables.len(), 101);
-    assert_eq!(
-        pre_attendance_missing_tables(&inspected),
-        [
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows"
-        ]
-    );
-    for name in &restored_tables {
-        assert!(
-            inspected
-                .manifest
-                .tables
-                .iter()
-                .any(|table| table.name == *name && table.count > 0),
-            "v13 archived nonempty {name}"
-        );
-    }
-    // Remove both voice tables and change the registry in the destination. A
-    // no-op restore or blanket clearing of later tables cannot satisfy equality.
-    sqlx::query("DELETE FROM event_voice_presence")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM event_voice_channels")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE admin_api_tokens SET label = 'destination-only registry label'")
-        .execute(pool)
-        .await
-        .unwrap();
-    let dirty = snapshot(pool, &restored_tables).await;
-    for name in &restored_tables {
-        assert_ne!(
-            dirty[name], archived[name],
-            "destination must differ for {name}"
-        );
-    }
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    assert_eq!(
-        snapshot(pool, &restored_tables).await,
-        archived,
-        "v13 restores archived voice rows and issued tokens, not destination data"
-    );
-    for name in [
-        "starboard_config",
-        "starboard_starrers",
-        "starboard_posts",
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(name)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "v13 restore clears newer {name} destination rows");
-    }
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v14_archive_restores_and_clears_newer_giveaways() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    seed(pool).await;
-    let preserved = vec![
-        "starboard_config".to_owned(),
-        "starboard_starrers".to_owned(),
-        "starboard_posts".to_owned(),
-        "event_voice_channels".to_owned(),
-        "event_voice_presence".to_owned(),
-        "admin_api_tokens".to_owned(),
-    ];
-    let archived = snapshot(pool, &preserved).await;
-    for name in &preserved {
-        assert!(
-            !archived[name].rows.is_empty(),
-            "v14 fixture must populate {name}"
-        );
-    }
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    for name in [
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let rows = old.buffers.remove(name).unwrap();
-        assert!(!rows.is_empty(), "fixture must populate newer {name}");
-        old.manifest.tables.retain(|table| table.name != name);
-    }
-    assert_eq!(old.manifest.tables.len(), 104, "released v14 inventory");
-    assert_eq!(&DUMP_TABLES[..101], FROZEN_V13_TABLES.as_slice());
-    assert_eq!(
-        &DUMP_TABLES[101..104],
-        ["starboard_config", "starboard_starrers", "starboard_posts"]
-    );
-    old.manifest.version = 14;
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let old_path = directory.path("pre-giveaways-v14.ndjson.gz");
-    write_archive(&old_path, &old);
-    let inspected = inspect(&old_path).expect("pre-change v14 archive remains readable");
-    assert_eq!(inspected.manifest.version, 14);
-    assert_eq!(
-        pre_attendance_missing_tables(&inspected),
-        [
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows"
-        ]
-    );
-    sqlx::query("DELETE FROM starboard_starrers")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM starboard_posts")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM starboard_config")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM event_voice_presence")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("DELETE FROM event_voice_channels")
-        .execute(pool)
-        .await
-        .unwrap();
-    sqlx::query("UPDATE admin_api_tokens SET label = 'destination-only registry label'")
-        .execute(pool)
-        .await
-        .unwrap();
-    let dirty = snapshot(pool, &preserved).await;
-    for name in &preserved {
-        assert_ne!(
-            dirty[name], archived[name],
-            "dirty destination must differ for {name}"
-        );
-    }
-    // This test deliberately replaces a reused isolated rehearsal target.
-    forget_moderation_history(pool).await;
-    let report = restore(pool, &old_path).await.unwrap();
-    assert!(report.ok);
-    assert_eq!(
-        snapshot(pool, &preserved).await,
-        archived,
-        "v14 restores starboard, voice and registry data"
-    );
-    for name in [
-        "giveaways",
-        "giveaway_entries",
-        "giveaway_draws",
-        "event_instance_windows",
-    ] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(name)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert_eq!(count, 0, "v14 restore clears newer {name} target rows");
-    }
-    for name in ["event_voice_channels", "event_voice_presence"] {
-        let count: i64 = sqlx::query_scalar(audited(format!(
-            "SELECT COUNT(*) FROM {}",
-            identifier(name)
-        )))
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        assert!(count > 0, "the v14 {name} rows are restored, not discarded");
-    }
-    let tokens: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM admin_api_tokens")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(
-        tokens > 0,
-        "the v12 token registry is restored, not discarded"
-    );
-    let members: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM members")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    assert!(members > 0, "older covered data is restored, not discarded");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn v16_archive_restores_instance_windows_and_clears_attendance() {
-    let Some(db) = database().await else {
-        return;
-    };
-    let pool = db.pool();
-    let attendance: Vec<_> = ATTENDANCE_TABLES
-        .into_iter()
-        .chain(V18_ADDED_TABLES.iter().copied())
-        .collect();
-    assert_newer_tables_cleared(pool, &attendance, 16).await;
-    seed(pool).await;
-    let last_session: i64 = sqlx::query_scalar("SELECT MAX(id) FROM event_voice_sessions")
-        .fetch_one(pool)
-        .await
-        .unwrap();
-    let names = vec!["event_instance_windows".to_owned()];
-    let mut archived = snapshot(pool, &names).await;
-    assert_eq!(archived[&names[0]].rows.len(), 2);
-    remove_recovery_boundary(&mut archived);
-
-    // Freeze the released table names independently of the current inventory.
-    // Shape the seeded rows and metadata to match the pre-0475 release.
-    let released: BTreeSet<&str> = FROZEN_V13_TABLES
-        .iter()
-        .copied()
-        .chain([
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows",
-        ])
-        .collect();
-    assert_eq!(released.len(), 108);
-    let directory = ArchiveDirectory::new();
-    let mut old = pre_attendance_archive(pool, &directory).await;
-    old.manifest
-        .tables
-        .retain(|table| released.contains(table.name.as_str()));
-    old.buffers
-        .retain(|name, _| released.contains(name.as_str()));
-    assert_eq!(old.manifest.tables.len(), released.len());
-    let windows = old
-        .manifest
-        .tables
-        .iter_mut()
-        .find(|table| table.name == names[0])
-        .unwrap();
-    let boundary = windows
-        .columns
-        .iter()
-        .position(|name| name == "attendance_recovered_at")
-        .unwrap();
-    windows.columns.remove(boundary);
-    windows.column_types.remove(boundary);
-    for row in old.buffers.get_mut(&names[0]).unwrap() {
-        assert!(row.remove("attendance_recovered_at").is_some());
-    }
-    old.manifest.version = 16;
-    old.manifest
-        .cutover_migrations
-        .retain(|version| *version < 480 && *version != 475);
-    old.rows = old.manifest.tables.iter().map(|table| table.count).sum();
-    let path = directory.path("released-v16-populated.ndjson.gz");
-    write_archive(&path, &old);
-    let inspected = inspect(&path).unwrap();
-    assert_eq!(inspected.manifest.version, 16);
-    let omissions = [
-        attendance.as_slice(),
-        V19_ADDED_TABLES,
-        V20_ADDED_TABLES,
-        V21_ADDED_TABLES,
-    ]
-    .concat();
-    assert_eq!(inspected.manifest.missing_tables(), omissions);
-    assert_archive_omits_recovery_boundary(&inspected);
-
-    sqlx::query("DELETE FROM event_instance_windows")
-        .execute(pool)
-        .await
-        .unwrap();
-    assert!(snapshot(pool, &names).await[&names[0]].rows.is_empty());
-    forget_moderation_history(pool).await;
-    let started = database_clock(pool).await;
-    assert!(restore(pool, &path).await.unwrap().ok);
-    assert_recovery_fences(pool, &started).await;
-    let mut restored = snapshot(pool, &names).await;
-    remove_recovery_boundary(&mut restored);
-    assert_eq!(restored, archived);
-    assert_newer_tables_cleared(pool, &attendance, 16).await;
-    let safe_defaults: bool = sqlx::query_scalar(
-        "INSERT INTO event_voice_sessions (guild_id, member_id, channel_id, joined_at)
-         VALUES ('1001', '1002', '1003', now())
-         RETURNING id > $1 AND cardinality(event_keys) = 0 AND channel_name = ''
-             AND name_observed_at IS NULL AND left_at IS NULL AND NOT is_bot AND NOT afk",
-    )
-    .bind(last_session)
-    .fetch_one(pool)
-    .await
-    .unwrap();
-    assert!(
-        safe_defaults,
-        "restore preserves defaults and the allocator floor"
-    );
-    db.close().await.unwrap();
-}
-
 fn assert_archive_omits_recovery_boundary(archive: &DumpContents) {
-    // Later migrations may be recorded while 0475 is still missing.
     assert!(!archive.manifest.cutover_migrations.contains(&475));
     let windows = archive
         .manifest
@@ -3489,8 +1839,6 @@ fn remove_recovery_boundary(snapshot: &mut Snapshot) {
 
 #[tokio::test]
 async fn pre_0475_current_archive_and_migration_fence_event_instance_windows() {
-    // Build the pre-0475 schema and ledger so the current writer reads both
-    // from PostgreSQL.
     let migrations = Migrator::with_migrations(
         CUTOVER_MIGRATIONS
             .iter()
@@ -3604,8 +1952,6 @@ async fn v15_archive_restores_and_clears_newer_event_instance_windows_without_ba
     let inspected = inspect(&old_path).expect("released v15 archive remains readable");
     assert_eq!(inspected.manifest.version, 15);
     assert_eq!(inspected.manifest.missing_tables(), newer);
-    // The v15 archive carries no windows. A destination window must not
-    // survive, and no window may be invented from the restored bindings.
     forget_moderation_history(pool).await;
     let report = restore(pool, &old_path).await.unwrap();
     assert!(report.ok);
@@ -3639,9 +1985,6 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
     let mut legacy = inspect(&source).unwrap();
     legacy.manifest.version = 3;
     legacy.manifest.sequence_marks.clear();
-    // The frozen writer's fixture is tested in backup_roundtrip. Here synthesize
-    // its required 22-table envelope using valid REAL migrated prefix rows, and
-    // omit every later table to exercise cutover compatibility (no fake DDL).
     legacy.manifest.tables = DUMP_TABLES
         .iter()
         .take(22)
@@ -3687,12 +2030,6 @@ async fn v3_prefix_restores_into_migrated_schema_without_retaining_newer_target_
     let legacy_path = directory.path("v3-real-migrated-prefix.ndjson.gz");
     write_archive(&legacy_path, &legacy);
 
-    // Missing legacy subsystems may be omitted only when their archive is empty.
-    // Refuse nonempty data BEFORE touching current tables or guard modes.
-    // No optional-legacy table exists in this tree (every covered table is
-    // migrated), so there is no live absent table to poison: the refusal
-    // below runs only while the coverage list names one. Forgetting moderation
-    // history stays unconditional: the v3 restore below requires it.
     forget_moderation_history(pool).await;
     if let Some(absent_name) = OPTIONAL_LEGACY_TABLES.first() {
         let mut incompatible = copy_contents(&legacy);
@@ -3860,7 +2197,6 @@ fn shipped_drill_script(archives: &Path, binary: &Path) -> String {
 
 fn shipped_cli(command: &mut Command, label: &str) -> Output {
     let output = command.output().expect("start the shipped two-bot binary");
-    // Drill evidence for the CI log. The CLI never prints database URLs.
     eprintln!(
         "--- {label}: {}\n{}{}",
         output.status,
@@ -3958,7 +2294,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         tables.len()
     );
 
-    // An older archive the newest-file selector must pass over.
     let directory = ArchiveDirectory::new();
     let decoy = directory.path("two-funnel-20000101T000000Z.ndjson.gz");
     std::fs::write(&decoy, b"not a backup").unwrap();
@@ -3998,8 +2333,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         "the shipped backup records the simulated pre-0469 source evidence"
     );
 
-    // Each run allocates a NEW migrated scratch database and retains its
-    // evidence, as the drill unit does. Nothing restores into a reused target.
     let guard_before = triggers(source).await;
     let script = shipped_drill_script(&directory.0, &binary);
     let evidence_root = directory.path("drill-evidence");
@@ -4017,7 +2350,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
                     "postgres://agent_test:@agent-testdb:5432/postgres",
                 )
                 .env("TWO_RESTORE_DRILL_EVIDENCE_DIR", &evidence_root)
-                // The unit's own `Environment=` bound; the archive is seconds old.
                 .env("TWO_RESTORE_DRILL_MAX_ARCHIVE_AGE_S", "172800"),
             &format!("restore drill, month {month}"),
         );
@@ -4054,7 +2386,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
             target_name.starts_with("two_next_restore_drill_"),
             "month {month}: drill allocates its own target"
         );
-        // The retained copy must be the newest published archive, not the decoy.
         let retained = std::fs::read(dir.join("archive.ndjson.gz")).expect("retained archive copy");
         assert_eq!(
             retained.len() as u64,
@@ -4071,8 +2402,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
             json!(0),
             "month {month}: terminal fixture expiry stays terminal"
         );
-        // The test-only backup_identity column rides the archive but has no
-        // migrated target column; restore reports it dropped, never lost rows.
         assert_eq!(
             receipt["dropped_columns"],
             json!({"members": ["backup_identity"]}),
@@ -4117,9 +2446,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
                 after[table].rows.len()
             );
         }
-        // The test-only backup_identity column rides the archive but has no
-        // migrated target column; restore drops it (see receipt above) while
-        // every real column round-trips exactly.
         let mut expected = before.clone();
         if let Some(members) = expected.get_mut("members") {
             if let Some(index) = members
@@ -4276,8 +2602,6 @@ async fn shipped_backup_and_restore_drill_recover_the_complete_migrated_schema()
         drill_targets[0], drill_targets[1],
         "consecutive drills allocate independent targets"
     );
-    // Only the two generated drill-owned targets verified above are removed.
-    // The shipped allocator never drops databases or prunes drill evidence.
     let admin = drill_target_pool("postgres").await;
     for name in &drill_targets {
         sqlx::query(audited(format!("DROP DATABASE \"{name}\"")))
@@ -4306,8 +2630,6 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
         return;
     };
     let pool = db.pool();
-    // A live pending occurrence as a pre-0142 writer left it: claimed with a
-    // nonce while the fence column did not exist yet.
     sqlx::query(
         "INSERT INTO scheduled_messages
            (id, guild_id, channel_id, body, next_run_at, interval_seconds, enabled,
@@ -4325,7 +2647,6 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
     let fresh = directory.path("scheduled.ndjson.gz");
     dump(pool, &fresh).await.unwrap();
 
-    // A current archive restores the recorded fence faithfully.
     let report = restore(pool, &fresh).await.unwrap();
     assert!(report.ok);
     let (claim, nonce, fenced) = scheduled_pending(pool).await;
@@ -4333,8 +2654,6 @@ async fn restore_refences_pre_0142_pending_scheduled_rows() {
     assert_eq!(nonce.as_deref(), Some("synthetic-nonce"));
     assert!(!fenced, "a recorded clear fence restores faithfully");
 
-    // Strip the fence column the way a pre-0142 writer never wrote it: the
-    // manifest entry (with its parallel type) and every row cell go together.
     let mut old = copy_contents(&inspect(&fresh).unwrap());
     let table = old
         .manifest

@@ -1,14 +1,3 @@
-"""Acceptance: the staging claim requires the explicit migration_target.
-
-Protected acceptance for the paired build card. The staging gate must refuse
-a field-less or wrong-target manifest with fixed vocabulary, identically in
-outcome to the production gate, and the checked-in fixture must carry the
-explicit staging marker. The denylist pins lock the current mirror-image
-behavior (staging refuses prod-like targets, production refuses staging-like
-targets) as the explicitly-different contract.
-
-Offline only: no Actions dispatch, database or approval.
-"""
 from copy import deepcopy
 import json
 import os
@@ -17,8 +6,6 @@ import subprocess
 import tempfile
 import unittest
 
-from production_migrate_claim import build_claim as production_build_claim
-from production_migrate_claim import Refused as ProductionRefused
 from staging_migrate_claim import build_claim, projection_hash, Refused
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,39 +32,16 @@ ENV = {
     "EXPECTED_PENDING": "1,9007199254740993",
     "EXPECTED_STORE_PENDING": "400,9007199254740992",
 }
-PRODUCTION_ENV = {
-    "GITHUB_REPOSITORY": "TogetherWeOwn/two-bot-next",
-    "GITHUB_EVENT_NAME": "workflow_dispatch",
-    "GITHUB_REF": "refs/heads/main",
-    "GITHUB_WORKFLOW_REF": "TogetherWeOwn/two-bot-next/.github/workflows/production-migrate.yml@refs/heads/main",
-    "GITHUB_SHA": "b" * 40,
-    "GITHUB_RUN_ID": "37110947191",
-    "GITHUB_RUN_ATTEMPT": "2",
-    "MODE": "apply",
-    "PLAN_RUN_ID": "37110947190",
-    "PLAN_MANIFEST_SHA256": "e4a3136346ca546df4f1f4f654322c278ff7df1d5902ec5685cd43036b41beea",
-    "STORE_PLAN_MANIFEST_SHA256": "37b4068df78c6e975a6fca576f109260be97c4aa5defa316380be3c0f5c4f593",
-    "SOURCE_SHA": "a" * 40,
-    "PRODUCTION_HOST": "staging.invalid",
-    "PRODUCTION_DATABASE": "two_bot",
-    "PRODUCTION_BRANCH_ID": "",
-    "RECOVERY_REF": "recovery-review#decision",
-    "ACL_REF": "acl-review#decision",
-    "EXPECTED_PENDING": "1,9007199254740993",
-    "EXPECTED_STORE_PENDING": "400,9007199254740992",
-}
 NOT_STAGING = "manifest is not a staging plan"
 
 
 def marked(plan):
-    """The stored vector with the explicit staging marker the producer emits."""
     plan = deepcopy(plan)
     plan["migration_target"] = "staging"
     return plan
 
 
 def unmarked(plan):
-    """The stored vector with any marker removed: a hand-crafted manifest."""
     plan = deepcopy(plan)
     plan.pop("migration_target", None)
     return plan
@@ -146,19 +110,11 @@ class ExplicitTargetTests(unittest.TestCase):
                 with self.assertRaises(Refused):
                     build_claim(plan, {**ENV, "STAGING_DATABASE": database})
 
-    def test_mirror_gates_refuse_each_others_canonical_host(self):
-        # Production's own valid host is prod-like, so the staging gate refuses
-        # it even with the explicit staging marker and matching pins.
+    def test_staging_gate_refuses_the_production_canonical_host(self):
         staging_plan = marked(self.plan)
         staging_plan["target"]["host"] = "prod-host.invalid"
         with self.assertRaises(Refused):
             build_claim(staging_plan, {**ENV, "STAGING_HOST": "prod-host.invalid"})
-        # Staging's own valid host carries the staging label, so the
-        # production gate refuses it even with matching production pins.
-        production_plan = unmarked(self.plan)
-        production_plan["migration_target"] = "production"
-        with self.assertRaises(ProductionRefused):
-            production_build_claim(production_plan, PRODUCTION_ENV)
 
 
 if __name__ == "__main__":

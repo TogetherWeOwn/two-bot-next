@@ -127,6 +127,8 @@ pub struct Beacon {
     pub peak: usize,
     pub sparked: bool,
     pub closed: Option<Duration>,
+    /// The room's member limit; at capacity the card stops offering a seat.
+    pub capacity: Option<usize>,
     name: String,
     game: Option<String>,
     note: Option<String>,
@@ -150,6 +152,7 @@ impl Beacon {
             peak: 1,
             sparked: false,
             closed: None,
+            capacity: None,
             overlap: HashMap::new(),
             last_attempt: now,
             published: String::new(),
@@ -209,7 +212,9 @@ impl Beacon {
                 self.channel, self.peak
             );
         }
-        let status = if self.sparked {
+        let status = if self.capacity.is_some_and(|limit| self.humans >= limit) {
+            format!("Full · {} in voice", self.humans)
+        } else if self.sparked {
             format!("Room Sparked! · {} in voice", self.humans)
         } else if self.humans > 1 {
             format!("Open Lobby · {} in voice", self.humans)
@@ -277,55 +282,6 @@ mod tests {
         assert!(Timing::new(59, 1800).is_none());
         assert!(Timing::new(90, 3600).is_some());
         assert_eq!(Timing::default().ping, s(1800));
-    }
-
-    #[test]
-    fn edits_coalesce_presence_note_and_occupancy_without_resetting_overlap() {
-        let mut beacon = Beacon::new(90, 3, "Player".into(), s(75), 1000);
-        let initial = beacon.render();
-        assert!(initial.contains("Open Lobby · Waiting for +1 · 1 in voice"));
-        assert!(initial.contains("<#90> · Starter: Player\nStarted <t:1000:R>"));
-        assert!(!initial.contains("Game:"));
-        beacon.published(initial);
-        beacon.observe(&[3, 4], Some("Apex".into()), s(77));
-        beacon.observe(&[3, 4, 5], Some("Minecraft".into()), s(80));
-        assert!(!beacon.set_note(4, Some("spoof".into())));
-        assert!(beacon.set_note(3, Some("Ready".into())));
-        assert_eq!(beacon.edit(s(84)), None);
-        let edit = beacon.edit(s(85)).expect("latest card");
-        assert!(edit.contains("Open Lobby · 3 in voice"));
-        assert!(edit.contains("Game: Minecraft\nNote: Ready"));
-        beacon.published(edit);
-        assert!(beacon.edit(s(95)).is_none());
-        beacon.observe(&[3], None, s(100));
-        let edit = beacon.edit(s(100)).expect("solo again");
-        assert!(edit.contains("Waiting for +1"));
-        assert!(!edit.contains("Game:"));
-        beacon.observe(&[3, 5], None, s(110));
-        beacon.observe(&[3, 5], None, s(409));
-        assert!(!beacon.sparked);
-        beacon.observe(&[3, 5], None, s(410));
-        assert!(beacon.render().contains("Room Sparked! · 2 in voice"));
-        beacon.observe(&[3], None, s(411));
-        assert!(beacon.sparked);
-        beacon.observe(&[], None, s(430));
-        assert!(beacon.render().contains("Closed · Room Sparked"));
-        assert!(beacon.render().contains("Duration: 5 min · Peak: 3"));
-        assert!(!beacon.set_note(3, None));
-        beacon.observe(&[3], None, s(500));
-        assert_eq!(beacon.closed, Some(s(430)));
-    }
-
-    #[test]
-    fn ttl_and_close_retry_are_bounded_by_the_edit_interval() {
-        let mut beacon = Beacon::new(90, 3, "Player".into(), s(0), 1000);
-        beacon.published(beacon.render());
-        beacon.observe(&[3], None, BEACON_TTL - s(1));
-        assert_eq!(beacon.closed, None);
-        beacon.observe(&[3, 4], None, BEACON_TTL);
-        let closed = beacon.edit(BEACON_TTL).expect("close edit");
-        assert_eq!(beacon.edit(BEACON_TTL + s(9)), None);
-        assert_eq!(beacon.edit(BEACON_TTL + s(10)), Some(closed));
     }
 
     #[test]

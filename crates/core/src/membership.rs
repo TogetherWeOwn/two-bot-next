@@ -143,8 +143,6 @@ pub fn advance_observation(row: &mut StoredRow, hint: &str) {
     let Some(new) = valid_observation(hint) else {
         return;
     };
-    // An event without an observation may acquire one even before its actual
-    // occurrence. Only prior observation hints participate in the maximum.
     if metadata_observation(row).is_some_and(|old| old >= new) {
         return;
     }

@@ -28,6 +28,13 @@ still return the Container's own status/body. The coalesced arming attempt is
 released so later requests or startup can retry. This log is a monitoring outage
 signal, not a readiness sample or proof that a successor has been scheduled.
 
+An unreadable ownership record (`storage_unavailable`) fails closed without
+ending monitoring (production only). The tick does not probe or start the
+container, and it keeps its keepalive task so a later tick re-verifies ownership
+once storage recovers. Reattachment and the native backstop also stop the
+unverified process and re-arm the keepalive task that was pending. A denial
+(`not_owner`, `stale_keepalive`, a fence) still ends the chain.
+
 ### Threshold and notifications
 
 - `KEEPALIVE_SECONDS` defaults to 60. Without tuning, the alert threshold is
@@ -118,7 +125,7 @@ notification list, retry delivery or hold the next owned turn.
 
 This alert covers a running keepalive loop, not a missing Worker/alarm or a total
 monitoring outage. Separate external uptime checks are still needed for those
-failure modes. See [staging soak](staging-soak.md) for deployment readiness gates.
+failure modes.
 
 ### Offline verification
 

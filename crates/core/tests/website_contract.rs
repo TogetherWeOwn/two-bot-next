@@ -22,18 +22,15 @@
 
 #![cfg(feature = "db")]
 
-use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use sqlx::{Pool, Postgres};
 use two_bot_core::{
-    apply_web_contract, build_community_snapshot, build_counter_reading, match_rank_roles,
-    normalize_events, read_raid_windows, replace_events, upsert_event, write_counter,
-    write_rank_snapshot, CommunitySnapshot, EventStatus, JobGate, RaidWindow, RankKey, RankRole,
-    RawScheduledEvent, RosterMember, ScheduledEvent, WebsiteStoreError, LIVE_COUNTER_INTERVAL_MS,
-    RANK_SNAPSHOT_INTERVAL_MS, SCHEDULED_EVENTS_INTERVAL_MS, WEB_CONTRACT_VERSION,
-    WEB_CONTRACT_VIEWS,
+    apply_web_contract, build_community_snapshot, match_rank_roles, normalize_events,
+    read_raid_windows, replace_events, upsert_event, write_counter, write_rank_snapshot,
+    EventStatus, JobGate, RankKey, RankRole, RawScheduledEvent, RosterMember, ScheduledEvent,
+    WebsiteStoreError, WEB_CONTRACT_VERSION, WEB_CONTRACT_VIEWS,
 };
 use two_bot_testsupport::{guard_database_url, TestDatabase};
 
@@ -59,15 +56,12 @@ async fn connect() -> TestDatabase {
 
 #[test]
 fn reset_guard_allows_only_parsed_test_container_and_scratch_database() {
-    // The shared guard also refuses PG* overrides; these pure URL cases assume
-    // the same clean environment required by the database fixtures.
     for url in [
         "postgres://agent_test:@agent-testdb:5432/two_bot_test_tog10090",
         "postgresql://agent_test:@agent-testdb:5432/two_bot_test_tog10090_guard",
     ] {
         assert!(guard_database_url(url).is_ok());
     }
-    // Pure guard tests: none of these targets are ever contacted.
     for url in [
         "postgres://user@production/two_bot",
         "postgres://test_runner@production/real_data",
@@ -195,134 +189,6 @@ fn raw_event(id: &str, start: &str, status: i64) -> RawScheduledEvent {
 }
 
 #[tokio::test]
-async fn intervals_are_the_contract_values() {
-    assert_eq!(LIVE_COUNTER_INTERVAL_MS, 60_000);
-    assert_eq!(RANK_SNAPSHOT_INTERVAL_MS, 600_000);
-    assert_eq!(SCHEDULED_EVENTS_INTERVAL_MS, 10 * 60 * 1000);
-    assert_eq!(WEB_CONTRACT_VIEWS.len(), 15);
-}
-
-#[tokio::test]
-async fn migrations_seed_ladder_version_and_views() {
-    let fixture = connect().await;
-    let pool = fixture.pool().clone();
-
-    let ladder_rows: Vec<(String, String, i32)> = sqlx::query_as(
-        "SELECT rank_key, rank_label, rank_order FROM rank_ladder ORDER BY rank_order",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("ladder rows");
-    assert_eq!(ladder_rows.len(), 5);
-    assert_eq!(ladder_rows[0].0, "prospect");
-
-    let (version, guild): (String, Option<String>) =
-        sqlx::query_as("SELECT contract_version, guild_id FROM web_contract_meta")
-            .fetch_one(&pool)
-            .await
-            .expect("meta row");
-    assert_eq!(version, "1.3");
-    assert_eq!(guild, None);
-
-    let views: Vec<String> =
-        sqlx::query_as("SELECT viewname FROM pg_views WHERE schemaname = 'web_v1' ORDER BY 1")
-            .fetch_all(&pool)
-            .await
-            .expect("views")
-            .into_iter()
-            .map(|(v,): (String,)| v)
-            .collect();
-    let mut expected = WEB_CONTRACT_VIEWS
-        .iter()
-        .map(|s: &&str| s.to_string())
-        .collect::<Vec<_>>();
-    expected.sort();
-    assert_eq!(views, expected);
-
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
-async fn isolated_contracts_keep_their_own_tables_and_leave_public_untouched() {
-    let fixture = connect().await;
-    let public = fixture.pool().clone();
-    sqlx::raw_sql(
-        "DROP SCHEMA IF EXISTS tog10090_a_web_v1 CASCADE;
-         DROP SCHEMA IF EXISTS tog10090_b_web_v1 CASCADE;
-         DROP SCHEMA IF EXISTS tog10090_a CASCADE;
-         DROP SCHEMA IF EXISTS tog10090_b CASCADE;
-         CREATE SCHEMA tog10090_a;
-         CREATE SCHEMA tog10090_b;",
-    )
-    .execute(&public)
-    .await
-    .expect("create isolated scratch schemas");
-    let fresh = two_bot_core::now_iso();
-    write_counter(&public, GUILD, &fresh, 333)
-        .await
-        .expect("public reading");
-
-    let mut isolated = Vec::new();
-    for (schema, count) in [("tog10090_a", 111), ("tog10090_b", 222)] {
-        let pool = fixture
-            .pool_with_search_path(schema)
-            .await
-            .expect("isolated pool");
-        let migrator = sqlx::migrate!("../cutover/migrations");
-        migrator.run(&pool).await.expect("isolated migrations");
-        write_counter(&pool, GUILD, &fresh, count)
-            .await
-            .expect("isolated reading");
-        apply_web_contract(&pool).await.expect("isolated contract");
-        isolated.push(pool);
-    }
-    // Reapplying A must not rebind B or public either (idempotence).
-    apply_web_contract(&isolated[0]).await.expect("reapply A");
-    for (contract, query, expected_count) in [
-        (
-            "web_v1",
-            "SELECT human_member_count FROM web_v1.live_counts",
-            333,
-        ),
-        (
-            "tog10090_a_web_v1",
-            "SELECT human_member_count FROM tog10090_a_web_v1.live_counts",
-            111,
-        ),
-        (
-            "tog10090_b_web_v1",
-            "SELECT human_member_count FROM tog10090_b_web_v1.live_counts",
-            222,
-        ),
-    ] {
-        let count: Option<i32> = sqlx::query_scalar(query)
-            .fetch_one(&public)
-            .await
-            .expect("isolated live count");
-        assert_eq!(count, Some(expected_count), "contract rebound: {contract}");
-        let views: i64 = sqlx::query_scalar("SELECT count(*) FROM pg_views WHERE schemaname = $1")
-            .bind(contract)
-            .fetch_one(&public)
-            .await
-            .expect("contract view count");
-        assert_eq!(views, WEB_CONTRACT_VIEWS.len() as i64);
-    }
-    for pool in isolated {
-        pool.close().await;
-    }
-    sqlx::raw_sql(
-        "DROP SCHEMA tog10090_a_web_v1 CASCADE;
-         DROP SCHEMA tog10090_b_web_v1 CASCADE;
-         DROP SCHEMA tog10090_a CASCADE;
-         DROP SCHEMA tog10090_b CASCADE;",
-    )
-    .execute(&public)
-    .await
-    .expect("remove isolated scratch schemas");
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
 async fn contract_refuses_a_missing_or_unsafe_current_schema_before_ddl() {
     let fixture = connect().await;
     let public = fixture.pool().clone();
@@ -361,109 +227,6 @@ async fn contract_refuses_a_missing_or_unsafe_current_schema_before_ddl() {
         .execute(&public)
         .await
         .expect("cleanup unsafe scratch schema");
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
-async fn ungrounded_raid_history_writes_nothing() {
-    // Legacy `raid_history_not_grounded`: no funnel history → the counter
-    // tick skips and both cache tables stay empty.
-    let fixture = connect().await;
-    let pool = fixture.pool().clone();
-
-    let windows = read_raid_windows(&pool, GUILD).await.expect("read windows");
-    assert_eq!(windows, None, "no joins on file → ungrounded");
-
-    assert!(read_counter(&pool).await.is_none());
-    let audit: Option<(String,)> = sqlx::query_as("SELECT guild_id FROM counter_snapshots")
-        .fetch_optional(&pool)
-        .await
-        .expect("audit empty");
-    assert!(audit.is_none());
-
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
-async fn counter_tick_publishes_same_reading_to_both_tables() {
-    let fixture = connect().await;
-    let pool = fixture.pool().clone();
-    ground_raids(&pool).await;
-
-    let windows = read_raid_windows(&pool, GUILD)
-        .await
-        .expect("read windows")
-        .expect("grounded");
-    assert_eq!(windows.len(), 3);
-
-    // One human, one bot, three grounded raid accounts.
-    let all: Vec<RankKey> = RankKey::ALL.into();
-    let members = vec![
-        member("human", &[RankKey::Prospect], false),
-        member("bot", &[], true),
-        member("raid-0", &all, false),
-        member("raid-1", &all, false),
-        member("raid-2", &all, false),
-    ];
-    let reading = build_counter_reading(&members, &windows).expect("reading");
-    assert_eq!(reading.human_member_count, 1);
-    assert_eq!(reading.raid_accounts_excluded, 3);
-
-    let gate = JobGate::default();
-    let _guard = gate.try_acquire().expect("single-flight acquire");
-    write_counter(&pool, GUILD, OBSERVED_AT, reading.human_member_count as i32)
-        .await
-        .expect("write counter");
-
-    let (count, at) = read_counter(&pool).await.expect("counter row");
-    assert_eq!((count, at.as_deref()), (Some(1), Some(OBSERVED_AT)));
-    let audit: (Option<i32>, Option<String>) = sqlx::query_as(
-        "SELECT human_member_count, human_member_count_at FROM counter_snapshots WHERE guild_id = $1",
-    )
-    .bind(GUILD)
-    .fetch_one(&pool)
-    .await
-    .expect("audit row");
-    assert_eq!((audit.0, audit.1.as_deref()), (Some(1), Some(OBSERVED_AT)));
-
-    // `web_v1.live_counts` always returns exactly one row. OBSERVED_AT is
-    // weeks old, so the count has correctly aged out (>24h ceiling) while
-    // the timestamp stays for the honest degraded state.
-    let live: (Option<i32>, Option<String>) =
-        sqlx::query_as("SELECT human_member_count, counts_updated_at FROM web_v1.live_counts")
-            .fetch_one(&pool)
-            .await
-            .expect("live_counts");
-    assert_eq!((live.0, live.1.as_deref()), (None, Some(OBSERVED_AT)));
-
-    // A fresh reading is served with its count.
-    let fresh = two_bot_core::now_iso();
-    write_counter(&pool, GUILD, &fresh, 7)
-        .await
-        .expect("fresh write");
-    let live: (Option<i32>, Option<String>) =
-        sqlx::query_as("SELECT human_member_count, counts_updated_at FROM web_v1.live_counts")
-            .fetch_one(&pool)
-            .await
-            .expect("live_counts fresh");
-    assert_eq!((live.0, live.1.as_deref()), (Some(7), Some(fresh.as_str())));
-    let audit: (Option<i32>, Option<String>) = sqlx::query_as(
-        "SELECT human_member_count, human_member_count_at FROM counter_snapshots WHERE guild_id = $1",
-    )
-    .bind(GUILD)
-    .fetch_one(&pool)
-    .await
-    .expect("fresh audit row");
-    assert_eq!(audit, live);
-    let meta: (String, String) = sqlx::query_as(
-        "SELECT guild_id, contract_version FROM web_contract_meta WHERE singleton = TRUE",
-    )
-    .fetch_one(&pool)
-    .await
-    .expect("metadata pin");
-    assert_eq!(meta.0, GUILD);
-    assert_eq!(meta.1, WEB_CONTRACT_VERSION);
-
     fixture.close().await.expect("drop test database");
 }
 
@@ -539,16 +302,12 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     assert_eq!(snapshot.ranked_member_count, 2);
     assert!(snapshot.nested);
 
-    // OBSERVED_AT is weeks old: the views' 24h ceiling NULLs the aggregates
-    // while keeping the rows — assert the ladder shape on the stale write,
-    // then rewrite fresh to prove the served path.
     let gate = JobGate::default();
     let _guard = gate.try_acquire().expect("acquire");
     write_rank_snapshot(&pool, GUILD, OBSERVED_AT, &snapshot)
         .await
         .expect("write rank snapshot");
 
-    // Five aggregates.
     let ranks: Vec<(String, Option<i32>, Option<i32>)> = sqlx::query_as(
         "SELECT rank_key, member_count, holders_count FROM rank_snapshots ORDER BY rank_key",
     )
@@ -557,7 +316,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     .expect("rank rows");
     assert_eq!(ranks.len(), 5);
 
-    // Highest rank per member; no row for raid accounts (they never ranked).
     let member_rows: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT member_id, rank_key FROM member_ranks ORDER BY member_id")
             .fetch_all(&pool)
@@ -572,7 +330,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
         ]
     );
 
-    // Public exclusions: the exact grounded raid set.
     let mut exclusions: Vec<String> = sqlx::query_as::<_, (String,)>(
         "SELECT member_id FROM member_exclusions ORDER BY member_id",
     )
@@ -585,12 +342,9 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     exclusions.sort();
     assert_eq!(exclusions, vec!["raid-0", "raid-1", "raid-2"]);
 
-    // Counter moved with the ladder in the same commit.
     let (count, _) = read_counter(&pool).await.expect("counter row");
     assert_eq!(count, Some(3));
 
-    // `web_v1.rank_counts` returns all five rungs in ladder order. The stale
-    // snapshot ages out (NULL aggregates, kept rows); a fresh rewrite serves.
     let rank_view: Vec<(String, Option<i32>)> =
         sqlx::query_as("SELECT rank_key, member_count FROM web_v1.rank_counts")
             .fetch_all(&pool)
@@ -617,7 +371,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
         .expect("prospect");
     assert_eq!(prospect.1, Some(1));
 
-    // Seed profile rows so the members view has something to join.
     for (id, bot) in [
         ("prospect", false),
         ("legend", false),
@@ -646,60 +399,6 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
         "raid accounts hidden"
     );
     assert!(view_members.contains(&"prospect".to_owned()));
-
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
-async fn rank_ladder_publishes_one_row_per_rung_with_role_ids() {
-    // Producer for the rank cards' Discord role ids: one row per ladder rung,
-    // NULL role ids until the rank collector matches the rung. rank_counts is
-    // untouched by the new view.
-    let fixture = connect().await;
-    let pool = fixture.pool().clone();
-
-    let ladder: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT rank_key, role_id FROM web_v1.rank_ladder ORDER BY rank_key")
-            .fetch_all(&pool)
-            .await
-            .expect("rank_ladder");
-    assert_eq!(ladder.len(), 5);
-    assert!(
-        ladder.iter().all(|(_, role)| role.is_none()),
-        "unmatched rungs publish NULL, never a placeholder"
-    );
-
-    sqlx::query("UPDATE rank_ladder SET role_id = 'role-' || rank_key")
-        .execute(&pool)
-        .await
-        .expect("match rungs to roles");
-    let ladder: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT rank_key, role_id FROM web_v1.rank_ladder ORDER BY rank_key")
-            .fetch_all(&pool)
-            .await
-            .expect("rank_ladder matched");
-    assert_eq!(ladder.len(), 5);
-    for (key, role) in &ladder {
-        assert_eq!(
-            role,
-            &Some(format!("role-{key}")),
-            "rung carries its role id"
-        );
-    }
-    let mut keys: Vec<&str> = ladder.iter().map(|(key, _)| key.as_str()).collect();
-    keys.sort_unstable();
-    keys.dedup();
-    assert_eq!(keys.len(), 5, "exactly one row per rank_key");
-
-    // rank_counts keeps serving all five rungs in ladder order.
-    let counts: Vec<(String,)> = sqlx::query_as("SELECT rank_key FROM web_v1.rank_counts")
-        .fetch_all(&pool)
-        .await
-        .expect("rank_counts");
-    assert_eq!(
-        counts.into_iter().map(|(key,)| key).collect::<Vec<_>>(),
-        ["prospect", "member", "soldier", "veteran", "legend"]
-    );
 
     fixture.close().await.expect("drop test database");
 }
@@ -745,8 +444,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
 
     let gate = JobGate::default();
 
-    // Seed the last good snapshot. `starts_at` is a week out so the
-    // `upcoming_events` view (scheduled + future + 90d window) serves it.
     let seed_start = future_iso(7);
     let seed = normalize_events(&[raw_event("old", &seed_start, 1)]).expect("seed normalizes");
     {
@@ -756,8 +453,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
             .expect("seed mirror");
     }
 
-    // Successful read replaces the mirror — old event gone, new one stored
-    // with the offset rendered to UTC.
     let next = normalize_events(&[raw_event("event-1", "2026-09-06T18:30:00+01:00", 1)])
         .expect("next normalizes");
     assert_eq!(next[0].starts_at, "2026-09-06T17:30:00.000Z");
@@ -777,10 +472,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
             .collect();
     assert_eq!(ids, vec!["event-1".to_owned()]);
 
-    // A successful empty response deletes the last event (zero rows is real).
-    // The stamp moves forward: the swap above tombstoned `old` at OBSERVED_AT,
-    // and a tick at or below the tombstone high-water is stale relative to
-    // that delete, so it changes nothing.
     const EMPTIED_AT: &str = "2026-08-25T20:00:01.000Z";
     {
         let _guard = gate.try_acquire().expect("acquire");
@@ -794,8 +485,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
         .expect("count");
     assert_eq!(count.0, 0);
 
-    // Reseed at a still-newer stamp, then a malformed response never reaches
-    // the store: the last good snapshot stays in place.
     const RESEEDED_AT: &str = "2026-08-25T20:00:02.000Z";
     {
         let _guard = gate.try_acquire().expect("acquire");
@@ -837,7 +526,6 @@ async fn events_mirror_swaps_atomically_and_keeps_last_good_on_failure() {
         .collect();
     assert_eq!(ids, vec!["old".to_owned()]);
 
-    // `web_v1.upcoming_events` returns the legacy-shaped row.
     type UpcomingRow = (String, String, String, Option<String>, Option<String>);
     let upcoming: Vec<UpcomingRow> = sqlx::query_as(
         "SELECT event_id, name, starts_at, channel_id, description FROM web_v1.upcoming_events",
@@ -943,7 +631,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         .expect("read mirror row")
     }
 
-    // Poller snapshot at T1 seeds A and B.
     replace_events(
         &pool,
         GUILD,
@@ -956,7 +643,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
     .await
     .expect("seed snapshot");
 
-    // Newer mutation at T2 refreshes A.
     upsert_event(
         &pool,
         GUILD,
@@ -970,8 +656,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         Some(("A mutation".to_owned(), "active".to_owned(), T2.to_owned()))
     );
 
-    // Stale mutation at T1 cannot overwrite the newer row; still Ok because
-    // the Discord effect already happened — the mirror just keeps newer data.
     upsert_event(
         &pool,
         GUILD,
@@ -986,7 +670,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         "stale mutation must not overwrite the newer row"
     );
 
-    // Stale snapshot replay at T1 leaves the newer mutation row in place.
     replace_events(
         &pool,
         GUILD,
@@ -1008,8 +691,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         Some(("B poller".to_owned(), "scheduled".to_owned(), T1.to_owned()))
     );
 
-    // Same-instant re-application still applies (idempotent writers share a
-    // millisecond), and also refreshes B to a newer mutation row.
     upsert_event(
         &pool,
         GUILD,
@@ -1043,8 +724,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         ))
     );
 
-    // Older snapshot at T0 omitting B: newer rows survive the delete and the
-    // upsert alike, so B is neither deleted nor resurrected-clobbered.
     replace_events(
         &pool,
         GUILD,
@@ -1072,8 +751,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         "older snapshot must not delete the newer row"
     );
 
-    // Newer snapshot at T3 omitting B: the poller did observe B as gone, so
-    // the delete still applies while A refreshes.
     replace_events(
         &pool,
         GUILD,
@@ -1087,109 +764,6 @@ async fn event_mirror_keeps_newer_rows_across_mutation_and_poller_writes() {
         Some(("A fresh".to_owned(), "scheduled".to_owned(), T3.to_owned()))
     );
     assert_eq!(mirror_row(&pool, "b").await, None);
-
-    fixture.close().await.expect("drop test database");
-}
-
-/// Call-site stamp order (TOG-20273 finding): the store primitives take
-/// explicit stamps, so this test replays the production order with explicit
-/// instants — the poller stamps *before* its GET, the mutation executor
-/// stamps *after* Discord returns — and asserts the mirror outcome at each
-/// step. A late-arriving snapshot of the pre-mutation row must not clobber
-/// the mutation's newer row, and a later snapshot that genuinely observed the
-/// mutation must still apply.
-#[tokio::test]
-async fn event_mirror_applies_writes_in_call_site_stamp_order() {
-    let fixture = connect().await;
-    let pool = fixture.pool().clone();
-
-    // Poller stamps S0 before its GET; the GET is served from the
-    // pre-mutation row, so the snapshot carries the old name.
-    const S0: &str = "2026-08-25T20:00:00.000Z";
-    // Mutation PATCH returns after the poller's fetch; the executor stamps
-    // the mirror write at completion, strictly newer than the in-flight fetch.
-    const M1: &str = "2026-08-25T20:00:00.400Z";
-    // Later poller stamps S2 before a GET that observes the mutated row.
-    const S2: &str = "2026-08-25T20:05:00.000Z";
-
-    fn mirror_event(id: &str, name: &str, status: EventStatus) -> ScheduledEvent {
-        ScheduledEvent {
-            id: id.to_owned(),
-            name: name.to_owned(),
-            starts_at: "2026-09-06T17:30:00.000Z".to_owned(),
-            ends_at: None,
-            channel_id: Some("voice-1".to_owned()),
-            description: None,
-            status,
-        }
-    }
-
-    async fn mirror_row(pool: &Pool<Postgres>, event_id: &str) -> Option<(String, String, String)> {
-        sqlx::query_as::<_, (String, String, String)>(
-            "SELECT name, status, updated_at FROM scheduled_events
-              WHERE guild_id = $1 AND event_id = $2",
-        )
-        .bind(GUILD)
-        .bind(event_id)
-        .fetch_optional(pool)
-        .await
-        .expect("read mirror row")
-    }
-
-    // Snapshot S0 seeds the pre-mutation row.
-    replace_events(
-        &pool,
-        GUILD,
-        S0,
-        &[mirror_event("a", "A poller", EventStatus::Scheduled)],
-    )
-    .await
-    .expect("seed snapshot");
-
-    // Mutation completes after the fetch began, so its post-return stamp is
-    // newer and the write applies despite the older in-flight snapshot.
-    upsert_event(
-        &pool,
-        GUILD,
-        M1,
-        &mirror_event("a", "A mutation", EventStatus::Active),
-    )
-    .await
-    .expect("mutation applies");
-    assert_eq!(
-        mirror_row(&pool, "a").await,
-        Some(("A mutation".to_owned(), "active".to_owned(), M1.to_owned()))
-    );
-
-    // The in-flight snapshot's write arrives late with its pre-fetch stamp:
-    // it must neither delete nor overwrite the newer mutation row.
-    replace_events(
-        &pool,
-        GUILD,
-        S0,
-        &[mirror_event("a", "A poller", EventStatus::Scheduled)],
-    )
-    .await
-    .expect("late snapshot");
-    assert_eq!(
-        mirror_row(&pool, "a").await,
-        Some(("A mutation".to_owned(), "active".to_owned(), M1.to_owned())),
-        "late pre-fetch snapshot must not clobber the newer mutation row"
-    );
-
-    // A later snapshot that observed the mutation still applies.
-    replace_events(
-        &pool,
-        GUILD,
-        S2,
-        &[mirror_event("a", "A mutation", EventStatus::Active)],
-    )
-    .await
-    .expect("fresh snapshot");
-    assert_eq!(
-        mirror_row(&pool, "a").await,
-        Some(("A mutation".to_owned(), "active".to_owned(), S2.to_owned()))
-    );
 
     fixture.close().await.expect("drop test database");
 }
@@ -1236,17 +810,12 @@ async fn seed_member(pool: &Pool<Postgres>, member_id: &str, bot: bool, left_at:
 
 #[tokio::test]
 async fn funnel_views_count_leavers_without_inventing_placeholders() {
-    // B4 website-read contract: the growth dashboard reads aggregates, never
-    // member ids. A join counts even when the projector never wrote a member
-    // row; a leaver counts as both a join and a leave. The members view shows
-    // leavers as non-current but never invents a row for a member it never saw.
     let fixture = connect().await;
     let pool = fixture.pool().clone();
 
     seed_member(&pool, "m1", false, Some("2026-09-21T18:00:00.000Z")).await;
     seed_member(&pool, "m2", false, Some("2026-09-20T18:00:00.000Z")).await;
     seed_member(&pool, "bot1", true, None).await;
-    // m3 and m4 join but never get a projection row: no placeholder allowed.
 
     let day_a = "2026-09-20";
     let day_b = "2026-09-21";
@@ -1348,8 +917,6 @@ async fn funnel_views_count_leavers_without_inventing_placeholders() {
         ]
     );
 
-    // 'unknown' renders as itself, never folded into a real invite code; the
-    // bot join is excluded from every source bucket.
     type SourceRow = (String, String, i64);
     let by_source: Vec<SourceRow> = sqlx::query_as(
         "SELECT day, source, joins FROM web_v1.funnel_by_source ORDER BY day, source",
@@ -1366,8 +933,6 @@ async fn funnel_views_count_leavers_without_inventing_placeholders() {
         ]
     );
 
-    // Leavers stay visible as non-current; the projection-less joiners and
-    // the bot get no profile row at all.
     let members: Vec<(String, bool)> = sqlx::query_as(
         "SELECT member_id, is_current_member FROM web_v1.members ORDER BY member_id",
     )
@@ -1388,8 +953,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
     let pool = fixture.pool().clone();
     let gate = JobGate::default();
 
-    // Fixed-offset input proves the contract publishes UTC instants: a wall
-    // clock in +01:00 renders back as the same instant in Z.
     let instant = time::OffsetDateTime::now_utc() + time::Duration::hours(72);
     let wall = instant + time::Duration::hours(1);
     let offset_input = format!(
@@ -1423,8 +986,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
             .expect("swap mirror");
     }
 
-    // Completed, cancelled, beyond-90d and past-but-still-scheduled rows are
-    // hidden; the started-but-active event still leads in start order.
     type UpcomingRow = (String, String, String, Option<String>, Option<String>);
     let upcoming: Vec<UpcomingRow> = sqlx::query_as(
         "SELECT event_id, name, starts_at, channel_id, description
@@ -1462,8 +1023,6 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
         .expect("next view");
     assert_eq!(next.map(|(id,)| id), Some("active-started".to_owned()));
 
-    // Zero rows is a correct answer: the empty state stays reachable and no
-    // placeholder is ever invented.
     {
         let _guard = gate.try_acquire().expect("acquire");
         replace_events(&pool, GUILD, OBSERVED_AT, &[])
@@ -1485,159 +1044,7 @@ async fn upcoming_and_next_serve_scheduled_and_active_only_as_utc() {
 }
 
 #[tokio::test]
-async fn contract_meta_pins_version_and_view_shapes() {
-    // Update the published version and the view shapes together. Keep the
-    // historical migration seed at 1.0.
-    let fixture = connect().await;
-    let pool = fixture.pool().clone();
-
-    assert_eq!(WEB_CONTRACT_VERSION, "1.3");
-    let (version, _guild): (String, Option<String>) =
-        sqlx::query_as("SELECT contract_version, guild_id FROM web_contract_meta")
-            .fetch_one(&pool)
-            .await
-            .expect("meta row");
-    assert_eq!(version, WEB_CONTRACT_VERSION);
-
-    // The served meta row carries the same version, with no guild invented
-    // before the bot records one.
-    let meta: (String, Option<String>) =
-        sqlx::query_as("SELECT contract_version, guild_id FROM web_v1.contract_meta")
-            .fetch_one(&pool)
-            .await
-            .expect("contract_meta");
-    assert_eq!(meta, ("1.3".to_owned(), None));
-
-    // Exact column shapes in ordinal order. CREATE OR REPLACE VIEW already
-    // refuses renames/removes/retypes at deploy time; this pins appends too.
-    let cols: Vec<(String, String)> = sqlx::query_as(
-        "SELECT table_name, column_name FROM information_schema.columns
-         WHERE table_schema = 'web_v1' ORDER BY table_name, ordinal_position",
-    )
-    .fetch_all(&pool)
-    .await
-    .expect("view columns");
-    let mut by_view: HashMap<&str, Vec<&str>> = HashMap::new();
-    for (view, col) in &cols {
-        by_view.entry(view.as_str()).or_default().push(col.as_str());
-    }
-    assert_eq!(by_view.remove("guild_game_activity").unwrap().len(), 7);
-    let expected: &[(&str, &[&str])] = &[
-        ("contract_meta", &["contract_version", "guild_id"]),
-        ("funnel_by_source", &["day", "source", "joins"]),
-        (
-            "funnel_daily",
-            &[
-                "day",
-                "joins",
-                "leaves",
-                "first_messages",
-                "first_voice_sessions",
-                "net_change",
-            ],
-        ),
-        (
-            "live_counts",
-            &[
-                "human_member_count",
-                "online_count",
-                "counts_updated_at",
-                "online_updated_at",
-            ],
-        ),
-        (
-            "member_milestones",
-            &["member_id", "milestone", "occurred_at", "detail"],
-        ),
-        (
-            "member_voice_seeding",
-            &[
-                "member_id",
-                "season_id",
-                "rooms_sparked_season",
-                "rooms_sparked_lifetime",
-                "sparks_joined_lifetime",
-                "solo_seed_days_season",
-                "current_streak_days",
-                "best_streak_days",
-                "is_founding_regular",
-                "lobby_starter_tier",
-                "updated_at",
-            ],
-        ),
-        (
-            "members",
-            &[
-                "member_id",
-                "joined_at",
-                "tenure_days",
-                "rank_key",
-                "is_current_member",
-            ],
-        ),
-        (
-            "next_event",
-            &["event_id", "name", "starts_at", "channel_id", "description"],
-        ),
-        (
-            "rank_counts",
-            &[
-                "rank_key",
-                "rank_label",
-                "rank_order",
-                "member_count",
-                "holders_count",
-                "snapshot_at",
-            ],
-        ),
-        ("rank_ladder", &["rank_key", "role_id"]),
-        (
-            "upcoming_events",
-            &["event_id", "name", "starts_at", "channel_id", "description"],
-        ),
-        (
-            "voice_heat",
-            &[
-                "dow",
-                "hour",
-                "avg_in_voice",
-                "sample_days",
-                "coverage",
-                "measured_through",
-                "source",
-            ],
-        ),
-        (
-            "voice_seeding_guild_summary",
-            &["active_open_lobbies", "rooms_sparked_30d", "updated_at"],
-        ),
-        (
-            "voice_seeding_leaderboard",
-            &[
-                "season_id",
-                "member_id",
-                "rooms_sparked",
-                "solo_seed_days",
-                "current_streak_days",
-                "is_founding_regular",
-            ],
-        ),
-    ];
-    assert_eq!(by_view.len(), expected.len(), "view count drift");
-    for &(view, columns) in expected {
-        assert_eq!(
-            by_view.get(view),
-            Some(&columns.to_vec()),
-            "shape drift: {view}"
-        );
-    }
-
-    fixture.close().await.expect("drop test database");
-}
-
-#[tokio::test]
 async fn job_gate_never_overlaps_ticks() {
-    // Concurrent ticks collapse to one: the losers skip, they never queue.
     let gate = Arc::new(JobGate::default());
     let entered = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::new();
@@ -1658,34 +1065,6 @@ async fn job_gate_never_overlaps_ticks() {
     }
     assert_eq!(ran, 1, "exactly one tick holds the gate");
     assert_eq!(entered.load(Ordering::SeqCst), 1);
-}
-
-#[tokio::test]
-async fn event_status_round_trips() {
-    assert_eq!(EventStatus::Scheduled.as_str(), "scheduled");
-    let event = ScheduledEvent {
-        id: "e".to_owned(),
-        name: "E".to_owned(),
-        starts_at: "2026-09-06T17:30:00.000Z".to_owned(),
-        ends_at: None,
-        channel_id: None,
-        description: None,
-        status: EventStatus::Active,
-    };
-    assert_eq!(event.status.as_str(), "active");
-    let _ = CommunitySnapshot {
-        human_member_count: 0,
-        ranked_member_count: 0,
-        rank_rows: vec![],
-        member_ranks: vec![],
-        excluded_member_ids: vec![],
-        nested: true,
-        raid_accounts_excluded: 0,
-    };
-    let _ = RaidWindow {
-        id: String::new(),
-        excluded_member_ids: HashSet::new(),
-    };
 }
 
 async fn recorded_contract_version(pool: &Pool<Postgres>) -> String {

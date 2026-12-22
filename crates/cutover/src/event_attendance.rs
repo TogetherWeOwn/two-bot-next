@@ -124,7 +124,7 @@ pub async fn finalized_attendance(
         .bind(guild_id)
         .bind(event_key)
         .bind((MAX_SESSIONS + 1) as i64)
-        .bind(4096_i32) // maximum capture-stop history examined per row
+        .bind(4096_i32)
         .fetch_all(pool)
         .await?;
     let Some(first) = rows.first() else {

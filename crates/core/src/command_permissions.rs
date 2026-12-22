@@ -48,8 +48,6 @@ impl CommandPermission {
     #[must_use]
     pub fn allows(self, actor_permissions: Option<u64>) -> bool {
         self.required_permissions == 0
-            // These staff reads follow /export's Administrator OR
-            // Manage Guild contract. Preserve every legacy command's mask.
             || (matches!(self.command, "game-mix" | "stats")
                 && actor_permissions.is_some_and(|bits| bits & 8 != 0))
             || actor_permissions
@@ -163,9 +161,6 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 55] = [
         PERM_MANAGE_CHANNELS,
         None,
     ),
-    // Next-only private lockdown preview (`docs/lockdown-preview-spec.md`).
-    // Dark until the publication slice: adjudicated here so the router can
-    // refuse without `ManageChannels`, but with no published definition.
     row(
         48,
         "lockdown-preview",
@@ -173,9 +168,6 @@ pub const COMMAND_PERMISSIONS: [CommandPermission; 55] = [
         PERM_MANAGE_CHANNELS,
         None,
     ),
-    // Next-only private automod verdict preview (`docs/automod-preview-spec.md`).
-    // Dark until the publication slice: adjudicated here so the router can
-    // refuse without `ManageGuild`, but with no published definition.
     row(51, "automod-preview", BuiltinSlash, PERM_MANAGE_GUILD, None),
     row(
         47,

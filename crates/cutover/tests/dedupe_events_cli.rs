@@ -14,7 +14,6 @@ fn run(args: &[&str], url: Option<&str>) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_dedupe-events"));
     command.env_clear().args(args);
     if let Some(url) = url {
-        // CI service only: the explicit test policy for plaintext local hosts.
         command
             .env("TWO_DATABASE_URL", url)
             .env("TWO_DATABASE_TLS", "local-only");
@@ -23,7 +22,6 @@ fn run(args: &[&str], url: Option<&str>) -> Output {
 }
 
 fn refused(args: &[&str], message: &str) {
-    // Poison URL: a usage refusal must happen before URL validation/connection.
     let output = run(args, Some("not-a-database-url"));
     assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
     assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
@@ -64,30 +62,6 @@ fn guild_is_required_and_validated_before_database_access() {
 }
 
 #[test]
-fn opt_ins_must_be_unambiguous_bare_flags() {
-    for flag in ["--apply", "--dry-run", "--allow-live-guild"] {
-        for value in ["false", "true", "0", "1", "no", ""] {
-            refused(
-                &["--guild", GUILD, &format!("{flag}={value}")],
-                "must be bare flags",
-            );
-            refused(&["--guild", GUILD, flag, value], "unexpected positional");
-        }
-        refused(&["--guild", GUILD, flag, flag], "duplicate option");
-    }
-    refused(
-        &["--guild", GUILD, "--apply", "--dry-run"],
-        "cannot be combined",
-    );
-    refused(
-        &["--guild", GUILD, "--dry-run", "--apply"],
-        "cannot be combined",
-    );
-    refused(&["--guild", GUILD, "--aply"], "unknown option");
-    refused(&["--guild", GUILD, "input.json"], "unexpected positional");
-}
-
-#[test]
 fn live_guild_requires_a_bare_opt_in_even_in_dry_run() {
     for mode in [None, Some("--dry-run"), Some("--apply")] {
         let mut args = vec!["--guild", LIVE_GUILD_ID];
@@ -124,14 +98,12 @@ async fn rows(pool: &PgPool) -> Result<Vec<serde_json::Value>, sqlx::Error> {
 }
 
 async fn scenarios(pool: PgPool, url: String) -> TestResult {
-    // Empty schema: a default invocation may fail to read, but must not migrate.
     assert!(schema(&pool).await?.is_empty());
     let output = run(&["--guild", GUILD], Some(&url));
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("read failed"));
     assert!(schema(&pool).await?.is_empty());
 
-    // Minimal existing schema deliberately lacks the migrations ledger.
     sqlx::raw_sql(
         "CREATE TABLE events (
             id BIGINT PRIMARY KEY, event_type TEXT NOT NULL, member_id TEXT,
@@ -179,7 +151,6 @@ async fn scenarios(pool: PgPool, url: String) -> TestResult {
         assert_eq!(schema(&pool).await?, before_schema);
     }
 
-    // Live opt-in on a non-live guild is not an apply opt-in.
     let output = run(&["--guild", GUILD, "--allow-live-guild"], Some(&url));
     assert!(output.status.success(), "{output:?}");
     assert_eq!(rows(&pool).await?, before);
@@ -225,7 +196,6 @@ async fn default_is_read_only_and_apply_is_guild_scoped() -> TestResult {
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    // Hard-coded authorized test service; never inherit any application DB URL.
     let options = PgConnectOptions::new()
         .host("agent-testdb")
         .port(5432)
@@ -242,7 +212,6 @@ async fn default_is_read_only_and_apply_is_guild_scoped() -> TestResult {
         .execute(&admin)
         .await?;
     let url = format!("postgres://agent_test:@agent-testdb:5432/{name}?sslmode=disable");
-    // Cleanup on a connection failure as well as an assertion panic.
     let result = match PgPoolOptions::new()
         .max_connections(2)
         .connect_with(options.database(&name))

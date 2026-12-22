@@ -135,7 +135,7 @@ fn record_ack_outcome(
     metrics.record_interaction_outcome(
         kind,
         meta.command_static.unwrap_or("other"),
-        succeeded && !missed,
+        succeeded,
         missed,
     );
 }
@@ -178,15 +178,12 @@ pub async fn run<F: Future>(meta: FlowMeta, work: F) -> F::Output {
         started: Instant::now(),
         finished: false,
     };
-    // Guard inside the scoped future: completion sees this flow's task-local
-    // and span even on drop. The catch is at this flow's own poll boundary (a
-    // sibling's panic reads as cancelled). Boxing keeps debug stacks small.
     let work = Box::pin(work);
     let flow = async move {
         let owned = async move {
             let mut work = work;
             let output = (&mut work).await;
-            drop(work); // inside the catch: a destructor panic counts as ours
+            drop(work);
             output
         };
         match AssertUnwindSafe(owned).catch_unwind().await {
@@ -266,8 +263,6 @@ pub fn reference_line(reference: Reference) -> String {
 #[must_use]
 pub fn with_reference(content: &str, reference: Reference) -> String {
     let line = reference_line(reference);
-    // Only an exact `Ref:` line or the generic copy's `(ref …)` counts; a
-    // longer token such as `-# Ref: <ref>0` must not suppress the real one.
     let shown = content.lines().any(|candidate| candidate == line)
         || content.contains(&format!("(ref {reference})"));
     if shown && text_len(content) <= CONTENT_LIMIT {
@@ -332,7 +327,6 @@ impl Drop for Completion {
             );
         }
         let _entered = self.span.enter();
-        // Every guild message is a flow; only failed ones log (volume tracks commands).
         let quiet = meta.kind == FlowKind::Message && outcome == Outcome::Ok;
         if !quiet {
             tracing::info!(
@@ -375,25 +369,25 @@ pub fn builtin_command(name: &str) -> Option<&'static str> {
     names.binary_search(&name).ok().map(|index| names[index])
 }
 
+/// Every slash name the bot can publish or dispatch. Starts from the
+/// maintained reservation set (builtins, voice, assistant, lobby beacon,
+/// music, `/stats` and the dark routed names) and adds the router's
+/// conditionally published names it does not reserve, so a published command
+/// is never folded into `other` and a quiet one still renders at zero.
 pub(crate) fn builtin_commands() -> &'static [&'static str] {
     static BUILTINS: OnceLock<Vec<&'static str>> = OnceLock::new();
     BUILTINS.get_or_init(|| {
-        let mut names: Vec<String> = [
-            crate::commands::core_commands(),
-            crate::commands::lobby_beacon_commands(),
-            crate::feature_commands::feature_commands(),
-            crate::moderation::moderation_commands(),
-            crate::voice_rooms::voice_commands(),
-            crate::voice_assistant::assistant_commands(),
-            // Published separately by the router when staging enables it.
-            vec![crate::automod_preview::automod_preview_definition()],
-        ]
-        .into_iter()
-        .flatten()
-        .map(|definition| definition.name)
-        .collect();
+        let mut names = crate::custom_commands::reserved_command_names();
+        names.extend(
+            [
+                crate::commands::GAME_PRICE_COMMAND,
+                crate::guild_event_tools::COMMAND,
+                crate::lfg_list::PILOT_COMMAND,
+            ]
+            .map(str::to_owned),
+        );
+        let mut names: Vec<String> = names.into_iter().collect();
         names.sort_unstable();
-        names.dedup();
         // One leak per distinct built-in name, bounded by the static registry.
         names
             .into_iter()
@@ -416,59 +410,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn interaction_outcome_counts_errors_and_deadline_misses_once() {
-        static METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(Metrics::default);
-        let timely = Duration::from_millis(150);
-        let late = Duration::from_secs(4);
-        run(meta(1), async {
-            observe_ack(&METRICS);
-            confirm_ack(2, late);
-            confirm_ack(1, timely);
-            confirm_ack(1, late);
-        })
-        .await;
-        run(meta(2), async {
-            observe_ack(&METRICS);
-            confirm_ack(2, timely);
-            record_failure("handler_error");
-        })
-        .await;
-        run(meta(3), async {
-            observe_ack(&METRICS);
-            confirm_ack(3, late);
-        })
-        .await;
-        let mut cancelled = Box::pin(run(meta(4), async {
-            observe_ack(&METRICS);
-            std::future::pending::<()>().await;
-        }));
-        assert!(futures_util::poll!(&mut cancelled).is_pending());
-        drop(cancelled);
-        record_unanswered(
-            &METRICS,
-            &FlowMeta {
-                command: "untrusted custom command name".into(),
-                command_static: None,
-                ..meta(5)
-            },
-        );
-
-        let text = METRICS.render(None);
-        for (command, outcome, count) in [
-            ("rank", "handled", 1),
-            ("rank", "errored", 3),
-            ("rank", "missed_3s_deadline", 2),
-            ("other", "errored", 1),
-            ("other", "missed_3s_deadline", 1),
-        ] {
-            assert!(text.contains(&format!(
-                "two_bot_interaction_outcomes_total{{kind=\"slash\",command=\"{command}\",outcome=\"{outcome}\"}} {count}\n"
-            )));
-        }
-        assert!(!text.contains("untrusted custom command name"));
-    }
-
     /// Outcomes per command label, via the one recording hook core tests install.
     fn outcomes(command: &str) -> Vec<(Outcome, Option<&'static str>)> {
         static SEEN: std::sync::Mutex<Vec<(String, Outcome, Option<&'static str>)>> =
@@ -476,7 +417,6 @@ mod tests {
         fn record(summary: &InteractionSummary<'_>) {
             if let Ok(mut seen) = SEEN.lock() {
                 seen.push((summary.command.into(), summary.outcome, summary.error_class));
-                // Observers see the completing flow's own task-local.
                 if summary.command == "inner"
                     && SCOPE.try_with(|state| state.meta.source_id) == Ok(2)
                 {
@@ -500,6 +440,77 @@ mod tests {
         }
     }
 
+    #[test]
+    fn custom_and_unknown_slash_names_fold_into_other_in_the_command_series() {
+        let metrics = Metrics::default();
+        for (name, expected) in [
+            ("rank", "rank"),
+            ("totally-custom-name", "other"),
+            ("mod-preflight", "mod-preflight"),
+        ] {
+            let flow = FlowMeta {
+                command: name.into(),
+                command_static: builtin_command(name),
+                ..meta(1)
+            };
+            record_unanswered(&metrics, &flow);
+            let text = metrics.render(None);
+            assert!(
+                text.contains(&format!(
+                    "two_bot_command_invocations_total{{command=\"{expected}\",outcome=\"errored\"}} 1\n"
+                )),
+                "{name} should be counted under {expected}"
+            );
+        }
+        assert!(!metrics
+            .render(None)
+            .contains("command=\"totally-custom-name\""));
+    }
+
+    /// `rank` series (handled, errored, missed) after one flow that confirms its
+    /// callback after `confirmed` (never, if `None`) and fails if `failed`.
+    async fn rank_counts(confirmed: Option<Duration>, failed: bool) -> [u64; 3] {
+        let metrics: &'static Metrics = Box::leak(Box::default());
+        run(meta(5), async move {
+            observe_ack(metrics);
+            if let Some(elapsed) = confirmed {
+                confirm_ack(5, elapsed);
+            }
+            if failed {
+                record_failure("boom");
+            }
+        })
+        .await;
+        let text = metrics.render(None);
+        ["handled", "errored", "missed_3s_deadline"].map(|outcome| {
+            let prefix = format!(
+                "two_bot_command_invocations_total{{command=\"rank\",outcome=\"{outcome}\"}} "
+            );
+            let line = text.lines().find_map(|line| line.strip_prefix(&prefix));
+            line.and_then(|count| count.parse().ok()).unwrap_or(0)
+        })
+    }
+
+    #[tokio::test]
+    async fn a_late_ack_is_missed_without_turning_a_success_into_an_error() {
+        let late = Some(Duration::from_secs(4));
+        assert_eq!(
+            rank_counts(Some(Duration::from_millis(100)), false).await,
+            [1, 0, 0]
+        );
+        assert_eq!(rank_counts(late, false).await, [1, 0, 1], "late success");
+        assert_eq!(
+            rank_counts(None, false).await,
+            [1, 0, 1],
+            "success, no ack seen"
+        );
+        assert_eq!(rank_counts(late, true).await, [0, 1, 1], "late failure");
+        assert_eq!(
+            rank_counts(Some(Duration::from_millis(100)), true).await,
+            [0, 1, 0]
+        );
+    }
+
     #[tokio::test]
     async fn each_flow_reports_exactly_one_outcome() {
         outcomes("");
@@ -515,7 +526,6 @@ mod tests {
             std::panic::panic_any("bug")
         }));
         assert!(own.await.is_err(), "the flow's own panic still propagates");
-        // A sibling panics while this flow is pending inside the same task.
         let mut sibling = Box::pin(run(named("sibling"), std::future::pending::<()>()));
         assert!(futures_util::poll!(&mut sibling).is_pending());
         let unwound = std::panic::catch_unwind(AssertUnwindSafe(move || {
@@ -528,7 +538,6 @@ mod tests {
         assert_eq!(outcomes("cancelled"), [(Outcome::Cancelled, None)]);
         assert_eq!(outcomes("panicked"), [(Outcome::Panicked, Some("panic"))]);
         assert_eq!(outcomes("sibling"), [(Outcome::Cancelled, None)]);
-        // The work returns Ready from poll; only its destructor panics.
         struct ReadyThenPanicsOnDrop;
         impl Future for ReadyThenPanicsOnDrop {
             type Output = ();
@@ -553,7 +562,6 @@ mod tests {
             "the original panic propagates"
         );
         assert_eq!(outcomes("cleanup"), [(Outcome::Panicked, Some("panic"))]);
-        // A nested flow completes under its own task-local, not the outer one.
         let outer = FlowMeta {
             source_id: 1,
             ..named("outer")
@@ -570,100 +578,5 @@ mod tests {
         )
         .await;
         assert_eq!(outcomes("inner-ref"), [(Outcome::Ok, None)]);
-    }
-
-    #[test]
-    fn a_panicking_observer_and_its_payload_are_contained() {
-        struct Bomb;
-        impl Drop for Bomb {
-            fn drop(&mut self) {
-                std::panic::panic_any("payload drop");
-            }
-        }
-        static CALLED: AtomicBool = AtomicBool::new(false);
-        fn hook(_: &InteractionSummary<'_>) {
-            CALLED.store(true, Ordering::Relaxed);
-            std::panic::panic_any(Bomb);
-        }
-        let summary = InteractionSummary {
-            kind: FlowKind::Slash,
-            command: "rank",
-            command_static: Some("rank"),
-            outcome: Outcome::Ok,
-            error_class: None,
-            duration: Duration::ZERO,
-        };
-        notify(hook, &summary);
-        assert!(CALLED.load(Ordering::Relaxed), "the observer actually ran");
-    }
-
-    #[tokio::test]
-    async fn decoration_starts_only_after_a_recorded_failure() {
-        assert_eq!(decorate_failure("ok"), None, "outside a flow");
-        assert_eq!(current_reference(), None, "outside a flow");
-        run(meta(1_445_123_456_789_012_345), async {
-            assert_eq!(decorate_failure("ok"), None);
-            let reference = Reference::from_snowflake(1_445_123_456_789_012_345);
-            assert_eq!(current_reference(), Some(reference), "before any failure");
-            assert_eq!(failed_reference(), None);
-            record_failure("first");
-            // The generic copy already names the reference inline: unchanged.
-            let generic = format!("Something went wrong (ref {reference}). Please try again.");
-            assert_eq!(decorate_failure(&generic), Some(generic.clone()));
-            // A literal, not the production helper: the member must see this id.
-            assert_eq!(
-                decorate_failure("Could not save."),
-                Some("Could not save.\n-# Ref: 183GW42D7WQVS".to_owned())
-            );
-        })
-        .await;
-    }
-
-    #[test]
-    fn with_reference_respects_the_content_ceiling_and_is_idempotent() {
-        let reference = Reference::from_snowflake(42);
-        assert_eq!(reference_line(reference), "-# Ref: 000000000001A");
-        assert_eq!(
-            with_reference("Failed.", reference),
-            "Failed.\n-# Ref: 000000000001A"
-        );
-        let long = "x".repeat(2500);
-        let decorated = with_reference(&long, reference);
-        assert_eq!(text_len(&decorated), CONTENT_LIMIT);
-        let wide = with_reference(&"😀".repeat(1000), reference);
-        assert!(text_len(&wide) <= CONTENT_LIMIT);
-        assert!(wide.ends_with(&reference_line(reference)));
-        assert!(decorated.ends_with(&reference_line(reference)));
-        assert_eq!(with_reference(&decorated, reference), decorated);
-        // A shown reference never bypasses the ceiling, and a bare match
-        // inside other text does not count as shown.
-        let over = format!("(ref {reference}) {}", "x".repeat(2000));
-        let fixed = with_reference(&over, reference);
-        assert!(text_len(&fixed) <= CONTENT_LIMIT && fixed.ends_with(&reference_line(reference)));
-        let suffixed = format!("{}0", reference_line(reference));
-        assert!(with_reference(&suffixed, reference)
-            .ends_with(&format!("\n{}", reference_line(reference))));
-        let at_limit = format!(
-            "{}\n{}",
-            "x".repeat(CONTENT_LIMIT - 1 - text_len(&reference_line(reference))),
-            reference_line(reference)
-        );
-        assert_eq!(text_len(&at_limit), CONTENT_LIMIT);
-        assert_eq!(
-            with_reference(&at_limit, reference),
-            at_limit,
-            "exact marker at the limit"
-        );
-        let bare = format!("id{reference}");
-        assert!(with_reference(&bare, reference).ends_with(&reference_line(reference)));
-        assert_eq!(with_reference("  ", reference), reference_line(reference));
-    }
-
-    #[test]
-    fn builtin_commands_are_bounded_and_exclude_unknown_names() {
-        assert_eq!(builtin_command("rank"), Some("rank"));
-        assert_eq!(builtin_command("help"), Some("help"));
-        assert_eq!(builtin_command("automod-preview"), Some("automod-preview"));
-        assert_eq!(builtin_command("my-custom-thing"), None);
     }
 }

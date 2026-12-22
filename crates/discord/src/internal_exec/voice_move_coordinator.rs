@@ -88,7 +88,6 @@ impl<'a> VoiceMoveRoster<'a> {
             Arc::ptr_eq(epoch, expected_epoch).then_some(())?;
             let guild = Id::new(guild);
             (cache.guild(guild)?.unavailable() != Some(true)).then_some(())?;
-            // The rebuilt roster, not a possibly retained voice state, owns membership.
             let (mut source, mut count) = (None, 0u32);
             let roster = cache.guild_voice_states(guild);
             for user in roster.as_deref().into_iter().flatten() {
@@ -126,7 +125,6 @@ impl ActionExecutor {
         let [Some(guild), Some(member), Some(target)] = ids.map(parse) else {
             return no_evidence;
         };
-        // Only the queue wait can be cancelled here. The owner settles its own send.
         let Ok(_turn) = timeout_at(deadline, roster.turn.lock()).await else {
             return no_evidence;
         };
@@ -169,7 +167,6 @@ impl ActionExecutor {
             Ok(Moved) => VoiceMoveAttempt::new(Outcome::Moved, from),
             Ok(Denied) => VoiceMoveAttempt::new(Outcome::BotNotPermitted, from),
             Ok(Limited { retry_after_ms, .. }) => VoiceMoveAttempt::limited(retry_after_ms, from),
-            // Re-read once after a stale refusal, but never issue a second PATCH.
             Ok(Stale) => match self
                 .check_move(roster, ids_numeric, deadline, &ready, false)
                 .await
@@ -193,7 +190,6 @@ impl ActionExecutor {
         reserve: bool,
     ) -> Result<VoiceMoveProof, VoiceMoveAttempt> {
         let no_evidence = VoiceMoveAttempt::new(Outcome::DiscordUnavailable, None);
-        // Capture before the first REST read, not after collecting mixed facts.
         let epoch = {
             let _ready = ready().ok_or(no_evidence)?;
             roster.policy_epoch(guild).ok_or(no_evidence)?

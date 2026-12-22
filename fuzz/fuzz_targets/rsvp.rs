@@ -33,27 +33,20 @@ fn truncate_chars(s: &str) -> String {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Empty-partition base case: independent of the fuzzer input.
     let empty = partition_rsvps(&[]);
     assert_eq!(empty.counts(), (0, 0, 0));
     assert_eq!(empty.total(), 0);
 
-    // Empty-string base case for the idempotency constructors.
     assert_eq!(checkin_source_event_id("", ""), ":");
     assert_eq!(checkin_source(""), "event:");
     assert_eq!(checkin_idempotency_key("", ""), "event-attended::");
 
-    // Arbitrary bytes stay useful with invalid UTF-8: lossy conversion feeds
-    // every string-taking constructor below.
     let text = String::from_utf8_lossy(data);
     let mut fields: Vec<String> = text.split(['\0', '\n']).map(truncate_chars).collect();
     if fields.len() > MAX_FIELDS {
         fields.truncate(MAX_FIELDS);
     }
 
-    // --- Classification: pin the documented bot/human contract exactly.
-    // Any S5 classifier change must update this target on its own card; a
-    // silent semantic drift fails the fuzzer instead.
     for i in 0..fields.len() {
         let flag = i % 2 == 0;
         let first = checkin_classification(flag);
@@ -77,9 +70,6 @@ fuzz_target!(|data: &[u8]| {
         ));
     }
 
-    // --- Partition: bounded record sequence with forced user-id reuse over a
-    // 4-id synthetic pool, statuses cycling legacy order, then the partition
-    // invariants (total, counts, per-bucket order).
     let mut records = Vec::new();
     for (i, field) in fields.iter().take(MAX_RECORDS).enumerate() {
         let pool = (field.len() + i) % 4;
@@ -125,10 +115,6 @@ fuzz_target!(|data: &[u8]| {
     assert_eq!(totals.interested, expected_interested);
     assert_eq!(totals.declined, expected_declined);
 
-    // --- Idempotency-key constructors: consecutive field pairs as
-    // (occurrence, actor), exact-format plus determinism plus byte-bounded
-    // allocation. A trailing odd field pairs with the empty string so no
-    // input is silently dropped.
     let mut pairs = 0;
     let mut pair_iter = fields.iter().peekable();
     while pair_iter.peek().is_some() && pairs < MAX_IDEMPOTENCY_PAIRS {
@@ -149,7 +135,6 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(key, format!("event-attended:{occurrence}:{actor}"));
         assert_eq!(key, checkin_idempotency_key(occurrence, actor));
         assert!(key.starts_with("event-attended:"));
-        // Byte-bounded: truncated chars keep multibyte input within 4x.
         assert!(occurrence.len() <= MAX_FIELD_CHARS * 4);
         assert!(actor.len() <= MAX_FIELD_CHARS * 4);
         assert_eq!(
@@ -157,9 +142,6 @@ fuzz_target!(|data: &[u8]| {
             "event-attended:".len() + occurrence.len() + 1 + actor.len()
         );
 
-        // Metadata JSON round-trips the same arbitrary occurrence for every
-        // proof variant; the corpus deliberately includes quotes, backslashes
-        // and astral text to stress the escaping.
         let proof = PROOFS[pairs % PROOFS.len()];
         let metadata = checkin_metadata_json(occurrence, proof);
         let parsed: serde_json::Value =

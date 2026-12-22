@@ -1,6 +1,6 @@
 pub use opusic_c::ErrorCode as EncodeError;
 use opusic_c::{Application, Bandwidth, Bitrate, Channels, Encoder, InbandFec, SampleRate, Signal};
-use opusic_sys as _; // Pin the bundled native implementation.
+use opusic_sys as _;
 
 /// Interleaved float samples in 20 ms of 48 kHz stereo.
 pub const FRAME_SAMPLES: usize = 960 * 2;
@@ -68,7 +68,7 @@ mod tests {
         let len = encoder.encode(&mut pcm, &mut packet).unwrap();
         assert!((1..=MAX_PACKET_BYTES).contains(&len));
         assert_eq!(pcm, [1.0; FRAME_SAMPLES]);
-        assert!(matches!(packet[0], 0x7c | 0xfc)); // One 20 ms fullband stereo frame.
+        assert!(matches!(packet[0], 0x7c | 0xfc));
         pcm[0] = f32::NAN;
         assert!(encoder.encode(&mut pcm, &mut packet).is_err());
     }

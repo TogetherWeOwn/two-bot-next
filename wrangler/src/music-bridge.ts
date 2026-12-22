@@ -1,5 +1,3 @@
-// Private two-bot <-> TWO Music control hops (docs/music-voice-node-spike.md).
-// Workers only route; the receiver verifies the envelope and claims the nonce.
 import { boundedBody, MAX_CONTROL_BODY, PLAY_ROUTE, PLAY_WINDOW_MS } from "./music/control.ts";
 
 export const MUSIC_HOST = "music.internal";
@@ -11,17 +9,14 @@ function unavailable(): Response {
   return new Response(null, { status: 503, headers: { "cache-control": "no-store" } });
 }
 
-/** Exact "1" only; anything else, including absence, keeps music dark. */
 export function musicEnabled(env: { TWO_MUSIC_ENABLED?: string }): boolean {
   return env.TWO_MUSIC_ENABLED === "1";
 }
 
-/** A fresh request for `origin`, or undefined for anything but a plain control call. */
 export async function controlRequest(request: Request, origin: string, signal: AbortSignal): Promise<Request | undefined> {
   const url = new URL(request.url);
   if ((request.method !== "GET" && request.method !== "POST") || url.username || url.password
     || !url.pathname.startsWith("/internal/") || url.pathname.length > 2048
-    // No control route takes a query string: member text must never ride in a forwarded URL.
     || url.href.includes("?")) return;
   const body = await boundedBody(request, MAX_CONTROL_BODY, signal);
   if (!body) return;
@@ -35,11 +30,6 @@ export async function controlRequest(request: Request, origin: string, signal: A
   });
 }
 
-/**
- * Sends one control call under the caller's deadline. Only a 2xx relays its
- * content type and bounded body; a 4xx relays its bare status; anything else
- * and every failure is a bare 503.
- */
 export async function relayControl(send: (forward: Request) => Promise<Response>, forward: Request, signal: AbortSignal) {
   try {
     if (signal.aborted) return unavailable();

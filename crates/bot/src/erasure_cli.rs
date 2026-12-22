@@ -1,6 +1,5 @@
 //! Operator-only member erasure. No gateway, Discord calls, or migrations.
 
-// Operator command intentionally emits its dry-run/execute report to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
@@ -70,8 +69,6 @@ pub(crate) async fn dispatch(args: &[String]) -> i32 {
         eprintln!("erase-member: TWO_DATABASE_URL is required");
         return 1;
     };
-    // Shared parser refuses unknown query keys before driver diagnostics can
-    // disclose secrets. Never print connection/SQL errors or the target IDs.
     let db = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(db) => db,
         Err(_) => {

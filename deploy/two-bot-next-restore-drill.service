@@ -1,25 +1,3 @@
-# Monthly restore drill, paired with two-bot-next-restore-drill.timer.
-#
-#   sudo cp deploy/two-bot-next-restore-drill.{service,timer} /etc/systemd/system/
-#   sudo systemctl enable --now two-bot-next-restore-drill.timer
-#   sudo systemctl start two-bot-next-restore-drill      # run one now
-#
-# Restores the newest backup into the scratch database and checks the row
-# counts against the dump's own manifest. It exists because a backup nobody
-# has restored is a hypothesis, not a backup - and the way that fails is
-# silent: the nightly job goes green for six months and the file turns out
-# to be unreadable on the day it matters.
-#
-# This unit fails loudly. A red drill means the backups are not real, and it
-# is better to find that out on the 1st of the month than during an outage.
-#
-# Each invocation allocates a NEW migrated scratch database and retains all
-# previous targets/evidence. Never wipe history to make a repeated drill pass.
-# Operator installation requires the authorized agent-testdb test service and
-# /etc/two-bot-next/restore-drill.env (protected, not the shared backup.env):
-# TWO_RESTORE_DRILL_BOOTSTRAP_URL=postgres://agent_test:@agent-testdb:5432/postgres
-# No production/staging database, runtime role or source credential is accepted.
-
 [Unit]
 Description=Prove the two-bot-next backups can actually be restored
 After=two-bot-next-backup.service
@@ -27,8 +5,6 @@ OnFailure=two-bot-next-failure@%n.service
 
 [Service]
 Type=oneshot
-# Provision + migrate + restore into the scratch database; a hung drill is
-# killed after 2 hours (retained evidence stays, a later drill starts fresh).
 TimeoutStartSec=2h
 User=twobot
 Group=twobot
@@ -38,20 +14,11 @@ EnvironmentFile=/etc/two-bot-next/restore-drill.env
 StateDirectory=two-bot-next-restore-drills
 StateDirectoryMode=0700
 Environment=TWO_RESTORE_DRILL_EVIDENCE_DIR=/var/lib/two-bot-next-restore-drills
-# Newest archive must be younger than this (48 h: one missed nightly run).
 Environment=TWO_RESTORE_DRILL_MAX_ARCHIVE_AGE_S=172800
 ReadWritePaths=/var/lib/two-bot-next-restore-drills
 
-# Newest backup in the directory, refused BEFORE any database is provisioned
-# when it is missing, unreadable, or older than TWO_RESTORE_DRILL_MAX_ARCHIVE_AGE_S
-# (set above; a silently stopped nightly backup must not pass against an old file).
-# It prints one JSON verdict {"verdict","code","archive_age_s"} and a refusal
-# also prints the next action to stderr and exits 1. Codes: archive_fresh,
-# archive_stale, archive_missing, archive_unreadable, archive_from_future,
-# max_age_invalid. Read-only: no archive name, path or secret is printed.
 # systemd parses this line: `%%` is a literal `%`, `\\` a literal `\`, and
-# `${` would be substituted, so the script never uses it. `set -o pipefail` so
-# an empty directory refuses rather than running a restore against an empty path.
+# `${` would be substituted, so the script never uses it.
 ExecStart=/usr/bin/bash -o pipefail -c '\
   emit() { printf "{\\"verdict\\":\\"%%s\\",\\"code\\":\\"%%s\\",\\"archive_age_s\\":%%s}\\n" "$1" "$2" "$3"; }; \
   refuse() { emit refuse "$1" "$2"; echo "drill: refused: $3" >&2; exit 1; }; \

@@ -1,4 +1,3 @@
-/** Validate the grammar, then reject overwritten object members at any depth. */
 export function parseUniqueJson(text: string): unknown {
   const value: unknown = JSON.parse(text);
   const scopes: (Set<string> | null)[] = [];

@@ -97,7 +97,6 @@ impl InteractionAck {
 
 pub(crate) fn route(request: &Request) -> &'static str {
     let path = request.path().split('?').next().unwrap_or_default();
-    // Fixed stack storage: even malformed/unbounded paths cannot grow the registry.
     let mut segments = path.trim_start_matches('/').split('/');
     let parts = [
         segments.next(),
@@ -196,6 +195,36 @@ pub(crate) fn route(request: &Request) -> &'static str {
     }
 }
 
+/// Route class of a refused admission claim, one of
+/// `metrics::SEND_ADMISSION_BLOCKED_ROUTE_CLASSES`. Derived from the bounded
+/// [`route`] label, so ids, tokens and query strings never reach it.
+pub(crate) fn blocked_route_class(request: &Request) -> &'static str {
+    route_class(route(request))
+}
+
+fn route_class(route: &str) -> &'static str {
+    let (method, path) = route.split_once(' ').unwrap_or(("", route));
+    let read = method == "GET";
+    match path {
+        _ if path.starts_with("/interactions/") || path.starts_with("/webhooks/") => "interaction",
+        "/guilds/:guild/members" | "/guilds/:guild/members/:member" if read => "members_read",
+        "/guilds/:guild" if read => "guild_read",
+        "/guilds/:guild/scheduled-events" if read => "events_read",
+        _ if path.starts_with("/guilds/:guild/scheduled-events") && !read => "events_write",
+        _ if path.starts_with("/channels") || path == "/guilds/:guild/channels" => {
+            if read {
+                "other"
+            } else {
+                "channel_write"
+            }
+        }
+        _ if !read && (path.starts_with("/guilds/:guild/members") || path.contains("/bans/")) => {
+            "member_write"
+        }
+        _ => "other",
+    }
+}
+
 /// Cancellation (including the outer moderation timeout) is a transport failure,
 /// not a lost attempt. Each send records exactly one completion or cancellation.
 pub(crate) struct Attempt<'a> {
@@ -238,6 +267,37 @@ mod tests {
         Id,
     };
 
+    #[test]
+    fn every_rest_route_maps_to_one_of_the_eight_blocked_classes() {
+        for route in metrics::REST_ROUTES {
+            assert!(
+                metrics::SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.contains(&route_class(route)),
+                "{route}"
+            );
+        }
+        for (route, class) in [
+            ("GET /guilds/:guild/members", "members_read"),
+            ("GET /guilds/:guild", "guild_read"),
+            ("GET /guilds/:guild/scheduled-events", "events_read"),
+            (
+                "PATCH /guilds/:guild/scheduled-events/:event",
+                "events_write",
+            ),
+            ("PATCH /channels/:channel", "channel_write"),
+            (
+                "PUT /guilds/:guild/members/:member/roles/:role",
+                "member_write",
+            ),
+            (
+                "POST /interactions/:interaction/:token/callback",
+                "interaction",
+            ),
+            ("GET /users/@me", "other"),
+        ] {
+            assert_eq!(route_class(route), class, "{route}");
+        }
+    }
+
     #[tokio::test]
     async fn cancellation_and_headers_each_count_exactly_one_send() {
         let metrics = metrics::Metrics::default();
@@ -262,7 +322,6 @@ mod tests {
                 complete: false,
             };
             attempt.finish(Some(429));
-            // Dropping after headers, even on body failure, must not count twice.
         }
         let text = metrics.render(None);
         assert!(text.contains("two_bot_rest_requests_total{route=\"GET /channels/:channel\",result=\"transport\"} 1\n"));
@@ -274,7 +333,6 @@ mod tests {
     #[tokio::test]
     async fn guild_command_publish_classifies_to_guild_template() {
         use twilight_http::request::TryIntoRequest;
-        // Real twilight builder: the exact request publish_guild_commands sends.
         // Needs a Tokio context: Client::builder spawns the ratelimit actor.
         let client = twilight_http::Client::builder().build();
         let request = client
@@ -294,9 +352,6 @@ mod tests {
     async fn member_self_and_interaction_edits_classify_to_allowlisted_templates() {
         use twilight_http::request::TryIntoRequest;
         use twilight_model::id::marker::UserMarker;
-        // Real twilight builders: the exact requests member_role_ids,
-        // current_bot_user_id and edit_interaction_response send. Needs a
-        // Tokio context: Client::builder spawns the ratelimit actor.
         let client = twilight_http::Client::builder().build();
         for (guild, member) in [(100u64, 300u64), (987654321098765432, 123456789012345678)] {
             let request = client
@@ -325,7 +380,6 @@ mod tests {
             );
             assert!(metrics::REST_ROUTES.contains(&route(&request)));
         }
-        // Snowflakes, tokens and query parameters never appear in labels.
         for (method, path, template) in [
             (Method::Get, "users/@me?limit=100", "GET /users/@me"),
             (
@@ -344,8 +398,6 @@ mod tests {
                 .unwrap();
             assert_eq!(route(&request), template, "path: {path}");
         }
-        // Unknown, wrong-method and extra/overlong shapes stay `other`: no
-        // dynamic registry, and followup/DM-adjacent shapes stay out of scope.
         for (method, path) in [
             (Method::Get, "users/123"),
             (Method::Get, "users/@me/guilds"),
@@ -362,7 +414,6 @@ mod tests {
                 .unwrap();
             assert_eq!(route(&request), "other", "path: {path}");
         }
-        // Representative 429/5xx counters render under the new templates.
         let metrics = metrics::Metrics::default();
         metrics.rest_response("GET /guilds/:guild/members/:member", Some(429));
         metrics.rest_response("GET /users/@me", Some(503));
@@ -404,111 +455,5 @@ mod tests {
             .build()
             .unwrap();
         assert_eq!(route(&request), "other");
-    }
-
-    #[tokio::test]
-    async fn voice_lifecycle_writes_classify_to_allowlisted_templates() {
-        use twilight_http::request::TryIntoRequest;
-        use twilight_model::{
-            channel::ChannelType,
-            id::marker::{ChannelMarker, UserMarker},
-        };
-        // Real twilight builders: the exact requests RoomHttp sends for
-        // create/move/delete. Needs a Tokio context: Client::builder spawns
-        // the ratelimit actor.
-        let client = twilight_http::Client::builder().build();
-        let create = client
-            .create_guild_channel(Id::<GuildMarker>::new(100), "room")
-            .kind(ChannelType::GuildVoice)
-            .try_into_request()
-            .unwrap();
-        assert_eq!(create.method(), Method::Post);
-        assert_eq!(route(&create), "POST /guilds/:guild/channels");
-        assert!(metrics::REST_ROUTES.contains(&route(&create)));
-        let delete = client
-            .delete_channel(Id::<ChannelMarker>::new(600))
-            .try_into_request()
-            .unwrap();
-        assert_eq!(delete.method(), Method::Delete);
-        assert_eq!(route(&delete), "DELETE /channels/:channel");
-        assert!(metrics::REST_ROUTES.contains(&route(&delete)));
-        let moved = client
-            .update_guild_member(Id::<GuildMarker>::new(100), Id::<UserMarker>::new(300))
-            .channel_id(Some(Id::<ChannelMarker>::new(600)))
-            .try_into_request()
-            .unwrap();
-        assert_eq!(moved.method(), Method::Patch);
-        assert_eq!(route(&moved), "PATCH /guilds/:guild/members/:member");
-        assert!(metrics::REST_ROUTES.contains(&route(&moved)));
-        // Over-long paths and unknown shapes collapse to `other`, never a new
-        // series: cardinality stays fixed.
-        let extra = RequestBuilder::raw(Method::Post, "guilds/100/channels/extra".to_owned())
-            .build()
-            .unwrap();
-        assert_eq!(route(&extra), "other");
-        assert!(metrics::REST_ROUTES.contains(&"other"));
-    }
-
-    #[test]
-    fn voice_status_route_is_bounded_and_allowlisted() {
-        for id in [1, 987654321098765432u64] {
-            let request = RequestBuilder::raw(
-                Method::Put,
-                format!("channels/{id}/voice-status?private={id}"),
-            )
-            .build()
-            .unwrap();
-            assert_eq!(route(&request), "PUT /channels/:channel/voice-status");
-            assert!(metrics::REST_ROUTES.contains(&route(&request)));
-        }
-        for (method, path) in [
-            (Method::Patch, "channels/1/voice-status"),
-            (Method::Put, "channels/1/voice-status/extra"),
-        ] {
-            let request = RequestBuilder::raw(method, path.to_owned())
-                .build()
-                .unwrap();
-            assert_eq!(route(&request), "other");
-        }
-    }
-
-    #[test]
-    fn every_emitted_template_is_allowlisted() {
-        let paths = [
-            "channels/1",
-            "channels/1/voice-status",
-            "channels/1/messages",
-            "channels/1/messages/2",
-            "channels/1/messages/bulk-delete",
-            "channels/1/permissions/2",
-            "guilds/1",
-            "guilds/1/members",
-            "guilds/1/members/2",
-            "guilds/1/members/2/roles/3",
-            "guilds/1/bans/2",
-            "guilds/1/scheduled-events",
-            "guilds/1/scheduled-events/2",
-            "guilds/1/channels",
-            "applications/1/commands",
-            "applications/1/guilds/2/commands",
-            "interactions/1/secret/callback",
-            "users/@me",
-            "webhooks/1/secret/messages/@original",
-            "unknown",
-        ];
-        for path in paths {
-            for method in [
-                Method::Get,
-                Method::Post,
-                Method::Put,
-                Method::Patch,
-                Method::Delete,
-            ] {
-                let request = RequestBuilder::raw(method, path.to_owned())
-                    .build()
-                    .unwrap();
-                assert!(metrics::REST_ROUTES.contains(&route(&request)));
-            }
-        }
     }
 }

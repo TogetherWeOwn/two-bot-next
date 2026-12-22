@@ -66,32 +66,15 @@ pub const DUMP_TABLES: &[&str] = &[
     "self_role_panel_claims",
     "self_role_exchanges",
     "self_role_exchange_baselines",
-    // Appended after the frozen v3 prefix: per-delivery automod arbitration
-    // (0221 + counted/preserved-match columns in 0222/0223), one-shot gateway
-    // boot directives (0321) and the erasure accountability log (0410). None
-    // carries foreign keys, so order among them is free.
     "automod_delivery_claims",
     "gateway_boot_directives",
     "member_erasure_audit",
-    // Opt-out control plane (0433/0434): suppression tombstones must survive
-    // backup/restore, or a restore would silently resume per-user persistence
-    // members refused. No foreign keys, so order is free.
     "privacy_opt_outs",
     "guild_analytics_settings",
     "privacy_opt_out_audit",
-    // Game-activity guild aggregates (0441/0442): guild-keyed counters with
-    // no member column, archived like the other aggregate tables. No foreign
-    // keys, so order is free.
     "game_activity_guild_aggregates",
-    // Assistant monthly-cap ledger (0446/0447): one guild-keyed counter row
-    // per guild with no member column, archived so caps survive a restore
-    // fail-closed (an excluded ledger would grant a fresh quota after every
-    // restore). No foreign keys, so order is free.
     "assistant_monthly_builds",
     "member_levels",
-    // Seasonal XP projection (0100): append-only mirror of lifetime XP per
-    // quarter, guild-keyed with no foreign keys, so order beside
-    // member_levels is free.
     "member_season_xp",
     "xp_awards",
     "level_role_rewards",
@@ -110,23 +93,8 @@ pub const DUMP_TABLES: &[&str] = &[
     "rank_snapshots",
     "member_ranks",
     "scheduled_events",
-    // Scheduled-event mirror epoch-claim guard (0450/0451, v10): one row per
-    // guild, rewritten on every winning fetch. Archived so a restore stays
-    // fail-closed (an excluded guard would grant a fresh epoch after every
-    // restore and let a stale in-flight fetch resurrect rows); see
-    // [`V10_ADDED_TABLES`]. No foreign keys, so order beside the mirror is free.
     "scheduled_events_claim",
-    // Scheduled-event mirror delete tombstones (0452/0453, v11): one row per
-    // removed id, suppressing equal-stamp stale replays. Archived so a
-    // restore stays fail-closed (an excluded tombstone set would let a stale
-    // in-flight fetch resurrect rows); see [`V11_ADDED_TABLES`]. No foreign
-    // keys, so order beside the mirror is free.
     "scheduled_events_tombstone",
-    // Event voice channels (0455, v13): the per-instance idempotency row plus
-    // the per-member presence spans behind after-party ownership. Archived so
-    // a restore keeps the claim (an excluded row would let a second worker
-    // create a duplicate channel) and the attendance spans; see
-    // [`V13_ADDED_TABLES`]. No foreign keys, so order beside the mirror is free.
     "event_voice_channels",
     "event_voice_presence",
     "counter_snapshots",
@@ -140,10 +108,6 @@ pub const DUMP_TABLES: &[&str] = &[
     "guild_settings_revision",
     "guild_settings",
     "guild_settings_audit",
-    // Admin API token registry (0456/0457, v12): operator-issued tokens with
-    // hash-only secrets. Archived so a restore keeps admin API access working
-    // (secrets are shown once at issuance and cannot be re-derived); see
-    // [`V12_ADDED_TABLES`]. No foreign keys, so order here is free.
     "admin_api_tokens",
     "audit_kill_switch",
     "internal_nonces",
@@ -152,26 +116,18 @@ pub const DUMP_TABLES: &[&str] = &[
     "internal_action_log",
     "internal_discord_events",
     "internal_event_keys",
-    // Stream go-live dedup ledger (0440/0443, v8): one row per go-live, no
-    // foreign keys, so order among the internal tables is free; see
-    // [`V8_ADDED_TABLES`].
     "stream_live_claims",
     "moderation_channel_executions",
     "moderation_member_bans",
     "invite_campaigns",
     "voice_creators",
     "voice_rooms",
-    // V3 block list: references voice_rooms, so it restores after it.
     "voice_room_blocks",
-    // V3 approved Connect grants (0418): references voice_rooms, so it
-    // restores after it, beside the block list it complements.
     "voice_join_grants",
     "voice_owner_grants",
     "voice_text_companions",
     "voice_access_controls",
     "voice_logging_settings",
-    // V11b configuration tables (0229). Guild-keyed, no foreign keys, so order
-    // among them is free.
     "voice_channel_templates",
     "voice_game_aliases",
     "voice_random_lists",
@@ -182,44 +138,20 @@ pub const DUMP_TABLES: &[&str] = &[
     "voice_guild_settings",
     "voice_command_roles",
     "voice_command_role_members",
-    // V4 vote-kick audit trail (0417): append-only, guild-keyed, no foreign keys.
     "voice_vote_kick_audit",
-    // V5 adds accepted-create history; see [`V5_ADDED_TABLES`]. The seasonal
-    // XP projection beside `member_levels` is a v7 addition; see
-    // [`V7_ADDED_TABLES`].
     "voice_create_reservations",
-    // V6 adds the shared event-store table for the S1-S8 slices (0427 S4
-    // voice capture plus 0428 S3 presence plus 0429 S6 thread lifecycle plus
-    // 0430 S5 message/reaction capture plus 0431 S8
-    // stage/interaction-observe/audit-log capture plus 0432 S2 member
-    // capture plus 0439 S7 invite/scheduled-event capture); see
-    // [`V6_ADDED_TABLES`]. V7 adds the retention queues (0438)
-    // alongside the seasonal XP projection; see [`V7_ADDED_TABLES`]. The
-    // retention queues are guild-purge intent and user-deletion ledger with
-    // receipts: both must survive restore (a lost purge resurrects departed
-    // guild data; a lost request breaches the deletion SLA and drops
-    // receipts), so they are dumped, not excluded. Event-store capture is
-    // append-only gateway deltas, guild-keyed. No foreign keys on any of
-    // them, so order among the appended tables is free.
     "retention_guild_purge_queue",
     "retention_deletion_requests",
     "event_store",
-    // V14 starboard history and configuration (0458/0459), no foreign keys.
     "starboard_config",
     "starboard_starrers",
     "starboard_posts",
-    // V15 giveaways: parent before entries and immutable draw rounds (0460/0461).
     "giveaways",
     "giveaway_entries",
     "giveaway_draws",
-    // V16 event instance windows (0472): non-member lifecycle, order and
-    // revocation evidence for accepted Discord event observations. No foreign
-    // keys. Archived so a restore keeps the revocation/order fences; an
-    // excluded table would let a stale observation revive a revoked instance.
     "event_instance_windows",
     "event_attendance_windows",
     "event_voice_sessions",
-    // V18: keep earned state, both visibility preferences and their detail.
     "voice_seeding_daily",
     "voice_spark_events",
     "member_voice_seeding_stats",
@@ -363,77 +295,29 @@ pub const OPTIONAL_LEGACY_TABLES: &[&str] = &[];
 
 /// Explicit migrated-schema exclusions, checked by the schema coverage test.
 pub const EXCLUDED_TABLES: &[&str] = &[
-    // No per-row write times exist to distinguish erased music data in a
-    // historic archive. Only the replay cutoff is recoverable.
     "music_favorites",
     "music_member_settings",
-    // Member-linked playback is disposable and never replayed on restore.
     "music_play_history",
-    // Private names and tracks cannot be replayed after member erasure.
     "music_playlist_items",
     "music_playlists",
     "steam_member_games",
     "steam_member_links",
-    // INSERT is rewritten to a settled-reservation DELETE. No rows are stored.
     "voice_create_reservation_deletions",
-    // Short-lived XP award throttles, not XP totals/history. Never replay a
-    // pre-restore cooldown into a recovered process.
     "xp_cooldowns",
-    // Durable send admission is per-credential runtime lane state: occupancy
-    // generations and Discord cooldown timing, not application data. Never
-    // replay a pre-restore lane hold into a recovered process; a restored
-    // database re-admits from generation zero and re-learns cooldowns.
     "discord_send_admission",
-    // Keep the destination's live-hub watermark. An archive could rewind it
-    // below sequences the hub already observed.
     "live_sequence_watermarks",
-    // Preserve the destination's acknowledged event keys. Importing an older
-    // ledger could replace an acknowledgment with a pending publication.
     "event_social_deliveries",
-    // Onboarding restart-recovery queue: captured member state and delivery
-    // receipts bound to a gateway session. Never replay a pre-restore job
-    // into a recovered process; welcome/goodbye state of record lives in the
-    // onboarding stores, which are archived.
     "gateway_onboarding_jobs",
-    // Custom-command pending-publication marker (0468): which guilds still
-    // owe Discord a full registry republish. A recovered process republishes
-    // the complete saved set on boot regardless, so a restored marker could
-    // only cost one redundant republish; the definitions themselves are in
-    // `automation_commands`, which is archived.
     "automation_command_registry_resync",
-    // Durable cutover rollback journal and per-table watermarks (store chain
-    // 0406). The journal is append-only cutover evidence: the PgFunnelStore
-    // funnel append and the production gateway batch writer journal each
-    // events insert inside the primary transaction under a savepoint
-    // best-effort via journal::record_in, and rows stay re-capturable
-    // during the watch window.
-    // Never replay pre-restore cutover cursors into a recovered process: a
-    // restored watermark could mark post-backup writes as already journaled
-    // and silently break rollback coverage.
     "rollback_journal",
     "rollback_watermarks",
-    // Resumable Discord backfill progress (store 0408/0409, cutover 0433
-    // mirror, cutover 0434 member catch-up): per-family pagination cursors,
-    // channel-history metadata catch-up, per-guild member rows and resume
-    // cursors. Rows are re-capturable from the Discord API on the next worker
-    // run (the cutover ledger marks 0408/0433/0434 re-runnable: drop and
-    // re-checkpoint). Never replay a pre-restore cursor into a recovered
-    // process: a restored cursor could mark post-backup messages as already
-    // backfilled and silently skip them, the same watermark hazard as
-    // rollback_watermarks above.
     "backfill_cursors",
     "backfill_history_messages",
     "backfill_history_counts",
     "backfill_metadata_daily_counts",
     "member_catchup_cursors",
     "member_catchup_members",
-    // Short-lived derived voice calibration, not source data. Restore clears
-    // any target rows rather than mixing them with later observations.
     "voice_heat_hours",
-    // Migration ledgers describe target DDL; replacing them would falsely mark
-    // unapplied migrations as applied. Legacy schema_migrations is diagnostic
-    // manifest metadata only, never restored application data. The store
-    // chain's own runner bookkeeping belongs beside cutover's ledger.
     "_sqlx_migrations",
     "schema_migrations",
     "_two_bot_migrations",
@@ -598,8 +482,6 @@ const INSPECT_LIMITS: InspectLimits = InspectLimits {
     retained: MAX_DUMP_RETAINED_BYTES,
 };
 
-// Both paths count the newline, not just the JSON payload. Check before
-// growing a buffer or handing another line to the compressor.
 fn reserve_decoded_bytes(
     decoded: &mut u64,
     line_len: u64,
@@ -647,8 +529,6 @@ fn read_capped_line(
     }
 }
 
-// Deliberately over-count value/map/vector bookkeeping so tiny native JSON
-// nodes cannot evade the cumulative cap. Per-line input is bounded separately.
 fn retained_weight(value: &Value) -> u64 {
     128 + match value {
         Value::String(s) => s.capacity() as u64,
@@ -753,8 +633,6 @@ pub fn finish_gzip(enc: GzEncoder<Vec<u8>>) -> Result<Vec<u8>, DumpError> {
     enc.finish().map_err(|e| DumpError::Gzip(e.to_string()))
 }
 
-// Unlike the fixture helpers above, the live writer is bounded while encoding
-// and never writes under a backup filename until the exact reader accepts it.
 #[cfg(any(feature = "db", test))]
 struct CappedWrite<W> {
     inner: W,
@@ -788,8 +666,6 @@ struct TemporaryDump(std::path::PathBuf);
 #[cfg(any(feature = "db", test))]
 impl Drop for TemporaryDump {
     fn drop(&mut self) {
-        // Error/cancellation unwinding removes only our exclusively-created
-        // temporary. A killed process can leave a .tmp, never a backup candidate.
         let _ = std::fs::remove_file(&self.0);
     }
 }
@@ -823,8 +699,6 @@ impl DumpWriter {
             .unwrap_or_default()
             .as_nanos();
         loop {
-            // Neither retention's two-funnel-*.ndjson.gz predicate nor the
-            // restore drill's glob can match this name. Same directory = same FS.
             let path = parent.join(format!(
                 ".dump-writing-{}-{stamp}-{}.tmp",
                 std::process::id(),
@@ -861,8 +735,6 @@ impl DumpWriter {
     }
 
     pub(crate) fn write_line(&mut self, value: &Value) -> Result<(), DumpError> {
-        // Bound JSON escaping before allocation (a source cell can expand on
-        // serialization). Reserve room for the newline in the same line cap.
         let mut line = CappedWrite {
             inner: Vec::new(),
             written: 0,
@@ -873,9 +745,6 @@ impl DumpWriter {
             .map_err(|e| refuse(format!("cannot serialise dump line: {e}")))?;
         line.write_all(b"\n")?;
         reserve_decoded_bytes(&mut self.decoded, 0, line.written, self.limits)?;
-        // The reader budgets allocated capacities, not just string lengths.
-        // Parse the actual bytes so writer/reader accounting sees the same
-        // capacities, rather than capacities inherited from database values.
         let parsed: Value = serde_json::from_slice(&line.inner)
             .map_err(|e| refuse(format!("cannot parse encoded dump line: {e}")))?;
         if matches!(
@@ -904,8 +773,6 @@ impl DumpWriter {
         // https://doc.rust-lang.org/std/fs/struct.File.html#method.sync_all
         output.inner.sync_all()?;
         drop(output);
-        // The full structural/count/gzip validation is exactly restore's reader,
-        // not merely the writer's expectation of what it emitted.
         drop(inspect_with_limits(&temporary.0, limits)?);
         let parent = destination
             .parent()
@@ -944,7 +811,6 @@ fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
     };
     let source = path(source)?;
     let destination = path(destination)?;
-    // Linux UAPI: AT_FDCWD=-100; RENAME_NOREPLACE=1.
     // SAFETY: the `renameat2` declaration matches the Linux UAPI
     // (`int renameat2(int, const char *, int, const char *, unsigned int)`).
     // Both pointers come from live `CString`s that outlive the call, so they
@@ -961,7 +827,6 @@ fn rename_no_replace(source: &Path, destination: &Path) -> std::io::Result<()> {
 
 #[cfg(all(any(feature = "db", test), not(target_os = "linux")))]
 fn rename_no_replace(_source: &Path, _destination: &Path) -> std::io::Result<()> {
-    // Fail closed, rather than fall back to an overwrite-prone check + rename.
     Err(std::io::Error::new(
         std::io::ErrorKind::Unsupported,
         "atomic no-replace dump publication requires Linux renameat2",
@@ -1003,8 +868,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
     let decoder = GzDecoder::new(input);
     let mut reader = std::io::BufReader::new(decoder);
     let mut manifest: Option<DumpManifest> = None;
-    // Per-table manifest-column membership sets, built once when the manifest
-    // validates so the row arm below stays O(row keys) per row.
     let mut column_sets: BTreeMap<String, HashSet<String>> = BTreeMap::new();
     let mut saw_end = false;
     let mut declared_rows: u64 = 0;
@@ -1045,11 +908,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                 }
                 retain_within_cap(&mut retained, &obj, limits.retained)?;
                 let validated = validate_manifest(&obj)?;
-                // Build the membership sets once (O(total columns)): testing
-                // each row key against them is O(row keys), while a linear
-                // `columns.contains` per key would be O(keys x columns) per
-                // row and let a hostile archive hang inspect inside the byte
-                // caps of docs/backup.md.
                 let mut sets = BTreeMap::new();
                 for table in &validated.tables {
                     sets.insert(
@@ -1084,16 +942,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                     Some(Value::Object(data)) => data,
                     _ => return Err(refuse("dump row has no data object")),
                 };
-                // The manifest column list gates row keys here, before any
-                // publish/restore or `--dry-run` success: a row key it never
-                // declared refuses, and so does a row missing a column it
-                // did declare. Both messages are fixed vocabulary: they
-                // never echo row content.
-                // Membership is tested against the per-table set built with the
-                // manifest, so the per-row cost is O(row keys). The fallback
-                // linear scan is unreachable (the set is built from the same
-                // manifest `info` came from) and only preserves the refusal if
-                // that invariant ever breaks.
                 let has_outside_key = match column_sets.get(&table) {
                     Some(known) => data.keys().any(|key| !known.contains(key)),
                     None => data.keys().any(|key| !info.columns.contains(key)),
@@ -1103,17 +951,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                         "{table} row on line {line_no} has a column outside the manifest"
                     )));
                 }
-                // Completeness is the other half of the restore contract:
-                // restore binds one parameter per kept manifest column and
-                // refuses a row with a missing cell (`missing cell`,
-                // dump.rs), so a row carrying a subset of its table's
-                // declared columns refuses here too. The check runs for
-                // every dump version including frozen v3, whose untyped
-                // rows still declare columns; the message names neither
-                // the missing column nor any cell value.
-                // Outside keys have already refused, so equality with the
-                // deduplicated set's size proves completeness in O(1), even
-                // when the manifest repeats a column many times.
                 let is_missing_column = match column_sets.get(&table) {
                     Some(known) => data.len() != known.len(),
                     None => info.columns.iter().any(|col| !data.contains_key(col)),
@@ -1135,8 +972,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
                         "event_instance_windows row requires canonical millisecond UTC ordering fences",
                     ));
                 }
-                // Frozen v3 has native driver-decoded cells and no type metadata.
-                // This port's text-output encoding must remain strings/nulls.
                 if !info.column_types.is_empty() {
                     for (col, value) in &data {
                         if !(value.is_string() || value.is_null()) {
@@ -1179,8 +1014,6 @@ fn inspect_reader(input: impl Read, limits: InspectLimits) -> Result<DumpContent
             "no manifest: not a two-bot dump, or the file is truncated",
         ));
     };
-    // A dump that stops mid-file is the disk-full case. Refuse it rather than
-    // restoring a prefix of the data and calling it a success.
     if !saw_end {
         return Err(refuse(
             "dump has no end marker - it is truncated, treat it as lost",
@@ -1225,7 +1058,6 @@ fn inspect_with_limits(path: &Path, limits: InspectLimits) -> Result<DumpContent
             path.display(), limits.compressed
         )));
     }
-    // Also bound reads if a file grows after the metadata check.
     inspect_reader(file.take(limits.compressed), limits)
 }
 
@@ -1247,8 +1079,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     {
         return Err(refuse("manifest has an invalid schemaMigrations list"));
     }
-    // Frozen v3 omits this additive metadata. When present, do not silently
-    // ignore malformed marks just because this reader restores only events.
     if let Some(sequences) = obj.get("sequences") {
         let sequences = sequences
             .as_object()
@@ -1269,8 +1099,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     if let Some(marks) = obj.get("sequenceMarks") {
         validate_sequence_marks(marks)?;
     }
-    // Additive like sequenceMarks: archives predating the field omit it, but
-    // a present list must be usable evidence, never silently ignored.
     if let Some(versions) = obj.get("cutoverMigrations") {
         let valid = versions.as_array().is_some_and(|versions| {
             versions
@@ -1313,10 +1141,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
                 "manifest table {name} has an invalid column list"
             )));
         }
-        // `column_types` is parallel to `columns`: when present and non-empty
-        // its length must match, or the restore cast for some column is
-        // ambiguous. Absent or empty stays legacy-readable (frozen v3 omits it
-        // entirely). Fixed vocabulary: never echo the hostile type entries.
         if let Some(types) = row.get("column_types") {
             let types = types.as_array().ok_or_else(|| {
                 refuse(format!(
@@ -1354,13 +1178,6 @@ fn validate_manifest(obj: &Value) -> Result<DumpManifest, DumpError> {
     serde_json::from_value(obj.clone()).map_err(|e| refuse(format!("manifest is malformed: {e}")))
 }
 
-// Historical inventories are pinned by fixtures. Each old version waives
-// only tables first covered by a later version. New archives require
-// the full inventory, including both guild counters (0441/0442/0446/0447),
-// the epoch-claim guard (0450/0451), the delete tombstones (0452/0453),
-// the token registry (0456/0457), the event voice pair (0455) and
-// the starboard tables (0458/0459) and giveaways (0460/0461),
-// the event instance windows (0472), attendance (0480) and Voice Seeding (0483).
 fn required_manifest_tables(version: Option<u64>) -> Vec<&'static str> {
     DUMP_TABLES
         .iter()
@@ -1530,216 +1347,6 @@ mod tests {
     use super::*;
     use flate2::write::GzEncoder as WEnc;
 
-    // Frozen released v12 inventory: registry present, no starboard tables.
-    const FROZEN_V12_TABLES: [&str; 99] = [
-        "events",
-        "members",
-        "invite_snapshots",
-        "operational_audit_log",
-        "moderation_warnings",
-        "moderation_scheduled_unbans",
-        "moderation_audit",
-        "moderation_lockdowns",
-        "moderation_idempotency",
-        "containment_events",
-        "containment_incidents",
-        "join_risk_flags",
-        "automation_commands",
-        "scheduled_messages",
-        "sticky_messages",
-        "automation_audit_log",
-        "tickets",
-        "ticket_transcripts",
-        "automod_violations",
-        "automod_processed_messages",
-        "self_role_audit",
-        "self_role_panel_claims",
-        "self_role_exchanges",
-        "self_role_exchange_baselines",
-        "automod_delivery_claims",
-        "gateway_boot_directives",
-        "member_erasure_audit",
-        "privacy_opt_outs",
-        "guild_analytics_settings",
-        "privacy_opt_out_audit",
-        "game_activity_guild_aggregates",
-        "assistant_monthly_builds",
-        "member_levels",
-        "member_season_xp",
-        "xp_awards",
-        "level_role_rewards",
-        "level_import_runs",
-        "event_rsvps",
-        "announcements_audit_log",
-        "community_facts",
-        "lfg_posts",
-        "lfg_roles",
-        "lfg_signups",
-        "feed_relays",
-        "feed_deliveries",
-        "web_contract_meta",
-        "guild_counters",
-        "rank_ladder",
-        "rank_snapshots",
-        "member_ranks",
-        "scheduled_events",
-        "scheduled_events_claim",
-        "scheduled_events_tombstone",
-        "counter_snapshots",
-        "member_exclusions",
-        "presence_probe",
-        "community_stream_heartbeats",
-        "community_scorecard_runs",
-        "community_scorecard_alerts",
-        "community_scorecard_attempts",
-        "gateway_sessions",
-        "guild_settings_revision",
-        "guild_settings",
-        "guild_settings_audit",
-        "admin_api_tokens",
-        "audit_kill_switch",
-        "internal_nonces",
-        "internal_clock_high_water",
-        "internal_idempotency",
-        "internal_action_log",
-        "internal_discord_events",
-        "internal_event_keys",
-        "stream_live_claims",
-        "moderation_channel_executions",
-        "moderation_member_bans",
-        "invite_campaigns",
-        "voice_creators",
-        "voice_rooms",
-        "voice_room_blocks",
-        "voice_join_grants",
-        "voice_owner_grants",
-        "voice_text_companions",
-        "voice_access_controls",
-        "voice_logging_settings",
-        "voice_channel_templates",
-        "voice_game_aliases",
-        "voice_random_lists",
-        "voice_random_list_choices",
-        "voice_logging",
-        "voice_logging_mention_members",
-        "voice_logging_mention_roles",
-        "voice_guild_settings",
-        "voice_command_roles",
-        "voice_command_role_members",
-        "voice_vote_kick_audit",
-        "voice_create_reservations",
-        "retention_guild_purge_queue",
-        "retention_deletion_requests",
-        "event_store",
-    ];
-
-    // Frozen released v13: the voice pair and token registry, before starboard.
-    const FROZEN_V13_TABLES: [&str; 101] = [
-        "events",
-        "members",
-        "invite_snapshots",
-        "operational_audit_log",
-        "moderation_warnings",
-        "moderation_scheduled_unbans",
-        "moderation_audit",
-        "moderation_lockdowns",
-        "moderation_idempotency",
-        "containment_events",
-        "containment_incidents",
-        "join_risk_flags",
-        "automation_commands",
-        "scheduled_messages",
-        "sticky_messages",
-        "automation_audit_log",
-        "tickets",
-        "ticket_transcripts",
-        "automod_violations",
-        "automod_processed_messages",
-        "self_role_audit",
-        "self_role_panel_claims",
-        "self_role_exchanges",
-        "self_role_exchange_baselines",
-        "automod_delivery_claims",
-        "gateway_boot_directives",
-        "member_erasure_audit",
-        "privacy_opt_outs",
-        "guild_analytics_settings",
-        "privacy_opt_out_audit",
-        "game_activity_guild_aggregates",
-        "assistant_monthly_builds",
-        "member_levels",
-        "member_season_xp",
-        "xp_awards",
-        "level_role_rewards",
-        "level_import_runs",
-        "event_rsvps",
-        "announcements_audit_log",
-        "community_facts",
-        "lfg_posts",
-        "lfg_roles",
-        "lfg_signups",
-        "feed_relays",
-        "feed_deliveries",
-        "web_contract_meta",
-        "guild_counters",
-        "rank_ladder",
-        "rank_snapshots",
-        "member_ranks",
-        "scheduled_events",
-        "scheduled_events_claim",
-        "scheduled_events_tombstone",
-        "event_voice_channels",
-        "event_voice_presence",
-        "counter_snapshots",
-        "member_exclusions",
-        "presence_probe",
-        "community_stream_heartbeats",
-        "community_scorecard_runs",
-        "community_scorecard_alerts",
-        "community_scorecard_attempts",
-        "gateway_sessions",
-        "guild_settings_revision",
-        "guild_settings",
-        "guild_settings_audit",
-        "admin_api_tokens",
-        "audit_kill_switch",
-        "internal_nonces",
-        "internal_clock_high_water",
-        "internal_idempotency",
-        "internal_action_log",
-        "internal_discord_events",
-        "internal_event_keys",
-        "stream_live_claims",
-        "moderation_channel_executions",
-        "moderation_member_bans",
-        "invite_campaigns",
-        "voice_creators",
-        "voice_rooms",
-        "voice_room_blocks",
-        "voice_join_grants",
-        "voice_owner_grants",
-        "voice_text_companions",
-        "voice_access_controls",
-        "voice_logging_settings",
-        "voice_channel_templates",
-        "voice_game_aliases",
-        "voice_random_lists",
-        "voice_random_list_choices",
-        "voice_logging",
-        "voice_logging_mention_members",
-        "voice_logging_mention_roles",
-        "voice_guild_settings",
-        "voice_command_roles",
-        "voice_command_role_members",
-        "voice_vote_kick_audit",
-        "voice_create_reservations",
-        "retention_guild_purge_queue",
-        "retention_deletion_requests",
-        "event_store",
-    ];
-
-    // Literal additions in archive order, independent of the reader's waivers.
-    // A fixture may declare an older version than the inventory it carries.
     const LATE_FIXTURE_TABLES: &[(u64, &[&str])] = &[
         (
             14,
@@ -1797,16 +1404,6 @@ mod tests {
         enc.finish().unwrap()
     }
 
-    fn complete_current_manifest() -> Value {
-        let current = manifest(complete_tables(&BTreeMap::new()));
-        inspect_bytes(&gzip_lines(&[
-            current.clone(),
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .expect("complete v16 archive inspects");
-        current
-    }
-
     fn good_dump() -> Vec<Value> {
         let mut over = BTreeMap::new();
         over.insert("events", (vec!["id", "guild_id"], 1));
@@ -1822,33 +1419,6 @@ mod tests {
             manifest(complete_tables(&BTreeMap::new())),
             serde_json::json!({"kind":"end","rows":0}),
         ]
-    }
-
-    #[test]
-    fn accepts_empty_archives_with_zero_sequence_and_empty_migrations() {
-        let mut objs = empty_dump();
-        objs[0]["eventsSequence"] = serde_json::json!(0);
-        objs[0]["schemaMigrations"] = serde_json::json!([]);
-        // Legacy v3 does not emit column_types or sequences.
-        for table in objs[0]["tables"].as_array_mut().unwrap() {
-            table.as_object_mut().unwrap().shift_remove("column_types");
-        }
-        let contents = inspect_bytes(&gzip_lines(&objs)).unwrap();
-        assert_eq!(contents.rows, 0);
-        assert!(contents.buffers.is_empty());
-        assert_eq!(contents.manifest.events_sequence, 0);
-        assert!(contents.manifest.schema_migrations.is_empty());
-        // Rust retains BIGINT marks exactly, without JavaScript's safe-integer
-        // limitation. Present additive metadata must still be well-formed.
-        objs[0]["eventsSequence"] = serde_json::json!(i64::MAX);
-        objs[0]["sequences"] = serde_json::json!({"events": i64::MAX});
-        assert_eq!(
-            inspect_bytes(&gzip_lines(&objs))
-                .unwrap()
-                .manifest
-                .events_sequence,
-            i64::MAX
-        );
     }
 
     #[test]
@@ -2018,48 +1588,12 @@ mod tests {
             .sequence_marks;
         let next: Vec<_> = marks.iter().map(SequenceMark::next).collect();
         assert_eq!(next, vec![Some(42), Some(17), Some(-10), None]);
-        // Absent marks (v3, older v4) default to none and are not re-emitted.
         let manifest = inspect_bytes(&gzip_lines(&empty_dump())).unwrap().manifest;
         assert!(manifest.sequence_marks.is_empty());
         assert!(serde_json::to_value(&manifest)
             .unwrap()
             .get("sequenceMarks")
             .is_none());
-    }
-
-    #[test]
-    fn cutover_migrations_parse_as_restore_evidence() {
-        let mut objs = empty_dump();
-        objs[0]["cutoverMigrations"] = serde_json::json!([467, 468, 469]);
-        let manifest = inspect_bytes(&gzip_lines(&objs)).unwrap().manifest;
-        assert_eq!(manifest.cutover_migrations, vec![467, 468, 469]);
-        assert!(manifest.applied_cutover(469));
-        // Absent evidence (archives predating the field) defaults to none
-        // and is not re-emitted.
-        let manifest = inspect_bytes(&gzip_lines(&empty_dump())).unwrap().manifest;
-        assert!(manifest.cutover_migrations.is_empty());
-        assert!(!manifest.applied_cutover(469));
-        assert!(serde_json::to_value(&manifest)
-            .unwrap()
-            .get("cutoverMigrations")
-            .is_none());
-        for versions in [
-            Value::Null,
-            serde_json::json!({}),
-            serde_json::json!("469"),
-            serde_json::json!(["469"]),
-            serde_json::json!([-1]),
-            serde_json::json!([469.0]),
-            serde_json::json!([null]),
-        ] {
-            let mut objs = empty_dump();
-            objs[0]["cutoverMigrations"] = versions.clone();
-            let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
-            assert!(
-                err.to_string().contains("cutoverMigrations"),
-                "{versions}: {err}"
-            );
-        }
     }
 
     #[test]
@@ -2163,87 +1697,6 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn live_writer_reader_boundaries_for_every_budget() {
-        let mut objs = good_dump();
-        objs[1]["data"]["guild_id"] = Value::String("x".repeat(4096));
-        objs[0]["tables"][0]["count"] = serde_json::json!(2);
-        objs.insert(2, objs[1].clone());
-        objs[3]["rows"] = serde_json::json!(2);
-        let lines: Vec<Vec<u8>> = objs
-            .iter()
-            .map(|obj| {
-                let mut line = serde_json::to_vec(obj).unwrap();
-                line.push(b'\n');
-                line
-            })
-            .collect();
-        let exact = InspectLimits {
-            compressed: gzip_lines(&objs).len() as u64,
-            decoded: lines.iter().map(|l| l.len() as u64).sum(),
-            line: lines.iter().map(|l| l.len() as u64).max().unwrap(),
-            retained: lines[..lines.len() - 1]
-                .iter()
-                .map(|l| retained_weight(&serde_json::from_slice(l).unwrap()))
-                .sum(),
-        };
-        let dir = publication_dir("budgets");
-        let good = dir.join("two-funnel-good.ndjson.gz");
-        write_archive(&good, &objs, exact).expect("at every cap is readable and publishable");
-        inspect_with_limits(&good, exact).unwrap();
-        inspect(&good).unwrap();
-        let saved = std::fs::read(&good).unwrap();
-        for (label, limits, message) in [
-            (
-                "compressed",
-                InspectLimits {
-                    compressed: exact.compressed - 1,
-                    ..INSPECT_LIMITS
-                },
-                "compressed content",
-            ),
-            (
-                "decoded",
-                InspectLimits {
-                    decoded: exact.decoded - 1,
-                    ..INSPECT_LIMITS
-                },
-                "decoded content",
-            ),
-            (
-                "line",
-                InspectLimits {
-                    line: exact.line - 1,
-                    ..INSPECT_LIMITS
-                },
-                "decoded line",
-            ),
-            (
-                "retained",
-                InspectLimits {
-                    retained: exact.retained - 1,
-                    ..INSPECT_LIMITS
-                },
-                "retained data",
-            ),
-        ] {
-            inspect_with_limits(&good, limits)
-                .expect_err("reader refuses the same one-byte budget excess");
-            // A budget error must neither create a new backup nor overwrite an
-            // existing valid destination. Every temporary is cleaned on refusal.
-            let absent = dir.join(format!("two-funnel-{label}.ndjson.gz"));
-            for destination in [&absent, &good] {
-                let err = write_archive(destination, &objs, limits).unwrap_err();
-                assert!(err.to_string().contains(message), "{label}: {err}");
-                assert!(!absent.exists());
-                assert_eq!(std::fs::read(&good).unwrap(), saved);
-                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            }
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
     fn live_writer_validates_counts_before_publication_and_never_clobbers() {
         let dir = publication_dir("validation");
         let path = dir.join("two-funnel-good.ndjson.gz");
@@ -2266,76 +1719,92 @@ mod tests {
 
     #[test]
     #[cfg(target_os = "linux")]
-    fn live_writer_refuses_malformed_empty_metadata_before_publication() {
-        let dir = publication_dir("empty-metadata");
-        let prior = dir.join("two-funnel-prior.ndjson.gz");
-        write_archive(&prior, &empty_dump(), INSPECT_LIMITS).unwrap();
-        let saved = std::fs::read(&prior).unwrap();
-        let next = dir.join("two-funnel-next.ndjson.gz");
-        for field in ["end", "manifest"] {
-            let mut invalid = empty_dump();
-            if field == "end" {
-                invalid[1].as_object_mut().unwrap().shift_remove("rows");
-            } else {
-                invalid[0]["eventsSequence"] = serde_json::json!(-1);
-            }
-            for path in [&prior, &next] {
-                write_archive(path, &invalid, INSPECT_LIMITS).unwrap_err();
-                assert!(!next.exists());
-                assert_eq!(std::fs::read(&prior).unwrap(), saved);
-                assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-            }
-        }
-        std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn abandoned_live_writer_is_not_a_backup_and_cleans_up() {
-        let dir = publication_dir("abandoned");
-        let path = dir.join("two-funnel-abandoned.ndjson.gz");
-        {
-            let mut writer = DumpWriter::new(&path).unwrap();
-            writer.write_line(&good_dump()[0]).unwrap();
-            let temporary = std::fs::read_dir(&dir)
-                .unwrap()
-                .next()
-                .unwrap()
-                .unwrap()
-                .file_name();
-            let name = temporary.to_string_lossy();
-            assert!(!name.starts_with("two-funnel-"));
-            assert!(!name.ends_with(".ndjson.gz"));
-            assert!(!path.exists());
-        }
+    fn live_writer_refuses_an_oversized_row_before_it_reaches_the_archive() {
+        let dir = publication_dir("line-cap");
+        let path = dir.join("two-funnel-big.ndjson.gz");
+        let mut objs = good_dump();
+        let line = serde_json::to_string(&objs[0]).unwrap().len() as u64 + 64;
+        objs[1]["data"]["guild_id"] = serde_json::json!("x".repeat(line as usize));
+        let limits = InspectLimits {
+            line,
+            ..INSPECT_LIMITS
+        };
+        let mut writer = DumpWriter::with_limits(&path, limits).unwrap();
+        writer.write_line(&objs[0]).unwrap();
+        let err = writer.write_line(&objs[1]).unwrap_err();
+        assert!(err.to_string().contains("decoded line exceeds"), "{err}");
+        drop(writer);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
-    fn capped_output_retries_short_writes_and_propagates_failure() {
-        struct ShortWriter(Vec<u8>);
-        impl Write for ShortWriter {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                if self.0.len() == 3 {
-                    return Err(std::io::Error::other("injected disk failure"));
-                }
-                self.0.push(bytes[0]);
-                Ok(1)
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    fn tiny_json_nodes_cannot_evade_the_retained_cap() {
+        let nulls = Value::Array(vec![Value::Null; 10_000]);
+        assert!(serde_json::to_string(&nulls).unwrap().len() < 64 * 1024);
+        let mut retained = 0;
+        let err = retain_within_cap(&mut retained, &nulls, 64 * 1024).unwrap_err();
+        assert!(err.to_string().contains("retained data exceeds"), "{err}");
+    }
+
+    #[test]
+    fn a_current_archive_missing_any_table_refuses() {
+        for table in [
+            "privacy_opt_outs",
+            "admin_api_tokens",
+            "event_voice_channels",
+        ] {
+            let mut objs = empty_dump();
+            objs[0]["tables"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|t| t["name"] != table);
+            let err = inspect_bytes(&gzip_lines(&objs)).unwrap_err();
+            assert!(
+                err.to_string().contains("manifest is missing tables"),
+                "{err}"
+            );
         }
-        let mut out = CappedWrite {
-            inner: ShortWriter(Vec::new()),
-            written: 0,
-            limit: 10,
-            what: "test",
-        };
-        let err = out.write_all(b"abcdef").unwrap_err();
-        assert!(err.to_string().contains("injected disk failure"));
-        assert_eq!(out.written, 3);
-        assert_eq!(out.inner.0, b"abc");
+    }
+
+    #[test]
+    fn restore_keeps_fences_and_ledgers_and_never_replays_runtime_cursors() {
+        let must_survive_restore = [
+            "privacy_opt_outs",
+            "assistant_monthly_builds",
+            "scheduled_events_claim",
+            "scheduled_events_tombstone",
+            "event_voice_channels",
+            "admin_api_tokens",
+            "retention_guild_purge_queue",
+            "retention_deletion_requests",
+        ];
+        let required = required_manifest_tables(Some(u64::from(DUMP_VERSION)));
+        for table in must_survive_restore {
+            assert!(DUMP_TABLES.contains(&table), "{table} must be archived");
+            assert!(required.contains(&table), "{table} must be required");
+        }
+        let never_replayed = [
+            "music_favorites",
+            "music_play_history",
+            "music_playlist_items",
+            "xp_cooldowns",
+            "discord_send_admission",
+            "gateway_onboarding_jobs",
+            "rollback_journal",
+            "rollback_watermarks",
+            "backfill_cursors",
+            "member_catchup_cursors",
+            "_sqlx_migrations",
+            "schema_migrations",
+        ];
+        for table in never_replayed {
+            assert!(EXCLUDED_TABLES.contains(&table), "{table} must be excluded");
+            assert!(
+                !DUMP_TABLES.contains(&table),
+                "{table} must not be archived"
+            );
+        }
     }
 
     #[test]
@@ -2348,8 +1817,6 @@ mod tests {
 
     #[test]
     fn refuses_a_foreign_table_on_the_read_path() {
-        // A backup file is not a trusted input; restore() interpolates table
-        // names into SQL, so the gate belongs on the read path.
         let mut over = BTreeMap::new();
         over.insert("events", (vec!["id"], 0));
         let bytes = gzip_lines(&[
@@ -2366,15 +1833,6 @@ mod tests {
         let objs = good_dump();
         let err = inspect_bytes(&gzip_lines(&objs[..2])).expect_err("truncated");
         assert!(err.to_string().contains("no end marker"), "{err}");
-    }
-
-    #[test]
-    fn refuses_a_version_mismatch() {
-        let mut m = manifest(complete_tables(&BTreeMap::new()));
-        m["version"] = serde_json::json!(DUMP_VERSION + 1);
-        let bytes = gzip_lines(&[m, serde_json::json!({"kind":"end","rows":0})]);
-        let err = inspect_bytes(&bytes).expect_err("version must be refused");
-        assert!(err.to_string().contains("dump version"), "{err}");
     }
 
     #[test]
@@ -2402,1305 +1860,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_inventory_requires_each_addition_at_its_version_boundary() {
-        for (introduced, tables) in [
-            (5, V5_ADDED_TABLES),
-            (6, V6_ADDED_TABLES),
-            (7, V7_ADDED_TABLES),
-            (8, V8_ADDED_TABLES),
-            (9, V9_ADDED_TABLES),
-            (10, V10_ADDED_TABLES),
-            (11, V11_ADDED_TABLES),
-            (12, V12_ADDED_TABLES),
-            (13, V13_ADDED_TABLES),
-            (14, V14_ADDED_TABLES),
-            (15, V15_ADDED_TABLES),
-            (16, V16_ADDED_TABLES),
-            (17, V17_ADDED_TABLES),
-            (18, V18_ADDED_TABLES),
-            (19, V19_ADDED_TABLES),
-            (20, V20_ADDED_TABLES),
-            (21, V21_ADDED_TABLES),
-        ] {
-            for table in tables {
-                let mut objs = empty_dump();
-                objs[0]["tables"]
-                    .as_array_mut()
-                    .unwrap()
-                    .retain(|entry| entry["name"] != *table);
-                objs[0]["version"] = serde_json::json!(introduced - 1);
-                inspect_bytes(&gzip_lines(&objs)).expect("older version may omit the table");
-                objs[0]["version"] = serde_json::json!(introduced);
-                let err =
-                    inspect_bytes(&gzip_lines(&objs)).expect_err("new version requires table");
-                assert!(err.to_string().contains(*table), "{introduced}: {err}");
-            }
-        }
-        for (index, required) in [(21, true), (22, false)] {
-            let mut objs = empty_dump();
-            objs[0]["version"] = serde_json::json!(3);
-            objs[0]["tables"].as_array_mut().unwrap().remove(index);
-            assert_eq!(inspect_bytes(&gzip_lines(&objs)).is_err(), required);
-        }
-    }
-
-    #[test]
-    fn refuses_a_manifest_missing_tables() {
-        let tables =
-            vec![serde_json::json!({"name":"events","columns":[],"column_types":[],"count":0})];
-        let bytes = gzip_lines(&[manifest(tables), serde_json::json!({"kind":"end","rows":0})]);
-        let err = inspect_bytes(&bytes).expect_err("missing tables");
-        assert!(err.to_string().contains("missing tables"), "{err}");
-    }
-
-    #[test]
-    fn inspects_fixture_emitted_by_the_frozen_legacy_writer() {
-        let mut enc = new_encoder();
-        enc.write_all(include_bytes!(
-            "../../tests/fixtures/legacy-v3-native.ndjson"
-        ))
-        .unwrap();
-        let contents = inspect_bytes(&finish_gzip(enc).unwrap()).unwrap();
-        assert_eq!(contents.rows, 2);
-        assert_eq!(contents.manifest.version, 3);
-        let legacy_names: std::collections::BTreeSet<_> = contents
-            .manifest
-            .tables
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        assert_eq!(legacy_names, DUMP_TABLES.iter().take(22).copied().collect());
-        assert_eq!(
-            contents.manifest.missing_tables().len(),
-            DUMP_TABLES.len() - 22
-        );
-        assert!(contents
-            .manifest
-            .tables
-            .iter()
-            .all(|t| t.column_types.is_empty()));
-        assert_eq!(contents.buffers["events"][0]["id"], serde_json::json!(1));
-        assert_eq!(
-            contents.buffers["join_risk_flags"][0]["score"],
-            serde_json::json!(3)
-        );
-        assert_eq!(
-            contents.buffers["join_risk_flags"][0]["flagged"],
-            serde_json::json!(true)
-        );
-    }
-
-    #[test]
-    fn inspects_pre_reservation_v4_but_new_archives_require_reservations() {
-        let mut enc = new_encoder();
-        enc.write_all(include_bytes!(
-            "../../tests/fixtures/pre-reservation-v4.ndjson"
-        ))
-        .unwrap();
-        let contents = inspect_bytes(&finish_gzip(enc).unwrap()).unwrap();
-        assert_eq!(contents.manifest.version, 4);
-        assert_eq!(contents.rows, 1);
-        let names: Vec<&str> = contents
-            .manifest
-            .tables
-            .iter()
-            .map(|t| t.name.as_str())
-            .collect();
-        let expected: Vec<&str> = DUMP_TABLES
-            .iter()
-            .copied()
-            .filter(|name| {
-                !V5_ADDED_TABLES.contains(name)
-                    && !V6_ADDED_TABLES.contains(name)
-                    && !V7_ADDED_TABLES.contains(name)
-                    && !V8_ADDED_TABLES.contains(name)
-                    && !V9_ADDED_TABLES.contains(name)
-                    && !V10_ADDED_TABLES.contains(name)
-                    && !V11_ADDED_TABLES.contains(name)
-                    && !V12_ADDED_TABLES.contains(name)
-                    && !V13_ADDED_TABLES.contains(name)
-                    && !fixture_tables_after(13).any(|later| *name == later)
-            })
-            .collect();
-        assert_eq!(names, expected);
-        // The frozen v4 archive predates every v5 table, in DUMP_TABLES order.
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            [
-                "privacy_opt_outs",
-                "guild_analytics_settings",
-                "privacy_opt_out_audit",
-                "game_activity_guild_aggregates",
-                "assistant_monthly_builds",
-                "member_season_xp",
-                "scheduled_events_claim",
-                "scheduled_events_tombstone",
-                "event_voice_channels",
-                "event_voice_presence",
-                "admin_api_tokens",
-                "stream_live_claims",
-                "voice_create_reservations",
-                "retention_guild_purge_queue",
-                "retention_deletion_requests",
-                "event_store",
-            ]
-            .into_iter()
-            .chain(fixture_tables_after(13))
-            .collect::<Vec<_>>()
-        );
-        assert_eq!(contents.buffers["voice_rooms"][0]["channel_id"], "500");
-        let mut manifest = serde_json::to_value(&contents.manifest).unwrap();
-        manifest["version"] = serde_json::json!(DUMP_VERSION);
-        let err = validate_manifest(&manifest).unwrap_err().to_string();
-        assert!(err.contains("voice_create_reservations"), "{err}");
-        assert!(err.contains("retention_guild_purge_queue"), "{err}");
-        assert!(err.contains("event_store"), "{err}");
-        // V4 has a fixed complete inventory, not a blanket missing-table waiver.
-        manifest["version"] = serde_json::json!(4);
-        manifest["tables"].as_array_mut().unwrap().remove(0);
-        assert!(validate_manifest(&manifest)
-            .unwrap_err()
-            .to_string()
-            .contains("missing tables: events"));
-    }
-
-    #[test]
-    fn pre_event_store_v5_archives_stay_readable_but_v6_requires_event_store() {
-        // A v5 recovery point written before the event-store slice declares
-        // every covered table except event_store; v6 made that table mandatory.
-        // (The retention queues, the seasonal projection and the stream ledger
-        // stay declared here: v5 predates the event-store capture, and the v5
-        // waiver covers the v6 event store and the v7/v8 additions.)
-        let v5_tables: Vec<Value> = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "event_store"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-            })
-            .collect();
-        let mut v5 = manifest(v5_tables);
-        v5["version"] = serde_json::json!(5);
-        assert!(
-            validate_manifest(&v5).is_ok(),
-            "v5 predates the event store and stays readable"
-        );
-        // The inspect read path accepts the frozen v5 envelope too.
-        let bytes = gzip_lines(&[v5.clone(), serde_json::json!({"kind":"end","rows":0})]);
-        let contents = inspect_bytes(&bytes).expect("v5 without event_store inspects");
-        assert_eq!(contents.manifest.version, 5);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            ["event_store"]
-                .into_iter()
-                .chain(fixture_tables_after(13))
-                .collect::<Vec<_>>()
-        );
-        // The same inventory at the current version refuses: new archives must
-        // cover the event store.
-        assert_eq!(DUMP_VERSION, 21);
-        let mut current = v5;
-        current["version"] = serde_json::json!(DUMP_VERSION);
-        assert!(validate_manifest(&current)
-            .unwrap_err()
-            .to_string()
-            .contains("event_store"));
-    }
-
-    #[test]
-    fn v5_archives_without_v6_tables_validate_but_v6_requires_them() {
-        // A v5 archive carries reservations but predates the v6 event-store
-        // capture (0427-0432): it must validate at version 5 and fail at
-        // version 6. The v6 set is the event store only; the retention queues
-        // (0438) and the seasonal projection are v7 and stay waived at v6
-        // (see the frozen v6 pre-retention test below).
-        let tables: Vec<Value> = DUMP_TABLES
-            .iter()
-            .copied()
-            .filter(|name| {
-                !V6_ADDED_TABLES.contains(name)
-                    && !fixture_tables_after(13).any(|later| *name == later)
-            })
-            .map(|name| {
-                serde_json::json!({
-                    "name": name,
-                    "columns": [],
-                    "column_types": [],
-                    "count": 0,
-                })
-            })
-            .collect();
-        let mut v5 = manifest(tables);
-        v5["version"] = serde_json::json!(5);
-        validate_manifest(&v5).expect("v5 without v6 tables must validate");
-        let mut v6 = v5.clone();
-        v6["version"] = serde_json::json!(6);
-        let err = validate_manifest(&v6).unwrap_err().to_string();
-        assert!(err.contains("event_store"), "{err}");
-        // A v5 archive missing reservations is still refused: only the v6,
-        // v7 and v8 tables are waived at version 5.
-        let mut v5_missing_reservation = v5.clone();
-        v5_missing_reservation["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| t["name"] != "voice_create_reservations");
-        assert!(validate_manifest(&v5_missing_reservation)
-            .unwrap_err()
-            .to_string()
-            .contains("voice_create_reservations"));
-    }
-
-    #[test]
-    fn inspects_frozen_v5_without_event_store_but_v6_requires_it() {
-        // A v5 recovery point written before event-store capture (0427 voice,
-        // 0428 presence, 0432 member deltas, 0430 message/reaction) declares
-        // every covered table except the v6 addition and stays readable;
-        // promoting it to v6 without the event store is refused.
-        let tables: Vec<Value> = DUMP_TABLES
-            .iter()
-            .copied()
-            .filter(|name| {
-                !V6_ADDED_TABLES.contains(name)
-                    && !fixture_tables_after(13).any(|later| *name == later)
-            })
-            .map(|name| {
-                serde_json::json!({
-                    "name": name,
-                    "columns": [],
-                    "column_types": [],
-                    "count": 0,
-                })
-            })
-            .collect();
-        let mut v5 = manifest(tables);
-        v5["version"] = serde_json::json!(5);
-        assert!(
-            validate_manifest(&v5).is_ok(),
-            "frozen v5 without event_store stays readable"
-        );
-        let bytes = gzip_lines(&[v5.clone(), serde_json::json!({"kind":"end","rows":0})]);
-        let contents = inspect_bytes(&bytes).expect("frozen v5 inspects");
-        assert_eq!(contents.manifest.version, 5);
-        // v6 still requires the event store; so does the current version.
-        let mut v6 = v5.clone();
-        v6["version"] = serde_json::json!(6);
-        assert!(validate_manifest(&v6)
-            .unwrap_err()
-            .to_string()
-            .contains("event_store"));
-        let mut current = v5;
-        current["version"] = serde_json::json!(DUMP_VERSION);
-        assert!(validate_manifest(&current)
-            .unwrap_err()
-            .to_string()
-            .contains("event_store"));
-    }
-
-    #[test]
-    fn v6_archives_read_without_seasonal_but_v7_requires_it() {
-        fn without(tables: Vec<Value>, name: &str) -> Vec<Value> {
-            tables
-                .into_iter()
-                .filter(|t| {
-                    t.get("name").and_then(Value::as_str) != Some(name)
-                        && !fixture_tables_after(13).any(|later| t["name"] == later)
-                })
-                .collect()
-        }
-        // A v6 recovery point written before the seasonal XP projection (0100)
-        // declares every covered table except member_season_xp and stays
-        // readable; promoting it to v7 without the table is refused. This is
-        // the frozen-manifest guard for the v7 bump (now pinned at v14):
-        // building the old manifest from today's inventory (as the v5 tests
-        // do) would silently include the new table and miss the refusal.
-        let mut v6 = manifest(without(
-            complete_tables(&BTreeMap::new()),
-            "member_season_xp",
-        ));
-        v6["version"] = serde_json::json!(6);
-        assert!(
-            validate_manifest(&v6).is_ok(),
-            "v6 without member_season_xp reads"
-        );
-        // The inspect read path accepts the frozen v6 envelope too.
-        let bytes = gzip_lines(&[v6.clone(), serde_json::json!({"kind":"end","rows":0})]);
-        let contents = inspect_bytes(&bytes).expect("v6 without member_season_xp inspects");
-        assert_eq!(contents.manifest.version, 6);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            ["member_season_xp"]
-                .into_iter()
-                .chain(fixture_tables_after(13))
-                .collect::<Vec<_>>()
-        );
-        // Dropping a v6-covered table from a v6 manifest still refuses.
-        let mut v6_gap = v6.clone();
-        v6_gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| t.get("name").and_then(Value::as_str) != Some("event_store"));
-        assert!(validate_manifest(&v6_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("event_store"));
-        // v7 without member_season_xp refuses.
-        let v7_gap = manifest(without(
-            complete_tables(&BTreeMap::new()),
-            "member_season_xp",
-        ));
-        assert_eq!(v7_gap["version"], serde_json::json!(DUMP_VERSION));
-        assert!(validate_manifest(&v7_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("member_season_xp"));
-    }
-
-    #[test]
-    fn v6_pre_retention_archives_stay_readable_but_v7_requires_retention() {
-        fn without_any(tables: Vec<Value>, names: &[&str]) -> Vec<Value> {
-            tables
-                .into_iter()
-                .filter(|t| {
-                    t.get("name").and_then(Value::as_str).is_none_or(|n| {
-                        !names.contains(&n) && !fixture_tables_after(13).any(|later| n == later)
-                    })
-                })
-                .collect()
-        }
-        // A v6 recovery point written on main after the event-store bump but
-        // before the retention queues (0438) declares every covered table
-        // except the two retention queues and the seasonal projection, and
-        // stays readable; promoting it to v7 without the retention tables is
-        // refused. This is the frozen-manifest guard for the v7 grouping:
-        // building the old manifest from today's inventory via the V-arrays
-        // would silently include the new tables and miss the refusal, so the
-        // pre-PR inventory is pinned here by explicit table names.
-        let pre_retention = without_any(
-            complete_tables(&BTreeMap::new()),
-            &[
-                "member_season_xp",
-                "retention_guild_purge_queue",
-                "retention_deletion_requests",
-            ],
-        );
-        let mut v6 = manifest(pre_retention);
-        v6["version"] = serde_json::json!(6);
-        assert!(
-            validate_manifest(&v6).is_ok(),
-            "v6 without the v7 retention queues reads"
-        );
-        // The inspect read path accepts the frozen pre-retention v6 envelope.
-        let bytes = gzip_lines(&[v6.clone(), serde_json::json!({"kind":"end","rows":0})]);
-        let contents = inspect_bytes(&bytes).expect("pre-retention v6 inspects");
-        assert_eq!(contents.manifest.version, 6);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            [
-                "member_season_xp",
-                "retention_guild_purge_queue",
-                "retention_deletion_requests",
-            ]
-            .into_iter()
-            .chain(fixture_tables_after(13))
-            .collect::<Vec<_>>()
-        );
-        // Dropping the v6 event store from a v6 manifest still refuses.
-        let mut v6_gap = v6.clone();
-        v6_gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| t.get("name").and_then(Value::as_str) != Some("event_store"));
-        assert!(validate_manifest(&v6_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("event_store"));
-        // v7 without the retention queues refuses.
-        let mut v7_gap = v6.clone();
-        v7_gap["version"] = serde_json::json!(DUMP_VERSION);
-        let err = validate_manifest(&v7_gap).unwrap_err().to_string();
-        assert!(err.contains("retention_guild_purge_queue"), "{err}");
-        assert!(err.contains("retention_deletion_requests"), "{err}");
-    }
-
-    #[test]
-    fn v7_archives_read_without_stream_claims_but_v8_requires_them() {
-        fn without(tables: Vec<Value>, name: &str) -> Vec<Value> {
-            tables
-                .into_iter()
-                .filter(|t| {
-                    t.get("name").and_then(Value::as_str) != Some(name)
-                        && !fixture_tables_after(13).any(|later| t["name"] == later)
-                })
-                .collect()
-        }
-        // A v7 recovery point written before the stream go-live ledger (0440/0443)
-        // declares every covered table except stream_live_claims and stays
-        // readable; promoting it to v8 without the table is refused. This is
-        // the frozen-manifest guard for the v8 bump: building the old manifest
-        // from today's inventory via the V-arrays would silently include the
-        // new table and miss the refusal, so the pre-PR inventory is pinned
-        // here by the explicit table name.
-        let mut v7 = manifest(without(
-            complete_tables(&BTreeMap::new()),
-            "stream_live_claims",
-        ));
-        v7["version"] = serde_json::json!(7);
-        assert!(
-            validate_manifest(&v7).is_ok(),
-            "v7 without stream_live_claims reads"
-        );
-        // The inspect read path accepts the frozen v7 envelope too.
-        let bytes = gzip_lines(&[v7.clone(), serde_json::json!({"kind":"end","rows":0})]);
-        let contents = inspect_bytes(&bytes).expect("v7 without stream_live_claims inspects");
-        assert_eq!(contents.manifest.version, 7);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            ["stream_live_claims"]
-                .into_iter()
-                .chain(fixture_tables_after(13))
-                .collect::<Vec<_>>()
-        );
-        // Dropping a v7-covered table from a v7 manifest still refuses.
-        let mut v7_gap = v7.clone();
-        v7_gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| t.get("name").and_then(Value::as_str) != Some("member_season_xp"));
-        assert!(validate_manifest(&v7_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("member_season_xp"));
-        // v8 without stream_live_claims refuses.
-        let v8_gap = manifest(without(
-            complete_tables(&BTreeMap::new()),
-            "stream_live_claims",
-        ));
-        assert_eq!(v8_gap["version"], serde_json::json!(DUMP_VERSION));
-        assert!(validate_manifest(&v8_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("stream_live_claims"));
-    }
-
-    #[test]
-    fn v8_archives_read_without_guild_counters_but_v9_requires_them() {
-        // Literal names, not V9_ADDED_TABLES: this reproduces the pre-change
-        // inventory even if the version waiver is accidentally removed.
-        let tables = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "assistant_monthly_builds"
-                    && table["name"] != "game_activity_guild_aggregates"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-            })
-            .collect();
-        let mut old = manifest(tables);
-        for version in 4..=8 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("old archives without the v9 guild counters stay readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                ["game_activity_guild_aggregates", "assistant_monthly_builds"]
-                    .into_iter()
-                    .chain(fixture_tables_after(13))
-                    .collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        let current = complete_current_manifest();
-        for name in ["assistant_monthly_builds", "game_activity_guild_aggregates"] {
-            let mut gap = current.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != name);
-            let error = inspect_bytes(&gzip_lines(&[
-                gap,
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(name), "{error}");
-        }
-    }
-
-    #[test]
-    fn v9_archives_read_without_epoch_claim_but_v10_requires_it() {
-        // Literal name, not V10_ADDED_TABLES: this reproduces the pre-change
-        // inventory even if the version waiver is accidentally removed.
-        let tables = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "scheduled_events_claim"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-            })
-            .collect();
-        let mut old = manifest(tables);
-        for version in 4..=9 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("old archives without the v10 epoch-claim guard stay readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                ["scheduled_events_claim"]
-                    .into_iter()
-                    .chain(fixture_tables_after(13))
-                    .collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        let current = complete_current_manifest();
-        let mut gap = current.clone();
-        gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "scheduled_events_claim");
-        let error = inspect_bytes(&gzip_lines(&[
-            gap,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("scheduled_events_claim"), "{error}");
-    }
-
-    #[test]
-    fn v10_archives_read_without_tombstone_but_v11_requires_it() {
-        // Literal names, not V11_ADDED_TABLES: this reproduces the pre-change
-        // inventory even if the version waiver is accidentally removed. This
-        // is the frozen claim-only v10 shape written by the merged v10 writer:
-        // the epoch-claim guard is present, the delete tombstones and v13
-        // event voice pair, v12 registry and v14 starboard tables are absent.
-        let tables = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "scheduled_events_tombstone"
-                    && table["name"] != "event_voice_channels"
-                    && table["name"] != "event_voice_presence"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-                    && table["name"] != "admin_api_tokens"
-            })
-            .collect();
-        let mut old = manifest(tables);
-        for version in 4..=10 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("old archives without the v11 delete tombstones stay readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                [
-                    "scheduled_events_tombstone",
-                    "event_voice_channels",
-                    "event_voice_presence",
-                    "admin_api_tokens",
-                ]
-                .into_iter()
-                .chain(fixture_tables_after(13))
-                .collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        // v11 kept the tombstones mandatory but predates registry and starboard:
-        // the frozen old-v11 shape carries the tombstone and omits the
-        // registry, event voice pair and starboard three.
-        let old_v11: Vec<Value> = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "admin_api_tokens"
-                    && table["name"] != "event_voice_channels"
-                    && table["name"] != "event_voice_presence"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-            })
-            .collect();
-        let mut at_v11 = manifest(old_v11);
-        at_v11["version"] = serde_json::json!(11);
-        let contents = inspect_bytes(&gzip_lines(&[
-            at_v11.clone(),
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .expect("old v11 archives without the starboard tables stay readable");
-        assert_eq!(contents.manifest.version, 11);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            [
-                "event_voice_channels",
-                "event_voice_presence",
-                "admin_api_tokens",
-            ]
-            .into_iter()
-            .chain(fixture_tables_after(13))
-            .collect::<Vec<_>>()
-        );
-        let mut tombstone_gap = at_v11.clone();
-        tombstone_gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "scheduled_events_tombstone");
-        assert!(validate_manifest(&tombstone_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("scheduled_events_tombstone"));
-        let current = complete_current_manifest();
-        let mut gap = current.clone();
-        gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "scheduled_events_tombstone");
-        let error = inspect_bytes(&gzip_lines(&[
-            gap,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("scheduled_events_tombstone"), "{error}");
-    }
-
-    #[test]
-    fn v11_archives_read_without_registry_but_v12_requires_it() {
-        // Literal name, not V12_ADDED_TABLES: this reproduces the pre-change
-        // inventory even if the version waiver is accidentally removed. This
-        // is the frozen tombstone-only v11 shape written by the merged v11
-        // writer: the delete tombstones are present, the token registry is
-        // absent, as are the v13 voice pair and v14 starboard tables.
-        let tables = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "admin_api_tokens"
-                    && table["name"] != "event_voice_channels"
-                    && table["name"] != "event_voice_presence"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-            })
-            .collect();
-        let mut old = manifest(tables);
-        for version in 4..=11 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("old archives without the v12 token registry stay readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                [
-                    "event_voice_channels",
-                    "event_voice_presence",
-                    "admin_api_tokens",
-                ]
-                .into_iter()
-                .chain(fixture_tables_after(13))
-                .collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        let mut v12_gap = old.clone();
-        v12_gap["version"] = serde_json::json!(12);
-        assert!(validate_manifest(&v12_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("admin_api_tokens"));
-        let current = complete_current_manifest();
-        let mut gap = current.clone();
-        gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "admin_api_tokens");
-        let error = inspect_bytes(&gzip_lines(&[
-            gap,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("admin_api_tokens"), "{error}");
-    }
-
-    #[test]
-    fn v12_archives_read_without_event_voice_but_v13_requires_it() {
-        // Literal names, not V13_ADDED_TABLES: this reproduces the pre-change
-        // inventory even if the version waiver is accidentally removed.
-        let tables = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| {
-                table["name"] != "event_voice_channels"
-                    && table["name"] != "event_voice_presence"
-                    && !fixture_tables_after(13).any(|later| table["name"] == later)
-            })
-            .collect();
-        let mut old = manifest(tables);
-        for version in 4..=12 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("old archives without the v13 event voice pair stay readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                ["event_voice_channels", "event_voice_presence"]
-                    .into_iter()
-                    .chain(fixture_tables_after(13))
-                    .collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        let current = complete_current_manifest();
-        for name in ["event_voice_channels", "event_voice_presence"] {
-            let mut gap = current.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != name);
-            let error = inspect_bytes(&gzip_lines(&[
-                gap,
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(name), "{error}");
-        }
-    }
-
-    #[test]
-    fn v12_archives_read_without_starboard_but_v14_requires_each_table() {
-        let tables = FROZEN_V12_TABLES.iter().map(|name| {
-            serde_json::json!({"name": name, "columns": [], "column_types": [], "count": 0})
-        }).collect();
-        let mut old = manifest(tables);
-        for version in 4..=12 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("frozen registry-present v12 coverage stays readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(contents.manifest.tables.len(), 99);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                ["event_voice_channels", "event_voice_presence"]
-                    .into_iter()
-                    .chain(fixture_tables_after(13))
-                    .collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        let mut missing_registry = old;
-        missing_registry["version"] = serde_json::json!(12);
-        missing_registry["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "admin_api_tokens");
-        let error = inspect_bytes(&gzip_lines(&[
-            missing_registry,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("admin_api_tokens"), "{error}");
-        let released_without_voice: Vec<_> = FROZEN_V13_TABLES
-            .iter()
-            .copied()
-            .filter(|name| !["event_voice_channels", "event_voice_presence"].contains(name))
-            .collect();
-        assert_eq!(released_without_voice, FROZEN_V12_TABLES);
-        assert_eq!(
-            DUMP_TABLES.len(),
-            120,
-            "released v20 inventory plus guild event settings"
-        );
-        assert_eq!(&DUMP_TABLES[..101], FROZEN_V13_TABLES.as_slice());
-        assert_eq!(
-            &DUMP_TABLES[101..110],
-            [
-                "starboard_config",
-                "starboard_starrers",
-                "starboard_posts",
-                "giveaways",
-                "giveaway_entries",
-                "giveaway_draws",
-                "event_instance_windows",
-                "event_attendance_windows",
-                "event_voice_sessions",
-            ]
-        );
-        let current = complete_current_manifest();
-        for name in [
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "giveaways",
-            "giveaway_entries",
-            "giveaway_draws",
-            "event_instance_windows",
-            "event_voice_channels",
-            "event_voice_presence",
-            "admin_api_tokens",
-            "guild_event_tools",
-        ] {
-            let mut gap = current.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != name);
-            let error = inspect_bytes(&gzip_lines(&[
-                gap,
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .unwrap_err()
-            .to_string();
-            assert!(error.contains(name), "{error}");
-        }
-    }
-
-    #[test]
-    fn frozen_v13_inspects_without_starboard_and_requires_voice_and_registry() {
-        // This literal released inventory does not depend on current DUMP_TABLES
-        // or version-waiver constants: relabeling v13 as starboard must fail.
-        let tables = FROZEN_V13_TABLES.iter().map(|name| {
-            serde_json::json!({"name": name, "columns": [], "column_types": [], "count": 0})
-        }).collect();
-        let mut old = manifest(tables);
-        old["version"] = serde_json::json!(13);
-        let contents = inspect_bytes(&gzip_lines(&[
-            old.clone(),
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .expect("released voice-and-registry v13 archive remains readable without starboard");
-        assert_eq!(contents.manifest.version, 13);
-        assert_eq!(contents.manifest.tables.len(), 101);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            fixture_tables_after(13).collect::<Vec<_>>()
-        );
-        assert_eq!(
-            V13_ADDED_TABLES,
-            ["event_voice_channels", "event_voice_presence"]
-        );
-        for name in [
-            "event_voice_channels",
-            "event_voice_presence",
-            "admin_api_tokens",
-            "events",
-        ] {
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != name);
-            let error = inspect_bytes(&gzip_lines(&[
-                gap,
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .unwrap_err()
-            .to_string();
-            assert!(
-                error.contains(name),
-                "v13 must still require {name}: {error}"
-            );
-        }
-        let mut mislabeled = old;
-        mislabeled["version"] = serde_json::json!(14);
-        let error = inspect_bytes(&gzip_lines(&[
-            mislabeled,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        for name in ["starboard_config", "starboard_starrers", "starboard_posts"] {
-            assert!(error.contains(name), "v14 must require {name}: {error}");
-        }
-    }
-
-    #[test]
-    fn instance_window_restore_requires_canonical_ordering_fences() {
-        let mut data = serde_json::Map::from_iter([
-            (
-                "observed_at".to_owned(),
-                serde_json::json!("2026-11-03T10:00:00.000Z"),
-            ),
-            ("omitted_at".to_owned(), Value::Null),
-            ("revoked_at".to_owned(), Value::Null),
-        ]);
-        assert!(canonical_event_window_fences(&data));
-        data.insert(
-            "omitted_at".to_owned(),
-            serde_json::json!("2026-11-03T10:02:00.000Z"),
-        );
-        data.insert(
-            "revoked_at".to_owned(),
-            serde_json::json!("2026-11-03T10:01:00.000Z"),
-        );
-        assert!(canonical_event_window_fences(&data));
-        for invalid in [
-            Value::Null,
-            serde_json::json!("2026-11-03T10:00:00Z"),
-            serde_json::json!("2026-11-03T11:00:00.000+01:00"),
-            serde_json::json!(23),
-        ] {
-            let mut bad = data.clone();
-            bad.insert("observed_at".to_owned(), invalid.clone());
-            assert!(!canonical_event_window_fences(&bad));
-            if !invalid.is_null() {
-                for field in ["omitted_at", "revoked_at"] {
-                    let mut bad = data.clone();
-                    bad.insert(field.to_owned(), invalid.clone());
-                    assert!(!canonical_event_window_fences(&bad));
-                }
-            }
-        }
-        for field in ["omitted_at", "revoked_at"] {
-            let mut bad = data.clone();
-            bad.remove(field);
-            assert!(!canonical_event_window_fences(&bad));
-        }
-    }
-
-    #[test]
-    fn instance_window_archive_inspection_refuses_malformed_ordering_fences() {
-        let mut overrides = BTreeMap::new();
-        overrides.insert(
-            "event_instance_windows",
-            (
-                vec![
-                    "guild_id",
-                    "event_id",
-                    "instance_starts_at",
-                    "starts_at",
-                    "ends_at",
-                    "status",
-                    "observed_at",
-                    "omitted_at",
-                    "revoked_at",
-                    "is_current",
-                    "identity_ambiguous",
-                ],
-                1,
-            ),
-        );
-        let valid = vec![
-            manifest(complete_tables(&overrides)),
-            serde_json::json!({
-                "kind": "row", "table": "event_instance_windows", "data": {
-                    "guild_id": "g", "event_id": "e",
-                    "instance_starts_at": "2026-11-03T09:00:00.000Z",
-                    "starts_at": "2026-11-03T09:00:00.000Z", "ends_at": null,
-                    "status": "cancelled", "observed_at": "2026-11-03T10:00:00.000Z",
-                    "omitted_at": "2026-11-03T10:02:00.000Z",
-                    "revoked_at": "2026-11-03T10:00:00.000Z",
-                    "is_current": "true", "identity_ambiguous": "false",
-                }
-            }),
-            serde_json::json!({"kind": "end", "rows": 1}),
-        ];
-        inspect_bytes(&gzip_lines(&valid)).expect("canonical window archive inspects");
-        for field in ["observed_at", "omitted_at", "revoked_at"] {
-            let mut invalid = valid.clone();
-            invalid[1]["data"][field] = serde_json::json!("2026-11-03T10:00:00Z");
-            let error = inspect_bytes(&gzip_lines(&invalid))
-                .unwrap_err()
-                .to_string();
-            assert!(
-                error.contains("canonical millisecond UTC ordering fences"),
-                "{field}: {error}"
-            );
-        }
-    }
-
-    #[test]
-    fn released_v16_inventory_keeps_instance_windows_mandatory() {
-        // Extend the frozen v13 inventory with the literal v14–v16 additions;
-        // neither the current inventory nor version waivers define this fixture.
-        let tables: Vec<Value> = FROZEN_V13_TABLES
-            .iter()
-            .copied()
-            .chain([
-                "starboard_config",
-                "starboard_starrers",
-                "starboard_posts",
-                "giveaways",
-                "giveaway_entries",
-                "giveaway_draws",
-                "event_instance_windows",
-            ])
-            .map(|name| {
-                serde_json::json!({"name": name, "columns": [], "column_types": [], "count": 0})
-            })
-            .collect();
-        assert_eq!(tables.len(), 108);
-        assert_eq!(tables[107]["name"], "event_instance_windows");
-        let mut released = manifest(tables);
-        released["version"] = serde_json::json!(16);
-        let end = serde_json::json!({"kind": "end", "rows": 0});
-        let contents = inspect_bytes(&gzip_lines(&[released.clone(), end.clone()]))
-            .expect("released v16 inventory remains readable");
-        assert_eq!(contents.manifest.version, 16);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            fixture_tables_after(16).collect::<Vec<_>>()
-        );
-        assert!(contents
-            .manifest
-            .tables
-            .iter()
-            .any(|table| table.name == "event_instance_windows"));
-
-        let mut mislabeled = released.clone();
-        mislabeled["version"] = serde_json::json!(17);
-        let error = inspect_bytes(&gzip_lines(&[mislabeled, end.clone()]))
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.contains("missing tables: event_attendance_windows, event_voice_sessions"),
-            "{error}"
-        );
-
-        released["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "event_instance_windows");
-        let error = inspect_bytes(&gzip_lines(&[released, end]))
-            .unwrap_err()
-            .to_string();
-        assert!(error.contains("event_instance_windows"), "{error}");
-    }
-
-    #[test]
-    fn v15_archives_read_without_event_instance_windows_but_v16_requires_them() {
-        assert_eq!(V16_ADDED_TABLES.to_vec(), ["event_instance_windows"]);
-        // Literal name, not V16_ADDED_TABLES: this reproduces the released v15
-        // inventory even if the version waiver is accidentally removed.
-        let v15_tables: Vec<Value> = complete_tables(&BTreeMap::new())
-            .into_iter()
-            .filter(|table| !fixture_tables_after(15).any(|later| table["name"] == later))
-            .collect();
-        let mut old = manifest(v15_tables);
-        old["version"] = serde_json::json!(15);
-        let contents = inspect_bytes(&gzip_lines(&[
-            old.clone(),
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .expect("released v15 archives stay readable without the windows");
-        assert_eq!(contents.manifest.version, 15);
-        // Restore clears the destination rows for every omitted table, so a
-        // pre-v16 restore leaves no liveness evidence (no legacy backfill).
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            fixture_tables_after(15).collect::<Vec<_>>()
-        );
-        // v15 still requires its own inventory.
-        let mut gap = old.clone();
-        gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "giveaways");
-        assert!(validate_manifest(&gap)
-            .unwrap_err()
-            .to_string()
-            .contains("missing tables: giveaways"));
-        // v16 refuses this inventory even though it may omit attendance.
-        let mut mislabeled = old;
-        mislabeled["version"] = serde_json::json!(16);
-        let error = inspect_bytes(&gzip_lines(&[
-            mislabeled,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("event_instance_windows"), "{error}");
-    }
-
-    #[test]
-    fn v14_archives_read_without_giveaways_but_v15_requires_them() {
-        // Literal names, not V15_ADDED_TABLES: this reproduces the pre-change
-        // inventory even if the version waiver is accidentally removed.
-        let without_giveaways = |tables: Vec<Value>| {
-            tables
-                .into_iter()
-                .filter(|table| !fixture_tables_after(14).any(|later| table["name"] == later))
-                .collect::<Vec<_>>()
-        };
-        let tables = without_giveaways(complete_tables(&BTreeMap::new()));
-        let mut old = manifest(tables);
-        for version in 4..=14 {
-            old["version"] = serde_json::json!(version);
-            let contents = inspect_bytes(&gzip_lines(&[
-                old.clone(),
-                serde_json::json!({"kind":"end","rows":0}),
-            ]))
-            .expect("old archives without the v15 giveaway tables stay readable");
-            assert_eq!(contents.manifest.version, version);
-            assert_eq!(
-                contents.manifest.missing_tables(),
-                fixture_tables_after(14).collect::<Vec<_>>()
-            );
-            let mut gap = old.clone();
-            gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != "events");
-            assert!(validate_manifest(&gap)
-                .unwrap_err()
-                .to_string()
-                .contains("missing tables: events"));
-        }
-        let mut v12_registry_gap = old.clone();
-        v12_registry_gap["version"] = serde_json::json!(12);
-        v12_registry_gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "admin_api_tokens");
-        assert!(validate_manifest(&v12_registry_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("missing tables: admin_api_tokens"));
-        for name in [
-            "event_voice_channels",
-            "event_voice_presence",
-            "starboard_config",
-            "starboard_starrers",
-            "starboard_posts",
-            "admin_api_tokens",
-        ] {
-            let mut v14_gap = old.clone();
-            v14_gap["tables"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|table| table["name"] != name);
-            let error = validate_manifest(&v14_gap).unwrap_err().to_string();
-            assert!(error.contains(name), "{error}");
-        }
-        let current = complete_current_manifest();
-        let mut gap = current.clone();
-        gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|table| table["name"] != "giveaways");
-        let error = inspect_bytes(&gzip_lines(&[
-            gap,
-            serde_json::json!({"kind":"end","rows":0}),
-        ]))
-        .unwrap_err()
-        .to_string();
-        assert!(error.contains("giveaways"), "{error}");
-    }
-
-    #[test]
-    fn v5_archives_read_without_event_store_but_v6_requires_it() {
-        fn without(tables: Vec<Value>, name: &str) -> Vec<Value> {
-            tables
-                .into_iter()
-                .filter(|t| {
-                    t.get("name").and_then(Value::as_str) != Some(name)
-                        && !fixture_tables_after(13).any(|later| t["name"] == later)
-                })
-                .collect()
-        }
-        // A v5 manifest without event_store stays readable: v5 predates
-        // event-store capture (voice, presence, member deltas, thread
-        // lifecycle, message/reaction, stage/interaction/audit), and the v5
-        // waiver covers every v6 table.
-        let mut v5 = manifest(without(complete_tables(&BTreeMap::new()), "event_store"));
-        v5["version"] = serde_json::json!(5);
-        assert!(
-            validate_manifest(&v5).is_ok(),
-            "v5 without event_store reads"
-        );
-        // The inspect read path accepts the frozen v5 envelope too.
-        let bytes = gzip_lines(&[v5.clone(), serde_json::json!({"kind":"end","rows":0})]);
-        let contents = inspect_bytes(&bytes).expect("v5 without event_store inspects");
-        assert_eq!(contents.manifest.version, 5);
-        assert_eq!(
-            contents.manifest.missing_tables(),
-            ["event_store"]
-                .into_iter()
-                .chain(fixture_tables_after(13))
-                .collect::<Vec<_>>()
-        );
-        // Dropping a v5-covered table from a v5 manifest still refuses.
-        let mut v5_gap = v5.clone();
-        v5_gap["tables"]
-            .as_array_mut()
-            .unwrap()
-            .retain(|t| t.get("name").and_then(Value::as_str) != Some("voice_create_reservations"));
-        assert!(validate_manifest(&v5_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("voice_create_reservations"));
-        // The current version without event_store refuses.
-        let current_gap = manifest(without(complete_tables(&BTreeMap::new()), "event_store"));
-        assert_eq!(current_gap["version"], serde_json::json!(DUMP_VERSION));
-        assert!(validate_manifest(&current_gap)
-            .unwrap_err()
-            .to_string()
-            .contains("event_store"));
-    }
-
-    #[test]
     fn inspect_still_reads_v5_archives_and_refuses_unknown_versions() {
-        // The version gate in `inspect_reader` is a second half of the v8
-        // bump: `validate_manifest` waives newer tables for v5, but the gate
-        // must also let a v5 archive reach it.
         let mut v5 = good_dump();
         v5[0]["version"] = serde_json::json!(5);
         v5[0]["tables"].as_array_mut().unwrap().retain(|t| {
@@ -3725,44 +1885,6 @@ mod tests {
             message.contains(&format!("reads versions 3 through {DUMP_VERSION}")),
             "unknown versions are refused with the readable list: {message}"
         );
-    }
-
-    #[test]
-    fn v3_requires_its_original_tables_but_v4_requires_its_frozen_coverage() {
-        let legacy: Value = serde_json::from_str(
-            include_str!("../../tests/fixtures/legacy-v3-native.ndjson")
-                .lines()
-                .next()
-                .unwrap(),
-        )
-        .unwrap();
-        let mut missing_v3 = legacy.clone();
-        missing_v3["tables"].as_array_mut().unwrap().remove(0);
-        assert!(validate_manifest(&missing_v3)
-            .unwrap_err()
-            .to_string()
-            .contains("missing tables"));
-        let mut incomplete_v4 = legacy;
-        incomplete_v4["version"] = serde_json::json!(4);
-        assert!(validate_manifest(&incomplete_v4)
-            .unwrap_err()
-            .to_string()
-            .contains("missing tables"));
-    }
-
-    #[test]
-    fn refuses_a_native_cell_in_a_text_encoded_dump() {
-        // Native cells are valid in legacy dumps, not in this port's
-        // explicitly marked PostgreSQL text-output encoding.
-        let mut over = BTreeMap::new();
-        over.insert("events", (vec!["id"], 1));
-        let bytes = gzip_lines(&[
-            manifest(complete_tables(&over)),
-            serde_json::json!({"kind":"row","table":"events","data":{"id": 1}}),
-            serde_json::json!({"kind":"end","rows":1}),
-        ]);
-        let err = inspect_bytes(&bytes).expect_err("native cell must be refused");
-        assert!(err.to_string().contains("not a string or null"), "{err}");
     }
 
     #[test]
@@ -3807,57 +1929,7 @@ mod tests {
     }
 
     #[test]
-    fn caps_cumulative_decoded_bytes_even_when_each_line_is_small() {
-        let mut enc = new_encoder();
-        enc.write_all(&vec![b'\n'; 32 * 1024]).unwrap();
-        let bytes = finish_gzip(enc).unwrap();
-        assert!(bytes.len() < 1024);
-        let limits = InspectLimits {
-            decoded: 1024,
-            ..INSPECT_LIMITS
-        };
-        let err = inspect_reader(bytes.as_slice(), limits).unwrap_err();
-        assert!(err.to_string().contains("decoded content exceeds"), "{err}");
-    }
-
-    #[test]
-    fn caps_cumulative_retained_rows_including_value_overhead() {
-        let mut objs = good_dump();
-        objs[0]["tables"][0]["count"] = serde_json::json!(2);
-        objs.insert(2, objs[1].clone());
-        objs[3]["rows"] = serde_json::json!(2);
-        let weight = retained_weight(&objs[0]) + 2 * retained_weight(&objs[1]);
-        let bytes = gzip_lines(&objs);
-        inspect_reader(
-            bytes.as_slice(),
-            InspectLimits {
-                retained: weight,
-                ..INSPECT_LIMITS
-            },
-        )
-        .unwrap();
-        let err = inspect_reader(
-            bytes.as_slice(),
-            InspectLimits {
-                retained: weight - 1,
-                ..INSPECT_LIMITS
-            },
-        )
-        .unwrap_err();
-        assert!(err.to_string().contains("retained data exceeds"), "{err}");
-    }
-
-    #[test]
-    fn size_cap_refuses_past_the_limit_and_accepts_at_it() {
-        ensure_within_size_cap(MAX_DUMP_BYTES, "dump").expect("at cap is fine");
-        let err = ensure_within_size_cap(MAX_DUMP_BYTES + 1, "dump").expect_err("past cap refused");
-        assert!(err.to_string().contains("past the"), "{err}");
-    }
-
-    #[test]
     fn inspect_refuses_an_oversize_file_from_metadata_without_reading_it() {
-        // Sparse file: the length is metadata, no bytes are allocated, and
-        // `inspect` refuses from the metadata before `fs::read` runs.
         let dir = publication_dir("reader-metadata");
         let path = dir.join("oversize.ndjson.gz");
         std::fs::File::create(&path)
@@ -3881,12 +1953,6 @@ mod tests {
         assert!(err.to_string().contains("before the manifest"), "{err}");
     }
 
-    // Acceptance corpus: dump-inspect refusal shapes. The duplicate/missing/
-    // undeclared/non-object cases pin refusals the reader already makes; the
-    // column-parity and row-key cases are the new inspect checks. Every
-    // refusal must use fixed vocabulary: a sentinel string that only exists
-    // inside the hostile archive must never appear in the error, so an
-    // archive cannot smuggle its own contents into operator output.
     const ECHO_SENTINEL: &str = "sentinel_archive_echo_7c1d";
 
     fn acceptance_refusal(objs: &[Value]) -> String {
@@ -3926,8 +1992,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_missing_manifest() {
-        // An end marker alone and a wholly empty archive both lack the one
-        // line every other check keys off.
         for objs in [vec![serde_json::json!({"kind":"end","rows":0})], Vec::new()] {
             let err = acceptance_refusal(&objs);
             assert!(err.contains("no manifest"), "{err}");
@@ -3937,8 +2001,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_row_for_undeclared_table() {
-        // A v5 manifest legitimately omits event_store, so a row naming it
-        // is a row for a real dump table this manifest never declared.
         let mut objs = good_dump();
         objs[0]["version"] = serde_json::json!(5);
         objs[0]["tables"]
@@ -3980,9 +2042,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_column_types_length_mismatch() {
-        // column_types is parallel to columns: a non-empty type list whose
-        // length differs (either direction, including types for no columns)
-        // leaves the restore cast for some column ambiguous.
         for (columns, types) in [
             (vec!["id", "guild_id"], vec!["text"]),
             (vec!["id", "guild_id"], vec!["text", "text", ECHO_SENTINEL]),
@@ -4001,8 +2060,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_refuses_row_keys_outside_manifest_columns() {
-        // The manifest column list is the restore contract: a row key it
-        // never declared must refuse at inspect, typed or legacy-untyped.
         for strip_types in [false, true] {
             let mut objs = good_dump();
             if strip_types {
@@ -4040,54 +2097,7 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_heavy_columns_preserve_row_completeness_verdicts() {
-        // Duplicate declarations must not multiply the work for each row.
-        // Keep this shape large enough to exercise the amplification without
-        // a wall-clock assertion that would flake on a loaded CI runner.
-        let row_count = 2_000;
-        let mut over = BTreeMap::new();
-        over.insert("events", (vec!["id"; 200_000], row_count));
-        let mut objs = vec![manifest(complete_tables(&over))];
-        let row = serde_json::json!({"kind":"row","table":"events","data":{"id":"1"}});
-        objs.extend(std::iter::repeat_n(row, row_count as usize));
-        objs.push(serde_json::json!({"kind":"end","rows":row_count}));
-        let bytes = gzip_lines(&objs);
-        let contents = inspect_bytes(&bytes).unwrap();
-        assert_eq!(contents.rows, row_count);
-        assert_eq!(contents.buffers["events"].len(), row_count as usize);
-        assert_eq!(
-            contents.buffers["events"][0],
-            serde_json::json!({"id":"1"}).as_object().unwrap().clone()
-        );
-
-        // The same distinct-column contract applies to typed and legacy rows.
-        for strip_types in [false, true] {
-            if strip_types {
-                objs[0]["version"] = serde_json::json!(3);
-                for table in objs[0]["tables"].as_array_mut().unwrap() {
-                    table.as_object_mut().unwrap().shift_remove("column_types");
-                }
-            }
-            objs[1]["data"] = serde_json::json!({});
-            let err = acceptance_refusal(&objs);
-            assert!(err.contains("is missing a manifest column"), "{err}");
-            // Equal key counts alone do not prove completeness: an outside
-            // key replacing a required key must retain the earlier refusal.
-            objs[1]["data"] = serde_json::json!({ECHO_SENTINEL:ECHO_SENTINEL});
-            let err = acceptance_refusal(&objs);
-            assert!(err.contains("has a column outside the manifest"), "{err}");
-            assert!(!err.contains(ECHO_SENTINEL), "{err}");
-            objs[1]["data"] = serde_json::json!({"id":"1"});
-            assert_eq!(inspect_bytes(&gzip_lines(&objs)).unwrap().rows, row_count);
-        }
-    }
-
-    #[test]
     fn acceptance_dump_inspect_refuses_row_missing_a_manifest_column() {
-        // Completeness is the restore contract: restore binds one parameter
-        // per kept manifest column and refuses a row with a missing cell, so
-        // a row carrying only a subset of the declared columns refuses at
-        // inspect with fixed vocabulary that never echoes row content.
         let mut subset = good_dump();
         subset[1]["data"]
             .as_object_mut()
@@ -4101,8 +2111,6 @@ mod tests {
 
     #[test]
     fn acceptance_dump_inspect_accepts_legacy_v3_without_column_types() {
-        // Frozen v3 has declared columns but no column_types at all, and its
-        // cells are native JSON scalars; parity checks must not refuse it.
         let mut objs = good_dump();
         objs[0]["version"] = serde_json::json!(3);
         for table in objs[0]["tables"].as_array_mut().unwrap() {

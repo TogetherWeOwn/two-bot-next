@@ -17,7 +17,7 @@ const MAX_SESSIONS: usize = 128;
 const MAX_COOLDOWNS: usize = 1024;
 const PREFIX: &str = "wh1:";
 
-type Principal = (NonZeroU64, NonZeroU64); // guild, actor
+type Principal = (NonZeroU64, NonZeroU64);
 type Sessions = HashMap<Principal, Session>;
 type Cooldowns = HashMap<Principal, Instant>;
 
@@ -27,7 +27,6 @@ pub struct Invocation {
     pub channel: NonZeroU64,
 }
 
-// WH_EXPIRED, WH_BUSY and WH_UNAVAILABLE.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Status {
     Expired,
@@ -38,7 +37,7 @@ pub enum Status {
 pub enum Controls {
     Next(String),
     Done,
-    Limit, // WH_LIMIT
+    Limit,
 }
 
 struct Session {
@@ -47,8 +46,8 @@ struct Session {
     expires: Instant,
     shown: u8,
     handle: Arc<str>,
-    previous: Option<Arc<str>>, // spent for Next, usable for Stop during delivery
-    cursor: Option<WarningHistoryCursor>, // present only when ready for Next
+    previous: Option<Arc<str>>,
+    cursor: Option<WarningHistoryCursor>,
 }
 
 #[derive(Default)]
@@ -124,7 +123,6 @@ impl HistoryState {
         if session.handle.as_ref() != handle || session.cursor.is_none() {
             return Err(Status::Expired);
         }
-        // Busy preserves the current handle for an explicit later retry.
         admit(cooldowns, scope.principal, now)?;
         let next = random_handle()?;
         if next == session.handle {
@@ -165,7 +163,6 @@ impl Session {
     }
 }
 
-// Dropping a failed or canceled attempt closes its session and preserves admission.
 pub struct Attempt<'a> {
     state: &'a HistoryState,
     who: Principal,
@@ -191,7 +188,6 @@ impl<'a> Attempt<'a> {
         Ok((target, self.cursor.as_ref()))
     }
 
-    // Prepare at the delivery boundary after the final fresh authorization.
     pub fn prepare(
         mut self,
         mut next: Option<WarningHistoryCursor>,

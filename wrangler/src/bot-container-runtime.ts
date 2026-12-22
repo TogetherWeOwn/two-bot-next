@@ -33,7 +33,6 @@ function poll(ms: number, signal: AbortSignal): Promise<void> {
   return boundRead(new Promise<void>(resolve => setTimeout(resolve, ms)), signal);
 }
 
-/** The native lifecycle for the bot's existing Container binding. */
 export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   protected abstract defaultPort: number;
   protected abstract envVars: Record<string, string>;
@@ -42,15 +41,12 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   protected abstract onStop(): void;
   protected abstract onError(error: unknown): void;
   protected abstract runContainerTask(task: ContainerTask): Promise<void>;
-  /** Restore scheduling for an already-running process after a backstop wake. */
   protected abstract recoverContainerAlarms(): Promise<void>;
   protected abstract configureContainer(container: NonNullable<DurableObjectState["container"]>): Promise<void>;
   private starting: Promise<void> | undefined;
 
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
-    // Keep SDK 0.3.7's persisted rows and state readable in both directions
-    // so the current alarms carry over on deploy and on rollback.
     this.ctx.storage.sql.exec(`
       CREATE TABLE IF NOT EXISTS container_schedules (
         id TEXT PRIMARY KEY NOT NULL DEFAULT (randomblob(9)),
@@ -163,7 +159,7 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
       }
     } catch (error) {
       try { this.onError(error); }
-      catch { /* The caller classifies this error without exposing provider text. */ }
+      catch { }
       throw error;
     }
     await this.onStart();
@@ -212,8 +208,6 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   async destroy(): Promise<void> {
     await this.runtime.destroy();
     this.onStop();
-    // Native running is the shutdown receipt. A storage outage must not
-    // turn a confirmed stop into an unconfirmed live process.
     await this.setState("stopped").catch(() => undefined);
   }
 
@@ -230,7 +224,7 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   protected scheduleDetails<T>(row: ContainerTask) {
     let payload: T | undefined;
     try { payload = JSON.parse(row.payload); }
-    catch { /* A malformed legacy payload cannot authorize work. */ }
+    catch { }
     const { id: taskId, callback, time, type, delayInSeconds } = row;
     return { taskId, callback, time, type, payload, ...(type === "delayed" ? { delayInSeconds } : {}) };
   }
@@ -282,7 +276,6 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
   }
 
   private async runDueTasks(): Promise<void> {
-    // Fail closed on unfinished staging teardown before any keepalive can start.
     const due = [...this.ctx.storage.sql.exec<ContainerTask>(
       "SELECT * FROM container_schedules WHERE time <= ? ORDER BY callback = 'stagingExpiry' DESC, time, id",
       Math.floor(Date.now() / 1000),
@@ -293,19 +286,15 @@ export abstract class BotContainerRuntime<Env> extends DurableObject<Env> {
       });
     }
     for (const task of due) {
-      // A prior callback can delete other rows in the same alarm snapshot.
       if (!this.hasTask(task.id)) continue;
       try {
         await this.runContainerTask(task);
       } catch {
         console.warn(JSON.stringify({ event: "container_alarm_task_failed" }));
-        // A callback that has replaced its row already has a successor.
         if (this.hasTask(task.id)) throw new Error("container alarm task failed");
       }
       this.ctx.storage.sql.exec("DELETE FROM container_schedules WHERE id = ?", task.id);
     }
-    // Return the current alarm immediately. The next check is a durable alarm
-    // and there is no long-lived monitor promise or JavaScript timer.
     await this.armNextAlarm();
   }
 

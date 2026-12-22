@@ -13,7 +13,6 @@ use crate::automod::AutomodFilter;
 use crate::automod_runtime::{
     AutomodClaimLedger, AutomodMatch, DeliveryKey, LedgerClaim, MessageSubject, ViolationRecord,
 };
-// Receipts live with the store-agnostic seam; this path stays stable.
 pub use crate::automod_runtime::{CompletionKind, StoredOutcome};
 
 #[derive(Debug, Clone)]
@@ -157,11 +156,6 @@ impl AutomodStore {
         .bind(&key.request_hash)
         .fetch_optional(&self.pool)
         .await?;
-        // A settled row replays its receipt. A released row is an explicit
-        // pre-count handoff: the retry rotates ownership and replays the
-        // preserved IDs/reason code without re-running the mutable in-memory
-        // repeat tracker. An unreleased row is still owned by a live
-        // claimant, so a conflict means InFlight.
         match row {
             Some((Some(result), _, _, _, _, _, _)) => Ok(ClaimResult::Replayed(result.0)),
             Some((
@@ -428,8 +422,6 @@ impl AutomodStore {
         } else {
             existing_count(&mut tx, subject).await?
         };
-        // Counting and the counted fence commit together: no crash window lets
-        // a counted ledger row outlive an uncounted (releasable) claim.
         sqlx::query(
             "UPDATE automod_delivery_claims SET counted = TRUE
              WHERE claim_token = $1 AND guild_id = $2 AND message_id = $3",

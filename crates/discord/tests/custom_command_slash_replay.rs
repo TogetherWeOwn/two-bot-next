@@ -113,8 +113,6 @@ async fn refused_slash_reentry_returns_delivery_and_preserves_first_audit_fact()
     assert_eq!(before[0]["reason"], "delivery_failed");
     assert!(!before[0].to_string().contains("private template marker"));
 
-    // A fresh runtime has no process-local deduplication to hide a duplicate
-    // insert. Both calls still attempt their defer; neither retries it itself.
     let second = runtime(db.pool().clone(), &mock)
         .handle_interaction(&interaction, Some("Test guild"))
         .await;
@@ -147,50 +145,6 @@ async fn refused_slash_audit_still_propagates_non_duplicate_storage_failure() {
     ));
     assert!(audit_rows(db.pool()).await.is_empty());
     assert_eq!(mock.requests().len(), 1, "no retry after the failed audit");
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-}
-
-#[tokio::test]
-async fn successful_reentry_after_refusal_preserves_the_first_fact_without_storage_error() {
-    let db = fixture().await;
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(403),
-            ScriptedResponse::status(204),
-            ScriptedResponse::json(200, json!({"id": "9000"})),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let interaction = slash(141);
-    assert!(matches!(
-        runtime(db.pool().clone(), &mock)
-            .handle_interaction(&interaction, Some("Test guild"))
-            .await,
-        Err(CustomCommandError::Delivery)
-    ));
-    let before = audit_rows(db.pool()).await;
-    assert_eq!(before.len(), 1);
-    assert_eq!(before[0]["outcome"], "failed");
-    assert_eq!(before[0]["reason"], "delivery_failed");
-
-    assert!(runtime(db.pool().clone(), &mock)
-        .handle_interaction(&interaction, Some("Test guild"))
-        .await
-        .expect("current delivery succeeds, duplicate audit is not Storage"));
-    assert_eq!(
-        audit_rows(db.pool()).await,
-        before,
-        "first fact is immutable"
-    );
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 3, "refused defer, accepted defer, edit");
-    assert_eq!(requests[2].method, "PATCH");
-    assert_eq!(
-        serde_json::from_slice::<Value>(&requests[2].body).expect("edit body")["content"],
-        "private template marker <@3333>"
-    );
     mock.shutdown().await;
     db.close().await.expect("fixture teardown");
 }

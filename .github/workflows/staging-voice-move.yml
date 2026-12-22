@@ -27,12 +27,10 @@ jobs:
       contents: read
       actions: read
     runs-on: ubuntu-latest
-    # The 15-minute lease plus the fallback finish's retry budget and the evidence upload.
     timeout-minutes: 25
     env:
       STAGING_WORKER_URL: ${{ vars.STAGING_WORKER_URL }}
       STAGING_USE_VOICE_MOVE: '1'
-      # The checked-in entry binds the live provider from this environment's secrets.
       STAGING_VOICE_MOVE_PROOF: ${{ inputs.prove_move && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,13 +56,10 @@ jobs:
         with:
           node-version: 22
           package-manager-cache: false
-      # The ownership bearer goes only to the exact staging Worker the provider also pins.
       - name: Pin the staging Worker origin
         run: |
           [ "$STAGING_WORKER_URL" = "https://two-bot-next-staging.5150.workers.dev" ] \
             || { echo "::error::staging_worker_origin_unpinned"; exit 1; }
-      # Only a successful first-attempt rehearsal of this workflow on main at this
-      # commit may supply the prior cleanup receipts. Check before acquiring.
       - name: Verify the prior rehearsal run
         if: env.STAGING_VOICE_MOVE_PROOF == 'true'
         env:
@@ -77,7 +72,6 @@ jobs:
             .head_sha, .event, .status, .conclusion, (.run_attempt | tostring), .head_repository.full_name] | join(" ")')
           expected=".github/workflows/staging-voice-move.yml main $GITHUB_SHA workflow_dispatch completed success 1 $GITHUB_REPOSITORY"
           [ "$actual" = "$expected" ] || { echo "::error::previous_run_unverified"; exit 1; }
-      # Fetch before acquiring so a missing rehearsal artifact never opens a window.
       - name: Fetch the prior rehearsal lease receipts
         if: env.STAGING_VOICE_MOVE_PROOF == 'true'
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -121,7 +115,6 @@ jobs:
         if: always() && steps.use.outcome != 'skipped'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          # A proof run's receipts are named apart, so only a lease-only rehearsal can be a prior run.
           name: ${{ inputs.prove_move && 'staging-voice-move-proof' || 'staging-voice-move-lease' }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/staging-voice-move-start.jsonl

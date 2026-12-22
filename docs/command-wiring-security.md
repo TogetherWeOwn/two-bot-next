@@ -16,8 +16,8 @@ paths as well as new wiring. This is source inspection, not live verification.
 ## Vote-kick
 
 Keep the owner/original-creator protection, room and guild boundaries, strict
-majority and one-ballot-per-member rules in
-[the core contract](voice-vote-kick-core.md). In addition:
+majority and one-ballot-per-member rules in `crates/core/src/voice_vote_kick.rs`.
+In addition:
 
 | ID | Required control | Minimum regression evidence |
 | --- | --- | --- |
@@ -27,17 +27,14 @@ majority and one-ballot-per-member rules in
 | VK-04 | Render the public reason as bounded, mention-safe plain text without clickable links, markdown formatting or embeds under the bot's name. Do not echo raw input in errors or logs. | Everyone/role/user mentions, disguised links, bare URLs, markdown and overlong reasons cannot create a ping, link, embed or formatted bot endorsement in the final Discord payload. Proved by `hostile_reasons_render_as_mention_safe_plain_text` (ballot payload) in `crates/bot/src/voice_kick_tests.rs`; ordinary text passes through via `ordinary_reasons_render_intact_and_absent_reason_renders_no_line`. Refusal, error and log paths are reason-free by construction: `kick_start` takes no reason parameter, refusals render only from the `KickRefusal` enum via `kick_refusal_text` (fixed `&'static str` per variant, all 17 pinned by `kick_refusals_never_echo_initiator_text`), audit rows carry fixed outcome codes plus snowflakes, and follow-up ballot edits never take the reason; `hostile_reasons_never_echo_in_refusals_errors_or_logs` holds the hostile matrix in scope over those paths as a regression tripwire. |
 
 The post-terminal cooldown (VK-02) and bounded retention (VK-03) have shipped
-with the limits pinned in the rows above. The [cooldown checklist](voice-vote-kick-cooldown-checklist.md)
-`Match` results record source conformance of the active-vote window, cooldown,
-initiator limit and bounded replay horizon against that implementation; they are
-evidence for the implemented limits, not approval to change them. Durable replay
+with the limits pinned in the rows above. Durable replay
 retention across restarts remains a parent obligation and is explicitly not
 promised: the ledger is in-memory only and post-restart replay is unverified.
 
 ## `/templateassistant`
 
-The [config/command contract](voice-assistant-core.md) describes a pure-core
-gate, not a secure HTTP transport. Before adding the handler or endpoint call:
+The config/command contract in `crates/core/src/voice_assistant.rs` is a
+pure-core gate, not a secure HTTP transport. Before adding the handler or endpoint call:
 
 | ID | Required control | Minimum regression evidence |
 | --- | --- | --- |
@@ -72,7 +69,7 @@ these boundaries through the shared router, executor and disposable store.
 | RA-02 | Resolve the supplied occurrence through a trusted, guild-scoped event/occurrence binding, not arbitrary caller text. Preserve runtime **Manage Events** authority for every `/attendance` host check-in, including when the actor selects themself, and verify the selected target's current guild membership. Selecting oneself must not create an unprivileged self-check-in path or downgrade `AttendanceProof::HostCheckin`. | Unknown/cross-event occurrences, forged user IDs, cross-guild targets and unauthorized host check-ins create no attendance or audit rows. Explicitly test unauthorized self and on-behalf refusals, and authorized self and on-behalf paths that retain HostCheckin proof. |
 | RA-03 | Bound admissions and storage growth even for valid events: pin per-user rate/cap limits and occurrence bounds, deduplicate retries, and define retention for RSVP and audit rows without deleting required recovery/audit evidence. Keep validation and writes race-safe. | Burst, duplicate and concurrent requests have bounded row counts. Event/occurrence removal or membership loss between lookup and write is refused under the chosen consistency contract; lookup/store errors do not become successful check-ins. |
 
-The current [`event-occurrence` command contract](commands.md#attendance) states
+The current [`event-occurrence` command contract](commands.md) states
 the trusted rule: a bare scheduled-event id binds the event itself, any other
 text must anchor as `{event_id}:{label}`, and bare slugs refuse. The
 [parity contract](parity.md) records the bare-slug refusal as an intentional
@@ -128,8 +125,7 @@ LFG Select IDs also use the IN-03 resource-ID bound in both
 `lfg::parse_lfg_select` and `LfgInteractions::execute`, including direct callers.
 `crates/discord/tests/lfg_select_audit_acceptance.rs` covers signup and leave
 refusal before I/O, UTF-16 boundaries, applied-but-unaudited replies and
-request-bound replay. See the [LFG interaction contract](lfg-interaction-contract.md)
-for audit-loss limitations and conservative refusal of unbound legacy receipts.
+request-bound replay.
 
 ## Wiring PR evidence contract
 

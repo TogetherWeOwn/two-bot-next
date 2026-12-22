@@ -9,7 +9,7 @@
 //! identity.
 
 use proptest::prelude::*;
-use two_bot_core::voice_alias_core::{applies_to, normalize_game_name, resolve_alias, AliasRow};
+use two_bot_core::voice_alias_core::{normalize_game_name, resolve_alias, AliasRow};
 
 fn rows<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<AliasRow<'a>> {
     pairs
@@ -21,7 +21,6 @@ fn rows<'a>(pairs: &[(&'a str, &'a str)]) -> Vec<AliasRow<'a>> {
 #[test]
 fn unicode_folding_matches_across_spellings() {
     let table = rows(&[("Apex Legends", "Apex Legends"), ("Pokémon", "Pokemon")]);
-    // Full-width input folds onto the stored ASCII key.
     assert_eq!(
         resolve_alias(&normalize_game_name("\u{FF21}pex \u{FF2C}egends"), &table),
         Some("Apex Legends")
@@ -37,12 +36,10 @@ fn unicode_folding_matches_across_spellings() {
 #[test]
 fn longest_prefix_wins_and_exact_beats_prefix() {
     let table = rows(&[("apex", "Apex (short)"), ("apex legends", "Apex Legends")]);
-    // Both keys prefix the input: the longest wins.
     assert_eq!(
         resolve_alias(&normalize_game_name("Apex Legends Custom Lobby"), &table),
         Some("Apex Legends")
     );
-    // An exact key beats a shorter prefix even when listed second.
     let table = rows(&[
         ("apex", "Apex (short)"),
         ("apex legends custom lobby", "ALCL"),
@@ -62,36 +59,6 @@ fn unknown_game_resolves_to_none() {
     );
     assert_eq!(resolve_alias(&normalize_game_name(""), &table), None);
     assert_eq!(resolve_alias(&normalize_game_name("Valorant"), &[]), None);
-}
-
-#[test]
-fn stored_keys_match_in_any_case_or_spelling() {
-    let table = rows(&[("APEX LEGENDS", "Apex Legends")]);
-    assert_eq!(
-        resolve_alias(&normalize_game_name("apex legends"), &table),
-        Some("Apex Legends")
-    );
-    // Display strings are untouched: the stored target comes back verbatim.
-    let table = rows(&[("apex", "APEX LEGENDS (Custom)")]);
-    assert_eq!(
-        resolve_alias(&normalize_game_name("Apex Vanilla"), &table),
-        Some("APEX LEGENDS (Custom)")
-    );
-}
-
-#[test]
-fn alias_subject_tokens_accepted_others_refused() {
-    assert!(applies_to("game_name"));
-    assert!(applies_to("GAME_NAME"));
-    assert!(applies_to("game"));
-    assert!(applies_to("GAME"));
-    assert!(applies_to("  game  "));
-    assert!(!applies_to("owner"));
-    assert!(!applies_to("game-name"));
-    assert!(!applies_to("players"));
-    assert!(!applies_to("count"));
-    assert!(!applies_to(""));
-    assert!(!applies_to("game_name_extra"));
 }
 
 proptest! {

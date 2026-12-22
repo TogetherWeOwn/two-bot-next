@@ -1,5 +1,3 @@
-"""Offline Cloudflare readbacks for staging gate tests."""
-
 from copy import deepcopy
 from itertools import repeat
 
@@ -9,13 +7,11 @@ LAG_COUNTERS = ((0, 1), (1, 0))
 
 
 def stale_reads(previous, reads):
-    """Keep an old snapshot for N reads. None holds it indefinitely."""
     snapshot = deepcopy(previous)
     return repeat(snapshot) if reads is None else repeat(snapshot, reads)
 
 
 class CloudflareFake:
-    """Model independent Worker, container control plane and runtime views."""
 
     def __init__(self, history, application=None, rollouts=(), *, split_versions=()):
         self.history = list(history)
@@ -71,5 +67,4 @@ class CloudflareFake:
         return next(self._runtime, self.serving_image)
 
     def replace_container(self):
-        """Release the old process after the gate's fenced stop."""
         self._runtime = iter(())

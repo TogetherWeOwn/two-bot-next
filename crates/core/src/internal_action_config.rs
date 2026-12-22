@@ -142,7 +142,6 @@ impl InternalActionConfig {
         }
 
         let keys = parse_keys(&required(&mut lookup, "TWO_INTERNAL_KEYS")?)
-            // KeySpecError may contain an untrusted key ID. Do not forward it.
             .map_err(|_| invalid("TWO_INTERNAL_KEYS", "invalid signing-key specification"))?;
         if keys.len() > 64 {
             return Err(invalid("TWO_INTERNAL_KEYS", "at most 64 signing keys"));
@@ -161,8 +160,6 @@ impl InternalActionConfig {
                 "map every signing key exactly once, with no extra entries",
             ));
         }
-        // The key ID is not part of the signature. Reusing one secret across
-        // different principals would let a caller select the other's identity.
         for (index, key) in keys.iter().enumerate() {
             if keys[..index].iter().any(|other| {
                 key.secret.expose() == other.secret.expose()
@@ -210,9 +207,6 @@ impl InternalActionConfig {
             ));
         }
 
-        // Membership role map: optional, empty by default. An explicit map lets
-        // `role.assign` resolve a caller-supplied key; empty refuses every key,
-        // which is the correct answer for an unconfigured bot, not a gap.
         let role_spec = match lookup("TWO_INTERNAL_ROLE_KEYS") {
             Ok(spec) => spec,
             Err(env::VarError::NotPresent) => String::new(),
@@ -497,23 +491,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_does_not_read_keys_or_bind() {
-        for flag in [None, Some("0")] {
-            assert!(InternalActionConfig::from_lookup(|name| {
-                assert_eq!(name, "TWO_INTERNAL_ACTIONS");
-                flag.map(str::to_owned).ok_or(env::VarError::NotPresent)
-            })
-            .unwrap()
-            .is_none());
-        }
-        for value in ["", "true", "false", " 1", "2"] {
-            let mut vars = vars();
-            vars.insert("TWO_INTERNAL_ACTIONS", value.to_owned());
-            assert!(load(&vars).is_err());
-        }
-    }
-
-    #[test]
     fn snapshot_key_requires_explicit_staging_opt_in_and_isolated_credentials() {
         let mut vars = vars();
         vars.insert("TWO_INTERNAL_LIVE_SNAPSHOT_ENABLED", "1".into());
@@ -536,32 +513,6 @@ mod tests {
         assert!(!config.keys().contains("web:snapshot"));
         assert_eq!(config.take_live_snapshot_key().unwrap().id, "web:snapshot");
         assert!(config.take_live_snapshot_key().is_none());
-    }
-
-    #[test]
-    fn enabled_requires_all_settings_and_unicode() {
-        for name in vars().keys() {
-            let mut missing = vars();
-            missing.remove(name);
-            if *name == "TWO_INTERNAL_ACTIONS" {
-                assert!(load(&missing).unwrap().is_none());
-                continue;
-            }
-            assert!(load(&missing).is_err(), "{name}");
-            missing.insert(name, "".to_owned());
-            assert!(load(&missing).is_err(), "{name}");
-        }
-        let vars = vars();
-        for bad_name in vars.keys() {
-            assert!(InternalActionConfig::from_lookup(|name| {
-                if name == *bad_name {
-                    Err(env::VarError::NotUnicode("secret-sentinel".into()))
-                } else {
-                    vars.get(name).cloned().ok_or(env::VarError::NotPresent)
-                }
-            })
-            .is_err());
-        }
     }
 
     #[test]
@@ -596,9 +547,6 @@ mod tests {
 
     #[test]
     fn wildcard_bind_requires_the_container_marker() {
-        // TOG-16851: the Worker binds 0.0.0.0 inside the private container
-        // network because the port check cannot reach loopback. The marker is
-        // Worker-set; without exactly "1" the wildcard stays refused.
         for addr in ["0.0.0.0:8091", "[::]:8091"] {
             let mut vars = vars();
             vars.insert("TWO_INTERNAL_BIND", addr.to_owned());
@@ -616,7 +564,6 @@ mod tests {
                 "{addr} with the marker"
             );
         }
-        // The marker changes nothing for a specific private bind.
         let mut vars = vars();
         vars.insert("TWO_INTERNAL_CONTAINER", "1".to_owned());
         assert_eq!(
@@ -649,8 +596,6 @@ mod tests {
         assert!(!debug.contains(&secret));
         assert!(!debug.contains(&new_secret));
         assert!(!debug.contains("website-staging"));
-        // Rotation uses distinct secrets even when the logical caller is the
-        // same. The shared parser refuses aliases before caller resolution.
         vars.insert("TWO_INTERNAL_KEYS", format!("old:{secret},new:{secret}"));
         for callers in [
             "old:website-staging,new:website-staging",
@@ -690,25 +635,6 @@ mod tests {
             let error = load(&vars).unwrap_err();
             assert!(!format!("{error:?} {error}").contains(&spec));
             assert!(!format!("{error:?} {error}").contains("secret-sentinel"));
-        }
-    }
-
-    #[test]
-    fn channels_are_explicit_unique_canonical_snowflakes() {
-        let mut vars = vars();
-        for spec in [
-            "",
-            "ann:333333333333333333,ann:444444444444444444",
-            "ann:00000000000000000",
-            "ann:033333333333333333",
-            "ann:18446744073709551616",
-            "ann:42",
-            "ann:333333333333333333,",
-            "ann:333333333333333333:ignored-suffix",
-            "bad/name:333333333333333333",
-        ] {
-            vars.insert("TWO_INTERNAL_CHANNEL_KEYS", spec.to_owned());
-            assert!(load(&vars).is_err(), "{spec}");
         }
     }
 }

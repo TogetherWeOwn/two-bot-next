@@ -74,7 +74,7 @@ chain. Branches then style through the parent policy.
 ## Residual parent integration (not parity evidence)
 
 - The composed policy is `voice_template::TemplateExtensions`
-  ([voice-template-core](voice-template-core.md)); it passes the shared corpus,
+  (`crates/core/src/voice_template.rs`); it passes the shared corpus,
   styling cases included. `voice_naming::majority_games` gives the shown titles.
 - The runtime fills `ConditionFacts` from Discord state: owner and member IDs,
   role IDs, presence activities, both live sources and the room's privacy.

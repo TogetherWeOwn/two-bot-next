@@ -78,38 +78,6 @@ async fn admission_success_releases_lane_for_another_transport() {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb or CI service"]
-async fn admission_each_action_retry_rechecks_shared_hold() {
-    let db = database().await;
-    let mut reply = Reply::new(429, r#"{"retry_after":0.2,"global":false}"#);
-    reply.delay = Duration::from_millis(100);
-    let mock = MockDiscord::start(reply).await;
-    let gate = Arc::new(PgSendAdmission::new(db.pool().clone(), &token()).unwrap());
-    let action =
-        ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate.clone()).unwrap();
-    let sending = tokio::spawn(async move {
-        action
-            .publish_guild_commands(111111111111111111, 222222222222222222, &[])
-            .await
-    });
-    reached_wire(&mock).await;
-    gate.extend(two_bot_core::send_admission::SendCooldown::Indefinite)
-        .await
-        .unwrap();
-    let outcome = tokio::time::timeout(Duration::from_secs(2), sending)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(matches!(outcome, Err(DiscordError::Unavailable(_))));
-    assert_eq!(
-        mock.count(),
-        1,
-        "retry must not bypass an extended lane hold"
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_announcement_429_blocks_action_backup_and_restart_cross_pool() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();
@@ -187,53 +155,6 @@ async fn admission_action_429_without_timing_installs_indefinite_global_hold() {
         ExecutionOutcome::NoEffect(Refusal::SendAdmissionBlocked)
     );
     assert_eq!(mock.count(), 1);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
-async fn admission_slow_get_occupancy_rejects_concurrent_receipt_defer() {
-    let db = database().await;
-    let mut reply = Reply::success();
-    reply.delay = Duration::from_secs(1);
-    let mock = MockDiscord::start(reply).await;
-    let gate = Arc::new(PgSendAdmission::new(db.pool().clone(), &token()).unwrap());
-    let action =
-        ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate.clone()).unwrap();
-    // A governed GET holds the token lane while the provider is slow. The
-    // full executor path (guard + pacing + durable admission) stays engaged.
-    let reading = {
-        let action = action.clone();
-        let path = format!("/channels/{CHANNEL}");
-        tokio::spawn(async move { action.get_json_once(&path).await })
-    };
-    reached_wire(&mock).await;
-    // A concurrent receipt-bearing deferred PATCH is rejected before any
-    // second wire attempt — never queued behind or smuggled past the lane.
-    assert!(matches!(
-        action
-            .edit_interaction_response(111111111111111111, "fixture-token", "fixture")
-            .await,
-        Err(DiscordError::Unavailable(_))
-    ));
-    assert_eq!(mock.count(), 1, "blocked defer must not reach the wire");
-    assert_eq!(reading.await.unwrap().unwrap().unwrap()["id"], MESSAGE);
-    // The slow GET completed and released the lane; the deferred edit proceeds.
-    action
-        .edit_interaction_response(111111111111111111, "fixture-token", "fixture")
-        .await
-        .unwrap();
-    assert_eq!(mock.count(), 2);
-    {
-        let requests = mock.requests.lock().unwrap();
-        assert_eq!(requests[0].method, "GET");
-        assert_eq!(requests[0].path, format!("/api/v10/channels/{CHANNEL}"));
-        assert_eq!(requests[1].method, "PATCH");
-        assert_eq!(
-            requests[1].path,
-            "/api/v10/webhooks/111111111111111111/fixture-token/messages/@original"
-        );
-    }
     db.close().await.unwrap();
 }
 

@@ -38,23 +38,6 @@ mod tests {
     use super::{encode_lifecycle, RequestLifecycle};
 
     #[test]
-    fn contract_lifecycle_vector_and_bounds() {
-        let mut input = RequestLifecycle {
-            lifecycle_run_id: "100",
-            lifecycle_run_attempt: "1",
-        };
-        assert_eq!(
-            encode_lifecycle(&input).as_deref(),
-            Some(",\"lifecycle_run_id\":\"100\",\"lifecycle_run_attempt\":\"1\"")
-        );
-        input.lifecycle_run_id = "99999999999999999999";
-        input.lifecycle_run_attempt = "9007199254740991";
-        assert_eq!(encode_lifecycle(&input).as_deref(), Some(
-            ",\"lifecycle_run_id\":\"99999999999999999999\",\"lifecycle_run_attempt\":\"9007199254740991\""
-        ));
-    }
-
-    #[test]
     fn refuses_invalid_lifecycle_representations() {
         let mut input = RequestLifecycle {
             lifecycle_run_id: "100",

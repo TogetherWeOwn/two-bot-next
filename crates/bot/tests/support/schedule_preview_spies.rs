@@ -3,7 +3,7 @@
 
 use std::cell::RefCell;
 
-pub const NOW: i64 = 1_806_193_800_125; // 2027-03-28T00:30:00.125Z, before EU DST.
+pub const NOW: i64 = 1_806_193_800_125;
 
 #[derive(Clone, Debug, Default)]
 pub struct Trace {
@@ -29,10 +29,6 @@ pub fn snapshot() -> Trace {
 
 pub fn rewind_clock() {
     TRACE.with(|trace| trace.borrow_mut().clock_reads = 0);
-}
-
-pub fn set_full() {
-    TRACE.with(|trace| trace.borrow_mut().full = true);
 }
 
 fn call(name: &str) {

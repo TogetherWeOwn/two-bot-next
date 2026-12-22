@@ -48,9 +48,6 @@ fn load() -> Result<Api, Error> {
         .elapsed()
         .map_err(|_| Error)?
         .as_nanos();
-    // Others may not rename entries in the temp parent: unless it is sticky (as
-    // /tmp is), only this process's user and own group may write to it, so the
-    // directory created below stays this process's.
     let parent = env::temp_dir();
     let (temp, me) = (fs::metadata(&parent), fs::metadata("/proc/self"));
     let (temp, me) = (temp.map_err(|_| Error)?, me.map_err(|_| Error)?);
@@ -75,13 +72,8 @@ fn load() -> Result<Api, Error> {
         ))
         .status()
         .is_ok_and(|status| status.success());
-    // Load through a descriptor to the file this process built and only it can
-    // write, so a renamed or swapped directory cannot change what loads.
     let api = built.then(|| {
         let file = fs::File::open(&path).map_err(|_| Error)?;
-        // The descriptor must be this process's regular file at that very entry,
-        // not a symlink's target, in the directory created above rather than a
-        // swapped one, before anything changes its mode.
         let owner = fs::metadata("/proc/self").map_err(|_| Error)?.uid();
         let parent = fs::symlink_metadata(&dir).map_err(|_| Error)?;
         let entry = fs::symlink_metadata(&path).map_err(|_| Error)?;
@@ -101,7 +93,6 @@ fn load() -> Result<Api, Error> {
             return Err(Error);
         }
         let pinned = format!("/proc/self/fd/{}", file.as_raw_fd());
-        // SAFETY: the descriptor holds the trusted fixture just built with the expected ABI.
         unsafe { Library::new(pinned) }
             .map_err(|_| Error)
             .and_then(|library| unsafe { Api::bind(library) })

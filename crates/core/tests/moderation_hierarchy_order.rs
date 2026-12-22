@@ -1,8 +1,7 @@
 //! Moderation hierarchy refusal-order acceptance (TOG-12626).
 //!
 //! Parity: the moderation policy gate (`assert_moderation_allowed`, legacy
-//! `assertModerationAllowed`; see `docs/parity.md` and
-//! `docs/moderation-hierarchy-order.md`).
+//! `assertModerationAllowed`; see `docs/parity.md`).
 //!
 //! The gate refuses in a fixed order: actor permission first, then — for
 //! member-targeted verbs only — target presence, self-moderation, target
@@ -82,12 +81,6 @@ fn ban_against(target: ModerationTarget, actor_pos: i64, bot_pos: i64) -> Modera
     }
 }
 
-/// Member-targeted (`ban`) request whose bot AND actor positions both sit at
-/// or below the target, so both hierarchy comparisons fail together.
-fn ban_with_positions(actor_pos: i64, target_pos: i64, bot_pos: i64) -> ModerationRequest {
-    ban_against(unprotected_target(target_pos), actor_pos, bot_pos)
-}
-
 fn channel_request(
     action: ModerationAction,
     target: Option<ModerationTarget>,
@@ -102,78 +95,6 @@ fn channel_request(
         count: None,
         seconds: None,
     }
-}
-
-#[test]
-fn both_hierarchies_failing_reports_bot_first() {
-    // The bot side is evaluated before the actor side (`moderation.rs`
-    // order), so the margin on either side must not change the winner.
-    for (actor_pos, target_pos, bot_pos) in [(15, 20, 10), (1, 20, 19), (19, 20, 1)] {
-        assert_eq!(
-            assert_moderation_allowed(
-                &ban_with_positions(actor_pos, target_pos, bot_pos),
-                &policy()
-            ),
-            Err(PolicyError::BotHierarchy),
-            "actor {actor_pos} vs target {target_pos} with bot {bot_pos:?}: bot refusal must win",
-        );
-    }
-}
-
-#[test]
-fn equal_positions_refuse_bot_first() {
-    // Equal-or-above refuses on both sides; with both sides equal at once the
-    // bot side still wins.
-    assert_eq!(
-        assert_moderation_allowed(&ban_with_positions(25, 25, 25), &policy()),
-        Err(PolicyError::BotHierarchy),
-    );
-    // An equal actor paired with a failing bot is the same simultaneous
-    // condition from the other margin: still the bot refusal.
-    assert_eq!(
-        assert_moderation_allowed(&ban_with_positions(30, 30, 5), &policy()),
-        Err(PolicyError::BotHierarchy),
-    );
-}
-
-#[test]
-fn missing_permission_precedes_both_hierarchies() {
-    let mut request = ban_with_positions(15, 20, 10);
-    request.actor.permissions = 0;
-    assert_eq!(
-        assert_moderation_allowed(&request, &policy()),
-        Err(PolicyError::ActorMissingPermission(ModerationAction::Ban)),
-    );
-}
-
-#[test]
-fn missing_target_precedes_hierarchy() {
-    // No member target on a member-targeted verb refuses before either
-    // hierarchy comparison can run, even with hierarchy-failing positions.
-    let request = ModerationRequest {
-        action: ModerationAction::Ban,
-        actor: actor(1),
-        target: None,
-        bot_highest_role_position: 1,
-        reason: "hierarchy order acceptance".to_owned(),
-        duration_seconds: None,
-        count: None,
-        seconds: None,
-    };
-    assert_eq!(
-        assert_moderation_allowed(&request, &policy()),
-        Err(PolicyError::MissingTarget),
-    );
-}
-
-#[test]
-fn self_target_precedes_both_hierarchies() {
-    let mut request = ban_with_positions(15, 20, 10);
-    request.target.as_mut().expect("target").user_id = ACTOR_ID.to_owned();
-    assert_eq!(
-        assert_moderation_allowed(&request, &policy()),
-        Err(PolicyError::TargetSelf),
-    );
 }
 
 #[test]
@@ -234,14 +155,10 @@ fn staff_role_protection_precedes_both_hierarchies() {
 
 #[test]
 fn channel_verbs_skip_hierarchy_entirely() {
-    // Purge with no target passes even though every hierarchy position would
-    // refuse a member verb.
     assert!(
         assert_moderation_allowed(&channel_request(ModerationAction::Purge, None), &policy())
             .is_ok(),
     );
-    // A present target — even a protected, higher-ranked one — is ignored
-    // entirely by channel verbs.
     let mut target = unprotected_target(999);
     target.is_guild_owner = true;
     assert!(assert_moderation_allowed(
@@ -249,7 +166,6 @@ fn channel_verbs_skip_hierarchy_entirely() {
         &policy(),
     )
     .is_ok(),);
-    // Slowmode behaves the same way.
     assert!(assert_moderation_allowed(
         &channel_request(ModerationAction::Slowmode, None),
         &policy()

@@ -1,23 +1,3 @@
-/**
- * TOG-22958: failing-first acceptance for the Bot HTTP MCP server
- * (Streamable HTTP, read-only tools first). Test files only — no src changes.
- *
- * Synthetic harness only, following wrangler/test/health-probes.test.ts: the
- * stub TWO_BOT records what the Worker forwards; no endpoint, database or
- * secret is contacted.
- *
- * Contract under test (builder: implement exactly this on POST /mcp):
- * - Bearer gate: env MCP_TOKEN (synthetic value below). Missing/invalid
- *   bearer -> 401 with WWW-Authenticate, zero container fetches.
- * - Only POST is served: GET /mcp -> 405 with Allow: POST.
- * - JSON-RPC 2.0 bodies: initialize answers with protocolVersion; tools/list
- *   returns exactly get_status, get_gateway, get_backfill_progress,
- *   get_config, get_audit; tools/call proxies one container GET and returns
- *   its JSON.
- * - Upstream bodies over 64 KiB surface a JSON-RPC error with no upstream
- *   text echoed; a hung stub aborts at ~6 s with a JSON-RPC error.
- */
-
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -44,7 +24,6 @@ function harness(respond: (req: Request) => Response | Promise<Response>) {
   const env = {
     REDIRECT_MAPPINGS_JSON: "[]",
     REDIRECT_FALLBACK_CODE: "fallbackCode",
-    // The ownership fence refuses forwards without a deployment id.
     CF_VERSION_METADATA: { id: "synthetic-mcp-deployment" },
     MCP_TOKEN,
     TWO_BOT: {
@@ -69,9 +48,6 @@ function harness(respond: (req: Request) => Response | Promise<Response>) {
 
 let rpcCallerSeq = 0;
 const rpc = (method: string, params: unknown, auth: string | null = `Bearer ${MCP_TOKEN}`) => {
-  // mcpAuthBuckets is keyed by cf-connecting-ip (fallback "unknown") with a
-  // 10-burst/1-per-second budget: isolate callers per request so budgets never
-  // bleed across cases. The cap itself is pinned by the 429 test below.
   rpcCallerSeq += 1;
   return new Request("https://probe.invalid/mcp", {
     method: "POST",
@@ -157,7 +133,6 @@ test("missing/invalid bearer -> 401 with WWW-Authenticate, zero container fetche
 
 test("exhausted per-caller budget -> 429 with retry-after", async () => {
   const h = harness(() => Response.json({ synthetic: true }));
-  // Fixed caller on a separate TEST-NET-3 address, far from the rpc() pool.
   const fixed = () =>
     new Request("https://probe.invalid/mcp", {
       method: "POST",
@@ -226,9 +201,6 @@ test("stub hang -> abort at 6s with a JSON-RPC error", async () => {
   assert.ok(body.error, "hung stub must surface a JSON-RPC error");
 });
 
-// Real /readyz shapes, copied from crates/bot/src/server.rs readyz tests:
-// components is Vec<(String, ComponentStatus)>, serialized as [name, status]
-// pairs; gateway_failure is present only after a recorded failure.
 const READY_COMPONENTS = [
   ["process", "ready"],
   ["gateway", "ready"],
@@ -472,28 +444,6 @@ test("initialize falls back to a supported version for unknown requests", async 
   assert.equal((await rpcBody(unknown)).result?.protocolVersion, "2025-06-18");
 });
 
-// ------------------------------------------------------------ inbound intake
-//
-// Bounded authenticated request bodies, before JSON parsing (test files
-// only — no src changes). Contract under test (builder: implement exactly
-// this on POST /mcp, after the existing bearer/rate gate):
-// - Collect at most 64 KiB of inbound bytes under a six-second body
-//   deadline before JSON parsing. The byte count is measured on the bytes
-//   actually read, never on Content-Length alone: streamed bodies with no
-//   declared length and bodies whose declared length lies are held to the
-//   same cap. Multi-byte characters count by encoded bytes, not characters.
-//   This bounds inbound intake only; the existing 64 KiB / ~6 s bounds on
-//   outbound container reads (pinned above) are a separate budget.
-// - Oversize, deadline-expired, aborted/errored and malformed bodies all
-//   produce the one fixed, non-echoing refusal the malformed path already
-//   returns (HTTP 200, JSON-RPC -32700 "parse error", id null), the body
-//   reader is cancelled/released, and no container request occurs.
-// - Authentication and rate refusal still happen before the body is read:
-//   a hostile stalled body must not be pulled on those paths.
-// - Notifications, refused methods and bearer non-forwarding are unchanged
-//   for bodies inside the bound; an oversize notification is still refused
-//   at intake, not accepted.
-
 const INBOUND_CAP_BYTES = 64 * 1024;
 const FIXED_INTAKE_REFUSAL = {
   jsonrpc: "2.0",
@@ -502,7 +452,6 @@ const FIXED_INTAKE_REFUSAL = {
 };
 
 let rawCallerSeq = 0;
-/** Raw POST /mcp with a caller-isolated IP, like rpc() above. */
 const rawMcp = (
   body: BodyInit,
   opts: { auth?: string | null; headers?: Record<string, string>; signal?: AbortSignal; ip?: string } = {},
@@ -527,7 +476,6 @@ const rawMcp = (
 const encoder = new TextEncoder();
 const byteLength = (s: string) => encoder.encode(s).byteLength;
 
-/** A valid JSON-RPC body of exactly totalBytes bytes (ASCII pad). */
 function paddedRpcBody(
   totalBytes: number,
   opts: { method?: string; notification?: boolean; marker?: string } = {},
@@ -544,7 +492,6 @@ function paddedRpcBody(
   return body;
 }
 
-/** Pull-driven chunk stream with delivered/cancelled bookkeeping. */
 function trackedChunks(chunks: Uint8Array[], highWaterMark = 1) {
   const state = { pulls: 0, delivered: 0, cancelled: false };
   const stream = new ReadableStream<Uint8Array>(
@@ -566,7 +513,6 @@ function trackedChunks(chunks: Uint8Array[], highWaterMark = 1) {
   return { stream, state };
 }
 
-/** A stream that yields one prefix chunk and then stalls forever. */
 function stalledBody(prefix: string) {
   const state = { pulls: 0, cancelled: false };
   let sent = false;
@@ -590,7 +536,6 @@ function stalledBody(prefix: string) {
   return { stream, state };
 }
 
-/** Fail rather than hang when the Worker does not settle inside ms. */
 async function settleWithin<T>(work: Promise<T>, label: string, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const guard = new Promise<never>((_, reject) => {
@@ -620,7 +565,6 @@ function syncThrowingReaderCleanup(
       state.attempts++;
       throw new Error(marker);
     });
-    // Use the original methods so even a guard-removal mutant leaves no lock.
     t.after(async () => {
       if (stream.locked) {
         await cancel();
@@ -690,7 +634,6 @@ test("rejected upstream keeps the tool refusal when body cancel throws synchrono
   await new Promise<void>((resolve) => setImmediate(resolve));
 });
 
-/** The one fixed intake refusal: same shape for every intake failure. */
 async function assertIntakeRefusal(res: Response, marker?: string) {
   assert.equal(res.status, 200, "intake refusal keeps the JSON-RPC error channel");
   const text = await res.text();
@@ -742,8 +685,6 @@ test("streamed oversize without Content-Length is cancelled at the cap, tail unr
     bytes.subarray(32 * 1024, INBOUND_CAP_BYTES),
     bytes.subarray(INBOUND_CAP_BYTES, INBOUND_CAP_BYTES + 1),
   ];
-  // Split the post-cap tail into small chunks so every extra read past
-  // the cap is visible as one more delivered chunk (see the bound below).
   for (let off = INBOUND_CAP_BYTES + 1; off < bytes.length; off += 1024) {
     chunks.push(bytes.subarray(off, off + 1024));
   }
@@ -752,10 +693,6 @@ test("streamed oversize without Content-Length is cancelled at the cap, tail unr
   const { stream, state } = trackedChunks(chunks, 0);
   const res = await worker.fetch(rawMcp(stream), h.env, h.ctx);
   await assertIntakeRefusal(res, marker);
-  // Stopping at the cap costs exactly three demand reads: the 32 KiB
-  // chunk, the rest up to the cap, and the cap+1 byte that proves the
-  // body is oversize. Any read past that point delivers a fourth chunk
-  // and fails here, as does draining (all chunks).
   assert.ok(
     state.delivered <= 3,
     `tail past cap+1 must stay unread (delivered ${state.delivered}/${chunks.length})`,
@@ -768,8 +705,6 @@ test("streamed oversize without Content-Length is cancelled at the cap, tail unr
 test("the cap counts encoded bytes: a multi-byte body under the character cap is refused", async () => {
   const marker = "synthetic-intake-multibyte-marker";
   const h = harness(() => Response.json({ synthetic: true }));
-  // "é" is one character but two UTF-8 bytes: this body is well under
-  // 64 Ki characters while exceeding 64 KiB on the wire.
   const body = JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
@@ -794,7 +729,6 @@ test("a multi-byte character split across chunks inside the cap still parses and
   });
   const bytes = encoder.encode(body);
   assert.ok(bytes.byteLength < INBOUND_CAP_BYTES, "fixture must be inside the cap");
-  // Split between the two UTF-8 bytes of "é" (0xC3 0xA9).
   const at = bytes.indexOf(0xc3);
   assert.ok(at > 0 && bytes[at + 1] === 0xa9, "fixture must locate the split point");
   const { stream, state } = trackedChunks([bytes.subarray(0, at + 1), bytes.subarray(at + 1)]);
@@ -824,8 +758,6 @@ test("a multi-byte character split across chunks inside the string id echoes exa
   const bytes = encoder.encode(body);
   assert.ok(bytes.byteLength < INBOUND_CAP_BYTES, "fixture must be inside the cap");
   assert.ok(body.includes(splitId), "fixture must carry the split id");
-  // Split between the two UTF-8 bytes of "é" in the id (0xC3 0xA9). The
-  // fixture carries no other non-ASCII bytes, so this split is inside the id.
   const at = bytes.indexOf(0xc3);
   assert.ok(at > 0 && bytes[at + 1] === 0xa9, "fixture must locate the id split point");
   const { stream, state } = trackedChunks([bytes.subarray(0, at + 1), bytes.subarray(at + 1)]);
@@ -884,9 +816,6 @@ test("a client abort mid-body settles as the fixed refusal well before the deadl
 
 test("a complete body that then stalls is still refused at the deadline with no forward", async () => {
   const h = harness(() => Response.json({ status: "ok", marker: "synthetic-intake-complete-stall" }));
-  // Complete valid tools/call body: without the deadline/abort discriminator
-  // a cancelled read resolving done:true would look like EOF, parse, and
-  // forward. The intake must refuse instead.
   const complete = JSON.stringify({
     jsonrpc: "2.0",
     id: 1,
@@ -983,8 +912,6 @@ test("authentication refusal happens before a hostile body is read", async () =>
 
 test("rate refusal happens before a hostile body is read", async () => {
   const h = harness(() => Response.json({ synthetic: true }));
-  // Own TEST-NET-3 caller, far from the rawMcp()/rpc() pools and from the
-  // budget test above: 10-burst, so the 11th rapid call is shed.
   const ip = "203.0.113.99";
   const valid = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list", params: {} });
   for (let i = 0; i < 10; i++) {

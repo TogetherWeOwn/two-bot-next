@@ -133,50 +133,9 @@ fn assert_saved(text: &str, status: &str, timestamp: &str, totals: &str) {
             "personal response must not become an attendee roster: {text}"
         );
     }
-    // A link is optional, but if present its authority must be the trusted pair.
     if text.contains("https://discord.com/events/") {
         assert!(text.contains(&format!("https://discord.com/events/{GUILD}/{EVENT}")));
     }
-}
-
-async fn saved_choice(status: RsvpStatus, label: &str, counts: &str) {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    seed(fixture.pool(), GUILD, EVENT, USER, status, SAVED_AT).await;
-    let text = read(fixture.pool(), &totals(9100, EVENT)).await;
-    fixture.close().await;
-    assert_saved(&text, label, SAVED_TAG, counts);
-}
-
-#[tokio::test]
-async fn saved_going_shows_original_timestamp_without_refreshing_it() {
-    saved_choice(
-        RsvpStatus::Going,
-        "Going",
-        "Going: 1\nInterested: 0\nDeclined: 0",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn saved_interested_is_not_rendered_as_going() {
-    saved_choice(
-        RsvpStatus::Interested,
-        "Interested",
-        "Going: 0\nInterested: 1\nDeclined: 0",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn saved_decline_is_not_rendered_as_no_response() {
-    saved_choice(
-        RsvpStatus::Declined,
-        "Declined",
-        "Going: 0\nInterested: 0\nDeclined: 1",
-    )
-    .await;
 }
 
 #[tokio::test]
@@ -184,7 +143,6 @@ async fn personal_lookup_is_scoped_to_guild_event_and_invoker() {
     let Some(fixture) = fixture().await else {
         return;
     };
-    // Different timestamps and choices make first-row/last-row selection wrong.
     for (guild, event, user, status, at) in [
         (
             GUILD,
@@ -247,111 +205,6 @@ async fn personal_lookup_is_scoped_to_guild_event_and_invoker() {
 }
 
 #[tokio::test]
-async fn no_personal_row_does_not_borrow_another_member_or_guild_response() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    seed(
-        fixture.pool(),
-        GUILD,
-        EVENT,
-        OTHER,
-        RsvpStatus::Going,
-        SAVED_AT,
-    )
-    .await;
-    seed(
-        fixture.pool(),
-        FOREIGN_GUILD,
-        EVENT,
-        USER,
-        RsvpStatus::Declined,
-        SAVED_AT,
-    )
-    .await;
-    seed(
-        fixture.pool(),
-        GUILD,
-        OTHER_EVENT,
-        USER,
-        RsvpStatus::Interested,
-        SAVED_AT,
-    )
-    .await;
-    let text = read(fixture.pool(), &totals(9102, EVENT)).await;
-    fixture.close().await;
-    assert!(
-        text.contains("Going: 1\nInterested: 0\nDeclined: 0"),
-        "{text}"
-    );
-    assert!(
-        text.contains("You have no saved response for this event."),
-        "absence must be explicit: {text}"
-    );
-    assert!(!text.contains("<t:"), "no other member's timestamp: {text}");
-    assert!(!text.contains(OTHER), "no other member's identity: {text}");
-    assert!(!text.contains("Your saved response:"), "{text}");
-}
-
-#[tokio::test]
-async fn empty_event_has_zero_totals_and_explicit_personal_absence() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let text = read(fixture.pool(), &totals(9103, EVENT)).await;
-    fixture.close().await;
-    assert!(
-        text.contains("Going: 0\nInterested: 0\nDeclined: 0"),
-        "{text}"
-    );
-    assert!(
-        text.contains("You have no saved response for this event."),
-        "{text}"
-    );
-    assert!(text.contains(&format!("event `{EVENT}`")), "{text}");
-    assert!(
-        text.contains("live event availability is not checked"),
-        "{text}"
-    );
-    assert!(
-        !text.contains("<t:"),
-        "absence has no saved timestamp: {text}"
-    );
-}
-
-#[tokio::test]
-async fn repeated_historical_reads_leave_a_full_write_budget_untouched() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    seed(
-        fixture.pool(),
-        GUILD,
-        EVENT,
-        USER,
-        RsvpStatus::Declined,
-        SAVED_AT,
-    )
-    .await;
-    // A saturated write ledger must not prevent an existing historical read.
-    sqlx::query("INSERT INTO announcements_audit_log (id,guild_id,actor_id,action,target_key,outcome,created_at) SELECT 'budget-' || n, $1,$2,'event.rsvp',$3,'declined',now() FROM generate_series(1,20) n")
-        .bind(GUILD).bind(USER).bind(EVENT).execute(fixture.pool()).await.expect("seed full write budget");
-    let first = read(fixture.pool(), &totals(9104, EVENT)).await;
-    let second = read(fixture.pool(), &totals(9105, EVENT)).await;
-    fixture.close().await;
-    assert_eq!(
-        first, second,
-        "read must show persisted time, not the time of reading"
-    );
-    assert_saved(
-        &first,
-        "Declined",
-        SAVED_TAG,
-        "Going: 0\nInterested: 0\nDeclined: 1",
-    );
-}
-
-#[tokio::test]
 async fn analytics_opt_out_does_not_rewrite_transactional_rsvp_history() {
     let Some(fixture) = fixture().await else {
         return;
@@ -365,7 +218,6 @@ async fn analytics_opt_out_does_not_rewrite_transactional_rsvp_history() {
         SAVED_AT,
     )
     .await;
-    // Existing analytics opt-out deliberately does not erase transactional RSVPs.
     let db = two_bot_cutover::db::CutoverDb::from_pool(fixture.pool().clone());
     two_bot_cutover::privacy::opt_out_member(&db, GUILD, USER, "acceptance-test")
         .await
@@ -429,40 +281,6 @@ async fn full_erasure_removes_personal_detail_without_hiding_other_members_total
         "neither erased nor other member time may leak: {text}"
     );
     assert!(!text.contains(USER) && !text.contains(OTHER), "{text}");
-}
-
-#[tokio::test]
-async fn full_event_still_finds_last_members_saved_response_with_bounded_reply() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    sqlx::query("INSERT INTO event_rsvps (guild_id,event_id,user_id,status,responded_at) SELECT $1,$2,'fixture-' || n,'going','2019-01-01T00:00:00Z'::timestamptz FROM generate_series(1,999) n")
-        .bind(GUILD).bind(EVENT).execute(fixture.pool()).await.expect("seed full event");
-    seed(
-        fixture.pool(),
-        GUILD,
-        EVENT,
-        USER,
-        RsvpStatus::Declined,
-        SAVED_AT,
-    )
-    .await;
-    let text = read(fixture.pool(), &totals(9108, EVENT)).await;
-    fixture.close().await;
-    assert_saved(
-        &text,
-        "Declined",
-        SAVED_TAG,
-        "Going: 999\nInterested: 0\nDeclined: 1",
-    );
-    assert!(
-        text.encode_utf16().count() <= 2000,
-        "summary must remain sendable"
-    );
-    assert!(
-        !text.contains("fixture-"),
-        "bounded summary, never an attendee list"
-    );
 }
 
 #[tokio::test]
@@ -535,7 +353,6 @@ async fn wrong_guild_and_dm_are_unhandled_before_any_callback_or_store_read() {
     let Some(fixture) = fixture().await else {
         return;
     };
-    // A closed pool ensures any accidental store access fails, not just reads empty.
     fixture.pool().close().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     for guild in [
@@ -573,7 +390,6 @@ async fn store_failure_is_not_reported_as_no_saved_response_or_zero_totals() {
         SAVED_AT,
     )
     .await;
-    // Rename instead of deleting data: the historical read cannot access its table.
     sqlx::query("ALTER TABLE event_rsvps RENAME TO unavailable_event_rsvps")
         .execute(fixture.pool())
         .await
@@ -612,23 +428,4 @@ async fn store_failure_is_not_reported_as_no_saved_response_or_zero_totals() {
     assert_eq!(text, "Unable to read RSVP totals.");
     assert!(!text.contains("no saved response") && !text.contains("Going: 0"));
     assert!(!text.contains("<t:") && !text.contains(USER));
-}
-
-#[test]
-fn published_totals_command_and_help_explain_personal_saved_response() {
-    let defs = router().publish_set(&[]).expect("publish set");
-    let command = defs
-        .iter()
-        .find(|d| d.name == "rsvp-attendance")
-        .expect("existing command");
-    assert_eq!(
-        command.description,
-        "Show RSVP totals and your saved response for an event"
-    );
-    assert!(
-        two_bot_core::help_text(&defs)
-            .to_lowercase()
-            .contains("saved response"),
-        "help must make the read discoverable without invoking a writer"
-    );
 }

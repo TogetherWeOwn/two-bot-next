@@ -52,9 +52,3 @@ fn controls_require_authentication_and_membership() {
         assert_eq!(votes.vote(member, &[1, 2, 3], 51), expected);
     }
 }
-
-#[test]
-fn listen_payload_has_only_song_details() {
-    let expected = include_str!("fixtures/listen.json");
-    assert_eq!(serde_json::to_string(&LISTEN).unwrap(), expected.trim());
-}

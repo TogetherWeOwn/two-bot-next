@@ -160,7 +160,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
         .expect("create migrated agent-testdb fixture");
     let pool = fixture.pool().clone();
 
-    // Guild baseline underneath every override phase.
     let store = SettingsStore::new(&pool);
     store
         .set(GUILD, KEY, Some(json!(5)), "test")
@@ -171,9 +170,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
         .await
         .expect("guild second-key write");
 
-    // Loopback stand-in for the Worker's GET /ops/config. Serves the full
-    // Worker shape (extras included) from mutable state; the production
-    // fetch sends a bearer the mock never requires.
     let mock = Arc::new(RwLock::new(MockOps {
         epoch: 0,
         overrides: HashMap::new(),
@@ -194,15 +190,12 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
     });
     std::env::set_var(OPS_URL_ENV, &ops_url);
 
-    // Private poll + private reader: no process-global live reader involved.
     let (poll, reader) = Poll::with_pool(pool.clone());
 
-    // Epoch 0 with no overrides is transparent: the guild baseline shows.
     poll.tick().await.expect("baseline tick");
     assert_eq!(reader.get(GUILD, KEY), Some(json!(5)));
     assert_eq!(reader.get(GUILD, KEY2), Some(json!(10)));
 
-    // Override wins while set, on every read API; other guild keys stay.
     set_record(&mock, 1, &[(KEY, "9")]).await;
     poll.tick().await.expect("override tick");
     assert_eq!(reader.get(GUILD, KEY), Some(json!("9")));
@@ -216,7 +209,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
     );
     assert_eq!(reader.get(GUILD, KEY2), Some(json!(10)));
 
-    // List values stay verbatim strings, never JSON-mangled.
     set_record(&mock, 2, &[(KEY, "9"), (LIST_KEY, "11,22")]).await;
     poll.tick().await.expect("list override tick");
     assert_eq!(reader.get(GUILD, LIST_KEY), Some(json!("11,22")));
@@ -228,8 +220,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
         Some("11,22")
     );
 
-    // Clearing (a later epoch omitting the key) falls back to the guild row
-    // with no restart; keys with no guild row go fully absent.
     set_record(&mock, 3, &[]).await;
     poll.tick().await.expect("clear tick");
     assert_eq!(reader.get(GUILD, KEY), Some(json!(5)));
@@ -243,7 +233,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
     assert_eq!(reader.get(GUILD, LIST_KEY), None);
     assert!(!reader.env_snapshot(Some(GUILD)).contains_key(LIST_KEY));
 
-    // A stale epoch keeps the last good record on every read API.
     set_record(&mock, 5, &[(KEY, "7")]).await;
     poll.tick().await.expect("fresh epoch tick");
     assert_eq!(reader.get(GUILD, KEY), Some(json!("7")));
@@ -259,7 +248,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
         Some("7")
     );
 
-    // Fetch failures keep the last good record and never fail the tick.
     set_mode(&mock, MockMode::Fail).await;
     poll.tick().await.expect("tick stays Ok on ops outage");
     poll.tick()
@@ -272,8 +260,6 @@ async fn ops_overrides_merge_above_guild_rows_with_epoch_safety() {
         .expect("tick stays Ok on malformed ops body");
     assert_eq!(reader.get(GUILD, KEY), Some(json!("7")));
 
-    // Reach/identity/unknown override keys never surface, while a
-    // behavioral key in the same record still applies.
     let mut reach_record = vec![(KEY, "8")];
     reach_record.extend(REACH_KEYS.iter().map(|key| (*key, "reach-fixture")));
     reach_record.push((UNKNOWN_KEY, "unknown-fixture"));

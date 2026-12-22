@@ -33,12 +33,12 @@ is refused the same way: name the scratch database explicitly.
 
 Use this rehearsal when the proposed production change applies cutover
 migration 0475 to existing event windows. Check exact membership in the
-candidate's [read-only migration plan](runbook.md#production-migration-runner).
+candidate's [read-only migration plan](runbook.md#production-migrations-and-redeploy).
 Reconcile both ledgers on the temporary copy against the pinned candidate
 and pre-change plan. Require a successful 0472 with its source checksum,
 0475 absent before apply and successful with its source checksum afterward,
 and only the reviewed changes to either ledger. A higher version can already
-be present. Use the existing [rollback checks](migrations.md#rollback-compatibility-at-promotion)
+be present. Use the existing [rollback checks](migrations.md#rollback-compatibility)
 for the full forward and previous app pair.
 
 Use a fresh clone-only Bot runtime login and a separately pinned direct
@@ -283,7 +283,7 @@ entries and draw rounds (`giveaways`, `giveaway_entries`, `giveaway_draws`: 0460
 plus the non-member event instance lifecycle, order and revocation evidence
 (`event_instance_windows`: 0472), plus dormant event attendance storage
 (`event_attendance_windows`, `event_voice_sessions`: 0480).
-The [registry contract](admin-registry.md) adds no table or archive version:
+The admin token registry adds no table or archive version:
 new dumps discover `holder_id` / `holder_kind` dynamically. Populated
 pre-holder archives refuse transactionally on the required authority columns
 instead of inventing holders; older readable archives that omit the table
@@ -450,8 +450,7 @@ source names the allocator and supplies its archive mark. The truncate does
 configured start, one step past the restored rows, the archive's mark and the
 target's own position, in the sequence's direction and within its bounds. A
 restore therefore never reissues a value the source or the target handed out,
-including one whose row was deleted (the
-[cutover allocator gate](cutover.md#data-copy-and-verification)). That
+including one whose row was deleted. That
 matters beyond the database: `community_scorecard_runs.watermark` is a
 `community_facts.id`. Exhaustion, or a mark running the other way from the
 target, refuses and rolls back.

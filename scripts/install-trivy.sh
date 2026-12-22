@@ -1,10 +1,8 @@
 #!/usr/bin/env bash
-# Install only the reviewed Linux/amd64 release; never execute downloaded installers.
 set -euo pipefail
 
 version=0.69.3
 archive="trivy_${version}_Linux-64bit.tar.gz"
-# Revalidate against the release checksums AND GitHub asset digest when bumping.
 sha256=1816b632dfe529869c740c0913e36bd1629cb7688bd5634f4a858c1d57c88b75
 url="https://github.com/aquasecurity/trivy/releases/download/v${version}/${archive}"
 
@@ -41,8 +39,6 @@ else
   exit "$status"
 fi
 printf '%s  %s\n' "$sha256" "$download/$archive" | sha256sum --check --strict -
-# Extract only the binary to a fresh directory, without trusting archive paths,
-# permissions, links or other archive members. Integrity is checked first.
 tar -xOzf "$download/$archive" -- trivy > "$bin/trivy"
 chmod 0755 "$bin/trivy"
 "$bin/trivy" --version

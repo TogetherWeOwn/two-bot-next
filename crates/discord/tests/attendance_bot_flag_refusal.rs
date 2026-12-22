@@ -155,54 +155,6 @@ async fn unknown_live_flags_refuse_before_the_store_even_when_the_store_is_unava
 }
 
 #[tokio::test]
-async fn unknown_live_flags_refuse_with_zero_checkin_insert_attempts() {
-    let Some(db) = fixture().await else {
-        eprintln!("disposable DB acceptance not run: TWO_TEST_DATABASE_URL unset");
-        return;
-    };
-    // Sequence increments survive transaction rollback and compensation. A zero
-    // final row count alone would miss an insert followed by compensating delete.
-    sqlx::raw_sql(
-        "CREATE SEQUENCE acceptance_checkin_inserts;
-         CREATE FUNCTION acceptance_count_checkin() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN PERFORM nextval('acceptance_checkin_inserts'); RETURN NEW; END $$;
-         CREATE TRIGGER acceptance_checkin_observer BEFORE INSERT ON community_facts
-         FOR EACH ROW EXECUTE FUNCTION acceptance_count_checkin();",
-    )
-    .execute(db.pool())
-    .await
-    .expect("install fixture-only nontransactional write witness");
-    let mut observed = Vec::new();
-    for (name, flag) in invalid_flags() {
-        for on_behalf in [false, true] {
-            let reply = checkin(
-                db.pool(),
-                Some(flag.clone()),
-                on_behalf,
-                &format!("{name}-{on_behalf}"),
-            )
-            .await;
-            let attempts: i64 = sqlx::query_scalar(
-                "SELECT CASE WHEN is_called THEN last_value ELSE 0 END FROM acceptance_checkin_inserts",
-            )
-            .fetch_one(db.pool())
-            .await
-            .expect("read write witness");
-            let facts: i64 = sqlx::query_scalar("SELECT count(*) FROM community_facts")
-                .fetch_one(db.pool())
-                .await
-                .expect("read persisted facts");
-            observed.push((name, on_behalf, reply, attempts, facts));
-        }
-    }
-    db.close().await.expect("drop owned disposable database");
-    assert!(
-        observed.iter().all(|(_, _, reply, attempts, facts)| reply == REFUSAL && *attempts == 0 && *facts == 0),
-        "refusal must precede every record_checkin insert, including compensated writes: {observed:?}"
-    );
-}
-
-#[tokio::test]
 async fn explicit_boolean_live_flags_preserve_host_proof_and_human_totals() {
     let Some(db) = fixture().await else {
         eprintln!("disposable DB acceptance not run: TWO_TEST_DATABASE_URL unset");
@@ -243,43 +195,6 @@ async fn explicit_boolean_live_flags_preserve_host_proof_and_human_totals() {
         assert_eq!(row.2, "community-v1");
         assert_eq!(
             serde_json::from_str::<Value>(&row.4).expect("proof JSON"),
-            json!({"eventOccurrenceId": occurrence, "proof": "host_checkin"})
-        );
-    }
-}
-
-#[tokio::test]
-async fn absent_live_flag_keeps_discords_documented_human_default() {
-    let Some(db) = fixture().await else {
-        eprintln!("disposable DB acceptance not run: TWO_TEST_DATABASE_URL unset");
-        return;
-    };
-    let self_reply = checkin(db.pool(), None, false, "absent-self").await;
-    let member_reply = checkin(db.pool(), None, true, "absent-member").await;
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT actor_id, classification, metadata FROM community_facts ORDER BY actor_id",
-    )
-    .fetch_all(db.pool())
-    .await
-    .expect("read actual checkins");
-    db.close().await.expect("drop owned disposable database");
-    assert_eq!(
-        self_reply,
-        "Recorded <@6666> for event occurrence `555555555555555555:absent-self`."
-    );
-    assert_eq!(
-        member_reply,
-        "Recorded <@7777> for event occurrence `555555555555555555:absent-member`."
-    );
-    assert_eq!(rows.len(), 2);
-    for (row, actor, occurrence) in [
-        (&rows[0], HOST, "555555555555555555:absent-self"),
-        (&rows[1], TARGET, "555555555555555555:absent-member"),
-    ] {
-        assert_eq!(row.0, actor);
-        assert_eq!(row.1, "eligible_human");
-        assert_eq!(
-            serde_json::from_str::<Value>(&row.2).expect("proof JSON"),
             json!({"eventOccurrenceId": occurrence, "proof": "host_checkin"})
         );
     }

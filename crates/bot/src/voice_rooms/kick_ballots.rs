@@ -77,8 +77,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             return;
         }
         ballot.message = Some(message);
-        // A callback rendered before a timer settle can restore live buttons:
-        // any binding of a settled ballot re-renders the latest state.
         if ballot.update.status != VoteKickStatus::Active
             || ballot
                 .outcome
@@ -124,8 +122,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         let Some(message) = ballot.message else {
             return true;
         };
-        // Render at dispatch, not enqueue: a correction supersedes a delayed
-        // timer pass or a backed-off edit rather than restoring stale copy.
         let response = ballot.response();
         let data = response.data.expect("ballot body");
         let started = tokio::time::Instant::now();
@@ -140,8 +136,6 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
         match result {
             Ok(()) | Err(RoomHttpError::NotFound | RoomHttpError::Cancelled) => {}
             Err(error) => {
-                // Rate limits are retries, never outcomes: record only the
-                // errors that will not be retried.
                 let retryable = matches!(
                     error,
                     RoomHttpError::UnknownOutcome | RoomHttpError::RateLimited { .. }

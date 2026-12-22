@@ -21,6 +21,7 @@ pub struct RestRequest {
 pub struct ScriptedResponse(Response);
 
 impl ScriptedResponse {
+    #[allow(dead_code)]
     pub fn status(status: u16) -> Self {
         Self(
             StatusCode::from_u16(status)
@@ -29,6 +30,7 @@ impl ScriptedResponse {
         )
     }
 
+    #[allow(dead_code)]
     pub fn json(status: u16, body: serde_json::Value) -> Self {
         Self(
             (

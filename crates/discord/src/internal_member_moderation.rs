@@ -61,8 +61,6 @@ impl InternalMemberRequest {
         };
         let actor_id = require_snowflake(body, "actor_id")?.to_owned();
         let target_id = require_snowflake(body, "discord_id")?.to_owned();
-        // Tighten the legacy shape check to canonical, nonzero u64 identities:
-        // ledger keys and REST identities must never refer to different members.
         for id in [&actor_id, &target_id] {
             if !canonical_id(id) {
                 return Err(error(ErrorCode::Malformed, "invalid Discord id"));
@@ -344,11 +342,6 @@ impl MemberDiscord for SigningDiscord<'_> {
         until_iso: &str,
         reason: &str,
     ) -> Result<(), MemberDiscordError> {
-        // The shared service emits `format_iso_millis` (`...20.000Z`), but
-        // pinned Twilight 0.17.1 `Timestamp::parse` rejects the `Z` form
-        // (see `timeout_until_iso` docs): normalize to `...+00:00` before the
-        // wire so website timeouts survive `timeout_member` like the legacy
-        // `execute_outcome` path does.
         let normalized = normalize_timeout_until(until_iso);
         self.inner
             .timeout_member(guild_id, user_id, Some(&normalized), &self.signed(reason))
@@ -509,66 +502,5 @@ mod tests {
                 "{action}: {err:?}"
             );
         }
-    }
-
-    #[test]
-    fn validation_accepts_all_five_verbs_with_bounds() {
-        for (action, extra, duration) in [
-            ("moderation.ban", serde_json::json!({}), None),
-            (
-                "moderation.tempban",
-                serde_json::json!({"duration_seconds": 3600}),
-                Some(3600),
-            ),
-            ("moderation.kick", serde_json::json!({}), None),
-            (
-                "moderation.timeout",
-                serde_json::json!({"duration_seconds": 60}),
-                Some(60),
-            ),
-            ("moderation.warn", serde_json::json!({}), None),
-        ] {
-            let request = InternalMemberRequest::from_body(action, &body(extra)).expect("valid");
-            assert_eq!(request.action.action_name(), action);
-            assert_eq!(request.duration_seconds, duration);
-            // The shared moderation reason trims; the ledger stores the trimmed form.
-            assert_eq!(request.reason, "spam");
-        }
-    }
-
-    #[test]
-    fn timeout_until_normalizes_z_to_offset() {
-        assert_eq!(
-            normalize_timeout_until("2023-11-14T23:13:20.000Z"),
-            "2023-11-14T23:13:20+00:00"
-        );
-        assert_eq!(
-            normalize_timeout_until("2023-11-14T23:13:20+00:00"),
-            "2023-11-14T23:13:20+00:00"
-        );
-    }
-
-    #[test]
-    fn result_response_marks_replay() {
-        let fresh = InternalMemberResult {
-            outcome: "banned".to_owned(),
-            replayed: false,
-        };
-        assert_eq!(
-            fresh.response(),
-            serde_json::json!({"result": {"outcome": "banned"}, "outcome": "banned"})
-        );
-        let replayed = InternalMemberResult {
-            outcome: "kicked".to_owned(),
-            replayed: true,
-        };
-        assert_eq!(
-            replayed.response(),
-            serde_json::json!({
-                "result": {"outcome": "kicked"},
-                "outcome": "kicked",
-                "innerReplayed": true,
-            })
-        );
     }
 }

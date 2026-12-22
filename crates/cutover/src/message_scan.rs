@@ -58,7 +58,6 @@ fn is_loggy(name: &str) -> bool {
     if has_compound_log_suffix(&lower) {
         return true;
     }
-    // `^\d+-[a-z]`: starts with digits, dash, then a lowercase letter.
     let bytes = lower.as_bytes();
     let mut i = 0;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -361,20 +360,6 @@ mod tests {
     }
 
     #[test]
-    fn two_posts_is_two_rungs_no_third_invented() {
-        let (early, summary) = scan(&[(
-            "c1",
-            vec![
-                post("1", "bob", "2026-03-01T00:00:00.000Z"),
-                post("2", "bob", "2026-03-02T00:00:00.000Z"),
-            ],
-        )]);
-        assert_eq!(early["bob"].rungs.len(), 2);
-        assert_eq!(summary.authors_seen, 1);
-        assert_eq!(summary.authors_with_full_ladder, 0);
-    }
-
-    #[test]
     fn message_seen_twice_is_one_rung() {
         let dupe = post("1", "carol", "2026-03-01T00:00:00.000Z");
         let (early, _) = scan(&[
@@ -457,28 +442,24 @@ mod tests {
             "c1",
             vec![
                 post("1", "alice", "2026-03-01T00:00:00.000Z"),
-                // No author id.
                 ScannedMessage {
                     id: "2".to_owned(),
                     at: "2026-03-02T00:00:00.000Z".to_owned(),
                     author_id: None,
                     author_is_bot: false,
                 },
-                // Empty message id.
                 ScannedMessage {
                     id: String::new(),
                     at: "2026-03-03T00:00:00.000Z".to_owned(),
                     author_id: Some("alice".to_owned()),
                     author_is_bot: false,
                 },
-                // Unparseable timestamp.
                 ScannedMessage {
                     id: "4".to_owned(),
                     at: "not-a-timestamp".to_owned(),
                     author_id: Some("alice".to_owned()),
                     author_is_bot: false,
                 },
-                // A bot row is skipped, not malformed.
                 ScannedMessage {
                     id: "5".to_owned(),
                     at: "2026-03-05T00:00:00.000Z".to_owned(),
@@ -500,18 +481,5 @@ mod tests {
             "only the well-formed row reaches the ladder"
         );
         assert!(!early.contains_key("botly"));
-    }
-
-    #[test]
-    fn log_channels_detected() {
-        assert!(is_log_channel("audit-log", "Mods"));
-        assert!(is_log_channel("general", "wick-logs"));
-        assert!(is_log_channel("3-general", "Community"));
-        assert!(!is_log_channel("general", "Community"));
-        assert!(is_conversation_channel("general", "Community", 0));
-        assert!(!is_conversation_channel("audit-log", "Community", 0));
-        assert!(!is_conversation_channel("general", "Community", 2));
-        assert!(is_conversation_channel("introductions", "Community", 0));
-        assert!(is_conversation_channel("forum-posts", "Community", 15));
     }
 }

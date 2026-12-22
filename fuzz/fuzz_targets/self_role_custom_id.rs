@@ -59,8 +59,6 @@ fn truncate_chars(s: &str, cap: usize) -> String {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Input-independent base cases. Any parser behavior change must update
-    // this target on its own card; silent drift fails the fuzzer instead.
     assert_eq!(
         self_role_custom_id("games", Some("chess")),
         "two:self-role:games:chess"
@@ -80,7 +78,6 @@ fuzz_target!(|data: &[u8]| {
             option_key: None,
         })
     );
-    // Round trip through the real builder for boundary keys.
     let panel60 = "p".repeat(MAX_KEY_BYTES);
     let key60 = "k".repeat(MAX_KEY_BYTES);
     assert_eq!(
@@ -97,7 +94,6 @@ fuzz_target!(|data: &[u8]| {
             option_key: None,
         })
     );
-    // Over-long (61 bytes) is rejected per `valid_key`, on either side.
     let long61 = "k".repeat(MAX_KEY_BYTES + 1);
     assert_eq!(
         parse_self_role_custom_id(&self_role_custom_id(&long61, Some("ok"))),
@@ -111,7 +107,6 @@ fuzz_target!(|data: &[u8]| {
         parse_self_role_custom_id(&format!("{WIRE_PREFIX}{long61}")),
         None
     );
-    // Foreign namespaces, wrong case, leading space and multi-colon refuse.
     for forged in [
         "",
         "two:self-role:",
@@ -131,17 +126,11 @@ fuzz_target!(|data: &[u8]| {
         assert_eq!(parse_self_role_custom_id(forged), None, "{forged:?}");
     }
 
-    // Discord strings are UTF-8. Invalid UTF-8 is discarded, matching the
-    // other `&str` harnesses.
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
-    // Bound the allocation to a function of the (libFuzzer-capped) input;
-    // 512 chars still reaches every over-long and multi-colon shape.
     let input = truncate_chars(raw, MAX_INPUT_CHARS);
 
-    // No database, Discord client, network or secret is touched below; only
-    // the pure builder and parser run.
     assert_eq!(
         parse_self_role_custom_id(&input),
         parse_self_role_custom_id(&input),
@@ -153,18 +142,13 @@ fuzz_target!(|data: &[u8]| {
         expected_parse(&input),
         "oracle agrees with the parser"
     );
-    // Anything outside the exact namespace returns `None`.
     if !input.as_bytes().starts_with(WIRE_PREFIX.as_bytes()) {
         assert_eq!(parsed, None, "foreign namespace is refused");
     }
     if let Some(rest) = input.strip_prefix(WIRE_PREFIX) {
-        // Multi-colon inputs are rejected: at most one `:` may follow the
-        // prefix (panel, plus one optional option key).
         if rest.split(':').count() > 2 {
             assert_eq!(parsed, None, "multi-colon input is refused");
         }
-        // Over-long sides are rejected per `valid_key` (byte length, not
-        // chars: multibyte UTF-8 only makes the byte count larger).
         let mut pieces = rest.split(':');
         let panel_id = pieces.next().unwrap_or("");
         let option_key = pieces.next();

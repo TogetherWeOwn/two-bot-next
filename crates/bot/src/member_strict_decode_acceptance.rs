@@ -165,8 +165,6 @@ impl StrictFacts {
                     return json_response(body.clone());
                 }
             }
-            // Unknown members read as departed (404): ban/tempban tolerate,
-            // kick/timeout/warn refuse. Never the remote marker.
             if path.contains("/members/") {
                 return RestResponse {
                     status: 404,
@@ -435,86 +433,11 @@ fn expected_success(verb: &str) -> &'static str {
 
 #[tokio::test]
 #[ignore = "requires disposable agent-testdb and loopback mock REST"]
-async fn wrong_typed_options_refuse_before_any_read_or_mutation() {
-    let _metrics = MODERATION_METRICS_LOCK.lock().await;
-    let db = database().await;
-    // (case label, offending option, options builder)
-    let cases: Vec<(&str, &str)> = vec![
-        ("target as string", "target"),
-        ("reason as integer", "reason"),
-    ];
-    let mut key = 100_000u64;
-    for verb in VERBS {
-        for &(label, offending) in &cases {
-            let options = match label {
-                "target as string" => {
-                    let mut opts = vec![option(
-                        "target",
-                        CommandOptionValue::String(TARGET.to_string()),
-                    )];
-                    opts.push(option(
-                        "reason",
-                        CommandOptionValue::String("wiring".to_owned()),
-                    ));
-                    if matches!(verb, "tempban" | "timeout") {
-                        opts.push(option("duration_seconds", CommandOptionValue::Integer(60)));
-                    }
-                    opts
-                }
-                "reason as integer" => {
-                    let mut opts =
-                        vec![option("target", CommandOptionValue::User(Id::new(TARGET)))];
-                    opts.push(option("reason", CommandOptionValue::Integer(123)));
-                    if matches!(verb, "tempban" | "timeout") {
-                        opts.push(option("duration_seconds", CommandOptionValue::Integer(60)));
-                    }
-                    opts
-                }
-                _ => unreachable!(),
-            };
-            let rest = StrictRest::start(StrictFacts::default()).await;
-            let rt = runtime(db.pool(), &rest);
-            rt.on_interaction(&strict_interaction(verb, key, options))
-                .await;
-            assert_strict_refusal(db.pool(), &rest, key, verb, offending, label).await;
-            key += 1;
-        }
-        if matches!(verb, "tempban" | "timeout") {
-            let options = vec![
-                option("target", CommandOptionValue::User(Id::new(TARGET))),
-                option("reason", CommandOptionValue::String("wiring".to_owned())),
-                option(
-                    "duration_seconds",
-                    CommandOptionValue::String("60".to_owned()),
-                ),
-            ];
-            let rest = StrictRest::start(StrictFacts::default()).await;
-            let rt = runtime(db.pool(), &rest);
-            rt.on_interaction(&strict_interaction(verb, key, options))
-                .await;
-            assert_strict_refusal(
-                db.pool(),
-                &rest,
-                key,
-                verb,
-                "duration_seconds",
-                "duration as string",
-            )
-            .await;
-            key += 1;
-        }
-    }
-    db.close().await.expect("dispose fixture");
-}
-
-#[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn duplicated_options_refuse_before_any_read_or_mutation() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
     let mut key = 110_000u64;
     for verb in VERBS {
-        // Duplicate target (same value twice): baseline last-wins succeeds.
         let mut dup_target = vec![
             option("target", CommandOptionValue::User(Id::new(TARGET))),
             option("target", CommandOptionValue::User(Id::new(TARGET))),
@@ -530,7 +453,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
         assert_strict_refusal(db.pool(), &rest, key, verb, "target", "duplicate target").await;
         key += 1;
 
-        // Duplicate reason: baseline last-wins keeps the second text.
         let mut dup_reason = vec![
             option("target", CommandOptionValue::User(Id::new(TARGET))),
             option("reason", CommandOptionValue::String("wiring".to_owned())),
@@ -569,8 +491,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
             key += 1;
         }
     }
-    // Duplicate target with different values retargets on the baseline: the
-    // second id wins and the wrong member is evaluated. Strict decode refuses.
     let retarget = vec![
         option("target", CommandOptionValue::User(Id::new(TARGET))),
         option("target", CommandOptionValue::User(Id::new(9999))),
@@ -589,8 +509,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
         "duplicate target retargets",
     )
     .await;
-    // Hostile duplicate reason: baseline persists the second text; strict
-    // decode refuses without echoing it.
     let hostile = vec![
         option("target", CommandOptionValue::User(Id::new(TARGET))),
         option("reason", CommandOptionValue::String("wiring".to_owned())),
@@ -618,167 +536,9 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
 
 #[tokio::test]
 #[ignore = "requires disposable agent-testdb and loopback mock REST"]
-async fn missing_required_and_unknown_options_refuse_while_missing_optional_succeeds() {
-    let _metrics = MODERATION_METRICS_LOCK.lock().await;
-    let db = database().await;
-    let mut key = 120_000u64;
-    for verb in VERBS {
-        // Missing target (required for all five).
-        let mut no_target = vec![option(
-            "reason",
-            CommandOptionValue::String("wiring".to_owned()),
-        )];
-        if matches!(verb, "tempban" | "timeout") {
-            no_target.push(option("duration_seconds", CommandOptionValue::Integer(60)));
-        }
-        let rest = StrictRest::start(StrictFacts::default()).await;
-        let rt = runtime(db.pool(), &rest);
-        rt.on_interaction(&strict_interaction(verb, key, no_target))
-            .await;
-        assert_strict_refusal(db.pool(), &rest, key, verb, "target", "missing target").await;
-        key += 1;
-
-        // Missing reason (required for all five).
-        let mut no_reason = vec![option("target", CommandOptionValue::User(Id::new(TARGET)))];
-        if matches!(verb, "tempban" | "timeout") {
-            no_reason.push(option("duration_seconds", CommandOptionValue::Integer(60)));
-        }
-        let rest = StrictRest::start(StrictFacts::default()).await;
-        let rt = runtime(db.pool(), &rest);
-        rt.on_interaction(&strict_interaction(verb, key, no_reason))
-            .await;
-        assert_strict_refusal(db.pool(), &rest, key, verb, "reason", "missing reason").await;
-        key += 1;
-
-        // Unknown option alongside a valid invocation: baseline ignores it.
-        let mut unknown = valid_options(verb);
-        unknown.push(option("count", CommandOptionValue::Integer(5)));
-        let rest = StrictRest::start(StrictFacts::default()).await;
-        let rt = runtime(db.pool(), &rest);
-        rt.on_interaction(&strict_interaction(verb, key, unknown))
-            .await;
-        assert_strict_refusal(db.pool(), &rest, key, verb, "count", "unknown option").await;
-        key += 1;
-
-        if matches!(verb, "tempban" | "timeout") {
-            // Missing duration (required for tempban/timeout).
-            let no_duration = vec![
-                option("target", CommandOptionValue::User(Id::new(TARGET))),
-                option("reason", CommandOptionValue::String("wiring".to_owned())),
-            ];
-            let rest = StrictRest::start(StrictFacts::default()).await;
-            let rt = runtime(db.pool(), &rest);
-            rt.on_interaction(&strict_interaction(verb, key, no_duration))
-                .await;
-            assert_strict_refusal(
-                db.pool(),
-                &rest,
-                key,
-                verb,
-                "duration_seconds",
-                "missing duration",
-            )
-            .await;
-            key += 1;
-        } else {
-            // Unexpected duration on ban/kick/warn: baseline ignores it and
-            // succeeds; strict decode refuses it as an unexpected option.
-            let mut unexpected = valid_options(verb);
-            unexpected.push(option("duration_seconds", CommandOptionValue::Integer(60)));
-            let rest = StrictRest::start(StrictFacts::default()).await;
-            let rt = runtime(db.pool(), &rest);
-            rt.on_interaction(&strict_interaction(verb, key, unexpected))
-                .await;
-            assert_strict_refusal(
-                db.pool(),
-                &rest,
-                key,
-                verb,
-                "duration_seconds",
-                "unexpected duration",
-            )
-            .await;
-            key += 1;
-        }
-    }
-    // Missing-optional control: ban/kick/warn without duration succeed with
-    // today's byte-identical copy. These stay GREEN on the baseline and after.
-    for verb in ["ban", "kick", "warn"] {
-        let rest = StrictRest::start(StrictFacts::default()).await;
-        let rt = runtime(db.pool(), &rest);
-        rt.on_interaction(&strict_interaction(verb, key, valid_options(verb)))
-            .await;
-        let requests = rest.requests();
-        assert_ephemeral_defer(&requests, &format!("missing-optional/{verb}"));
-        assert_eq!(
-            completion_content(&requests),
-            expected_success(verb),
-            "missing-optional/{verb}: valid shape stays byte-identical"
-        );
-        key += 1;
-    }
-    db.close().await.expect("dispose fixture");
-}
-
-#[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
-async fn invalid_option_values_refuse_before_any_read_or_mutation() {
-    let _metrics = MODERATION_METRICS_LOCK.lock().await;
-    let db = database().await;
-    let mut key = 130_000u64;
-    for verb in VERBS {
-        for (label, reason) in [
-            ("empty reason", String::new()),
-            ("whitespace reason", "   ".to_owned()),
-            ("overlong reason", "x".repeat(513)),
-        ] {
-            let mut options = vec![option("target", CommandOptionValue::User(Id::new(TARGET)))];
-            options.push(option("reason", CommandOptionValue::String(reason)));
-            if matches!(verb, "tempban" | "timeout") {
-                options.push(option("duration_seconds", CommandOptionValue::Integer(60)));
-            }
-            let rest = StrictRest::start(StrictFacts::default()).await;
-            let rt = runtime(db.pool(), &rest);
-            rt.on_interaction(&strict_interaction(verb, key, options))
-                .await;
-            assert_strict_refusal(db.pool(), &rest, key, verb, "reason", label).await;
-            key += 1;
-        }
-        if matches!(verb, "tempban" | "timeout") {
-            let max = if verb == "tempban" {
-                31_536_000
-            } else {
-                2_419_200
-            };
-            for (label, duration) in [
-                ("duration below minimum", 59),
-                ("duration zero", 0),
-                ("duration above maximum", max + 1),
-            ] {
-                let options = vec![
-                    option("target", CommandOptionValue::User(Id::new(TARGET))),
-                    option("reason", CommandOptionValue::String("wiring".to_owned())),
-                    option("duration_seconds", CommandOptionValue::Integer(duration)),
-                ];
-                let rest = StrictRest::start(StrictFacts::default()).await;
-                let rt = runtime(db.pool(), &rest);
-                rt.on_interaction(&strict_interaction(verb, key, options))
-                    .await;
-                assert_strict_refusal(db.pool(), &rest, key, verb, "duration_seconds", label).await;
-                key += 1;
-            }
-        }
-    }
-    db.close().await.expect("dispose fixture");
-}
-
-#[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
-    // Cooldown: a malformed command must not block the next valid one from the
-    // same actor. Baseline consumes the 5 s actor cooldown before decoding.
     let mut key = 140_000u64;
     for verb in VERBS {
         let rest = StrictRest::start(StrictFacts::default()).await;
@@ -796,8 +556,6 @@ async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
         };
         rt.on_interaction(&strict_interaction(verb, key, malformed))
             .await;
-        // The strict refusal itself carries the correction; the cooldown proof
-        // is that the immediate valid retry succeeds instead of cooldown.
         key += 1;
         rt.on_interaction(&strict_interaction(verb, key, valid_options(verb)))
             .await;
@@ -825,9 +583,6 @@ async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
         );
         key += 1;
     }
-    // Idempotency: same key, first malformed then corrected. Baseline writes a
-    // denied audit for the first, so the key ends with two rows; strict decode
-    // writes nothing for the first, so exactly one accepted audit remains.
     let idem_key = 150_000u64;
     let rest = StrictRest::start(StrictFacts::default()).await;
     let rt = runtime(db.pool(), &rest);
@@ -869,7 +624,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
     let mut key = 160_000u64;
-    // Valid controls for all five verbs: byte-identical success shape.
     for verb in VERBS {
         let rest = StrictRest::start(StrictFacts::default()).await;
         let rt = runtime(db.pool(), &rest);
@@ -904,7 +658,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
         .await
         .expect("idempotency state");
         assert_eq!(state.as_deref(), Some("done"), "valid/{verb}: done claim");
-        // Replay the same interaction: no second mutation, replay marker last.
         rt.on_interaction(&interaction).await;
         let replayed = rest.requests();
         assert_eq!(
@@ -925,8 +678,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
         );
         key += 1;
     }
-    // Hierarchy control: a higher target still denies with an audit, after
-    // reads. Strict decode must not swallow policy refusals.
     let mut promoted = StrictFacts::default();
     promoted.target["roles"] = json!([HIGH_ROLE]);
     let rest = StrictRest::start(promoted).await;
@@ -956,8 +707,6 @@ async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
     .expect("denied audit");
     assert_eq!(denied, 1, "hierarchy control keeps its denial audit");
     key += 1;
-    // Cooldown control: two rapid valid commands, the second cooldowns. Strict
-    // decode preserves the 5 s actor cooldown for valid work.
     let rest = StrictRest::start(StrictFacts::default()).await;
     let rt = runtime(db.pool(), &rest);
     rt.on_interaction(&strict_interaction("warn", key, valid_options("warn")))

@@ -6,7 +6,7 @@ Port of the legacy [RAID-RESPONSE.md](https://github.com/TogetherWeOwn/two-bot/b
 
 Discord verification and membership screening govern participation, not membership. An old farm account can join and never accept the rules. AutoMod's content rules do not prevent a join raid. Conversely, a genuine invite surge can resemble a raid: a risk flag is evidence to review, not proof that someone should be removed.
 
-The core [raid-watch and join-risk contracts](raid-port.md) remain alert/flag-only. This tool is separate, manually invoked, and does not enable containment runtime or scheduled removal. Review attribution and activity, authorize a specific cohort, and use Discord's reversible invite pause if necessary. Server safety-setting changes are a separate operator decision.
+The core raid-watch and join-risk contracts (`crates/core/src/raid.rs`, `crates/bot/src/join_risk_runtime.rs`) remain alert/flag-only. This tool is separate, manually invoked, and does not enable containment runtime or scheduled removal. Review attribution and activity, authorize a specific cohort, and use Discord's reversible invite pause if necessary. Server safety-setting changes are a separate operator decision.
 
 ## Two tools, two decisions
 

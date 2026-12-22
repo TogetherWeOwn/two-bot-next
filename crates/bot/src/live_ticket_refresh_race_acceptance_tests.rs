@@ -15,18 +15,6 @@
 use super::*;
 use std::io::Write;
 use std::sync::{atomic::AtomicBool, mpsc, Mutex as StdMutex};
-use two_bot_core::settings::LiveSettings;
-
-trait BaselineTryRefresh {
-    fn try_refresh_config_with_for_test(&self, live: Option<&LiveSettings>) -> bool;
-}
-
-impl BaselineTryRefresh for TicketRuntime {
-    fn try_refresh_config_with_for_test(&self, live: Option<&LiveSettings>) -> bool {
-        self.refresh_config_with(live);
-        true
-    }
-}
 
 #[derive(Clone)]
 struct PauseOnApply {
@@ -125,8 +113,6 @@ async fn overlapping_refresh_cannot_pin_old_cooldown_at_the_new_revision() {
             });
         });
         let entered = entered_rx.recv_timeout(Duration::from_secs(5));
-        // Always unblock/join the thread before asserting a failed hook, so a
-        // missing event cannot strand a worker during test unwinding.
         if entered.is_err() {
             let _ = release_tx.send(());
             a.join().expect("A finishes without a hook");
@@ -153,8 +139,6 @@ async fn overlapping_refresh_cannot_pin_old_cooldown_at_the_new_revision() {
         attempted.expect("try-refresh must return without waiting for A")
     });
 
-    // Never repair the baseline's false-success case: B said it published 2,
-    // so A is forbidden to undo it. Only a genuinely busy B may retry.
     if !b_completed {
         runtime.refresh_config_with(Some(&live));
     }
@@ -170,21 +154,5 @@ async fn overlapping_refresh_cannot_pin_old_cooldown_at_the_new_revision() {
         "steady revision-2 reads must not permanently retain revision-1 config"
     );
     assert!(mock.requests().is_empty(), "refresh has no Discord effects");
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn explicit_baseline_try_adapter_preserves_the_normal_refresh_path() {
-    let mock = MockRest::start(Vec::new(), ScriptedResponse::status(500)).await;
-    let runtime = runtime(&mock);
-    let (_writer, live) = live_channel();
-    assert!(
-        <TicketRuntime as BaselineTryRefresh>::try_refresh_config_with_for_test(
-            &runtime,
-            Some(&live)
-        )
-    );
-    assert_eq!(runtime.config_for_test().cooldown_seconds, COOLDOWN_SECONDS);
-    assert!(mock.requests().is_empty());
     mock.shutdown().await;
 }

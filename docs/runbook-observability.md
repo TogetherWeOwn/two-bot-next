@@ -38,8 +38,7 @@ No Gatus or third-party monitor is used.
   header, which Workers fetch spans omit.
 - **Deploy identity:** `/readyz` reports the Container's `build_revision` and
   `build_id`; deploy workflows stamp these values and gate on the expected
-  revision. The Worker version ID is distinct from the Git SHA. Production
-  release tags are created by the successful promotion flow, not by hand.
+  revision. The Worker version ID is distinct from the Git SHA.
 
 ## Production Worker inventory
 
@@ -48,6 +47,11 @@ No Gatus or third-party monitor is used.
 | `two-bot-next-production` | [`wrangler.toml`](../wrangler/wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction | `GET /ops/dashboard` serves the Web Analytics beacon when the production site tag is set and Global Privacy Control is off. Other routes return data, plain text, or redirects. |
 | `two-music-production` | [`music.wrangler.toml`](../wrangler/music.wrangler.toml) | Full invocation logs, 10% trace sampling, query redaction. The committed pool is 0 and Workers.dev is off. | Its HTTP entrypoint serves Discord interaction JSON, the staging smoke route, and empty refusals. |
 | `two-music-followups-production` | [`music-followups.wrangler.toml`](../wrangler/music-followups.wrangler.toml) | Telemetry disabled across the private service. | Service binding only. |
+
+The inventory above is complete for this repository: the three Workers are the
+only production Workers, and `wrangler/test/observability-config.test.ts` pins
+their telemetry. Follow-ups stays off by design, so it is the
+one documented exception to Logs and Traces.
 
 The private `DiscordFollowups` RPC entrypoint sends the webhook URL. Fetch spans
 would capture its credential even with query redaction. On the public Music
@@ -62,20 +66,24 @@ after retries, or `rpc_failure` for binding, transport or relay input failures.
 The protected workflow deploys the relay before the caller. If recovery crosses
 this RPC change, use the protected Music drain before switching to the older
 pair. Rolling back the relay alone while the new caller serves leaves the outcome
-methods unavailable. See [TWO Music recovery](production-deploy.md#two-music).
+methods unavailable. See [TWO Music recovery](production-deploy.md).
 
 HTTP responses from both Worker entrypoints carry `x-request-id`. The edge
 forwards a valid inbound ID or uses `RAY0000000` followed by the uppercase
 Ray ID, with a generated ID as the fallback. To query native invocation
 logs, strip `RAY0000000` and lowercase the remainder. Sampled HTTP root spans
-carry the full `request_id` attribute. Browser GET errors on invite routes,
-unexpected HTTP exceptions and dashboard polling errors show `Ref:` with the response ID.
+carry the full `request_id` attribute. Every small plain-text GET error from the bot Worker (404, 401, 429, 5xx)
+shows `Ref:` with the response ID; `withRequestId` adds it, so signed POST
+bodies, JSON and larger bodies stay unchanged. `container_probe_failed` logs the
+same `request_id`. Unexpected HTTP exceptions and dashboard polls show `Ref:`
+too, as do Music Lyrics; a card refusal shows plain text and logs `music_interaction_refused`, which carries a
+bounded `reason` (`refused` or `rpc_failure`).
 Redirect failure logs and `worker_request_failed` include the full ID and a
 bounded error class. For Music refusals, search for the full ID in
 `music_interaction_refused`. Shared Discord router refusals carry a `Ref:`
 without incrementing the failed-command count.
 
-After promotion, use Cloudflare's Worker script settings API to read
+After a production deploy, use Cloudflare's Worker script settings API to read
 `observability` for each deployed bot script. Check the serving SHA and the
 `x-request-id` header on `/readyz`, then check the beacon on `/ops/dashboard`
 at the production origin.
@@ -100,7 +108,7 @@ launch evidence.
 ### Use the verified deploy output
 
 Use the first attempt of the successful `deploy-music-production` workflow
-dispatched from `main` with the `production` action. Take the full Music source
+dispatched from `main` with the `release` or `production` action. Take the full Music source
 SHA from the dispatch input in the run title. Set `run_id` and `music_sha`
 from that run. The capture command selects the successful `music production`
 job from the run's first attempt.
@@ -127,9 +135,10 @@ rate of 1, Traces enabled at 0.1, and query-string redaction enabled.
 set -euo pipefail
 job_id=$(gh run view "$run_id" -R TogetherWeOwn/two-bot-next --attempt 1 \
   --json workflowName,event,headBranch,conclusion,displayTitle,jobs |
-  jq -er --arg title "music production $music_sha" '
+  jq -er --arg sha "$music_sha" '
     select(.workflowName == "deploy-music-production" and .event == "workflow_dispatch"
-      and .headBranch == "main" and .conclusion == "success" and .displayTitle == $title)
+      and .headBranch == "main" and .conclusion == "success"
+      and (.displayTitle == "music release \($sha)" or .displayTitle == "music production \($sha)"))
     | [.jobs[] | select(.name == "music production" and .conclusion == "success")]
     | select(length == 1) | .[0].databaseId')
 
@@ -160,14 +169,16 @@ settings and correlation fields.
 
 ### Join an expired playback card to Logs and Traces
 
-During the live Music watch, click an expired playback card and record the
-`Ref:` value from the ephemeral refusal. Pass that value as `--card-ref` when
-generating the receipt. The script fills in lookup fields from the supplied
-reference. Record the actual matches from the live watch alongside the receipt.
+During the live Music watch, click an expired playback card and note the UTC
+time. The refusal is plain text without a `Ref:`, so read the `request_id` of the
+`music_interaction_refused` entry in the public Worker Logs for that press. Pass
+that value as `--card-ref` when generating the receipt. The script fills in
+lookup fields from the supplied reference. Record the actual matches from the
+live watch alongside the receipt.
 
 | Evidence | Field to record |
 | --- | --- |
-| Discord refusal | The 26-character value after `Ref:` |
+| Discord refusal | The press time, and the 26-character `request_id` of its log entry |
 | Worker response captured by the signed fixture | The matching `x-request-id` |
 | Public Worker Logs | `event = music_interaction_refused` and `request_id = <Ref>` |
 | Public Worker Traces | Ray ID and sampled trace ID from the matching invocation |
@@ -184,7 +195,7 @@ interaction payloads and raw span attributes out of the evidence.
 ### Reproduce with sanitized fixtures
 
 The offline example uses synthetic deploy lines and public settings with the
-`Ref:` from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
+request ID from the [signed relay fixture](../wrangler/test/music-interactions.test.ts).
 That fixture uses a supplied request ID, so the example emits a null Ray ID.
 CI runs the Python fixture tests in its offline soak evidence check.
 
@@ -262,15 +273,14 @@ The former 20 million events per month is a planning reference. Cloudflare
 now meters logs and spans together by uncompressed bytes, with 50 GB of
 ingestion and 10 GB-month of storage included per billing cycle on Paid.
 Allow about 6 GB of monthly ingestion for both bot environments together.
-Check account-wide **Billable Usage** for ingestion and storage before
-promotion. Measure the bot Workers and Container after 24 hours and record
+Check account-wide **Billable Usage** for ingestion and storage after a
+deploy that changes logging. Measure the bot Workers and Container after 24 hours and record
 GB/day in the project release log. If volume exceeds the planned share,
 reduce verbose log fields first. Keep command error counts in Analytics
 Engine independent of trace sampling.
 
-No Logpush job or Tail Worker export is planned: the
-[October production postmortem](production-incident-2026-10-15-postmortem.md)
-was written from same-day log queries plus deploy run receipts, and every
+No Logpush job or Tail Worker export is planned: the October 2026 production
+postmortem was written from same-day log queries plus deploy run receipts, and every
 signal in this runbook (alert to log window to build SHA to change) resolves
 within days of the incident. Revisit only on a concrete trigger: a postmortem
 that misses its log window, a compliance rule that needs longer retention, or
@@ -293,11 +303,9 @@ a Cloudflare pricing change that moves the seven-day default.
 3. Read `/readyz` and, when authorized, the read-only `/ops/gateway` summary.
    Capture `build_revision` and `build_id` from the response. Never treat the
    Worker version ID as the Git SHA.
-4. In GitHub, compare the observed `build_revision` with the successful
-   `deploy-staging` run (staging) or gated `deploy-production` run (production)
-   for that exact SHA. The production run summary records the SHA and Worker
-   version; staging rollout evidence is in the `staging-rollout-evidence`
-   workflow artifact and emitted verification record. Open
+4. In GitHub, compare the observed `build_revision` with the `deploy-production`
+   run (production) or the `deploy-preview` run (staging preview) for that
+   exact SHA. The run summary records the SHA and old/new Worker version. Open
    the commit's PR list / commit details to identify the merged change; inspect
    the deployment's exact commit, not merely the newest `main` commit.
 5. Compare the last known-good build and the first failing observation. A
@@ -341,6 +349,70 @@ definitions and their alert-response sections in
 [the operations runbook](runbook.md#metrics-alerts) and
 [metrics reference](metrics.md#off-container-scrape-and-alert-rules).
 
+## Raid staff-alert delivery (inspection only)
+
+This section describes code paths, not live configuration. It authorizes
+read-only inspection only: no activation, no replay of old alerts, no
+permission, channel, tuning or runtime changes.
+
+- Boot value versus stored override. The Container boots from the forwarded
+  `DISCORD_STAFF_ALERT_CHANNEL_ID` deployment value; the settings store then
+  wins per observation for the hot keys (`StoreSettings::apply_refresh` in
+  `crates/bot/src/raid_runtime.rs`, `SETTING_KEYS`). A stored row moves the next
+  observation after refresh, and deleting the row hands the key back to the
+  boot value. A failed refresh keeps the last outcome, including refusal.
+  Present malformed numbers or staff channels refuse the observation before
+  updating the watch or proposing an alert. `raid_tuning_refused` logs only the
+  key at error level on entry or a changed refused key, not once per join;
+  recovery requires a valid read. Missing/empty/whitespace keys retain defaults
+  and an absent channel remains log-only. The first valid read after start or
+  refusal logs `raid_watch_enabled` with the target in force (reached via
+  `RaidWorker::handle`; `start`/`start_from_env` log nothing) — a quiet guild
+  logs nothing from the raid worker until a join arrives. A channel-only change
+  between valid settings does not log `raid_watch_enabled` again. A hot
+  change to the channel (set, change or delete) is logged separately by the
+  settings poll job within one 15 s poll: `settings_applied` (key names only)
+  plus `setting_changed` with `key=DISCORD_STAFF_ALERT_CHANNEL_ID`,
+  `guild_id`, `from` and `to` (`crates/bot/src/settings_jobs.rs`).
+  Search for that line to see when an override or delete took effect; fall
+  back to the settings-store row for the live value only if the log line is
+  unavailable.
+- Delivery requirements. Every post needs all three: a usable channel value
+  (`RaidSettings::try_from_vars` refuses malformed nonempty channels), a guild text
+  channel the bot can View and Send in (`MemberAccess::load` plus
+  `permits(channel, true)`), and `MentionPolicy::None` with empty allowed
+  mentions — a proposal asking for anything else is refused
+  (`raid_alert_refused`) rather than widened (`RaidDelivery::announce`).
+  No identifier or credential is ever needed to check these: read the log
+  lines, not the values.
+- Evidence map (raid alerts; join risk shares the staff channel and the
+  `Delivery` enum under `join_risk_*` strings). Search logs for these exact
+  strings: `raid_alert` is the log-first proposal (always emitted, even when
+  nothing is posted — an unset staff channel logs only this line and no
+  delivery-status line, `RaidDelivery::announce`);
+  `raid_alert_posted` means `Delivery::Posted`; `raid_alert_undeliverable`
+  means the channel is missing, not text, or View/Send was refused
+  (`Delivery::Undeliverable`); `raid_alert_post_failed` means delivery failed
+  (`Delivery::Failed`: failed bot-identity lookup, failed member/permission
+  read — so an unproven permission reports as post_failed, not
+  undeliverable — the 12 s delivery timeout, or a failed send,
+  `RaidDelivery::post_staff_message` and `post`). Join-risk equivalents are
+  `join_risk_posted`, `join_risk_undeliverable`, `join_risk_post_failed` and
+  `join_risk_refused` (`JoinRiskWorker::handle`). Each ERROR site carries a
+  stable `error_class` matching its message stem, including the log-first
+  `raid_alert` and `join_risk_evidence` proposals. The
+  proposal consumes the cooldown, so a missing channel, a refusal and a
+  failed send are all logged and never retried — do not re-post, replay or
+  "fix" them into a second send.
+- Restart semantics. Restarting clears the volatile `RaidWatch` (window,
+  repeat and cooldown), because one worker owns it in memory. That resets
+  future detection; it does not repair, re-deliver or erase an old alert,
+  whose evidence stays in the logs.
+- Gates stay. Join risk still builds only under exact `TWO_ANTI_NUKE=1` on
+  the staging guild, with dry-run default, armed-only removals and
+  session-mode refusal of armed containment. Nothing
+  here relaxes anti-nuke, staging or session fences.
+
 ## Raid and join-risk queue drops
 
 `two_bot_raid_dropped_joins_total{reason}` and
@@ -363,7 +435,7 @@ failed). Tuning refusals still log ERROR only on state changes. Record bounded
 classes, timestamps and build revision, not member IDs or raw error details.
 No new alert rule, retry, tuning or delivery change is introduced. Do not
 replay joins to repair a missed alert; configuration and restart actions keep
-their existing gates. See [raid delivery boundaries](raid-port.md).
+their existing gates. See [staff-alert delivery](#raid-staff-alert-delivery-inspection-only).
 
 ## Ticket lifecycle signals
 
@@ -374,7 +446,7 @@ successful staff-button claim/close executed through the button path, with
 `two_bot_ticket_lifecycle_total{event,outcome}` counter, then the
 `ticket recovery deferred` / `ticket action incomplete` warns, which cite
 the action, ticket and status. The series, labels and causes are listed in
-[ticket-lifecycle-observability.md](ticket-lifecycle-observability.md). No
+[metrics.md](metrics.md). No
 alert rule consumes this family yet; read the samples directly from the
 container exposition.
 
@@ -478,69 +550,6 @@ claim them as shipped acceptance:
 - Error-rate detection is installed: `rest_5xx_rate` pages when 5xx exceed 10%
   of Discord REST requests between keepalive samples (minimum 10 requests),
   with the rollback evaluation in [Alert: REST 5xx](runbook.md#alert-rest-5xx).
-  The canary gate helper `evaluatePromotionGate` (in
-  `wrangler/src/alert-rules.ts`) fails a promotion stage only on that 5xx
-  firing; a 429-only burst passes. The staging `deploy` job invokes it in the
-  `error_rate_gate` step (`wrangler/scripts/promotion-error-gate.mjs`), and a
-  fail verdict fails the stage so the existing auto-rollback restores the
-  recorded pre-promote snapshot. Coverage limits, stated plainly: live
-  enforcement needs the `STAGING_METRICS_SCRAPE_TOKEN` secret, which is not
-  provisioned yet — without it the step records a skip (never a silent pass).
-  Until then, the `inject_error_rate_spike` dispatch input judges a rehearsal
-  5xx firing to prove the fail-to-rollback chain with no traffic. Do not claim
-  live 5xx enforcement on staging until a run shows a `live` verdict of `pass`
-  with `rest_requests >= 10` in `error-rate-gate.json`: a quieter window
-  records `insufficient_data` (exit 0 with a warning), which proves nothing
-  and must never be read as a healthy pass. Traffic between container boot
-  and the first scrape lands in the baseline and is not judged; only requests
-  between the two scrapes count. Production runs the same gate at the end of
-  the `production` job against live production `/ops/metrics` (evidence
-  `production-error-rate-gate.json`), failing the stage into the same
-  auto-rollback; live enforcement needs the `PRODUCTION_METRICS_SCRAPE_TOKEN`
-  secret, else a recorded skip. Production has no drill input, guard binding
-  or rehearsal flag. The [on-demand staging proof](production-deploy.md#on-demand-staging-proof)
-  exercises automatic rollback on staging only; a failed proof opens an incident.
-- The shared central gradual-promotion action promotes 5-50-100% with
-  per-stage health gates and automatic rollback to the recorded pre-promote
-  version. The caller contract is implemented (`bin/smoke.mjs`, contract-tested
-  against a loopback stub with live staging probes without an override only;
-  override probes of a non-owner version return 503 `ownership_fenced` on this
-  singleton Worker and cannot pass as a canary; passive proof caller in
-  `.github/workflows/gradual-promote-proof.yml`
-  with every error-rate input explicit — see `docs/gradual-promote-caller.md`),
-  but no gradual traffic rollout has run here yet: the proof workflow refuses
-  before any Cloudflare call until its isolated synthetic fixture lands, and
-  production has no gradual caller. Do not treat the existing gated readiness
-  check plus manual rollback as proof of a gradual traffic rollout here.
-
-## Promotion gate failure codes
-
-The promotion error-rate gate (`wrangler/scripts/promotion-error-gate.mjs`)
-fences its scrape destination to the configured staging/production Worker
-origins and fails closed with a stable code, a fixed next action and a JSON
-error receipt (`verdict: "error"`) when it cannot judge. The closed code
-vocabulary:
-
-- `usage_error` — bad flags; check the gate flags with `--help` and retry. Exit 2.
-- `invalid_metrics_origin` — `--metrics-url` is not a bare `https://` Worker
-  origin from the configured identities; fix the origin and retry. Exit 2.
-- `invalid_timeout` — `--scrape-timeout-seconds` is not a finite positive
-  value within the supported timer range; fix the value and retry. Exit 2.
-- `redirect_refused` — the scrape refused a redirect; the bearer is never
-  followed across redirects. Verify direct `/ops/metrics` and retry. Exit 1.
-- `auth_failed` — the Worker refused the scrape credentials (401/403);
-  verify the token is current and retry. Exit 1.
-- `transport_failed` — the scrape transport failed after 3 attempts; verify
-  the Worker is reachable and retry. Exit 1.
-- `decode_failed` — the exposition could not be decoded; verify valid output
-  at `/ops/metrics` and retry. Exit 1.
-
-Receipts and console text never carry remote bodies, URL credentials, the
-bearer or exception messages. Offline rehearsal (no network, no token):
-
-```sh
-node wrangler/scripts/promotion-error-gate.mjs --metrics-url https://two-bot-next-staging.5150.workers.dev --evidence /tmp/gate-evidence.json --rehearsal-firing '[]'
-```
 
 For the full health, metrics, and rollback procedures, see the
 [operations runbook](runbook.md), [metrics reference](metrics.md), and

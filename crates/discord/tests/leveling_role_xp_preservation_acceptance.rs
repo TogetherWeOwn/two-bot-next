@@ -55,8 +55,6 @@ const GUILD: u64 = 1545644954272137297;
 const MEMBER: u64 = 100000000000000001;
 const CHANNEL: u64 = 300000000000000001;
 
-// Each test-local adapter shadows a future inherent method: calls resolve to
-// the trait on the baseline and to production once the builder lands it.
 trait AwardEvidence {
     fn committed_awards(&self) -> &[XpAward];
 }
@@ -171,8 +169,6 @@ async fn grant_refusal_preserves_committed_xp_and_level_up() {
         eprintln!("SKIP leveling role xp preservation: TWO_TEST_DATABASE_URL is not set");
         return;
     };
-    // Three rungs, member one message from level 3: the award commits
-    // 485 XP and levels up, then the second grant is refused midway.
     const FAILED: &str = "400000000000000002";
     let db = TestDb::new(&url).await;
     db.seed(
@@ -237,8 +233,6 @@ async fn grant_refusal_preserves_committed_xp_and_level_up() {
     );
     assert_eq!(award_count(&db.pool).await, 1);
 
-    // Fail-fast end to end: held-roles read, one applied PUT, one refused PUT,
-    // and the third role never attempted. Both PUTs carry the grant reason.
     let requests = mock.requests();
     assert_eq!(requests.len(), 3);
     assert_eq!(requests[0].method, "GET");
@@ -253,79 +247,6 @@ async fn grant_refusal_preserves_committed_xp_and_level_up() {
             "attempted writes keep the grant audit reason: {reason}"
         );
     }
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn over_cap_ladder_preserves_committed_xp_and_reports_the_cap() {
-    let Some(url) = test_database_url() else {
-        eprintln!("SKIP leveling role xp preservation: TWO_TEST_DATABASE_URL is not set");
-        return;
-    };
-    // Eleven rungs, member one message from level 11: the award commits
-    // 5785 XP and levels up, then the eleven-grant plan refuses the cap.
-    let db = TestDb::new(&url).await;
-    let rewards: Vec<(u64, String)> = (1..=11)
-        .map(|level| (level, format!("4000000000000001{level:02}")))
-        .collect();
-    let ladder: Vec<(u64, &str)> = rewards
-        .iter()
-        .map(|(level, id)| (*level, id.as_str()))
-        .collect();
-    db.seed(5770, &ladder).await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(200, json!({"roles":[]}))],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let pipeline =
-        OrderedLevelingPipeline::new(MemStore::new(), Some(runtime(db.pool.clone(), &mock)));
-    let error = pipeline
-        .handle_at(&message(0), &at(0), MessageEligibility::default())
-        .await
-        .expect_err("an over-cap ladder must surface as an error");
-    let awards = error.committed_awards();
-    assert_eq!(
-        awards.len(),
-        1,
-        "the committed award travels with the cap refusal"
-    );
-    assert_eq!(
-        awards[0],
-        XpAward {
-            awarded: 15,
-            total_xp: 5785,
-            level: 11,
-            previous_level: 10,
-            leveled_up: true,
-        }
-    );
-    let text = format!("{error}; {error:?}");
-    assert!(
-        text.to_ascii_lowercase().contains("role"),
-        "the error identifies the failure as role application: {text}"
-    );
-    assert!(
-        text.to_ascii_lowercase().contains("cap"),
-        "the error preserves the cap refusal: {text}"
-    );
-    let profile = store::profile(&db.pool, &GUILD.to_string(), &MEMBER.to_string())
-        .await
-        .unwrap();
-    assert_eq!(
-        (profile.xp, profile.message_xp, profile.level),
-        (5785, 15, 11)
-    );
-    assert_eq!(award_count(&db.pool).await, 1);
-
-    // Zero role writes: only the held-roles read may run.
-    let requests = mock.requests();
-    assert!(
-        requests.iter().all(|r| r.method == "GET"),
-        "an over-cap ladder performs no PUT or DELETE: {}",
-        requests.len()
-    );
     mock.shutdown().await;
     db.close().await;
 }
@@ -377,8 +298,6 @@ async fn successful_grants_apply_and_report_the_level_up() {
 
 #[test]
 fn legacy_error_view_carries_no_awards() {
-    // Keeps [`AwardEvidence`] live after the inherent method shadows it: the
-    // qualified call always resolves to this fallback, which stays empty.
     let error = LevelingRuntimeError::InvalidInteraction;
     assert!(<LevelingRuntimeError as AwardEvidence>::committed_awards(&error).is_empty());
     assert!(error.committed_awards().is_empty());

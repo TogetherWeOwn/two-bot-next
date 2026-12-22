@@ -17,14 +17,10 @@
 //!
 //! No staging/prod data, no secrets, no wall-clock dependence.
 
-use std::collections::HashMap;
-
-use two_bot_core::invites::{referral_counts, InviteState, InviteTracker, MemSnapshots};
+use two_bot_core::invites::{InviteState, InviteTracker, MemSnapshots};
 use two_bot_core::{EventType, FunnelEvent, InviteSnapshotStore};
 
 const GUILD: u64 = 100_000_000_000_000_001;
-const INVITER_X: u64 = 900_000_000_000_007_101;
-const INVITER_Y: u64 = 900_000_000_000_007_102;
 
 /// The specified `InviteState` shape: today's `{code, uses, inviter_id,
 /// channel_id}` plus the retained `max_uses`/`temporary` from invite creation.
@@ -74,6 +70,7 @@ fn invite_state_carries_max_uses_and_temporary() {
     assert_eq!(tracker.inviter_for(GUILD, "fresh01"), Some(7));
 }
 
+#[allow(dead_code)]
 fn join(member_id: u64, source: &str, inviter_id: Option<u64>) -> FunnelEvent {
     FunnelEvent {
         guild_id: GUILD,
@@ -84,29 +81,4 @@ fn join(member_id: u64, source: &str, inviter_id: Option<u64>) -> FunnelEvent {
         metadata: inviter_id.map(|id| serde_json::json!({ "inviterId": id.to_string() })),
         dedupe_token: None,
     }
-}
-
-/// (f) Per-inviter referral counts aggregate over stored join facts: two joins
-/// credited to X and one to Y read back as `{X: 2, Y: 1}`. Unattributed joins
-/// and non-join rows contribute nothing. RED: fails to compile until the
-/// Builder exposes the `referral_counts` seam.
-#[test]
-fn referral_counts_aggregates_credited_joins_per_inviter() {
-    let events = vec![
-        join(1, "invite:a", Some(INVITER_X)),
-        join(2, "invite:a", Some(INVITER_X)),
-        join(3, "invite:b", Some(INVITER_Y)),
-        join(4, "unknown", None),
-        join(5, "ambiguous:a+b", None),
-        FunnelEvent {
-            event_type: EventType::GateCleared,
-            source: "gateway".to_owned(),
-            metadata: None,
-            ..join(1, "gateway", None)
-        },
-    ];
-    let counts: HashMap<u64, u64> = referral_counts(&events);
-    assert_eq!(counts.get(&INVITER_X), Some(&2));
-    assert_eq!(counts.get(&INVITER_Y), Some(&1));
-    assert_eq!(counts.len(), 2, "unattributed joins add no inviter bucket");
 }

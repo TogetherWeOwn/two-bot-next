@@ -26,9 +26,6 @@ const grant = (over: Partial<Use> = {}): Use => ({
   deploymentId: "dep-1", sha: SHA, epoch: 7, phase: "active", ...over,
 });
 
-// A stateful fake of the low-level client. It returns the projected client
-// receipt shape (never raw HTTP bodies) and records every call and emit in one
-// ordered log so mutation-versus-receipt ordering can be asserted.
 function fixture(initial: { use?: Use | null; deploymentId?: string; sha?: string; running?: boolean } = {}, failOn?: string) {
   const state = {
     deploymentId: initial.deploymentId ?? "dep-1", sha: initial.sha ?? SHA, epoch: 7,
@@ -489,6 +486,23 @@ test("finish releases the same window using the current identity, even when expi
   assert.equal(result.running, false);
 });
 
+test("retire ends a previous owner's still-open window and leaves ended or current-owner ones alone", async () => {
+  const f = fixture({ use: grant({ runId: "99999", runAttempt: 3, deploymentId: "dep-old" }), deploymentId: "dep-2", sha: SHA2 });
+  const result = await pipelineUse({ ...base, action: "retire" }, f.invoke, clock, f.emit);
+  assert.deepEqual(f.calls, [
+    { ...base, action: "status" },
+    { ...base, action: "release", sha: SHA2, deploymentId: "dep-2", runId: "99999", runAttempt: 3,
+      expiresAt: NOW + 10 * MINUTE },
+  ]);
+  assert.equal(result.use.phase, "released");
+  for (const use of [null, grant({ phase: "released" }), grant({ expiresAt: NOW - MINUTE, acquiredAt: NOW - 5 * MINUTE }),
+    grant({ deploymentId: "dep-2", sha: SHA2 })]) {
+    const idle = fixture({ use, deploymentId: "dep-2", sha: SHA2 });
+    await pipelineUse({ ...base, action: "retire" }, idle.invoke, clock, idle.emit);
+    assert.deepEqual(idle.called(), ["status"]);
+  }
+});
+
 test("finish integrates bounded status retries with fenced cleanup", async () => {
   const expiresAt = NOW + 10 * MINUTE;
   const use = grant({ expiresAt });
@@ -513,11 +527,9 @@ test("finish integrates bounded status retries with fenced cleanup", async () =>
     const deadline = performance.now() + (exhausted ? 1000 : 30000);
     const invoke = (args: any) => {
       deadlines.push(args.statusRetryDeadline);
-      // Shorten the common deadline to exercise exhaustion without a real wait.
       return stagingUse({ ...args, statusRetryDeadline: deadline }, send, async () => {}, clock);
     };
     if (exhausted) {
-      // First status succeeds; the second read gets 503 with no retry budget.
       reads = 1;
       await assert.rejects(pipelineUse({ ...base, action: "finish", expiresAt }, invoke, clock,
         (value: any) => emitted.push(value)), code("staging_control_refused"));

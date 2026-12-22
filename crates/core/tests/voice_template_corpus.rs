@@ -131,7 +131,6 @@ fn invariant_failure(case: &Case, rooms: &BTreeMap<String, Room>) -> Option<Stri
         failures.push(format!("not one of {allowed:?}"));
     }
     if let Some(target) = casefold_equals {
-        // Lowercasing equals Unicode case folding for ASCII targets only.
         assert!(target.is_ascii(), "{}: non-ASCII case-fold target", case.id);
         if output.to_lowercase() != *target {
             failures.push(format!(
@@ -221,7 +220,6 @@ fn voice_template_corpus_matches_engine() {
         failures.len(),
         failures.join("\n")
     );
-    // Corpus totals come from an untyped read, independent of the loop above.
     let raw: serde_json::Value = serde_json::from_str(CORPUS).expect("corpus parses");
     let raw_cases = raw["cases"].as_array().expect("cases array");
     let total_of = |kind: &str| {

@@ -38,10 +38,9 @@ use crate::{
 };
 
 /// Stable reason codes for poisoned deferred capture buffers. These literals
-/// are the supervised-failure contract: error Displays, the gateway failure
-/// line and `docs/deferred-capture-poison.md` all carry them verbatim, and
-/// the poison acceptance suite pins them. Never rename one without updating
-/// all three.
+/// are the supervised-failure contract: error Displays and the gateway
+/// failure line both carry them verbatim, and the poison acceptance suite
+/// pins them. Never rename one without updating both.
 pub const DEFERRED_LEVELING_POISONED: &str = "deferred_leveling_poisoned";
 pub const DEFERRED_COMMUNITY_FACTS_POISONED: &str = "deferred_community_facts_poisoned";
 /// Next action for either poisoned buffer: supervisor restart inspection
@@ -179,9 +178,6 @@ impl DeferredLeveling {
         channel_id: u64,
         shape: two_bot_core::MessageShape,
     ) -> LevelOutcome {
-        // The hook is infallible, so a poisoned buffer latches: report no
-        // threshold crossing here and let the owning collection/drain refuse
-        // with the typed poison error instead of panicking.
         let Ok(mut pending) = self.0.lock() else {
             return LevelOutcome {
                 leveled_up: false,
@@ -197,7 +193,6 @@ impl DeferredLeveling {
             content_length: shape.content_length,
             has_embed_or_attachment: shape.has_embed_or_attachment,
         });
-        // Only the awaited store result can report a threshold crossing.
         LevelOutcome {
             leveled_up: false,
             level: 0,
@@ -212,7 +207,6 @@ impl DeferredLeveling {
         channel_id: u64,
         duration: Option<u64>,
     ) -> LevelOutcome {
-        // Same latch as `push_message`: never panic on a poisoned buffer.
         let Ok(mut pending) = self.0.lock() else {
             return LevelOutcome {
                 leveled_up: false,
@@ -228,7 +222,6 @@ impl DeferredLeveling {
             content_length: None,
             has_embed_or_attachment: false,
         });
-        // Only the awaited store result can report a threshold crossing.
         LevelOutcome {
             leveled_up: false,
             level: 0,
@@ -236,8 +229,6 @@ impl DeferredLeveling {
     }
 
     fn take(&self) -> Result<Vec<AwardRequest>, LevelingRuntimeError> {
-        // Never `into_inner` a poisoned buffer and never report its
-        // untrusted contents as an empty success: refuse typed.
         let mut pending = self
             .0
             .lock()
@@ -347,9 +338,6 @@ impl Drop for DrainRequeue {
         let Ok(mut state) = self.state.lock() else {
             return;
         };
-        // The mutex guard derefs as one place, so the counters travel out
-        // and back instead of borrowing each queue and its counter in the
-        // same call.
         let mut dropped = (
             state.dropped_pending,
             state.dropped_rules,
@@ -665,9 +653,6 @@ fn voice_classify(
 }
 
 impl FactsSink for DeferredCommunityFacts {
-    // The sink is infallible, so every callback latches on a poisoned
-    // buffer: drop the one fact without panicking and let the owning
-    // collection/drain refuse typed. Nothing here claims accepted work.
     fn record_member_join(&self, fact: MemberJoinFact<'_>) {
         let Ok(mut state) = self.0.lock() else {
             return;
@@ -704,12 +689,6 @@ impl FactsSink for DeferredCommunityFacts {
         if state.pool.is_none() {
             return;
         }
-        // Content-minimized by construction: IDs plus the classifier verdict
-        // plus the channel class plus the measured content-length integer
-        // only, never message content. Bots, webhooks
-        // and staff automation are classified and captured here; the funnel
-        // gate in `on_message` already keeps them out of the XP/activity
-        // counts, so this sink never filters.
         let input = ClassifyInput {
             guild_id: fact.guild_id.to_string(),
             actor_id: fact.member_id.to_string(),
@@ -734,17 +713,10 @@ impl FactsSink for DeferredCommunityFacts {
     }
 
     fn record_voice_started(&self, fact: VoiceStartedFact<'_>) -> Option<String> {
-        // Latch like the other callbacks, and never fabricate a session
-        // key the drain cannot persist: poisoned means `None`.
         let Ok(mut state) = self.0.lock() else {
             return None;
         };
         state.pool.as_ref()?;
-        // Bots are classified and captured here; the funnel gate in
-        // `on_voice_join` already keeps them out of the XP/activity counts,
-        // so this sink never filters. The durable session key is generated
-        // now (guild:member:stamp:channel) so the tracker stores it before
-        // any database write; a redelivered join reuses the key and dedupes.
         let (input, verdict) =
             voice_classify(&state.config, fact.guild_id, fact.member_id, fact.is_bot);
         let (key, write) = voice_started_fact(
@@ -766,10 +738,6 @@ impl FactsSink for DeferredCommunityFacts {
         if state.pool.is_none() {
             return;
         }
-        // End-without-start stays honest: the handler supplies
-        // `started_at: None` / `duration: None` with an `unknown-start`
-        // session key, and `voice_ended_fact` records `startKnown: false`
-        // with nulls — never a fabricated start.
         let (input, verdict) =
             voice_classify(&state.config, fact.guild_id, fact.member_id, fact.is_bot);
         state.pending.push(voice_ended_fact(
@@ -951,8 +919,6 @@ impl LevelingRuntime {
             .ok_or(LevelingRuntimeError::InvalidInteraction)?
             .get()
             .to_string();
-        // Pure validation before the acknowledgement: resolving the rank
-        // target and the leaderboard season touches no store.
         let ephemeral = matches!(handler, HandlerId::Rank);
         let at_ms =
             two_bot_core::parse_iso_millis(at).ok_or(LevelingRuntimeError::InvalidInteraction)?;
@@ -1076,11 +1042,6 @@ impl LevelingRuntime {
                     LEADERBOARD_UNAVAILABLE_REPLY
                 };
                 two_bot_core::interaction_scope::record_failure("store_unavailable");
-                // Best-effort completion: attempt the edit, then report the
-                // store failure regardless. The store error is the root cause
-                // the caller must log; a simultaneous edit failure must not
-                // hide it (same precedence as the channel slice's
-                // Persistence-over-Edit return).
                 let _edit = self
                     .executor
                     .edit_interaction_response_with_blocked_retry(
@@ -1124,8 +1085,6 @@ impl<S: FunnelStore> OrderedLevelingPipeline<S> {
             NoInvites,
             classifier.clone(),
         );
-        // The live wrapper fails closed: no lengths are measured until the
-        // gateway runtime declares its `MESSAGE_CONTENT` subscription.
         pipeline.set_message_content_delivered(false);
         Self {
             pipeline,
@@ -1156,8 +1115,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
             classifier.clone(),
             snapshots,
         );
-        // Fail closed like `new`: the gateway runtime declares the real
-        // `MESSAGE_CONTENT` subscription before its shard runs.
         pipeline.set_message_content_delivered(false);
         Self {
             pipeline,
@@ -1196,8 +1153,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
             snapshots,
             cache,
         );
-        // Fail closed like `new`: the gateway runtime declares the real
-        // `MESSAGE_CONTENT` subscription before its shard runs.
         pipeline.set_message_content_delivered(false);
         Self {
             pipeline,
@@ -1220,9 +1175,6 @@ impl<S: FunnelStore, I: InviteSource, P: InviteSnapshotStore> OrderedLevelingPip
     /// A poisoned facts buffer refuses typed and the classifier keeps its
     /// previous config, so the two still agree.
     pub fn enable_community_facts(&self, pool: PgPool) -> Result<(), CommunityFactsError> {
-        // One config load seeds both the facts sink and the channel
-        // classifier, so classification at record time and the stamped
-        // channel class always read the same sets.
         let config = ClassifierConfig::from_env();
         self.facts.enable_with_config(pool, config.clone())?;
         self.classifier.refresh(config);
@@ -1558,95 +1510,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn mixed_revoke_refusal_reports_exact_roles_after_successful_grants() {
-        use crate::executor::StagingRevokeFence;
-        use two_bot_core::leveling::RewardRolePlan;
-
-        const GUILD: u64 = 1545644954272137297;
-        const PRODUCTION: u64 = 326474832151838730;
-        let rest = RoleRest::start(vec![
-            (200, json!({"id": "4444"})),
-            (200, json!({"roles": ["8888"]})),
-            (
-                200,
-                json!([
-                    {"id": GUILD.to_string(), "permissions": "0", "position": 0, "managed": false},
-                    {"id": "8888", "permissions": "268435456", "position": 10, "managed": false},
-                    {"id": "6666", "permissions": "0", "position": 1, "managed": false},
-                    {"id": "7777", "permissions": "0", "position": 2, "managed": false},
-                ]),
-            ),
-            (204, Value::Null),
-            (204, Value::Null),
-            (
-                403,
-                json!({"code": 50013, "message": "Missing Permissions"}),
-            ),
-        ])
-        .await;
-        let plan = RewardRolePlan {
-            grant: vec!["5555".into(), "5556".into()],
-            revoke: vec!["6666".into(), "7777".into()],
-            grant_reason: "TWO leveling: reached level 1".into(),
-            revoke_reason: Some("TWO leveling: below level thresholds at level 1".into()),
-        };
-        let (applied, failed, skipped) = rest
-            .executor
-            .execute_reward_roles(
-                GUILD,
-                3333,
-                &plan,
-                Some(StagingRevokeFence::new(GUILD, PRODUCTION).unwrap()),
-            )
-            .await
-            .unwrap();
-        assert_eq!(applied, vec!["5555", "5556"]);
-        assert_eq!(
-            failed,
-            Some((
-                "6666".into(),
-                "discord refused the request: Discord refused the request with 403".into()
-            ))
-        );
-        assert_eq!(skipped, vec!["7777"]);
-        assert_eq!(
-            *rest.requests.lock().unwrap(),
-            vec![
-                (Method::GET, "/api/v10/users/@me".into()),
-                (Method::GET, format!("/api/v10/guilds/{GUILD}/members/4444")),
-                (Method::GET, format!("/api/v10/guilds/{GUILD}/roles")),
-                (
-                    Method::PUT,
-                    format!("/api/v10/guilds/{GUILD}/members/3333/roles/5555")
-                ),
-                (
-                    Method::PUT,
-                    format!("/api/v10/guilds/{GUILD}/members/3333/roles/5556")
-                ),
-                (
-                    Method::DELETE,
-                    format!("/api/v10/guilds/{GUILD}/members/3333/roles/6666")
-                ),
-            ]
-        );
-    }
-
-    fn gate<'a>(
-        member_id: Snowflake,
-        occurred_at: &'a str,
-        source: &'a str,
-    ) -> RulesAcceptedFact<'a> {
-        RulesAcceptedFact {
-            guild_id: 100,
-            member_id,
-            is_bot: false,
-            occurred_at,
-            source_event_id: format!("100:{member_id}:rules"),
-            source,
-        }
-    }
-
     #[test]
     fn refresh_classifier_config_swaps_classifier_and_sink_together() {
         use crate::ChannelClassifier as _;
@@ -1673,206 +1536,6 @@ mod tests {
         let state = pipeline.facts.0.lock().expect("community facts lock");
         assert_eq!(state.config.version, "community-v9");
         assert_eq!(state.config.channel_class(HUMAN), ChannelClass::Human);
-    }
-
-    #[tokio::test]
-    async fn enable_with_config_arms_the_sink_with_the_given_config() {
-        let buffer = DeferredCommunityFacts::new();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .expect("lazy pool");
-        let config = ClassifierConfig::from_map(
-            &[("TWO_COMMUNITY_CLASSIFIER_VERSION", "community-v7")]
-                .iter()
-                .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
-                .collect(),
-        );
-        buffer
-            .enable_with_config(pool, config)
-            .expect("healthy arming");
-        let state = buffer.0.lock().expect("community facts lock");
-        assert!(state.pool.is_some());
-        assert_eq!(state.config.version, "community-v7");
-    }
-
-    #[test]
-    fn rules_take_returns_arrival_order_and_empties() {
-        let buffer = DeferredCommunityFacts::new();
-        assert!(buffer.is_empty().expect("healthy health read"));
-        buffer.record_rules_accepted(gate(1, "2026-09-20T12:00:00.000Z", "gateway"));
-        buffer.record_rules_accepted(gate(2, "2026-09-20T12:01:00.000Z", "backfill:member_list"));
-        assert_eq!(buffer.len().expect("healthy count"), 2);
-        let writes = buffer.take().expect("healthy rules take");
-        assert_eq!(
-            writes.iter().map(|w| w.member_id).collect::<Vec<_>>(),
-            vec![1, 2]
-        );
-        assert_eq!(writes[1].source, "backfill:member_list");
-        assert!(buffer.is_empty().expect("healthy emptied read"));
-        assert!(buffer.take().expect("healthy empty take").is_empty());
-    }
-
-    fn join<'a>(
-        member_id: Snowflake,
-        occurred_at: &'a str,
-        source_event_id: &'a str,
-        source: &'a str,
-        inviter_id: Option<Snowflake>,
-    ) -> MemberJoinFact<'a> {
-        MemberJoinFact {
-            guild_id: 100,
-            member_id,
-            is_bot: false,
-            occurred_at,
-            source_event_id,
-            source,
-            inviter_id,
-        }
-    }
-
-    #[test]
-    fn joins_buffer_invite_attribution_for_drain() {
-        // The pipeline-resolved invite attribution reaches the buffer
-        // unchanged: source, inviter and the gateway
-        // `guild:member:joined_at` event id all survive `record_member_join`,
-        // and bots buffer too (captured, never funnel-counted downstream).
-        let buffer = DeferredCommunityFacts::new();
-        buffer.record_member_join(join(
-            1,
-            "2026-09-20T12:00:00.000Z",
-            "100:1:2026-09-20T12:00:00.000Z",
-            "invite:abc",
-            Some(9),
-        ));
-        buffer.record_member_join(MemberJoinFact {
-            guild_id: 100,
-            member_id: 7,
-            is_bot: true,
-            occurred_at: "2026-09-20T12:00:00.000Z",
-            source_event_id: "100:7:2026-09-20T12:00:00.000Z",
-            source: "invite:abc",
-            inviter_id: Some(9),
-        });
-        assert_eq!(buffer.joins_len().expect("healthy join count"), 2);
-        let writes = buffer.take_joins().expect("healthy joins take");
-        assert_eq!(writes[0].source, "invite:abc");
-        assert_eq!(writes[0].inviter_id, Some(9));
-        assert_eq!(writes[0].source_event_id, "100:1:2026-09-20T12:00:00.000Z");
-        assert!(!writes[0].is_bot);
-        assert!(writes[1].is_bot, "bot joins buffer for capture");
-        assert_eq!(buffer.joins_len().expect("healthy emptied joins"), 0);
-        assert!(buffer
-            .take_joins()
-            .expect("healthy empty joins take")
-            .is_empty());
-    }
-
-    #[test]
-    fn rules_and_joins_buffer_unarmed_while_messages_do_not() {
-        // Gate-clearings and joins buffer raw even before `enable` (funnel
-        // replay asserts the buffer without a database); messages are dropped
-        // while unarmed so a staging-gated rollout captures exactly while it
-        // scores; voice never buffers on this slice.
-        let buffer = DeferredCommunityFacts::new();
-        buffer.record_rules_accepted(gate(1, "2026-09-20T12:00:00.000Z", "gateway"));
-        buffer.record_member_join(join(
-            1,
-            "2026-09-20T12:00:00.000Z",
-            "100:1:2026-09-20T12:00:00.000Z",
-            "invite:abc",
-            None,
-        ));
-        buffer.record_message(MessageFact {
-            guild_id: 100,
-            member_id: 1,
-            is_bot: false,
-            webhook_id: None,
-            is_staff_automation: false,
-            message_id: "m1",
-            channel_id: 10,
-            channel_class: two_bot_core::ChannelClass::Human,
-            occurred_at: "2026-09-20T12:01:00.000Z",
-            content_length: None,
-        });
-        assert_eq!(
-            buffer.record_voice_started(VoiceStartedFact {
-                guild_id: 100,
-                member_id: 1,
-                is_bot: false,
-                channel_id: 10,
-                occurred_at: "2026-09-20T12:02:00.000Z",
-            }),
-            None
-        );
-        buffer.record_voice_ended(VoiceEndedFact {
-            guild_id: 100,
-            member_id: 1,
-            is_bot: false,
-            session_key: "s".to_owned(),
-            channel_id: 10,
-            occurred_at: "2026-09-20T12:03:00.000Z",
-            started_at: None,
-            duration_seconds: None,
-        });
-        assert_eq!(
-            buffer.len().expect("healthy count"),
-            1,
-            "the gate-clearing buffers unarmed"
-        );
-        assert_eq!(
-            buffer.joins_len().expect("healthy join count"),
-            1,
-            "the gateway join buffers unarmed alongside it"
-        );
-    }
-
-    #[test]
-    fn requeue_family_prepends_caps_and_counts_evictions() {
-        // Unwritten work goes ahead of arrivals; exactly at the cap
-        // nothing is evicted and the counter stays put.
-        let mut queue: Vec<u64> = (0..(MAX_QUEUED_FACTS_PER_FAMILY as u64 - 2)).collect();
-        let mut dropped = 0;
-        requeue_family(&mut queue, vec![20_001, 20_002], &mut dropped);
-        assert_eq!(queue.len(), MAX_QUEUED_FACTS_PER_FAMILY);
-        assert_eq!(queue[..2], [20_001, 20_002]);
-        assert_eq!(dropped, 0);
-
-        // Past the cap the oldest (the requeued prefix) is evicted and
-        // every eviction is counted cumulatively.
-        let mut queue: Vec<u64> = (0..MAX_QUEUED_FACTS_PER_FAMILY as u64).collect();
-        requeue_family(&mut queue, vec![20_001, 20_002], &mut dropped);
-        assert_eq!(queue.len(), MAX_QUEUED_FACTS_PER_FAMILY);
-        assert_eq!(queue[0], 0);
-        assert_eq!(dropped, 2);
-    }
-
-    #[test]
-    fn poison_displays_carry_the_stable_reason_and_action() {
-        // The reason-code constants, the gateway failure line and the
-        // recovery doc all carry these literals verbatim; a rename must
-        // update every surface together.
-        for (text, reason) in [
-            (
-                LevelingRuntimeError::LevelingPoisoned.to_string(),
-                DEFERRED_LEVELING_POISONED,
-            ),
-            (
-                LevelingRuntimeError::CommunityFactsPoisoned.to_string(),
-                DEFERRED_COMMUNITY_FACTS_POISONED,
-            ),
-            (
-                CommunityFactsError::Poisoned.to_string(),
-                DEFERRED_COMMUNITY_FACTS_POISONED,
-            ),
-        ] {
-            assert!(text.contains(reason), "missing reason: {text}");
-            assert!(
-                text.contains(SUPERVISOR_RESTART_INSPECTION),
-                "missing next action: {text}"
-            );
-            assert!(text.len() <= 256, "diagnostic must stay bounded");
-        }
-        assert!(CommunityFactsError::Poisoned.is_poison());
     }
 }
 

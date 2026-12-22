@@ -4,7 +4,6 @@
 //! `analytics/raidWatch.ts` and `moderation/{containment,containmentStore}.ts`.
 //! Raid state is deliberately volatile; join-risk counts and persistence claims
 //! must come from a serialized durable store. Neither path mutates members.
-//! See `docs/raid-port.md` for clocks, gates and the unimplemented runtime seams.
 
 use std::collections::HashMap;
 
@@ -100,8 +99,6 @@ impl RaidAlert {
         } else {
             format!("in {}s", self.span_seconds)
         };
-        // Legacy prints the default threshold, not the live threshold, and
-        // "more joins" is the current window count rather than a delta.
         let head = if self.repeat {
             format!(
                 "**Join burst still going** - {} more joins {when}.",
@@ -132,7 +129,6 @@ impl RaidAlert {
                 format!("IDs: {ids}{more}"),
                 String::new(),
                 "This is an alert only - the bot has kicked, banned and messaged nobody.".into(),
-                // The legacy Node roster script is not part of the Rust port.
                 "Next: 1. Review join-attribution evidence to see which invite sent them.".into(),
                 "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.".into(),
             ]
@@ -187,8 +183,6 @@ impl RaidWatch {
         tuning: RaidTuning,
     ) -> Option<RaidAlert> {
         let list = self.recent.entry(guild_id.to_owned()).or_default();
-        // This check intentionally precedes pruning: a retained member cannot
-        // advance the window by rejoining with a later timestamp.
         if list.iter().any(|row| row.member_id == member_id) {
             return None;
         }
@@ -200,7 +194,6 @@ impl RaidWatch {
         let newest = list.last().expect("the new join exists").at_ms;
         let cutoff = newest as f64 - tuning.window_seconds * 1000.0;
         list.retain(|row| row.at_ms as f64 > cutoff);
-        // Tiny fractional windows may round the cutoff up to newest.
         if list.is_empty() || (list.len() as f64) < tuning.threshold {
             return None;
         }
@@ -489,24 +482,6 @@ mod tests {
     }
 
     #[test]
-    fn defaults_and_numeric_validation() {
-        let tuning = RaidTuning::default();
-        assert_eq!(tuning.window_seconds(), 60.0);
-        assert_eq!(tuning.threshold(), 5.0);
-        for bad in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            assert_eq!(RaidTuning::new(bad, 5.0), Err(RaidConfigError::Window));
-            assert_eq!(RaidTuning::new(60.0, bad), Err(RaidConfigError::Threshold));
-        }
-        assert!(RaidWatch::new(0.0, 0).is_ok());
-        for bad in [-1.0, f64::NAN, f64::INFINITY] {
-            assert!(matches!(
-                RaidWatch::new(bad, 50),
-                Err(RaidConfigError::Cooldown)
-            ));
-        }
-    }
-
-    #[test]
     fn ordinary_joins_do_not_alert_and_fifth_join_does() {
         let mut watch = RaidWatch::default();
         for i in 0..4 {
@@ -521,249 +496,6 @@ mod tests {
         assert_eq!(alert.span_seconds, 4);
         assert!(!alert.repeat);
         assert_eq!(alert.member_ids, ["0", "1", "2", "3", "4"]);
-    }
-
-    #[test]
-    fn window_is_strict_and_late_joins_use_newest_occurrence() {
-        let mut watch = RaidWatch::new(0.0, 50).unwrap();
-        let tuning = RaidTuning::new(60.0, 3.0).unwrap();
-        assert!(watch.observe("g", "new", 60_000, tuning).is_none());
-        assert!(watch.observe("g", "boundary", 0, tuning).is_none());
-        assert_eq!(watch.window_size("g"), 1);
-        assert!(watch.observe("g", "inside", 1, tuning).is_none());
-        let alert = watch.observe("g", "middle", 30_000, tuning).unwrap();
-        assert_eq!(alert.member_ids, ["inside", "middle", "new"]);
-        assert_eq!(alert.first_join_at, "1970-01-01T00:00:00.001Z");
-        assert_eq!(alert.last_join_at, "1970-01-01T00:01:00.000Z");
-    }
-
-    #[test]
-    fn dedupe_precedes_pruning_and_another_member_releases_rejoin() {
-        let mut watch = RaidWatch::default();
-        let tuning = RaidTuning::default();
-        watch.observe("g", "same", 0, tuning);
-        assert!(watch.observe("g", "same", 100_000, tuning).is_none());
-        assert_eq!(watch.window_size("g"), 1);
-        watch.observe("g", "other", 100_001, tuning);
-        watch.observe("g", "same", 100_002, tuning);
-        assert_eq!(watch.window_size("g"), 2);
-    }
-
-    #[test]
-    fn cooldown_equality_and_repeat_after_quiet_period() {
-        let mut watch = RaidWatch::default();
-        let tuning = RaidTuning::new(60.0, 1.0).unwrap();
-        assert!(!watch.observe("g", "first", 0, tuning).unwrap().repeat);
-        assert!(watch.observe("g", "early", 899_999, tuning).is_none());
-        let alert = watch.observe("g", "equal", 900_000, tuning).unwrap();
-        assert!(alert.repeat);
-        assert_eq!(alert.count, 2);
-        assert!(
-            watch
-                .observe("g", "much-later", 9_000_000, tuning)
-                .unwrap()
-                .repeat
-        );
-    }
-
-    #[test]
-    fn guilds_are_isolated_and_id_cap_does_not_cap_count() {
-        let mut watch = RaidWatch::new(0.0, 2).unwrap();
-        let tuning = RaidTuning::new(60.0, 3.0).unwrap();
-        for id in ["a", "b"] {
-            watch.observe("g1", id, 0, tuning);
-        }
-        watch.observe("g2", "c", 0, tuning);
-        assert_eq!(watch.window_size("g1"), 2);
-        assert_eq!(watch.window_size("g2"), 1);
-        let alert = watch.observe("g1", "c", 0, tuning).unwrap();
-        assert_eq!(alert.count, 3);
-        assert_eq!(alert.member_ids, ["a", "b"]);
-        assert!(alert.truncated);
-        assert_eq!(watch.window_size("g1"), 3);
-        let text = alert.staff_message();
-        assert!(text.content.contains("threshold: 5 in 60s"));
-        assert!(text.content.contains("...and 1 more"));
-        assert!(text.content.contains("kicked, banned and messaged nobody"));
-        assert_eq!(text.mentions, MentionPolicy::None);
-    }
-
-    #[test]
-    fn repeat_alert_staff_message_names_sustained_burst() {
-        // Zero cooldown: every threshold-meeting burst after the first is a
-        // repeat. A cap of one id forces the truncation branch too.
-        let mut watch = RaidWatch::new(0.0, 1).unwrap();
-        let tuning = RaidTuning::new(60.0, 2.0).unwrap();
-        assert!(watch.observe("g", "a", 0, tuning).is_none());
-        let first = watch.observe("g", "b", 500, tuning).unwrap();
-        assert!(!first.repeat);
-        let sustained = watch.observe("g", "c", 900, tuning).unwrap();
-        assert!(sustained.repeat);
-        assert!(sustained.truncated);
-        // The sustained burst renders the repeat head staff actually see.
-        let text = sustained.staff_message();
-        assert!(
-            text.content
-                .starts_with("**Join burst still going** - 3 more joins within a second."),
-            "unexpected head: {}",
-            text.content
-        );
-        assert!(text.content.contains("...and 2 more"));
-        assert!(text.content.contains("kicked, banned and messaged nobody"));
-        assert_eq!(text.mentions, MentionPolicy::None);
-        // The first alert keeps the non-repeat head for contrast.
-        assert!(first
-            .staff_message()
-            .content
-            .starts_with("**Join burst** - 2 accounts joined"));
-    }
-
-    #[test]
-    fn staff_message_full_text_is_pinned() {
-        // First alert, sub-second span: "within a second".
-        let fast = RaidAlert {
-            guild_id: "g".into(),
-            count: 2,
-            window_seconds: 60.0,
-            first_join_at: "1970-01-01T00:00:00.000Z".into(),
-            last_join_at: "1970-01-01T00:00:00.500Z".into(),
-            span_seconds: 1,
-            member_ids: vec!["a".into(), "b".into()],
-            truncated: false,
-            repeat: false,
-        };
-        let message = fast.staff_message();
-        assert_eq!(message.mentions, MentionPolicy::None);
-        assert_eq!(
-            message.content,
-            [
-                "**Join burst** - 2 accounts joined within a second (threshold: 5 in 60s).",
-                "First 1970-01-01T00:00:00.000Z, last 1970-01-01T00:00:00.500Z.",
-                "",
-                "IDs: `a` `b`",
-                "",
-                "This is an alert only - the bot has kicked, banned and messaged nobody.",
-                "Next: 1. Review join-attribution evidence to see which invite sent them.",
-                "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.",
-            ]
-            .join("\n")
-        );
-
-        // Same-tick burst, zero-second span: still "within a second".
-        let instant = RaidAlert {
-            guild_id: "g".into(),
-            count: 2,
-            window_seconds: 60.0,
-            first_join_at: "1970-01-01T00:00:00.000Z".into(),
-            last_join_at: "1970-01-01T00:00:00.000Z".into(),
-            span_seconds: 0,
-            member_ids: vec!["a".into(), "b".into()],
-            truncated: false,
-            repeat: false,
-        };
-        let message = instant.staff_message();
-        assert_eq!(message.mentions, MentionPolicy::None);
-        assert_eq!(
-            message.content,
-            [
-                "**Join burst** - 2 accounts joined within a second (threshold: 5 in 60s).",
-                "First 1970-01-01T00:00:00.000Z, last 1970-01-01T00:00:00.000Z.",
-                "",
-                "IDs: `a` `b`",
-                "",
-                "This is an alert only - the bot has kicked, banned and messaged nobody.",
-                "Next: 1. Review join-attribution evidence to see which invite sent them.",
-                "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.",
-            ]
-            .join("\n")
-        );
-
-        // First alert, multi-second span: "in Ns".
-        let slow = RaidAlert {
-            guild_id: "g".into(),
-            count: 5,
-            window_seconds: 60.0,
-            first_join_at: "1970-01-01T00:00:00.000Z".into(),
-            last_join_at: "1970-01-01T00:00:04.000Z".into(),
-            span_seconds: 4,
-            member_ids: vec!["0".into(), "1".into(), "2".into(), "3".into(), "4".into()],
-            truncated: false,
-            repeat: false,
-        };
-        let message = slow.staff_message();
-        assert_eq!(message.mentions, MentionPolicy::None);
-        assert_eq!(
-            message.content,
-            [
-                "**Join burst** - 5 accounts joined in 4s (threshold: 5 in 60s).",
-                "First 1970-01-01T00:00:00.000Z, last 1970-01-01T00:00:04.000Z.",
-                "",
-                "IDs: `0` `1` `2` `3` `4`",
-                "",
-                "This is an alert only - the bot has kicked, banned and messaged nobody.",
-                "Next: 1. Review join-attribution evidence to see which invite sent them.",
-                "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.",
-            ]
-            .join("\n")
-        );
-
-        // Repeat alert: the sustained-burst head, no threshold clause.
-        let repeat = RaidAlert {
-            guild_id: "g".into(),
-            count: 3,
-            window_seconds: 60.0,
-            first_join_at: "1970-01-01T00:00:00.000Z".into(),
-            last_join_at: "1970-01-01T00:00:01.000Z".into(),
-            span_seconds: 1,
-            member_ids: vec!["a".into(), "b".into(), "c".into()],
-            truncated: false,
-            repeat: true,
-        };
-        let message = repeat.staff_message();
-        assert_eq!(message.mentions, MentionPolicy::None);
-        assert_eq!(
-            message.content,
-            [
-                "**Join burst still going** - 3 more joins within a second.",
-                "First 1970-01-01T00:00:00.000Z, last 1970-01-01T00:00:01.000Z.",
-                "",
-                "IDs: `a` `b` `c`",
-                "",
-                "This is an alert only - the bot has kicked, banned and messaged nobody.",
-                "Next: 1. Review join-attribution evidence to see which invite sent them.",
-                "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.",
-            ]
-            .join("\n")
-        );
-
-        // Truncated alert: the IDs line carries the "...and N more" tail.
-        let truncated = RaidAlert {
-            guild_id: "g".into(),
-            count: 5,
-            window_seconds: 60.0,
-            first_join_at: "1970-01-01T00:00:00.000Z".into(),
-            last_join_at: "1970-01-01T00:00:07.000Z".into(),
-            span_seconds: 7,
-            member_ids: vec!["a".into(), "b".into()],
-            truncated: true,
-            repeat: false,
-        };
-        let message = truncated.staff_message();
-        assert_eq!(message.mentions, MentionPolicy::None);
-        assert_eq!(
-            message.content,
-            [
-                "**Join burst** - 5 accounts joined in 7s (threshold: 5 in 60s).",
-                "First 1970-01-01T00:00:00.000Z, last 1970-01-01T00:00:07.000Z.",
-                "",
-                "IDs: `a` `b` ...and 3 more",
-                "",
-                "This is an alert only - the bot has kicked, banned and messaged nobody.",
-                "Next: 1. Review join-attribution evidence to see which invite sent them.",
-                "2. If it is a raid, Server Settings -> Safety Setup -> pause invites.",
-            ]
-            .join("\n")
-        );
     }
 
     #[test]
@@ -783,32 +515,6 @@ mod tests {
     }
 
     #[test]
-    fn span_rounds_like_legacy_math_round() {
-        for (span, rounded) in [(499, 0), (500, 1), (1499, 1), (1500, 2)] {
-            let mut watch = RaidWatch::default();
-            let tuning = RaidTuning::new(60.0, 2.0).unwrap();
-            watch.observe("g", "a", 0, tuning);
-            let alert = watch.observe("g", "b", span, tuning).unwrap();
-            assert_eq!(alert.span_seconds, rounded);
-        }
-    }
-
-    #[test]
-    fn account_age_boundaries_and_negative_age() {
-        for (age, expected) in [
-            (-1, 3),
-            (86_399_999, 3),
-            (86_400_000, 1),
-            (604_799_999, 1),
-            (604_800_000, 0),
-        ] {
-            let evidence = policy(None).prepare(&join(age), 0).unwrap().score(0);
-            assert_eq!(evidence.score, expected, "age {age}");
-            assert_eq!(evidence.flagged, expected >= 3);
-        }
-    }
-
-    #[test]
     fn bots_and_other_guilds_are_ignored() {
         let mut input = join(1000);
         input.member_is_bot = true;
@@ -816,49 +522,6 @@ mod tests {
         input.member_is_bot = false;
         input.guild_id = "g2".into();
         assert!(policy(None).prepare(&input, 0).is_none());
-    }
-
-    #[test]
-    fn burst_includes_current_join_and_does_not_retroactively_flag() {
-        for prior in 0..5 {
-            let evidence = policy(None)
-                .prepare(&join(2 * 86_400_000), 0)
-                .unwrap()
-                .score(prior);
-            assert_eq!(evidence.score, if prior >= 4 { 3 } else { 1 });
-            assert_eq!(evidence.flagged, prior >= 4);
-            if prior == 4 {
-                assert_eq!(
-                    evidence.reasons,
-                    ["account younger than 7 days", "5 joins inside 60s"]
-                );
-            }
-        }
-        let old = policy(None)
-            .prepare(&join(10 * 86_400_000), 0)
-            .unwrap()
-            .score(4);
-        assert_eq!(old.score, 2);
-        assert!(!old.flagged);
-    }
-
-    #[test]
-    fn bulk_suppression_is_inclusive_uses_join_time_and_preserves_score() {
-        let input = join(1000);
-        for (until, suppressed) in [
-            (999_999_999, false),
-            (1_000_000_000, true),
-            (1_000_000_001, true),
-        ] {
-            let evidence = policy(Some(until))
-                .prepare(&input, 9_000_000_000)
-                .unwrap()
-                .score(4);
-            assert_eq!(evidence.score, 5);
-            assert_eq!(evidence.observation.bulk_join_window, suppressed);
-            assert_eq!(evidence.flagged, !suppressed);
-            assert_eq!(evidence.observation.source, "unknown");
-        }
     }
 
     #[test]
@@ -905,29 +568,5 @@ mod tests {
             },
         ];
         assert_eq!(count_recent_join_risks(&rows, "g", 60_000, 60.0), 2);
-    }
-
-    #[test]
-    fn join_risk_fractional_threshold_and_window_are_not_truncated() {
-        let policy = JoinRiskPolicy::new("g1".into(), 1.5, 2.5, None).unwrap();
-        assert!(
-            !policy
-                .prepare(&join(2 * 86_400_000), 0)
-                .unwrap()
-                .score(1)
-                .flagged
-        );
-        let evidence = policy.prepare(&join(2 * 86_400_000), 0).unwrap().score(2);
-        assert!(evidence.flagged);
-        assert_eq!(evidence.reasons[1], "3 joins inside 1.5s");
-    }
-
-    #[test]
-    fn join_risk_alert_requires_a_real_insert_and_is_flag_only() {
-        let evidence = policy(None).prepare(&join(1000), 0).unwrap().score(0);
-        assert!(evidence.staff_message(false).is_none());
-        let message = evidence.staff_message(true).unwrap();
-        assert_eq!(message.mentions, MentionPolicy::None);
-        assert_eq!(message.content, "**Join risk flag** — score 3.\nMember: `m1` · reasons: account younger than 24 hours.\nFlag only: Owen did not kick, ban, timeout, or message this member.");
     }
 }

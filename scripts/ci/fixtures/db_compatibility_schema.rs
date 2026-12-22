@@ -1,4 +1,3 @@
-// CI adapter for the checkout's embedded migrations, web schema and grant plan.
 use two_bot_core::{database_roles, database_tls::TlsPolicy};
 use two_bot_cutover::db;
 

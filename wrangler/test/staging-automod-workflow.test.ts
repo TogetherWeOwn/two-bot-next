@@ -230,7 +230,6 @@ test("the pinned rehearsal passes only with published preview and verified clean
           if (url === `${commands}?with_localizations=true`) return Response.json(rows());
           assert.equal(url, detail);
           if (command) return Response.json(command);
-          // The delete and its readback succeed. The journal still owes an independent absence check.
           if (++absenceReads === 2 && !cleanupProven) throw new Error("synthetic absence reply lost");
           return Response.json({ code: 10063 }, { status: 404 });
         },
@@ -275,7 +274,6 @@ test("the pinned rehearsal passes only with published preview and verified clean
       assert.equal(absenceReads, 2);
       assert.deepEqual(rows(), [help]);
       assert.equal(running, false);
-      // Read the committed value directly so the assertion cannot flush a staged write.
       assert.deepEqual(journalStorage.value, { intent, created: { id, version }, phase: cleanupProven ? "complete" : "cleanup" });
       assert.equal(journalStorage.staged, undefined);
       assert.deepEqual(await staging.read(), { ...issuedLease, phase: cleanupProven ? "released" : "active" });

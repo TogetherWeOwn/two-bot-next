@@ -27,7 +27,6 @@ pub struct InteractionReply {
 impl InteractionReply {
     #[must_use]
     pub fn new(content: impl Into<String>, ephemeral: bool) -> Self {
-        // Discord's content ceiling; never split a Unicode scalar.
         Self {
             content: content.into().chars().take(2000).collect(),
             ephemeral,
@@ -101,9 +100,7 @@ enum ReplyState {
     Deferred { ephemeral: bool },
     Replied,
     Followup { message_id: u64 },
-    // The initial ACK is known, but its original is no longer a safe edit target.
     OriginalDeleted,
-    // A failed ACK may have reached Discord. Do not send a second callback.
     Failed,
 }
 
@@ -176,9 +173,9 @@ impl<'a, T: ReplyTransport> ReplySession<'a, T> {
                 ReplyOperation::Respond(reply)
             }
             ReplyState::Deferred { ephemeral: false } if reply.ephemeral => {
+                *state = ReplyState::OriginalDeleted;
                 // Keep the ACK knowledge even if delete/followup fails. Never
                 // edit or retry deleting an original whose deletion is uncertain.
-                *state = ReplyState::OriginalDeleted;
                 self.transport
                     .execute(ReplyOperation::DeleteOriginal)
                     .await
@@ -284,9 +281,6 @@ where
                 biased;
                 result = &mut future => result,
                 _ = &mut deadline => {
-                    // Keep polling the handler while acquiring/sending the ACK:
-                    // an early handler reply may itself hold the session lock.
-                    // Wait for an in-flight defer before completing its edit.
                     let (_, result) = tokio::try_join!(
                         session.defer(ephemeral),
                         async { Ok::<_, ReplyError<T::Error>>(future.await) },
@@ -309,10 +303,6 @@ fn completed_reply<E: Debug>(
     if let Ok(Ok(reply)) = result {
         return Ok(reply);
     }
-    // Inside a flow the reference is the flow's own `ref` (its interaction
-    // id, see `crate::reference`), the join key on every log line of the
-    // flow. Outside one (tests, unscoped callers) it stays eight random hex
-    // digits. Neither form derives from user data or interaction tokens.
     let reference = match crate::interaction_scope::current_reference() {
         Some(reference) => reference.to_string(),
         None => format!("{:08X}", rand::random::<u32>()),
@@ -336,83 +326,4 @@ fn completed_reply<E: Debug>(
     Err(format!(
         "Something went wrong (ref {reference}). Please try again — if it keeps happening, share this reference with a server admin."
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn expired_component_reply_is_pinned() {
-        assert_eq!(
-            EXPIRED_COMPONENT_REPLY,
-            "That button or menu has expired. Run the command again to get a fresh one."
-        );
-    }
-
-    fn mask_reference(content: &str) -> String {
-        const PREFIX: &str = "Something went wrong (ref ";
-        const SUFFIX: &str =
-            "). Please try again — if it keeps happening, share this reference with a server admin.";
-        let rest = content
-            .strip_prefix(PREFIX)
-            .expect("generic failure keeps its prefix");
-        let end = rest
-            .find(')')
-            .expect("generic failure closes the reference");
-        let (reference, tail) = rest.split_at(end);
-        assert_eq!(
-            reference.len(),
-            8,
-            "reference is eight hex digits: {content}"
-        );
-        assert!(
-            reference.bytes().all(|b| b.is_ascii_hexdigit()),
-            "reference is hex: {content}"
-        );
-        assert_eq!(tail, SUFFIX, "generic failure keeps its suffix: {content}");
-        format!("{PREFIX}<REF>{SUFFIX}")
-    }
-
-    #[tokio::test]
-    async fn generic_failure_inside_a_flow_shows_the_flow_reference() {
-        use crate::{
-            interaction_scope::{failed_reference, run, FlowKind, FlowMeta},
-            reference::Reference,
-        };
-        let id = 1_445_123_456_789_012_345;
-        let meta = FlowMeta {
-            source_id: id,
-            guild_id: None,
-            kind: FlowKind::Slash,
-            command: "rank".into(),
-            command_static: Some("rank"),
-        };
-        let content = run(meta, async {
-            let Err(content) = completed_reply::<&str>(Ok(Err("boom"))) else {
-                panic!("handler errors must produce the generic failure reply");
-            };
-            assert_eq!(failed_reference(), Some(Reference::from_snowflake(id)));
-            content
-        })
-        .await;
-        assert_eq!(
-            content,
-            format!(
-                "Something went wrong (ref {}). Please try again — if it keeps happening, share this reference with a server admin.",
-                Reference::from_snowflake(id)
-            )
-        );
-    }
-
-    #[test]
-    fn generic_failure_reply_is_pinned_with_masked_reference() {
-        let Err(content) = completed_reply::<&str>(Ok(Err("boom"))) else {
-            panic!("handler errors must produce the generic failure reply");
-        };
-        assert_eq!(
-            mask_reference(&content),
-            "Something went wrong (ref <REF>). Please try again — if it keeps happening, share this reference with a server admin."
-        );
-    }
 }

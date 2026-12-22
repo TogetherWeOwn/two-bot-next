@@ -67,7 +67,6 @@ test("either stalled approval expires independently and a late record stays unav
     });
     const stalledRead = authority.readApproval(stalled, issuedLease);
     const availableRead = authority.readApproval(available, issuedLease);
-    // The issuer also waits for both reads, catching each refusal separately.
     const result = Promise.all([stalledRead.catch(() => undefined), availableRead]);
     assert.notEqual(signals.get(stalled), signals.get(available));
     assert.equal(await availableRead, approvals[available]);

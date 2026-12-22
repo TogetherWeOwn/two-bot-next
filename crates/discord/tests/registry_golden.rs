@@ -1,4 +1,3 @@
-// Same golden comparator as core, at the real guild bulk-set wire boundary.
 #[allow(dead_code)]
 mod common;
 #[path = "../../core/tests/support/registry_parity.rs"]

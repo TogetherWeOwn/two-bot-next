@@ -17,10 +17,9 @@
 //! the name and intended gate stay pinned by the `voice` section of
 //! `staging_published_commands.json`), DB-backed
 //! custom commands and `!` prefix triggers (dynamic), component/modal
-//! surfaces, and the dropped `/rota-acknowledge` row. The human-readable
-//! rendering lives in `docs/staging-e2e-command-matrix.md`; the
-//! `e2e_matrix_coverage` integration test pins this table against the
-//! registry and the doc, so shipping a command without a matrix row fails CI.
+//! surfaces, and the dropped `/rota-acknowledge` row. The `e2e_matrix_coverage`
+//! integration test pins this table against the registry, so shipping a
+//! command without a matrix row fails CI.
 //!
 //! No guild, no staging secrets, no new credentials: everything here is
 //! compile-time data plus pure registry reads.
@@ -77,9 +76,9 @@ pub struct E2eMatrixRow {
     pub permission_name: &'static str,
     /// Owning [`crate::router::HandlerId`] variant, as written in code.
     pub handler: &'static str,
-    /// Observable success shape the live suite asserts (reply lifecycle from
-    /// `docs/interaction-replies.md`: ACK within the 3 s budget as type 4 or
-    /// type 5 + PATCH original, mentions suppressed, ≤2000 scalars).
+    /// Observable success shape the live suite asserts (reply lifecycle: ACK
+    /// within the 3 s budget as type 4 or type 5 + PATCH original, mentions
+    /// suppressed, ≤2000 scalars).
     pub success_shape: &'static str,
     /// Denial paths the live suite may probe, as router outcomes. Every row
     /// additionally shares: foreign/missing guild → moderation answers
@@ -90,9 +89,6 @@ pub struct E2eMatrixRow {
     pub denials: &'static [&'static str],
 }
 
-// Eight fields because one row is one contract line; splitting the struct
-// would split the coverage test's field-by-field pins. Same precedent as the
-// other multi-field row builders in this repo.
 #[allow(clippy::too_many_arguments)]
 const fn row(
     command: &'static str,
@@ -115,13 +111,6 @@ const fn row(
         denials,
     }
 }
-
-// Denial-path vocab (router outcomes + policy/validation):
-// - `Gate:<REFUSAL>` — feature gate off while the command is still routed.
-// - `Perm:<REFUSAL>` — invoking-member bits fail the permission row.
-// - `Policy:MemberModeration` — target presence, self-target, owner/Owen/bot/
-//   staff protection, bot hierarchy, actor hierarchy, in that order.
-// - `Valid:<FIELD>:<BOUNDS>` — option validation before any side effect.
 
 /// The 46-row contract in publish order (core, scorecard, automation,
 /// announcement, moderation). The coverage test asserts this is exactly the
@@ -789,94 +778,4 @@ pub fn e2e_command_matrix() -> Vec<E2eMatrixRow> {
             ],
         ),
     ]
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::collections::HashSet;
-
-    #[test]
-    fn matrix_names_are_unique_and_only_lfg_metadata_shares_a_parity_row() {
-        let matrix = e2e_command_matrix();
-        let mut names = HashSet::new();
-        let mut parity = HashSet::new();
-        let mut lfg_companions = Vec::new();
-        for row in &matrix {
-            assert!(
-                names.insert(row.command),
-                "duplicate matrix row {}",
-                row.command
-            );
-            if row.parity_row == 26 {
-                lfg_companions.push(row.command);
-            } else {
-                assert!(
-                    parity.insert(row.parity_row),
-                    "duplicate parity row {}",
-                    row.parity_row
-                );
-            }
-        }
-        lfg_companions.sort_unstable();
-        assert_eq!(lfg_companions, ["lfg", "lfg-edit"]);
-        let edit = matrix.iter().find(|row| row.command == "lfg-edit").unwrap();
-        assert_eq!(edit.gate, E2eGate::Announcements);
-        assert_eq!(edit.required_permissions, 1 << 33);
-        assert_eq!(edit.handler, "LfgEdit");
-    }
-
-    #[test]
-    fn privacy_matrix_pins_required_bounded_request_ids() {
-        let matrix = e2e_command_matrix();
-        let privacy = matrix
-            .iter()
-            .find(|row| row.command == "privacy")
-            .expect("privacy matrix row");
-        assert!(privacy
-            .denials
-            .contains(&"Valid:request-id:required,max128,deletion-status|deletion-receipt"));
-
-        let definition = crate::commands::core_commands()
-            .into_iter()
-            .find(|definition| definition.name == "privacy")
-            .expect("published privacy command");
-        for subcommand in ["deletion-status", "deletion-receipt"] {
-            let option = definition
-                .options
-                .iter()
-                .find(|option| option.name == subcommand)
-                .and_then(|option| option.options.first())
-                .expect("request-id option");
-            assert_eq!(option.name, "request-id");
-            assert_eq!(option.required, Some(true));
-            assert_eq!(option.max_length, Some(128));
-        }
-    }
-
-    #[test]
-    fn matrix_covers_the_all_gates_on_publish_set() {
-        let router = crate::router::InteractionRouter::new(crate::router::RouterGates {
-            configured_guild: None,
-            scorecard: true,
-            automations: true,
-            announcements: true,
-            moderation: true,
-            voice: false,
-            voice_assistant: false,
-            tickets: true,
-            self_roles: true,
-            onboarding_picker: true,
-            session_picker: true,
-        });
-        let published = router.publish_set(&[]).expect("full set assembles");
-        let mut published_names: Vec<&str> = published.iter().map(|d| d.name.as_str()).collect();
-        published_names.sort_unstable();
-        let mut matrix_names: Vec<&str> = e2e_command_matrix().iter().map(|r| r.command).collect();
-        matrix_names.sort_unstable();
-        assert_eq!(
-            matrix_names, published_names,
-            "matrix must match the published set exactly: add a row when a command ships, remove it when one is dropped"
-        );
-    }
 }

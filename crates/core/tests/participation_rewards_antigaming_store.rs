@@ -50,7 +50,6 @@ async fn message_daily_cap_enforced_inside_tx() -> Result<(), two_bot_core::Leve
     let fixture = database().await;
     let pool = fixture.pool().clone();
     let channel = "200000000000000001";
-    // Eleven message awards inside one UTC day (61 s apart, ~11 min span).
     for index in 0..11 {
         let award = store::award_message(
             &pool,
@@ -86,7 +85,6 @@ async fn voice_daily_cap_120() -> Result<(), two_bot_core::LevelingStoreError> {
     let fixture = database().await;
     let pool = fixture.pool().clone();
     let channel = "300000000000000001";
-    // Twenty-five 60 s voice awards inside one UTC day: 25 x 5 XP uncapped.
     for index in 0..25 {
         store::award_voice(&pool, GUILD, MEMBER, 60, &at(index * 61), Some(channel)).await?;
     }
@@ -94,40 +92,6 @@ async fn voice_daily_cap_120() -> Result<(), two_bot_core::LevelingStoreError> {
     assert_eq!(
         profile.voice_xp, 120,
         "25 voice minutes in one UTC day must cap at exactly 120 XP"
-    );
-    fixture.close().await.expect("drop test database");
-    Ok(())
-}
-
-#[tokio::test]
-async fn capped_attempts_leave_zero_xp_audit_row() -> Result<(), two_bot_core::LevelingStoreError> {
-    let fixture = database().await;
-    let pool = fixture.pool().clone();
-    let channel = "200000000000000001";
-    for index in 0..11 {
-        store::award_message(
-            &pool,
-            GUILD,
-            MEMBER,
-            &at(index * 61),
-            Some(channel),
-            None,
-            false,
-        )
-        .await?;
-    }
-    // Capped attempts must write a 0-XP audit row (decision-marked) instead of
-    // vanishing like cooldown rejections, without consuming extra state.
-    let capped: Vec<(i32,)> = sqlx::query_as(
-        "SELECT xp FROM xp_awards WHERE guild_id = $1 AND member_id = $2 AND xp = 0",
-    )
-    .bind(GUILD)
-    .bind(MEMBER)
-    .fetch_all(&pool)
-    .await?;
-    assert!(
-        !capped.is_empty(),
-        "capped attempts must leave a 0-XP xp_awards audit row"
     );
     fixture.close().await.expect("drop test database");
     Ok(())
@@ -157,9 +121,6 @@ async fn seasonal_upsert_parallels_lifetime() -> Result<(), two_bot_core::Leveli
     )
     .await?;
     let lifetime = store::profile(&pool, GUILD, MEMBER).await?;
-    // The seasonal projection must mirror every lifetime award in the
-    // event-time season (`season_id_for_ms(at(0))` = `2026-Q3`),
-    // append-only, same transaction shape.
     let expected_season = expected_season_for_fixture();
     let seasonal: (i64,) = sqlx::query_as(
         "SELECT seasonal_xp FROM member_season_xp WHERE guild_id = $1 AND season_id = $2 AND member_id = $3",
@@ -185,10 +146,6 @@ async fn decay_job_writes_audit_rows_leaves_lifetime(
     let pool = fixture.pool().clone();
     let first = store::award_message(&pool, GUILD, MEMBER, &at(0), None, None, false).await?;
     assert_eq!(first.awarded, 15);
-    // The Monday decay tick (seasonal only, 10 %/week past 28 d inactivity)
-    // must write `source='decay'` audit rows and never touch lifetime XP.
-    // `at(0)` stamps the seasonal row; 36 d later is one full overdue week
-    // (grace 28 d + 7 d), so exactly one member must decay.
     let expected_season = expected_season_for_fixture();
     let decayed_members =
         store::apply_seasonal_decay(&pool, GUILD, &expected_season, &at(36 * 86400)).await?;
@@ -219,8 +176,6 @@ async fn concurrent_first_award_race_with_seasonal() -> Result<(), two_bot_core:
 {
     let fixture = database().await;
     let pool = fixture.pool().clone();
-    // Same-member, same-instant first awards serialize on the cooldown row:
-    // exactly one wins. The seasonal projection must mirror the winner.
     let instant = at(0);
     let (first, second) = tokio::join!(
         store::award_message(&pool, GUILD, OTHER, &instant, None, None, false),

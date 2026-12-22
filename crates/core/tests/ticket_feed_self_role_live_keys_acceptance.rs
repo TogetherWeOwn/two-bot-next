@@ -122,10 +122,6 @@ fn boot_vars() -> HashMap<String, String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// (1) classification: the trio is Hot and hot-wired.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn trio_keys_are_classified_hot_and_hot_wired() {
     for key in TRIO {
@@ -134,10 +130,6 @@ fn trio_keys_are_classified_hot_and_hot_wired() {
         assert!(is_storable_key(key), "{key}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// (2) live poll: trio rows report hot with env renderings and serve live.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn trio_rows_report_hot_with_env_renderings_on_live_poll() {
@@ -164,7 +156,6 @@ fn trio_rows_report_hot_with_env_renderings_on_live_poll() {
             "{key} must not report cold: {report:?}"
         );
     }
-    // The setting_changed payload per key: from unset, to env rendering.
     let change = hot_change(&report, COOLDOWN);
     assert_eq!(change.guild_id, GUILD);
     assert_eq!(change.old, None);
@@ -175,12 +166,10 @@ fn trio_rows_report_hot_with_env_renderings_on_live_poll() {
     let change = hot_change(&report, PANELS);
     assert_eq!(change.old, None);
     assert_eq!(change.new.as_deref(), Some(panels_rendered.as_str()));
-    // The panels rendering round-trips through the catalogue loader.
     assert_eq!(
         parse_self_role_panels(&panels_rendered).expect("rendering parses"),
         parse_self_role_panels(&panels.to_string()).expect("fixture parses")
     );
-    // Live serve per guild, with no cross-guild leak.
     assert_eq!(live.get(GUILD, COOLDOWN), Some(json!(600)));
     assert_eq!(live.get(GUILD, ANNOUNCEMENTS), Some(json!(true)));
     assert_eq!(live.get(GUILD, PANELS), Some(panels));
@@ -200,10 +189,6 @@ fn trio_rows_report_hot_with_env_renderings_on_live_poll() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (3) store-first: stored rows override boot env through the real loaders.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn trio_stored_rows_override_boot_env_store_first() {
     let panels = panels_value();
@@ -219,7 +204,6 @@ fn trio_stored_rows_override_boot_env_store_first() {
     let snap = live.env_snapshot(Some(GUILD));
     let boot = boot_vars();
 
-    // Boot says 300/off/empty; the stored rows win per key.
     let vars = layer_key(&boot, &snap, COOLDOWN);
     assert_eq!(vars.get(COOLDOWN).map(String::as_str), Some("600"));
     let vars = layer_key(&boot, &snap, ANNOUNCEMENTS);
@@ -233,7 +217,6 @@ fn trio_stored_rows_override_boot_env_store_first() {
         SelfRoleGates::from_map(&vars).expect("panels parse").panels,
         parse_self_role_panels(&panels.to_string()).expect("fixture parses")
     );
-    // Boot alone carries the old behavior, proving the override direction.
     assert!(SelfRoleGates::from_map(&boot)
         .expect("boot parses")
         .panels
@@ -244,7 +227,6 @@ fn trio_stored_rows_override_boot_env_store_first() {
             .announcements
     );
 
-    // The reverse direction: a stored "0" disables over a boot "1".
     let (mut writer, live) = live_channel();
     writer.publish(&snapshot(
         1,
@@ -261,10 +243,6 @@ fn trio_stored_rows_override_boot_env_store_first() {
             .announcements
     );
 }
-
-// ---------------------------------------------------------------------------
-// (4) delete: rows report hot changes back to boot and fall back.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn trio_deletes_report_hot_changes_back_to_boot() {
@@ -292,7 +270,6 @@ fn trio_deletes_report_hot_changes_back_to_boot() {
         assert_eq!(change.new, None, "{key}");
         assert_eq!(live.get(GUILD, key), None, "{key}");
     }
-    // Absent rows fall back: the layered map carries boot again.
     let snap = live.env_snapshot(Some(GUILD));
     assert!(snap.keys().all(|key| !TRIO.contains(&key.as_str())));
     let boot = boot_vars();
@@ -305,10 +282,6 @@ fn trio_deletes_report_hot_changes_back_to_boot() {
             .announcements
     );
 }
-
-// ---------------------------------------------------------------------------
-// (5) writes: invalid values refused with a typed code before any SQL.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn announcements_invalid_writes_refused_with_typed_gate_code() {
@@ -407,10 +380,6 @@ fn panels_invalid_writes_refused_naming_key() {
     );
 }
 
-// ---------------------------------------------------------------------------
-// (6) B5/B7 guards: exclusion keys untouched, gaps uninvented.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
     for key in B5_EXCLUSIONS {
@@ -423,7 +392,6 @@ fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
             "{key}"
         );
     }
-    // A gate added under the prefix tomorrow refuses the same way.
     let probe = format!("{}FUTURE_ACCEPTANCE_PROBE", ENV_ONLY_KEY_PREFIXES[0]);
     assert!(
         matches!(
@@ -432,7 +400,6 @@ fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
         ),
         "{probe}"
     );
-    // Refresh ignores them; live never serves them.
     let (mut writer, live) = live_channel();
     let report = writer.publish(&snapshot(
         1,
@@ -453,8 +420,6 @@ fn b5_exclusion_keys_stay_env_only_and_refuse_writes() {
 
 #[test]
 fn b7_escalation_and_mute_role_gaps_stay_uninvented() {
-    // B7 honest gaps: no catalogue key claims warn/strike escalation or
-    // mute-role semantics — never invented as unenforced toggles.
     for (key, _) in SETTING_CLASSES {
         assert!(!key.contains("STRIKE"), "{key}");
         assert!(!key.contains("ESCALAT"), "{key}");
@@ -472,20 +437,13 @@ fn b7_escalation_and_mute_role_gaps_stay_uninvented() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (7) fallback premises: absent rows and loader refusals stay safe.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
-    // Absent rows read back as unset through every live API.
     let (_writer, live) = live_channel();
     for key in TRIO {
         assert_eq!(live.get(GUILD, key), None, "{key}");
     }
     assert!(live.env_snapshot(Some(GUILD)).is_empty());
-    // Unparsable catalogue input is refused by the loader (no panic, no
-    // partial panels): the live reader's fallback trigger.
     for raw in ["not-json", "{bad", "{}"] {
         assert!(parse_self_role_panels(raw).is_err(), "{raw}");
     }
@@ -493,8 +451,6 @@ fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
         parse_self_role_panels("").expect("empty disables"),
         Vec::new()
     );
-    // Announcements premise: only exactly "1" enables; anything else is
-    // safely off (fail-closed) without panicking.
     for (raw, expected) in [
         ("1", true),
         ("0", false),
@@ -514,16 +470,10 @@ fn fallback_premises_absent_rows_and_loader_refusals_stay_safe() {
             "{raw:?}"
         );
     }
-    // Cooldown premise: stored numerics render as plain integer text, the
-    // shape the live reader parses with boot fallback.
     assert_eq!(to_env_string(&json!(600)).as_deref(), Some("600"));
     assert_eq!(to_env_string(&json!("600")).as_deref(), Some("600"));
     assert_eq!(to_env_string(&json!("never")).as_deref(), Some("never"));
 }
-
-// ---------------------------------------------------------------------------
-// (8) control: already-wired keys stay hot-wired.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn control_feed_interval_and_raid_threshold_stay_hot_wired() {

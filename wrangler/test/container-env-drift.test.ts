@@ -1,4 +1,3 @@
-/** Run directly with Node, or as part of the full Worker test suite. */
 import assert from "node:assert/strict";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -8,7 +7,6 @@ import { FORWARDED_FLAGS, NOT_FORWARDED } from "../src/container-env.ts";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const RUST_ROOTS = ["crates", "src"];
-// A `TWO_*` string literal; a trailing `_` is a prefix (`"TWO_INTERNAL_"`), not a name.
 const TWO_LITERAL = /"(TWO_[A-Z0-9_]*[A-Z0-9])"/g;
 
 function rustSources(): string[] {
@@ -37,7 +35,6 @@ function unclassified(names: Iterable<string>): string[] {
 
 test("drift: every TWO_* name in the Rust sources is forwarded or NOT_FORWARDED", () => {
   const names = twoNames(rustSources());
-  // Guard the scanner itself so an empty or broken walk cannot pass silently.
   for (const known of ["TWO_MODERATION", "TWO_AUTOMOD_REPEAT_COUNT", "TWO_DATABASE_URL"]) {
     assert.ok(names.has(known), `scanner missed ${known}`);
   }

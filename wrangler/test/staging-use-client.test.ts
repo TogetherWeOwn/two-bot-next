@@ -116,7 +116,6 @@ test("staging client CLI: stop defaults its timeout when the override is unset",
     const receipt = join(dir, "receipt.ndjson");
     const requests = join(dir, "requests.json");
     const cli = fileURLToPath(new URL("../scripts/staging-use.mjs", import.meta.url));
-    // Install the stub before the actual CLI entry point, so no request can reach staging.
     const preload = `
       import { writeFileSync } from "node:fs";
       const calls = [];

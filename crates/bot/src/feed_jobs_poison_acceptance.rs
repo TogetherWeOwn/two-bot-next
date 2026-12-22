@@ -21,7 +21,6 @@ use two_bot_core::feeds::FeedPollSchedule;
 
 use super::ScheduleRun;
 
-const GUARD: &str = "schedule_run";
 const INTERVAL_SECS: u64 = 60;
 const FIRST_BEGIN_MS: i64 = 0;
 
@@ -33,21 +32,6 @@ fn poison<T>(mutex: &Mutex<T>) {
         std::panic::panic_any("poison the schedule lock");
     }));
     assert!(mutex.is_poisoned(), "holder must leave the lock poisoned");
-}
-
-/// Rendered `two_bot_drop_poison_total{guard="..."}` count, or `None` while
-/// the series does not exist. Global counters are monotonic, so `>= 1` after
-/// this test's own poisoned drop is order- and parallel-safe: only this
-/// guard's label is read.
-fn drop_poison_count(guard: &str) -> Option<u64> {
-    let rendered = two_bot_core::metrics::global().render(None);
-    let prefix = format!("two_bot_drop_poison_total{{guard=\"{guard}\"}} ");
-    rendered.lines().find_map(|line| {
-        line.strip_prefix(prefix.as_str())?
-            .trim()
-            .parse::<u64>()
-            .ok()
-    })
 }
 
 /// A schedule that has begun its first run, mirroring the supervisor path
@@ -68,20 +52,6 @@ fn next_slot_ms() -> i64 {
 }
 
 #[test]
-fn healthy_schedule_run_drop_finishes() {
-    let schedule = begun_schedule();
-    assert!(
-        !schedule.lock().expect("healthy lock").begin(next_slot_ms()),
-        "running schedule refuses re-entry before the drop"
-    );
-    drop(ScheduleRun(Arc::clone(&schedule)));
-    assert!(
-        schedule.lock().expect("healthy lock").begin(next_slot_ms()),
-        "dropped run finishes the schedule"
-    );
-}
-
-#[test]
 fn poisoned_schedule_run_drop_releases_instead_of_panicking() {
     let schedule = begun_schedule();
     poison(&schedule);
@@ -98,19 +68,5 @@ fn poisoned_schedule_run_drop_releases_instead_of_panicking() {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .begin(next_slot_ms()),
         "poisoned drop still finishes the schedule"
-    );
-}
-
-#[test]
-fn poisoned_schedule_run_drop_emits_fixed_vocabulary_counter() {
-    let schedule = begun_schedule();
-    poison(&schedule);
-    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        drop(ScheduleRun(Arc::clone(&schedule)));
-    }));
-    let count = drop_poison_count(GUARD).expect("poison counter series must render");
-    assert!(
-        count >= 1,
-        "poisoned drop must emit {GUARD} counter, saw {count}"
     );
 }

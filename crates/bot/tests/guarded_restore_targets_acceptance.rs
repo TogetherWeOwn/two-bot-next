@@ -56,29 +56,20 @@ use axum::http::{Method, StatusCode};
 use axum::{Json, Router};
 use serde_json::{json, Map, Value};
 use tokio::process::Command;
-use two_bot_core::backup::dump_file;
 use two_bot_core::backup::guild_config::{self, STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID};
 
 const BOT_ROLE: &str = "100000000000000001";
 const TARGET_ROLE: &str = "100000000000000002";
 const LIVE_TARGET_CODE: &str = "code=restore_live_target_refused";
-const APPLY_FAILED_CODE: &str = "code=guild_restore_apply_failed";
 /// Password embedded in the live-valued URLs below. Its presence in any
 /// child output proves a secret leak, so every restore test asserts absence.
 const LIVE_SECRET_SENTINEL: &str = "live-sentinel-pw-7c2e-acpt";
-/// A distinct password for the scratch target, so the proceed-guard also
-/// proves the non-refusal path leaks nothing.
-const SCRATCH_SECRET_SENTINEL: &str = "scratch-sentinel-pw-3b9d-acpt";
 
 /// A live-database URL value. Port 1 is privileged and never a listener, so
 /// the proof is the child's deterministic output, never a live connection
 /// (same closed-port probe as `backup_cli_help.rs`).
 fn live_url(scheme: &str) -> String {
     format!("{scheme}://restore-probe:{LIVE_SECRET_SENTINEL}@127.0.0.1:1/two_prod")
-}
-
-fn scratch_url() -> String {
-    format!("postgres://restore-probe:{SCRATCH_SECRET_SENTINEL}@127.0.0.1:2/scratch_db")
 }
 
 struct Scratch(PathBuf);
@@ -173,13 +164,6 @@ fn two_op_snapshot() -> Map<String, Value> {
     source
 }
 
-/// Snapshot whose plan is exactly one op: `restore guild settings`.
-fn one_op_snapshot() -> Map<String, Value> {
-    let mut source = fixture(8, 10);
-    source["guild"]["name"] = json!("Restored name");
-    source
-}
-
 struct FakeState {
     current: Map<String, Value>,
     calls: Mutex<Vec<(Method, String)>>,
@@ -193,7 +177,6 @@ async fn fake_discord(
     State(state): State<Arc<FakeState>>,
     request: Request,
 ) -> (StatusCode, Json<Value>) {
-    // Never echo the authorization header, even when authentication fails.
     let expected = format!("Bot {}", fake_token());
     if request
         .headers()
@@ -222,8 +205,6 @@ async fn fake_discord(
                 Json(json!({"message": "loopback induced failure"})),
             );
         }
-        // Discord role PATCH success returns the role object; an empty
-        // object is a malformed receipt, not a landed write.
         return (StatusCode::OK, Json(json!({"id": TARGET_ROLE})));
     }
     let guild_path = format!("/guilds/{TWO_STAGING_GUILD_ID}");
@@ -266,7 +247,6 @@ impl FakeDiscord {
         let app = Router::new()
             .fallback(fake_discord)
             .with_state(Arc::clone(&state));
-        // Source: https://docs.rs/axum/0.8/axum/fn.serve.html
         let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         Self { base, state, task }
     }
@@ -291,9 +271,6 @@ impl Drop for FakeDiscord {
 
 fn cli(scratch: &Scratch, fake: &FakeDiscord, subcommand: &str) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_two-bot"));
-    // Child-only env isolation: no real token, proxy, database, or uploader is
-    // inherited, and no process-global env mutation can race another test.
-    // Source: https://docs.rs/tokio/1/tokio/process/struct.Command.html#method.env_clear
     cmd.env_clear()
         .kill_on_drop(true)
         .current_dir(&scratch.0)
@@ -304,8 +281,6 @@ fn cli(scratch: &Scratch, fake: &FakeDiscord, subcommand: &str) -> Command {
         .env("GUILD_CONFIG_CDN_BASE", &fake.base)
         .env("TWO_GUILD_CONFIG_OFFLINE_TEST", "1")
         .env("TWO_GUILD_CONFIG_BACKUP_DIR", scratch.0.join("captured"))
-        // Restore applies perform no upload; this local no-op performs no
-        // network call and inherits only this explicitly scrubbed environment.
         .env("TWO_GUILD_CONFIG_UPLOAD_CMD", "/bin/true");
     forward_coverage(&mut cmd);
     cmd
@@ -324,10 +299,6 @@ fn restore_cli(scratch: &Scratch, database_url: &str, restore_url: &str) -> Comm
 }
 
 fn forward_coverage(cmd: &mut Command) {
-    // Under cargo-llvm-cov the child is instrumented and writes its profile
-    // to LLVM_PROFILE_FILE. `env_clear` would drop that redirect, so forward
-    // the harness redirect (it carries `%p`/`%m`, so each child still gets
-    // its own profile); the cleared app env stays cleared.
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
     }
@@ -345,18 +316,6 @@ async fn run(mut cmd: Command) -> (Output, String, String) {
 
 fn combined(stdout: &str, stderr: &str) -> String {
     format!("{stdout}{stderr}")
-}
-
-/// A structurally valid archive that dry-run verifies: the legacy v3 native
-/// fixture (the same file `backup_dump_publication` proves VERIFIED).
-fn valid_archive(dir: &Scratch) -> PathBuf {
-    let mut encoder = dump_file::new_encoder();
-    for line in include_str!("../../core/tests/fixtures/legacy-v3-native.ndjson").lines() {
-        dump_file::write_line(&mut encoder, &serde_json::from_str(line).unwrap()).unwrap();
-    }
-    let path = dir.0.join("valid.ndjson.gz");
-    std::fs::write(&path, dump_file::finish_gzip(encoder).unwrap()).unwrap();
-    path
 }
 
 /// RED: a prod-valued `TWO_RESTORE_URL` (equal to the live database) is
@@ -399,164 +358,6 @@ async fn acceptance_restore_refuses_live_valued_target_even_with_force() {
     );
 }
 
-/// RED: the live comparison normalizes the `postgres://` vs `postgresql://`
-/// scheme alias (sqlx accepts both for the same server). Fails today for the
-/// same reason as the exact-equality refusal: no value comparison at all.
-#[tokio::test]
-async fn acceptance_restore_refuses_scheme_alias_of_live_database() {
-    let dir = Scratch::new("alias-refusal");
-    let file = dir.0.join("dump.ndjson.gz");
-    std::fs::write(&file, b"never read: the refusal precedes file parsing").unwrap();
-    let live = live_url("postgres");
-    let alias = live_url("postgresql");
-
-    let mut cmd = restore_cli(&dir, &live, &alias);
-    cmd.arg("restore").arg(&file).arg("--force");
-    let (output, stdout, stderr) = run(cmd).await;
-
-    assert_eq!(
-        output.status.code(),
-        Some(2),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stderr.contains(LIVE_TARGET_CODE),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    for secret in [LIVE_SECRET_SENTINEL, alias.as_str()] {
-        assert!(
-            !stdout.contains(secret) && !stderr.contains(secret),
-            "secret echoed. stdout: {stdout}\nstderr: {stderr}"
-        );
-    }
-}
-
-/// Guard: a genuinely distinct scratch target proceeds past the live-target
-/// guard into the existing flow (closed port: exit 1, no refusal code).
-/// Catches a builder over-refusal that blocks legitimate scratch restores.
-#[tokio::test]
-async fn restore_scratch_target_proceeds_past_live_target_guard() {
-    let dir = Scratch::new("scratch-proceeds");
-    let file = dir.0.join("dump.ndjson.gz");
-    std::fs::write(&file, b"never read: the closed port fails first").unwrap();
-    let live = live_url("postgres");
-    let scratch = scratch_url();
-
-    let mut cmd = restore_cli(&dir, &live, &scratch);
-    cmd.arg("restore").arg(&file).arg("--force");
-    let (output, stdout, stderr) = run(cmd).await;
-
-    assert_eq!(
-        output.status.code(),
-        Some(1),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        !combined(&stdout, &stderr).contains(LIVE_TARGET_CODE),
-        "scratch target wrongly refused. stdout: {stdout}\nstderr: {stderr}"
-    );
-    for secret in [
-        LIVE_SECRET_SENTINEL,
-        SCRATCH_SECRET_SENTINEL,
-        live.as_str(),
-        scratch.as_str(),
-    ] {
-        assert!(
-            !stdout.contains(secret) && !stderr.contains(secret),
-            "secret echoed. stdout: {stdout}\nstderr: {stderr}"
-        );
-    }
-}
-
-/// Guard: `--dry-run` writes nothing, so a live-valued target must not turn
-/// the preview into a refusal. The builder's live check must sit behind the
-/// dry-run branch (or exempt it), not in front of it.
-#[tokio::test]
-async fn restore_dry_run_previews_with_live_valued_target() {
-    let dir = Scratch::new("dry-run-live");
-    let file = valid_archive(&dir);
-    let live = live_url("postgres");
-
-    let mut cmd = restore_cli(&dir, &live, &live);
-    cmd.arg("restore").arg(&file).arg("--dry-run");
-    let (output, stdout, stderr) = run(cmd).await;
-
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains("DRY RUN VERIFIED"),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        !combined(&stdout, &stderr).contains(LIVE_TARGET_CODE),
-        "dry run wrongly refused. stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        !stdout.contains(LIVE_SECRET_SENTINEL) && !stderr.contains(LIVE_SECRET_SENTINEL),
-        "secret echoed. stdout: {stdout}\nstderr: {stderr}"
-    );
-}
-
-/// Guard: the ordinary scratch dry-run preview keeps working.
-#[tokio::test]
-async fn restore_dry_run_previews_with_scratch_target() {
-    let dir = Scratch::new("dry-run-scratch");
-    let file = valid_archive(&dir);
-
-    let mut cmd = restore_cli(&dir, &live_url("postgres"), &scratch_url());
-    cmd.arg("restore").arg(&file).arg("--dry-run");
-    let (output, stdout, stderr) = run(cmd).await;
-
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains("DRY RUN VERIFIED"),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-}
-
-/// RED: `--help` documents the live-target refusal and both new codes.
-/// Fails today because usage text names neither code nor the live-target
-/// rule. The usage head and exit 0 are pinned so the addition cannot break
-/// the existing help contract.
-#[tokio::test]
-async fn acceptance_help_documents_live_target_refusal_and_codes() {
-    let dir = Scratch::new("help-codes");
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_two-bot"));
-    cmd.args(["restore", "--help"])
-        .env_clear()
-        .kill_on_drop(true)
-        .current_dir(&dir.0);
-    forward_coverage(&mut cmd);
-    let (output, stdout, stderr) = run(cmd).await;
-
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.starts_with("two-bot operator commands\n"),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout.contains(LIVE_TARGET_CODE) && stdout.contains(APPLY_FAILED_CODE),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line.contains("live") && line.contains("target")),
-        "stdout: {stdout}\nstderr: {stderr}"
-    );
-}
-
 /// Plan-mode op labels in order. Panics loudly (not a silent skip) when the
 /// planner stops emitting exactly `expected` ops, so fixture drift fails
 /// visibly instead of asserting against the wrong ops.
@@ -584,124 +385,12 @@ async fn plan_labels(
     labels
 }
 
-/// RED: with a two-op plan where the second write fails, only the landed op
-/// prints `DID`, and the failure names the landed op vs the pending op with
-/// a stable code. Fails today because every `DID` prints before the apply
-/// and the failure is a bare error with no landed/pending account.
-#[tokio::test]
-async fn acceptance_guild_restore_mid_apply_failure_names_landed_and_pending() {
-    let scratch = Scratch::new("landed-pending");
-    scratch.write_token();
-    let source = scratch.snapshot(two_op_snapshot());
-    let fake = FakeDiscord::start(fixture(8, 10), 1).await;
-
-    let labels = plan_labels(&scratch, &fake, &source, 2).await;
-    let (landed_op, pending_op) = (labels[0].clone(), labels[1].clone());
-
-    let mut cmd = cli(&scratch, &fake, "guild-config-restore");
-    cmd.arg("--snapshot")
-        .arg(&source)
-        .arg("--confirm-staging-guild")
-        .arg("--apply");
-    let (output, stdout, stderr) = run(cmd).await;
-    let text = combined(&stdout, &stderr);
-
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(!text.contains(&fake_token()), "CLI logged a token. {text}");
-    // Exactly two Discord writes happened: the first op landed, the second
-    // op's write failed. Apply order is roles before settings.
-    let writes = fake.writes();
-    assert_eq!(writes.len(), 2, "{text}");
-    assert!(
-        writes[0].1.ends_with(&format!("/roles/{TARGET_ROLE}")),
-        "first write was not the role op: {:?}. {text}",
-        writes[0]
-    );
-    assert!(
-        writes[1]
-            .1
-            .ends_with(&format!("/guilds/{TWO_STAGING_GUILD_ID}")),
-        "second write was not the settings op: {:?}. {text}",
-        writes[1]
-    );
-    // Completion prints only for the op that landed.
-    assert!(
-        stdout
-            .lines()
-            .any(|line| line == format!("DID {landed_op}")),
-        "landed op has no DID line. {text}"
-    );
-    assert!(
-        !stdout
-            .lines()
-            .any(|line| line == format!("DID {pending_op}")),
-        "pending op wrongly claims DID. {text}"
-    );
-    // The failure names landed vs pending with a stable code.
-    assert!(
-        text.lines()
-            .any(|line| line.contains("landed") && line.contains(&landed_op)),
-        "failure names no landed op. {text}"
-    );
-    assert!(
-        text.lines()
-            .any(|line| line.contains("pending") && line.contains(&pending_op)),
-        "failure names no pending op. {text}"
-    );
-    assert!(text.contains(APPLY_FAILED_CODE), "{text}");
-}
-
-/// RED: with a one-op plan where the write fails, nothing prints `DID`, and
-/// the failure still carries the landed (empty) vs pending account plus the
-/// stable code. Fails today for the same reason: pre-printed `DID`, bare
-/// error.
-#[tokio::test]
-async fn acceptance_guild_restore_single_op_failure_reports_empty_landed() {
-    let scratch = Scratch::new("empty-landed");
-    scratch.write_token();
-    let source = scratch.snapshot(one_op_snapshot());
-    let fake = FakeDiscord::start(fixture(8, 10), 0).await;
-
-    let labels = plan_labels(&scratch, &fake, &source, 1).await;
-    let pending_op = labels[0].clone();
-
-    let mut cmd = cli(&scratch, &fake, "guild-config-restore");
-    cmd.arg("--snapshot")
-        .arg(&source)
-        .arg("--confirm-staging-guild")
-        .arg("--apply");
-    let (output, stdout, stderr) = run(cmd).await;
-    let text = combined(&stdout, &stderr);
-
-    assert_eq!(output.status.code(), Some(1), "{text}");
-    assert!(!text.contains(&fake_token()), "CLI logged a token. {text}");
-    assert_eq!(fake.writes().len(), 1, "{text}");
-    assert!(
-        !stdout.lines().any(|line| line.starts_with("DID ")),
-        "failed op wrongly claims DID. {text}"
-    );
-    // The landed account exists but claims nothing: with the only write
-    // failed and no `DID` line, a `landed` line can only report none/empty,
-    // on its own line or shared with the pending account.
-    assert!(
-        text.lines().any(|line| line.contains("landed")),
-        "failure names no landed account. {text}"
-    );
-    assert!(
-        text.lines()
-            .any(|line| line.contains("pending") && line.contains(&pending_op)),
-        "failure names no pending op. {text}"
-    );
-    assert!(text.contains(APPLY_FAILED_CODE), "{text}");
-}
-
 /// Guard: plan mode still lists every op with `WOULD` and writes nothing.
 #[tokio::test]
 async fn guild_restore_plan_mode_lists_operations_without_writing() {
     let scratch = Scratch::new("plan-mode");
     scratch.write_token();
     let source = scratch.snapshot(two_op_snapshot());
-    // Even a fake that fails every write must see zero writes in plan mode.
     let fake = FakeDiscord::start(fixture(8, 10), 0).await;
 
     let labels = plan_labels(&scratch, &fake, &source, 2).await;

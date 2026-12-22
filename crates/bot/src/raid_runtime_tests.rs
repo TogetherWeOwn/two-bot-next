@@ -171,7 +171,6 @@ fn raid_runtime_settings_defaults_and_bad_values() {
     assert_eq!(set.tuning, RaidTuning::new(30.5, 8.0).unwrap());
     assert_eq!(set.staff_channel.as_deref(), Some("123456789012345678"));
 
-    // Unusable values never disable the watch or guess a channel.
     for bad in ["0", "-3", "abc", "NaN", "inf"] {
         let parsed = RaidSettings::from_vars(&vars(&[
             ("TWO_RAID_JOIN_THRESHOLD", bad),
@@ -188,8 +187,6 @@ fn raid_runtime_settings_defaults_and_bad_values() {
 #[tokio::test]
 async fn raid_runtime_posts_one_alert_with_empty_mentions_then_honors_cooldown() {
     let mock = discord(Fixture::Open).await;
-    // Seven joins, one second apart, threshold 3: the third alerts, the rest
-    // sit inside the 900 s cooldown.
     run(
         Scripted(vec![settings(3.0, Some(CHANNEL))]),
         &mock,
@@ -209,7 +206,6 @@ async fn raid_runtime_posts_one_alert_with_empty_mentions_then_honors_cooldown()
         json!({"parse": [], "roles": [], "users": [], "replied_user": false}),
         "staff alerts never ping anyone"
     );
-    // Only the posting path ran: no member mutation of any kind.
     assert!(mock
         .requests()
         .iter()
@@ -250,8 +246,6 @@ async fn raid_runtime_never_retries_a_rejected_post() {
         burst(8, 1000),
     )
     .await;
-    // One attempt: the cooldown was consumed when the alert was proposed, so
-    // neither a retry nor a later join produces a second post.
     assert_eq!(posts(&mock).len(), 1);
     mock.shutdown().await;
 }
@@ -259,8 +253,6 @@ async fn raid_runtime_never_retries_a_rejected_post() {
 #[tokio::test]
 async fn raid_runtime_applies_updated_tuning_to_the_next_join() {
     let mock = discord(Fixture::Open).await;
-    // Threshold 10 for the first two joins, then 3 live: the third join sees
-    // the new tuning against the two joins already in the window.
     run(
         Scripted(vec![
             settings(10.0, Some(CHANNEL)),
@@ -283,7 +275,6 @@ async fn raid_runtime_ignores_other_guilds_and_rejoining_members() {
         join(23, 2, NOW + 1000),
         join(23, 3, NOW + 2000),
     ];
-    // The same member rejoining never advances the window or the count.
     joins.extend([join(GUILD, 7, NOW), join(GUILD, 7, NOW + 1000)]);
     joins.push(join(GUILD, 8, NOW + 2000));
     run(Scripted(vec![settings(3.0, Some(CHANNEL))]), &mock, joins).await;
@@ -294,8 +285,6 @@ async fn raid_runtime_ignores_other_guilds_and_rejoining_members() {
 #[tokio::test]
 async fn raid_runtime_survives_an_internal_panic() {
     let mock = discord(Fixture::Open).await;
-    // The first observation panics in its settings read and is lost; the
-    // worker keeps serving, so the next three joins still alert.
     run(
         PanicsOnce {
             panicked: false,
@@ -428,7 +417,6 @@ async fn raid_runtime_store_tuning_and_channel_are_live() {
         "the staff channel is hot-wired; a stored row moves it"
     );
 
-    // Deleting the overrides hands the keys back to the deployment values.
     store
         .set(&guild, "TWO_RAID_JOIN_THRESHOLD", None, "raid-test")
         .await
@@ -441,7 +429,6 @@ async fn raid_runtime_store_tuning_and_channel_are_live() {
     assert_eq!(back.tuning, RaidTuning::new(30.0, 7.0).unwrap());
     assert_eq!(back.staff_channel.as_deref(), Some("123456789012345678"));
 
-    // A failed refresh keeps the last good values.
     db.pool.close().await;
     let kept = source.try_current().await.expect("valid tuning");
     assert_eq!(kept, back);

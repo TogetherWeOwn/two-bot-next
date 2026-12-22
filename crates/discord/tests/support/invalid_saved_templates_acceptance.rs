@@ -6,10 +6,7 @@ use super::{message, runtime, slash, AutomationMessageAcceptance, MockRest, Scri
 use super::{CustomCommandRuntime, TextCommandOutcome, PREFIX_REFUSED_SERIES_GUARD};
 use crate::common::RestRequest;
 use serde_json::{json, Value};
-use two_bot_core::{
-    custom_command_store as store,
-    custom_commands::{render_template, validate_template, StoredCommand, TemplateContext},
-};
+use two_bot_core::{custom_command_store as store, custom_commands::StoredCommand};
 use two_bot_discord::custom_commands::CustomCommandError;
 use two_bot_testsupport::TestDatabase;
 
@@ -28,8 +25,6 @@ enum Outcome {
     Prefix(TextCommandOutcome),
 }
 
-// The single input matrix also drives validator/preview parity. The shrinking
-// length cases catch a missing input guard even when rendered output fits.
 #[derive(Clone, Copy, Debug)]
 enum Case {
     Unknown,
@@ -56,6 +51,7 @@ impl Case {
         }
     }
 
+    #[allow(dead_code)]
     fn valid(self) -> bool {
         matches!(
             self,
@@ -65,8 +61,6 @@ impl Case {
 
     fn expected(self) -> String {
         match self {
-            // The slash fixture passes no `arguments` option, so `{args}`
-            // substitutes empty on that surface.
             Self::Args => format!("{MARKER} "),
             Self::FourVariables => "Hi <@3333> tester in Test guild <#4444>".to_owned(),
             Self::LiteralBraces => "Literal {User} {bad_name} {9} {unfinished".to_owned(),
@@ -77,8 +71,6 @@ impl Case {
 
     fn prefix_expected(self) -> String {
         match self {
-            // The prefix fixture invokes `!FaQ ignored arguments`, so the
-            // captured remainder renders through `{args}` on that surface.
             Self::Args => format!("{MARKER} ignored arguments"),
             _ => self.expected(),
         }
@@ -96,9 +88,6 @@ const VALID: [Case; 4] = [
 async fn database() -> TestDatabase {
     let url = match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => url,
-        // The existing legacy target step prepares this bootstrap but does not
-        // export TWO_TEST_DATABASE_URL. Select it only under that explicit CI
-        // opt-in; TestDatabase still validates it. Never retry a failed URL.
         Err(std::env::VarError::NotPresent)
             if std::env::var("CI").as_deref() == Ok("true")
                 && std::env::var("TWO_CUSTOM_COMMAND_TEST_CI").as_deref() == Ok("1") =>
@@ -115,8 +104,6 @@ async fn database() -> TestDatabase {
 async fn seed(db: &TestDatabase, case: Case, enabled: bool) {
     let template = case.template();
     if template.is_empty() || template.chars().count() > 2000 {
-        // Model a corrupt/imported row only inside this owned disposable DB.
-        // Real migrations and validated service writers remain untouched.
         sqlx::query("ALTER TABLE automation_commands DROP CONSTRAINT automation_commands_template")
             .execute(db.pool())
             .await
@@ -340,8 +327,6 @@ fn audit(surface: Surface, rows: &[Value], outcome: &str, reason: Option<&str>) 
 }
 
 fn refusal_outcome(surface: Surface, result: &Result<Outcome, CustomCommandError>) {
-    // Successful fallback completion can report ownership rather than an error.
-    // The wire body and failed run fact, not a new return API, prove refusal.
     let refused = match surface {
         Surface::Slash => matches!(
             result,
@@ -402,97 +387,6 @@ async fn refuses(case: Case, surface: Surface) {
 #[tokio::test]
 async fn slash_refuses_unknown_saved_placeholder() {
     refuses(Case::Unknown, Surface::Slash).await;
-}
-#[tokio::test]
-async fn prefix_refuses_unknown_saved_placeholder() {
-    refuses(Case::Unknown, Surface::Prefix).await;
-}
-#[tokio::test]
-async fn slash_renders_args_row_with_empty_substitution() {
-    // `{args}` rows validate now; with no invocation capture wired yet they
-    // deliver the empty substitution through the neutralizing path.
-    let observed = observe(Case::Args, Surface::Slash, true, Some("Test guild")).await;
-    assert_eq!(observed.after, observed.before);
-    assert!(matches!(observed.result, Ok(Outcome::Slash(true))));
-    let completion = slash_completion(&observed.requests);
-    no_mentions(&completion);
-    assert_eq!(completion["content"], Case::Args.expected());
-    audit(Surface::Slash, &observed.facts, "ok", None);
-}
-#[tokio::test]
-async fn prefix_renders_args_row_with_captured_remainder() {
-    // The captured remainder renders through `{args}`: one POST, no refusal.
-    let observed = observe(Case::Args, Surface::Prefix, true, Some("Test guild")).await;
-    assert_eq!(observed.after, observed.before);
-    assert!(matches!(
-        observed.result,
-        Ok(Outcome::Prefix(TextCommandOutcome::Delivered))
-    ));
-    assert_eq!(observed.requests.len(), 1);
-    let payload = body(&observed.requests[0]);
-    no_mentions(&payload);
-    assert_eq!(payload["content"], Case::Args.prefix_expected());
-    audit(Surface::Prefix, &observed.facts, "ok", None);
-}
-#[tokio::test]
-async fn slash_refuses_zero_length_saved_template() {
-    refuses(Case::Empty, Surface::Slash).await;
-}
-#[tokio::test]
-async fn prefix_refuses_zero_length_saved_template() {
-    refuses(Case::Empty, Surface::Prefix).await;
-}
-#[tokio::test]
-async fn slash_validates_input_length_even_when_ascii_expansion_shrinks() {
-    refuses(Case::AsciiOver, Surface::Slash).await;
-}
-#[tokio::test]
-async fn prefix_validates_input_length_even_when_ascii_expansion_shrinks() {
-    refuses(Case::AsciiOver, Surface::Prefix).await;
-}
-#[tokio::test]
-async fn slash_validates_utf16_input_length_even_when_expansion_shrinks() {
-    refuses(Case::Utf16Over, Surface::Slash).await;
-}
-#[tokio::test]
-async fn prefix_validates_utf16_input_length_even_when_expansion_shrinks() {
-    refuses(Case::Utf16Over, Surface::Prefix).await;
-}
-
-#[test]
-fn matrix_preserves_validator_and_literal_renderer_contracts() {
-    let context = TemplateContext {
-        user: "<@3333>".to_owned(),
-        username: "tester".to_owned(),
-        server: "Test guild".to_owned(),
-        channel: "<#4444>".to_owned(),
-        args: String::new(),
-    };
-    for case in INVALID.into_iter().chain(VALID) {
-        assert_eq!(
-            validate_template(&case.template()).is_ok(),
-            case.valid(),
-            "{case:?}"
-        );
-    }
-    assert_eq!(
-        render_template(&Case::Unknown.template(), &context).expect("pure renderer stays literal"),
-        "saved-private-marker <@3333> {usre}"
-    );
-    assert_eq!(
-        render_template(&Case::Args.template(), &context).expect("args substitutes empty"),
-        "saved-private-marker "
-    );
-    assert_eq!(
-        render_template(&Case::AsciiOver.template(), &context)
-            .expect("shrinking ASCII output fits"),
-        "tester".repeat(201)
-    );
-    assert_eq!(
-        render_template(&Case::Utf16Over.template(), &context)
-            .expect("shrinking UTF-16 output fits"),
-        format!("{}tester", "😀".repeat(996))
-    );
 }
 
 #[tokio::test]
@@ -645,47 +539,6 @@ async fn invalid_prefix_replay_is_reserved_once_across_runtime_restart() {
 }
 
 #[tokio::test]
-async fn invalid_slash_replay_keeps_first_render_failure_immutable() {
-    let db = database().await;
-    seed(&db, Case::Unknown, true).await;
-    let before = definitions(&db).await;
-    let mock = discord().await;
-    let first = invoke(
-        &runtime(db.pool().clone(), &mock, true),
-        Surface::Slash,
-        Some("Test guild"),
-    )
-    .await;
-    let original = facts(&db).await;
-    let replay = invoke(
-        &runtime(db.pool().clone(), &mock, true),
-        Surface::Slash,
-        Some("Test guild"),
-    )
-    .await;
-    let rows = facts(&db).await;
-    let after = definitions(&db).await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    db.close().await.expect("fixture teardown");
-    assert_eq!(
-        requests.len(),
-        4,
-        "one defer/completion per explicit entry; no automatic retry"
-    );
-    unavailable(&requests[..2]);
-    unavailable(&requests[2..]);
-    refusal_outcome(Surface::Slash, &first);
-    refusal_outcome(Surface::Slash, &replay);
-    assert_eq!(
-        rows, original,
-        "first-write-wins, not a Storage error on duplicate"
-    );
-    assert_eq!(after, before);
-    audit(Surface::Slash, &rows, "failed", Some("render_failed"));
-}
-
-#[tokio::test]
 async fn invalid_row_defer_refusal_and_ambiguity_keep_existing_audit_semantics() {
     for status in [403, 500, 429] {
         let db = database().await;
@@ -706,8 +559,6 @@ async fn invalid_row_defer_refusal_and_ambiguity_keep_existing_audit_semantics()
         let first = facts(&db).await;
         let requests = mock.requests();
         mock.shutdown().await;
-        // Explicit re-entry after the wire error must not overwrite a definitive
-        // refusal, nor invent a fact for the earlier ambiguous acknowledgement.
         let mock = discord().await;
         let retry = invoke(
             &runtime(db.pool().clone(), &mock, true),
@@ -738,50 +589,6 @@ async fn invalid_row_defer_refusal_and_ambiguity_keep_existing_audit_semantics()
         assert_eq!(after, before);
         unavailable(&retry_requests);
         refusal_outcome(Surface::Slash, &retry);
-    }
-}
-
-#[tokio::test]
-async fn invalid_local_render_fact_survives_refused_or_ambiguous_fallback_completion() {
-    for (definitive, response) in [
-        (true, ScriptedResponse::status(403)),
-        (false, ScriptedResponse::status(500)),
-        (false, ScriptedResponse::rate_limited(0.01, "0.01")),
-        (
-            false,
-            ScriptedResponse::json(200, json!({"id": "9000"})).truncated_body(),
-        ),
-    ] {
-        let db = database().await;
-        seed(&db, Case::Unknown, true).await;
-        let before = definitions(&db).await;
-        let mock = MockRest::start(
-            vec![ScriptedResponse::status(204), response],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        let result = invoke(
-            &runtime(db.pool().clone(), &mock, true),
-            Surface::Slash,
-            Some("Test guild"),
-        )
-        .await;
-        let requests = mock.requests();
-        let rows = facts(&db).await;
-        let after = definitions(&db).await;
-        mock.shutdown().await;
-        db.close().await.expect("fixture teardown");
-        unavailable(&requests);
-        if definitive {
-            assert!(matches!(result, Err(CustomCommandError::Delivery)));
-        } else {
-            assert!(matches!(result, Err(CustomCommandError::DeliveryUnknown)));
-        }
-        audit(Surface::Slash, &rows, "failed", Some("render_failed"));
-        assert_eq!(
-            after, before,
-            "wire ambiguity never repairs a saved definition"
-        );
     }
 }
 

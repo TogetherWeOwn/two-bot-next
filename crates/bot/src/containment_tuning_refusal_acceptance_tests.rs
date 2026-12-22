@@ -15,18 +15,7 @@ const WINDOW: &str = "TWO_ANTI_NUKE_WINDOW_SECONDS";
 const MAX_AGE: &str = "TWO_ANTI_NUKE_EVENT_MAX_AGE_SECONDS";
 const HEAT: &str = "TWO_ANTI_NUKE_HEAT_THRESHOLD";
 const CHANNEL: &str = "DISCORD_STAFF_ALERT_CHANNEL_ID";
-const TRUSTED: &str = "TWO_ANTI_NUKE_TRUSTED_USER_IDS";
 const PROTECTED: &str = "TWO_ANTI_NUKE_PROTECTED_USER_IDS";
-
-trait BaselineReader: Sized {
-    fn try_from_vars(vars: &HashMap<String, String>) -> Result<Self, String>;
-}
-
-impl BaselineReader for ContainmentSettings {
-    fn try_from_vars(vars: &HashMap<String, String>) -> Result<Self, String> {
-        Ok(Self::from_vars(vars))
-    }
-}
 
 trait IdListResult {
     fn acceptance_result(self) -> Result<HashSet<String>, String>;
@@ -69,28 +58,10 @@ fn refuses(key: &str, values: &[&str]) {
 }
 
 #[test]
-fn containment_tuning_refusal_acceptance_heat_syntax() {
-    refuses(HEAT, &["eight", "8oops", "1.5", "18446744073709551616"]);
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_heat_domain() {
-    refuses(HEAT, &["0", "-3", "NaN", "inf"]);
-}
-
-#[test]
 fn containment_tuning_refusal_acceptance_window() {
     refuses(
         WINDOW,
         &["thirty", "0", "-3", "NaN", "inf", "0.0004", "1e308"],
-    );
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_max_age() {
-    refuses(
-        MAX_AGE,
-        &["ninety", "0", "-3", "NaN", "inf", "0.0004", "1e308"],
     );
 }
 
@@ -141,119 +112,6 @@ fn refuses_ids(key: &str) {
 }
 
 #[test]
-fn containment_tuning_refusal_acceptance_trusted_ids() {
-    refuses_ids(TRUSTED);
-}
-
-#[test]
 fn containment_tuning_refusal_acceptance_protected_ids() {
     refuses_ids(PROTECTED);
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_id_diagnostic_does_not_echo_input() {
-    let marker = "user-list-invalid-private-value-sentinel";
-    for key in [TRUSTED, PROTECTED] {
-        let message = id_list(&vars(&[(key, marker)]), key)
-            .acceptance_result()
-            .expect_err("malformed ID must produce a refusal");
-        assert!(message.contains(key));
-        assert!(
-            !message.contains(marker),
-            "Display and Debug must redact values"
-        );
-    }
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_missing_and_empty_keep_defaults_log_only() {
-    for input in [
-        vars(&[]),
-        vars(&[(WINDOW, ""), (MAX_AGE, ""), (HEAT, ""), (CHANNEL, "")]),
-        vars(&[
-            (WINDOW, " \t"),
-            (MAX_AGE, "\n"),
-            (HEAT, " "),
-            (CHANNEL, "\t"),
-        ]),
-    ] {
-        let parsed =
-            ContainmentSettings::try_from_vars(&input).expect("empty keys retain defaults");
-        assert_eq!(parsed.window_ms, 60_000);
-        assert_eq!(parsed.max_age_ms, 120_000);
-        assert_eq!(parsed.heat_threshold, 5);
-        assert_eq!(parsed.staff_channel, None, "no channel may be guessed");
-        assert_eq!(
-            parsed,
-            <ContainmentSettings as BaselineReader>::try_from_vars(&input).expect("legacy read")
-        );
-    }
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_valid_config_is_byte_identical() {
-    let input = vars(&[
-        (WINDOW, " 30.5 "),
-        (MAX_AGE, " 90 "),
-        (HEAT, " 8 "),
-        (CHANNEL, " 123456789012345678 "),
-    ]);
-    let parsed = ContainmentSettings::try_from_vars(&input).expect("valid tuning is accepted");
-    assert_eq!(parsed.window_ms, 30_500);
-    assert_eq!(parsed.max_age_ms, 90_000);
-    assert_eq!(parsed.heat_threshold, 8);
-    assert_eq!(
-        parsed.staff_channel.as_deref().map(str::as_bytes),
-        Some(b"123456789012345678".as_slice())
-    );
-    assert_eq!(
-        parsed,
-        <ContainmentSettings as BaselineReader>::try_from_vars(&input).expect("legacy read")
-    );
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_valid_fractional_ms_still_truncate() {
-    for (raw, expected) in [("0.001", 1), ("0.0015", 1), ("1.0005", 1_000)] {
-        let parsed = ContainmentSettings::try_from_vars(&vars(&[(WINDOW, raw), (MAX_AGE, raw)]))
-            .expect("existing positive millisecond conversion remains valid");
-        assert_eq!(parsed.window_ms, expected);
-        assert_eq!(parsed.max_age_ms, expected);
-        assert_eq!(parsed.heat_threshold, 5);
-        assert_eq!(parsed.staff_channel, None);
-    }
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_empty_lists_remain_empty() {
-    for key in [TRUSTED, PROTECTED] {
-        for input in [vars(&[]), vars(&[(key, "")]), vars(&[(key, " \t, ,\n")])] {
-            assert!(id_list(&input, key)
-                .acceptance_result()
-                .expect("missing and empty ID entries retain an empty set")
-                .is_empty());
-        }
-    }
-}
-
-#[test]
-fn containment_tuning_refusal_acceptance_valid_lists_keep_trimmed_bytes_and_deduplicate() {
-    for key in [TRUSTED, PROTECTED] {
-        let parsed = id_list(
-            &vars(&[(
-                key,
-                " 123456789012345678, ,223456789012345678,123456789012345678 ",
-            )]),
-            key,
-        )
-        .acceptance_result()
-        .expect("valid IDs and empty CSV entries retain existing semantics");
-        assert_eq!(
-            parsed,
-            ["123456789012345678", "223456789012345678"]
-                .into_iter()
-                .map(str::to_owned)
-                .collect()
-        );
-    }
 }

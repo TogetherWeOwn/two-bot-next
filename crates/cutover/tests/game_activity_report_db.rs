@@ -145,7 +145,6 @@ async fn seeded_aggregates_render_exactly_guild_scoped_and_read_only() {
     .await
     .unwrap();
 
-    // Seed in stored form: untitled is the empty-string key (migration 0441).
     seed(&pool, GUILD, "Apex", 40 * MIN_MS, MIN_MS, 3).await;
     seed(&pool, GUILD, "", MIN_MS, 0, 1).await;
     seed(&pool, GUILD, "Zelda", 40 * MIN_MS, 2 * MIN_MS, 2).await;
@@ -159,7 +158,6 @@ async fn seeded_aggregates_render_exactly_guild_scoped_and_read_only() {
             .unwrap();
     assert_eq!(seeded_rows, 5);
 
-    // The bin's pipeline: guild-scoped store read, then the core renderer.
     let rows = read_guild_aggregates(&pool, GUILD).await.unwrap();
     let report = render_game_activity_report(GUILD, &rows);
     let parsed: serde_json::Value = serde_json::from_str(&report).expect("report is JSON");
@@ -174,8 +172,6 @@ async fn seeded_aggregates_render_exactly_guild_scoped_and_read_only() {
         ]),
         "seeded aggregates render exact per-game rows; '' maps to the placeholder"
     );
-    // Guild isolation at the report surface: nothing from the other guild —
-    // neither its unique game, its larger Apex totals, nor its id.
     assert!(!report.contains("OtherGuildOnlyGame"), "{report}");
     assert!(!report.contains(OTHER_GUILD), "{report}");
     assert!(
@@ -183,7 +179,6 @@ async fn seeded_aggregates_render_exactly_guild_scoped_and_read_only() {
         "other guild totals leaked: {report}"
     );
 
-    // The other guild's own report sees only its own rows.
     let other_rows = read_guild_aggregates(&pool, OTHER_GUILD).await.unwrap();
     let other: serde_json::Value =
         serde_json::from_str(&render_game_activity_report(OTHER_GUILD, &other_rows)).unwrap();
@@ -191,7 +186,6 @@ async fn seeded_aggregates_render_exactly_guild_scoped_and_read_only() {
     assert_eq!(other["rows"][0]["game"], "Apex");
     assert_eq!(other["rows"][0]["total_play_ms"], 99 * MIN_MS);
 
-    // Empty guild: header shape plus hint (the CLI test pins exit 0).
     let empty_rows = read_guild_aggregates(&pool, EMPTY_GUILD).await.unwrap();
     assert!(empty_rows.is_empty());
     let empty: serde_json::Value =
@@ -200,8 +194,6 @@ async fn seeded_aggregates_render_exactly_guild_scoped_and_read_only() {
     assert!(empty["rows"].as_array().unwrap().is_empty());
     assert_eq!(empty["hint"], "no game activity recorded for this guild");
 
-    // No-write proof: after three report runs the table is byte-identical —
-    // same row count, same totals, same updated_at stamps.
     assert_eq!(table_witness(&pool).await, seeded, "report wrote rows");
     let (after_rows,): (i64,) =
         sqlx::query_as("SELECT COUNT(*) FROM game_activity_guild_aggregates")

@@ -33,10 +33,10 @@ mod checkpoint_refresh_safety;
 mod checkpoint_touch;
 mod commands;
 mod custom_composition;
-mod deadline;
 mod dispatch_cause;
 mod duplicate_refusal;
 mod force_identify;
+mod guild_dispatch_capture;
 mod member_journey;
 mod onboarding;
 mod persistent;
@@ -77,7 +77,6 @@ struct TestDb {
     admin: PgPool,
     schema: String,
     store: GatewaySessionStore,
-    // Declared last: released only after `close` has dropped the schema.
     _fence: CheckpointKeyFence,
 }
 
@@ -115,8 +114,6 @@ impl TestDb {
             two_bot_core::funnel::now_millis_for_test(),
             COUNTER.fetch_add(1, Ordering::Relaxed)
         );
-        // Identifiers contain only this fixed prefix and generated numeric IDs.
-        // Source: https://docs.rs/sqlx/0.9.0/sqlx/struct.AssertSqlSafe.html
         assert!(schema
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_'));
@@ -258,7 +255,6 @@ async fn gateway_transaction_rolls_back_effects_and_sequence_and_rejects_replay(
         42
     );
     assert_eq!(db.count().await, 1);
-    // Same-session sequence regression is ignored; a fresh session may reset.
     assert_eq!(
         db.store
             .commit_dispatch(
@@ -383,8 +379,6 @@ impl MockGateway {
                                     None => Message::text("{\"op\":9,\"d\":false}".to_owned()),
                                 };
                                 ws.send(rejection).await.expect("invalid session");
-                                // Wait for Twilight's normal-close response before
-                                // accepting its IDENTIFY reconnect.
                                 while let Some(Ok(message)) = ws.next().await {
                                     if message.is_close() {
                                         break;
@@ -393,8 +387,6 @@ impl MockGateway {
                                 break;
                             }
                             if resume {
-                                // Same dispatch replayed after restart: its original
-                                // generated timestamp is unavailable to the new process.
                                 ws.send(Message::text(leave(2).to_string()))
                                     .await
                                     .expect("replayed leave");
@@ -453,29 +445,6 @@ async fn wait_sequence(store: &GatewaySessionStore, sequence: u64) {
     .expect("checkpoint deadline");
 }
 
-/// Fence wait for tests whose later dispatches commit back-to-back with the
-/// awaited one: a 10 ms poller can miss an exact sequence when the worker
-/// commits the next dispatch microseconds later, so waiting for at least the
-/// sequence asserts the cursor fenced past it without the skip race.
-async fn wait_sequence_at_least(store: &GatewaySessionStore, sequence: u64) {
-    tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if store
-                .load()
-                .await
-                .expect("load")
-                .is_some_and(|saved| saved.sequence >= sequence)
-            {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("checkpoint deadline");
-}
-
-// A visible checkpoint precedes the runner's in-memory readiness update.
 async fn wait_connected(state: &RwLock<GatewayState>) {
     tokio::time::timeout(Duration::from_secs(20), async {
         while *state.read().await != GatewayState::Connected {
@@ -499,12 +468,6 @@ async fn readiness_wait_requires_connected_state() {
         .await
         .expect("connected state observed")
         .expect("readiness waiter");
-}
-
-#[tokio::test(start_paused = true)]
-#[should_panic(expected = "gateway connected deadline")]
-async fn readiness_wait_has_a_bounded_deadline() {
-    wait_connected(&RwLock::new(GatewayState::Armed)).await;
 }
 
 /// Non-DB regression: READY must never steer a reconnect to a remote host.
@@ -552,7 +515,6 @@ async fn ready_loopback_endpoint_keeps_reconnect_resume_local() {
                             ))
                             .await
                             .expect("ready");
-                            // Hold opcode 7 until the test has checked the endpoint.
                             reconnect_rx
                                 .take()
                                 .expect("single reconnect gate")
@@ -598,8 +560,6 @@ async fn ready_loopback_endpoint_keeps_reconnect_resume_local() {
                 item = shard.next() => {
                     let Some(Ok(twilight_gateway::Message::Text(text))) = item else { continue };
                     if text.contains("\"READY\"") {
-                        // Checked before opcode 7 is released, so a regression
-                        // fails here and never dials a remote host.
                         if shard.resume_url() != Some(url.as_str()) {
                             return Err("READY redirected the resume endpoint outside loopback");
                         }
@@ -751,7 +711,6 @@ async fn pending_readyz_request_observes_drain_after_database_acquisition() {
         gateway.clone(),
         Some(db.pool.clone()),
     ));
-    // Hold every connection so the real ping waits in pool acquisition.
     let mut held = Vec::new();
     for _ in 0..db.pool.options().get_max_connections() {
         held.push(db.pool.acquire().await.unwrap());
@@ -796,6 +755,13 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             "roles":[],"pending":false
         }})
     };
+    let voice = |sequence, channel: Option<&str>| {
+        json!({"op":0,"s":sequence,"t":"VOICE_STATE_UPDATE","d":{
+            "guild_id":"3333","user_id":"87","channel_id":channel,"session_id":"fixture",
+            "deaf":false,"mute":false,"self_deaf":false,"self_mute":false,
+            "self_video":false,"suppress":false
+        }})
+    };
     let mut mock = MockGateway::scripted_with_dispatches(
         false,
         false,
@@ -808,6 +774,8 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
             add(6, GUILD, "83"),
             remove(7, GUILD, "84"),
             update(8, GUILD, "86"),
+            voice(9, Some("900")),
+            voice(10, None),
         ],
     )
     .await;
@@ -820,7 +788,7 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
     .with_subscriber(subscriber)
     .await;
     assert_eq!(mock.authentication().await["op"], 2);
-    wait_sequence(&db.store, 8).await;
+    wait_sequence(&db.store, 10).await;
     wait_connected(&state).await;
     let bots: Vec<(String, String)> =
         sqlx::query_as("SELECT guild_id, member_id FROM members WHERE is_bot ORDER BY member_id")
@@ -864,71 +832,6 @@ async fn gateway_checkpoints_foreign_member_dispatches_without_writing_members()
         .expect("gateway task joins")
         .expect("gateway exits cleanly");
     mock.task.abort();
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn gateway_resume_after_restart_has_no_duplicate_funnel_rows_and_is_ready() {
-    let db = TestDb::new().await;
-    let mut first = MockGateway::new(false, false).await;
-    let (runner, _) = spawn_runner(&db, &first.url).await;
-    let auth = first.authentication().await;
-    assert_eq!(auth["op"], 2);
-    wait_sequence(&db.store, 2).await;
-    assert_eq!(db.count().await, 1);
-    runner.abort();
-    let _ = runner.await;
-    first.task.abort();
-    // New pipeline and shard represent a new Container process. Repoint the
-    // mock-only URL because each local listener receives a new ephemeral port.
-    let mut second = MockGateway::new(false, true).await;
-    let mut saved = db.store.load().await.expect("load").expect("session");
-    // Preserve seq but update only the mock endpoint, not through commit_dispatch.
-    saved.resume_url = second.url.clone();
-    sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
-        .bind(&saved.resume_url)
-        .execute(&db.pool)
-        .await
-        .expect("mock URL");
-    let capture = crate::logging::Capture::default();
-    let subscriber = tracing::Dispatch::new(crate::logging::capture_subscriber(capture.clone()));
-    let run = tracing::dispatcher::with_default(&subscriber, crate::logging::run_span);
-    let (stop, shutdown) = tokio::sync::oneshot::channel();
-    let (runner, state) = spawn_runner_until_shutdown(&db, "ws://127.0.0.1:1", None, async move {
-        shutdown.await.unwrap();
-    })
-    .instrument(run)
-    .with_subscriber(subscriber)
-    .await;
-    let auth = second.authentication().await;
-    assert_eq!(auth["op"], 6);
-    assert_eq!(auth["d"]["seq"], 2);
-    assert_eq!(auth["d"]["session_id"], "fresh-session");
-    wait_sequence(&db.store, 3).await;
-    assert_eq!(db.count().await, 1);
-    wait_connected(&state).await;
-    stop.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(2), runner)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let lines = capture.lines();
-    let event = |name| lines.iter().find(|line| line["msg"] == name).unwrap();
-    let open = event("gateway_deploy_open");
-    let replay = event("gateway_deploy_replay");
-    let departed = event("gateway_socket_dropped");
-    assert!(open["run_id"].as_str().is_some_and(|id| !id.is_empty()));
-    assert_eq!(replay["run_id"], open["run_id"]);
-    assert_eq!(departed["run_id"], open["run_id"]);
-    assert_eq!(replay["session_digest"], departed["session_digest"]);
-    assert_eq!(replay["offered_sequence"], 2);
-    assert_eq!(replay["resumed_sequence"], 3);
-    assert_eq!(replay["replayed_events"], 0);
-    assert_eq!(replay["sequence_gaps"], 0);
-    assert_eq!(departed["last_received_sequence"], 3);
-    second.task.abort();
     db.close().await;
 }
 

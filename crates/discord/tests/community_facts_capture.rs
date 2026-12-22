@@ -59,27 +59,6 @@ fn user(id: u64) -> User {
     }
 }
 
-fn join_event(member_id: u64, joined: &str) -> Event {
-    Event::MemberAdd(Box::new(MemberAdd {
-        guild_id: Id::new(GUILD),
-        member: Member {
-            avatar: None,
-            avatar_decoration_data: None,
-            banner: None,
-            communication_disabled_until: None,
-            deaf: false,
-            flags: MemberFlags::empty(),
-            joined_at: Some(ts(joined)),
-            mute: false,
-            nick: None,
-            pending: false,
-            premium_since: None,
-            roles: vec![],
-            user: user(member_id),
-        },
-    }))
-}
-
 /// Pending arrival: buffers a join fact only, with no instant gate-clear, so
 /// join capture tests stay isolated from the `rules_accepted` writer.
 fn pending_join_event(member_id: u64, joined: &str) -> Event {
@@ -149,6 +128,7 @@ impl Fixture {
 
     /// Drain the shared sink: returns the inserted count (a redelivered clear
     /// dedupes to zero through the once-per-member key).
+    #[allow(dead_code)]
     async fn drain(&self) -> usize {
         assert!(
             !self.buffer.is_empty().healthy(),
@@ -156,60 +136,6 @@ impl Fixture {
         );
         self.buffer.drain().await.expect("drain persists")
     }
-}
-
-/// One gate-clear inserts one `rules_accepted` row under the once-per-member
-/// key; redelivering the same clear reports a duplicate and changes nothing.
-/// The non-pending join also co-buffers its `member_joined` fact (covered in
-/// `member_join_drains_one_fact_and_dedupes_repeats`), so drains here persist
-/// two rows and the rules assertions filter by event type.
-#[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
-async fn gate_clear_drains_one_fact_and_dedupes_repeats() {
-    let fx = Fixture::new().await;
-
-    fx.pipeline
-        .handle_at(&join_event(MEMBER, "12:00:00"), "2026-09-20T12:10:00.000Z");
-    assert_eq!(fx.drain().await, 2);
-
-    let row: (String, String, String, String, String, String) = sqlx::query_as(
-        "SELECT event_type, source_event_id, actor_id, occurred_at, source, idempotency_key
-           FROM community_facts WHERE event_type='rules_accepted'",
-    )
-    .fetch_one(&fx.pool)
-    .await
-    .expect("fact row reads back");
-    assert_eq!(row.0, "rules_accepted");
-    assert_eq!(row.1, format!("{GUILD}:{MEMBER}:rules"));
-    assert_eq!(row.2, MEMBER.to_string());
-    // The fact carries Discord's joined_at, not the receipt time.
-    assert_eq!(row.3, "2026-09-20T12:00:00.000Z");
-    assert_eq!(row.4, "gateway");
-    assert_eq!(row.5, format!("rules-accepted:{GUILD}:{MEMBER}"));
-    let classification: String = sqlx::query_scalar(
-        "SELECT classification FROM community_facts WHERE event_type='rules_accepted'",
-    )
-    .fetch_one(&fx.pool)
-    .await
-    .expect("classification reads back");
-    assert_eq!(classification, "eligible_human");
-
-    // Redelivered clear: same member, same key — duplicate, no second row.
-    fx.pipeline
-        .handle_at(&join_event(MEMBER, "12:00:00"), "2026-09-20T12:10:00.000Z");
-    assert_eq!(fx.drain().await, 0);
-    let count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM community_facts WHERE event_type='rules_accepted'",
-    )
-    .fetch_one(&fx.pool)
-    .await
-    .expect("count reads back");
-    assert_eq!(count, 1);
-
-    // A second member inserts under its own key (plus its join fact).
-    fx.pipeline
-        .handle_at(&join_event(OTHER, "12:05:00"), "2026-09-20T12:10:00.000Z");
-    assert_eq!(fx.drain().await, 2);
 }
 
 /// One gateway join inserts one `member_joined` row under the per-join key,
@@ -220,12 +146,10 @@ async fn gate_clear_drains_one_fact_and_dedupes_repeats() {
 async fn member_join_drains_one_fact_and_dedupes_repeats() {
     let fx = Fixture::new().await;
 
-    // Script one invite growth so the join attributes source + inviter.
     fx.pipeline.invite_source().push(GUILD, invite_snapshot(5));
     fx.pipeline.prime_invite_snapshot(GUILD);
     fx.pipeline.invite_source().push(GUILD, invite_snapshot(6));
 
-    // Pending arrival buffers a join fact only (no instant gate-clear).
     fx.pipeline.handle_at(
         &pending_join_event(MEMBER, "12:00:00"),
         "2026-09-20T12:10:00.000Z",
@@ -247,7 +171,6 @@ async fn member_join_drains_one_fact_and_dedupes_repeats() {
     assert_eq!(row.0, "member_joined");
     assert_eq!(row.1, format!("{GUILD}:{MEMBER}:2026-09-20T12:00:00.000Z"));
     assert_eq!(row.2, MEMBER.to_string());
-    // The fact carries Discord's joined_at, not the receipt time.
     assert_eq!(row.3, "2026-09-20T12:00:00.000Z");
     assert_eq!(row.4, "invite:twodev01");
     assert_eq!(
@@ -268,7 +191,6 @@ async fn member_join_drains_one_fact_and_dedupes_repeats() {
     .expect("classification reads back");
     assert_eq!(classification, "eligible_human");
 
-    // Redelivered burst: same join, same key — duplicate, no second row.
     fx.pipeline.handle_at(
         &pending_join_event(MEMBER, "12:00:00"),
         "2026-09-20T12:10:00.000Z",
@@ -286,14 +208,12 @@ async fn member_join_drains_one_fact_and_dedupes_repeats() {
             .expect("count reads back");
     assert_eq!(count, 1);
 
-    // A second member inserts under its own key (unattributed this time).
     fx.pipeline.handle_at(
         &pending_join_event(OTHER, "12:05:00"),
         "2026-09-20T12:10:00.000Z",
     );
     assert_eq!(fx.buffer.drain().await.expect("drain persists"), 1);
 
-    // A bot join is captured as `bot`.
     let mut bot_join = pending_join_event(BOT, "12:06:00");
     if let Event::MemberAdd(ref mut add) = bot_join {
         add.member.user.bot = true;

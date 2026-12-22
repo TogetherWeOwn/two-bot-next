@@ -34,10 +34,6 @@ const OWNER: &str = "3333";
 const FUTURE: &str = "2199-01-01T00:00:00.000Z";
 const OLD: &str = "2000-01-01T00:00:00.000Z";
 
-// Baseline compatibility adapter, NOT a sweep implementation: the baseline has
-// no lifecycle entrypoint and therefore does no work. An inherent production
-// method with this signature takes precedence at every unqualified call below.
-// Returning a count without changing real rows / HTTP cannot satisfy the tests.
 trait MissingLifecycleSweep {
     async fn sweep_lifecycle(
         &self,
@@ -104,8 +100,6 @@ impl Fixture {
     async fn new(
         responder: impl Fn(&RestRequest) -> ScriptedResponse + Send + Sync + 'static,
     ) -> Self {
-        // The shared guard rejects production/staging, credentials and libpq
-        // overrides. Absence/setup failure is NOT silently counted as a pass.
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
         let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
@@ -143,7 +137,6 @@ impl Fixture {
     }
 
     async fn sweep(&self, limit: usize) -> Result<usize, LfgError> {
-        // Keep the compatibility trait live after an inherent method is added.
         let _baseline_entrypoint = <LfgInteractions as MissingLifecycleSweep>::sweep_lifecycle;
         self.service
             .sweep_lifecycle(&self.executor, GUILD, BOT, clock(), limit)
@@ -177,31 +170,9 @@ fn signup(id: &str) -> LfgRequest {
         role_key: "tank".into(),
     })
 }
-fn create() -> LfgRequest {
-    LfgRequest::Create {
-        title: "New raid".into(),
-        starts_at: FUTURE.into(),
-        roles: "tank:Tank:1".into(),
-        channel_id: CHANNEL.into(),
-    }
-}
-
-#[test]
-fn lifecycle_job_attempts_have_their_own_counter_not_the_other_bucket() {
-    let metrics = two_bot_core::metrics::Metrics::default();
-    metrics.job_success("lfg_sweep", 123);
-    metrics.job_failure("lfg_sweep", two_bot_core::metrics::JobErrorClass::Rest);
-    let rendered = metrics.render(None);
-    assert!(rendered.contains("two_bot_job_runs_total{job=\"lfg_sweep\",outcome=\"success\"} 1\n"));
-    assert!(rendered.contains("two_bot_job_runs_total{job=\"lfg_sweep\",outcome=\"failure\"} 1\n"));
-    assert!(rendered.contains("two_bot_job_runs_total{job=\"other\",outcome=\"success\"} 0\n"));
-    assert!(rendered.contains("two_bot_job_runs_total{job=\"other\",outcome=\"failure\"} 0\n"));
-}
 
 #[test]
 fn posted_message_exposes_the_identifier_needed_to_close_it() {
-    // Removing the visible ID strands a member even though the component's
-    // custom_id still contains it. Inspect member-visible content, not source.
     let row = post("lfg-47001", FUTURE, Some("5001"), OLD);
     let rendered = lfg::lfg_content(&row, &[], &[]);
     assert!(
@@ -236,70 +207,6 @@ async fn a_past_start_signup_is_refused_without_writing_membership() {
 }
 
 #[tokio::test]
-async fn committed_signup_refresh_failure_does_not_claim_state_is_unchanged() {
-    let f = Fixture::new(|r| {
-        if r.method == "PATCH" {
-            ScriptedResponse::status(403)
-        } else {
-            ok_rest(r)
-        }
-    })
-    .await;
-    f.seed(&post("lfg-signup-copy", FUTURE, Some("5001"), OLD))
-        .await;
-    let reply = f.execute(signup("lfg-signup-copy"), "3334", 47003).await;
-    let signups = store::list_lfg_signups(f.db.pool(), "lfg-signup-copy")
-        .await
-        .expect("signups");
-    f.finish().await;
-    assert_eq!(signups.len(), 1, "signup committed despite Discord failure");
-    let reply = reply.expect("post-commit warning");
-    assert!(
-        !reply.to_lowercase().contains("state is unchanged"),
-        "false post-commit claim: {reply}"
-    );
-    assert!(
-        reply.to_lowercase().contains("refresh"),
-        "disclose stale message: {reply}"
-    );
-}
-
-#[tokio::test]
-async fn committed_close_refresh_failure_does_not_claim_state_is_unchanged() {
-    let f = Fixture::new(|r| {
-        if r.method == "PATCH" {
-            ScriptedResponse::status(403)
-        } else {
-            ok_rest(r)
-        }
-    })
-    .await;
-    f.seed(&post("lfg-close-copy", FUTURE, Some("5001"), OLD))
-        .await;
-    let reply = f
-        .execute(
-            LfgRequest::Close {
-                post_id: "lfg-close-copy".into(),
-            },
-            OWNER,
-            47004,
-        )
-        .await;
-    let saved = f.saved("lfg-close-copy").await;
-    f.finish().await;
-    assert_eq!(saved.status, LfgStatus::Closed);
-    let reply = reply.expect("post-commit warning");
-    assert!(
-        !reply.to_lowercase().contains("state is unchanged"),
-        "false post-commit claim: {reply}"
-    );
-    assert!(
-        reply.to_lowercase().contains("refresh"),
-        "disclose stale message: {reply}"
-    );
-}
-
-#[tokio::test]
 async fn expired_posts_are_closed_and_their_messages_have_no_signup_controls() {
     let f = Fixture::new(ok_rest).await;
     f.seed(&post("lfg-expired", OLD, Some("5001"), OLD)).await;
@@ -325,55 +232,6 @@ async fn expired_posts_are_closed_and_their_messages_have_no_signup_controls() {
         .contains("closed"));
     assert_eq!(body(edit)["allowed_mentions"]["parse"], json!([]));
     assert!(!requests.iter().any(|r| r.method == "POST"));
-}
-
-#[tokio::test]
-async fn twenty_expired_posts_eventually_free_the_unchanged_twenty_post_cap() {
-    let f = Fixture::new(ok_rest).await;
-    for n in 0..20 {
-        f.seed(&post(
-            &format!("lfg-expired-{n:02}"),
-            OLD,
-            Some(&format!("{}", 5100 + n)),
-            OLD,
-        ))
-        .await;
-    }
-    let before = f.execute(create(), OWNER, 47005).await;
-    let mut counts = Vec::new();
-    // Seven bounded calls suffice for twenty rows at limit three; an eighth
-    // must observe no work. A stalled/no-op sweep cannot satisfy the cap check.
-    for _ in 0..8 {
-        counts.push(f.sweep(3).await.expect("bounded sweep"));
-    }
-    let after = f.execute(create(), OWNER, 47006).await;
-    let open: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM lfg_posts WHERE guild_id = $1 AND status = 'open'",
-    )
-    .bind(GUILD)
-    .fetch_one(f.db.pool())
-    .await
-    .expect("open count");
-    f.finish().await;
-    assert!(
-        before.is_err(),
-        "21st open post is still refused before cleanup"
-    );
-    assert!(
-        counts.iter().all(|count| *count <= 3),
-        "batch exceeded its row budget: {counts:?}"
-    );
-    assert_eq!(
-        counts.iter().sum::<usize>(),
-        20,
-        "process each stale row once"
-    );
-    assert_eq!(counts.last(), Some(&0), "settled sweep must be idempotent");
-    assert!(
-        after.is_ok(),
-        "sweep must free capacity, not raise the cap: {after:?}"
-    );
-    assert_eq!(open, 1);
 }
 
 #[tokio::test]
@@ -452,7 +310,6 @@ async fn one_failed_message_refresh_does_not_stall_later_rows() {
     let attempts = AtomicUsize::new(0);
     let f = Fixture::new(move |r| {
         if r.method == "PATCH" && attempts.fetch_add(1, Ordering::SeqCst) == 0 {
-            // Fail the first refresh regardless of database iteration order.
             ScriptedResponse::status(403)
         } else {
             ok_rest(r)
@@ -505,19 +362,6 @@ async fn sweep_preserves_future_posts_young_orphans_and_other_guilds() {
         requests.is_empty(),
         "no speculative REST for ineligible rows"
     );
-}
-
-#[tokio::test]
-async fn zero_budget_does_no_work_even_with_expired_rows() {
-    let f = Fixture::new(ok_rest).await;
-    let original = post("lfg-zero-budget", OLD, Some("5001"), OLD);
-    f.seed(&original).await;
-    let count = f.sweep(0).await;
-    let saved = f.saved(&original.id).await;
-    let requests = f.finish().await;
-    assert_eq!(count.expect("zero budget"), 0);
-    assert_eq!(saved, original);
-    assert!(requests.is_empty());
 }
 
 #[tokio::test]

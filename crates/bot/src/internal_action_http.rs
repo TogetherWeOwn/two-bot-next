@@ -194,8 +194,6 @@ impl ActionEffect for AnnouncementExecutor {
                     | Refusal::SendAdmissionBlocked
                     | Refusal::CoolingDown => TerminalFailure::NoEffect,
                 }),
-                // The adapter installs both its local governor and the durable
-                // token-wide admission hold before it returns. Never resend 429.
                 ExecutionOutcome::RateLimited(_) => {
                     TerminalResponse::Failure(TerminalFailure::DiscordRejected)
                 }
@@ -362,10 +360,6 @@ impl ModerationEffect for ModerationExecutor {
                         "moderation_snapshot_unavailable",
                     )
                 })?;
-            // The resolver runs before the instrumented executor: definitive
-            // refusals (`ActionNotAllowed`) record `refused` here so the
-            // website path counts what slash counts via `preflight_refused`.
-            // Snapshot failures stay unsampled.
             let (actor, target, bot_position) =
                 match moderation_resolve(&self.discord, request, &facts, bot_position).await {
                     Ok(resolved) => resolved,
@@ -471,8 +465,6 @@ impl ChannelModerationEffect for ChannelModerationExecutor {
         Box::pin(async move {
             let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
             let facts = moderation_guild_facts(&self.discord, guild_id).await?;
-            // Same boundary as the member path: definitive resolver refusals
-            // record `refused` here, before the instrumented executor runs.
             let actor = match channel_resolve(&self.discord, request, &facts).await {
                 Ok(actor) => actor,
                 Err(err) => {
@@ -998,14 +990,6 @@ impl ReceiverState {
             event_mutate,
             moderation,
             channel,
-            // Cold by default: callers that serve `voice.snapshot` attach the
-            // shared gateway handle below, so an unwired state reads as
-            // `discord_unavailable`, never as an empty guild. Not ready by
-            // default for the same reason: the readiness gate refuses until
-            // the live gateway state is attached and connected. Unstamped by
-            // default for the same reason again: without the pipeline's
-            // observer every room reads `occupied_since: null`, never a
-            // fabricated start.
             voice_cache: voice_snapshot::new_shared_cache(),
             voice_clock: VoiceOccupancyClock::new(),
             gateway_state: Arc::new(RwLock::new(crate::gateway::GatewayState::Armed)),
@@ -1072,9 +1056,6 @@ impl ReceiverState {
     }
 
     fn reject(&self, failure: Failure, key: KeyLabel, action: ActionLabel, id: &str) -> Response {
-        // Bounded receiver counter (TOG-20119): family from the bounded action
-        // label, outcome from the refusal class. Labels are closed sets only;
-        // the warn-summary below stays sampled as-is.
         let family = internal_family(action);
         let class = RejectionClass::classify(failure.class_code, &key, action);
         self.action_metrics()
@@ -1096,9 +1077,6 @@ impl ReceiverState {
         key: KeyLabel,
         action: ActionLabel,
     ) -> Response {
-        // Bounded receiver counter (TOG-20119): terminal successes count as
-        // `executed`; terminal failures count with their refusal class, using
-        // the same classification as `reject`. Replays count on each serve.
         let family = internal_family(action);
         if let TerminalResponse::Failure(failure) = &response {
             let code = match failure {
@@ -1244,10 +1222,6 @@ fn channel_executor_from_env(
             bot_user_id: None,
         }
     } else {
-        // Disabled: refuse everything without trusting the gates. Invalid
-        // moderation settings must not fail the receiver bind while the verbs
-        // are off; fall back to an empty policy the disabled executor never
-        // consults (see `InternalChannelExecutor::execute`).
         let (owen_user_id, protected_role_ids) = match ModerationGates::from_map(&vars) {
             Ok(gates) => (gates.owen_user_id, gates.protected_role_ids),
             Err(_) => (String::new(), std::collections::HashSet::new()),
@@ -1300,10 +1274,6 @@ pub(crate) async fn bind(
     use two_bot_core::send_admission::{PgSendAdmission, SendAdmission};
     use two_bot_discord::internal_actions::CooldownGovernor;
 
-    // One shared send-admission lane for every executor: announcement sends,
-    // event reads, moderation calls and channel moderation all hold the same
-    // token-wide lane. Bound as the trait object so every executor constructor
-    // coerces without re-wrapping.
     let admission: Arc<dyn SendAdmission> =
         Arc::new(PgSendAdmission::new(pool.clone(), token).map_err(|_| {
             std::io::Error::other("internal-action admission configuration invalid")
@@ -1328,9 +1298,6 @@ pub(crate) async fn bind(
         .map_err(|_| {
             std::io::Error::other("internal-action event executor configuration invalid")
         })?;
-    // Membership shares the same admitted transport as event reads: one
-    // token-wide lane for every Discord send. Cloned before the read wrapper
-    // takes ownership; role hierarchy and add-member PUTs hold the same lane.
     let member = events.clone();
     let moderation_discord =
         ActionExecutor::with_admission(token.to_owned(), None, Arc::clone(&admission)).map_err(
@@ -1389,14 +1356,8 @@ impl BoundReceiver {
         tokio::pin!(server);
         let mut tick = tokio::time::interval(Duration::from_secs(60));
         let mut draining = false;
-        // One shutdown deadline shared by the Axum drain and the child drain,
-        // armed when shutdown latches: an admitted handler holding a
-        // connection must not starve the child drain past the supervisor's
-        // backstop.
         let mut deadline: Option<tokio::time::Instant> = None;
         let result = loop {
-            // Copied per iteration so the latch arm can re-arm the deadline
-            // while the nap below is pinned.
             let latched_at = deadline;
             let nap = async move {
                 match latched_at {
@@ -1408,16 +1369,11 @@ impl BoundReceiver {
             tokio::select! {
                 result = &mut server => break result,
                 _ = tick.tick() => state.flush(false),
-                // Latch drain mode the moment shutdown is requested, while
-                // Axum still drains in-flight connections: handlers admitted
-                // before the latch stop starting new mutation effects.
                 _ = latch.wait_for(|latched| *latched), if !draining => {
                     draining = true;
                     state.draining.store(true, Ordering::SeqCst);
                     deadline = Some(tokio::time::Instant::now() + Self::shutdown_budget());
                 }
-                // The Axum drain shares the shutdown deadline: the child-abort
-                // path below still runs on the deadline's remainder.
                 _ = &mut nap, if draining => {
                     break Err(std::io::Error::new(
                         std::io::ErrorKind::TimedOut,
@@ -1426,7 +1382,6 @@ impl BoundReceiver {
                 }
             }
         };
-        // A listener that stopped on its own drains the same way.
         state.draining.store(true, Ordering::SeqCst);
         let budget = deadline
             .map(|at| at.saturating_duration_since(tokio::time::Instant::now()))
@@ -1483,8 +1438,6 @@ impl BoundReceiver {
 }
 
 fn router(state: Arc<ReceiverState>) -> Router {
-    // `any` lets the boundary give non-POSTs the same scalar envelope. No JSON
-    // extractor or generic TraceLayer: neither request paths nor headers may log.
     Router::new()
         .route(ACTIONS_PATH, any(handle))
         .fallback(not_found)
@@ -1512,12 +1465,9 @@ async fn not_found(State(state): State<Arc<ReceiverState>>, request: Request) ->
 }
 
 async fn handle(State(state): State<Arc<ReceiverState>>, request: Request) -> Response {
-    // Honor the Worker's `x-request-id` when it has a generated shape, so one
-    // id joins the Worker, Durable Object, container and queued-work logs.
     let id = crate::logging::incoming_request_id(request.headers());
     let span = crate::logging::request_span(&id);
     async move {
-        // The Worker stamps this marker. The endpoint verifies the signed body.
         if let Some(dispatch) = request.headers().get(LIVE_SNAPSHOT_DISPATCH_HEADER) {
             if let Some(endpoint) = state.live_snapshot.as_ref().filter(|_| dispatch == "1") {
                 let response = endpoint.handle(request).await;
@@ -1545,9 +1495,6 @@ async fn handle(State(state): State<Arc<ReceiverState>>, request: Request) -> Re
         };
         match tokio::time::timeout(REQUEST_TIMEOUT, receive(&state, request, &id, permit)).await {
             Ok(response) => response,
-            // Dropping the future retains an announcement claim (a fresh nonce sees
-            // InFlight or NeedsReconciliation); event mutations finish in their
-            // own receiver-tracked task, holding capacity to their receipt.
             Err(_) => state.reject(
                 Failure::code(ErrorCode::UpstreamTimeout),
                 KeyLabel::Invalid,
@@ -1566,7 +1513,6 @@ async fn receive(
     id: &str,
     permit: OwnedSemaphorePermit,
 ) -> Response {
-    // Start before reading the signed body or burning its nonce.
     let (started, unknown) = (Instant::now(), ActionLabel::Unknown);
     let wire_deadline = started + VOICE_MOVE_BUDGET;
     let reject_boundary =
@@ -1641,7 +1587,6 @@ async fn receive(
         Ok(verified) => verified,
         Err(error) => return reject(Failure::from_action(error), ActionLabel::Unknown),
     };
-    // Bound the common nonce burn without parsing the action before commitment.
     let burn = verified.burn_durably(&state.store);
     let cutoff = if state.voice_move.is_some() {
         wire_deadline
@@ -1658,7 +1603,6 @@ async fn receive(
     // website must not be able to grant itself verbs. Verbs without a wired
     // effect adapter stay refused by the per-effect fences below.
     let mut flags = InternalFlags::from_env();
-    // The move gate is fixed at bind time with its executor and deadline.
     if state.voice_move.is_some() {
         flags.enabled.insert("voice.move_member".to_owned());
     } else {
@@ -1687,13 +1631,9 @@ async fn receive(
         }
     };
     let action = ActionLabel::new(Some(&decision.action));
-    // Read-only verbs are keyless: no Idempotency-Key header and no durable
-    // idempotency claim. The committed nonce above is their replay guard.
     if decision.action == "event.read" {
         return read_event(state, &decision, id, key, action).await;
     }
-    // Keyless live-voice read: no durable claim, no Idempotency-Key, same as
-    // `event.read` above. The committed nonce is the replay guard.
     if decision.action == "voice.snapshot" {
         return read_voice_snapshot(state, id, key, action).await;
     }
@@ -1722,16 +1662,7 @@ async fn receive(
             Err(error) => reject(error, action),
         };
     }
-    // Mutating event verbs take the same durable claim/audit path as
-    // announcements below, with their own validation and key mapping.
     if supports_event_mutation(&decision.action) {
-        // Runs to its receipt even if the client has gone: a claimed create that
-        // was dropped mid-flight must still register its key mapping. The child
-        // is tracked under the receiver (never detached and ownerless) and
-        // carries the admission permit with it, so capacity stays held through
-        // receipt persistence and repeated timed-out clients cannot admit more
-        // than the work limit. The handler learns the outcome over a oneshot;
-        // dropping the handler drops only the receiver side.
         let (done_tx, done_rx) = tokio::sync::oneshot::channel();
         let task_state = Arc::clone(state);
         let task_decision = decision.clone();
@@ -1739,13 +1670,8 @@ async fn receive(
         let task_idempotency = headers.idempotency.map(str::to_owned);
         let task_id = id.to_owned();
         let task_key = key.clone();
-        // Queued work inherits the request span: task spawning does not
-        // propagate tracing context, so without this the follow-up's log
-        // lines could not join the Worker/DO/container request by id.
         let task_span = tracing::Span::current();
         {
-            // Locked through `state`, not the child's clone: the guard borrows
-            // while the spawned future moves its own Arc.
             let mut children = state.children.lock().await;
             children.spawn(
                 async move {
@@ -1764,9 +1690,6 @@ async fn receive(
                 }
                 .instrument(task_span),
             );
-            // Reap finished siblings so the set tracks in-flight work only. A
-            // reaped failure already answered its own handler (or outlived it);
-            // the runtime logs the panic itself.
             while children.try_join_next().is_some() {}
         }
         return match done_rx.await {
@@ -1800,10 +1723,6 @@ async fn receive(
         )
         .await;
     }
-    // Family 1 (settings, M3.10), the automations pair (M3.10) plus the five
-    // wired restrictive-moderation verbs. Every other verb without an adapter
-    // stays refused below, even when the flag gate authorizes it — shipping an
-    // implementation must never widen the allowlist by itself.
     if matches!(
         decision.action.as_str(),
         "moderation.ban"
@@ -1815,25 +1734,16 @@ async fn receive(
         return moderation_member(state, &decision, &raw, headers.idempotency, id, key, action)
             .await;
     }
-    // Channel-moderation family (M3.10): purge, slowmode, lockdown and unlock
-    // through the shared channel-moderation store and the existing
-    // purge/slowmode/lockdown planner paths. Every remaining verb without an
-    // adapter stays refused below.
     if channel_action_outcome(&decision.action).is_some() {
         return moderate_channel(state, &decision, &raw, headers.idempotency, id, key, action)
             .await;
     }
-    // Membership family (M3.10 fam5): validated role-key assignment and
-    // OAuth-backed guild joins share the same nonce/bucket fences above. The
-    // durable claim below is the same store the announcement path uses, so
-    // audit (`intent`/`terminal`) and replay semantics match.
     if matches!(
         decision.action.as_str(),
         "role.assign" | "guild.add_member" | SUPPORTER_ROLE_SYNC_ACTION
     ) {
         return execute_member(state, &decision, headers.idempotency, &raw, id, key, action).await;
     }
-    // This second fence is explicit: core phase-1 defaults are not capabilities.
     if !AnnouncementExecutor::supports(&decision.action) {
         return reject(Failure::code(ErrorCode::ActionNotAllowed), action);
     }
@@ -1875,8 +1785,6 @@ async fn receive(
     match state.effect.execute(&decision.body).await {
         Effect::Terminal(response) => {
             if let Err(finish_error) = state.store.finish(&claim, &response).await {
-                // Do not return success before its audit/receipt is committed.
-                // An unavailable store leaves the existing claim occupied.
                 log_terminal_persist_failed(action, "finish", finish_error);
                 mark_unknown_best_effort(&state.store, &claim, action).await;
                 return reject(Failure::reconciliation(), action);
@@ -1907,7 +1815,6 @@ async fn read_event(
         Ok(key) => key.to_owned(),
         Err(error) => return reject(Failure::from_action(error)),
     };
-    // Shares the mutation gate so a read's mirror write cannot overtake a cancel's.
     let Ok(_gate) = tokio::time::timeout(state.event_gate_wait, state.event_gate.lock()).await
     else {
         return reject(Failure::code(ErrorCode::InProgress));
@@ -1915,7 +1822,6 @@ async fn read_event(
     let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
     let event_id = match state.store.event_id_for_key(guild_id, &event_key).await {
         Ok(Some(event_id)) => event_id,
-        // The key map is the whole address space: no mapping, no Discord read.
         Ok(None) => return reject(Failure::from_action(unmapped_event_key(&event_key))),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
@@ -1954,9 +1860,6 @@ async fn read_voice_snapshot(
         Ok(guild_id) => guild_id,
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
-    // Currently-windowed voice-channel → event-key map for `rooms[].event_key`.
-    // A store failure refuses here: silently omitting keys would misreport
-    // linked rooms as unlinked.
     let event_keys: std::collections::HashMap<u64, String> = match state
         .store
         .windowed_event_voice_keys(two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID)
@@ -1968,9 +1871,6 @@ async fn read_voice_snapshot(
             .collect(),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
-    // The key lookup awaited the database: readiness may have changed while
-    // it was in flight. Hold this guard through the synchronous projection so
-    // a disconnected warm cache never gets a fresh observed_at.
     let gateway = state.gateway_state.read().await;
     if *gateway != crate::gateway::GatewayState::Connected {
         return reject(Failure::code(ErrorCode::DiscordUnavailable));
@@ -2022,10 +1922,6 @@ async fn execute_member(
         Err(error) => return reject(Failure::from_action(error)),
     };
     let guild_id = two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
-    // Validate before the claim: no Discord call, no idempotency row on bad input.
-    // The `Failure` envelope drops validator text, so untrusted keys and the
-    // OAuth token never reach the wire; `AuthDecision`'s `Debug` already hides
-    // the body.
     enum Validated<'a> {
         Assign { discord_id: String, role_id: String },
         Add { discord_id: String },
@@ -2068,8 +1964,6 @@ async fn execute_member(
         }
         "guild.add_member" => match GuildAddMemberRequest::validate(&decision.body) {
             Ok(request) => {
-                // Presence only; the value stays transient for the Discord call
-                // below and is never stored or logged.
                 if require_field_str(&decision.body, "access_token").is_err() {
                     return reject(Failure::code(ErrorCode::Internal));
                 }
@@ -2131,8 +2025,6 @@ async fn execute_member(
         Ok(InternalClaim::NeedsReconciliation) => return reject(Failure::reconciliation()),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
-    // The claim is committed: every Discord call below runs after it, including
-    // the bot-identity read for the hierarchy check.
     let outcome = match validated {
         Validated::Supporter(policy, member, present) => {
             state.member.sync_supporter(policy, member, present).await
@@ -2145,9 +2037,6 @@ async fn execute_member(
                     return reject(Failure::reconciliation());
                 }
             };
-            // Revalidate against the same map the pre-claim check used, so the
-            // request reaching Discord is the pinned allowlist entry, not a
-            // retargeted mid-request edit.
             let request =
                 match RoleAssignRequest::validate(&decision.body, state.config.role_keys()) {
                     Ok(request) => request,
@@ -2199,7 +2088,6 @@ async fn execute_member(
                     );
                 }
             };
-            // Transient only: cloned for the single Discord PUT, never stored.
             let token = match require_field_str(&decision.body, "access_token") {
                 Ok(token) => token.to_owned(),
                 Err(_) => {
@@ -2223,7 +2111,6 @@ async fn execute_member(
                 }
             };
             let result = state.member.execute_add(guild_id, &request, &token).await;
-            // Drop the secret at once; the `String` lives only for this call.
             drop(token);
             result
         }
@@ -2552,10 +2439,6 @@ async fn moderate_channel(
         }
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
-    // Actor resolution and the shared channel-moderation service run inside
-    // the effect. Definitive refusals become terminal receipts; snapshot,
-    // transport and rate-limit uncertainty stays fenced. Keep the caller-
-    // correlated `id` for logs and wire responses, but use an owned ledger id.
     let now_ms = now_ms() as i64;
     let ledger_id = two_bot_core::internal_actions::new_request_id(now_ms as u64, &rand::random());
     let now = format_iso_millis(now_ms);
@@ -2665,15 +2548,9 @@ fn moderate_channel_terminal(
             stop_reason,
             ..
         } => {
-            // Bounded receiver counter (TOG-20119): channel-moderation
-            // successes return here, bypassing `terminal` like the member
-            // path above, so they count here. Failures count in `terminal`.
             metrics::global().internal_action(internal_family(action_label), "executed");
             let wire_outcome = channel_action_outcome(action).unwrap_or(outcome);
             let mut result = json!({"outcome": wire_outcome});
-            // Purge surfaces its deleted count; other verbs report no count.
-            // A fresh purge carries the planner count, a replay carries the
-            // stored receipt count, and a zero count never serializes.
             let count = affected.filter(|n| *n > 0).map_or_else(
                 || {
                     if wire_outcome == "purged" && stored_affected > 0 {
@@ -2821,15 +2698,12 @@ async fn mutate_event(
         Ok(mapped) => mapped,
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
-    // Cancel names a mapped key, never a raw Discord id: no mapping means no
-    // Discord call, exactly like the read path.
     let event_id = match (upsert, mapped) {
         (true, mapped) => mapped,
         (false, Some(event_id)) => Some(event_id),
         (false, None) => return reject(Failure::from_action(unmapped_event_key(&event_key))),
     };
     let target_id = match event_id.as_deref() {
-        // Creates name no event yet: the guild alone is the audit subject.
         None => None,
         Some(id) => match DiscordId::new(id) {
             Ok(id) => Some(id),
@@ -2879,14 +2753,6 @@ async fn mutate_event(
         Ok(InternalClaim::NeedsReconciliation) => return reject(Failure::reconciliation()),
         Err(_) => return reject(Failure::code(ErrorCode::Internal)),
     };
-    // Shutdown stops new mutation effects here, after the claim: replay,
-    // in-flight and reconciliation answers above keep working through drain.
-    // No effect has run at this point, and none can be running (only the
-    // freshly claimed owner ever proceeds), so the claim is released exactly
-    // like a pre-effect admission refusal and the same key may retry after
-    // restart. A failed release keeps the fence occupied instead. Only this
-    // provably-never-sent refusal releases; cancelling work already underway
-    // never does.
     if state.draining.load(Ordering::SeqCst) {
         if let Err(release_error) = state.store.release_proven_not_sent(claim).await {
             log_terminal_persist_failed(action, "release", release_error);
@@ -2910,16 +2776,11 @@ async fn mutate_event(
                 .map(DiscordId::new)
             {
                 Some(Ok(event_id)) => event_id,
-                // The executor only returns normalized mirror rows, so an
-                // unreadable id is an unknown outcome, never a receipt.
                 _ => {
                     mark_unknown_best_effort(&state.store, &claim, action).await;
                     return reject(Failure::reconciliation());
                 }
             };
-            // Upsert registers (or re-points) the key only after Discord
-            // confirms; cancel retains the mapping so a later edit cannot
-            // silently recreate the event.
             if upsert {
                 if let Err(put_error) = state
                     .store
@@ -2938,8 +2799,6 @@ async fn mutate_event(
                 stop_reason: None,
             };
             if let Err(finish_error) = state.store.finish(&claim, &response).await {
-                // Do not return success before its audit/receipt is committed.
-                // An unavailable store leaves the existing claim occupied.
                 log_terminal_persist_failed(action, "finish", finish_error);
                 mark_unknown_best_effort(&state.store, &claim, action).await;
                 return reject(Failure::reconciliation());
@@ -2947,15 +2806,6 @@ async fn mutate_event(
             state.terminal(response, false, id, key.clone(), action)
         }
         Err(error) => {
-            // A local admission refusal proves nothing was sent, so the claim
-            // is released and the same key may retry. An admission storage
-            // failure is typed the same way: `admit()` never issued a permit,
-            // so nothing reached the wire; the wire error stays `internal`
-            // (see `EventActionError::is_admission_storage`), never
-            // `discord_unavailable` and never `needs_reconciliation`. A 429
-            // proves no effect and, like announcements, is recorded as a
-            // refusal, never resent. Anything uncertain retains the fence for
-            // reconciliation.
             if matches!(error, EventActionError::Discord(DiscordError::Guard(_)))
                 || error.is_admission_blocked()
                 || error.is_admission_storage()
@@ -3283,11 +3133,6 @@ async fn import_automations(
         Ok(actor) => actor.to_owned(),
         Err(error) => return reject(Failure::from_action(error)),
     };
-    // The import document rides top-level alongside `action`/`actor_id`:
-    // `{action, actor_id, commands, version?, schedules?, overwrite?}`.
-    // `parse_import_document` reads only the document fields, so routing keys
-    // are ignored without a second parser. Bare-array MEE6 travels as an
-    // object with a `commands` array.
     let parsed =
         match parse_import_document(&Value::Object(decision.body.clone()), max_import_entries()) {
             Ok(parsed) => parsed,
@@ -3455,8 +3300,6 @@ fn parse_stored_import_outcome(
     }
     let conflicts: Vec<String> = match reason {
         Some(names) => serde_json::from_str(names).ok()?,
-        // Rows predating the conflict-names edge carry no reason; with a
-        // zero count the empty list is still the verbatim first result.
         None if conflict_count == 0 => Vec::new(),
         None => return None,
     };
@@ -3613,8 +3456,6 @@ fn wire_headers(headers: &HeaderMap) -> Result<WireHeaders<'_>, Failure> {
         }
     }
     let required = |name, max| {
-        // A whitespace-only value carries no credential material: treat it as
-        // the existing missing-header refusal (`unauthorized`), not as present.
         one_header(headers, name, max)?
             .filter(|v| !v.trim().is_empty())
             .ok_or_else(|| Failure::code(ErrorCode::Unauthorized))
@@ -3649,7 +3490,6 @@ impl Failure {
     }
 
     fn from_action(error: ActionError) -> Self {
-        // Do not forward message/log_reason: validators may echo request data.
         let mut failure = Self::code(error.code);
         failure.retry_after = error.retry_after_secs;
         failure

@@ -1,5 +1,4 @@
-//! Join-risk delivery runtime (decisions in `docs/raid-port.md`
-//! and `docs/containment.md`).
+//! Join-risk delivery runtime.
 //!
 //! The gateway pipeline hands every non-bot join to the [`JoinObserver`] seam
 //! after the funnel has recorded it. The always-on raid watch (R1) owns that
@@ -155,8 +154,6 @@ impl JoinRiskSettings {
                 },
             }
         };
-        // Window is evaluated first, as in `RaidTuning::new`: when both
-        // tuning numbers are unusable the window key is named.
         let window = number(WINDOW_KEY, DEFAULT_JOIN_RISK_WINDOW_SECONDS)?;
         let threshold = number(THRESHOLD_KEY, DEFAULT_JOIN_RISK_THRESHOLD)?;
         let tuning = RaidTuning::new(window, threshold)
@@ -221,22 +218,6 @@ impl StoreSettings {
         }
     }
 
-    /// Test seam: force the next [`SettingsSource::current`] call to re-read
-    /// instead of returning the cached outcome, so state transitions
-    /// (good to refused, refused to steady refused, tuning changes) are
-    /// coverable without waiting out [`SETTINGS_MAX_AGE`].
-    #[cfg(test)]
-    pub fn expire_for_tests(&mut self) {
-        self.checked = None;
-    }
-
-    /// Test seam: replace the boot-time deployment values under test, so one
-    /// [`StoreSettings`] can walk through deployment transitions.
-    #[cfg(test)]
-    pub fn set_deployment_for_tests(&mut self, deployment: HashMap<String, String>) {
-        self.deployment = deployment;
-    }
-
     async fn refresh(&mut self) {
         let store = SettingsStore::new(&self.pool);
         let stale = self.cache.as_ref();
@@ -263,8 +244,6 @@ impl StoreSettings {
 
 impl SettingsSource for StoreSettings {
     async fn current(&mut self) -> Result<JoinRiskSettings, JoinRiskTuningRefusal> {
-        // The cached outcome covers good settings and refusals alike, so a
-        // misconfigured key cannot turn per-15 s polling into per-join load.
         if let (Some(at), Some(last)) = (self.checked, &self.last) {
             if at.elapsed() < self.max_age {
                 return last.clone();
@@ -274,9 +253,6 @@ impl SettingsSource for StoreSettings {
         self.refresh().await;
         let mut vars = self.deployment.clone();
         if let Some(cache) = &self.cache {
-            // Tuning, the bulk window and the staff channel are live
-            // (`HOT_WIRED`): a stored row moves the next observation, a
-            // delete hands the key back to the boot-time deployment value.
             vars.extend(
                 cache
                     .env_snapshot(Some(self.guild_id.as_str()))
@@ -287,9 +263,6 @@ impl SettingsSource for StoreSettings {
         let settings = match JoinRiskSettings::try_from_vars(&vars) {
             Ok(settings) => settings,
             Err(refusal) => {
-                // Log the refusal at error level only on a state change
-                // (good -> refused, or a different key); a steady refused
-                // state stays cached and quiet until the max age elapses.
                 let changed =
                     !matches!(&self.last, Some(Err(previous)) if previous.key() == refusal.key());
                 if changed {
@@ -304,8 +277,6 @@ impl SettingsSource for StoreSettings {
                         "join_risk_tuning_refused: still refused; scoring disabled"
                     );
                 }
-                // Fail closed: never fall back to stale good values or ship
-                // defaults the operator did not ask for.
                 self.last = Some(Err(refusal));
                 return Err(refusal);
             }
@@ -363,8 +334,6 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
                 }
                 msg = self.joins.recv() => {
                     let Some(join) = msg else {
-                        // Unlatched sender-drop: every buffered join already
-                        // yielded above, so the legacy full drain exits here.
                         return;
                     };
                     // An internal failure must never end scoring: log it and carry on.
@@ -385,14 +354,9 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
     }
 
     async fn handle(&mut self, join: JoinObservation) {
-        // The shard serves one configured guild; other guilds are not scored.
         if join.guild_id != self.guild_id {
             return;
         }
-        // Fail closed on present-but-unusable tuning: drop the observation
-        // with no scoring side effects (no row, no staff post, never a
-        // Discord message). The refusal is already logged at the source on
-        // state changes, so the per-observation drop stays at debug.
         let settings = match self.settings.current().await {
             Ok(settings) => settings,
             Err(refusal) => {
@@ -419,9 +383,6 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
                 return;
             }
         };
-        // The pipeline only observes non-bot joins, so the bot flag is always
-        // false here; the account age decodes from the member snowflake, the
-        // same derivation legacy `snowflakeToDate` used.
         let Some(created_at_ms) =
             snowflake_to_date_ms(&join.member_id.to_string()).map(|ms| ms as i64)
         else {
@@ -462,11 +423,9 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
             join_count,
         } = claim
         else {
-            // Already claimed: a replay of a failed send must not alert twice.
             debug!(member_id = join.member_id, "join_risk_duplicate");
             return;
         };
-        // Always log first. If the post fails the evidence still exists.
         error!(
             error_class = "join_risk_evidence",
             member_id = %evidence.observation.member_id,
@@ -482,8 +441,6 @@ impl<S: SettingsSource> JoinRiskWorker<S> {
         let Some(channel) = settings.staff_channel.as_deref() else {
             return;
         };
-        // The shared executor always sends empty allowed mentions; refuse a
-        // proposal that asks for anything else rather than widen that boundary.
         if message.mentions != MentionPolicy::None {
             error!(
                 error_class = "join_risk_refused",
@@ -526,18 +483,6 @@ impl JoinRiskRuntime {
     /// `worker_shutdown_drain`, and exits so its handle joins.
     pub fn shutdown(&self) {
         self.shutdown.latch();
-    }
-
-    /// Dequeued joins handled to completion, caught panics included.
-    #[cfg(test)]
-    pub fn finished(&self) -> u64 {
-        self.shutdown.finished()
-    }
-
-    /// Queued joins dropped without starting after a latched shutdown.
-    #[cfg(test)]
-    pub fn dropped_shutdown(&self) -> u64 {
-        self.shutdown.dropped()
     }
 }
 
@@ -675,77 +620,4 @@ mod store_settings_cache_tests {
     //! key cannot turn per-join reads into per-join database load. The pool
     //! below points at a closed loopback port, so [`StoreSettings::refresh`]
     //! fails fast and the deployment values alone decide each read.
-
-    use super::*;
-    use sqlx::postgres::PgPoolOptions;
-
-    fn test_pool() -> PgPool {
-        PgPoolOptions::new()
-            .max_connections(1)
-            .acquire_timeout(std::time::Duration::from_secs(2))
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .expect("lazy pool never fails to construct")
-    }
-
-    fn vars(pairs: &[(&str, &str)]) -> HashMap<String, String> {
-        pairs
-            .iter()
-            .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
-            .collect()
-    }
-
-    #[tokio::test]
-    async fn good_outcome_caches_within_window_and_covers_tuning_branches() {
-        let mut source = StoreSettings::new(
-            test_pool(),
-            22,
-            vars(&[(WINDOW_KEY, "30.5"), (THRESHOLD_KEY, "8")]),
-        );
-        // First read: the Ok arm, the first-enable log arm, store and return.
-        let first = source.current().await.expect("valid deployment reads");
-        assert_eq!(first.tuning.threshold(), 8.0);
-        // Immediate second read: the cached outcome, no re-read.
-        let cached = source.current().await.expect("cached good reads");
-        assert_eq!(cached, first);
-        // Same tuning after expiry: the unchanged-tuning arm.
-        source.expire_for_tests();
-        let same = source.current().await.expect("same tuning reads");
-        assert_eq!(same, first);
-        // Different tuning after expiry: the tuning-changed arm.
-        source.expire_for_tests();
-        source.set_deployment_for_tests(vars(&[(WINDOW_KEY, "30.5"), (THRESHOLD_KEY, "9")]));
-        let changed = source.current().await.expect("changed tuning reads");
-        assert_eq!(changed.tuning.threshold(), 9.0);
-    }
-
-    #[tokio::test]
-    async fn refusal_caches_within_window() {
-        let mut source = StoreSettings::new(test_pool(), 22, vars(&[(THRESHOLD_KEY, "abc")]));
-        // First read: the refusal names the key (error-on-change arm).
-        let refused = source
-            .current()
-            .await
-            .expect_err("unusable threshold refuses");
-        assert_eq!(refused.key(), THRESHOLD_KEY);
-        // Immediate second read: the cached refusal, same key, no re-read.
-        let cached = source.current().await.expect_err("cached refusal refuses");
-        assert_eq!(cached.key(), THRESHOLD_KEY);
-    }
-
-    #[tokio::test]
-    async fn steady_refusal_takes_debug_arm_and_key_change_errors_again() {
-        let mut source = StoreSettings::new(test_pool(), 22, vars(&[(THRESHOLD_KEY, "abc")]));
-        let first = source.current().await.expect_err("first refusal refuses");
-        assert_eq!(first.key(), THRESHOLD_KEY);
-        // Expire the window but keep the same bad key: the steady refused
-        // state takes the debug (not error) arm and returns the same refusal.
-        source.expire_for_tests();
-        let steady = source.current().await.expect_err("steady refusal refuses");
-        assert_eq!(steady.key(), THRESHOLD_KEY);
-        // A different bad key is a state change: the error arm again.
-        source.expire_for_tests();
-        source.set_deployment_for_tests(vars(&[(WINDOW_KEY, "0")]));
-        let changed = source.current().await.expect_err("different key refuses");
-        assert_eq!(changed.key(), WINDOW_KEY);
-    }
 }

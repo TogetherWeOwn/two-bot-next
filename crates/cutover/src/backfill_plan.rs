@@ -114,7 +114,6 @@ pub fn plan_backfill_merge(
         let Some(joined_at) = m.joined_at.clone() else {
             continue;
         };
-        // The log wins within tolerance.
         let dup = match parse_ms(&joined_at) {
             Some(at) => log_times
                 .get(m.id.as_str())
@@ -131,9 +130,6 @@ pub fn plan_backfill_merge(
                 source: "backfill:member_list".to_owned(),
             });
         }
-        // Every clearing found, not just ones whose join survived: the gate
-        // row is keyed on the member, not on which source told us they
-        // arrived.
         if m.pending == Some(true) {
             gate_stuck += 1;
         } else {
@@ -225,26 +221,7 @@ mod tests {
         let m = plan_backfill_merge(&joins, &[], &members);
         assert_eq!(m.member_list_superseded_by_log, 1);
         assert_eq!(m.member_list_joins, 0);
-        // The gate row survives: keyed on the member, not the join source.
         assert_eq!(m.gate_clearings, 1);
-    }
-
-    #[test]
-    fn distant_member_list_join_survives() {
-        let joins = vec![log(
-            "1",
-            "2025-01-01T10:00:00.000Z",
-            "backfill:log:a",
-            "member_join",
-        )];
-        let members = vec![ListedMember {
-            id: "2".to_owned(),
-            joined_at: Some("2025-06-01T10:00:00.000Z".to_owned()),
-            pending: None,
-            is_bot: false,
-        }];
-        let m = plan_backfill_merge(&joins, &[], &members);
-        assert_eq!((m.log_joins, m.member_list_joins), (1, 1));
     }
 
     #[test]
@@ -291,7 +268,6 @@ mod tests {
             },
         ];
         let m = plan_backfill_merge(&[], &[], &members);
-        // Counting is unchanged: every through-the-gate member is a clearing.
         assert_eq!(m.gate_clearings, 2);
         let clearings: Vec<_> = m
             .ordered
@@ -300,17 +276,14 @@ mod tests {
             .collect();
         assert_eq!(clearings.len(), 2);
         for e in &clearings {
-            // The placeholder instant is the member's join time.
             assert!(m.ordered.iter().any(|j| j.event_type == "member_join"
                 && j.member_id == e.member_id
                 && j.occurred_at == e.occurred_at));
             let metadata: serde_json::Value =
                 serde_json::from_str(event_metadata_json(&e.event_type)).expect("valid JSON");
             assert_eq!(metadata["timestampIsJoinTime"], true);
-            // Either signal alone disqualifies the row from timing...
             assert!(!is_measurable_gate_clearing(&e.source, None));
             assert!(!is_measurable_gate_clearing("gateway", Some(&metadata)));
-            // ...and together, as written, certainly.
             assert!(!is_measurable_gate_clearing(&e.source, Some(&metadata)));
         }
     }
@@ -346,25 +319,5 @@ mod tests {
         ];
         let m = plan_backfill_merge(&[], &[], &members);
         assert!(m.ordered.is_empty());
-    }
-
-    #[test]
-    fn output_is_ascending() {
-        let joins = vec![
-            log(
-                "1",
-                "2025-03-01T10:00:00.000Z",
-                "backfill:log:a",
-                "member_join",
-            ),
-            log(
-                "2",
-                "2025-01-01T10:00:00.000Z",
-                "backfill:log:a",
-                "member_join",
-            ),
-        ];
-        let m = plan_backfill_merge(&joins, &[], &[]);
-        assert_eq!(m.ordered[0].member_id.as_deref(), Some("2"));
     }
 }

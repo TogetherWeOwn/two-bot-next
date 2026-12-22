@@ -17,9 +17,6 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
     let guild = 100_000_000_000_000_001;
     let now = OffsetDateTime::now_utc();
 
-    // Both message key shapes can exist during catch-up. Voice includes a
-    // day-boundary crossing, a mute update, a channel move, a fresh IDENTIFY
-    // and a long gap after a potentially missed leave.
     sqlx::query(
         "INSERT INTO event_store
              (guild_id, event_type, event_time, user_id, channel_id, message_id, dedup_key)
@@ -77,7 +74,6 @@ async fn rolls_up_retained_events_and_reflects_privacy_changes() {
     );
     assert_eq!(report.text_channels[0].total, 3);
 
-    // Keep these captures physically present so the reader must apply privacy.
     sqlx::query(
         "INSERT INTO event_store
              (guild_id, event_type, event_time, user_id, channel_id, message_id, dedup_key,

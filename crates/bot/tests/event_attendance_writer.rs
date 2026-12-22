@@ -30,7 +30,6 @@ async fn mapped_gateway_opens_respect_privacy_and_replay() {
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
         .await
         .unwrap();
-    // Await teardown before propagating an assertion failure from the fixture.
     let result = tokio::spawn(exercise_writer(db.pool().clone())).await;
     db.close().await.unwrap();
     result.unwrap();

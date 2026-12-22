@@ -63,9 +63,6 @@ pub async fn claim_event_voice_channel(
         .bind(event_id)
         .fetch_all(&mut *tx)
         .await?;
-    // The bool API cannot silently substitute an identity: the caller later
-    // binds with the same immutable instance. A stale/wrong instance loses.
-    // Legacy claims remain possible, but cannot create lifecycle evidence.
     let (starts_at, ends_at) = match windows.as_slice() {
         [] => (starts_at, ends_at),
         [(instance, start, end, true)] if *instance == instance_starts_at => (*start, *end),
@@ -91,9 +88,6 @@ pub async fn claim_event_voice_channel(
         tx.commit().await?;
         return Ok(true);
     }
-    // Conflict: refresh the schedule and conditionally take a `NULL` lease.
-    // Both `CASE` arms read the pre-update row, so `updated_at` moves only
-    // on an actual re-lease, never on a loss.
     let held: Option<String> = sqlx::query_scalar(
         "UPDATE event_voice_channels
          SET starts_at = $3,

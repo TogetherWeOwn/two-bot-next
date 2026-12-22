@@ -1,5 +1,3 @@
-// Live transports for the protected staging self-move proof. Fixture, session and
-// observer values come from protected secrets at run time and never reach a log.
 import { lstatSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -22,10 +20,8 @@ const READ_MESSAGE_HISTORY = 1n << 16n;
 const CONNECT = 1n << 20n;
 const DEPARTURE_POLL_MS = 1000;
 const MAX_RECEIPT_FILE_BYTES = 64 * 1024;
-// The control bearer goes only to the staging Worker the Web transport also pins.
 const STAGING_WORKER_ORIGINS = ["https://two-bot-next-staging.5150.workers.dev", "https://two-bot-next-staging.5150.workers.dev/"];
 const liveInputs = new WeakSet();
-// Captured at load: a later process-wide mock of fetch or the clock cannot pass as live.
 const REAL_FETCH = globalThis.fetch;
 const REAL_NOW = Date.now;
 const deepFreeze = (value) => {
@@ -62,7 +58,7 @@ async function readBounded(response, limit, signal) {
   return new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks));
 }
 
-// JSON.parse keeps only the last duplicate key. Refuse any body whose wire keys collapsed.
+// JSON.parse keeps only the last duplicate key.
 function parseStrict(text) {
   const body = JSON.parse(text);
   const wireKeys = Array.from(text.matchAll(/"(?:[^"\\]|\\[\s\S])*"(\s*:)?/g)).filter((token) => token[1]).length;
@@ -76,17 +72,13 @@ function parsedKeyCount(value) {
   return children + (Array.isArray(value) ? 0 : Object.keys(value).length);
 }
 
-/** The fixture member's staging Web session. `request` serves only the companion and returns
- * the unmodified Fetch response; `move` submits one destination-only self-move, never retried. */
 export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.fetch }) {
-  // The signed cookie value only: no separators, whitespace or attributes.
   if (!snowflake(discordId) || typeof cookie !== "string" || !/^[\x21\x23-\x2b\x2d-\x3a\x3c-\x5b\x5d-\x7e]{16,4096}$/.test(cookie)
     || typeof fetch !== "function") throw unconfirmed();
   const header = `${SESSION_COOKIE}=${cookie}`;
   const send = (url, { method, headers: given, body, signal, cache, duplex }) => {
     const headers = new Headers(given);
     headers.set("cookie", header);
-    // Allowlisted options only (no caller dispatcher), and never follow a redirect with the cookie.
     return fetch(url, { method, headers, body, signal, cache, duplex, redirect: "error" });
   };
   return Object.freeze({
@@ -122,14 +114,12 @@ export function stagingVoiceWebSession({ discordId, cookie, fetch = globalThis.f
   });
 }
 
-// One failed read cancels its siblings so none outlives the checkpoint.
 function together(outer, start) {
   const controller = new AbortController();
   const signal = outer ? AbortSignal.any([outer, controller.signal]) : controller.signal;
   return Promise.all(start(signal)).finally(() => controller.abort());
 }
 
-/** Effective member permissions in one guild channel, per Discord's documented order. */
 export function memberChannelPermissions({ guild, member, channel, discordId, now }) {
   if (guild.owner_id === discordId) return { admin: true, permissions: 0n };
   const roles = new Map(guild.roles.map((role) => [role.id, bits(role.permissions)]));
@@ -138,14 +128,12 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   if (everyone === undefined) throw unconfirmed();
   let base = everyone;
   for (const id of member.roles) {
-    // A role missing from the guild read is an incomplete response, not zero permissions.
     if (!roles.has(id)) throw unconfirmed();
     base |= roles.get(id);
   }
   if ((base & ADMINISTRATOR) !== 0n) return { admin: true, permissions: base };
 
   const overwrites = channel.permission_overwrites;
-  // An unreadable overwrite could hide a deny. Refuse it rather than skip it.
   if (!Array.isArray(overwrites) || !overwrites.every((entry) => (entry?.type === 0 || entry?.type === 1)
     && snowflake(entry.id)) || new Set(overwrites.map((entry) => entry.id)).size !== overwrites.length) throw unconfirmed();
   const apply = (value, overwrite) => overwrite ? (value & ~bits(overwrite.deny)) | bits(overwrite.allow) : value;
@@ -155,7 +143,7 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   const combine = (field) => roleOverwrites.reduce((sum, entry) => sum | bits(entry[field]), 0n);
   permissions = (permissions & ~combine("deny")) | combine("allow");
   permissions = apply(permissions, overwrites.find((entry) => entry.type === 1 && entry.id === discordId));
-  // A timed-out member keeps only view and history. Discord sends null for no timeout; refuse anything unreadable.
+  // A timed-out member keeps only view and history. Discord sends null for no timeout.
   const until = member.communication_disabled_until;
   const timeout = typeof until === "string" && DISCORD_TIME.test(until) ? Date.parse(until) : until === null ? 0 : NaN;
   if (until !== null && !(timeout > 0)) throw unconfirmed();
@@ -163,8 +151,6 @@ export function memberChannelPermissions({ guild, member, channel, discordId, no
   return { admin: false, permissions };
 }
 
-/** Read-only Discord REST observer pinned to the fixture, using a bot other than the one under
- * test. `announce` receives fixed checkpoint names only, for the member's custodian. */
 export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis.fetch, now = Date.now,
   announce = () => {}, pause = (ms, signal) => sleep(ms, undefined, { signal }) }) {
   const { guildId, discordId } = fixture ?? {};
@@ -173,10 +159,8 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
     || channelIds.length !== 2 || typeof token !== "string" || !/^[\x21-\x7e]{50,200}$/.test(token)) throw unconfirmed();
 
   async function get(path, signal, { allowUnknownVoiceState = false } = {}) {
-    // Transport and parser errors can echo private values. Report only the fixed refusal.
     const response = await fetch(`${DISCORD_API}${path}`, { redirect: "error", cache: "no-store", signal,
       headers: { authorization: `Bot ${token}`, "user-agent": USER_AGENT, accept: "application/json" } }).catch(refuse);
-    // A collapsed duplicate key (for example two error codes) is not evidence.
     const body = await readBounded(response, MAX_DISCORD_BYTES, signal).then(parseStrict).catch(refuse);
     if (response.status === 404 && allowUnknownVoiceState && body?.code === UNKNOWN_VOICE_STATE) return null;
     if (response.status !== 200 || body === null || typeof body !== "object") throw unconfirmed();
@@ -186,8 +170,7 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
   async function connectedChannel(signal) {
     const state = await get(`/guilds/${guildId}/voice-states/${discordId}`, signal, { allowUnknownVoiceState: true });
     if (state === null) return null;
-    // Only Discord's Unknown Voice State reply confirms a disconnect. Occupancy
-    // outside the fixture rooms is not evidence for this proof.
+    // Only Discord's Unknown Voice State reply confirms a disconnect.
     if (state.user_id !== discordId || (state.guild_id !== undefined && state.guild_id !== guildId)
       || !channelIds.includes(state.channel_id)) throw unconfirmed();
     return state.channel_id;
@@ -221,11 +204,9 @@ export function stagingVoiceDiscordObserver({ fixture, token, fetch = globalThis
       return { source, destination };
     },
     async observe({ checkpoint, channelId, signal: given } = {}) {
-      // The caller's deadline bounds every read; the adapter caps a checkpoint at 20 seconds too.
       if (!(given instanceof AbortSignal)) throw unconfirmed();
       const signal = AbortSignal.any([given, AbortSignal.timeout(CHECKPOINT_MS)]);
       announce(checkpoint);
-      // At before:not_connected the custodian disconnects the member. Wait within this checkpoint's budget.
       while (checkpoint === "before:not_connected" && await connectedChannel(signal) !== null) {
         await pause(DEPARTURE_POLL_MS, signal);
       }
@@ -247,12 +228,6 @@ function protectedJson(env, name) {
   return deepFreeze(JSON.parse(value));
 }
 
-/**
- * Bind the protected live inputs for `runStagingVoiceMoveEntry`. Secrets carry
- * the fixture, the member's Web session, the observer token, the independent
- * Web revision pin and Web Operations' qualification with its soak receipt.
- * The prior rehearsal's retained lease artifact supplies the prior receipts.
- */
 export function bindLiveStagingVoiceMoveProvider(env, { fetch = REAL_FETCH, now = REAL_NOW,
   announce = () => {}, control } = {}) {
   return () => {
@@ -277,7 +252,6 @@ export function bindLiveStagingVoiceMoveProvider(env, { fetch = REAL_FETCH, now 
       expectedRevision,
       previousReady,
       previousOff,
-      // The move reply carries no revision, so re-confirm the pinned Web revision right before each move.
       webSession: Object.freeze({ ...session, async move(request) {
         await companion.readCurrent({ signal: request.signal });
         return session.move(request);
@@ -288,15 +262,12 @@ export function bindLiveStagingVoiceMoveProvider(env, { fetch = REAL_FETCH, now 
       control: control ?? ((args) => stagingUse({ ...args, url, token }, REAL_FETCH, undefined, REAL_NOW)),
       now,
     };
-    // Only real transports count as live evidence. Injected fakes stay mock.
-    // Frozen before branding, so no adapter can be swapped on a live-marked object.
     Object.freeze(inputs);
     if (fetch === REAL_FETCH && control === undefined && now === REAL_NOW) liveInputs.add(inputs);
     return inputs;
   };
 }
 
-/** True only for inputs this module's provider built over the real transports. */
 export function isLiveStagingVoiceMoveInputs(inputs) {
   return liveInputs.has(inputs);
 }

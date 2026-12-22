@@ -34,7 +34,6 @@ function matchesInventory(inventory: Inventory, source: InventorySource, pin: Pi
   if (inventory?.schema_version !== 1 || inventory.workflow_sha !== source.workflowSha
     || inventory.workflow_run_id !== source.runId) return false;
 
-  // Use the same observation window and readiness checks as the action transport.
   const { observed_at, worker, container, ownership } = inventory;
   const observed = typeof observed_at === "string" && UTC_OBSERVATION.test(observed_at) ? Date.parse(observed_at) : NaN;
   const age = Date.now() - observed;
@@ -54,10 +53,6 @@ function matchesInventory(inventory: Inventory, source: InventorySource, pin: Pi
     }, pin);
 }
 
-/** Compose the protected job with one already bound in-process instance.
- * A trusted host supplies the approved reservation and all collaborators.
- * This entry has no loader, ingress or live publication adapter.
- */
 export async function runStagingAutomodInstanceHost(options: ProtectedHost[0] = {}, wiring?: Wiring) {
   if (options.enabled !== true) return { verdict: "disabled" } as const;
   if (!wiring?.reservation?.pin || typeof wiring.readRun !== "function" || typeof wiring.readWorker !== "function"
@@ -124,6 +119,5 @@ export async function runStagingAutomodInstanceHost(options: ProtectedHost[0] = 
       },
     },
   });
-  // Still allow the protected caller to confirm and recover a concurrently issued lease.
   return preparationUnconfirmed && "code" in result && result.code === "lease_unconfirmed" ? UNCONFIRMED : result;
 }

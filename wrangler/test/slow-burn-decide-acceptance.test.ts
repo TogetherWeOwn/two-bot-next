@@ -8,15 +8,12 @@ import { test } from "node:test";
 import { parseAlertScrape } from "../src/metrics-scrape.ts";
 import { metricsLines } from "./fixtures/metrics.ts";
 
-// Protected acceptance coverage: exercise the CLI, not a second evaluator.
 const driver = fileURLToPath(new URL("../scripts/slow-burn-decide.mjs", import.meta.url));
 const now = 1_700_000_000;
 type Snapshot = { t: number; received: number; duplicate: number; fastMoves: number };
 type Verdict = { held: boolean; slow: boolean; fast: boolean; slowCovered: boolean; ring: Snapshot[] };
 
 function inputs(burning: boolean) {
-  // 25 joins / 300 s, one slow join when burning: 8x the 0.5% budget,
-  // above the existing slow threshold and below the fast threshold.
   const ring: Snapshot[] = Array.from({ length: 84 }, (_, i) => ({
     t: now - (84 - i) * 300,
     received: (i + 1) * 25,

@@ -1,7 +1,3 @@
-/** Command-drift guard: source grep for the binary, installed Wrangler help for
- * npm scripts. Never execute an operational command, connect to a database,
- * authenticate to Cloudflare, or read a token. Included in `npm test` / worker check.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync, mkdtempSync, rmSync, existsSync } from "node:fs";
@@ -49,8 +45,6 @@ function checkBinaryCommands(markdown: string): string[] {
     } else if (command) {
       const arm = dispatch.get(command);
       assert.ok(arm, `unimplemented binary subcommand: ${command}`);
-      // No-argument dispatch arms ignore trailing flags: never advertise those
-      // as controls. For restore, follow the handler into its actual parser.
       if (arm.args) {
         let parser = arm.handler === "crate::restore_drill::dispatch"
           ? rustFunction("dispatch", drill)
@@ -92,9 +86,9 @@ function scriptCommand(script: string, aliases: Record<string, string>): string[
 function checkWranglerCommands(markdown: string, aliases: Record<string, string>, helpFor: (prefix: string[]) => string): Set<string> {
   const checked = new Set<string>();
   for (const { script, args } of npmCommands(markdown)) {
-    if (script === "ci") continue; // Built-in npm installer, not an ops script.
+    if (script === "ci") continue;
     assert.ok(Object.hasOwn(aliases, script), `missing npm script: ${script}`);
-    if (script === "test") continue; // The only intentional non-Wrangler script.
+    if (script === "test") continue;
     const command = scriptCommand(script, aliases);
     const prefix = [...command, ...(["versions", "deployments", "containers"].includes(command[0]) ? args.slice(0, 1) : [])];
     assert.ok(prefix.length > 0 && prefix.every((part) => /^[a-z][a-z-]*$/.test(part)), `invalid Wrangler command: ${prefix.join(" ")}`);
@@ -137,7 +131,6 @@ test("operations runbook links readiness guidance without case-colliding filenam
   }
 });
 
-// Intentional typo fixtures prove this test does not silently skip new commands.
 test("binary runbook examples grep the selected dispatcher/parser, not help prose", () => {
   const commands = checkBinaryCommands(runbook);
   for (const command of ["gateway", "--help", "--healthcheck", "backup", "restore", "restore-drill", "backup-upload", "guild-config-snapshot", "guild-config-restore"]) {
@@ -156,8 +149,6 @@ test("Wrangler runbook examples exist in npm scripts and pinned CLI help", () =>
       const key = prefix.join(" ");
       const cached = helpCache.get(key);
       if (cached !== undefined) return cached;
-      // Only a validated command path + --help: no operational flags/values.
-      // Fresh HOME and minimal env prevent inherited auth profiles or secrets.
       const result = spawnSync(process.execPath, [new URL("wrangler/node_modules/wrangler/bin/wrangler.js", root).pathname, ...prefix, "--help"], {
         cwd: scratch,
         env: { PATH: process.env.PATH, HOME: scratch, XDG_CONFIG_HOME: scratch, WRANGLER_SEND_METRICS: "false", CI: "true" },
@@ -187,7 +178,7 @@ function checkLocalLinks(markdown: string): number {
   let checked = 0;
   for (const match of markdown.matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
     const href = match[1];
-    if (/^(?:https?:\/\/|\/TOG\/)/.test(href)) continue; // Offline check; not remote availability.
+    if (/^(?:https?:\/\/|\/TOG\/)/.test(href)) continue;
     const [path, anchor] = href.split("#");
     const target = new URL(path || "runbook.md", new URL("docs/", root));
     assert.ok(existsSync(target), `missing local runbook link: ${href}`);
@@ -203,17 +194,8 @@ function checkLocalLinks(markdown: string): number {
 
 test("runbook local file links and Markdown heading anchors resolve", () => {
   assert.ok(checkLocalLinks(runbook) > 20);
-  assert.ok(checkLocalLinks(read("docs/incident-tabletop-2026-10-01.md")) > 0);
-  assert.ok(checkLocalLinks(read("docs/incident-tabletop-2026-10-06.md")) > 0);
   assert.throws(() => checkLocalLinks("[missing](does-not-exist.md)"), /missing local/);
   assert.throws(() => checkLocalLinks("[missing](#does-not-exist)"), /missing runbook heading/);
-});
-
-test("public tabletop evidence contains no private tracker references", () => {
-  for (const doc of ["docs/incident-tabletop-2026-10-01.md", "docs/incident-tabletop-2026-10-06.md"]) {
-    assert.doesNotMatch(read(doc),
-      /\b(?:TOG|PAP)-\d+\b|\/(?:TOG|PAP)\/(?:issues|agents|projects|approvals|runs)\//);
-  }
 });
 
 test("incident playbooks cite emitted metrics and selected literal log messages", () => {
@@ -243,8 +225,6 @@ test("incident playbooks cite emitted metrics and selected literal log messages"
   }
 });
 
-// Documentation regression guards, not proof of runtime behavior, a deployed
-// control or recovery. Fixtures also reject stale claims beside corrected prose.
 const incidentContracts: [string, string, string, string][] = [
   ["persistent containment", "persistent ownership fence", "no authenticated HTTP stop route or persistent incident-pause control", "wrangler/src/ownership.ts"],
   ["activated writers", "Moderation and automod are implemented and gated", "these moderation action slices and Worker flag forwarding are absent", "wrangler/src/container-env.ts"],
@@ -276,31 +256,11 @@ for (const contract of incidentContracts) {
   const [name, claim, stale] = contract;
   test(`incident guidance preserves ${name} rather than historical absence claims`, () => {
     checkIncidentContract(runbook, contract);
-    // Replacing all wrapped/repeated corrective prose must fail, and adding
-    // the old claim beside the correction must not silently pass either.
     assert.throws(() => checkIncidentContract(runbook.replace(/\s+/g, " ").replaceAll(claim, stale), contract),
       /missing current incident contract/);
     assert.throws(() => checkIncidentContract(`${runbook}\n${stale}`, contract), /stale incident claim/);
   });
 }
-
-test("historical tabletop cannot substitute for current wiring or staging acceptance", () => {
-  const history = read("docs/incident-tabletop-2026-10-01.md");
-  assert.match(history, /historical findings at the October-1 source baseline/);
-  assert.match(history, /not current\s+wiring guidance/);
-  assert.match(history, /Local source walkthrough completed; staging walkthrough blocked/);
-  assert.match(history, /successful source tests do not fill this gate/);
-});
-
-test("staging tabletop record stays a dry run with explicit open gaps", () => {
-  const record = read("docs/incident-tabletop-2026-10-06.md");
-  assert.match(record, /no outage was injected/);
-  assert.match(record, /It is not cutover acceptance/);
-  assert.match(record, /## Gaps found/);
-  assert.match(record, /Image provenance for this head is unproven/);
-  assert.ok(runbook.includes("(incident-tabletop-2026-10-06.md)"), "runbook must link the staging record");
-  assert.doesNotMatch(record, /(?:token|secret)\s*[:=]\s*[A-Za-z0-9_-]{16,}/i);
-});
 
 test("ownership runbook examples use only the covered staging control client", () => {
   const commands = shellCommands(runbook).filter((line) => line.startsWith("node "));

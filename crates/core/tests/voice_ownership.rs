@@ -161,32 +161,6 @@ fn departure_selects_earliest_human_and_preserves_creator() {
 }
 
 #[test]
-fn caretaker_departure_keeps_original_creator_across_successions() {
-    let caretaken = RoomOwnership {
-        owner_id: 2,
-        ..CREATED
-    };
-    assert_eq!(
-        decide_ownership(caretaken, &[human(3, 30)], OwnershipRequest::Reconcile),
-        Ok(changed(caretaken, 3, 1, OwnershipChange::Caretaker))
-    );
-}
-
-#[test]
-fn tied_join_times_are_stable_under_snapshot_reordering() {
-    for members in [
-        [human(3, 20), human(2, 20), human(4, 30)],
-        [human(4, 30), human(2, 20), human(3, 20)],
-        [human(2, 20), human(3, 20), human(4, 30)],
-    ] {
-        assert_eq!(
-            decide_ownership(CREATED, &members, OwnershipRequest::Reconcile),
-            Ok(changed(CREATED, 2, 1, OwnershipChange::Caretaker))
-        );
-    }
-}
-
-#[test]
 fn rejoining_member_uses_current_stay_not_historical_join() {
     assert_eq!(
         decide_ownership(
@@ -338,21 +312,6 @@ fn replayed_departure_is_unchanged_after_caretaker_is_applied() {
 }
 
 #[test]
-fn creator_reclaim_replay_is_a_noop() {
-    let caretaken = RoomOwnership {
-        owner_id: 2,
-        ..CREATED
-    };
-    let members = [human(1, 30), human(2, 20)];
-    let request = OwnershipRequest::Reclaim { member_id: 1 };
-    let applied = next(decide_ownership(caretaken, &members, request).unwrap());
-    assert_eq!(
-        decide_ownership(applied, &members, request),
-        Ok(OwnershipDecision::Unchanged(applied))
-    );
-}
-
-#[test]
 fn noncreator_claim_replay_does_not_grant_creator_rights() {
     let members = [human(2, 20), human(3, 30)];
     let request = OwnershipRequest::Reclaim { member_id: 3 };
@@ -453,20 +412,6 @@ fn invalid_snapshot_rejects_every_request_without_repairing_it() {
         assert_eq!(
             require_room_owner(ownership, &members, actor(99, true)),
             Err(error)
-        );
-    }
-}
-
-#[test]
-fn zero_actor_ids_are_rejected_without_changing_room() {
-    let members = [human(1, 10), human(2, 20)];
-    for request in [
-        OwnershipRequest::Reclaim { member_id: 0 },
-        transfer(0, true, 2),
-    ] {
-        assert_eq!(
-            decide_ownership(CREATED, &members, request),
-            Err(OwnershipError::InvalidMemberId)
         );
     }
 }

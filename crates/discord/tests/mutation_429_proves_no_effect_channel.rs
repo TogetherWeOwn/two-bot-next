@@ -40,7 +40,6 @@ const CHANNEL: &str = "222222222222222222";
 const ACTOR: &str = "333333333333333333";
 const TIME: &str = "2026-09-30T00:00:00.000Z";
 
-// Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
     two_bot_testsupport::rustls_provider()
@@ -83,8 +82,6 @@ async fn single_delete_429_releases_attempt_for_same_key_retry() {
             .code,
         ErrorCode::RateLimited
     );
-    // A rate-limited delete proves no effect: both fences release, so the
-    // same key is a real second attempt and the lane is free for others.
     assert_reservations(&db, 0).await;
     let retry = exec
         .execute(&req, &actor(), "single-429", "single-429-key", TIME)
@@ -187,8 +184,6 @@ async fn channel_overwrite_429_releases_attempt_and_retires_only_its_seed() {
             .code,
         ErrorCode::RateLimited
     );
-    // The refused first PUT never changed the overwrite, so its new seed is
-    // retired exactly like a 403 refusal; the lane itself is released.
     assert!(db.store().get_lockdown(CHANNEL).await.unwrap().is_none());
     assert_reservations(&db, 0).await;
     assert_eq!(
@@ -277,8 +272,6 @@ async fn unlock_429_releases_lane_but_preserves_recovery_seed() {
             .code,
         ErrorCode::RateLimited
     );
-    // The lane releases so /unlock stays reachable, but the recovery seed is
-    // untouched: a later unlock still restores the exact original masks.
     assert_eq!(
         db.store().get_lockdown(CHANNEL).await.unwrap(),
         Some(original)
@@ -322,7 +315,6 @@ async fn lockdown_429_preserves_prior_seed_while_releasing_the_lane() {
             .code,
         ErrorCode::RateLimited
     );
-    // The first seed survives the refused write; only the fences release.
     assert_eq!(
         db.store().get_lockdown(CHANNEL).await.unwrap(),
         Some(original.clone())
@@ -457,9 +449,6 @@ async fn cancelled_lockdown_stays_fenced_with_seed_retained() {
     )
     .await;
     let exec = executor(db.pool.clone(), &mock);
-    // Cancel the caller while the Discord PUT is in flight: dropping the
-    // future must not release the lane or the new seed, because the mutation
-    // may still land.
     let attempt = tokio::spawn({
         let exec = exec.clone();
         let req = request("moderation.lockdown", json!({}));
@@ -587,9 +576,6 @@ fn channel(allow: Option<&str>, deny: &str) -> ScriptedResponse {
 }
 
 fn allowed_test_url(url: &str, ci: bool) -> bool {
-    // Also accept the workspace bootstrap URL used by the check.yml coverage
-    // sweep; callers still connect to `agent_test` with an isolated schema,
-    // so data never lands in the bootstrap database.
     url == "postgres://agent_test@agent-testdb:5432/agent_test"
         || url == "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
         || (ci && url == "postgres://agent_test@127.0.0.1:5432/agent_test")
@@ -641,7 +627,6 @@ impl TestDb {
         let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
         assert!(allowed_test_url(&url, ci), "non-test database refused");
         assert!(std::env::var_os("PGOPTIONS").is_none(), "PGOPTIONS refused");
-        // Never read .pgpass or inherit credentials, host, role, or TLS keys.
         let host = if url.contains("@127.0.0.1:") {
             "127.0.0.1"
         } else {

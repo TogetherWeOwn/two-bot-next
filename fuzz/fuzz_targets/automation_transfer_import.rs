@@ -32,7 +32,6 @@ fuzz_target!(|data: &[u8]| {
     assert!(max > 0, "import budget must leave room for custom commands");
 
     let parsed = parse_import_document(&body, max);
-    // Deterministic: the same bytes parse the same way twice.
     assert_eq!(
         parse_import_document(&body, max).as_ref().ok(),
         parsed.as_ref().ok()
@@ -42,26 +41,16 @@ fuzz_target!(|data: &[u8]| {
     let Some(raw) = raw_entry_count(&body) else {
         panic!("successful parse without a commands array");
     };
-    // The envelope gate fires before any per-entry allocation, so a parsed
-    // import never holds more entries than the budget allows.
     assert!(raw <= max, "oversized list parsed without TooManyEntries");
-    // Entry-level problems are counted, never fatal: every raw entry is
-    // either imported or counted invalid. MEE6 rows whose names clean to
-    // nothing are dropped by translation on top, so only the upper bound
-    // holds for that shape.
     assert!(import.entries.len() + import.invalid_entries <= raw);
     let is_own_format = matches!(
         &body,
         serde_json::Value::Object(map) if map.contains_key("version")
     );
     if is_own_format {
-        // Own-format entries are kept one-for-one: valid or counted, with no
-        // translation conflicts.
         assert_eq!(import.entries.len() + import.invalid_entries, raw);
         assert!(import.translation_conflicts.is_empty());
     }
-    // Oversized entry lists fail bounded: one under the raw count refuses
-    // with the exact count and bound, and never plans anything.
     if raw > 0 {
         assert!(
             matches!(

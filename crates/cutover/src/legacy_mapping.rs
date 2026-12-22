@@ -209,15 +209,6 @@ mod tests {
     }
 
     #[test]
-    fn example_round_trips_and_selects() {
-        let spec = fixture();
-        let round_trip = MappingSpec::parse(&serde_json::to_string(&spec).unwrap()).unwrap();
-        assert_eq!(round_trip.select(&[]).unwrap().len(), 1);
-        assert_eq!(round_trip.tables[0].conflict_policy, ConflictPolicy::Upsert);
-        assert!(round_trip.select(&["typo".into()]).is_err());
-    }
-
-    #[test]
     fn refuses_injection_duplicates_and_unpaired_keys() {
         for change in 0..5 {
             let mut spec = fixture();

@@ -1,4 +1,3 @@
-// Reuse the canonical renderer and its metadata, without running the test writer.
 include!("../tests/reference_docs.rs");
 
 fn generate_command_reference() -> Result<&'static str, &'static str> {
@@ -9,7 +8,6 @@ fn generate_command_reference() -> Result<&'static str, &'static str> {
     check_document(configuration_path, &saved_configuration, &configuration)
         .map_err(|_| "configuration_reference_stale")?;
 
-    // Validate the tracked reference before creating or changing any output.
     std::fs::create_dir_all(root.join("docs/generated"))
         .map_err(|_| "command_reference_directory_unwritable")?;
     std::fs::write(root.join(command_path), commands)

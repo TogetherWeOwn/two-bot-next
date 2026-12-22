@@ -1,32 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only staging smoke for the go redirect surface (stdlib only).
-
-Three GETs against the staging Worker origin, each traced to a contract line
-in docs/redirect-configuration.md:
-
-  healthz    exact `/healthz` answers 200 `ok` (probe contract: GET/HEAD only).
-  reserved   a case alias of the reserved probe answers 404 with no Location
-             and no lookup, throttle, diagnostic or click side effect.
-  unknown    an absent valid-shape slug answers 404 with no Location, or the
-             configured 302 fallback to the fixed discord.gg host.
-
-Any 5xx on any probe must fail closed with a bounded shape: the
-`redirect service misconfigured` or `temporarily unavailable` 503 with
-`retry-after: 30`, or the `misconfigured campaign` 500 -- never a Location.
-
-A reply body longer than BODY_CAP (64 KiB) is refused before any shape
-comparison with a fixed cap diagnostic; exact-cap valid input still passes.
-
-The smoke never writes, never follows redirects (a 302 is observed, not
-followed), never touches a known campaign slug (no click side effects),
-never touches production, and sends no credentials. The only network calls
-are the three GETs above; any other origin, credentialed URL, or redirect
-target is refused before a request is sent.
-
-Usage:
-  STAGING_WORKER_URL=https://two-bot-next-staging.<sub>.workers.dev \\
-      python3 scripts/staging_redirect_smoke.py [--evidence FILE]
-"""
+"""Read-only staging smoke for the go redirect surface (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -51,17 +24,12 @@ BODY_CAP = 64 << 10
 TIMEOUT_SECONDS = 10
 FALLBACK_HOST = "https://discord.gg/"
 
-# Fixed body shapes from docs/redirect-configuration.md and
-# wrangler/src/redirect.ts. Responses are classified to one of these tokens;
-# raw bodies never reach the console or the evidence file.
 HEALTHZ_BODY = b"ok\n"
 NOT_FOUND_BODY = b"not found\n"
 MISCONFIGURED_BODY = b"redirect service misconfigured\n"
 UNAVAILABLE_BODY = b"temporarily unavailable\n"
 BAD_CAMPAIGN_BODY = b"misconfigured campaign\n"
 
-# Fixed over-cap diagnostic, shared with scripts/staging_probe.py: names the
-# cap, echoes no body or header bytes, and is identical across probes.
 OVER_CAP_MESSAGE = "response body over the size cap"
 
 
@@ -80,7 +48,6 @@ class Result:
 
 
 def staging_origin(url):
-    """Allowlist the staging Worker origin; refuse everything else unread."""
     if not url:
         raise SmokeError("no staging Worker URL given (--staging-url or STAGING_WORKER_URL)")
     try:
@@ -99,11 +66,6 @@ def staging_origin(url):
 
 
 def probe_slug(slug):
-    """The unknown-slug probe must be valid-shaped but never a real campaign.
-
-    Reserved and malformed slugs 404 without a lookup, so they cannot
-    exercise the fallback-or-404 contract; known slugs would record a click.
-    """
     if not isinstance(slug, str) or not VALID_SLUG.fullmatch(slug):
         raise SmokeError("refusing: unknown-slug probe is not a valid campaign shape")
     if slug in RESERVED_SLUGS:
@@ -118,7 +80,6 @@ USER_AGENT = "two-bot-next-staging-redirect-smoke/1.0 (read-only E2E)"
 
 
 def fetch(url):
-    """One GET without redirects; returns (status, headers, body bytes)."""
     opener = no_redirect_opener()
     request = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": USER_AGENT,
@@ -131,7 +92,6 @@ def fetch(url):
 
 
 def header(headers, name):
-    """Case-insensitive single header lookup; headers stay server-side."""
     if headers is None:
         return None
     get = getattr(headers, "get", None)
@@ -148,19 +108,11 @@ def header(headers, name):
 
 
 def refuse_over_cap(body):
-    """Refuse a body longer than BODY_CAP before any shape comparison.
-
-    Exact-cap bodies pass; only strictly longer bodies are refused.
-    """
     if len(body) > BODY_CAP:
         raise SmokeError(OVER_CAP_MESSAGE)
 
 
 def fail_closed_shape(status, headers, body):
-    """Classify a 5xx as a bounded fail-closed shape, or refuse it.
-
-    Returns the shape token on success; raises SmokeError otherwise.
-    """
     refuse_over_cap(body)
     location = header(headers, "location")
     if location is not None:
@@ -191,10 +143,6 @@ def check_healthz(origin, fetch_fn):
 
 
 def check_reserved(origin, fetch_fn):
-    # A case alias: reserved before configuration, lookup, throttle and clicks.
-    # The contract pins 404 with no redirect target, not the byte shape: the
-    # Worker-level guard answers `not found`, while redirect.ts answers
-    # `not found\n`. Both are the documented 404-with-no-lookup.
     try:
         status, headers, body = fetch_fn(origin + "/HEALTHZ")
     except (OSError, http.client.HTTPException) as error:
@@ -253,7 +201,6 @@ def run(args, fetch_fn=fetch):
 
 
 def evidence_shape(results):
-    """Allowlisted receipt: check names, verdicts and shape tokens only."""
     return [{"check": result.name, "verdict": "pass" if result.ok else "fail",
              "shape": result.reason} for result in results]
 

@@ -15,6 +15,7 @@ pub struct ObservedRoom {
     pub starter: Option<u64>,
     pub public: bool,
     pub unknown: bool,
+    pub user_limit: Option<usize>,
 }
 
 /// A complete sample of the configured guild's current eligibility.
@@ -60,6 +61,11 @@ pub fn observe(
         let mut room = ObservedRoom {
             public,
             unknown: sample.incomplete,
+            user_limit: sample
+                .room
+                .user_limit
+                .filter(|&limit| limit > 0)
+                .and_then(|limit| usize::try_from(limit).ok()),
             ..ObservedRoom::default()
         };
         for member in sample.members {
@@ -222,6 +228,7 @@ impl BeaconState {
                 .as_ref()
                 .filter(|_| room.occupants.contains(&open.card.starter))
                 .and_then(|live| visible_game(live, open.card.starter, aliases));
+            open.card.capacity = room.user_limit;
             if !room.unknown || !room.occupants.is_empty() {
                 open.card.observe(&room.occupants, game, now);
             }
@@ -337,23 +344,53 @@ mod tests {
     }
 
     #[test]
-    fn display_only_current_game_with_guild_alias() {
-        let aliases = AliasTable::from_entries([("Minecraft Java", "Minecraft")]).expect("alias");
-        let live = LiveGuild::new(100);
-        assert_eq!(visible_game(&live, 20, &aliases), None);
-        live.set_presence(
-            20,
-            MemberPresence {
-                game: Some("Minecraft Java".to_owned()),
-                ..MemberPresence::default()
+    fn card_stops_offering_the_seat_while_the_room_is_full_or_withdrawn() {
+        let time = Duration::from_secs;
+        let aliases = AliasTable::default();
+        let mut state = BeaconState {
+            may_send: true,
+            live: Some(LiveGuild::new(1)),
+            ..BeaconState::default()
+        };
+        state.cards.insert(
+            2,
+            OpenCard {
+                id: 4,
+                message: MessageRef {
+                    channel_id: 5,
+                    message_id: 6,
+                },
+                card: Beacon::new(2, 3, "Starter".into(), time(0), 1),
+                reconcile_after: time(30),
             },
         );
+        let mut status = |occupants: Vec<u64>, at| {
+            state.rooms.insert(
+                2,
+                ObservedRoom {
+                    occupants,
+                    starter: None,
+                    public: true,
+                    unknown: false,
+                    user_limit: Some(3),
+                },
+            );
+            state.refresh(&aliases, time(at));
+            let card = state.cards[&2].card.render();
+            card.lines().next().unwrap_or_default().to_owned()
+        };
         assert_eq!(
-            visible_game(&live, 20, &aliases).as_deref(),
-            Some("Minecraft")
+            status(vec![3], 1),
+            "**Open Lobby · Waiting for +1 · 1 in voice**"
         );
-        live.set_presence(20, MemberPresence::default());
-        assert_eq!(visible_game(&live, 20, &aliases), None);
+        assert_eq!(status(vec![3, 4], 2), "**Open Lobby · 2 in voice**");
+        assert_eq!(status(vec![3, 4, 5], 3), "**Full · 3 in voice**");
+        assert_eq!(status(vec![3, 4], 4), "**Open Lobby · 2 in voice**");
+        let open = state.cards.get_mut(&2).expect("open card");
+        open.card.close_for_privacy(time(5));
+        let withdrawn = state.cards[&2].card.render();
+        assert!(withdrawn.starts_with("**Closed** · <#2>"));
+        assert!(!withdrawn.contains("Open") && !withdrawn.contains("Starter"));
     }
 
     #[test]

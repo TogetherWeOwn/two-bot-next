@@ -7,7 +7,6 @@ import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } fro
 import { applyStagingFaultInjection, UNPAIRED_FAULT_VAR } from "../src/staging-fault.ts";
 import { metricsLines } from "./fixtures/metrics.ts";
 
-// Expectations come from the wire contract, not the identity decoder under test.
 const FAMILY = "two_bot_process_incarnation";
 const UNPAIRED = "gateway_unpaired_disconnect";
 const A = "0123456789abcdef80000000ffffffff";
@@ -68,13 +67,11 @@ function exposition(rows: Sample[]): string {
   }).join("\n");
 }
 function fullScrape(rows: Sample[]): string {
-  // The shared fixture may gain identity coverage; supply this test's rows exactly once.
   return [...metricsLines().filter((line) => !line.startsWith(FAMILY)), exposition(rows), ""].join("\n");
 }
 
-// A counter-only reset check misses this replacement: both recovery sums are 2.
 test("aliased healthy replacement stays quiet through forty flat samples", () => {
-  let state = attributed(); // old process: disconnects=0, RESUMED=1, READY=1
+  let state = attributed();
   for (let tick = 0; tick < 40; tick++) {
     const next = evaluate(samples(2, 1, 1, WORDS_B), state);
     assert.ok(!next.firing.includes(UNPAIRED), `replacement must be quiet at sample ${tick + 1}`);
@@ -268,7 +265,6 @@ for (const value of [NaN, Infinity, -Infinity, -1, 0.5, 4294967296, Number.MAX_S
 
 for (const [name, rows] of Object.entries(invalidIdentities)) {
   test(`direct evaluator holds attributed counters, streak, identity and firing on ${name}`, () => {
-    // Recovery/decrease must not slip through a missing or untrusted attribution.
     assertHeld([...counters(8, 8, 8), ...rows], firingState());
     assertHeld([...counters(0, 0, 0), ...rows], firingState());
     assertHeld([...counters(8, 8, 8), ...rows], attributed({ gatewayUnpaired: 1, gatewayUnpairedStreak: 2 }));
@@ -384,8 +380,6 @@ test("staging overlay preserves attribution, injected loss fires, real recovery 
     state = next.state;
   }
   assert.deepEqual(input, original, "overlay must not mutate scraped identity or counters");
-  // Hold the synthetic counter high enough to avoid testing a counter decrease
-  // instead of the intended real-recovery path on disarm.
   const recovered = samples(state.gatewayDisconnects, 2, 1);
   const disarmed = applyStagingFaultInjection(recovered, state, { TWO_DEPLOY_ENV: "staging" });
   assert.equal(disarmed, recovered);

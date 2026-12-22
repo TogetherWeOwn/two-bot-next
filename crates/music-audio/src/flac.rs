@@ -217,7 +217,6 @@ impl Track {
         let bits_per_sample = params.bits_per_sample;
         let mut gain = Gain::new(rate);
         if let Some(db) = replay_gain_db {
-            // The setter leaves the initial unity gain in place for unsafe values.
             let _ = gain.set_replay_gain_db(db);
         }
         // FLAC's STREAMINFO frame count is an unsigned 36-bit field.

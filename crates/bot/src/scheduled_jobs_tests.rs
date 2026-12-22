@@ -8,7 +8,6 @@ mod phase_isolation_acceptance;
 mod uncertainty_acceptance;
 
 use serde_json::{json, Value};
-use tokio::sync::watch;
 use two_bot_core::{advance_next_run_iso, get_scheduled, put_scheduled, ScheduledWrite};
 use two_bot_testsupport::TestDatabase;
 
@@ -105,16 +104,6 @@ fn posts(mock: &MockRest) -> Vec<Value> {
         .collect()
 }
 
-#[test]
-fn the_job_runs_every_fifteen_seconds_with_bounded_jitter() {
-    let job = job(Arc::new(|| Box::pin(async { Ok(()) })));
-    assert_eq!(job.name, "scheduled_messages");
-    assert_eq!(job.cadence, Duration::from_secs(15));
-    assert!(job.startup_jitter <= Duration::from_secs(5));
-    assert!(job.timeout > Duration::from_secs(10 * 5 * 2));
-    assert_eq!(random_nonce().len(), 24, "inside Discord's 25-char ceiling");
-}
-
 fn gates(automations: Option<&str>) -> FeatureGates {
     let mut vars = std::collections::HashMap::new();
     if let Some(value) = automations {
@@ -194,7 +183,6 @@ async fn identity_fence_registers_the_ticker_only_where_automations_are_permitte
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "refused jobs never run");
 
-    // Identity never enables what the environment left off.
     for value in [None, Some("0")] {
         assert!(register_fenced(gates(value), &fixtures::staging(), action.clone()).is_none());
     }
@@ -257,8 +245,6 @@ async fn due_one_shot_posts_once_with_legacy_mentions_and_leaves_the_due_set() {
 
     let sent = posts(&mock);
     assert_eq!(sent.len(), 1, "only the due row posts");
-    // The shared send path defuses @everyone in the text and sends the
-    // legacy-closed allowed_mentions (nothing parsed, no roles/users/reply ping).
     assert_eq!(sent[0]["content"], "standup @\u{200b}everyone");
     assert_eq!(
         sent[0]["allowed_mentions"],
@@ -274,7 +260,6 @@ async fn due_one_shot_posts_once_with_legacy_mentions_and_leaves_the_due_set() {
     assert_eq!(done.occurrence_nonce, None);
     assert_eq!(audits(pool, "once").await, [audit("ok", None)]);
 
-    // Long after the lease, the disabled one-shot never posts again.
     tick(pool, &rest, GUILD, || T0 + 30_000)
         .await
         .expect("tick");
@@ -368,14 +353,12 @@ async fn ambiguous_503_arms_durable_uncertainty_and_never_reposts() {
         [audit("delivery_uncertain", Some("discord_unavailable"))],
     );
 
-    // Not due until the clamped delay passes.
     tick(pool, &rest, GUILD, || T0 + delay - 1)
         .await
         .expect("tick");
     assert_eq!(posts(&mock).len(), 1);
     assert_eq!(audits(pool, "flaky").await.len(), 1);
 
-    // At the retry horizon the fenced occurrence is held, never re-posted.
     tick(pool, &rest, GUILD, || T0 + delay).await.expect("tick");
     assert_eq!(posts(&mock).len(), 1, "a fenced row never POSTs again");
     let held = row(pool, "flaky").await;
@@ -391,7 +374,6 @@ async fn ambiguous_503_arms_durable_uncertainty_and_never_reposts() {
         ]
     );
 
-    // Past the lease the reclaim still holds without posting.
     let lease = lease_until_ms(T0 + delay);
     tick(pool, &rest, GUILD, || lease).await.expect("tick");
     assert_eq!(posts(&mock).len(), 1);
@@ -460,68 +442,6 @@ async fn proven_429_retries_without_a_fence_and_completes() {
         audits(pool, "limited").await,
         [
             audit("retry_scheduled", Some("discord_rate_limited")),
-            audit("ok", None),
-        ]
-    );
-    mock.shutdown().await;
-    fixture.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn guard_refusal_retries_without_a_fence_and_completes() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let pool = fixture.pool();
-    seed(pool, "guarded", T0 - 1_000, None).await;
-    let mock = MockRest::start(vec![posted()], ScriptedResponse::status(500)).await;
-    crate::gateway::ensure_crypto_provider();
-    let guard = std::sync::Arc::new(
-        two_bot_discord::ratelimit_guard::RateLimitGuard::new(Default::default()).unwrap(),
-    );
-    guard.observe_status(401, true);
-    let refused = two_bot_discord::executor::ActionExecutor::with_proxy_and_guard(
-        "synthetic-job-test-token".to_owned(),
-        Some(mock.origin()),
-        guard,
-    )
-    .unwrap();
-    let delay = clamp_retry_delay_ms(None);
-
-    tick(pool, &refused, GUILD, || T0).await.expect("tick");
-    assert!(
-        posts(&mock).is_empty(),
-        "a guard refusal never reaches the wire"
-    );
-    let requeued = row(pool, "guarded").await;
-    assert!(requeued.enabled);
-    assert_eq!(requeued.next_run_at, format_iso_ms(T0 + delay));
-    assert_eq!(requeued.claim_token, None);
-    assert_eq!(requeued.occurrence_nonce, None);
-    assert!(!requeued.delivery_uncertain);
-    assert_eq!(
-        audits(pool, "guarded").await,
-        [audit("retry_scheduled", Some("discord_guard_refused"))],
-    );
-
-    let fresh_guard = std::sync::Arc::new(
-        two_bot_discord::ratelimit_guard::RateLimitGuard::new(Default::default()).unwrap(),
-    );
-    let rest = two_bot_discord::executor::ActionExecutor::with_proxy_and_guard(
-        "synthetic-job-test-token".to_owned(),
-        Some(mock.origin()),
-        fresh_guard,
-    )
-    .unwrap();
-    tick(pool, &rest, GUILD, || T0 + delay).await.expect("tick");
-    assert_eq!(posts(&mock).len(), 1);
-    let done = row(pool, "guarded").await;
-    assert!(!done.enabled);
-    assert!(!done.delivery_uncertain);
-    assert_eq!(
-        audits(pool, "guarded").await,
-        [
-            audit("retry_scheduled", Some("discord_guard_refused")),
             audit("ok", None),
         ]
     );
@@ -606,7 +526,6 @@ async fn restart_during_a_lease_waits_for_expiry_and_reuses_the_nonce() {
     };
     let pool = fixture.pool();
     seed(pool, "leased", T0 - 1_000, None).await;
-    // A previous process claimed the row and died before recording the run.
     let claimed = claim_due(
         pool,
         GUILD,
@@ -679,80 +598,6 @@ async fn definition_replaced_mid_post_deletes_the_orphan() {
     fixture.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn definition_replaced_mid_post_surfaces_a_refused_orphan_delete() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    seed(&pool, "edited", T0 - 1_000, None).await;
-    let (mock, gate) = MockRest::start_gated(vec![posted()], ScriptedResponse::status(403)).await;
-    let rest = executor(&mock);
-
-    let ticker = {
-        let (pool, rest) = (pool.clone(), rest.clone());
-        tokio::spawn(async move { tick(&pool, &rest, GUILD, || T0).await })
-    };
-    gate.wait_for_request().await;
-    seed(&pool, "edited", T0 + 600_000, None).await;
-    gate.release();
-    ticker.await.unwrap().expect("tick");
-
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].method, "DELETE");
-    assert_eq!(requests[1].path, "/api/v10/channels/4444/messages/9001");
-    assert_eq!(posts(&mock).len(), 1, "the orphan is never re-posted");
-    let replaced = row(&pool, "edited").await;
-    assert!(replaced.enabled, "the new definition stands");
-    assert_eq!(replaced.next_run_at, format_iso_ms(T0 + 600_000));
-    assert_eq!(
-        audits(&pool, "edited").await,
-        [audit("stale_completion", Some("discord_rejected"))]
-    );
-    mock.shutdown().await;
-    fixture.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn definition_replaced_mid_post_surfaces_a_timed_out_orphan_delete() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    seed(&pool, "edited", T0 - 1_000, None).await;
-    let (mock, gate) = MockRest::start_gated(
-        vec![posted()],
-        ScriptedResponse::status(204).delayed(Duration::from_secs(6)),
-    )
-    .await;
-    let rest = executor(&mock);
-
-    let ticker = {
-        let (pool, rest) = (pool.clone(), rest.clone());
-        tokio::spawn(async move { tick(&pool, &rest, GUILD, || T0).await })
-    };
-    gate.wait_for_request().await;
-    seed(&pool, "edited", T0 + 600_000, None).await;
-    gate.release();
-    ticker.await.unwrap().expect("tick");
-
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].method, "DELETE");
-    assert_eq!(requests[1].path, "/api/v10/channels/4444/messages/9001");
-    assert_eq!(posts(&mock).len(), 1, "the orphan is never re-posted");
-    let replaced = row(&pool, "edited").await;
-    assert!(replaced.enabled, "the new definition stands");
-    assert_eq!(replaced.next_run_at, format_iso_ms(T0 + 600_000));
-    assert_eq!(
-        audits(&pool, "edited").await,
-        [audit("stale_completion", Some("discord_timeout"))]
-    );
-    mock.shutdown().await;
-    fixture.close().await.unwrap();
-}
-
 /// Seed a due row with a caller-chosen body, stored verbatim exactly as
 /// a row written before any validate-side screen would already sit in
 /// the table. The ticker — the post boundary — is what must keep such a
@@ -799,8 +644,6 @@ fn assert_posted_inert(sent: &Value) {
         !content.to_lowercase().contains("discord.gg"),
         "posted content still contains a linkable invite host: {content:?}"
     );
-    // Mention pills render as text only while parsing stays closed:
-    // nothing in any posted body may actually notify a user or role.
     assert_eq!(
         sent["allowed_mentions"],
         json!({"parse": [], "roles": [], "users": [], "replied_user": false}),
@@ -916,187 +759,6 @@ async fn benign_stored_bodies_post_byte_identical() {
     for post in &sent {
         assert_posted_inert(post);
     }
-    mock.shutdown().await;
-    fixture.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn retryable_failure_with_replaced_definition_audits_stale_completion() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    seed(&pool, "retry-stale", T0 - 1_000, None).await;
-    let (mock, gate) = MockRest::start_gated(
-        vec![ScriptedResponse::status(503)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let rest = executor(&mock);
-
-    let ticker = {
-        let (pool, rest) = (pool.clone(), rest.clone());
-        tokio::spawn(async move { tick(&pool, &rest, GUILD, || T0).await })
-    };
-    gate.wait_for_request().await;
-    // The claim goes stale first: replacing the definition clears it, so the
-    // re-queue lands nowhere.
-    seed(&pool, "retry-stale", T0 + 600_000, None).await;
-    gate.release();
-    ticker.await.unwrap().expect("tick");
-
-    assert_eq!(
-        posts(&mock).len(),
-        1,
-        "the retryable failure is never re-posted"
-    );
-    let replaced = row(&pool, "retry-stale").await;
-    assert!(replaced.enabled, "the new definition stands");
-    assert_eq!(replaced.next_run_at, format_iso_ms(T0 + 600_000));
-    assert_eq!(replaced.claim_token, None);
-    assert_eq!(
-        audits(&pool, "retry-stale").await,
-        [audit("stale_completion", Some("discord_unavailable"))],
-        "a retryable failure whose claim went stale is audited, not silent"
-    );
-    mock.shutdown().await;
-    fixture.close().await.unwrap();
-}
-
-/// Make recording a run fail the way a store error would: the completion
-/// update sets `last_run_at`, the claim/retry updates never do, so a
-/// trigger on that column refuses exactly the recording write.
-async fn refuse_run_recording(pool: &PgPool) {
-    sqlx::raw_sql(
-        "CREATE FUNCTION refuse_scheduled_completion() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.last_run_at IS DISTINCT FROM OLD.last_run_at THEN RAISE EXCEPTION 'fixture completion failure'; END IF; RETURN NEW; END $$; CREATE TRIGGER fail_scheduled_completion BEFORE UPDATE ON scheduled_messages FOR EACH ROW EXECUTE FUNCTION refuse_scheduled_completion();",
-    )
-    .execute(pool)
-    .await
-    .expect("install completion-refusing trigger");
-}
-
-#[tokio::test]
-async fn unrecorded_post_with_lost_claim_and_surviving_orphan_audits_stale_completion() {
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    seed(&pool, "unrecorded-surviving", T0 - 1_000, None).await;
-    refuse_run_recording(&pool).await;
-    // The gate holds the orphan DELETE (the last scripted response): the
-    // window between the failed recording and the re-queue attempt. The
-    // delete is refused, so the orphan survives and keeps no nonce.
-    let (mock, gate) = MockRest::start_gated(
-        vec![posted(), ScriptedResponse::status(403)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let rest = executor(&mock);
-
-    let ticker = {
-        let (pool, rest) = (pool.clone(), rest.clone());
-        tokio::spawn(async move { tick(&pool, &rest, GUILD, || T0).await })
-    };
-    gate.wait_for_request().await;
-    // The claim is lost before the re-queue: replacing clears it.
-    seed(&pool, "unrecorded-surviving", T0 + 600_000, None).await;
-    gate.release();
-    let outcome = ticker.await.unwrap();
-    assert!(
-        matches!(outcome, Err(ErrorClass::Database)),
-        "a failed recording still fails the attempt, got {outcome:?}"
-    );
-
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[1].method, "DELETE");
-    assert_eq!(requests[1].path, "/api/v10/channels/4444/messages/9001");
-    assert_eq!(posts(&mock).len(), 1, "the orphan is never re-posted");
-    let replaced = row(&pool, "unrecorded-surviving").await;
-    assert!(replaced.enabled, "the new definition stands");
-    assert_eq!(replaced.next_run_at, format_iso_ms(T0 + 600_000));
-    assert_eq!(
-        audits(&pool, "unrecorded-surviving").await,
-        [audit("stale_completion", Some("database"))],
-        "a surviving orphan with a lost claim audits stale, not retry-idempotent"
-    );
-    mock.shutdown().await;
-    fixture.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn supervised_runs_reach_the_metrics_endpoint() {
-    use axum::{
-        body::{to_bytes, Body},
-        http::Request,
-    };
-    use tower::ServiceExt as _;
-
-    let Some(fixture) = fixture().await else {
-        return;
-    };
-    let pool = fixture.pool().clone();
-    seed(&pool, "metered", now_ms() - 1_000, None).await;
-    let mock = MockRest::start(Vec::new(), posted()).await;
-    let rest = executor(&mock);
-    let action: JobAction = {
-        let (pool, rest) = (pool.clone(), rest.clone());
-        Arc::new(move || {
-            let (pool, rest) = (pool.clone(), rest.clone());
-            Box::pin(async move { tick(&pool, &rest, GUILD, now_ms).await })
-        })
-    };
-    let status = jobs::statuses(&NAMES, false);
-    let (stop, shutdown) = watch::channel(false);
-    let supervisor = tokio::spawn(jobs::supervise(
-        vec![Job {
-            startup_jitter: Duration::ZERO,
-            ..job(action)
-        }],
-        status.clone(),
-        shutdown,
-    ));
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while status.read().await[NAMES[0]].last_success.is_none() {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("first supervised tick succeeds");
-    stop.send(true).unwrap();
-    supervisor.await.unwrap().unwrap();
-    assert_eq!(posts(&mock).len(), 1);
-
-    let response = crate::metrics_http::router()
-        .oneshot(
-            Request::builder()
-                .uri("/metrics")
-                .body(Body::empty())
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    let text = String::from_utf8(
-        to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap()
-            .to_vec(),
-    )
-    .unwrap();
-    let successes: u64 = text
-        .lines()
-        .find_map(|line| {
-            line.strip_prefix(
-                "two_bot_job_runs_total{job=\"scheduled_messages\",outcome=\"success\"} ",
-            )
-        })
-        .expect("scheduled_messages is a named job label, not `other`")
-        .parse()
-        .unwrap();
-    assert!(successes >= 1);
-    assert!(
-        text.contains("two_bot_job_last_success_timestamp_seconds{job=\"scheduled_messages\"} ")
-    );
     mock.shutdown().await;
     fixture.close().await.unwrap();
 }

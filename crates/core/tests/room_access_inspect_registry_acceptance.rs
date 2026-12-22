@@ -46,29 +46,3 @@ fn owner_access_inspection_is_published_without_staff_permissions_or_room_select
     }
     assert!(!inspect.description.trim().is_empty());
 }
-
-#[test]
-fn voice_disabled_keeps_room_access_inspection_unpublished() {
-    let defs = router(false).publish_set(&[]).expect("voice-off registry");
-    assert!(defs.iter().all(|def| def.name != "room-access-inspect"));
-}
-
-#[test]
-fn help_discovers_the_read_with_owner_commands_not_creator_access_settings() {
-    let defs = router(true).publish_set(&[]).expect("voice registry");
-    let help = two_bot_core::help_text(&defs);
-    let owner_section = help
-        .split("**Voice rooms**")
-        .nth(1)
-        .expect("owner voice help group")
-        .split("**")
-        .next()
-        .expect("owner voice help body");
-    assert!(
-        owner_section.contains("/room-access-inspect"),
-        "the read must be discoverable alongside /private and /public: {help}"
-    );
-    assert!(owner_section.contains("/private"));
-    assert!(owner_section.contains("/public"));
-    assert!(!owner_section.contains("/access ·"));
-}

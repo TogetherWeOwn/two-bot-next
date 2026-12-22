@@ -16,7 +16,6 @@ const OTHER_ACTOR: &str = "100000000000000002";
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -35,7 +34,6 @@ impl TestDb {
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -47,7 +45,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -69,8 +66,6 @@ impl TestDb {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        // Only the audit slice the switch guards: no migration ledger. The
-        // switch itself must never create other feature tables by accident.
         sqlx::raw_sql(include_str!("../migrations/0340_operational_audit.sql"))
             .execute(&pool)
             .await?;
@@ -137,7 +132,6 @@ fn stderr(output: &Output) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-// --halt records the halt and --status reports it with the holder and time.
 async fn halt_status_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     let out = db.run(&["--halt", "--actor", ACTOR]);
     assert_eq!(out.status.code(), Some(0), "halt failed:\n{}", stderr(&out));
@@ -161,13 +155,10 @@ async fn halt_status_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     Ok(())
 }
 
-// Repeat --halt is ok and names the first holder; --resume clears it while a
-// second --resume is ok and reports clear.
 async fn idempotent_cycle_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     assert_eq!(db.run(&["--halt", "--actor", ACTOR]).status.code(), Some(0));
     let again = db.run(&["--halt", "--actor", OTHER_ACTOR]);
     assert_eq!(again.status.code(), Some(0));
-    // First engagement wins: the repeat names the original holder, not the loser.
     assert!(
         stdout(&again).contains(ACTOR),
         "repeat names first holder:\n{}",
@@ -192,8 +183,6 @@ async fn idempotent_cycle_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     Ok(())
 }
 
-// While halted a pending row cannot be claimed (mirror contract: no live
-// send, no retry); after --resume it becomes claimable again.
 async fn halt_blocks_claim_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     sqlx::query(
         "INSERT INTO operational_audit_log
@@ -229,9 +218,6 @@ async fn halt_blocks_claim_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     Ok(())
 }
 
-// A failed halt read surfaces exit 1; it never prints CLEAR.
-// A missing schema plus migrations-off means the table read fails: the
-// fail-open decision belongs to the mirror, not this report.
 async fn read_failure_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     sqlx::query("ALTER TABLE audit_kill_switch RENAME TO unavailable_switch")
         .execute(&db.pool)
@@ -254,8 +240,6 @@ async fn read_failure_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     Ok(())
 }
 
-// Usage errors exit 2: no command, two commands, halt without actor, bad
-// actor, and unknown flags. The switch is untouched by all of them.
 async fn usage_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     for args in [
         vec![],
@@ -281,9 +265,6 @@ async fn usage_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     Ok(())
 }
 
-// The fenced target refuses a live-shaped URL before connecting, exit 2, and
-// the URL never appears in diagnostics. No database is needed: the fence
-// fires before any connection.
 fn fenced_target() -> TestResult {
     let mut command = Command::new(env!("CARGO_BIN_EXE_audit_switch"));
     command
@@ -349,6 +330,5 @@ async fn usage_errors_exit_2_and_engage_nothing() -> TestResult {
 
 #[tokio::test]
 async fn live_shaped_target_refused_before_connect() -> TestResult {
-    // No opt-in and no database: the fence fires before any connection.
     fenced_target()
 }

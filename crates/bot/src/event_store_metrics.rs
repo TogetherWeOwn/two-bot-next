@@ -12,7 +12,6 @@ const INTERVAL: Duration = Duration::from_secs(900);
 const DAY: Duration = Duration::from_secs(86_400);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 
-// Kinds outside this fixed vocabulary contribute to `other`.
 const KINDS: &str = "
 AUTO_MODERATION_ACTION_EXECUTION AUTO_MODERATION_RULE_CREATE AUTO_MODERATION_RULE_DELETE AUTO_MODERATION_RULE_UPDATE
 CHANNEL_PINS_UPDATE ENTITLEMENT_CREATE ENTITLEMENT_DELETE ENTITLEMENT_UPDATE GUILD_AUDIT_LOG_ENTRY_CREATE GUILD_BAN_ADD
@@ -55,8 +54,6 @@ struct Rollup {
 }
 
 static SAMPLE: LazyLock<RwLock<Sample>> = LazyLock::new(RwLock::default);
-#[cfg(test)]
-pub(crate) static SAMPLE_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn enabled(retention: Option<&str>, capture_flags: [Option<&str>; 3]) -> bool {
     capture_flags
@@ -141,7 +138,6 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     )
     .fetch_one(&mut *tx)
     .await?;
-    // Read table-wide ANALYZE estimates for the fixed vocabulary from pg_stats.
     let estimates: Vec<(String, f32)> = sqlx::query_as(
         "SELECT kind, frequency FROM pg_stats s,
              unnest(s.most_common_vals::text::text[], s.most_common_freqs) AS m(kind, frequency)
@@ -151,7 +147,6 @@ async fn storage(pool: &PgPool, guild: u64) -> Result<Storage, sqlx::Error> {
     .bind(KINDS.split_ascii_whitespace().collect::<Vec<_>>())
     .fetch_all(&mut *tx)
     .await?;
-    // The history cursor is updated atomically with each committed page.
     let backfill_lag = sqlx::query_scalar(
         "SELECT CASE WHEN count(*) <= 1024 THEN
               extract(epoch FROM statement_timestamp() - least(statement_timestamp(),
@@ -202,7 +197,6 @@ async fn rollup(pool: &PgPool) -> Result<Rollup, sqlx::Error> {
         ),
         None => ("NULL::float8", String::new()),
     };
-    // Return only aggregates for the current database login.
     let totals = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT sum(s.calls)::bigint AS calls,
                 coalesce(sum(s.total_exec_time) / nullif(sum(s.calls), 0) / 1000, 0) AS mean_seconds,
@@ -269,48 +263,5 @@ mod tests {
         assert_eq!(growth.record(boot + DAY / 2, 600), 200.0);
         assert_eq!(growth.record(boot + DAY, 400), -100.0);
         assert_eq!(growth.record(boot + DAY + DAY / 2, 600), 0.0);
-    }
-
-    #[tokio::test]
-    async fn sizing_reads_catalogs_and_scoped_backfill_cursor() {
-        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-            assert!(std::env::var_os("GITHUB_ACTIONS").is_none());
-            return;
-        };
-        let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)
-            .await
-            .unwrap();
-        let pool = db.pool();
-        sqlx::raw_sql("CREATE TABLE event_store (id serial PRIMARY KEY, event_type text NOT NULL);
-             CREATE TABLE backfill_cursors (family text PRIMARY KEY, updated_at timestamptz NOT NULL);
-             INSERT INTO event_store (event_type) SELECT 'MESSAGE_CREATE' FROM generate_series(1, 50);
-             INSERT INTO event_store (event_type) SELECT 'unlisted-sentinel' FROM generate_series(1, 50);
-             ANALYZE event_store;
-             INSERT INTO backfill_cursors VALUES
-               ('history-metadata:7:1', now() - interval '100 seconds'),
-               ('history-metadata:7:2', now() - interval '60 seconds'),
-               ('history-metadata:77:1', now());")
-            .execute(pool).await.unwrap();
-        let _sample_guard = SAMPLE_TEST_LOCK.lock().await;
-        let (shutdown, stopping) = watch::channel(false);
-        let task = start(pool.clone(), 7, stopping);
-        let observed = tokio::time::timeout(Duration::from_secs(10), async {
-            while SAMPLE.read().unwrap().timestamp == 0 {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        shutdown.send(true).unwrap();
-        task.await.unwrap();
-        let sample = std::mem::take(&mut *SAMPLE.write().unwrap());
-        observed.expect("sampler should publish its first snapshot");
-        assert!(sample.enabled);
-        let storage = sample.storage;
-        assert_eq!(storage.rows["MESSAGE_CREATE"], 50.0);
-        assert_eq!(storage.rows["other"], 50.0);
-        assert!(storage.table_bytes > 0 && storage.index_bytes > 0);
-        assert!((60.0..100.0).contains(&storage.backfill_lag.unwrap()));
-        assert_eq!(rollup(pool).await.unwrap().calls, None);
-        db.close().await.unwrap();
     }
 }

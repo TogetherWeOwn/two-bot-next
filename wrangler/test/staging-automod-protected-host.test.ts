@@ -127,7 +127,6 @@ test("dispatch preserves producer observation age through inventory verification
     const readAuthenticatedInventory: Host["readAuthenticatedInventory"] = async (source, signal) => {
       const readback = await read(source, signal);
       const acceptedAt = Date.now();
-      // The first old receipt is 59,900 ms old after verification and 60,001 ms old at delivery.
       t.mock.timers.setTime(acceptedAt + handoffMs);
       handoffs.push({ acceptedAt, deliveredAt: Date.now(), readback });
       return readback;
@@ -262,7 +261,6 @@ test("the protected host holds a lost publication acknowledgement until the scop
   const list = `${commands}?with_localizations=true`;
   const registry = new Map<string, typeof help | typeof preview>([[help.id, help]]);
   const env = { ...publication.env, ...host.readWorker().env, TWO_MODERATION: "1", TWO_OWEN_USER_ID: preview.id };
-  // The fixture awaits each operation before issuing the next one.
   const authority = { storage, staging, env, identity: async () => identity,
     exclusive: <T>(operation: () => Promise<T>) => operation() };
   const calls: string[] = [];
@@ -333,8 +331,6 @@ test("the protected host holds a lost publication acknowledgement until the scop
   await assertHeld();
   assert.deepEqual(registry.get(preview.id), preview);
 
-  // Independent reconciliation changes the synthetic registry outside the
-  // caller. With no durable receipt, recovery cannot attribute or delete the row.
   t.mock.timers.setTime(issuedLease.expiresAt + 1);
   const recoveryHost: Host = { ...host, authority: { ...host.authority,
     readApproval: async (action, ...args) => action === "recover" ? host.authority.readApproval(action, ...args) : undefined } };

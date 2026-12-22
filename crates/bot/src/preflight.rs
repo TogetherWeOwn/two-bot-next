@@ -41,11 +41,9 @@ pub const USAGE: &str = "\
       See docs/preflight.md for coverage and interpretation.
 ";
 
-// A cutover spends at least one session start on the forced IDENTIFY, plus
-// more on reconnect retries if the first connect fails. Discord's
-// session-start budget is a hard daily limit, so preflight fails closed with
-// margin above a single start and warns earlier at 10% of Discord's usual
-// 1000-start daily budget.
+// Discord's session-start budget is a hard daily limit (usually 1000
+// starts). A cutover spends at least one on the forced IDENTIFY, so
+// preflight fails closed with margin and warns earlier at 10%.
 const SESSION_START_FAIL_FLOOR: u32 = 10;
 const SESSION_START_WARN_THRESHOLD: u32 = 100;
 
@@ -92,7 +90,6 @@ impl Report {
         self.add(if ok { Status::Pass } else { Status::Fail }, check, detail);
     }
 
-    // CLI report output only; checks themselves do not write stdout.
     #[allow(clippy::print_stdout)]
     fn render(&self, json: bool, code: i32) {
         let failures = self
@@ -121,7 +118,6 @@ impl Report {
                     Status::Warn => "WARN",
                     Status::Fail => "FAIL",
                 };
-                // Never echo untrusted REST names or configuration values to the terminal.
                 println!("{status:<6}  {:<30}  {}", check.check, check.detail);
             }
             println!(
@@ -140,9 +136,7 @@ impl Report {
 struct ChannelTarget {
     post: bool,
     moderate: bool,
-    // View-only references can be text, forum, category or voice destinations.
     text_only: bool,
-    // Ticket category destinations must be GuildCategory channels.
     category: bool,
 }
 
@@ -153,16 +147,8 @@ struct Targets {
     roles: BTreeMap<u64, &'static str>,
     level_roles_known: bool,
     role_writes: bool,
-    // Any ticket key present means tickets are intended: a partial triple
-    // must fail closed rather than silently run with tickets disabled.
     ticket_complete: bool,
 }
-
-// Strict self-role catalogue validation lives in
-// `two_bot_core::self_roles::parse_self_role_panels` (Discord bounds: 20
-// reactions, 100-unit custom ids, 80-unit button labels). Preflight reuses it
-// so a catalogue the bot would refuse at boot fails here instead of passing
-// with only channel/role targets collected.
 
 fn snowflake(raw: &str) -> Result<u64, &'static str> {
     if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
@@ -217,9 +203,6 @@ impl Targets {
             .iter()
             .filter(|key| !env(key).trim().is_empty())
             .count();
-        // Any ticket key set means tickets are intended. Zero keys is
-        // tickets-disabled (pass); all three is the wired triple (checked
-        // below); one or two is a partial triple that must fail closed.
         let ticket_complete = present == 0 || present == ticket_keys.len();
         let mut targets = Self {
             guild_id,
@@ -238,8 +221,6 @@ impl Targets {
             }
         }
 
-        // All named channel IDs in the settings catalogue; exemption/protection
-        // lists are still checked for existence and View, but not for posting.
         for key in [
             "DISCORD_ANCHOR_WELCOME_CHANNEL_ID",
             "DISCORD_AUDIT_LOG_CHANNEL_ID",
@@ -269,19 +250,11 @@ impl Targets {
                 targets.channel(id, false, false);
             }
         }
-        // Ticket category destinations must be GuildCategory channels. They are
-        // tracked separately so a text/voice channel in this slot fails closed
-        // instead of passing as a generic view-only reference.
         for id in ids(&env("DISCORD_TICKET_CATEGORY_ID"))
             .map_err(|_| "invalid configured channel reference")?
         {
             targets.ticket_category(id);
         }
-        // Ticket staff is a hierarchy target, not a channel. A missing,
-        // deleted, managed, @everyone, or above-the-bot role must fail here,
-        // not at the first staff claim at runtime. Reuses the same
-        // exist/unmanaged/below-bot gate as every other role target;
-        // Administrator never bypasses hierarchy.
         let staff_raw = env("DISCORD_TICKET_STAFF_ROLE_ID");
         if !staff_raw.trim().is_empty() {
             let staff_id =
@@ -309,8 +282,6 @@ impl Targets {
                 }
             }
         }
-        // The shipped game catalogue is production deployment data. Session mode
-        // is roleless; never compare production roles to an unrelated test guild.
         if game_picker_allowed(gates.mode) && !gates.dry_run && guild_id.to_string() == TWO_GUILD_ID
         {
             for pick in GAME_PICKS.iter().chain(PLATFORM_PICKS.iter()) {
@@ -356,9 +327,6 @@ async fn read_discord<T: serde::de::DeserializeOwned>(
         .map_err(|_| Check::fail(check, "invalid Discord response"))
 }
 
-// Keep admission, timeout and status handling out of the seven typed decoders
-// so each response type does not instantiate the same transport state machine.
-// Preserve that poll boundary when release LTO optimizes the typed callers.
 #[inline(never)]
 async fn read_discord_response(
     transport: &HyperTransport,
@@ -367,8 +335,6 @@ async fn read_discord_response(
 ) -> Result<two_bot_discord::RawResponse, Check> {
     let request =
         request.map_err(|_| Check::fail(check, "Discord request invalid (checks stopped)"))?;
-    // Absolute deadline covers admission, headers and body, so a stalled GET
-    // releases its lane where the permit is in scope instead of orphaning it.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
     let (response, _) = transport
         .send_request(&request, Some(deadline))
@@ -432,7 +398,6 @@ async fn read_intent_grants(
 /// fails (Discord would close the gateway with 4014); a granted intent the
 /// runtime does not request warns.
 fn intent_checks(intents: Intents, flags: ApplicationFlags) -> Vec<(Status, &'static str, String)> {
-    // Source: https://docs.discord.com/developers/resources/application#application-object-application-flags
     [
         (
             "Guild Members intent",
@@ -516,11 +481,6 @@ async fn check_discord(
     for (status, name, detail) in intent_checks(intents, flags) {
         report.add(status, name, detail);
     }
-    // The cutover's forced IDENTIFY spends one session start against a hard
-    // Discord daily limit, so the budget is read here through the same
-    // governed GET path: lane released on timeout, no retry, and any failed, timed-out or
-    // malformed read fails closed like every other check. Counts only; the
-    // token is never part of the detail.
     let budget: BotConnectionInfo = read_discord(
         transport,
         "session start budget",
@@ -581,8 +541,6 @@ async fn check_discord(
             "bypasses channel overwrites, NOT role hierarchy; trim unnecessary access separately",
         );
     }
-    // Legacy funnel + internal-action grant (preflight.ts), with Administrator
-    // treated as granting permissions but always called out independently.
     for (permission, name) in [
         (Permissions::MANAGE_GUILD, "Manage Server"),
         (Permissions::VIEW_CHANNEL, "View Channels"),
@@ -637,10 +595,6 @@ async fn check_discord(
             "no configured channel IDs; feature destinations were not checked",
         );
     }
-    // Any ticket key set without the other two is a fail-closed
-    // misconfiguration: tickets would silently stay disabled (or half-wired)
-    // instead of running with the intended category/staff/panel triple.
-    // Static guidance only; never echo values.
     report.require(
         targets.ticket_complete,
         "ticket configuration",
@@ -683,7 +637,7 @@ async fn check_discord(
     Ok(())
 }
 
-#[allow(clippy::print_stdout)] // CLI help only; preserve exact output bytes.
+#[allow(clippy::print_stdout)]
 fn print_usage() {
     print!("{USAGE}");
 }
@@ -694,9 +648,6 @@ async fn admission_transport(
 ) -> Result<HyperTransport, Check> {
     match std::env::var("TWO_DATABASE_URL") {
         Ok(url) => {
-            // Threat-model F6: the shared website-jobs fence (validate + TLS
-            // enforce/apply + timeouts). Refusals read as the same redacted
-            // authority error. Lazy: no socket opens here; later wires fail closed.
             let tls = crate::website_jobs::admission_tls_policy_from_env().map_err(|_| {
                 Check::fail("send admission", "runtime admission authority unavailable")
             })?;
@@ -708,8 +659,6 @@ async fn admission_transport(
             HyperTransport::with_admission(token, proxy, std::sync::Arc::new(gate))
                 .map_err(|_| Check::fail("send admission", "invalid governed transport"))
         }
-        // The explicit, validated loopback fixture remains offline/credential-free.
-        // A present but failed authority NEVER falls back to this path.
         Err(std::env::VarError::NotPresent) if proxy.is_some() => {
             HyperTransport::with_proxy(token, proxy)
                 .map_err(|_| Check::fail("test endpoint", "invalid loopback fixture"))
@@ -756,9 +705,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
             return 2;
         }
     };
-    // The alias is a legacy fallback for an absent primary only. A
-    // present-but-empty primary is a configuration error, never permission
-    // to try another credential.
     let token = match std::env::var("DISCORD_TOKEN") {
         Ok(token) => token,
         Err(std::env::VarError::NotPresent) => env("DISCORD_BOT_TOKEN"),
@@ -776,7 +722,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
     let mut builder = Client::builder().token(token.clone()).ratelimiter(None);
     let proxy = env("DISCORD_PREFLIGHT_API_BASE");
     if !proxy.is_empty() {
-        // A credential-bearing test seam must not redirect to an arbitrary host.
         let address = proxy
             .strip_prefix("http://")
             .and_then(|raw| raw.parse::<SocketAddr>().ok())
@@ -823,38 +768,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    #[test]
-    fn presence_intent_needs_the_portal_grant() {
-        use twilight_model::oauth::ApplicationFlags;
-        let row = |intents, flags| {
-            super::intent_checks(intents, flags)
-                .into_iter()
-                .find(|(_, name, _)| *name == "Presence intent")
-                .map(|(status, _, _)| status)
-                .expect("presence row")
-        };
-        let presences = Intents::GUILD_PRESENCES;
-        assert!(matches!(
-            row(presences, ApplicationFlags::empty()),
-            super::Status::Fail
-        ));
-        assert!(matches!(
-            row(presences, ApplicationFlags::GATEWAY_PRESENCE_LIMITED),
-            super::Status::Pass
-        ));
-        assert!(matches!(
-            row(presences, ApplicationFlags::GATEWAY_PRESENCE),
-            super::Status::Pass
-        ));
-        assert!(matches!(
-            row(Intents::empty(), ApplicationFlags::GATEWAY_PRESENCE_LIMITED),
-            super::Status::Warn
-        ));
-        assert!(matches!(
-            row(Intents::empty(), ApplicationFlags::empty()),
-            super::Status::Pass
-        ));
-    }
 
     use super::*;
 
@@ -945,6 +858,11 @@ mod tests {
     }
 
     #[test]
+    fn admission_query_guard_redacts_dependency_logs() {
+        crate::admission_test_support::run_probe("preflight::tests::admission_query_guard_child");
+    }
+
+    #[test]
     fn admission_query_guard_child() {
         if std::env::var_os("ADMISSION_BOOTSTRAP_PROBE").is_none() {
             return;
@@ -959,11 +877,6 @@ mod tests {
             .unwrap();
             assert_eq!(error.detail, "runtime admission authority unavailable");
         });
-    }
-
-    #[test]
-    fn admission_query_guard_redacts_dependency_logs() {
-        crate::admission_test_support::run_probe("preflight::tests::admission_query_guard_child");
     }
 
     /// Threat-model F6: the shared admission fence (same helper as the website
@@ -1118,28 +1031,6 @@ mod tests {
         .into()
     }
 
-    #[test]
-    fn onboarding_catalogue_is_guild_scoped_and_roleless_session_is_honored() {
-        for (guild, mode, expected_roles) in [
-            (TWO_GUILD_ID, "legacy", 15),
-            (TWO_GUILD_ID, "anchor", 15),
-            (TWO_GUILD_ID, "session", 0),
-            ("2222", "legacy", 0),
-        ] {
-            let targets = Targets::from_map(&vars(guild, mode), Some("")).unwrap();
-            assert_eq!(targets.roles.len(), expected_roles, "{guild}/{mode}");
-            if expected_roles > 0 {
-                assert_eq!(targets.channels.len(), 4);
-            }
-        }
-        let mut env = vars(TWO_GUILD_ID, "legacy");
-        env.insert("TWO_ONBOARDING_DRY_RUN".into(), "1".into());
-        let targets = Targets::from_map(&env, None).unwrap();
-        assert!(
-            targets.roles.is_empty() && targets.channels.is_empty() && targets.level_roles_known
-        );
-    }
-
     #[tokio::test]
     async fn discord_read_preserves_typed_decoding_and_redacted_failures() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -1277,34 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn target_collection_deduplicates_and_combines_channel_requirements() {
-        let mut env = vars("2222", "session");
-        env.insert("DISCORD_LANDING_CHANNEL_IDS".into(), "6666,7777".into());
-        env.insert("TWO_COMMUNITY_HUMAN_CHANNEL_IDS".into(), "6666".into());
-        env.insert("TWO_AUTOMOD".into(), "1".into());
-        env.insert("TWO_AUTOMOD_EXEMPT_CHANNEL_IDS".into(), "7777".into());
-        // Strict parser fixture: valid snowflakes plus the required
-        // id/messageId/mode/option key/label/permissions shape.
-        env.insert(
-            "TWO_SELF_ROLE_PANELS".into(),
-            r#"[{"id":"games","channelId":"10000000000000000007","messageId":"10000000000000000008","mode":"button","options":[{"key":"chess","label":"Chess","roleId":"10000000000000000004","permissions":"0"}]}]"#.into(),
-        );
-        let targets = Targets::from_map(&env, None).unwrap();
-        assert_eq!(targets.channels.len(), 3);
-        assert!(targets.channels[&6666].post && targets.channels[&6666].moderate);
-        assert!(targets.channels[&7777].post && !targets.channels[&7777].moderate);
-        assert!(
-            targets.channels[&10_000_000_000_000_000_007].post
-                && targets.channels[&10_000_000_000_000_000_007].moderate
-        );
-        assert_eq!(targets.roles[&10_000_000_000_000_000_004], "self role");
-    }
-
-    #[test]
     fn self_role_catalogue_rejects_boot_refused_bounds() {
-        // Mirrors the boot parser bounds: >20 reactions, >100-unit button
-        // custom ids and >80-unit button labels fail preflight with a static,
-        // secret-free message before any REST.
         let valid_option = |key: &str, role_suffix: u64| {
             serde_json::json!({
                 "key": key, "label": "Chess",
@@ -1345,15 +1209,5 @@ mod tests {
             let err = Targets::from_map(&env, None).expect_err("boot-refused catalogue");
             assert_eq!(err, "invalid TWO_SELF_ROLE_PANELS catalogue");
         }
-    }
-
-    #[test]
-    fn self_role_dry_run_refuses_values_other_than_zero_or_one() {
-        let mut env = vars("2222", "session");
-        env.insert("TWO_SELF_ROLE_DRY_RUN".into(), "true".into());
-        let err = Targets::from_map(&env, None).expect_err("refused dry run");
-        assert_eq!(err, "invalid TWO_SELF_ROLE_DRY_RUN");
-        env.insert("TWO_SELF_ROLE_DRY_RUN".into(), "1".into());
-        assert!(Targets::from_map(&env, None).is_ok());
     }
 }

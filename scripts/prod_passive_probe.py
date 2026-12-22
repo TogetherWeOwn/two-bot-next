@@ -1,46 +1,5 @@
 #!/usr/bin/env python3
-"""Read-only passive production probe for the two-bot-next Worker (stdlib only).
-
-Two GETs against the production Worker origin, each traced to the Rust contract
-(`crates/bot/src/server.rs`, `crates/core/src/health.rs`):
-
-  health     GET /health answers 200 {"status":"ok"}. Process liveness only:
-             always 200 while the process answers, never a readiness claim.
-  readyz     GET /readyz answers 200 or 503 with the readiness breakdown:
-             components (process/gateway/database/token_invalid, each
-             ready/starting/down), informational jobs, an optional
-             gateway_failure {phase, class} in the fixed vocabulary, and the
-             compiled build_revision/build_id.
-
-The probe asserts the shape and the status-code mapping (200 if and only if
-every component is ready). A shape-correct 503 is still a FAIL: a truthful
-parked process is never a pass. The build identity is observed only, never
-enforced: production deploys are separately gated, so this probe never takes
-an expected SHA and never blocks a deploy. It alerts only.
-
-No probe may mutate production. This probe never writes, follows no
-redirects, and sends no credentials. The only network calls are the two
-production GETs above.
-
-Body-cap refusal contract: the transport reads at most BODY_CAP+1 bytes on
-both the normal and HTTPError paths so a hidden suffix is detected. Any body
-longer than BODY_CAP (64 KiB) is refused before JSON parsing with the fixed
-message "<name> probe answered over the body cap"; exact-cap valid input
-passes, and the extra byte never reaches a successful JSON path. Refusals
-never echo the body, headers, URL or parse exceptions.
-
-Origin fence (fail-closed, before any request): only an
-https://two-bot-next.<sub>.workers.dev or
-https://two-bot-next-production.<sub>.workers.dev origin (no port, userinfo,
-path, query or fragment) is fetched; anything else -- including the staging
-Worker, plain HTTP, credentialed URLs, or any path/query -- refuses with
-exit 2 and no request is sent. Staging is refused by name even if a caller
-aliases it: the staging surface has its own probe.
-
-Usage:
-  PROD_WORKER_URL=https://two-bot-next.<sub>.workers.dev \\
-      python3 scripts/prod_passive_probe.py [--evidence FILE]
-"""
+"""Read-only passive production probe for the two-bot-next Worker (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass
@@ -70,10 +29,6 @@ TIMEOUT_SECONDS = 10
 USER_AGENT = "two-bot-next-prod-passive-probe/1.0 (read-only)"
 
 REQUIRED_COMPONENTS = ("process", "gateway", "database", "token_invalid")
-# Per-surface allowlist: exactly the four components the container serves
-# (crates/bot/src/server.rs readiness_report + with_token_state). No
-# optionals on this surface; anything else is refused with fixed vocabulary
-# naming no component data.
 ALLOWED_COMPONENTS = frozenset({"process", "gateway", "database", "token_invalid"})
 STATUSES = ("ready", "starting", "down")
 FAILURE_PHASE = "durable_gateway"
@@ -91,7 +46,6 @@ FAILURE_CLASSES = frozenset({
     "gateway_runtime_failed",
     "gateway_task_panicked",
 })
-# This class records the failed read step, not its schema/ACL/connectivity cause.
 CHECKPOINT_READ_CLASS = "checkpoint_load_failed"
 
 
@@ -119,7 +73,6 @@ class Result:
 
 
 def prod_origin(url):
-    """Allowlist the production Worker origin; refuse everything else unread."""
     if not url:
         raise ProbeError("no production Worker URL given (--prod-url or PROD_WORKER_URL)")
     try:
@@ -141,7 +94,6 @@ def prod_origin(url):
 
 
 def fetch(url):
-    """One GET without redirects; returns (status, headers, body bytes)."""
     opener = no_redirect_opener()
     request = urllib.request.Request(url, method="GET",
                                      headers={"User-Agent": USER_AGENT,
@@ -154,7 +106,6 @@ def fetch(url):
 
 
 def header(headers, name):
-    """Case-insensitive single header lookup; headers stay server-side."""
     if headers is None:
         return None
     get = getattr(headers, "get", None)
@@ -171,7 +122,6 @@ def header(headers, name):
 
 
 def get_json(fetch_fn, url, name):
-    """One GET returning (status, headers, parsed JSON or None)."""
     try:
         status, headers, body = fetch_fn(url)
     except (OSError, http.client.HTTPException) as error:
@@ -201,7 +151,6 @@ def check_health(origin, fetch_fn):
 
 
 def parse_readyz(status, value):
-    """Validate the readiness breakdown; return (state dict, report)."""
     if not isinstance(value, dict) or value.get("error") is not None:
         raise ProbeError(f"readyz {status} without the bot's component breakdown "
                          "(ownership refusal or broken deploy)")
@@ -212,8 +161,6 @@ def parse_readyz(status, value):
                        and row[1] in STATUSES for row in components)):
         raise ProbeError(f"readyz {status} without the bot's component breakdown "
                          "(ownership refusal or broken deploy)")
-    # Reject duplicates before any readiness math: last-wins would let a
-    # later ready mask an earlier down.
     names = [row[0] for row in components]
     if len(set(names)) != len(names):
         raise ProbeError(f"readyz {status} repeats a component name")
@@ -237,7 +184,6 @@ def parse_readyz(status, value):
 
 
 def canonical_build_identity(report):
-    """Return a canonical stamped identity or the exact unstamped pair."""
     if not isinstance(report, dict):
         return None
     revision, build_id = report.get("build_revision"), report.get("build_id")
@@ -303,7 +249,6 @@ def run(args, fetch_fn=fetch):
 
 
 def evidence_shape(results, report):
-    """Allowlisted receipt: check names, verdicts and shape tokens only."""
     failure = (report or {}).get("gateway_failure") or {}
     identity = canonical_build_identity(report)
     return {"checks": [{"check": result.name, "verdict": "pass" if result.ok else "fail",
@@ -335,7 +280,6 @@ def main(argv=None, fetch_fn=fetch):
     failed = sum(not result.ok for result in results)
     print(f"prod passive probe: {len(results) - failed}/{len(results)} checks passed")
     if origin is None:
-        # Origin fence refusal: no request was sent, nothing to attest.
         return 2
     receipt = {"origin": origin,
                "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),

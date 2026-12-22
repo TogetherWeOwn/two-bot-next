@@ -26,14 +26,9 @@ async function readApproval(authority: ProtectedAuthority, action: Action, issue
       return Object.freeze({ action, target: STAGING_AUTOMOD_TARGET, issuedLease });
     }
   } catch {
-    // An unavailable approval denies only its own action.
   }
 }
 
-/** The caller supplies authenticated job context and protected readbacks.
- * Read the original lease issued by staging lifecycle and each action's own
- * approval. Provider authentication and lease issuance precede this adapter.
- */
 export async function readStagingAutomodJobInputs(expected: Context | undefined, authority: ProtectedAuthority) {
   if (!expected) return;
   const { environment, deploymentId, sha, runId, runAttempt, target } = expected;

@@ -24,8 +24,6 @@ use two_bot_core::{
     AutomodConfig, AutomodFilter, AutomodMessage, ModerationPolicy, ModerationTarget,
 };
 
-// No DATABASE_URL fallback. Tests can reach only the named disposable container,
-// or the explicitly opted-in CI service container (same user/empty password).
 fn test_options() -> PgConnectOptions {
     let (host, database) = if std::env::var("AUTOMOD_CI_TESTDB").as_deref() == Ok("1") {
         assert_eq!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
@@ -138,7 +136,6 @@ async fn pre_count_release_preserves_matched_retry() {
     let store = AutomodStore::new(pool.clone());
     let mut runtime = runtime();
 
-    // Two clean creates establish the repeat window the edit will match.
     for (id, time) in [("1", 0), ("2", 10_000)] {
         let msg = delivery(
             MessageDeliveryKind::Create,
@@ -167,9 +164,6 @@ async fn pre_count_release_preserves_matched_retry() {
             .unwrap());
     }
 
-    // The edit matches on the third repeat; the gateway preserves the
-    // decision immediately, before target resolution. The target lookup is
-    // unavailable, so the pre-count claim is safely released.
     let mut edit = delivery(
         MessageDeliveryKind::Update,
         "3",
@@ -191,8 +185,6 @@ async fn pre_count_release_preserves_matched_retry() {
     assert_eq!(runtime.target_gate(matched, None), TargetGate::Unavailable);
     assert!(store.release_unmutated(&claim).await.unwrap());
 
-    // The gateway continues while the target lookup is unavailable. A clean
-    // create from another author expires this edit's previous repeat history.
     let unrelated = delivery(
         MessageDeliveryKind::Create,
         "99",
@@ -219,9 +211,6 @@ async fn pre_count_release_preserves_matched_retry() {
         .await
         .unwrap());
 
-    // Same revision with changed authoritative roles. History is swept, so
-    // fresh inspection would accept; the rebuilt key must still reacquire the
-    // preserved IDs/reason code rather than bypass it with a fresh claim.
     edit.observed_timestamp_ms = 60_000;
     edit.snapshot
         .as_mut()
@@ -244,8 +233,6 @@ async fn pre_count_release_preserves_matched_retry() {
         .unwrap();
     assert_eq!(count, 0, "retry replays pre-count: nothing counted yet");
 
-    // The replayed decision still reconciles: resolve, count, plan, fence,
-    // and settle with the rotated claim.
     let facts = facts();
     assert_eq!(
         runtime.target_gate(&replayed, Some(&facts)),

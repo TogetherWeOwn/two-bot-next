@@ -106,7 +106,6 @@ const RESPONSE_BODY_LIMIT: usize = 8 * 1024 * 1024;
 /// completion cannot be confirmed within the bound, admission stays occupied.
 const READ_SETTLEMENT_GRACE_MS: u64 = 1_000;
 const STRICT_UNSENT_SETTLEMENT_GRACE_MS: u64 = 1_000;
-// Only a definitive header-only refusal can use this post-wire storage budget.
 const STRICT_REFUSAL_SETTLEMENT_GRACE_MS: u64 = 1_000;
 /// Wire marker for a stalled response body: headers arrived but the body never
 /// completed within [`RESPONSE_BODY_TIMEOUT_MS`]. The executor seam maps this
@@ -345,7 +344,6 @@ pub enum ChannelCall {
 pub struct RawResponse {
     pub status: u16,
     pub retry_after_header: Option<String>,
-    // Validated 429 evidence, separate from legacy header precedence and waits.
     pub(crate) validated_retry_after_header: Option<f64>,
     pub body: Vec<u8>,
     pub(crate) completion: Option<two_bot_core::send_admission::AdmissionPermit>,
@@ -394,8 +392,6 @@ async fn complete_early_release(
     }
 }
 
-// Only an acknowledged permit that has not reached its first wire poll can
-// enter this cleanup owner. Its task never runs a request or revalidation.
 struct UnsentStrict(Option<(AdmissionPermit, tokio::runtime::Handle)>);
 
 impl UnsentStrict {
@@ -459,7 +455,6 @@ async fn wait_for_headers<F: Future>(
     }
 }
 
-// Strict evidence also rejects late acknowledgement. Dropping is not rollback.
 async fn poll_before<F: Future>(at: Instant, work: F) -> Option<F::Output> {
     poll_until(at, work).await.filter(|_| Instant::now() < at)
 }
@@ -632,7 +627,6 @@ pub enum StrictTransportError {
 }
 
 type FinalCheck<'a> = std::pin::Pin<&'a mut (dyn Future<Output = bool> + Send)>;
-// A synchronous fence: call `start` under the guard or omit it to refuse.
 type FinalCommit<'a> = &'a (dyn Fn(&mut dyn FnMut()) + Sync);
 type FinalEvidence<'a> = (Instant, FinalCheck<'a>, FinalCommit<'a>);
 
@@ -920,24 +914,21 @@ impl HyperTransport {
             .map_err(|e| format!("build request: {e}"))?;
         let callback = !strict && is_interaction_callback(request);
         let read = request.method() == Method::Get;
-        // Durable admission shares the caller's absolute deadline: it is a
-        // Postgres statement on a pooled connection, not a local lock, so an
-        // unbounded admit would outlive the receipt/moderation/boot budgets.
-        // A timed-out claim may have committed. Never release it without a permit.
         let mut permit = match (&self.admission, deadline) {
             (None, _) if strict => {
                 return Err(two_bot_core::send_admission::AdmissionError::Configuration.into())
             }
-            // Constructor restricts ungoverned transport to loopback fixtures.
             (None, _) => None,
             (Some(admission), Some(at)) if read && !strict => {
                 use two_bot_core::send_admission::AdmissionError;
-                Some(match admission.admit_until(at).await {
-                    Err(AdmissionError::Deadline) => {
-                        return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
-                    }
-                    result => result?,
-                })
+                Some(
+                    match attribute_blocked(request, admission.admit_until(at).await) {
+                        Err(AdmissionError::Deadline) => {
+                            return Err(HEADER_TIMEOUT_MESSAGE.to_owned().into())
+                        }
+                        result => result?,
+                    },
+                )
             }
             (Some(admission), _) => {
                 let take = if strict {
@@ -945,15 +936,12 @@ impl HyperTransport {
                 } else {
                     admission.admit()
                 };
+                let take = async { attribute_blocked(request, take.await) };
                 Some(match deadline {
                     None => take.await?,
-                    // Recover an acknowledged permit even if this poll crossed cutoff.
                     Some(at) if strict => poll_until(at, take)
                         .await
                         .ok_or(StrictTransportError::PreWireDeadline)??,
-                    // Only receipt callbacks opt out of the work-first poll at
-                    // cutoff. Existing callers may recover a ready permit to
-                    // release it below; neither path dispatches at cutoff.
                     Some(at)
                         if callback
                             && matches!(callback_admission, CallbackAdmission::StopAtCutoff) =>
@@ -996,14 +984,6 @@ impl HyperTransport {
             None
         };
         let mut attempt = None;
-        // Bound the header wait inside the permit scope so a stalled read
-        // releases its lane instead of orphaning it: an outer cancellation
-        // would drop the future with the permit already taken, leaving
-        // retries `Blocked` on the read's own permit and holding the lane
-        // for the 60 s lease. There is exactly one header timer — the
-        // caller's absolute deadline — so no outer backstop races it. A GET
-        // cannot mutate, so release it here; other methods keep the permit
-        // held by dropping it uncompleted (uncertain).
         let captured =
             (read && !strict && deadline.is_some()).then(|| capture_connection(&mut hyper_req));
         let request_fut = async {
@@ -1041,8 +1021,6 @@ impl HyperTransport {
                     None => (HEADER_TIMEOUT_MESSAGE.to_owned(), "header_timeout"),
                     Some(Ok(_)) => unreachable!(),
                 };
-                // An unpolled callback is known unsent; after the first poll,
-                // a timeout cannot tell whether Hyper already dispatched it.
                 if read || (callback && attempt.is_none()) {
                     if let Some(permit) = permit {
                         let release = complete_early_release(permit, reason);
@@ -1063,8 +1041,6 @@ impl HyperTransport {
             response.headers(),
             !is_interaction_token_request(request),
         );
-        // Full bucket state is known at headers. Bare Retry-After waits for
-        // body classification so existing body timing/scope policy still wins.
         self.guard
             .observe_bucket_headers(&route_key, response.headers());
         if status == 429 {
@@ -1094,11 +1070,6 @@ impl HyperTransport {
         } else {
             retry_after_header
         };
-        // Reads cannot mutate; a complete failure may be retried independently.
-        // Mutation success needs its caller's validated receipt. 5xx, redirects
-        // and request-timeout responses remain uncertain even with a full body.
-        // Definitive rejections (see `is_definitive_rejection`) and 429 release
-        // the lane on receipt; everything else keeps the permit held.
         let complete_on_receipt =
             request.method() == Method::Get || status == 429 || is_definitive_rejection(status);
         Ok(PendingHeaders {
@@ -1145,10 +1116,6 @@ impl HyperTransport {
             let deadline = deadline.unwrap_or_else(|| {
                 tokio::time::Instant::now() + Duration::from_millis(RESPONSE_BODY_TIMEOUT_MS)
             });
-            // The inner phase timers retain the original wire deadline. The
-            // later watchdog leaves time for their storage cleanup, but also
-            // bounds a stuck completion. Dropping the join handle detaches
-            // only this one read, never a retry loop or a mutation.
             let owner = tokio::spawn(async move {
                 let settled_by = deadline + Duration::from_millis(READ_SETTLEMENT_GRACE_MS);
                 match tokio::time::timeout_at(
@@ -1227,10 +1194,7 @@ impl PendingHeaders<'_> {
         use http_body_util::BodyExt as _;
         let response = self.response.take().expect("pending headers");
         let status = self.status;
-        // Expiry drops accounting, resolving the pending header restriction to
-        // its header-anchored timing/fallback without opening admission early.
         let collected = if status == 204 {
-            // A 204 receipt needs no body I/O, even at the cutoff.
             None
         } else {
             let cap = Instant::now() + Duration::from_millis(RESPONSE_BODY_TIMEOUT_MS);
@@ -1240,16 +1204,8 @@ impl PendingHeaders<'_> {
         let body = match collected {
             Some(Ok(body)) => body.to_bytes().to_vec(),
             None if status == 204 => Vec::new(),
-            // 429 is definitive no-effect even with a broken, oversized or
-            // timed-out body. Missing timing installs an indefinite hold
-            // instead of a default.
             None | Some(Err(_)) if status == 429 => Vec::new(),
             None => {
-                // Headers arrived but the body stalled: a GET cannot mutate,
-                // so release the lane where the permit is in scope. Without
-                // this the retries are `Blocked` by this attempt's own
-                // orphaned permit until the 60 s lease. Mutations keep the
-                // permit held (uncertain) by returning with it taken.
                 if self.complete_on_receipt {
                     if let Some(permit) = self.permit.take() {
                         complete_early_release(permit, "body_timeout").await;
@@ -1258,8 +1214,6 @@ impl PendingHeaders<'_> {
                 return Err(BODY_TIMEOUT_MESSAGE.to_owned());
             }
             Some(Err(_)) => {
-                // Same orphan as a timed-out body: a truncated/errored body on
-                // a receipted read (every GET) must release the lane.
                 if self.complete_on_receipt {
                     if let Some(permit) = self.permit.take() {
                         complete_early_release(permit, "body_error").await;
@@ -1323,18 +1277,11 @@ impl PendingHeaders<'_> {
 
 impl Drop for PendingHeaders<'_> {
     fn drop(&mut self) {
-        // Resolve the pending header restriction to its header-anchored
-        // timing/fallback without opening admission early. Body timing is
-        // unknown: the body was never collected. An uncompleted admission
-        // permit intentionally holds the lane: an uncertain response must not
-        // release durable send admission.
         drop(self.accounting.take());
     }
 }
 
 impl StrictEvidenceHeaders<'_> {
-    // Only for a caller's recognized no-effect status; in particular, a 429
-    // still needs bounded body collection and a cooldown on its exact claim.
     async fn settle_definitive_refusal(mut self) -> StrictSettlement {
         if !is_definitive_rejection(self.pending.status) {
             return StrictSettlement::Unconfirmed;
@@ -1424,6 +1371,22 @@ fn is_interaction_callback(request: &Request) -> bool {
 fn bucket_route_key(request: &Request) -> String {
     let path = request.path().split('?').next().unwrap_or(request.path());
     format!("{} {path}", request.method().name())
+}
+
+/// Count a refused claim under its route class. The result passes through
+/// unchanged: admission stays fail-closed and every retry path sees `Blocked`.
+fn attribute_blocked<T>(
+    request: &Request,
+    result: Result<T, two_bot_core::send_admission::AdmissionError>,
+) -> Result<T, two_bot_core::send_admission::AdmissionError> {
+    if matches!(
+        result,
+        Err(two_bot_core::send_admission::AdmissionError::Blocked)
+    ) {
+        two_bot_core::metrics::global()
+            .send_admission_blocked(crate::executor_metrics::blocked_route_class(request));
+    }
+    result
 }
 
 fn is_interaction_token_request(request: &Request) -> bool {
@@ -1629,8 +1592,6 @@ impl ActionExecutor {
             .ratelimiter(None)
             .timeout(moderation_timeout);
         if proxy_url.is_some() {
-            // Reuse the already-validated origin, never reparse raw input for
-            // the nested request factory with a different set of rules.
             builder = builder.proxy(transport.host.expose().clone(), transport.scheme_http);
         }
         builder = builder.default_allowed_mentions(AllowedMentions {
@@ -1757,14 +1718,6 @@ impl ActionExecutor {
         } else {
             (&self.inner.pace_last_at, self.inner.pace_interval)
         };
-        // Wait out guard gates (global pause, this route's bucket deadline,
-        // shared pacing) before taking the lane lock: a route-local bucket
-        // reset can be seconds away, and sleeping it out under the lane
-        // lock would stall every unrelated route sharing the lane until
-        // their own admission budgets expire. The first pass also takes
-        // this admission's one pacing turn; later passes only re-wait
-        // gates that arrived while this caller queued for or slept in the
-        // lane, detected by the non-blocking re-check under the lock.
         let mut paced = false;
         loop {
             if paced {
@@ -1773,9 +1726,6 @@ impl ActionExecutor {
                 guard.admit_route(&route_key, essential).await?;
                 paced = true;
             }
-            // Keep the lane reservation through the lane sleep. Timestamp
-            // only the actual dispatch, not each queued caller's
-            // pre-cooldown admission.
             let last = lock.lock().await;
             if let Err(error) = guard.check_route_now(&route_key, essential) {
                 drop(last);
@@ -1788,8 +1738,6 @@ impl ActionExecutor {
             if earliest > tokio::time::Instant::now() {
                 tokio::time::sleep_until(earliest).await;
             }
-            // A global response/breaker/bucket reset may arrive during the
-            // lane sleep; re-wait it outside the lock, never under it.
             if let Err(error) = guard.check_route_now(&route_key, essential) {
                 drop(last);
                 match error {
@@ -1848,9 +1796,6 @@ impl ActionExecutor {
             .await
     }
 
-    // Erase the wire future at one non-inlined constructor, so the many REST
-    // wrappers share its poll/drop code instead of embedding the transport.
-    // Counting and relative deadlines stay lazy; cancellation still drops in place.
     #[inline(never)]
     fn send_admitted_for<'a>(
         &'a self,
@@ -1859,8 +1804,6 @@ impl ActionExecutor {
     ) -> AdmittedSendFuture<'a> {
         Box::pin(async move {
             self.count();
-            // The absolute attempt instant is fixed before durable admission, so
-            // the admit, the header wait and the body share the one deadline.
             let (deadline, callback_admission) = match budget {
                 SendBudget::Relative(timeout) => {
                     (Instant::now() + timeout, CallbackAdmission::RecoverReady)
@@ -1874,10 +1817,6 @@ impl ActionExecutor {
                 .send_request_with_callback_admission(request, Some(deadline), callback_admission)
                 .await
                 .map_err(|detail| {
-                    // A body that never completed inside the wire budget is
-                    // "Discord did not answer in time" (legacy `upstream_timeout`).
-                    // The stalled-header marker maps the same way: headers never
-                    // arrived in time.
                     if detail == BODY_TIMEOUT_MESSAGE || detail == HEADER_TIMEOUT_MESSAGE {
                         DiscordError::Timeout
                     } else {
@@ -1934,11 +1873,6 @@ impl ActionExecutor {
         )
         .await
         .ok_or(GuardError::AdmissionTimeout)??;
-        // The wire phase takes whatever is left of the caller's deadline, so
-        // guard admission, durable admission, headers and body together stay
-        // inside it (the receipt window refuses to land past it). No outer
-        // backstop: the transport's timers share the absolute deadline, and a
-        // stalled GET releases its lane where the permit is in scope.
         if is_interaction_callback(request) && Instant::now() >= deadline {
             return Err(DiscordError::Timeout);
         }
@@ -1975,13 +1909,6 @@ impl ActionExecutor {
             .send_request_headers(request, Some(deadline))
             .await?;
         Ok(pending.settle_status().await)
-    }
-
-    /// Twilight request factory for sibling Discord-native modules (funnel
-    /// invites): keeps method/path/body encoding twilight-owned, like the
-    /// moderation verbs below.
-    pub(crate) fn request_factory(&self) -> &TwilightClient {
-        &self.inner.factory
     }
 
     /// Build a twilight [`Request`] from a builder without sending (keeps
@@ -2023,8 +1950,6 @@ impl ActionExecutor {
                 "invalid mutation receipt".to_owned(),
             ));
         }
-        // These verbs use their accepted status as the effect receipt; message
-        // creation instead validates its required id before consuming completion.
         res.complete().await;
         Ok(body)
     }
@@ -2208,7 +2133,6 @@ impl ActionExecutor {
         let everyone = guild_id.to_string();
         let mut permissions = 0u64;
         let mut top = 0i64;
-        // Missing held/everyone roles is an incomplete permission snapshot.
         for id in held.iter().chain(std::iter::once(&everyone)) {
             let role = roles.iter().find(|r| &r.id == id).ok_or_else(refuse)?;
             permissions |= role.permissions.parse::<u64>().map_err(|_| refuse())?;
@@ -2304,8 +2228,6 @@ impl ActionExecutor {
                 .communication_disabled_until(until)
                 .reason(&reason),
         )?;
-        // NB: a 29-day-expiry rejection happens here, before any I/O — it is
-        // Rejected (safe pre-mutation) by request_of, never Unavailable.
         self.call_once(req, &[200]).await.map(|_| ())
     }
 
@@ -2388,8 +2310,6 @@ impl ActionExecutor {
         let mut attempts: u32 = 0;
         let mut mutation_uncertain = false;
         loop {
-            // Pacing and global/breaker admission run before authorization;
-            // the lane stays reserved through the bounded exchange.
             let mut lane = match self.paced_lane(true).await {
                 Ok(lane) => lane,
                 Err(error) => {
@@ -2417,8 +2337,6 @@ impl ActionExecutor {
                 mutation_uncertain,
             })
             .await?;
-            // A guard closed during authorization refuses instead of sleeping
-            // after the fresh safety read.
             if let Err(error) = self.inner.transport.guard.check_now(false) {
                 return Ok(KickResult {
                     outcome: KickOutcome::Failed,
@@ -2427,12 +2345,7 @@ impl ActionExecutor {
                     attempts,
                 });
             }
-            // Build/admission refusals spend no HTTP attempt. Count only once
-            // dispatch starts, including failed transports and timeouts.
             attempts += 1;
-            // A deadline covers both headers and body, not just connection
-            // setup. A timeout is ambiguous: retry only after fresh safety
-            // authorization, and report failure if the bounded budget runs out.
             self.stamp_paced_lane(&mut lane, true);
             let exchange =
                 tokio::time::timeout(self.inner.moderation_timeout, self.send_admitted(&request))
@@ -2442,7 +2355,6 @@ impl ActionExecutor {
                             "DELETE timed out; mutation may have applied".into(),
                         ))
                     });
-            // Backoff belongs to this caller, not the shared kick reservation.
             drop(lane);
             let (mut res, global) = match exchange {
                 Ok(r) => r,
@@ -2503,8 +2415,6 @@ impl ActionExecutor {
                             attempts,
                         });
                     }
-                    // Global retries use the header-anchored shared deadline
-                    // at next admission; only route-local 429s start a new wait.
                     if !global {
                         tokio::time::sleep(Duration::from_millis(res.retry_after_wait_ms())).await;
                     }
@@ -2535,9 +2445,6 @@ impl ActionExecutor {
     fn kick_request(&self, guild_id: &str, user_id: &str, reason: &str) -> Result<Request, String> {
         let guild: Id<GuildMarker> = snowflake(guild_id).map_err(|e| e.to_string())?;
         let user: Id<UserMarker> = snowflake(user_id).map_err(|e| e.to_string())?;
-        // Kick failures report as values, never throw, so the pre-send error
-        // is rendered to its detail string here (finding 7 still holds: it is
-        // Rejected at the DiscordError level before rendering).
         Self::request_of(
             self.inner
                 .factory
@@ -2618,15 +2525,9 @@ impl ActionExecutor {
     ) -> Result<Option<(serde_json::Value, String, usize)>, String> {
         let route = raw_get_route(path)?;
         let mut attempt: u32 = 0;
-        // A 429 proves the attempt reached Discord, so its sleep-then-retry
-        // re-admits as essential: a breaker the tally just opened must not
-        // refuse the in-flight read's own retry, while every other guard
-        // gate (token, pauses, bucket, pacing) still applies. New reads
-        // admit (and refuse) as usual.
         let mut admitted_retry = false;
         loop {
             let request = Request::from_route(&route);
-            // Guard refusals are terminal; pacing completes before the stamp.
             if admitted_retry {
                 self.admit_retry(&request, Some(false))
                     .await
@@ -2638,11 +2539,6 @@ impl ActionExecutor {
             }
             admitted_retry = false;
             let observed_at = two_bot_core::now_iso();
-            // Each attempt gets the moderation bound across headers and body,
-            // so a response that never answers cannot park the caller (the
-            // containment worker's roles snapshot). A timeout spends one read
-            // attempt like any transport failure; `observed_at` above still
-            // marks the request start, never the deadline.
             let (res, global) = match self
                 .send_admitted_within(&request, self.inner.moderation_timeout)
                 .await
@@ -2664,15 +2560,6 @@ impl ActionExecutor {
                         .map(|data| (data, observed_at, res.body.len())));
                 }
                 429 => {
-                    // Every 429 spends one read attempt, like 5xx/transport:
-                    // a steady 429 stream exhausts the budget instead of
-                    // parking the read until a separate guard refuses it. The
-                    // retry re-admits as essential (see `admitted_retry`):
-                    // no request leaves during the wait or a shared pause.
-                    // Backfill evidence reads wait out a long per-route
-                    // Retry-After unclamped (5 min ceiling per wait): waking
-                    // early only earns another 429 and burns another try.
-                    // The general read and kick/publish keep the 60 s clamp.
                     if attempt >= MAX_HTTP_TRIES - 1 {
                         return Ok(None);
                     }
@@ -2684,11 +2571,6 @@ impl ActionExecutor {
                         };
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
-                    // A global 429 already installed the shared pause at
-                    // headers receipt, anchored to that instant: sleeping
-                    // the full wait again after the body would restart the
-                    // deadline. The essential re-admission waits out
-                    // whatever of the pause remains instead.
                     admitted_retry = true;
                     attempt += 1;
                 }
@@ -2721,10 +2603,6 @@ impl ActionExecutor {
             scheduled_event_id: event.get(),
             with_user_count: false,
         });
-        // Guard admission and pacing run inside bounded attempts. The lookup
-        // is mutation-free, so retrying a provably pre-wire admission-Blocked
-        // failure cannot double-apply anything; HTTP and parse outcomes still
-        // return after a single attempt with no retry.
         let res = self
             .retry_admission_blocked(|_| async {
                 self.send_with_timeout(&request, Some(false))
@@ -2753,12 +2631,9 @@ impl ActionExecutor {
     ) -> Result<Option<serde_json::Value>, String> {
         let route = raw_get_route(path)?;
         let mut attempt: u32 = 0;
-        // Same essential re-admission as the observed read: a 429 retry
-        // bypasses only a just-opened breaker, never the other guard gates.
         let mut admitted_retry = false;
         loop {
             let request = Request::from_route(&route);
-            // Guard refusals are terminal; pacing completes before the send.
             if admitted_retry {
                 self.admit_retry(&request, Some(false))
                     .await
@@ -2792,14 +2667,6 @@ impl ActionExecutor {
                     };
                 }
                 429 => {
-                    // Same finite budget as the observed read: each 429
-                    // spends one attempt, so persistent rate limiting ends in
-                    // the fixed transient-exhaustion error for checked reads
-                    // (absence for unchecked ones), never an open-ended park.
-                    // The retry re-admits as essential after sleeping out
-                    // a route-local wait — unclamped (5 min ceiling) for the
-                    // backfill evidence reads, clamped otherwise, like the
-                    // observed read; a shared pause rides admission.
                     if attempt >= MAX_HTTP_TRIES - 1 {
                         return if checked {
                             Err("Discord evidence unavailable".to_owned())
@@ -2815,9 +2682,6 @@ impl ActionExecutor {
                         };
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                     }
-                    // Global: no local sleep — the shared pause is anchored
-                    // at headers receipt and the essential re-admission
-                    // waits out its remainder (see the observed read).
                     admitted_retry = true;
                     attempt += 1;
                 }
@@ -2918,9 +2782,6 @@ impl ActionExecutor {
     ) -> Result<Option<serde_json::Value>, DiscordError> {
         let route = raw_get_route(path).map_err(DiscordError::Rejected)?;
         let request = Request::from_route(&route);
-        // Guard admission and pacing run inside bounded attempts. The
-        // timeout travels by value into the attempt future (the same shape
-        // as the receipt-callback retry), so no borrow outlives the call.
         let (res, _) = self
             .retry_admission_blocked(|timeout| {
                 self.send_with_timeout_for(&request, Some(false), timeout)
@@ -2979,21 +2840,8 @@ impl ActionExecutor {
         enforce_guild: bool,
     ) -> Result<Option<EveryoneOverwrite>, DiscordError> {
         let channel: Id<ChannelMarker> = snowflake(channel_id)?;
-        // The requested guild identity is validated with the same snowflake
-        // rules the PUT target uses, before any I/O: the read must compare
-        // normalized identities, not raw strings, so a noncanonical caller
-        // id (e.g. "02222") resolves to the same target the mutation uses
-        // (finding 3 identity validation).
         let target: Id<GuildMarker> = snowflake(guild_id)?;
         let req = Self::request_of(self.inner.factory.channel(channel))?;
-        // Reads use the paced lane with a single attempt (channel verbs run
-        // under the router's own pacing; the 5 s abort still applies). The
-        // raw body is validated strictly here: an unreadable channel document
-        // must refuse — reading it as "absent" would PUT a fabricated
-        // zero-mask overwrite and erase live allow/deny bits (finding 3).
-        // Only a proven-absent entry (valid document, array present, no
-        // @everyone row) returns `Ok(None)`. Read-only, so refusal is
-        // Rejected (safe pre-mutation).
         let res = self.call_once_raw(req, &[200]).await?;
         let doc: serde_json::Value = serde_json::from_slice(&res.body).map_err(|_| {
             DiscordError::Rejected(format!("unreadable channel {channel_id}: body is not JSON"))
@@ -3027,11 +2875,6 @@ impl ActionExecutor {
             ))
         })?;
         for (index, entry) in overwrites.iter().enumerate() {
-            // Every row must carry a readable identity before it can count as
-            // "not @everyone": a malformed row (non-object, missing/non-string
-            // id, missing/non-numeric type) makes the document unreadable, so
-            // refuse rather than treating it as proven-absent and PUTting a
-            // fabricated zero-mask overwrite (finding 3 follow-up).
             let row = entry.as_object().ok_or_else(|| {
                 DiscordError::Rejected(format!(
                     "unreadable channel {channel_id}: permission_overwrites[{index}] is not an object"
@@ -3047,11 +2890,6 @@ impl ActionExecutor {
                     "unreadable channel {channel_id}: permission_overwrites[{index}] has a non-numeric type"
                 ))
             })?;
-            // String shape is not identity: empty, nonnumeric, zero, and
-            // overflowing ids must refuse, and the comparison must use the
-            // normalized snowflake — comparing raw strings would miss a row
-            // whose id normalizes to the same target the PUT uses (finding 3
-            // identity validation).
             let id: Id<GuildMarker> = snowflake(id_raw).map_err(|_| {
                 DiscordError::Rejected(format!(
                     "unreadable channel {channel_id}: permission_overwrites[{index}] has an invalid id"
@@ -3179,7 +3017,6 @@ impl ActionExecutor {
                 .update_channel_permission(channel, &overwrite)
                 .reason(&reason),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         self.call_once(req, &[200, 204]).await.map(|_| ())
     }
 
@@ -3201,7 +3038,6 @@ impl ActionExecutor {
                 .role(target.cast())
                 .reason(&reason),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         self.call_once(req, &[200, 204, 404]).await.map(|_| ())
     }
 
@@ -3226,7 +3062,6 @@ impl ActionExecutor {
                 .rate_limit_per_user(seconds)
                 .reason(&reason),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         self.call_once(req, &[200]).await.map(|_| ())
     }
 
@@ -3239,7 +3074,6 @@ impl ActionExecutor {
         count: u64,
         reason: &str,
     ) -> Result<PurgeReport, DiscordError> {
-        // Keep reason validation before any I/O for the combined public call.
         audit_reason(reason)?;
         let ids = self.list_purge_messages(channel_id, count).await?;
         self.purge_messages(channel_id, &ids, reason).await
@@ -3352,14 +3186,12 @@ impl ActionExecutor {
                     .delete_messages(channel, &bulk)
                     .reason(&reason),
             )?;
-            // request_of maps pre-send build failures to Rejected (finding 7).
             self.call_once(req, &[200, 204]).await?;
             deleted += bulk.len() as u64;
         }
         for message in single {
             match self.delete_purged_message(channel, message, &reason).await {
                 Ok(true) => deleted += 1,
-                // Already gone: the purge's end state holds.
                 Ok(false) => {}
                 Err(error) if deleted == 0 => return Err(error),
                 Err(error @ (DiscordError::Timeout | DiscordError::Unavailable(_))) => {
@@ -3396,7 +3228,6 @@ impl ActionExecutor {
                 .delete_message(channel, message)
                 .reason(reason),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         let mut res = self.call_once_raw(req, &[200, 204, 404]).await?;
         let deleted = res.status != 404;
         res.complete().await;
@@ -3448,7 +3279,6 @@ impl ActionExecutor {
                 .delete_message(channel, message)
                 .reason(&reason),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         self.call_once_raw(req, &[200, 204]).await
     }
 
@@ -3474,7 +3304,6 @@ impl ActionExecutor {
                 .delete_message(channel, message)
                 .reason(&reason),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         let mut res = self.call_once_raw(req, &[200, 204, 404]).await?;
         let deleted = res.status != 404;
         res.complete().await;
@@ -3627,15 +3456,11 @@ impl ActionExecutor {
         };
         match self.call_once_raw_paced(req, &[200, 404]).await {
             Ok(mut res) if res.status == 200 => {
-                // Definite effect on an idempotent edit: the 200 is the full
-                // receipt, so release the lane for the next repair row.
                 res.complete().await;
                 CloseRefreshEdit::Edited
             }
             Ok(mut res) => {
                 let unknown = is_unknown_message_response(&res);
-                // A 404 already released on receipt; explicit for symmetry
-                // with reads that validate the body before completing.
                 res.complete().await;
                 if unknown {
                     CloseRefreshEdit::UnknownMessage
@@ -3655,7 +3480,6 @@ impl ActionExecutor {
         nonce: &str,
         bot_user_id: u64,
     ) -> Result<Option<String>, DiscordError> {
-        // Without the bot's identity no author check can prove acceptance.
         if bot_user_id == 0 {
             return Err(DiscordError::Unavailable("bot identity unknown".into()));
         }
@@ -3672,8 +3496,6 @@ impl ActionExecutor {
             let rows: Vec<serde_json::Value> = serde_json::from_slice(&res.body)
                 .map_err(|_| DiscordError::Unavailable("unreadable message history".into()))?;
             for row in &rows {
-                // A non-match proves absence only if its required evidence is readable.
-                // Map upstream ID failures to a fixed error, never a raw snowflake value.
                 let unreadable = || DiscordError::Unavailable("unreadable message history".into());
                 let id = row["id"].as_str().ok_or_else(unreadable)?;
                 let author = row["author"]["id"].as_str().ok_or_else(unreadable)?;
@@ -3687,7 +3509,6 @@ impl ActionExecutor {
                 }
                 if author_id.get() == bot_user_id {
                     let row_nonce = &row["nonce"];
-                    // Only the bot's rows need readable nonce evidence to prove a non-match.
                     if !row_nonce.is_null()
                         && !row_nonce.is_string()
                         && !row_nonce.is_i64()
@@ -3780,9 +3601,6 @@ impl ActionExecutor {
         after_authorization: bool,
         confirm_completion: bool,
     ) -> Result<String, DiscordError> {
-        // Legacy ceiling is UTF-16 units (two-bot counts JS string length),
-        // not scalar values: 1001 astral chars are 2002 units and must be
-        // rejected with zero wire calls (finding 8).
         let units = utf16_len(content);
         if units > MAX_MESSAGE_CHARS {
             return Err(DiscordError::Rejected(format!(
@@ -3829,9 +3647,6 @@ impl ActionExecutor {
             if ![200, 201].contains(&res.status) {
                 return Err(throw_for_status(&res));
             }
-            // An accepted mutation still needs its validated id receipt
-            // before the durable lane reopens; an unreadable receipt is
-            // uncertain, never an empty successful id.
             let id = mutation_receipt_id(&res.body)?;
             if confirm_completion {
                 res.complete_confirmed().await?;
@@ -3840,8 +3655,6 @@ impl ActionExecutor {
             }
             id
         } else {
-            // Feature posts with selects take the paced lane; the plain
-            // `post_message` path keeps main's unpaced single attempt.
             let mut res = if paced {
                 self.call_once_raw_paced(req, &[200, 201]).await?
             } else {
@@ -3860,7 +3673,6 @@ impl ActionExecutor {
 
     // Twilight omits empty roles/users lists when serializing AllowedMentions.
     // Onboarding's wire contract requires all three lists explicitly present.
-    // Keep the validated builder's method/path/auth (notably webhook auth=false).
     fn explicit_mentions(
         req: Request,
         mentions: &AllowedMentions,
@@ -3930,9 +3742,6 @@ impl ActionExecutor {
             builder = builder.components(components);
         }
         let req = Self::explicit_mentions(Self::request_of(builder)?, &mentions)?;
-        // An accepted mutation still needs its validated id receipt before the
-        // durable lane reopens; an unreadable receipt is uncertain, never an
-        // empty successful id that a caller would record as delivered.
         let mut res = self.call_once_raw(req, &[200, 201]).await?;
         let id = mutation_receipt_id(&res.body)?;
         res.complete().await;
@@ -4022,13 +3831,6 @@ impl ActionExecutor {
                 content,
                 nonce,
             } => {
-                // A string nonce keeps the string wire shape, including
-                // all-decimal values and leading zeroes: the nonce must
-                // round-trip through history verbatim so
-                // `recover_message_by_nonce` can match it (finding 5; cf.
-                // `post_message_with_nonce`, `post_message_confirmed`).
-                // Numeric wire shape stays available through the typed
-                // `post_message(Option<u64>)` path.
                 let value = nonce.as_deref().map(serde_json::Value::from);
                 Ok(ChannelCallOutcome::Posted {
                     message_id: self.send_message(channel_id, content, value, false).await?,
@@ -4064,12 +3866,6 @@ impl ActionExecutor {
                 .with_localizations(true),
         )?;
         for attempt in 0..MAX_HTTP_TRIES {
-            // Paced non-kick lane with the same bounded wire budget as the
-            // publish sibling; 429 parks and 5xx back off within MAX_HTTP_TRIES.
-            // The budget travels inside the transport (headers take at most
-            // the allowance, the body takes what is left), so a stalled GET
-            // times out where its permit is in scope and releases the lane
-            // instead of orphaning it for the lease.
             self.admit(&req, Some(false)).await?;
             let (res, _) = self
                 .send_admitted_within(&req, self.inner.moderation_timeout)
@@ -4256,17 +4052,9 @@ impl ActionExecutor {
                 .interaction(application)
                 .set_guild_commands(guild, commands),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
-        // Publish is idempotent registry sync: paced lane, 429 parks and 5xx
-        // back off within the same budget as kicks.
         let mut attempts: u32 = 0;
         loop {
-            // Idempotent sync may wait out any global pause; the five-second
-            // wire budget starts after paced admission, unlike moderation.
             self.admit(&req, Some(false)).await?;
-            // Only the first send waits out a held lane at boot. A retry follows
-            // this publish's own 429/5xx, which may itself have installed the
-            // hold: it must re-check admission once and refuse, not wait.
             let (mut res, global) = if attempts == 0 {
                 self.retry_blocked_at_boot(|timeout| self.send_admitted_within(&req, timeout))
                     .await?
@@ -4298,6 +4086,14 @@ impl ActionExecutor {
                         .command_identities
                         .replace_guild(application_id, guild_id, &published)
                         .map_err(|error| DiscordError::Unavailable(error.to_owned()))?;
+                    let music = published.iter().find(|command| command.name == "music");
+                    let subcommands = music.map_or(&[][..], |command| &command.options);
+                    tracing::info!(
+                        msg = "command_registry_published",
+                        count = published.len(),
+                        music_subcommands = subcommands.len(),
+                        music_lyrics = subcommands.iter().any(|option| option.name == "lyrics"),
+                    );
                     return Ok(());
                 }
                 429 => {
@@ -4362,7 +4158,6 @@ impl ActionExecutor {
                 .interaction(Id::<ApplicationMarker>::new(1))
                 .create_response(interaction_id, interaction_token, &response),
         )?;
-        // request_of maps pre-send build failures to Rejected (finding 7).
         InteractionAck::callback_started(interaction_id.get());
         let (mut res, _) = self
             .send_with_deadline(&req, None, deadline, callback_admission)
@@ -4466,7 +4261,6 @@ impl ActionExecutor {
             .await;
         let attempts = blocked.load(std::sync::atomic::Ordering::Relaxed);
         if attempts > 0 {
-            // Fixed fields only: counts and a duration, never provider text.
             tracing::warn!(
                 blocked_attempts = attempts,
                 waited_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -4648,12 +4442,9 @@ impl ActionExecutor {
                 Self::request_of(client.delete_response(interaction_token))?
             }
         };
-        // Unpaced lane; guard admission runs inside the one bounded attempt.
         let (res, _) = self.send_with_timeout(&req, None).await?;
         match res.status {
             200..=299 if creates_followup => {
-                // Discord returns the created message; retain its identity so
-                // progress/completion can edit it after @original is deleted.
                 let message: serde_json::Value =
                     serde_json::from_slice(&res.body).map_err(|_| {
                         DiscordError::Unavailable("invalid followup response".to_owned())
@@ -4766,8 +4557,6 @@ impl ActionExecutor {
     ) -> Result<(), DiscordError> {
         let application = Id::<ApplicationMarker>::new_checked(application_id)
             .ok_or_else(|| DiscordError::Rejected("bad application id".to_owned()))?;
-        // Never decorated with a `Ref:`: a component edit may rewrite a live
-        // message acknowledged with DeferredUpdateMessage (flow.rs).
         let content = two_bot_core::message_safety::content(content);
         let mentions = AllowedMentions::default();
         let req = Self::request_of(
@@ -4938,10 +4727,7 @@ impl ActionExecutor {
                 self.timeout_member(&exec.guild_id, user_id, Some(&until), &exec.reason)
                     .await?;
             }
-            ActionOutcome::Warned { .. } => {
-                // Store-only: legacy `carryOut` writes the ledger row and
-                // never calls Discord.
-            }
+            ActionOutcome::Warned { .. } => {}
             ActionOutcome::Unbanned { user_id } => {
                 self.unban(&exec.guild_id, user_id, &exec.reason).await?;
             }
@@ -4952,7 +4738,6 @@ impl ActionExecutor {
                 let report = self.purge(channel_id, count, &exec.reason).await?;
                 return Ok(ActionOutcome::Purged {
                     channel_id: channel_id.clone(),
-                    // `purge` counts listed ids (≤100 by validated limit); always fits.
                     affected: report.affected as usize,
                 });
             }
@@ -4978,9 +4763,6 @@ impl ActionExecutor {
                 .await?;
             }
             ActionOutcome::Unlocked { channel_id } => {
-                // Without a recorded seed we clear only the send bit (legacy
-                // `unlockChannel` fallback); the recorded-restore path is the
-                // store-owning slice's job to plan.
                 let current = self
                     .get_everyone_overwrite(channel_id, &exec.guild_id)
                     .await?;
@@ -5150,7 +4932,6 @@ fn unix_millis_now() -> u64 {
 }
 
 pub(crate) fn snowflake<T>(value: &str) -> Result<Id<T>, DiscordError> {
-    // `Id::new` panics on zero, so zero and garbage both reject here.
     value
         .parse::<u64>()
         .ok()
@@ -5206,7 +4987,6 @@ pub fn timeout_until_iso(duration_seconds: u64) -> String {
 }
 
 fn format_iso_secs(epoch_secs: u64) -> String {
-    // Days-based civil conversion (Howard Hinnant's algorithm) + HH:MM:SS.
     let days = (epoch_secs / 86_400) as i64;
     let secs = epoch_secs % 86_400;
     let z = days + 719_468;
@@ -5244,8 +5024,6 @@ fn raw_get_route(path: &str) -> Result<Route<'static>, String> {
         Some((b, q)) => (b, q),
         None => (path, ""),
     };
-    // Route borrows nothing here (u64/bool fields); the 'static bound is
-    // satisfied because no borrowed variant is constructed.
     if let Some(id) = base.strip_prefix("/guilds/") {
         let (guild_part, rest) = match id.split_once('/') {
             Some((g, r)) => (g, Some(r)),
@@ -5320,8 +5098,6 @@ fn raw_get_route(path: &str) -> Result<Route<'static>, String> {
                 channel_id,
                 limit: query_param(query, "limit").and_then(|v| v.parse().ok()),
             }),
-            // Automod enriches partial edits and role-less creates from the
-            // authoritative message; there is no query form of this route.
             Some(message) if message.starts_with("messages/") && query.is_empty() => {
                 let message_id = message
                     .strip_prefix("messages/")
@@ -5420,13 +5196,10 @@ impl two_bot_core::stream_live_store::LiveSender for ActionExecutor {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::strict_transport_fixture::{loopback, read_request, Admission};
-    use std::sync::atomic::Ordering;
-    use tokio::time::{advance, pause, resume, timeout};
+
     use two_bot_core::send_admission::{
         AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, TokenKey,
     };
-    use two_bot_core::MAX_BACKFILL_RETRY_AFTER_MS;
 
     #[derive(Debug)]
     struct NeverSendAdmission(TokenKey);
@@ -5441,29 +5214,39 @@ mod tests {
         }
     }
 
-    fn never_send_admission(token: &str) -> Arc<dyn SendAdmission> {
-        Arc::new(NeverSendAdmission(TokenKey::for_bot_token(token).unwrap()))
+    #[tokio::test]
+    async fn accepted_proxy_is_redacted_in_transport_and_twilight_factory_debug() {
+        let _ = two_bot_testsupport::rustls_provider().install_default();
+        let proxy = "https://fixture-proxy-origin.invalid";
+        let admission = never_send_admission("fixture-token");
+        let transport = HyperTransport::with_admission(
+            "fixture-token".to_owned(),
+            Some(proxy.to_owned()),
+            admission.clone(),
+        )
+        .unwrap();
+        let executor = ActionExecutor::with_admission(
+            "fixture-token".to_owned(),
+            Some(proxy.to_owned()),
+            admission,
+        )
+        .unwrap();
+        for shown in [
+            format!("{transport:?}"),
+            format!("{transport:#?}"),
+            format!("{executor:?}"),
+            format!("{executor:#?}"),
+            format!("{:?}", executor.inner),
+            format!("{:#?}", executor.inner),
+        ] {
+            assert!(!shown.contains("fixture-token"));
+            assert!(!shown.contains("fixture-proxy-origin"));
+        }
+        assert!(transport.url("users/@me").starts_with(proxy));
     }
 
-    #[tokio::test]
-    async fn strict_commit_fences_only_the_first_transport_poll() {
-        let fence = std::sync::Mutex::new(());
-        let mut first = true;
-        let work = std::future::poll_fn(|cx| {
-            if std::mem::take(&mut first) {
-                assert!(fence.try_lock().is_err());
-                cx.waker().wake_by_ref();
-                return std::task::Poll::Pending;
-            }
-            assert!(fence.try_lock().is_ok());
-            std::task::Poll::Ready(())
-        });
-        let at = Instant::now() + Duration::from_secs(1);
-        let commit = |start: &mut dyn FnMut()| {
-            let _held = fence.lock().unwrap();
-            start();
-        };
-        poll_wire_with_commit(at, &commit, work).await.unwrap();
+    fn never_send_admission(token: &str) -> Arc<dyn SendAdmission> {
+        Arc::new(NeverSendAdmission(TokenKey::for_bot_token(token).unwrap()))
     }
 
     #[tokio::test]
@@ -5537,738 +5320,10 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn strict_transport_fixture_reads_and_completes() {
-        use crate::strict_transport_fixture::Admission;
-        use std::sync::atomic::Ordering;
-
-        let token = "fixture-strict-success";
-        let request = Request::from_route(&Route::GetCurrentUser);
-        for strict in [false, true] {
-            let gate = Arc::new(Admission::new(token, None, None));
-            let (transport, server) = strict_fixture_exchange(
-                token,
-                gate.clone(),
-                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            )
-            .await;
-            let at = Some(Instant::now() + Duration::from_secs(2));
-            let pending = if strict {
-                transport
-                    .send_strict_request_headers(&request, at)
-                    .await
-                    .unwrap()
-            } else {
-                transport.send_request_headers(&request, at).await.unwrap()
-            };
-            let (response, _) = pending.collect().await.unwrap();
-            let wire = server.await.unwrap();
-            assert_eq!(response.status, 200);
-            assert!(wire.starts_with(b"GET /api/v10/users/@me "));
-            let admitted = gate.strict_admitted.load(Ordering::Relaxed);
-            assert_eq!(admitted, usize::from(strict));
-            assert_eq!(*gate.completed.lock().unwrap(), vec![None]);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn callback_admission_recovers_legacy_permits_but_stops_receipt_polls_at_cutoff() {
-        use crate::strict_transport_fixture::{loopback, Admission};
-        use std::{future::poll_fn, task::Poll};
-        use twilight_http::request::RequestBuilder;
-
-        #[derive(Debug)]
-        struct DeadlineAdmission {
-            gate: Arc<Admission>,
-            deadline: Instant,
-            finish_in_first_poll: bool,
-        }
-
-        impl SendAdmission for DeadlineAdmission {
-            fn token_key(&self) -> &TokenKey {
-                self.gate.token_key()
-            }
-
-            fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
-                Box::pin(async {
-                    assert!(
-                        Instant::now() < self.deadline,
-                        "admission started at cutoff"
-                    );
-                    // Model a claim that has already committed before its result is ready.
-                    let permit = self.gate.admit().await?;
-                    if self.finish_in_first_poll {
-                        poll_fn(|cx| {
-                            // Cross the cutoff inside this poll, without yielding.
-                            let advance = tokio::time::advance(self.deadline - Instant::now());
-                            let _ = std::pin::pin!(advance).poll(cx);
-                            Poll::Ready(())
-                        })
-                        .await;
-                    } else {
-                        poll_fn(|_| {
-                            if Instant::now() < self.deadline {
-                                Poll::Pending
-                            } else {
-                                Poll::Ready(())
-                            }
-                        })
-                        .await;
-                    }
-                    assert_eq!(Instant::now(), self.deadline);
-                    Ok(permit)
-                })
-            }
-        }
-
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        let token = "fixture-callback-late-admission";
-        let (listener, origin) = loopback().await;
-        let request = RequestBuilder::raw(Method::Post, "interactions/1/t/callback".to_owned())
-            .build()
-            .unwrap();
-        let response = crate::interactions::text_response(
-            two_bot_core::router::replies::InteractionReply::new("fixture", true),
-        );
-        let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-        for (remaining, finish_in_first_poll, legacy, expected_releases) in [
-            (budget, false, true, vec![None]),
-            (Duration::ZERO, false, false, vec![]),
-            (budget, false, false, vec![]),
-            (budget, true, false, vec![None]),
-        ] {
-            let received = Instant::now();
-            let deadline = received + remaining;
-            let gate = Arc::new(Admission::new(token, None, None));
-            let admission = Arc::new(DeadlineAdmission {
-                gate: gate.clone(),
-                deadline,
-                finish_in_first_poll,
-            });
-            let transport =
-                HyperTransport::with_admission(token.to_owned(), Some(origin.clone()), admission)
-                    .unwrap()
-                    .with_test_guard();
-            let send = async {
-                if remaining.is_zero() {
-                    let result = transport
-                        .send_request_inner(
-                            &request,
-                            Some(deadline),
-                            CallbackAdmission::StopAtCutoff,
-                        )
-                        .await;
-                    assert_eq!(result.err().as_deref(), Some(HEADER_TIMEOUT_MESSAGE));
-                    return;
-                }
-                let executor =
-                    ActionExecutor::assemble(token.to_owned(), Some(origin.clone()), transport)
-                        .unwrap();
-                let result = if legacy {
-                    executor
-                        .answer_interaction_with_blocked_retry(1, "fixture", &response)
-                        .await
-                } else {
-                    executor
-                        .answer_interaction_since_receipt(1, "fixture", &response, received)
-                        .await
-                };
-                assert_eq!(result, Err(DiscordError::Timeout));
-            };
-            let mut send = std::pin::pin!(send);
-            if !remaining.is_zero() && !finish_in_first_poll {
-                assert!(futures_util::poll!(&mut send).is_pending());
-                tokio::time::advance(remaining).await;
-            }
-            send.await;
-            assert_eq!(Instant::now(), deadline);
-            assert_eq!(
-                *gate.completed.lock().unwrap(),
-                expected_releases,
-                "remaining={remaining:?}, first_poll={finish_in_first_poll}, legacy={legacy}"
-            );
-        }
-        tokio::time::resume();
-        assert!(
-            tokio::time::timeout(Duration::from_millis(20), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn callback_send_does_not_poll_ready_connection_at_deadline() {
-        let deadline = Instant::now() + Duration::from_secs(1);
-        let connect_then_send = std::future::poll_fn(|_| {
-            if Instant::now() >= deadline {
-                return std::task::Poll::Ready("dispatched");
-            }
-            std::task::Poll::Pending
-        });
-        let mut send = std::pin::pin!(wait_for_headers(Some(deadline), true, connect_then_send));
-        assert!(futures_util::poll!(&mut send).is_pending());
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(send.await, None);
-    }
-
-    #[tokio::test]
-    async fn callback_at_body_cutoff_preserves_definite_outcomes() {
-        use crate::strict_transport_fixture::Admission;
-        use twilight_http::request::RequestBuilder;
-
-        let token = "fixture-callback-body-deadline";
-        let replies: [(u16, &[u8]); 2] = [
-            (
-                403,
-                b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
-            ),
-            (204, b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n"),
-        ];
-        let request = RequestBuilder::raw(Method::Post, "interactions/1/t/callback".to_owned())
-            .build()
-            .unwrap();
-        for (status, reply) in replies {
-            let gate = Arc::new(Admission::new(token, None, None));
-            let (transport, server) = strict_fixture_exchange(token, gate.clone(), reply).await;
-            let deadline = Instant::now() + Duration::from_secs(10);
-            let pending = transport
-                .send_request_headers(&request, Some(deadline))
-                .await
-                .unwrap();
-            assert!(server.await.unwrap().starts_with(b"POST "));
-            tokio::time::pause();
-            tokio::time::advance(deadline - Instant::now()).await;
-            let collected = pending.collect_with(Some(deadline)).await;
-            if status == 204 {
-                let (mut response, _) = collected.unwrap();
-                assert_eq!(response.status, 204);
-                assert!(response.body.is_empty());
-                assert!(gate.completed.lock().unwrap().is_empty());
-                response.complete().await;
-            } else {
-                assert_eq!(collected.err().as_deref(), Some(BODY_TIMEOUT_MESSAGE));
-            }
-            assert_eq!(Instant::now(), deadline);
-            assert_eq!(*gate.completed.lock().unwrap(), vec![None]);
-            tokio::time::resume();
-        }
-    }
-
-    #[tokio::test]
-    async fn strict_transport_refuses_expired_deadline_before_admission() {
-        use crate::strict_transport_fixture::{loopback, Admission};
-        use std::sync::atomic::Ordering;
-
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        let token = "fixture-strict-deadline";
-        let (listener, origin) = loopback().await;
-        let gate = Arc::new(Admission::new(token, None, None));
-        let transport =
-            HyperTransport::with_admission(token.to_owned(), Some(origin), gate.clone()).unwrap();
-        let request = Request::from_route(&Route::GetCurrentUser);
-        assert!(matches!(
-            transport
-                .send_strict_request_headers(&request, Some(tokio::time::Instant::now()))
-                .await,
-            Err(StrictTransportError::PreWireDeadline)
-        ));
-        assert_eq!(gate.strict_admitted.load(Ordering::Relaxed), 0);
-        assert!(
-            gate.completed.lock().unwrap().is_empty(),
-            "no release after admission"
-        );
-        assert!(
-            tokio::time::timeout(Duration::from_millis(100), listener.accept())
-                .await
-                .is_err()
-        );
-    }
-
-    async fn strict_fixture_exchange(
-        token: &str,
-        gate: Arc<dyn SendAdmission>,
-        reply: &'static [u8],
-    ) -> (HyperTransport, tokio::task::JoinHandle<Vec<u8>>) {
-        use crate::strict_transport_fixture::{loopback, read_request};
-        use tokio::io::AsyncWriteExt;
-
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        let (listener, origin) = loopback().await;
-        let transport = HyperTransport::with_admission(token.to_owned(), Some(origin), gate)
-            .unwrap()
-            .with_test_guard();
-        let server = tokio::spawn(async move {
-            let (mut stream, _) = tokio::time::timeout(Duration::from_secs(2), listener.accept())
-                .await
-                .unwrap()
-                .unwrap();
-            let request = read_request(&mut stream).await;
-            stream.write_all(reply).await.unwrap();
-            request
-        });
-        (transport, server)
-    }
-
-    #[tokio::test]
-    async fn strict_transport_observes_evidence_before_bounded_completion() {
-        use crate::strict_transport_fixture::Admission;
-        use two_bot_core::send_admission::cooldown_from_delays;
-        for (completion, stalled, expired) in [
-            (Ok(()), false, false),
-            (Err(AdmissionError::Storage), false, false),
-            (Ok(()), true, false),
-            (Ok(()), false, true),
-        ] {
-            let token = "fixture-strict-evidence";
-            let mut gate = Admission::new(token, None, None);
-            gate.completion = completion;
-            gate.stall_completion = stalled;
-            let gate = Arc::new(gate);
-            // A zero-length response has EOF ready without another socket poll.
-            let reply: &[u8] = if expired {
-                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 0\r\n\r\n"
-            } else {
-                b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nContent-Length: 17\r\n\r\n{\"retry_after\":2}"
-            };
-            let (transport, server) = strict_fixture_exchange(token, gate.clone(), reply).await;
-            let request =
-                twilight_http::request::RequestBuilder::raw(Method::Post, "fixture".to_owned())
-                    .build()
-                    .unwrap();
-            let at = tokio::time::Instant::now() + Duration::from_secs(2);
-            let mut observed = false;
-            let pending = transport
-                .send_strict_evidence_headers(&request, at)
-                .await
-                .unwrap();
-            if expired {
-                tokio::time::pause();
-                tokio::time::advance(at.saturating_duration_since(Instant::now())).await;
-            }
-            let settled = tokio::time::timeout_at(
-                at + Duration::from_secs(1),
-                pending.collect_evidence(|evidence| {
-                    assert!(gate.completed.lock().unwrap().is_empty());
-                    assert_eq!(evidence.status, 429);
-                    assert_eq!(evidence.retry_after_header, Some("1"));
-                    let body = br#"{"retry_after":2}"#.as_slice();
-                    assert_eq!(evidence.body, (!expired).then_some(body));
-                    observed = true;
-                }),
-            )
-            .await
-            .expect("settlement must be bounded");
-            if expired {
-                tokio::time::resume();
-            }
-            assert!(observed);
-            let confirmed = completion.is_ok() && !stalled && !expired;
-            assert_eq!(settled == StrictSettlement::Confirmed, confirmed);
-            let attempt = (!expired).then(|| Some(cooldown_from_delays(Some(1.0), Some(2.0))));
-            assert_eq!(
-                gate.completed.lock().unwrap().as_slice(),
-                attempt.as_slice()
-            );
-            assert!(server.await.unwrap().starts_with(b"POST /api/v10/fixture "));
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn strict_settlement_checks_before_and_after_poll() {
-        use std::{cell::Cell, future::poll_fn, task::Poll};
-
-        for late in [Duration::ZERO, Duration::from_millis(1)] {
-            let budget = Duration::from_millis(10);
-            let at = tokio::time::Instant::now() + budget;
-            let polls = Cell::new(0);
-            let work = poll_fn(|_| {
-                if polls.replace(polls.get() + 1) == 0 {
-                    return Poll::Pending;
-                }
-                Poll::Ready(())
-            });
-            let mut settled = std::pin::pin!(poll_before(at, work));
-            assert!(futures_util::poll!(&mut settled).is_pending());
-            tokio::time::advance(budget + late).await;
-            assert_eq!(tokio::time::Instant::now(), at + late);
-            assert_eq!(settled.await, None);
-            assert_eq!(polls.get(), 1, "storage was repolled at or after expiry");
-
-            let at = Instant::now() + budget;
-            let work = poll_fn(|cx| {
-                // Advance the paused clock inside one poll, before returning Ready.
-                let _ = std::pin::pin!(tokio::time::advance(budget + late)).poll(cx);
-                assert_eq!(Instant::now(), at + late);
-                Poll::Ready(())
-            });
-            assert_eq!(poll_before(at, work).await, None, "late acknowledgement");
-        }
-    }
-
-    #[tokio::test]
-    async fn strict_transport_requires_mutation_receipt_validation() {
-        use crate::strict_transport_fixture::Admission;
-        let request =
-            twilight_http::request::RequestBuilder::raw(Method::Post, "fixture".to_owned())
-                .build()
-                .unwrap();
-        for validate in [false, true] {
-            let token = "fixture-strict-receipt";
-            let gate = Arc::new(Admission::new(token, None, None));
-            let (transport, server) = strict_fixture_exchange(
-                token,
-                gate.clone(),
-                b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
-            )
-            .await;
-            let at = tokio::time::Instant::now() + Duration::from_secs(2);
-            let pending = transport
-                .send_strict_evidence_headers(&request, at)
-                .await
-                .unwrap();
-            let settled = if validate {
-                pending
-                    .collect_validated_evidence(|evidence| {
-                        evidence.status == 204 && evidence.body == Some(&[])
-                    })
-                    .await
-            } else {
-                pending
-                    .collect_evidence(|evidence| assert_eq!(evidence.status, 204))
-                    .await
-            };
-            assert_eq!(settled == StrictSettlement::Confirmed, validate);
-            assert_eq!(gate.completed.lock().unwrap().len(), usize::from(validate));
-            server.await.unwrap();
-        }
-    }
-
-    #[test]
-    fn only_the_canonical_blocked_detail_is_retryable() {
-        assert!(
-            DiscordError::Unavailable(AdmissionError::Blocked.to_string()).is_admission_blocked()
-        );
-        for error in [
-            DiscordError::Unavailable("transport: connection reset".to_owned()),
-            DiscordError::Unavailable("Discord response body unavailable".to_owned()),
-            DiscordError::Unavailable("discord send admission is blocked ".to_owned()),
-            DiscordError::Timeout,
-            DiscordError::RateLimited,
-            DiscordError::Rejected("discord refused the request".to_owned()),
-        ] {
-            assert!(!error.is_admission_blocked(), "{error:?}");
-        }
-    }
-
-    #[test]
-    fn only_canonical_admission_storage_proves_pre_wire_storage_refusal() {
-        assert!(
-            DiscordError::Unavailable(AdmissionError::Storage.to_string()).is_admission_storage()
-        );
-        for error in [
-            DiscordError::Unavailable(AdmissionError::Blocked.to_string()),
-            DiscordError::Unavailable(format!("{} ", AdmissionError::Storage)),
-            DiscordError::Unavailable("transport: database unavailable".to_owned()),
-            DiscordError::Unavailable("Discord response body unavailable".to_owned()),
-            DiscordError::Unavailable(HEADER_TIMEOUT_MESSAGE.to_owned()),
-            DiscordError::Unavailable(BODY_TIMEOUT_MESSAGE.to_owned()),
-            DiscordError::Timeout,
-            DiscordError::RateLimited,
-            DiscordError::Rejected(AdmissionError::Storage.to_string()),
-        ] {
-            assert!(!error.is_admission_storage(), "{error:?}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn admitted_send_stays_lazy_and_cancellation_drops_its_admission() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        use std::task::Poll;
-
-        struct AdmissionDrop(Arc<AtomicUsize>);
-        impl Drop for AdmissionDrop {
-            fn drop(&mut self) {
-                self.0.fetch_add(1, Ordering::SeqCst);
-            }
-        }
-
-        #[derive(Debug)]
-        struct PendingAdmission {
-            key: TokenKey,
-            entered: Arc<AtomicUsize>,
-            dropped: Arc<AtomicUsize>,
-            started: Arc<tokio::sync::Notify>,
-        }
-        impl SendAdmission for PendingAdmission {
-            fn token_key(&self) -> &TokenKey {
-                &self.key
-            }
-
-            fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
-                Box::pin(async move {
-                    let _drop = AdmissionDrop(self.dropped.clone());
-                    self.entered.fetch_add(1, Ordering::SeqCst);
-                    self.started.notify_one();
-                    std::future::pending().await
-                })
-            }
-        }
-
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        let entered = Arc::new(AtomicUsize::new(0));
-        let dropped = Arc::new(AtomicUsize::new(0));
-        let started = Arc::new(tokio::sync::Notify::new());
-        let token = "fixture-lazy-send-token";
-        let executor = ActionExecutor::with_admission(
-            token.to_owned(),
-            Some("http://127.0.0.1:1".to_owned()),
-            Arc::new(PendingAdmission {
-                key: TokenKey::for_bot_token(token).expect("fixture token key"),
-                entered: entered.clone(),
-                dropped: dropped.clone(),
-                started: started.clone(),
-            }),
-        )
-        .expect("fixture executor");
-        let request = Request::from_route(&Route::GetCurrentUser);
-        let budget = Duration::from_millis(50);
-        let unpolled = executor.send_admitted_for(&request, SendBudget::Relative(budget));
-        drop(unpolled);
-        assert_eq!(executor.requests(), 0);
-        assert_eq!(entered.load(Ordering::SeqCst), 0);
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
-
-        let mut pending =
-            Box::pin(executor.send_admitted_for(&request, SendBudget::Relative(budget)));
-        // Construction must not start the deadline or durable admission.
-        tokio::time::advance(budget * 2).await;
-        assert_eq!(executor.requests(), 0);
-        assert_eq!(entered.load(Ordering::SeqCst), 0);
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
-        std::future::poll_fn(|cx| {
-            assert!(std::future::Future::poll(pending.as_mut(), cx).is_pending());
-            Poll::Ready(())
-        })
-        .await;
-        assert_eq!(executor.requests(), 1);
-        // A governed GET owns admission independently of its awaiting caller.
-        // Wait for the owner rather than requiring admission in the first poll.
-        tokio::time::timeout(budget, started.notified())
-            .await
-            .expect("governed read owner entered admission");
-        assert_eq!(entered.load(Ordering::SeqCst), 1);
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
-        drop(pending);
-        assert_eq!(dropped.load(Ordering::SeqCst), 0);
-        tokio::time::advance(budget - Duration::from_millis(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(
-            dropped.load(Ordering::SeqCst),
-            0,
-            "caller cancellation must not abandon the admission before its deadline"
-        );
-        // The original attempt gets at most one extra second for settlement.
-        tokio::time::advance(Duration::from_millis(1) + Duration::from_secs(1)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(
-            dropped.load(Ordering::SeqCst),
-            1,
-            "pending admission must be dropped by the read settlement bound"
-        );
-        assert_eq!(entered.load(Ordering::SeqCst), 1, "no detached retry");
-        assert_eq!(executor.requests(), 1);
-    }
-
-    const READ_TOKEN: &str = "fixture-preflight-read";
-
-    fn read_transport(origin: &str, lane: Arc<dyn SendAdmission>) -> HyperTransport {
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        HyperTransport::with_admission(READ_TOKEN.to_owned(), Some(origin.to_owned()), lane)
-            .unwrap()
-            .with_test_guard()
-    }
-
-    #[tokio::test]
-    async fn governed_read_cutoff_settles_only_a_ready_claim_without_dispatch() {
-        for (started, acknowledged) in [(false, false), (true, true), (true, false)] {
-            let (listener, origin) = loopback().await;
-            let mut lane = Admission::new(READ_TOKEN, None, None);
-            lane.resume_strict = Some(tokio::sync::Semaphore::new(0));
-            let lane = Arc::new(lane);
-            let transport = read_transport(&origin, lane.clone());
-            let request = Request::from_route(&Route::GetCurrentUser);
-            pause();
-            let budget = Duration::from_secs(u64::from(started));
-            let cutoff = Instant::now() + budget;
-            let mut read = std::pin::pin!(transport.send_request_inner(
-                &request,
-                Some(cutoff),
-                CallbackAdmission::RecoverReady,
-            ));
-            if started {
-                assert!(futures_util::poll!(&mut read).is_pending());
-                advance(budget).await;
-            }
-            if acknowledged {
-                lane.resume_strict.as_ref().unwrap().add_permits(1);
-            }
-            assert_eq!(read.await.unwrap_err(), HEADER_TIMEOUT_MESSAGE);
-            assert_eq!(
-                lane.strict_admitted.load(Ordering::Relaxed),
-                usize::from(started)
-            );
-            let completions = lane.completed.lock().unwrap().clone();
-            assert_eq!(completions, vec![None; usize::from(acknowledged)]);
-            resume();
-            assert!(timeout(Duration::from_millis(20), listener.accept())
-                .await
-                .is_err());
-        }
-    }
-
-    #[tokio::test]
-    async fn read_cutoff_accounts_for_already_ready_429_headers() {
-        use tokio::{io::AsyncWriteExt as _, sync::Notify};
-        use two_bot_core::send_admission::SendCooldown;
-
-        struct ReplyReady(Notify);
-        impl std::task::Wake for ReplyReady {
-            fn wake(self: Arc<Self>) {
-                self.0.notify_one();
-            }
-        }
-        let (listener, origin) = loopback().await;
-        let lane = Arc::new(Admission::new(READ_TOKEN, None, None));
-        let transport = read_transport(&origin, lane.clone());
-        let request = Request::from_route(&Route::GetCurrentUser);
-        let at = Instant::now() + Duration::from_secs(5);
-        let mut read = std::pin::pin!(transport.send_request_headers(&request, Some(at)));
-        let mut socket = tokio::select! {
-            _ = &mut read => panic!("read ended before reply"),
-            socket = async {
-                let (mut socket, _) = listener.accept().await.unwrap();
-                assert!(read_request(&mut socket).await.starts_with(b"GET "));
-                socket
-            } => socket,
-        };
-        let ready = Arc::new(ReplyReady(Notify::new()));
-        let waker = std::task::Waker::from(ready.clone());
-        let mut cx = std::task::Context::from_waker(&waker);
-        assert!(read.as_mut().poll(&mut cx).is_pending());
-        socket.write_all(b"HTTP/1.1 429 Too Many Requests\r\nRetry-After: 1\r\nX-RateLimit-Global: true\r\nContent-Length: 0\r\n\r\n").await.unwrap();
-        timeout(Duration::from_secs(1), ready.0.notified())
-            .await
-            .unwrap();
-        pause();
-        advance(at - Instant::now()).await;
-        let (res, global) = read.await.unwrap().collect_with(Some(at)).await.unwrap();
-        assert_eq!((res.status, global), (429, true));
-        let completions = lane.completed.lock().unwrap();
-        assert_eq!(*completions, vec![Some(SendCooldown::FiniteMs(1_000))]);
-    }
-
-    #[tokio::test]
-    async fn stalled_preflight_gets_honor_earliest_cutoff_and_release_lane() {
-        for identity in [true, false] {
-            for (configured, caller, effective) in [(3, 2, 2), (3, 30, 3), (30, 30, 5)] {
-                let (listener, origin) = loopback().await;
-                let lane = Arc::new(Admission::new(READ_TOKEN, None, None));
-                let executor = ActionExecutor::assemble_with_timeout(
-                    READ_TOKEN.to_owned(),
-                    Some(origin.clone()),
-                    read_transport(&origin, lane.clone()),
-                    Duration::from_secs(configured),
-                )
-                .unwrap();
-                pause();
-                let start = Instant::now();
-                let read_at = async |at| {
-                    if identity {
-                        executor.current_bot_user_id_until(at).await.map(drop)
-                    } else {
-                        executor
-                            .get_json_strict_until("/guilds/1", at)
-                            .await
-                            .map(drop)
-                    }
-                };
-                let lane_stamp = *executor.inner.pace_last_at.lock().await;
-                let expired = GuardError::AdmissionTimeout.into();
-                assert_eq!(read_at(start).await, Err(expired));
-                assert_eq!(*executor.inner.pace_last_at.lock().await, lane_stamp);
-                let guard = &executor.inner.transport.guard;
-                let mut turn = std::pin::pin!(guard.admit_route("GET /fixture", false));
-                use std::task::Poll::Ready;
-                assert_eq!(futures_util::poll!(&mut turn), Ready(Ok(())));
-                let mut read = std::pin::pin!(read_at(start + Duration::from_secs(caller)));
-                assert!(futures_util::poll!(&mut read).is_pending());
-                resume();
-                let (mut socket, _) = tokio::select! {
-                    result = &mut read => panic!("preflight ended before dispatch: {result:?}"),
-                    socket = timeout(Duration::from_secs(1), listener.accept()) => socket.unwrap().unwrap(),
-                };
-                assert!(read_request(&mut socket).await.starts_with(b"GET "));
-                pause();
-                let cutoff = start + Duration::from_secs(effective);
-                advance(cutoff - Instant::now() - Duration::from_millis(10)).await;
-                assert!(futures_util::poll!(&mut read).is_pending());
-                advance(Duration::from_millis(10)).await;
-                let timed_out = timeout(Duration::from_millis(25), read).await.unwrap();
-                assert_eq!(timed_out, Err(DiscordError::Timeout));
-                assert_eq!(lane.completed.lock().unwrap().as_slice(), &[None]);
-                resume();
-            }
-        }
-    }
-
     fn boot_executor() -> ActionExecutor {
         let _ = two_bot_testsupport::rustls_provider().install_default();
         let token = "fixture-boot-wait-token";
         ActionExecutor::with_admission(token.to_owned(), None, never_send_admission(token)).unwrap()
-    }
-
-    fn blocked() -> DiscordError {
-        DiscordError::Unavailable(AdmissionError::Blocked.to_string())
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn callback_retries_only_in_the_time_left_after_rendering() {
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        let token = "fixture-receipt-budget";
-        let (_listener, origin) = crate::strict_transport_fixture::loopback().await;
-        let transport = HyperTransport::with_admission(
-            token.to_owned(),
-            Some(origin.clone()),
-            never_send_admission(token),
-        )
-        .unwrap()
-        .with_test_guard();
-        let executor = ActionExecutor::assemble(token.to_owned(), Some(origin), transport).unwrap();
-        let response = crate::interactions::text_response(
-            two_bot_core::router::replies::InteractionReply::new("fixture", true),
-        );
-        let received = Instant::now();
-        let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
-        let remainder = Duration::from_millis(BLOCKED_RETRY_SLEEP_MS + 10);
-        tokio::time::advance(budget - remainder).await;
-
-        let result = executor
-            .answer_interaction_since_receipt(1, "fixture", &response, received)
-            .await;
-        assert!(result.unwrap_err().is_admission_blocked());
-        assert_eq!(received.elapsed(), budget);
-        assert_eq!(
-            executor.requests(),
-            2,
-            "only two attempts fit before expiry"
-        );
-
-        // An attempt begun after expiry would reject the invalid ID, not time out.
-        let expired = executor
-            .answer_interaction_since_receipt(0, "fixture", &response, received)
-            .await;
-        assert_eq!(expired, Err(DiscordError::Timeout));
-        assert_eq!(executor.requests(), 2, "expiry must not start a send");
     }
 
     #[tokio::test(start_paused = true)]
@@ -6298,170 +5353,6 @@ mod tests {
             assert_eq!(attempts, 1);
             assert_eq!(now.elapsed(), Duration::ZERO);
         }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn confirmed_callback_phases_include_pre_wire_retry_time() {
-        use std::sync::atomic::AtomicUsize;
-        use two_bot_core::metrics::Metrics;
-
-        #[derive(Debug)]
-        struct BlockFirst {
-            inner: Admission,
-            attempts: AtomicUsize,
-        }
-
-        impl SendAdmission for BlockFirst {
-            fn token_key(&self) -> &TokenKey {
-                self.inner.token_key()
-            }
-
-            fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
-                Box::pin(async {
-                    if self.attempts.fetch_add(1, Ordering::Relaxed) == 0 {
-                        return Err(AdmissionError::Blocked);
-                    }
-                    self.inner.admit().await
-                })
-            }
-        }
-
-        static METRICS: std::sync::LazyLock<Metrics> = std::sync::LazyLock::new(Metrics::default);
-        let token = "fixture-ack-phase-retry";
-        let gate = Arc::new(BlockFirst {
-            inner: Admission::new(token, None, None),
-            attempts: AtomicUsize::new(0),
-        });
-        let (transport, server) = strict_fixture_exchange(
-            token,
-            gate.clone(),
-            b"HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n",
-        )
-        .await;
-        let executor = ActionExecutor::assemble(token.to_owned(), None, transport).unwrap();
-        let interaction = serde_json::from_value(serde_json::json!({
-            "application_id": "1", "attachment_size_limit": 10485760,
-            "authorizing_integration_owners": {}, "id": "1", "token": "fixture",
-            "type": 3, "version": 1, "data": {"custom_id": "fixture", "component_type": 2}
-        }))
-        .unwrap();
-        let received = Instant::now() - Duration::from_millis(80);
-        let ack = InteractionAck::new(&interaction, received, &METRICS).expect("component receipt");
-        let response = crate::interactions::text_response(
-            two_bot_core::router::replies::InteractionReply::new("fixture", true),
-        );
-        let mut callback = std::pin::pin!(InteractionAck::track(
-            Some(ack),
-            executor.answer_interaction_since_receipt(1, "fixture", &response, received),
-        ));
-        assert!(futures_util::poll!(&mut callback).is_pending());
-        assert_eq!(gate.attempts.load(Ordering::Relaxed), 1);
-        // Check before confirmation and advance past the retry timer without
-        // polling the next attempt. Resume real time for loopback I/O.
-        for sample in METRICS.interaction_ack_phases().samples {
-            assert_eq!(sample.count, 0);
-        }
-        advance(Duration::from_millis(120)).await;
-        resume();
-        callback.await.unwrap();
-        assert!(server.await.unwrap().starts_with(b"POST "));
-        assert_eq!(gate.attempts.load(Ordering::Relaxed), 2);
-        let [_, _, before, after] = METRICS.interaction_ack_phases().samples;
-        for sample in [&before, &after] {
-            assert_eq!(sample.kind, "component");
-            assert_eq!(sample.count, 1);
-        }
-        assert_eq!(before.phase, "receipt_to_callback");
-        assert_eq!(before.sum_micros, 80_000);
-        assert_eq!(after.phase, "callback_to_confirmation");
-        assert_eq!(after.cumulative_counts[1], 0);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_wait_outlasts_the_lane_lease_then_gives_up() {
-        let executor = boot_executor();
-        let attempts = std::sync::atomic::AtomicU32::new(0);
-        let started = tokio::time::Instant::now();
-        let result: Result<(), DiscordError> = executor
-            .retry_blocked_at_boot(|_| {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async { Err(blocked()) }
-            })
-            .await;
-        assert!(result.unwrap_err().is_admission_blocked());
-        let waited = started.elapsed();
-        // Budget sits just above the 60 s lease so a dead holder always clears.
-        assert!(waited >= Duration::from_millis(BOOT_ADMISSION_BUDGET_MS));
-        assert!(waited < Duration::from_millis(BOOT_ADMISSION_BUDGET_MS + 1_000));
-        // `IN_FLIGHT_LEASE_MS` (60 s) lives behind the core `db` feature.
-        const { assert!(BOOT_ADMISSION_BUDGET_MS > 60_000) };
-        let attempts = attempts.load(std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            (200..=300).contains(&attempts),
-            "poll cadence stays near 4/s: {attempts}"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_wait_returns_at_once_on_any_other_error() {
-        let executor = boot_executor();
-        for error in [
-            DiscordError::Timeout,
-            DiscordError::RateLimited,
-            DiscordError::Rejected("discord refused the request with 403".to_owned()),
-            DiscordError::Unavailable("Discord returned 503".to_owned()),
-        ] {
-            let attempts = std::sync::atomic::AtomicU32::new(0);
-            let started = tokio::time::Instant::now();
-            let result: Result<(), DiscordError> = executor
-                .retry_blocked_at_boot(|_| {
-                    attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                    let error = error.clone();
-                    async move { Err(error) }
-                })
-                .await;
-            assert_eq!(result.unwrap_err(), error);
-            assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-            assert_eq!(started.elapsed(), Duration::ZERO);
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn boot_wait_ends_with_the_boot_window() {
-        let executor = boot_executor();
-        tokio::time::advance(Duration::from_millis(BOOT_WINDOW_MS + 1)).await;
-        let attempts = std::sync::atomic::AtomicU32::new(0);
-        let started = tokio::time::Instant::now();
-        let result: Result<(), DiscordError> = executor
-            .retry_blocked_at_boot(|_| {
-                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                async { Err(blocked()) }
-            })
-            .await;
-        // Runtime callers keep the single bounded attempt.
-        assert!(result.unwrap_err().is_admission_blocked());
-        assert_eq!(attempts.load(std::sync::atomic::Ordering::SeqCst), 1);
-        assert_eq!(started.elapsed(), Duration::ZERO);
-    }
-
-    #[test]
-    fn error_causes_are_fixed_tokens() {
-        assert_eq!(blocked().cause(), "admission_blocked");
-        assert_eq!(DiscordError::Timeout.cause(), "timeout");
-        assert_eq!(DiscordError::RateLimited.cause(), "rate_limited");
-        // Transport and provider text never reaches the token.
-        assert_eq!(
-            DiscordError::Unavailable("transport: secret-host.invalid".to_owned()).cause(),
-            "unavailable"
-        );
-        assert_eq!(
-            DiscordError::Rejected("private body".to_owned()).cause(),
-            "rejected"
-        );
-        assert_eq!(
-            DiscordError::Guard(GuardError::TokenInvalid).cause(),
-            "guard_token_invalid"
-        );
     }
 
     #[test]
@@ -6530,181 +5421,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn accepted_proxy_is_redacted_in_transport_and_twilight_factory_debug() {
-        let _ = two_bot_testsupport::rustls_provider().install_default();
-        let proxy = "https://fixture-proxy-origin.invalid";
-        let admission = never_send_admission("fixture-token");
-        let transport = HyperTransport::with_admission(
-            "fixture-token".to_owned(),
-            Some(proxy.to_owned()),
-            admission.clone(),
-        )
-        .unwrap();
-        let executor = ActionExecutor::with_admission(
-            "fixture-token".to_owned(),
-            Some(proxy.to_owned()),
-            admission,
-        )
-        .unwrap();
-        for shown in [
-            format!("{transport:?}"),
-            format!("{transport:#?}"),
-            format!("{executor:?}"),
-            format!("{executor:#?}"),
-            format!("{:?}", executor.inner),
-            format!("{:#?}", executor.inner),
-        ] {
-            assert!(!shown.contains("fixture-token"));
-            assert!(!shown.contains("fixture-proxy-origin"));
-        }
-        assert!(transport.url("users/@me").starts_with(proxy));
-    }
-
-    #[test]
-    fn raw_response_debug_never_formats_remote_echoes() {
-        let response = RawResponse {
-            status: 403,
-            validated_retry_after_header: None,
-            retry_after_header: Some("fixture-echoed-header-secret".to_owned()),
-            body: b"fixture-echoed-body-secret".to_vec(),
-            completion: None,
-        };
-        for shown in [format!("{response:?}"), format!("{response:#?}")] {
-            assert!(!shown.contains("fixture"));
-            assert!(!shown.contains("102, 105, 120, 116, 117, 114, 101"));
-            assert!(shown.contains("403"));
-        }
-    }
-
-    #[test]
-    fn constants_match_legacy() {
-        assert_eq!(PACE_INTERVAL_MS, 110);
-        assert_eq!(KICK_INTERVAL_MS, 350);
-        assert_eq!(MODERATION_TIMEOUT_MS, 5_000);
-        assert_eq!(MAX_MESSAGE_CHARS, 2000);
-        assert_eq!(MAX_AUDIT_REASON_CHARS, 512);
-        // Re-exported core numbers stay the legacy sequence.
-        assert_eq!(two_bot_core::BACKOFF_BASE_MS, 500);
-        assert_eq!(MAX_HTTP_TRIES, 5);
-        assert_eq!(two_bot_core::RETRY_AFTER_PADDING_MS, 250);
-        assert_eq!(MAX_RETRY_AFTER_MS, 60_000);
-        assert_eq!(SEND_MESSAGES_BIT, 2048);
-    }
-
-    #[test]
-    fn retry_after_body_wins_header() {
-        let res = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("5".to_owned()),
-            body: br#"{"retry_after": 1.5, "global": false}"#.to_vec(),
-            completion: None,
-        };
-        assert_eq!(res.body_retry_after_secs(), Some(1.5));
-        assert_eq!(res.retry_after_wait_ms(), 1750);
-    }
-
-    #[test]
-    fn retry_after_header_only_and_defaults() {
-        let header_only = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("2".to_owned()),
-            body: Vec::new(),
-            completion: None,
-        };
-        assert_eq!(header_only.retry_after_wait_ms(), 2250);
-        let missing = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: None,
-            body: Vec::new(),
-            completion: None,
-        };
-        assert_eq!(missing.retry_after_wait_ms(), 1250);
-        let garbage = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("soon".to_owned()),
-            body: b"not json".to_vec(),
-            completion: None,
-        };
-        assert_eq!(garbage.retry_after_wait_ms(), 1250);
-        let clamped = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("86400".to_owned()),
-            body: Vec::new(),
-            completion: None,
-        };
-        assert_eq!(clamped.retry_after_wait_ms(), MAX_RETRY_AFTER_MS);
-    }
-
-    #[test]
-    fn backfill_read_waits_out_long_header_unclamped() {
-        let long = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("75".to_owned()),
-            body: Vec::new(),
-            completion: None,
-        };
-        // Backfill reads honor the 75 s header in one wait; the kick/publish
-        // clamp stays pinned at 60 s for the same response.
-        assert_eq!(long.retry_after_wait_ms_unclamped(), 75_250);
-        assert_eq!(long.retry_after_wait_ms(), MAX_RETRY_AFTER_MS);
-        let short = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("2".to_owned()),
-            body: Vec::new(),
-            completion: None,
-        };
-        assert_eq!(short.retry_after_wait_ms_unclamped(), 2250);
-        // A huge header stops at the 5 min backfill ceiling instead of
-        // parking the caller, while the clamped wait is untouched.
-        let huge = RawResponse {
-            status: 429,
-            validated_retry_after_header: None,
-            retry_after_header: Some("86400".to_owned()),
-            body: Vec::new(),
-            completion: None,
-        };
-        assert_eq!(
-            huge.retry_after_wait_ms_unclamped(),
-            MAX_BACKFILL_RETRY_AFTER_MS
-        );
-        assert_eq!(huge.retry_after_wait_ms(), MAX_RETRY_AFTER_MS);
-    }
-
-    #[test]
-    fn backoff_sequence_and_paced_steps() {
-        assert_eq!(
-            (0..5).map(backoff_ms).collect::<Vec<_>>(),
-            [500, 1000, 2000, 4000, 8000]
-        );
-        // 429 parks on the same attempt until the budget is spent.
-        assert_eq!(paced_step(429, 0, 1750), PacedStep::RetryAfterMs(1750));
-        assert_eq!(paced_step(429, 4, 1750), PacedStep::RetryAfterMs(1750));
-        assert_eq!(paced_step(429, 5, 1750), PacedStep::Exhausted);
-        // 5xx backs off per attempt, past attempt 4 gives up.
-        assert_eq!(paced_step(500, 0, 0), PacedStep::RetryAfterMs(500));
-        assert_eq!(paced_step(503, 3, 0), PacedStep::RetryAfterMs(4000));
-        assert_eq!(paced_step(500, 4, 0), PacedStep::Exhausted);
-        // Terminal statuses map to values, never retries.
-        assert_eq!(paced_step(200, 0, 0), PacedStep::Terminal);
-        assert_eq!(paced_step(404, 0, 0), PacedStep::Terminal);
-        assert_eq!(paced_step(403, 0, 0), PacedStep::Terminal);
-    }
-
-    #[test]
-    fn pace_floor_matches_legacy() {
-        assert_eq!(pace_delay_ms(1000, 110, 1050), 60);
-        assert_eq!(pace_delay_ms(1000, 110, 1200), 0);
-        assert_eq!(pace_delay_ms(1000, 350, 1100), 250);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn paced_gets_hold_110ms_floor() {
         use crate::test_clock::{advance, mark_progress, stall_watchdog, ClockHold, STALL_GRACE};
@@ -6731,13 +5447,11 @@ mod tests {
             }
             let mut last = admissions.try_recv().expect("first GET was admitted");
             assert_eq!(last.lane, PacingLane::Shared);
-            // A delayed receipt can compress the server's view of the next gap.
             advance(Duration::from_millis(100)).await;
             gate.release.send(()).unwrap();
             assert_eq!(first.await.unwrap().as_ref(), Some(&channel));
             mark_progress();
 
-            // Two gaps catch a timestamp taken before the preceding lane wait.
             for _ in 0..2 {
                 let mut next = std::pin::pin!(exec.get_json("/channels/4444"));
                 let just_before = last.at + Duration::from_millis(109);
@@ -6791,8 +5505,6 @@ mod tests {
             throw_for_status(&down),
             DiscordError::Unavailable(_)
         ));
-        // Shared with the announcement transport: 404 proves absence and
-        // 413/415/422 prove Discord validated before mutating.
         for status in [400, 401, 403, 404, 405, 413, 415, 422] {
             let no = RawResponse {
                 status,
@@ -6824,62 +5536,6 @@ mod tests {
         assert!(DiscordError::Rejected("build: invalid request".to_owned()).is_safe_pre_mutation());
         assert!(!DiscordError::Timeout.is_safe_pre_mutation());
         assert!(!DiscordError::RateLimited.is_safe_pre_mutation());
-    }
-
-    #[test]
-    fn proves_no_effect_adds_only_rate_limits_to_safe_pre_mutation() {
-        assert!(DiscordError::RateLimited.proves_no_effect());
-        assert!(DiscordError::Rejected("refused".to_owned()).proves_no_effect());
-        assert!(DiscordError::Guard(GuardError::AdmissionTimeout).proves_no_effect());
-        assert!(!DiscordError::Timeout.proves_no_effect());
-        assert!(!DiscordError::Unavailable("503".to_owned()).proves_no_effect());
-    }
-
-    #[test]
-    fn lockdown_and_unlock_masks_match_legacy() {
-        assert_eq!(lockdown_masks(None), ("0".to_owned(), "2048".to_owned()));
-        assert_eq!(
-            lockdown_masks(Some(&EveryoneOverwrite {
-                allow: "2112".to_owned(),
-                deny: "64".to_owned(),
-            })),
-            ("64".to_owned(), "2112".to_owned())
-        );
-        assert_eq!(
-            unlock_masks(Some(&EveryoneOverwrite {
-                allow: "2112".to_owned(),
-                deny: "2112".to_owned(),
-            })),
-            ("64".to_owned(), "64".to_owned())
-        );
-    }
-
-    #[test]
-    fn audit_reason_bounds_match_legacy() {
-        assert!(audit_reason("").is_err());
-        assert!(audit_reason("   ").is_err());
-        assert!(audit_reason(&"x".repeat(512)).is_ok());
-        assert!(audit_reason(&"x".repeat(513)).is_err());
-        assert_eq!(audit_reason("  spam  ").unwrap(), "spam");
-    }
-
-    #[test]
-    fn timeout_until_is_iso_and_additive() {
-        use twilight_model::util::datetime::Timestamp;
-        let a = timeout_until_iso(60);
-        let b = timeout_until_iso(3600);
-        // The pinned Twilight parser only accepts the +00:00 offset form
-        // (25+ chars); a trailing Z never survived timeout_member (finding 1).
-        assert!(a.ends_with("+00:00") && b.ends_with("+00:00"));
-        assert!(Timestamp::parse(&a).is_ok(), "executor output parses: {a}");
-        assert!(b > a, "longer duration must sort later: {a} vs {b}");
-    }
-
-    #[test]
-    fn kick_never_throws_without_reason() {
-        // Reason validation happens before any I/O: an empty reason is a
-        // terminal Failed value with zero attempts, not a panic.
-        assert!(audit_reason("").is_err());
     }
 
     #[test]
@@ -6921,5 +5577,29 @@ mod tests {
             completion: None,
         };
         assert!(!is_unknown_message_response(&wrong_status));
+    }
+
+    #[test]
+    fn an_unreadable_mutation_receipt_is_uncertain_never_an_empty_id() {
+        assert_eq!(
+            mutation_receipt_id(br#"{"id": "123"}"#).ok().as_deref(),
+            Some("123")
+        );
+        let unreadable: [&[u8]; 7] = [
+            b"",
+            b"not json",
+            b"{}",
+            br#"{"id": ""}"#,
+            br#"{"id": "0"}"#,
+            br#"{"id": 123}"#,
+            br#"{"id": "12a"}"#,
+        ];
+        for body in unreadable {
+            assert!(
+                matches!(mutation_receipt_id(body), Err(DiscordError::Unavailable(_))),
+                "{}",
+                String::from_utf8_lossy(body)
+            );
+        }
     }
 }

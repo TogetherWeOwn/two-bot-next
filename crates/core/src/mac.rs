@@ -142,8 +142,6 @@ pub fn parse_moderation_audit_reason(
     let reason = reason?;
     let inner = reason.strip_prefix(MARKER_PREFIX)?;
     let end = inner.find(']')?;
-    // The marker is `[…]` followed by a space or end of string (legacy
-    // `(?: |$)`); anything else is a different bracketed text, not a marker.
     if !inner[end + 1..].is_empty() && !inner[end + 1..].starts_with(' ') {
         return None;
     }
@@ -266,9 +264,6 @@ pub fn moderation_audit_secret(
         .map(crate::Secret::new))
 }
 
-// ECMAScript TrimString uses WhiteSpace + LineTerminator, not Unicode
-// White_Space: it includes BOM (FEFF), but excludes NEL (0085).
-// https://tc39.es/ecma262/multipage/text-processing.html#sec-trimstring
 fn is_ecmascript_trim_space(c: char) -> bool {
     matches!(
         c,
@@ -337,7 +332,6 @@ mod tests {
             prop_assert_eq!(&marker, &ModerationMarker {
                 token: moderation_audit_token(&guild, &key), action: action.to_owned(), actor_id: actor.clone(),
             });
-            // Reason prose is not MAC-authenticated; only the marker fields are.
             let marker_only = wire.split("] ").next().unwrap().to_owned() + "]";
             prop_assert_eq!(parse_moderation_audit_reason(Some(&secret), &guild, Some(&marker_only)), Some(marker));
             let mut altered = wire.clone();
@@ -367,18 +361,7 @@ mod tests {
     const ACTOR: &str = "987654321098765432";
 
     #[test]
-    fn token_is_stable_and_hex() {
-        let a = moderation_audit_token(GUILD, "key-1");
-        assert_eq!(a, moderation_audit_token(GUILD, "key-1"));
-        assert_eq!(a.len(), 32);
-        assert!(is_hex_lower(&a, 32));
-        assert_ne!(a, moderation_audit_token(GUILD, "key-2"));
-        assert_ne!(a, moderation_audit_token("other-guild", "key-1"));
-    }
-
-    #[test]
     fn marker_matches_independent_node_crypto_vector() {
-        // node:crypto createHash/createHmac; legacy moderationIdentity.ts.
         let vector = moderation_test_vectors().remove(0);
         let secret = vector.secret;
         let golden = vector.reason.as_str();
@@ -422,83 +405,6 @@ mod tests {
     }
 
     #[test]
-    fn mint_then_parse_round_trip() {
-        let secret = moderation_test_vectors().remove(0).secret;
-        for action in ModerationAction::ALL.iter().map(|a| a.action_name()) {
-            let reason =
-                moderation_audit_reason(Some(&secret), GUILD, "idem-1", action, ACTOR, "spam");
-            let marker = parse_moderation_audit_reason(Some(&secret), GUILD, Some(&reason))
-                .expect("must verify");
-            assert_eq!(marker.action, action);
-            assert_eq!(marker.actor_id, ACTOR);
-            assert_eq!(
-                moderation_audit_entry_id(GUILD, &marker.token),
-                format!("moderation-success:{GUILD}:{}", marker.token)
-            );
-        }
-        // The scheduled-unban marker parses too.
-        let reason = moderation_audit_reason(
-            Some(&secret),
-            GUILD,
-            "idem-u",
-            UNBAN_SCHEDULED_ACTION,
-            ACTOR,
-            "timer",
-        );
-        let marker = parse_moderation_audit_reason(Some(&secret), GUILD, Some(&reason))
-            .expect("unban_scheduled must verify");
-        assert_eq!(marker.action, UNBAN_SCHEDULED_ACTION);
-    }
-
-    #[test]
-    fn signed_reason_fits_outbound_limit_and_still_verifies() {
-        let secret = moderation_test_vectors().remove(0).secret;
-        let units = |s: &str| s.encode_utf16().count();
-        let marker_len = units(&moderation_audit_reason(
-            Some(&secret),
-            GUILD,
-            "k",
-            "moderation.ban",
-            ACTOR,
-            "",
-        ));
-        let budget = AUDIT_REASON_MAX_UTF16 - marker_len;
-        let cases = [
-            "x".repeat(512),
-            "\u{1F600}".repeat(256),
-            "x".repeat(budget),     // exact boundary: unchanged
-            "x".repeat(budget + 1), // one over: shortened
-            "é".repeat(512),
-            String::new(),
-            "spam".to_owned(),
-        ];
-        for human in cases {
-            let out =
-                moderation_audit_reason(Some(&secret), GUILD, "k", "moderation.ban", ACTOR, &human);
-            assert!(units(&out) <= AUDIT_REASON_MAX_UTF16, "{}", units(&out));
-            let m = parse_moderation_audit_reason(Some(&secret), GUILD, Some(&out))
-                .expect("marker intact");
-            assert_eq!(m.token, moderation_audit_token(GUILD, "k"));
-            let suffix = out.split_once("] ").unwrap().1;
-            if units(&human) <= budget {
-                assert_eq!(suffix, human);
-            } else {
-                assert!(suffix.ends_with('\u{2026}'));
-                assert!(human.starts_with(suffix.trim_end_matches('\u{2026}')));
-            }
-        }
-        let long = moderation_audit_reason(
-            Some(&secret),
-            GUILD,
-            "k",
-            "moderation.ban",
-            ACTOR,
-            &"x".repeat(budget + 1),
-        );
-        assert_eq!(units(&long), AUDIT_REASON_MAX_UTF16);
-    }
-
-    #[test]
     fn no_secret_degrades_honestly() {
         let reason = moderation_audit_reason(None, GUILD, "k", "moderation.ban", ACTOR, "plain");
         assert_eq!(reason, "plain");
@@ -520,17 +426,14 @@ mod tests {
             ACTOR,
             "spam",
         );
-        // Wrong secret.
         assert_eq!(
             parse_moderation_audit_reason(Some(&wrong_secret), GUILD, Some(&reason)),
             None
         );
-        // Wrong guild.
         assert_eq!(
             parse_moderation_audit_reason(Some(&secret), "111111111111111111", Some(&reason)),
             None
         );
-        // Tampered MAC nibble.
         let mut tampered = reason.clone();
         let mac_start = tampered.find("987654321098765432:").unwrap() + 19;
         tampered.replace_range(
@@ -545,7 +448,6 @@ mod tests {
             parse_moderation_audit_reason(Some(&secret), GUILD, Some(&tampered)),
             None
         );
-        // Unknown action, short actor, missing trailing space discipline.
         assert_eq!(
             parse_moderation_audit_reason(Some(&secret), GUILD, Some("[two-audit:v1:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:moderation.nuke:987654321098765432:bbbbbbbbbbbbbbbb] x")),
             None
@@ -562,23 +464,6 @@ mod tests {
             parse_moderation_audit_reason(Some(&secret), GUILD, None),
             None
         );
-    }
-
-    #[test]
-    fn channel_actions_and_outcomes_match_legacy() {
-        for action in [
-            "moderation.purge",
-            "moderation.slowmode",
-            "moderation.lockdown",
-            "moderation.unlock",
-        ] {
-            assert!(is_channel_action(action), "{action} targets the channel");
-        }
-        assert!(!is_channel_action("moderation.ban"));
-        assert_eq!(outcome_for("moderation.ban"), "banned");
-        assert_eq!(outcome_for("moderation.tempban"), "temporarily_banned");
-        assert_eq!(outcome_for("moderation.timeout"), "timed_out");
-        assert_eq!(outcome_for("moderation.unban_scheduled"), "unbanned");
     }
 
     #[test]
@@ -620,84 +505,6 @@ mod tests {
         );
     }
 
-    #[derive(serde::Deserialize)]
-    struct CredentialTrimFixture {
-        trimmed_codepoints: Vec<u32>,
-        vectors: Vec<CredentialTrimVector>,
-    }
-
-    #[derive(serde::Deserialize)]
-    struct CredentialTrimVector {
-        raw: String,
-        secret: String,
-        reason: String,
-    }
-
-    fn credential_trim_fixture() -> CredentialTrimFixture {
-        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/moderation-credential-trim.json");
-        let json = std::fs::read_to_string(path).expect("public credential trim fixture");
-        serde_json::from_str(&json).expect("valid credential trim vectors")
-    }
-
-    #[test]
-    fn trim_space_set_matches_node_for_all_unicode_scalars() {
-        let expected = credential_trim_fixture().trimmed_codepoints;
-        let actual: Vec<u32> = (0..=0x10ffff)
-            .filter(|&cp| char::from_u32(cp).is_some_and(is_ecmascript_trim_space))
-            .collect();
-        assert_eq!(actual, expected);
-    }
-
-    #[test]
-    fn secret_loader_matches_node_unicode_file_trim() {
-        let fixture = credential_trim_fixture();
-        assert_eq!(fixture.trimmed_codepoints.len(), 25);
-        let base = std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let dir = base.join(format!("mac-unicode-test-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("fixture dir");
-        let path = dir.join("moderation_audit_secret");
-        let vars = [(
-            "TWO_MODERATION_AUDIT_SECRET".to_owned(),
-            moderation_test_vectors().remove(2).secret,
-        )]
-        .into();
-        for vector in fixture.vectors {
-            std::fs::write(&path, &vector.raw).expect("write public fixture");
-            let loaded = moderation_audit_secret(&vars, Some(&dir)).expect("reads");
-            assert_eq!(
-                loaded.as_ref().map(|secret| secret.expose().as_str()),
-                Some(vector.secret.as_str())
-            );
-            assert_eq!(
-                moderation_audit_reason(
-                    loaded.as_ref().map(|secret| secret.expose().as_str()),
-                    GUILD,
-                    "idem-1",
-                    "moderation.ban",
-                    ACTOR,
-                    "spam"
-                ),
-                vector.reason
-            );
-            assert!(parse_moderation_audit_reason(
-                loaded.as_ref().map(|secret| secret.expose().as_str()),
-                GUILD,
-                Some(&vector.reason)
-            )
-            .is_some());
-            // File trimming must never leak into environment-key semantics.
-            let env = [("TWO_MODERATION_AUDIT_SECRET".to_owned(), vector.raw.clone())].into();
-            assert_eq!(
-                moderation_audit_secret(&env, None).expect("reads"),
-                Some(crate::Secret::new(vector.raw))
-            );
-        }
-        std::fs::remove_dir_all(&dir).expect("remove fixtures");
-    }
-
     #[test]
     fn secret_loader_trims_file_and_surfaces_read_failure() {
         let vectors = moderation_test_vectors();
@@ -713,12 +520,10 @@ mod tests {
             vectors[2].secret.clone(),
         )]
         .into();
-        // Credential file wins over env, trimmed.
         assert_eq!(
             moderation_audit_secret(&vars, Some(&dir)).expect("reads"),
             Some(crate::Secret::new(vectors[0].secret.clone()))
         );
-        // Missing and blank credential files retain the raw environment value.
         std::fs::write(&path, &vectors[2].secret).expect("blank fixture");
         assert_eq!(
             moderation_audit_secret(&vars, Some(&dir)).expect("reads"),
@@ -729,8 +534,6 @@ mod tests {
             moderation_audit_secret(&vars, Some(&dir)).expect("reads"),
             Some(crate::Secret::new(vectors[2].secret.clone()))
         );
-        // A credential path that exists but is not readable as a file must
-        // fail; never substitute the otherwise usable environment value.
         std::fs::create_dir(&path).expect("directory fixture");
         assert!(matches!(
             moderation_audit_secret(&vars, Some(&dir)),

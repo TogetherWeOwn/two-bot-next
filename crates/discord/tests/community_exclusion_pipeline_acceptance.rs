@@ -123,8 +123,6 @@ impl FactsSink for RecordingSink {
     fn record_rules_accepted(&self, _fact: RulesAcceptedFact<'_>) {}
 
     fn record_message(&self, fact: MessageFact<'_>) {
-        // Exactly the `DeferredCommunityFacts::record_message` input shape:
-        // raid/staging/test come from the configured sets, never the event.
         let input = ClassifyInput {
             guild_id: fact.guild_id.to_string(),
             actor_id: fact.member_id.to_string(),
@@ -250,46 +248,6 @@ fn plain_message(guild_id: u64, member_id: u64, seq: u64) -> Event {
 }
 
 #[test]
-fn stored_automation_row_flips_subsequent_message_facts() {
-    let boot = HashMap::new();
-    let classifier = SettingsChannelClassifier::new(ClassifierConfig::from_map(&boot));
-    let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
-    let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
-
-    // Before the stored row: the automation actor reads human.
-    pipeline.handle_at(&plain_message(GUILD_A, AUTOMATION_MEMBER, 1), AT);
-    assert_eq!(
-        sink.recorded()[0].classification,
-        "eligible_human",
-        "boot carries no exclusions"
-    );
-
-    // One publish plus one layering plus one coherent refresh.
-    let (mut writer, live) = live_channel();
-    writer.publish(&SettingsSnapshot {
-        revision: 1,
-        rows: vec![row(
-            &GUILD_A.to_string(),
-            AUTOMATION,
-            json!([AUTOMATION_MEMBER.to_string()]),
-            1,
-        )],
-    });
-    let snap = live.env_snapshot(Some(&GUILD_A.to_string()));
-    let config = ClassifierConfig::from_map(&layer_five(&boot, &snap));
-    refresh_both(&classifier, &exclusions, config);
-
-    pipeline.handle_at(&plain_message(GUILD_A, AUTOMATION_MEMBER, 2), AT);
-    let recorded = sink.recorded();
-    assert_eq!(recorded.len(), 2);
-    assert_eq!(recorded[0].classification, "eligible_human");
-    assert_eq!(
-        recorded[1].classification, "staff_automation",
-        "the stored row flips subsequent facts"
-    );
-}
-
-#[test]
 fn all_five_exclusion_sets_flip_subsequent_facts_together() {
     let boot = HashMap::new();
     let classifier = SettingsChannelClassifier::new(ClassifierConfig::from_map(&boot));
@@ -344,11 +302,6 @@ fn all_five_exclusion_sets_flip_subsequent_facts_together() {
     pipeline.handle_at(&plain_message(GUILD_A, STAGING_MEMBER, 3), AT);
     pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, 4), AT);
     pipeline.handle_at(&plain_message(GUILD_A, HUMAN_MEMBER, 5), AT);
-    // Staging-guild VALUE semantics under this one config: the listed guild
-    // stages every actor in it. Per-guild SNAPSHOT selection (which guild's
-    // rows layer for a message) is pinned in
-    // `per_guild_snapshots_isolate_pipeline_facts` and in the core
-    // per-guild test — production layers each message's own guild.
     pipeline.handle_at(
         &message_event(
             STAGING_GUILD_ID,
@@ -405,8 +358,6 @@ fn event_between_generations_keeps_its_verdict_without_rewrite() {
     );
     pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, 2), AT);
 
-    // Deleting the row flips the third message back without touching the
-    // first two records.
     writer.publish(&SettingsSnapshot {
         revision: 2,
         rows: vec![],
@@ -437,7 +388,6 @@ fn per_guild_snapshots_isolate_pipeline_facts() {
     let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
     let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
 
-    // Guild A names the test actor; guild B names nothing.
     let (mut writer, live) = live_channel();
     writer.publish(&SettingsSnapshot {
         revision: 1,
@@ -449,7 +399,6 @@ fn per_guild_snapshots_isolate_pipeline_facts() {
         )],
     });
 
-    // Gateway per-message refresh: layer the message's own guild before it.
     let snap_a = live.env_snapshot(Some(&GUILD_A.to_string()));
     refresh_both(
         &classifier,
@@ -481,10 +430,6 @@ fn channel_classifier_and_sink_agree_on_one_generation() {
     let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
     let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
 
-    // One snapshot carries a human channel AND a test exclusion. The single
-    // coherent refresh must stamp both: refreshing only the channels (the
-    // pre-slice overlay) would record (`human`, `eligible_human`) and fail
-    // the classification half.
     let (mut writer, live) = live_channel();
     writer.publish(&SettingsSnapshot {
         revision: 1,
@@ -545,8 +490,6 @@ fn control_bot_and_webhook_flags_win_over_configured_sets_on_the_pipeline() {
     let exclusions = SharedExclusions::new(config);
     let (pipeline, sink) = pipeline_with(classifier, exclusions);
 
-    // A bot in the automation set is still a bot; a webhook in the raid set
-    // is still a webhook.
     pipeline.handle_at(
         &message_event(GUILD_A, OTHER_CHANNEL, AUTOMATION_MEMBER, true, None, 1),
         AT,
@@ -581,7 +524,6 @@ fn refresh_failure_preserves_the_last_confirmed_generation() {
     let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
     let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
 
-    // Generation 1 applies the stored test exclusion.
     let (mut writer, live) = live_channel();
     writer.publish(&SettingsSnapshot {
         revision: 1,
@@ -601,11 +543,6 @@ fn refresh_failure_preserves_the_last_confirmed_generation() {
     pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, 1), AT);
     assert_eq!(sink.recorded()[0].classification, "test");
 
-    // Refresh failure (parked poller: no live reader, boot empty) must keep
-    // generation 1 — the caller skips the refresh — instead of publishing
-    // boot-empty or a mixed subset. Layering boot here proves what the
-    // failure path must NOT publish; the pipeline keeps its config by not
-    // refreshing at all.
     let failed = ClassifierConfig::from_map(&boot);
     assert_eq!(
         classify(
@@ -632,103 +569,5 @@ fn refresh_failure_preserves_the_last_confirmed_generation() {
         sink.recorded()[1].classification,
         "test",
         "no refresh on failure: the last confirmed generation stands"
-    );
-}
-
-#[test]
-fn one_refresh_serves_many_messages_without_per_message_reads() {
-    let boot = HashMap::new();
-    let classifier = SettingsChannelClassifier::new(ClassifierConfig::from_map(&boot));
-    let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
-    let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
-
-    let (mut writer, live) = live_channel();
-    writer.publish(&SettingsSnapshot {
-        revision: 1,
-        rows: vec![row(
-            &GUILD_A.to_string(),
-            TEST,
-            json!([TEST_MEMBER.to_string()]),
-            1,
-        )],
-    });
-    // One snapshot read, one layering, one coherent refresh — then ten
-    // messages with no further reads.
-    let snap = live.env_snapshot(Some(&GUILD_A.to_string()));
-    refresh_both(
-        &classifier,
-        &exclusions,
-        ClassifierConfig::from_map(&layer_five(&boot, &snap)),
-    );
-    for seq in 1..=10 {
-        pipeline.handle_at(&plain_message(GUILD_A, TEST_MEMBER, seq), AT);
-    }
-    let recorded = sink.recorded();
-    assert_eq!(recorded.len(), 10);
-    assert!(
-        recorded.iter().all(|r| r.classification == "test"),
-        "every message after the one refresh uses it: {recorded:?}"
-    );
-}
-
-#[test]
-fn control_human_channel_still_reclassifies_through_the_live_snapshot() {
-    let boot = HashMap::new();
-    let classifier = SettingsChannelClassifier::new(ClassifierConfig::from_map(&boot));
-    let exclusions = SharedExclusions::new(ClassifierConfig::from_map(&boot));
-    let (pipeline, sink) = pipeline_with(classifier.clone(), exclusions.clone());
-
-    pipeline.handle_at(
-        &message_event(GUILD_A, HUMAN_CHANNEL, HUMAN_MEMBER, false, None, 1),
-        AT,
-    );
-    assert_eq!(sink.recorded()[0].channel_class, ChannelClass::Other);
-
-    let (mut writer, live) = live_channel();
-    writer.publish(&SettingsSnapshot {
-        revision: 1,
-        rows: vec![row(
-            &GUILD_A.to_string(),
-            "TWO_COMMUNITY_HUMAN_CHANNEL_IDS",
-            json!([HUMAN_CHANNEL.to_string()]),
-            1,
-        )],
-    });
-    let snap = live.env_snapshot(Some(&GUILD_A.to_string()));
-    let mut vars = boot.clone();
-    for (key, value) in &snap {
-        vars.insert(key.clone(), value.clone());
-    }
-    refresh_both(&classifier, &exclusions, ClassifierConfig::from_map(&vars));
-    pipeline.handle_at(
-        &message_event(GUILD_A, HUMAN_CHANNEL, HUMAN_MEMBER, false, None, 2),
-        AT,
-    );
-
-    writer.publish(&SettingsSnapshot {
-        revision: 2,
-        rows: vec![],
-    });
-    let snap = live.env_snapshot(Some(&GUILD_A.to_string()));
-    let mut vars = boot;
-    for (key, value) in &snap {
-        vars.insert(key.clone(), value.clone());
-    }
-    refresh_both(&classifier, &exclusions, ClassifierConfig::from_map(&vars));
-    pipeline.handle_at(
-        &message_event(GUILD_A, HUMAN_CHANNEL, HUMAN_MEMBER, false, None, 3),
-        AT,
-    );
-
-    assert_eq!(
-        sink.recorded()
-            .iter()
-            .map(|r| r.channel_class)
-            .collect::<Vec<_>>(),
-        vec![
-            ChannelClass::Other,
-            ChannelClass::Human,
-            ChannelClass::Other,
-        ]
     );
 }

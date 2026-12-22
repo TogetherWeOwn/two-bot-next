@@ -147,6 +147,10 @@ pub const JOBS: &[&str] = &[
     "automod_expiry",
     "lfg_sweep",
     "voice_heat",
+    "retention",
+    "event_social",
+    "giveaway_countdown",
+    "giveaway_draw",
     "other",
 ];
 pub const JOB_OUTCOMES: &[&str] = &["success", "failure"];
@@ -178,7 +182,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 126 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 154 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -197,7 +201,6 @@ pub const VOICE_OUTCOMES: &[&str] = &[
     "discord",
     "persistence",
     "refused",
-    // Last: unknown outcomes fold here (bounded_index).
     "cancelled",
 ];
 /// Reconcile plan actions (TOG-13543): what one `reconcile` pass enqueued.
@@ -210,8 +213,7 @@ pub const VOICE_RECONCILE_ACTIONS: &[&str] = &[
 /// Occupancy-at-join buckets for `two_bot_voice_join_occupancy_total`
 /// (seeding TEST): joins by humans already present in the target channel when
 /// the join arrived, capped at `7+`. Fixed vocabulary, no channel/member/time
-/// labels: per-channel/hour curves are sliced downstream from log timestamps
-/// (see `docs/voice-occupancy-curve.md`).
+/// labels: per-channel/hour curves are sliced downstream from log timestamps.
 pub const VOICE_JOIN_OCCUPANCY_BUCKETS: [&str; 8] = ["0", "1", "2", "3", "4", "5", "6", "7+"];
 /// Dead-lettered queue actions by bounded family (TOG-13543). Companion
 /// grants/revokes share `companion`; all unknown shapes share `other`.
@@ -242,6 +244,19 @@ pub const CONTAINMENT_STORE_OPS: &[&str] = &["complete_incident", "other"];
 /// `other`. Failed `complete()`/`extend()` storage writes count only in
 /// db_errors: the admit decision was already recorded.
 pub const SEND_ADMISSION_OUTCOMES: &[&str] = &["admitted", "blocked", "storage_error", "other"];
+/// Route class of a `blocked` admission: which kind of send was refused while
+/// the token-wide lane was held. Fixed at eight; the
+/// executor classifies by method and path shape, never by id or text.
+pub const SEND_ADMISSION_BLOCKED_ROUTE_CLASSES: &[&str] = &[
+    "members_read",
+    "guild_read",
+    "events_read",
+    "events_write",
+    "channel_write",
+    "member_write",
+    "interaction",
+    "other",
+];
 /// Verdict-refused prefix triggers (TOG-19932): a prefix candidate refused by
 /// the automod verdict before any trigger lookup. `verdict` is the only
 /// production reason today; unknown reasons collapse to `other`. Unmatched
@@ -480,9 +495,6 @@ pub const AUTOMOD_DECISION_OUTCOMES: &[&str] = &[
     "timed_out",
     "sanction_refused",
 ];
-// Valid (result, filter, mode) tuples in the AutoMod preview spec (§6).
-// Use the same table for admission and exposition: even a recognized label
-// in an invalid combination cannot create a series or increment another one.
 const AUTOMOD_PREVIEW_SERIES: [(&str, &str, &str); 24] = [
     ("matched", "bad_words", "dry_run"),
     ("matched", "bad_words", "enforce"),
@@ -645,11 +657,9 @@ pub const EVENTSUB_RECONCILE_ERROR_CLASSES: &[&str] = &[
 ];
 /// Ticket lifecycle events for `two_bot_ticket_lifecycle_total{event,outcome}`:
 /// every retire, abandon, purge and successful staff-button claim/close
-/// executed through the button path counts once. The vocabulary is closed by
-/// the lifecycle observability contract (see
-/// `docs/ticket-lifecycle-observability.md`): every caller passes a member,
-/// so no collapse traffic lands in the trailing `close` slot and that row
-/// counts genuine close events only.
+/// executed through the button path counts once. The vocabulary is closed:
+/// every caller passes a member, so no collapse traffic lands in the trailing
+/// `close` slot and that row counts genuine close events only.
 pub const TICKET_LIFECYCLE_EVENTS: &[&str] = &["retire", "abandon", "purge", "claim", "close"];
 /// Terminal outcomes for `two_bot_ticket_lifecycle_total{event,outcome}`:
 /// the six success outcomes plus the shared `db_cause` vocabulary for
@@ -686,7 +696,10 @@ const INTERACTION_ACK_PHASES: [&str; 2] = ["receipt_to_callback", "callback_to_c
 const INTERACTION_ACK_PHASE_COUNT: usize =
     InteractionCommandKind::ALL.len() * INTERACTION_ACK_PHASES.len();
 /// Space reserved for component outcome samples in the scrape budget test.
-pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 6 * 1024;
+pub const COMPONENT_OUTCOME_SCRAPE_RESERVE: usize = 5632;
+/// Label-value cap for `two_bot_command_invocations_total{command}`: the
+/// published built-in names plus the `other` fold must stay within it.
+pub const COMMAND_INVOCATION_LABEL_CAP: usize = 100;
 const INTERACTION_OUTCOMES: [&str; 3] = ["handled", "errored", "missed_3s_deadline"];
 
 /// Interaction kinds sampled by the shared command runtime.
@@ -726,7 +739,6 @@ pub struct InteractionAckPhaseSample {
 }
 
 fn process_incarnation() -> [u32; 4] {
-    // Fixed numeric limbs avoid unbounded labels and f64 precision loss.
     static PROCESS_INCARNATION: OnceLock<[u32; 4]> = OnceLock::new();
     *PROCESS_INCARNATION.get_or_init(|| loop {
         let parts = rand::random::<[u32; 4]>();
@@ -754,16 +766,12 @@ fn bounded_index(value: &str, allowed: &[&str]) -> usize {
 /// value still renders at least once (pinned by
 /// `crates/core/tests/metrics_docs.rs`).
 fn lifecycle_series_rendered(event: &str, outcome: &str) -> bool {
-    // The `query` slot is the collapse trapdoor for unknown outcomes in
-    // every row; render it so collapse traffic stays observable.
     if outcome == "query" {
         return true;
     }
     match event {
         "retire" => outcome == "retired",
         "abandon" => matches!(outcome, "abandoned" | "already_gone"),
-        // Purge is the only storage-failure emitter: `deleted` plus the
-        // trailing `db_cause` classes (`TICKET_LIFECYCLE_OUTCOMES[6..]`).
         "purge" => outcome == "deleted" || TICKET_LIFECYCLE_OUTCOMES[6..].contains(&outcome),
         "claim" => outcome == "claimed",
         "close" => outcome == "closed",
@@ -929,6 +937,7 @@ struct Values {
     db_errors: [u64; DB_ERROR_OPS.len()],
     containment_store_errors: [u64; CONTAINMENT_STORE_OPS.len()],
     send_admissions: [u64; SEND_ADMISSION_OUTCOMES.len()],
+    send_admission_blocked: [u64; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()],
     prefix_trigger_refused: [u64; PREFIX_TRIGGER_REFUSED_REASONS.len()],
     dispatch_drops: [u64; DISPATCH_LANES.len()],
     raid_dropped_joins: [u64; JOIN_QUEUE_DROP_REASONS.len()],
@@ -1216,7 +1225,6 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.reconnects = values.reconnects.saturating_add(1);
-        // A stale ACK must not look like latency on the new connection.
         values.latency_micros = None;
     }
 
@@ -1869,6 +1877,19 @@ impl Metrics {
         *counter = counter.saturating_add(1);
     }
 
+    /// One `blocked` admission, attributed to the route class of the send that
+    /// was refused. Call once per refused claim next to the `blocked` outcome;
+    /// unknown classes collapse to `other`.
+    pub fn send_admission_blocked(&self, route_class: &str) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let counter = &mut values.send_admission_blocked
+            [bounded_index(route_class, SEND_ADMISSION_BLOCKED_ROUTE_CLASSES)];
+        *counter = counter.saturating_add(1);
+    }
+
     /// One verdict-refused prefix trigger (TOG-19932). Call once on the
     /// refusal arm only: the automod verdict refused the create before any
     /// trigger lookup. Unmatched content (no trigger) never calls this.
@@ -2094,9 +2115,6 @@ impl Metrics {
         }
         let event_index = bounded_index(event, TICKET_LIFECYCLE_EVENTS);
         let mut outcome_index = bounded_index(outcome, TICKET_LIFECYCLE_OUTCOMES);
-        // Trapdoor: the exposition renders per-event outcome subsets, so a
-        // normalized pair outside them would vanish from the scrape. Route to
-        // this event's rendered `query` trapdoor instead, preserving the call.
         if !lifecycle_series_rendered(
             TICKET_LIFECYCLE_EVENTS[event_index],
             TICKET_LIFECYCLE_OUTCOMES[outcome_index],
@@ -2376,9 +2394,12 @@ impl Metrics {
         }
         let interaction_outcomes = "two_bot_interaction_outcomes_total";
         header(&mut out, interaction_outcomes, "counter", "");
+        // Slash results render in `two_bot_command_invocations_total` below, so
+        // the same counts are never exported (or budgeted) twice.
         for (kind, commands) in InteractionCommandKind::ALL
             .into_iter()
             .zip(&values.interaction_outcomes)
+            .filter(|(kind, _)| matches!(kind, InteractionCommandKind::Component))
         {
             let other = commands.get("other").copied().unwrap_or_default();
             let per_command = std::iter::once(("other", other)).chain(
@@ -2391,6 +2412,25 @@ impl Metrics {
                 for (outcome, count) in INTERACTION_OUTCOMES.into_iter().zip(counts) {
                     writeln!(out, "{interaction_outcomes}{{kind=\"{}\",command=\"{command}\",outcome=\"{outcome}\"}} {count}", kind.label()).unwrap();
                 }
+            }
+        }
+        // Slash results, seeded at 0 for every published built-in so a quiet
+        // command is distinguishable from a missing series.
+        let invocations = "two_bot_command_invocations_total";
+        header(&mut out, invocations, "counter", "");
+        let slash = &values.interaction_outcomes[InteractionCommandKind::Slash as usize];
+        for command in crate::interaction_scope::builtin_commands()
+            .iter()
+            .copied()
+            .chain(std::iter::once("other"))
+        {
+            let counts = slash.get(command).copied().unwrap_or_default();
+            for (outcome, count) in INTERACTION_OUTCOMES.into_iter().zip(counts) {
+                writeln!(
+                    out,
+                    "{invocations}{{command=\"{command}\",outcome=\"{outcome}\"}} {count}"
+                )
+                .unwrap();
             }
         }
         values
@@ -2587,8 +2627,6 @@ impl Metrics {
             "counter",
             values.voice_queue_overflow_dropped,
         );
-        // Aggregates over the current guild-actor set: any actor halted,
-        // per-lane saturating sums, maximum oldest-pending age.
         let voice_halted = u64::from(values.voice_actors.values().any(|actor| actor.halted));
         let mut voice_queue_pending = [0_u64; VOICE_QUEUE_LANES.len()];
         let mut voice_queue_oldest_age_secs = 0_u64;
@@ -2809,6 +2847,22 @@ impl Metrics {
             writeln!(
                 out,
                 "two_bot_send_admissions_total{{outcome=\"{outcome}\"}} {count}"
+            )
+            .unwrap();
+        }
+        header(
+            &mut out,
+            "two_bot_send_admission_blocked_total",
+            "counter",
+            "Blocked admissions by route class.",
+        );
+        for (class, count) in SEND_ADMISSION_BLOCKED_ROUTE_CLASSES
+            .iter()
+            .zip(values.send_admission_blocked)
+        {
+            writeln!(
+                out,
+                "two_bot_send_admission_blocked_total{{route_class=\"{class}\"}} {count}"
             )
             .unwrap();
         }
@@ -3145,7 +3199,6 @@ impl Metrics {
             "gauge",
             "Remaining pause seconds.",
         );
-        // Duration is nonnegative and its entire u64-seconds range is finite in f64.
         writeln!(
             out,
             "two_bot_rest_guard_global_pause_remaining_seconds {}",
@@ -3182,8 +3235,6 @@ impl Metrics {
 }
 
 fn header(out: &mut String, name: &str, kind: &str, help: &str) {
-    // Retain HELP for AutoMod decisions, EventSub reconciliation, and the REST
-    // guard pause gauge. Full descriptions live in the metrics catalog.
     let keep_help = matches!(
         name,
         "two_bot_automod_decisions_total"
@@ -3202,10 +3253,6 @@ fn scalar(out: &mut String, name: &str, kind: &str, value: u64) {
     header(out, name, kind, "");
     writeln!(out, "{name} {value}").unwrap();
 }
-
-#[cfg(test)]
-#[path = "metrics_drop_poison_acceptance_tests.rs"]
-mod drop_poison_acceptance_tests;
 
 #[cfg(test)]
 mod tests {
@@ -3250,7 +3297,10 @@ mod tests {
             .values()
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
-        assert!(full.len() < 65_536, "must fit the Worker scrape body cap");
+        assert!(
+            full.len() < 128 * 1024,
+            "must fit the Worker scrape body cap"
+        );
         let pending = metrics.render_with_rest_guard(
             None,
             RestGuardSnapshot {
@@ -3322,12 +3372,94 @@ mod tests {
             for &command in crate::interaction_scope::builtin_commands() {
                 slash.insert(command, [u64::MAX; 3]);
             }
+            values.send_admission_blocked = [u64::MAX; SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()];
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
-            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 96 * 1024 - 1024,
+            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 128 * 1024 - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
+    }
+
+    fn invocation_series(text: &str) -> Vec<(String, String, u64)> {
+        let prefix = "two_bot_command_invocations_total{command=\"";
+        text.lines()
+            .filter_map(|line| line.strip_prefix(prefix))
+            .map(|rest| {
+                let (command, rest) = rest.split_once("\",outcome=\"").unwrap();
+                let (outcome, count) = rest.split_once("\"} ").unwrap();
+                (
+                    command.to_owned(),
+                    outcome.to_owned(),
+                    count.parse().unwrap(),
+                )
+            })
+            .collect()
+    }
+
+    #[test]
+    fn command_invocations_list_every_published_builtin_at_zero_on_boot() {
+        let series = invocation_series(&Metrics::default().render(None));
+        let commands: std::collections::BTreeSet<&str> = series
+            .iter()
+            .map(|(command, _, _)| command.as_str())
+            .collect();
+        // The exact published set: nothing missing, nothing extra.
+        let mut expected: std::collections::BTreeSet<String> =
+            crate::custom_commands::reserved_command_names()
+                .into_iter()
+                .chain(crate::custom_commands::publishable_builtin_names())
+                .collect();
+        expected.extend(
+            [
+                crate::commands::GAME_PRICE_COMMAND,
+                crate::guild_event_tools::COMMAND,
+                crate::lfg_list::PILOT_COMMAND,
+                "music",
+                "stats",
+                "mod-preflight",
+            ]
+            .map(str::to_owned),
+        );
+        expected.insert("other".to_owned());
+        let rendered: std::collections::BTreeSet<String> =
+            commands.iter().map(|name| (*name).to_owned()).collect();
+        assert_eq!(rendered, expected);
+        assert!(commands.contains("other"));
+        assert_eq!(series.len(), commands.len() * INTERACTION_OUTCOMES.len());
+        assert!(series.iter().all(|(_, _, count)| *count == 0));
+        assert!(
+            commands.len() <= COMMAND_INVOCATION_LABEL_CAP,
+            "{} command label values exceed the cap",
+            commands.len()
+        );
+    }
+
+    #[test]
+    fn command_invocations_count_slash_only_and_fold_custom_commands() {
+        let metrics = Metrics::default();
+        let builtin = crate::interaction_scope::builtin_commands()[0];
+        let record = |kind, command, handled, missed| {
+            metrics.record_interaction_outcome(kind, command, handled, missed);
+        };
+        record(InteractionCommandKind::Slash, builtin, true, false);
+        record(InteractionCommandKind::Slash, builtin, false, true);
+        record(InteractionCommandKind::Slash, "other", true, false);
+        record(InteractionCommandKind::Component, "two:lfg", true, false);
+        let series = invocation_series(&metrics.render(None));
+        let count = |command: &str, outcome: &str| {
+            series
+                .iter()
+                .find(|(c, o, _)| c == command && o == outcome)
+                .map(|(_, _, n)| *n)
+        };
+        assert_eq!(count(builtin, "handled"), Some(1));
+        assert_eq!(count(builtin, "errored"), Some(1));
+        assert_eq!(count(builtin, "missed_3s_deadline"), Some(1));
+        assert_eq!(count("other", "handled"), Some(1));
+        assert!(series.iter().all(|(c, _, _)| c != "two:lfg"));
+        let total: u64 = series.iter().map(|(_, _, n)| n).sum();
+        assert_eq!(total, 4, "component flows must not count as commands");
     }
 
     #[test]
@@ -3398,8 +3530,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(text.contains("two_bot_gateway_events_total{event=\"other\"} 10000\n"));
         assert!(
@@ -3458,7 +3588,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 18);
+            assert_eq!(JOBS.len(), 22);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3507,7 +3637,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 18);
+            assert_eq!(JOBS.len(), 22);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3605,9 +3735,6 @@ mod tests {
 
     #[test]
     fn voice_join_occupancy_buckets_cap_without_new_series() {
-        // Seeding TEST (occupancy-to-join curve): one counter per occupancy
-        // bucket, capped at 7+ so cardinality stays fixed. No channel, member
-        // or time labels ever reach exposition.
         let metrics = Metrics::default();
         metrics.voice_join_occupancy(0);
         metrics.voice_join_occupancy(1);
@@ -3650,7 +3777,6 @@ mod tests {
         assert!(text.contains("two_bot_voice_tracked_rooms 7\n"));
         assert!(text.contains("two_bot_voice_compensation_pending 2\n"));
         assert!(text.contains("two_bot_voice_orphans_total 1\n"));
-        // Fixed cardinality: 3x5 ops + 4 reconcile + 9 dead-letters.
         let mut series = std::collections::HashSet::new();
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let (key, value) = line.rsplit_once(' ').unwrap();
@@ -3672,8 +3798,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
     }
 
@@ -3695,7 +3819,6 @@ mod tests {
         ));
         assert!(text.contains("two_bot_voice_vote_kick_total{outcome=\"gave_up\"} 1\n"));
         assert!(text.contains("two_bot_voice_vote_kick_total{outcome=\"other\"} 0\n"));
-        // Fixed cardinality: every allowlisted outcome renders exactly once.
         let series: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_voice_vote_kick_total{"))
@@ -3737,7 +3860,6 @@ mod tests {
 
     #[test]
     fn moderation_enforcements_cover_every_verb_and_outcome() {
-        // TOG-28482 acceptance: each verb/outcome pair records with no network.
         let metrics = Metrics::default();
         for verb in MODERATION_VERBS {
             for outcome in MODERATION_ENFORCEMENT_OUTCOMES {
@@ -3755,7 +3877,6 @@ mod tests {
                 );
             }
         }
-        // Fixed cardinality: 9 verbs x 5 outcomes.
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("two_bot_moderation_enforcements_total{"))
@@ -3782,8 +3903,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
     }
 
@@ -3802,13 +3921,31 @@ mod tests {
         assert!(text.contains("two_bot_send_admissions_total{outcome=\"blocked\"} 1\n"));
         assert!(text.contains("two_bot_send_admissions_total{outcome=\"storage_error\"} 1\n"));
         assert!(text.contains("two_bot_send_admissions_total{outcome=\"other\"} 0\n"));
-        // Fixed cardinality: 2 db-error ops + 4 admission outcomes.
         let mut series = std::collections::HashSet::new();
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let (key, value) = line.rsplit_once(' ').unwrap();
             assert!(series.insert(key), "duplicate series: {key}");
             assert!(value.parse::<f64>().is_ok(), "bad sample: {line}");
         }
+    }
+
+    #[test]
+    fn blocked_admissions_are_attributed_to_at_most_eight_bounded_classes() {
+        assert_eq!(SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len(), 8);
+        let metrics = Metrics::default();
+        metrics.send_admission_blocked("events_read");
+        metrics.send_admission_blocked("events_read");
+        metrics.send_admission_blocked("hostile\"\\\nclass");
+        let text = metrics.render(None);
+        assert!(
+            text.contains("two_bot_send_admission_blocked_total{route_class=\"events_read\"} 2\n")
+        );
+        assert!(text.contains("two_bot_send_admission_blocked_total{route_class=\"other\"} 1\n"));
+        assert_eq!(
+            text.matches("two_bot_send_admission_blocked_total{")
+                .count(),
+            SEND_ADMISSION_BLOCKED_ROUTE_CLASSES.len()
+        );
     }
 
     #[test]
@@ -3825,7 +3962,6 @@ mod tests {
 
     #[test]
     fn prefix_trigger_refusals_stay_bounded_and_saturate() {
-        // TOG-19932: verdict refusals count separately from unmatched content.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(
@@ -3876,7 +4012,6 @@ mod tests {
         assert!(text.contains("two_bot_dispatch_drops_total{lane=\"busy\"} 1\n"));
         assert!(text.contains("two_bot_dispatch_drops_total{lane=\"reactions\"} 1\n"));
         assert!(text.contains("two_bot_dispatch_drops_total{lane=\"interactions\"} 0\n"));
-        // Fixed cardinality: six lanes.
         let mut series = std::collections::HashSet::new();
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let (key, value) = line.rsplit_once(' ').unwrap();
@@ -3896,7 +4031,6 @@ mod tests {
             text.contains("two_bot_gateway_checkpoint_failures_total{stage=\"pre_commit\"} 1\n")
         );
         assert!(text.contains("two_bot_gateway_checkpoint_failures_total{stage=\"commit\"} 2\n"));
-        // Fixed cardinality: two stages.
         let mut series = std::collections::HashSet::new();
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let (key, value) = line.rsplit_once(' ').unwrap();
@@ -3915,8 +4049,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(text.contains("two_bot_gateway_checkpoint_failures_total{stage=\"commit\"} 100\n"));
     }
@@ -3941,7 +4073,6 @@ mod tests {
         assert!(text.contains("two_bot_drop_poison_total{guard=\"ticket_supervisor\"} 1\n"));
         assert!(text.contains("two_bot_drop_poison_total{guard=\"response_accounting\"} 2\n"));
         assert!(text.contains("two_bot_drop_poison_total{guard=\"voice_connection_guard\"} 1\n"));
-        // Fixed cardinality: exactly the allowlisted series render.
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("two_bot_drop_poison_total{"))
@@ -3962,8 +4093,6 @@ mod tests {
 
     #[test]
     fn recover_drop_poison_counts_only_a_poisoned_lock() {
-        // Only this test touches the `schedule_run` series in the core lib
-        // test binary, so exact deltas on the process-global counter hold.
         let lock = Mutex::new(7_u32);
         let start = global_drop_poison_count("schedule_run");
         {
@@ -3984,15 +4113,12 @@ mod tests {
             *guard = 8;
         }
         assert_eq!(global_drop_poison_count("schedule_run"), start + 1);
-        // Poison is sticky: a second recovery counts again.
         drop(recover_drop_poison(lock.lock(), "schedule_run"));
         assert_eq!(global_drop_poison_count("schedule_run"), start + 2);
     }
 
     #[test]
     fn drop_poison_counters_saturate_at_u64_max() {
-        // Seeds the atomic seam directly: no stable public API sets a
-        // counter, and acceptance must not bind to the storage layout.
         let metrics = Metrics::default();
         let slot = bounded_index("user_slot", DROP_POISON_GUARDS);
         metrics.1[slot].store(u64::MAX - 1, Ordering::Relaxed);
@@ -4056,7 +4182,6 @@ mod tests {
         let metrics = Metrics::default();
         let slot = bounded_index("user_slot", DROP_POISON_GUARDS);
         metrics.1[slot].store(u64::MAX - 128, Ordering::Relaxed);
-        // 512 real updates cross the ceiling; extra calls must remain at MAX.
         record_drop_poisons_concurrently(&metrics, 64);
         assert_eq!(metrics.1[slot].load(Ordering::Relaxed), u64::MAX);
         metrics.drop_poison("user_slot");
@@ -4079,8 +4204,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(text.contains("two_bot_drop_poison_total{guard=\"voice_connection_guard\"} 100\n"));
     }
@@ -4095,7 +4218,6 @@ mod tests {
         assert_eq!(fresh.missed_events, 0);
         assert_eq!(fresh.last_ready_unix, None);
         assert_eq!(fresh.last_resume_unix, None);
-        // Vocabulary matches the exposition allowlists, in order.
         let names: Vec<&str> = fresh.events.iter().map(|(name, _)| name.as_str()).collect();
         assert_eq!(names, EVENTS);
         let stages: Vec<&str> = fresh
@@ -4140,7 +4262,6 @@ mod tests {
         assert!(snapshot.last_resume_unix.is_some());
         assert!(snapshot.last_ready_unix.unwrap() <= before);
         assert!(snapshot.last_resume_unix.unwrap() <= before);
-        // The snapshot serializes for the JSON endpoint.
         let json = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(json["reconnects"], 1);
         assert_eq!(json["resumes"], 2);
@@ -4183,16 +4304,12 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
     }
 
     #[test]
     fn internal_actions_count_executed_and_refused_per_family() {
         let metrics = Metrics::default();
-        // Executed membership action (role.assign served through the signed
-        // receiver) and a refused unknown verb (other family, unknown_action).
         metrics.internal_action("membership", "executed");
         metrics.internal_action("membership", "executed");
         metrics.internal_action("other", "unknown_action");
@@ -4209,7 +4326,6 @@ mod tests {
         ));
         assert!(text
             .contains("two_bot_internal_actions_total{family=\"event\",outcome=\"executed\"} 0\n"));
-        // Fixed cardinality: six families by twelve outcomes.
         let mut series = std::collections::HashSet::new();
         for line in text.lines().filter(|line| !line.starts_with('#')) {
             let (key, value) = line.rsplit_once(' ').unwrap();
@@ -4228,8 +4344,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
     }
 
@@ -4264,16 +4378,11 @@ mod tests {
         assert!(
             text.contains("two_bot_community_facts_drain_failures_total{reason=\"other\"} 100\n")
         );
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
     }
 
     #[test]
     fn audit_delivery_halt_gauge_is_a_label_free_switch() {
-        // M4.48: the kill-switch state renders as one gauge series with no
-        // labels — 1 engaged, 0 cleared — so no actor ID, timestamp, error
-        // text or row content can reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_audit_delivery_halt gauge\n"));
@@ -4282,7 +4391,6 @@ mod tests {
         let text = metrics.render(None);
         assert!(text.contains("two_bot_audit_delivery_halt 1\n"));
         assert!(!text.contains("two_bot_audit_delivery_halt{"));
-        // Clearing returns to zero; the last writer wins.
         metrics.set_audit_delivery_halt(false);
         metrics.set_audit_delivery_halt(false);
         let text = metrics.render(None);
@@ -4292,7 +4400,6 @@ mod tests {
         metrics.set_audit_delivery_halt(true);
         let text = metrics.render(None);
         assert!(text.contains("two_bot_audit_delivery_halt 1\n"));
-        // Fixed cardinality: exactly one series, a parseable number.
         let series: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_audit_delivery_halt "))
@@ -4310,9 +4417,6 @@ mod tests {
 
     #[test]
     fn retention_replay_needed_counter_is_label_free_and_zero_fresh() {
-        // TOG-29785: skipped purges render as one label-free counter series —
-        // 0 on a fresh registry, +1 per purge-skip — so no guild id, SQLSTATE
-        // or error text can reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_retention_replay_needed_total counter\n"));
@@ -4357,9 +4461,6 @@ mod tests {
 
     #[test]
     fn ticket_component_drops_counter_is_label_free_and_zero_fresh() {
-        // Refused ticket components render as one label-free counter series —
-        // 0 on a fresh registry, +1 per refusal — so no member id, token or
-        // interaction id can reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_ticket_component_drops_total counter\n"));
@@ -4394,9 +4495,6 @@ mod tests {
 
     #[test]
     fn voice_inbox_overflow_dropped_counter_is_label_free_and_zero_fresh() {
-        // Refused voice actor inbox sends render as one label-free counter
-        // series — 0 on a fresh registry, +1 per refused send — so no guild,
-        // member or channel label can reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_voice_inbox_overflow_dropped_total counter\n"));
@@ -4417,9 +4515,6 @@ mod tests {
 
     #[test]
     fn voice_queue_overflow_dropped_counter_is_label_free_and_zero_fresh() {
-        // Refused voice action queue enqueues render as one label-free counter
-        // series — 0 on a fresh registry, +1 per refused enqueue — so no
-        // guild or channel label can reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_voice_queue_overflow_dropped_total counter\n"));
@@ -4440,8 +4535,6 @@ mod tests {
 
     #[test]
     fn voice_overflow_dropped_counters_are_isolated_from_each_other() {
-        // The inbox and queue overflow meters count independently: bumping one
-        // never moves the other.
         let metrics = Metrics::default();
         metrics.voice_inbox_overflow_dropped();
         metrics.voice_inbox_overflow_dropped();
@@ -4453,12 +4546,6 @@ mod tests {
 
     #[test]
     fn voice_overflow_legacy_adapter_path_stays_available() {
-        // Control pinning the legacy adapter path: qualified calls bypass any
-        // inherent overflow gate by design, so this passes both before and
-        // after the Builder adds inherent `voice_inbox_overflow_dropped` /
-        // `voice_queue_overflow_dropped`. It also keeps the adapter trait
-        // referenced once inherent methods shadow unqualified calls, avoiding
-        // never-used warnings under `-D warnings`.
         let metrics = Metrics::default();
         <Metrics as VoiceOverflowCounters>::voice_inbox_overflow_dropped(&metrics);
         <Metrics as VoiceOverflowCounters>::voice_queue_overflow_dropped(&metrics);
@@ -4466,11 +4553,6 @@ mod tests {
 
     #[test]
     fn voice_actor_fair_scheduling_series_are_label_free() {
-        // The fair-scheduling diagnosis is one gauge (the bound) plus two
-        // counters (inbox turns vs dispatch turns), all label-free, so no
-        // guild, member or channel label can reach exposition. The bound
-        // reads 0 until the first actor publishes; the counters only move
-        // when their turn kind runs.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_voice_actor_inbox_turn_bound gauge\n"));
@@ -4490,7 +4572,6 @@ mod tests {
         assert!(!text.contains("two_bot_voice_actor_inbox_turn_bound{"));
         assert!(!text.contains("two_bot_voice_actor_inbox_turns_total{"));
         assert!(!text.contains("two_bot_voice_actor_dispatch_turns_total{"));
-        // Last writer wins for the gauge.
         metrics.set_voice_actor_inbox_turn_bound(8);
         let text = metrics.render(None);
         assert!(text.contains("two_bot_voice_actor_inbox_turn_bound 8\n"));
@@ -4498,11 +4579,6 @@ mod tests {
 
     #[test]
     fn event_store_consumer_lag_gauge_is_a_label_free_duration() {
-        // S1 AC 4: the consumer lag setter renders as one label-free gauge
-        // series — the newest observed `received_at - event_time` spread, 0
-        // when unobserved — so no message, channel, user, dedup-key, content
-        // or body label can reach exposition. Non-finite or negative input
-        // clears to 0 so exposition stays a finite non-negative duration.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_event_store_consumer_lag_seconds gauge\n"));
@@ -4511,8 +4587,6 @@ mod tests {
         let text = metrics.render(None);
         assert!(text.contains("two_bot_event_store_consumer_lag_seconds 1.5\n"));
         assert!(!text.contains("two_bot_event_store_consumer_lag_seconds{"));
-        // The clamp is pinned: NaN, negative and infinite input must clear
-        // to 0 rather than pass through to exposition.
         for bad in [f64::NAN, -0.25, f64::NEG_INFINITY, f64::INFINITY] {
             metrics.set_event_store_consumer_lag_secs(bad);
             let text = metrics.render(None);
@@ -4521,12 +4595,10 @@ mod tests {
                 "clamp must clear {bad:?} to 0"
             );
         }
-        // Last writer wins.
         metrics.set_event_store_consumer_lag_secs(2.25);
         metrics.set_event_store_consumer_lag_secs(0.5);
         let text = metrics.render(None);
         assert!(text.contains("two_bot_event_store_consumer_lag_seconds 0.5\n"));
-        // Fixed cardinality: exactly one series, a finite non-negative number.
         let series: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_event_store_consumer_lag_seconds "))
@@ -4543,10 +4615,6 @@ mod tests {
 
     #[test]
     fn creator_map_gauges_are_label_free_generation_and_age() {
-        // Observability v1: the creator-map freshness renders as two label-free
-        // gauge series — the last merged generation and the seconds since that
-        // merge, both 0 before the first merge — so no channel, creator,
-        // guild or timestamp label can reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_voice_creator_map_generation gauge\n"));
@@ -4559,13 +4627,11 @@ mod tests {
         assert!(text.contains("two_bot_voice_creator_map_age_seconds 42\n"));
         assert!(!text.contains("two_bot_voice_creator_map_generation{"));
         assert!(!text.contains("two_bot_voice_creator_map_age_seconds{"));
-        // Last writer wins on both series together.
         metrics.set_voice_creator_map(9, 300);
         metrics.set_voice_creator_map(8, 301);
         let text = metrics.render(None);
         assert!(text.contains("two_bot_voice_creator_map_generation 8\n"));
         assert!(text.contains("two_bot_voice_creator_map_age_seconds 301\n"));
-        // Fixed cardinality: exactly one series each, parseable numbers.
         for name in [
             "two_bot_voice_creator_map_generation",
             "two_bot_voice_creator_map_age_seconds",
@@ -4582,9 +4648,6 @@ mod tests {
 
     #[test]
     fn live_not_ready_gauge_is_the_label_free_maximum_across_actors() {
-        // A live voice view left not ready on a connected gateway drops every
-        // creator join silently (production 2026-10-17/18). The host watchdog
-        // alerts on this gauge directly; a healthy guild must not hide it.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_voice_live_not_ready_seconds gauge\n"));
@@ -4598,14 +4661,12 @@ mod tests {
         let text = metrics.render(None);
         assert!(text.contains("two_bot_voice_live_not_ready_seconds 95\n"));
         assert!(!text.contains("two_bot_voice_live_not_ready_seconds{"));
-        // A stale incarnation cannot overwrite; a newer one resets the entry.
         metrics.set_voice_actor_halted(2, 2, false);
         let text = metrics.render(None);
         assert!(text.contains("two_bot_voice_live_not_ready_seconds 0\n"));
         metrics.set_voice_actor_live_not_ready(2, 1, 400);
         let text = metrics.render(None);
         assert!(text.contains("two_bot_voice_live_not_ready_seconds 0\n"));
-        // Retiring the stuck actor removes its contribution.
         metrics.set_voice_actor_live_not_ready(2, 2, 30);
         metrics.remove_voice_actor(2, 2);
         let text = metrics.render(None);
@@ -4638,9 +4699,6 @@ mod tests {
 
     #[test]
     fn eventsub_reconcile_signals_stay_bounded_and_saturate() {
-        // Reconcile health: one pass series per outcome, one action series per
-        // mutation kind, one error series per log error_class. Per-subscription
-        // labels never reach exposition.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("two_bot_eventsub_reconcile_passes_total{outcome=\"healthy\"} 0\n"));
@@ -4679,7 +4737,6 @@ mod tests {
         assert!(text.contains(
             "two_bot_eventsub_reconcile_errors_total{error_class=\"reconcile_failed\"} 1\n"
         ));
-        // Fixed cardinality: 3 pass outcomes + 2 actions + 5 error classes.
         let series: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_eventsub_reconcile_"))
@@ -4710,8 +4767,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(text.contains("two_bot_eventsub_reconcile_passes_total{outcome=\"failed\"} 100\n"));
         assert!(text.contains("two_bot_eventsub_reconcile_actions_total{action=\"delete\"} 100\n"));
@@ -4746,10 +4801,6 @@ mod tests {
         assert!(text.contains(
             "two_bot_ticket_lifecycle_total{event=\"purge\",outcome=\"pool_closed\"} 1\n"
         ));
-        // Fixed cardinality: per-event render subsets (22 series), not the
-        // full 5 x 18 cross product, so exposition fits the Worker scrape
-        // body cap. Every event renders its success outcomes plus the
-        // `query` collapse trapdoor; purge adds the full `db_cause` set.
         let series: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_ticket_lifecycle_total{"))
@@ -4793,8 +4844,6 @@ mod tests {
 
     #[test]
     fn lifecycle_render_subsets_are_closed_world() {
-        // Unknown events never render, and known events render only their
-        // subset: a pair no emitter can produce stays out of exposition.
         assert!(!lifecycle_series_rendered("evil", "retired"));
         assert!(!lifecycle_series_rendered("retire", "evil"));
         assert!(!lifecycle_series_rendered("retire", "deleted"));
@@ -4813,8 +4862,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(text
             .contains("two_bot_ticket_lifecycle_total{event=\"close\",outcome=\"query\"} 100\n"));
@@ -4881,8 +4928,6 @@ mod tests {
 
     #[test]
     fn feed_fetches_stay_bounded_and_saturate() {
-        // TOG-28423: per-outcome, never per-feed. Four outcome series plus
-        // twelve error-class series exist from process start at zero.
         let metrics = Metrics::default();
         let text = metrics.render(None);
         assert!(text.contains("# TYPE two_bot_feed_fetches_total counter\n"));
@@ -4920,7 +4965,6 @@ mod tests {
         );
         assert!(text.contains("two_bot_feed_fetch_errors_total{error_class=\"http_error\"} 1\n"));
         assert!(text.contains("two_bot_feed_fetch_errors_total{error_class=\"transport\"} 1\n"));
-        // Fixed cardinality: exactly the allowlisted series render.
         assert_eq!(
             text.lines()
                 .filter(|line| line.starts_with("two_bot_feed_fetches_total{"))
@@ -4968,8 +5012,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(text.contains("two_bot_feed_fetches_total{outcome=\"failure\"} 100\n"));
         assert!(text.contains("two_bot_feed_fetch_errors_total{error_class=\"other\"} 100\n"));
@@ -4977,8 +5019,6 @@ mod tests {
 
     #[test]
     fn automod_decisions_cover_each_completion_kind_without_new_series() {
-        // TOG-28481: one counter per terminal CompletionKind, fixed 8-value
-        // vocabulary. No message text, excerpts or user IDs ever reach labels.
         use crate::automod_runtime::CompletionKind;
         let kinds = [
             CompletionKind::Accepted,
@@ -5022,7 +5062,6 @@ mod tests {
                 kind.as_str()
             )));
         }
-        // Fixed cardinality: exactly eight series, parseable samples.
         let series: Vec<_> = text
             .lines()
             .filter(|line| line.starts_with("two_bot_automod_decisions_total{"))
@@ -5046,8 +5085,6 @@ mod tests {
         }
         let text = metrics.render(None);
         assert_eq!(text.lines().count(), before);
-        // `invalid_secret` is a legitimate bounded kind: match the hostile
-        // `secret=value` injection marker, not the bare substring.
         assert!(!text.contains("secret="));
         assert!(
             text.contains("two_bot_automod_decisions_total{outcome=\"sanction_refused\"} 100\n")

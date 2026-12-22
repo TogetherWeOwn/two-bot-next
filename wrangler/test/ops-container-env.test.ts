@@ -1,18 +1,9 @@
-/**
- * Slice 0a builder pins: the /ops record fetch URL and bearer reach the
- * container on explicit lines (never flag-forwarded), and the token travels
- * only while the URL is set.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-container-env.test.ts
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { TwoBotContainer, type Env } from "../src/index.ts";
 import { FORWARDED_FLAGS, NOT_FORWARDED } from "../src/container-env.ts";
 
-/** Construct the real DO class far enough to read its startup envVars. */
 function containerEnv(env: Partial<Env>): Record<string, string> {
   const database = new DatabaseSync(":memory:");
   try {

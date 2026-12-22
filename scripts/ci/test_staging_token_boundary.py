@@ -1,5 +1,3 @@
-"""The staging Cloudflare token boundary check (#3051) fails closed."""
-
 import io
 import sys
 import unittest

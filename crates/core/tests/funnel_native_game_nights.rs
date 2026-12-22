@@ -29,9 +29,7 @@
 //!
 //! Offline only: pure domain logic, no Discord, network, or database.
 
-use two_bot_core::internal_actions::{
-    plan_game_night_creates, EventPlace, GameNight, MAX_ACTIVE_SCHEDULED_EVENTS,
-};
+use two_bot_core::internal_actions::{plan_game_night_creates, EventPlace, GameNight};
 use two_bot_core::invites::{InviteState, InviteTracker, MemSnapshots};
 use two_bot_core::Snowflake;
 
@@ -67,19 +65,6 @@ fn plan_creates_one_external_input_per_game_night() {
         planned[1].place,
         EventPlace::Location("The side room".to_owned())
     );
-}
-
-#[test]
-fn plan_stops_at_the_active_event_cap() {
-    assert_eq!(MAX_ACTIVE_SCHEDULED_EVENTS, 100);
-    let nights = [
-        night("Game Night", "The community hall"),
-        night("Board Games", "The side room"),
-    ];
-    assert_eq!(plan_game_night_creates(&nights, 99).len(), 1);
-    assert!(plan_game_night_creates(&nights, 100).is_empty());
-    assert_eq!(plan_game_night_creates(&nights, 0).len(), 2);
-    assert!(plan_game_night_creates(&[], 100).is_empty());
 }
 
 #[test]

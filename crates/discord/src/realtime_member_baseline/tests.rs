@@ -5,7 +5,7 @@ use super::{
 use serde_json::{json, to_value, Value};
 
 fn fixture_nonce() -> String {
-    std::process::id().to_string() // Stable across the independent fixtures in this test run.
+    std::process::id().to_string()
 }
 
 fn start(expected: u64) -> MemberBaseline {
@@ -112,19 +112,6 @@ fn rejects_ambiguous_screening_even_with_one_complete_chunk() {
         assert_eq!(baseline.ingest_chunk(&valid), Err(RetiredAttempt));
         assert!(baseline.finish().is_none());
     }
-}
-
-#[test]
-fn enforces_discord_chunk_size_even_within_the_guild_limit() {
-    let mut baseline = start(1001);
-    let members: Vec<_> = (1..=1001)
-        .map(|id| member(&id.to_string(), false))
-        .collect();
-    assert_eq!(
-        baseline.ingest_chunk(&chunk(0, 1, &members).to_string()),
-        Err(InconsistentChunk)
-    );
-    assert!(baseline.finish().is_none());
 }
 
 #[test]

@@ -129,8 +129,6 @@ pub fn myroom_render(rooms: &[MyRoom], creator_lobby: Option<Snowflake>) -> Stri
     } else {
         format!("You own {} live voice rooms:\n", rooms.len())
     };
-    // Reserve the largest possible omission footer before adding whole rows.
-    // The completion adapter's 2000-scalar clamp must never split a row.
     let footer_bound = format!("{} more rooms omitted.", rooms.len())
         .chars()
         .count();

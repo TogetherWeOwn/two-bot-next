@@ -1,5 +1,3 @@
-"""Offline gate-contract tests; no database, no Actions dispatch, no secrets."""
-
 import json
 from pathlib import Path
 import tempfile
@@ -145,8 +143,6 @@ class PinsFromUrlTests(unittest.TestCase):
 
 
 class VerifyBindingTests(unittest.TestCase):
-    """The binding is compared with independently pinned vars, never itself."""
-
     STAGING_HOST = "ep-staging-123.us-east-2.aws.neon.tech"
     STAGING_DB = "two_bot"
     STAGING_URL = f"postgresql://two_bot_migrator_ro:pw@{STAGING_HOST}/{STAGING_DB}"
@@ -160,8 +156,6 @@ class VerifyBindingTests(unittest.TestCase):
         self.assertEqual(pins, (self.STAGING_HOST, self.STAGING_DB, ""))
 
     def test_wrong_target_binding_is_refused(self):
-        # A production-class binding aimed at the gate refuses even though its
-        # own shape parses: the pins come from vars, not from the URL.
         prod_url = "postgresql://two_bot_migrator_ro:pw@ep-prod-999.us-east-2.aws.neon.tech/two_bot"
         with self.assertRaises(Refused):
             verify_binding(prod_url, self.STAGING_HOST, self.STAGING_DB, "")
@@ -176,7 +170,6 @@ class VerifyBindingTests(unittest.TestCase):
     def test_planetscale_branch_mismatch_is_refused(self):
         with self.assertRaises(Refused):
             verify_binding(self.PSDB_URL, self.PSDB_HOST, "postgres", "otherbranch1")
-        # Unpinned dispatch against a PlanetScale binding refuses.
         with self.assertRaises(Refused):
             verify_binding(self.PSDB_URL, self.PSDB_HOST, "postgres", "")
 
@@ -228,8 +221,6 @@ class PendingVersionsTests(unittest.TestCase):
             with self.subTest(bad=bad):
                 with self.assertRaises(Refused):
                     pending_versions(bad)
-        # A manifest without the store field fails closed too: the gate must
-        # see both chains before calling a deploy clean.
         for bad in ({}, {"pending_store_before": None}, {"pending_store_before": ["400"]},
                     {"pending_store_before": [401, 400]}):
             with self.subTest(bad=bad):
@@ -280,7 +271,6 @@ class ConnectionWarningTests(unittest.TestCase):
         self.assertIsNotNone(connection_warning(manifest(81, 100)))
 
     def test_effective_ceiling_from_reserved_warns(self):
-        # 18/25 is 72% of raw max but 82% of the 22-login ceiling.
         manifest = {"audit": {"connection_usage": {
             "used": 18, "max_connections": 25, "reserved_connections": 3}}}
         warning = connection_warning(manifest)
@@ -316,7 +306,6 @@ class ConnectionWarningTests(unittest.TestCase):
             {"audit": {"connection_usage": {"used": -1, "max_connections": 25}}},
             {"audit": {"connection_usage": {"used": 25, "max_connections": 0}}},
             {"audit": {"connection_usage": {"used": True, "max_connections": 25}}},
-            # Top-level usage is not the emitted shape; it must not warn.
             {"connection_usage": {"used": 25, "max_connections": 25}},
         ):
             with self.subTest(bad=bad):
@@ -324,14 +313,6 @@ class ConnectionWarningTests(unittest.TestCase):
 
 
 class DuplicateManifestRefusalTests(unittest.TestCase):
-    """Duplicate manifest fields refuse with fixed vocabulary, never last-wins.
-
-    A duplicated ``pending_before`` must not read last-wins (the gate
-    could pass on the second copy); every object at any depth is
-    strict, and an excessively nested manifest maps to the existing
-    invalid-JSON refusal instead of escaping as a traceback.
-    """
-
     STAGING_HOST = "ep-staging-123.us-east-2.aws.neon.tech"
     STAGING_DB = "two_bot"
     STAGING_URL = f"postgresql://two_bot_migrator_ro:pw@{STAGING_HOST}/{STAGING_DB}"

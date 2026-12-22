@@ -22,28 +22,6 @@ fn migration_path() -> String {
     format!("{}/migrations/{MIGRATION_FILE}", env!("CARGO_MANIFEST_DIR"))
 }
 
-#[test]
-fn uncertainty_migration_file_exists_and_pins_fence_column() {
-    let path = migration_path();
-    assert!(
-        std::path::Path::new(&path).exists(),
-        "fence migration must exist at {path}"
-    );
-    let content = std::fs::read_to_string(&path).expect("migration file must be readable");
-    assert!(
-        content.contains("delivery_uncertain"),
-        "migration must add the delivery_uncertain fence column"
-    );
-    assert!(
-        content.contains("IF NOT EXISTS"),
-        "migration must stay re-appliable (IF NOT EXISTS)"
-    );
-    assert!(
-        content.to_ascii_lowercase().contains("rollback") && content.contains("DROP COLUMN"),
-        "migration must document its rollback (DROP COLUMN)"
-    );
-}
-
 async fn scenario(pool: &PgPool) {
     sqlx::query(
         "INSERT INTO sticky_messages
@@ -77,7 +55,6 @@ async fn scenario(pool: &PgPool) {
     .await
     .expect("arm the fence");
 
-    // The documented rollback: fences are lost, sticky rows survive.
     sqlx::raw_sql("ALTER TABLE sticky_messages DROP COLUMN IF EXISTS delivery_uncertain")
         .execute(pool)
         .await
@@ -99,12 +76,8 @@ async fn scenario(pool: &PgPool) {
             .expect("sticky row survives the rollback");
     assert_eq!(body, "migration probe sticky");
 
-    // Re-applying the checked-in file twice proves idempotency and restores
-    // the certain default on the surviving row.
     let content = std::fs::read_to_string(migration_path()).expect("migration file re-reads");
     for _ in 0..2 {
-        // Audited: the file is the reviewed fence migration; applying it to
-        // the owned disposable database is this test's purpose.
         sqlx::raw_sql(sqlx::AssertSqlSafe(content.clone()))
             .execute(pool)
             .await

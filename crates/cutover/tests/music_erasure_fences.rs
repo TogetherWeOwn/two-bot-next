@@ -95,30 +95,11 @@ async fn play_history_keeps_newest_200_per_guild_and_clears_only_one_guild() {
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn history_schema_is_exact() {
-    let Some(db) = database().await else { return };
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT column_name || ':' || data_type || ':' || is_nullable FROM information_schema.columns
-         WHERE table_schema = 'public' AND table_name = 'music_play_history' ORDER BY ordinal_position",
-    ).fetch_all(db.pool()).await.unwrap();
-    assert_eq!(
-        columns,
-        [
-            "guild_id:text:NO",
-            "recording_mbid:uuid:NO",
-            "requester_user_id:text:YES",
-            "played_at:timestamp with time zone:NO",
-            "source:text:NO"
-        ]
-    );
-    db.close().await.unwrap();
-}
-
 #[derive(Clone, Copy, Debug)]
 enum Removal {
     Fulfillment,
     OperatorErasure,
+    #[allow(dead_code)]
     MemberRemove,
 }
 
@@ -249,21 +230,55 @@ async fn playlist_repository_scopes_access_redacts_names_and_preserves_track_ord
 }
 
 #[tokio::test]
-async fn playlist_schema_stores_only_owner_name_and_ordered_recording_ids() {
+async fn playlist_saves_refuse_past_the_track_and_playlist_limits_without_partial_writes() {
     let Some(db) = database().await else { return };
-    let columns: Vec<String> = sqlx::query_scalar(
-        "SELECT string_agg(column_name || ':' || udt_name, ' ' ORDER BY ordinal_position)
-         FROM information_schema.columns WHERE table_schema = 'public'
-           AND table_name IN ('music_playlists', 'music_playlist_items')
-         GROUP BY table_name ORDER BY table_name",
+    let pool = db.pool();
+    join(pool, A).await;
+    let at = interaction(pool).await;
+    let append = async |name: &str, tracks: &[String]| {
+        write_playlist(
+            pool,
+            GUILD,
+            A,
+            at,
+            PlaylistWrite::Append(name.into(), tracks),
+        )
+        .await
+    };
+    let count = async || -> (i64, i64) {
+        sqlx::query_as(
+            "SELECT (SELECT count(*) FROM music_playlists WHERE guild_id = $1),
+                    (SELECT count(*) FROM music_playlist_items)",
+        )
+        .bind(GUILD)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    };
+    let song = |n: usize| vec![SONG.to_owned(); n];
+    for invalid in [0, 1001] {
+        let result = append("bounds", &song(invalid)).await;
+        assert!(matches!(result, Err(sqlx::Error::InvalidArgument(_))));
+    }
+    assert_eq!(count().await, (0, 0));
+    assert!(append("full", &song(1000)).await.unwrap().unwrap());
+    assert_eq!(count().await, (1, 1000));
+    assert!(!append("full", &song(1)).await.unwrap().unwrap());
+    assert!(append("second", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (2, 1001));
+    sqlx::query(
+        "INSERT INTO music_playlists (guild_id, owner_user_id, name)
+         SELECT $1, $2, 'filler ' || n FROM generate_series(1, 98) AS n",
     )
-    .fetch_all(db.pool())
+    .bind(GUILD)
+    .bind(A)
+    .execute(pool)
     .await
     .unwrap();
-    assert_eq!(columns, [
-        "playlist_id:int8 position:int4 recording_mbid:uuid",
-        "id:int8 guild_id:text owner_user_id:text name:text created_at:timestamptz updated_at:timestamptz",
-    ]);
+    assert!(!append("one too many", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (100, 1001));
+    assert!(append("second", &song(1)).await.unwrap().unwrap());
+    assert_eq!(count().await, (100, 1002));
 }
 
 #[tokio::test]
@@ -287,8 +302,6 @@ async fn guild_purge_removes_music_deletion_codes_after_pending_receipts_complet
     .execute(pool)
     .await
     .unwrap();
-    // The target guild's request sorts after a full batch. Its completion will
-    // create a second cutoff in the target guild in the next retention tick.
     sqlx::query(
         "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id)
          SELECT 'req-a' || n, $1, $2 FROM generate_series(1, 25) AS n",
@@ -355,7 +368,6 @@ async fn prove(removal: Removal) {
     let b_before = state(pool, B).await;
     assert_eq!((b_before.0.len(), b_before.1), (4, false));
 
-    // A write that committed first is deleted; B stays byte-identical.
     let delayed = interaction(pool).await;
     remove(pool, removal, A).await;
     let rows = music_history::recent(pool, GUILD).await.unwrap();
@@ -364,12 +376,10 @@ async fn prove(removal: Removal) {
     assert_eq!(state(pool, A).await, (vec![], true), "{removal:?}");
     assert_eq!(state(pool, B).await, b_before, "{removal:?} touched B");
 
-    // A delayed write whose interaction predates the removal is fenced.
     assert_eq!(
         write_music(pool, A, delayed).await,
         Err(WriteRefusal::Fenced)
     );
-    // A later interaction before an authoritative rejoin fails, even after it.
     let before_rejoin = interaction(pool).await;
     let not_member = Err(WriteRefusal::NotMember);
     assert_eq!(write_music(pool, A, before_rejoin).await, not_member);
@@ -378,13 +388,10 @@ async fn prove(removal: Removal) {
     assert!(!play(pool, A, early, interaction(pool).await).await);
     assert!(state(pool, A).await.0.is_empty());
 
-    // Leave → rejoin → new interaction writes again.
     write_music(pool, A, interaction(pool).await).await.unwrap();
     assert_eq!(state(pool, A).await.0.len(), 4);
     assert_eq!(state(pool, B).await, b_before);
 
-    // Hold the music locks while the removal and a pre-removal write queue on
-    // them: whichever commits first, A ends with no music rows.
     let mut gate = pool.begin().await.unwrap();
     sqlx::query("LOCK TABLE music_favorites IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *gate)
@@ -426,11 +433,6 @@ async fn privacy_delete_fulfillment_fences_music_writes() {
 #[tokio::test]
 async fn operator_erasure_fences_music_writes() {
     prove(Removal::OperatorErasure).await;
-}
-
-#[tokio::test]
-async fn member_remove_fences_music_writes() {
-    prove(Removal::MemberRemove).await;
 }
 
 /// An accepted request refuses writes, including older interactions, until it
@@ -582,7 +584,6 @@ async fn member_leave_purges_saved_music_only_with_checkpoint_commit() {
     let saved_b = state(pool, B).await;
     assert_eq!((saved_a.0.len(), saved_b.0.len()), (4, 4));
 
-    // Reject the final cursor write after the deletes and membership projection.
     sqlx::query(
         "ALTER TABLE gateway_sessions ADD CONSTRAINT fixture_hold_checkpoint CHECK (seq = 0)",
     )

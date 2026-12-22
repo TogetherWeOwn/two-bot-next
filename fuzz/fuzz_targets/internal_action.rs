@@ -19,7 +19,6 @@ fn keys() -> &'static KeyRing {
     KEYS.get_or_init(|| {
         KeyRing::new(vec![SigningKey {
             id: "fuzz".to_owned(),
-            // Derived public test material, never an environment credential.
             secret: body_hash(b"public internal-action fuzz fixture")
                 .into_bytes()
                 .into(),
@@ -90,8 +89,6 @@ fn oracle_canonical_id(value: &Value) -> bool {
 
 fn oracle_reason_ok(value: &Value) -> bool {
     match value.as_str() {
-        // Trimmed, non-empty, at most 512 UTF-16 code units (astral
-        // characters cost 2, exactly like the production rule).
         Some(text) => {
             let trimmed = text.trim();
             !trimmed.is_empty() && trimmed.encode_utf16().count() <= 512
@@ -232,8 +229,6 @@ fn check_fixed_channel_matrix() {
 
 fn check_request(headers: &AuthHeaders<'_>, raw: &[u8]) {
     let flags = InternalFlags::from_map(&HashMap::new());
-    // Fresh state per request: accumulated nonce/rate-limit state must not
-    // prevent the fuzzer reaching body decoding after the first iteration.
     let _ = authorize(
         headers,
         raw,
@@ -263,8 +258,6 @@ fuzz_target!(|data: &[u8]| {
     changed.push(0);
     assert!(!keys().verify("fuzz", &signature, timestamp, nonce, &changed));
 
-    // Signing arbitrary bytes is essential: unsigned mutations would stop at
-    // the MAC check and never exercise the production JSON/object parser.
     check_request(
         &AuthHeaders {
             key_id: "fuzz",
@@ -292,7 +285,6 @@ fuzz_target!(|data: &[u8]| {
         },
         data,
     );
-    // A correctly signed but arbitrary timestamp reaches freshness parsing.
     let signature = sign(&secret, &text, nonce, data);
     check_request(
         &AuthHeaders {

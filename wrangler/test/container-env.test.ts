@@ -1,8 +1,3 @@
-/**
- * TOG-12020: the Worker forwards an explicit, reviewed TWO_* flag allowlist
- * into the Container. All env values are synthetic; nothing is contacted.
- * Run: node --import ./test/cloudflare-loader.mjs --test test/container-env.test.ts
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -21,7 +16,6 @@ import { TwoBotContainer, type Env } from "../src/index.ts";
 
 const BASE_VARS = ["DISCORD_TOKEN", "DATABASE_URL", "GUILD_ID", "LISTEN_ADDR"];
 
-/** Construct the real DO class far enough to read its startup envVars. */
 function containerEnv(env: Partial<Env>): Record<string, string> {
   const database = new DatabaseSync(":memory:");
   try {
@@ -31,7 +25,6 @@ function containerEnv(env: Partial<Env>): Record<string, string> {
         kv: { get: () => undefined },
         sql: { exec: (query: string) => database.prepare(query).all() },
       },
-      // Alarm scheduling is out of scope here; container.test.ts covers start().
       blockConcurrencyWhile: () => Promise.resolve(),
     };
     const bot = new TwoBotContainer(ctx as unknown as DurableObjectState, env as Env);
@@ -180,10 +173,7 @@ test("the existing 4 Container vars are unchanged and cannot be overridden", () 
 
 test("gateway readiness failure injection forwards only under the staging marker", () => {
   const key = "TWO_GATEWAY_READINESS_FAIL_INJECTION";
-  // The switch is never on the generic flag allowlist.
   assert.equal(forwardedFlagVars({ [key]: "1", TWO_DEPLOY_ENV: "staging" })[key], undefined);
-  // Production shape: no marker (or a non-staging one) forwards nothing,
-  // even with the switch set on the Worker.
   for (const env of [
     { [key]: "1" },
     { [key]: "1", TWO_DEPLOY_ENV: "production" },
@@ -194,8 +184,6 @@ test("gateway readiness failure injection forwards only under the staging marker
   ]) {
     assert.equal(containerEnv(env)[key], undefined, JSON.stringify(env));
   }
-  // The one armed shape: staging marker + exact "1" (marker forwarded too,
-  // so the Rust fence can repeat the check in the Container).
   const armed = containerEnv({ [key]: "1", TWO_DEPLOY_ENV: "staging" });
   assert.equal(armed[key], "1");
   assert.equal(armed["TWO_DEPLOY_ENV"], "staging");
@@ -211,10 +199,7 @@ test("leaderboard preference capability forwards only to the enabled staging rec
 
 test("remediation-drill switches never reach the Container: Worker-only trigger input", () => {
   for (const key of ["TWO_VOICE_STALL_FAULT_INJECTION", "TWO_GATEWAY_UNPAIRED_FAULT_INJECTION"]) {
-    // Never on the generic flag allowlist, even armed.
     assert.equal(forwardedFlagVars({ [key]: "1", TWO_DEPLOY_ENV: "staging" })[key], undefined, key);
-    // No Worker shape forwards them: the fault injector reads them in the
-    // keepalive tick, so the Container must never see them.
     for (const env of [
       { [key]: "1" },
       { [key]: "1", TWO_DEPLOY_ENV: "staging" },
@@ -260,7 +245,6 @@ test("eventsub reconcile inputs and Helix credentials reach the Container on exp
   ] as const) {
     assert.equal(forwarded[name], env[name], name);
   }
-  // Dark without the signing secret: none of the six travel.
   const dark = containerEnv({ TWO_EVENTSUB: "1" });
   for (const name of [
     "TWO_EVENTSUB",
@@ -289,20 +273,16 @@ test("eventsub delivery gate and its inputs travel only with an exactly-1 delive
   for (const name of Object.keys(delivery) as (keyof typeof delivery)[]) {
     assert.equal(forwarded[name], delivery[name], name);
   }
-  // Gate not exactly "1": none of the three travel, inputs included.
   for (const gate of [undefined, "0", "true", ""]) {
     const dark = containerEnv({ ...receiver, ...delivery, TWO_EVENTSUB_DELIVERY: gate });
     for (const name of Object.keys(delivery)) {
       assert.equal(dark[name], undefined, `${name} with gate ${String(gate)}`);
     }
   }
-  // Receiver dark (no signing secret): delivery never travels alone.
   const unforwarded = containerEnv({ TWO_EVENTSUB: "1", ...delivery });
   for (const name of Object.keys(delivery)) {
     assert.equal(unforwarded[name], undefined, name);
   }
-  // Half-provisioned enable: the gate still travels and the missing inputs
-  // stay absent, so the Container refuses startup instead of staying dark.
   const half = containerEnv({ ...receiver, TWO_EVENTSUB_DELIVERY: "1" });
   assert.equal(half["TWO_EVENTSUB_DELIVERY"], "1");
   assert.equal(half["TWO_EVENTSUB_ANNOUNCEMENTS_CHANNEL_ID"], undefined);
@@ -320,7 +300,6 @@ test("configured voice infrastructure IDs reach the Container unchanged", () => 
   assert.equal(containerEnv({}).DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID, undefined);
 });
 
-// TOG-19025 (M3.6): the non-secret DISCORD_* IDs the Rust loaders read.
 const DISCORD_ID_FIXTURES: Record<string, string> = {
   DISCORD_AUDIT_LOG_CHANNEL_ID: "111111111111111111",
   DISCORD_VOICE_LOG_CHANNEL_ID: "222222222222222222",
@@ -382,7 +361,6 @@ test("invalid, empty and non-string Discord IDs are dropped, never forwarded", (
     DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID: "18446744073709551616",
     DISCORD_SESSION_LOOKING_TO_PLAY_CHANNEL_ID: "-5",
   };
-  // Drops are loud (see next test); keep this test's output clean.
   const warnings = captureWarnings(() => {
     assert.deepEqual(forwardedDiscordIdVars(env), {});
   });
@@ -396,7 +374,6 @@ test("invalid, empty and non-string Discord IDs are dropped, never forwarded", (
   }
 });
 
-/** Run `fn` with console.warn captured; returns the joined messages. */
 function captureWarnings(fn: () => void): string[] {
   const messages: string[] = [];
   const original = console.warn;
@@ -424,8 +401,6 @@ test("dropped Discord IDs warn with the variable name, never the value", () => {
       {},
     );
   });
-  // Loud drops: the two invalid values. Silent drops: unset-equivalents
-  // (empty, whitespace-only, all-empty list) and absent names.
   assert.equal(warnings.length, 2, warnings.join("\n"));
   assert.ok(warnings[0]!.includes("DISCORD_AUDIT_LOG_CHANNEL_ID"), warnings[0]);
   assert.ok(warnings[1]!.includes("DISCORD_LANDING_CHANNEL_IDS"), warnings[1]);
@@ -450,7 +425,6 @@ test("no secret rides the Discord ID allowlist", () => {
   for (const secret of ["DISCORD_BOT_TOKEN", "DISCORD_STAGING_BOT_TOKEN", "DISCORD_API_BASE", "DISCORD_GATEWAY_URL", "DISCORD_PREFLIGHT_API_BASE"]) {
     assert.equal(container[secret], undefined, secret);
   }
-  // DISCORD_TOKEN stays on its own explicit secret line, never the allowlist.
   assert.ok(!(FORWARDED_DISCORD_IDS as readonly string[]).includes("DISCORD_TOKEN"));
 });
 
@@ -493,14 +467,12 @@ test("the v12 publication instant comes only from deployment configuration", () 
 });
 
 test("the music signing key reaches the container only with the flag and the MUSIC_CONTROL binding", () => {
-  const key = "ab".repeat(32); // a fixture key, not a credential
+  const key = "ab".repeat(32);
   const binding = { fetch: async () => new Response() } as unknown as Fetcher;
   const music = (env: Partial<Env>) => containerEnv(env).MUSIC_CONTROL_HMAC;
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key }), undefined);
-  // A plain var of that name is not a service binding.
   assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: "two-music" as never }), undefined);
   assert.equal(music({ TWO_MUSIC_ENABLED: "0", MUSIC_CONTROL_HMAC: key, MUSIC_CONTROL: binding }), undefined);
-  // A JSON var is not a key, even one whose string form looks like one.
   for (const json of [[key], { toString: null }]) {
     assert.equal(music({ TWO_MUSIC_ENABLED: "1", MUSIC_CONTROL_HMAC: json as never, MUSIC_CONTROL: binding }), undefined);
   }

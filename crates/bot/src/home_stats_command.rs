@@ -53,8 +53,6 @@ pub(crate) async fn report(pool: &PgPool, guild: u64, interaction: &Interaction)
     };
     match home_stats::read(pool, guild, time::OffsetDateTime::now_utc(), range).await {
         Ok(report) => {
-            // The imported totals are extra context: a failed read leaves the
-            // live report intact rather than failing the command.
             let history = home_stats::history(pool, guild).await.ok();
             render(&report, range, history.as_ref())
         }

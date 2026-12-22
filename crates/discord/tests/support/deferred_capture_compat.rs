@@ -3,6 +3,7 @@
 
 use std::fmt::Debug;
 
+#[allow(dead_code)]
 pub trait Healthy {
     type Value;
     fn healthy(self) -> Self::Value;

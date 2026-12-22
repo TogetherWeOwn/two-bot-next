@@ -1,15 +1,66 @@
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::future::Future;
 use time::{Duration, OffsetDateTime};
 use two_bot_core::gateway_session::GatewaySession;
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
     gateway_session::{GatewayCapture, GatewaySessionStore},
     guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture},
-    privacy::opt_out_member,
+    privacy::{opt_out_member, set_analytics_settings},
     retention::{fulfill_user_deletion, run_retention, RetentionMode},
     CutoverDb,
 };
+
+const GUILD: &str = "100000000000000001";
+const GUILD_NUMBER: u64 = 100_000_000_000_000_001;
+const MEMBER: &str = "200000000000000002";
+const DAY_MS: i64 = 86_400_000;
+
+type Frame = (String, Value, Option<String>, Value);
+
+/// Runs a check against a disposable migrated database and always closes it.
+async fn with_fixture<F, Fut>(check: F)
+where
+    F: FnOnce(PgPool) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+    let fixture = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
+        .await
+        .unwrap();
+    let outcome = tokio::spawn(check(fixture.pool().clone())).await;
+    fixture.close().await.unwrap();
+    outcome.unwrap();
+}
+
+fn frames() -> Vec<Frame> {
+    serde_json::from_str(include_str!("fixtures/guild_dispatch_capture.json")).unwrap()
+}
+
+fn session(id: &str, sequence: u64, updated_at_ms: i64) -> GatewaySession {
+    GatewaySession {
+        session_id: id.into(),
+        sequence,
+        resume_url: "wss://gateway.discord.gg".into(),
+        updated_at_ms,
+    }
+}
+
+fn now_ms() -> i64 {
+    OffsetDateTime::now_utc().unix_timestamp() * 1_000
+}
+
+/// The projection's wire text for a fixture frame in `guild`, with typing
+/// stamped one UTC day before the gateway clock so it is always accepted.
+fn frame_text(kind: &str, fields: &Value, guild: &str, observed_ms: i64) -> String {
+    let mut fields = fields.clone();
+    fields["guild_id"] = json!(guild);
+    if kind == "TYPING_START" {
+        fields["timestamp"] = json!((observed_ms / DAY_MS - 1) * 86_400 + 3_600);
+    }
+    json!({"d": fields}).to_string()
+}
 
 #[tokio::test]
 async fn guild_dispatches_follow_checkpoint_and_privacy() {
@@ -136,4 +187,136 @@ async fn exercise(pool: PgPool) {
             assert!(rows().await.unwrap().is_empty());
         }
     }
+}
+
+/// Commits every fixture frame the way the gateway does: one dispatch per
+/// checkpoint, with pending batched activity riding the next dispatch or a
+/// final standalone flush. Returns once the cursor covers the last frame.
+async fn feed(store: &GatewaySessionStore, frames: &[Frame], session: &mut GatewaySession) {
+    let mut activity = Vec::new();
+    for (kind, fields, _, _) in frames {
+        let text = frame_text(kind, fields, GUILD, session.updated_at_ms);
+        session.sequence += 1;
+        if is_activity(kind) {
+            activity.push(ActivityRow::project(GUILD_NUMBER, kind, &text, session).unwrap());
+            continue;
+        }
+        let extra = GuildDispatchCapture::project(GUILD_NUMBER, kind, &text).unwrap();
+        store
+            .commit_dispatch_with_capture(
+                session,
+                Default::default(),
+                None,
+                Some(GatewayCapture {
+                    extra: Some(extra),
+                    activity: std::mem::take(&mut activity),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .unwrap();
+    }
+    if !activity.is_empty() {
+        store.commit_activity(session, activity).await.unwrap();
+    }
+}
+
+fn is_voice(kind: &str) -> bool {
+    matches!(
+        kind,
+        "VOICE_CHANNEL_EFFECT_SEND" | "VOICE_CHANNEL_STATUS_UPDATE"
+    )
+}
+
+#[tokio::test]
+async fn analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor() {
+    with_fixture(|pool| async move {
+        let db = CutoverDb::from_pool(pool.clone());
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let frames = frames();
+        let mut cursor = session("sentinel-switch", 0, now_ms());
+        for (activity, voice) in [(false, true), (true, false), (false, false), (true, true)] {
+            set_analytics_settings(&db, GUILD, true, activity, voice)
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM event_store")
+                .execute(&pool)
+                .await
+                .unwrap();
+            feed(&store, &frames, &mut cursor).await;
+
+            let mut expected = frames
+                .iter()
+                .filter(|(kind, ..)| if is_voice(kind) { voice } else { activity })
+                .map(|(kind, ..)| match kind.as_str() {
+                    "MESSAGE_CREATE" => "MESSAGE_POLL_CREATE",
+                    "TYPING_START" => "TYPING_START_ROLLUP",
+                    kind => kind,
+                })
+                .map(str::to_owned)
+                .collect::<Vec<_>>();
+            expected.sort();
+            // Sort in Rust: the database collation orders `_` differently.
+            let mut stored: Vec<String> = sqlx::query_scalar("SELECT event_type FROM event_store")
+                .fetch_all(&pool)
+                .await
+                .unwrap();
+            stored.sort();
+            assert_eq!(stored, expected, "activity={activity} voice={voice}");
+            let leaked: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM event_store e WHERE to_jsonb(e)::text LIKE '%sentinel-%'",
+            )
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            assert_eq!(leaked, 0);
+            // A suppressed family drops its rows but never holds the replay
+            // cursor: the checkpoint still covers the final frame.
+            let saved = store.load().await.unwrap().unwrap();
+            assert_eq!(
+                saved.sequence, cursor.sequence,
+                "activity={activity} voice={voice}"
+            );
+        }
+    })
+    .await;
+}
+
+#[test]
+fn malformed_frames_project_nothing_for_every_supported_dispatch() {
+    let at = now_ms();
+    let cursor = session("sentinel-malformed", 1, at);
+    let project = |kind: &str, text: &str| {
+        GuildDispatchCapture::project(GUILD_NUMBER, kind, text).is_some()
+            || ActivityRow::project(GUILD_NUMBER, kind, text, &cursor).is_some()
+    };
+    for (kind, fields, ..) in frames() {
+        let valid = frame_text(&kind, &fields, GUILD, at);
+        assert!(project(&kind, &valid), "{kind} fixture must project");
+        let base: Value = serde_json::from_str(&valid).unwrap();
+        let mut wrong_type = base["d"].clone();
+        wrong_type["guild_id"] = json!(true);
+        let mut foreign = base["d"].clone();
+        foreign["guild_id"] = json!((GUILD_NUMBER + 1).to_string());
+        let oversize = format!("{valid}{}", " ".repeat(262_145));
+        for (label, text) in [
+            ("not json", "{".to_owned()),
+            ("truncated", valid[..valid.len() / 2].to_owned()),
+            ("no data", json!({"t": kind}).to_string()),
+            ("null data", json!({"d": null}).to_string()),
+            ("array data", json!({"d": []}).to_string()),
+            ("empty data", json!({"d": {}}).to_string()),
+            ("guild id type", json!({"d": wrong_type}).to_string()),
+            ("another guild", json!({"d": foreign}).to_string()),
+            ("oversize", oversize),
+        ] {
+            assert!(!project(&kind, &text), "{kind}: {label}");
+        }
+    }
+    // An ordinary message and an unknown dispatch are never captured.
+    let message = json!({"d": {"guild_id": GUILD, "channel_id": "4", "id": "17",
+        "author": {"id": MEMBER}}})
+    .to_string();
+    assert!(!project("MESSAGE_CREATE", &message));
+    assert!(!project("READY", &message));
 }

@@ -1,5 +1,5 @@
 //! The shared card builder for the renderer and card message tests.
-use std::sync::LazyLock;
+use std::{sync::LazyLock, time::Duration};
 
 use music_core::card::*;
 use music_core::queue::LoopMode;
@@ -8,50 +8,90 @@ use music_core::queue::LoopMode;
 pub const MARKER: &str = "k3v9q2m7x4c8b1n5z6w0";
 pub const REVISION: u64 = 41;
 pub const PLACEHOLDER: &str = "https://cdn.example.test/music/placeholder.png";
-pub const QUALITY: &str = "FLAC 24-bit/96 kHz → Opus 384 kbps";
-pub const UP_NEXT: [&str; 4] = ["Second Song", "Third *Song*", "Fourth Song", "Fifth Song"];
+pub const MEMBER: u64 = 123456789012345678;
 
-pub fn emoji(name: &str) -> Option<Emoji> {
-    let id = match name {
-        "nt_playing" => 9001,
-        "nt_playing_still" => 9002,
-        "nt_pause" => 9003,
-        "nt_play" => 9004,
-        "nt_previous" => 9005,
-        "nt_skip" => 9006,
-        "nt_shuffle_on" => 9007,
-        "nt_shuffle_off" => 9010,
-        "nt_loop_track" => 9008,
-        "nt_loop_queue" => 9009,
-        _ => return None,
-    };
-    Some(Emoji {
-        id,
-        animated: name == "nt_playing",
-    })
+/// The icons the card asks for, each with the id 9001 plus its place in this list.
+const ICONS: [&str; 34] = [
+    "Shuffle",
+    "Previous",
+    "Pause",
+    "Play",
+    "SkipNext",
+    "Queue",
+    "AddSong",
+    "Lyrics",
+    "Autoplay",
+    "LoopQueue",
+    "LoopQueueEnabled",
+    "SmartShuffle",
+    "Artist",
+    "LoopSong",
+    "LoopSongEnabled",
+    "SeekForward30",
+    "ResetBot",
+    "Stop",
+    "MyLibrary",
+    "Browse",
+    "Settings",
+    "ToggledOff",
+    "Disconnect",
+    "Join",
+    "QueueResume",
+    "PageUp",
+    "PageDown",
+    "PageTop",
+    "PageBottom",
+    "History",
+    "ReverseOrder",
+    "DeleteQueue",
+    "HistoryDelete",
+    "NowPlaying",
+];
+
+pub fn emoji(name: &str) -> Option<u64> {
+    ICONS
+        .iter()
+        .position(|icon| *icon == name)
+        .map(|at| 9001 + at as u64)
 }
 
 pub static PLACEHOLDER_IMAGE: LazyLock<Placeholder> =
     LazyLock::new(|| Placeholder::new(PLACEHOLDER).unwrap());
+
+/// The smallest live track: no art, no cover colour.
+pub fn live_track() -> Track<'static> {
+    Track {
+        title: "Fixture",
+        artists: "Band",
+        duration: Duration::from_secs(60),
+        art: Art::Absent,
+        cover_dominant_color: None,
+        source: Source::Autoplay,
+    }
+}
 
 pub fn card(status: Status, track: Option<Track<'static>>) -> Card<'static> {
     Card {
         marker: MARKER,
         revision: REVISION,
         status,
-        accent: Accent::default(),
+        accent: Accent::Cover,
+        art_size: ArtSize::Small,
         track,
-        ends_at: Some(1_800_000_245),
-        channel: Some(481_516_234_000_000_001),
+        position: Duration::from_secs(154),
+        ended: false,
+        leaves_at: None,
         song: 3,
-        more: 7,
-        up_next: &UP_NEXT,
-        queue: None,
+        queued: 7,
+        view: View::Player,
+        rows: &[],
         shuffle: false,
         loop_mode: LoopMode::Off,
-        resumable: true,
-        quality: QUALITY,
+        has_previous: true,
+        restorable: false,
+        refused: false,
         placeholder: Some(&PLACEHOLDER_IMAGE),
+        music_command: None,
         emoji: &emoji,
     }
 }

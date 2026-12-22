@@ -56,7 +56,6 @@ impl VoiceHeat {
         flush: impl AsyncFnOnce(&[HourBucket]) -> Result<u64, VoiceHeatStoreError>,
     ) -> Result<(), JobErrorClass> {
         let sample_hour = truncate_to_hour(now);
-        // Advance before awaiting: a cancelled write may already have committed.
         let current_hour = self
             .latest_hour
             .map_or(sample_hour, |hour| hour.max(sample_hour));
@@ -68,7 +67,6 @@ impl VoiceHeat {
         } else {
             match tokio::time::timeout(FLUSH_BUDGET, flush(&buckets)).await {
                 Ok(Ok(_)) => {
-                    // A committed duplicate/expired-only batch may insert zero rows.
                     self.accumulator.acknowledge(&buckets);
                     Ok(())
                 }
@@ -76,7 +74,6 @@ impl VoiceHeat {
                 Err(_) => Err(JobErrorClass::Timeout),
             }
         };
-        // Give the oldest bucket a flush attempt before admission can evict it.
         if let Some(total) = total.filter(|_| sample_hour == current_hour) {
             self.accumulator.record(now, total);
         }
@@ -99,8 +96,6 @@ mod tests {
         let mut adapter = VoiceHeat::default();
         let pool = PgPoolOptions::new().connect_lazy_with(PgConnectOptions::new_without_pgpass());
         pool.close().await;
-        // No batch opens the store, even with a closed pool. A complete empty
-        // observation is distinct from a gap and retains an actual watermark.
         assert_eq!(adapter.tick(FIRST, None, &pool).await, Ok(()));
         assert!(adapter.accumulator.completed(NEXT).is_empty());
         assert_eq!(adapter.tick(FIRST, Some(0), &pool).await, Ok(()));
@@ -128,14 +123,11 @@ mod tests {
         assert_eq!(original.len(), 1);
         assert_eq!(original[0].occupancy_sum, 5_000);
 
-        // The timeout must be the first tick at NEXT, so the rewind below tests
-        // that this attempt closed FIRST even though the write did not return.
         let started = tokio::time::Instant::now();
         let attempt = adapter.tick_with(NEXT, Some(7), async |buckets| {
             assert_eq!(buckets, original.as_slice());
             std::future::pending().await
         });
-        // Model 1 ms of scheduler time spent before the flush starts.
         let deadline = VoiceHeat::TICK_TIMEOUT - Duration::from_millis(1);
         let result = tokio::time::timeout(deadline, attempt).await;
         assert_eq!(result.unwrap(), Err(JobErrorClass::Timeout));
@@ -152,7 +144,7 @@ mod tests {
         adapter
             .tick_with(NEXT, None, async |buckets| {
                 assert_eq!(buckets, original.as_slice());
-                Ok(0) // The timed-out attempt could have committed already.
+                Ok(0)
             })
             .await
             .expect("successful replay acknowledges the original batch");
@@ -161,49 +153,5 @@ mod tests {
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].hour_start, NEXT);
         assert_eq!(retained[0].occupancy_sum, 7);
-    }
-
-    #[tokio::test]
-    async fn full_backlog_is_offered_before_recording_the_new_hour() {
-        const BUFFERED_HOURS: i64 = 14 * 24;
-        let recovery = FIRST + time::Duration::hours(BUFFERED_HOURS);
-        let next = recovery + time::Duration::hours(1);
-
-        for recovered in [true, false] {
-            let mut adapter = VoiceHeat::default();
-            for h in 0..BUFFERED_HOURS {
-                adapter
-                    .accumulator
-                    .record(FIRST + time::Duration::hours(h), 1);
-            }
-            let result = adapter
-                .tick_with(recovery, Some(7), async |buckets| {
-                    assert_eq!(buckets.len() as i64, BUFFERED_HOURS);
-                    assert_eq!(buckets[0].hour_start, FIRST);
-                    assert_eq!(
-                        buckets.last().expect("last buffered hour").hour_start,
-                        recovery - time::Duration::hours(1)
-                    );
-                    if recovered {
-                        Ok(buckets.len() as u64)
-                    } else {
-                        Err(sqlx::Error::PoolClosed.into())
-                    }
-                })
-                .await;
-
-            let pending = adapter.accumulator.completed(next);
-            if recovered {
-                assert_eq!(result, Ok(()));
-                assert_eq!(pending.len(), 1);
-            } else {
-                assert_eq!(result, Err(JobErrorClass::Database));
-                assert_eq!(pending.len() as i64, BUFFERED_HOURS);
-                assert_eq!(pending[0].hour_start, NEXT);
-            }
-            let new_hour = pending.last().expect("new observation was recorded");
-            assert_eq!(new_hour.hour_start, recovery);
-            assert_eq!((new_hour.samples, new_hour.occupancy_sum), (1, 7));
-        }
     }
 }

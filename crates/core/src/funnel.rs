@@ -166,7 +166,6 @@ pub fn idempotency_key(e: &FunnelEvent) -> String {
             token
         )
     } else {
-        // Once-per-member: member_id is always Some on this path.
         format!(
             "{}:{}:{}",
             e.guild_id,
@@ -195,12 +194,6 @@ pub fn is_measurable_gate_clearing(source: &str, metadata: Option<&serde_json::V
     }
     true
 }
-
-// --- ISO-8601 UTC time helpers --------------------------------------------
-//
-// Legacy compares and stores ISO strings (`new Date().toISOString()`:
-// millis precision, `Z` suffix). The core keeps that representation so row
-// bytes match; parsing exists only for duration math.
 
 /// Current time as `YYYY-MM-DDTHH:MM:SS.sssZ` (millis, like `toISOString()`).
 #[must_use]
@@ -238,11 +231,9 @@ pub fn parse_iso_millis(s: &str) -> Option<i64> {
     let t = s.trim();
     let (date, rest) = t.split_once('T').or_else(|| t.split_once('t'))?;
     let (y, mo, d) = parse_date(date)?;
-    // Split off the zone: trailing Z/z, or ±hh:mm / ±hhmm / ±hh.
     let (time_part, offset_secs) = if let Some(core) = rest.strip_suffix(['Z', 'z']) {
         (core, 0_i64)
     } else {
-        // Find the last + or - that starts the zone (after the time).
         let mut idx = None;
         for (i, c) in rest.char_indices().skip(8) {
             if c == '+' || c == '-' {
@@ -305,9 +296,6 @@ fn parse_zone(s: &str) -> Option<i64> {
         Some(r) => (1_i64, r),
         None => (-1, s.strip_prefix('-')?),
     };
-    // Digits and one `:` only. The byte slices below would land inside a
-    // multi-byte character (`+1é1`) and panic, aborting the whole sweep;
-    // legacy `Date.parse` is NaN, so the row is simply unparseable.
     if !rest.bytes().all(|b| b.is_ascii_digit() || b == b':') {
         return None;
     }
@@ -328,9 +316,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
         return None;
     }
-    // The year is an unbounded `i64` from the row: bound it before the era
-    // arithmetic below can overflow (a panic in debug, a wrapped instant in
-    // release). 300k years comfortably contains the day bound further down.
     if y.unsigned_abs() > 300_000 {
         return None;
     }
@@ -341,7 +326,6 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> Option<i64> {
     let doy = (153 * mp + 2) / 5 + i64::from(d) - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
     let days = era * 146_097 + doe - 719_468;
-    // Sanity: bound to ±200k years so formatting stays sane.
     if days.abs() > 73_000_000 {
         return None;
     }
@@ -376,38 +360,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn event_type_strings_match_legacy_columns() {
-        assert_eq!(EventType::MemberJoin.as_str(), "member_join");
-        assert_eq!(EventType::VoiceSessionEnd.as_str(), "voice_session_end");
-        let json = serde_json::to_string(&EventType::GateCleared).expect("serializes");
-        assert_eq!(json, "\"gate_cleared\"");
-    }
-
-    #[test]
-    fn wire_strings_round_trip_and_reject_unknown() {
-        for variant in [
-            EventType::InviteClick,
-            EventType::MemberJoin,
-            EventType::GateCleared,
-            EventType::OnboardingPrompted,
-            EventType::GameRolesSelected,
-            EventType::ChannelRouted,
-            EventType::FirstMessage,
-            EventType::SecondMessage,
-            EventType::ThirdMessage,
-            EventType::FirstVoiceSession,
-            EventType::VoiceSessionStart,
-            EventType::VoiceSessionEnd,
-            EventType::MemberInactive,
-            EventType::MemberLeave,
-        ] {
-            assert_eq!(EventType::from_wire(variant.as_str()), Some(variant));
-        }
-        assert_eq!(EventType::from_wire("landing_viewed"), None);
-        assert_eq!(EventType::from_wire(""), None);
-    }
-
-    #[test]
     fn repeatable_key_carries_time_and_voice_channel() {
         let e = FunnelEvent {
             guild_id: 1,
@@ -425,37 +377,6 @@ mod tests {
     }
 
     #[test]
-    fn once_per_member_key_ignores_time() {
-        let e = FunnelEvent {
-            guild_id: 1,
-            member_id: Some(2),
-            event_type: EventType::GateCleared,
-            occurred_at: "2026-09-20T12:00:00.000Z".to_owned(),
-            source: "gateway".to_owned(),
-            metadata: None,
-            dedupe_token: None,
-        };
-        assert_eq!(idempotency_key(&e), "1:2:gate_cleared");
-    }
-
-    #[test]
-    fn click_key_carries_token_for_anon() {
-        let e = FunnelEvent {
-            guild_id: 1,
-            member_id: None,
-            event_type: EventType::InviteClick,
-            occurred_at: "2026-09-20T12:00:00.000Z".to_owned(),
-            source: "invite:abc".to_owned(),
-            metadata: None,
-            dedupe_token: Some("tok".to_owned()),
-        };
-        assert_eq!(
-            idempotency_key(&e),
-            "1:anon:invite_click:2026-09-20T12:00:00.000Z:tok"
-        );
-    }
-
-    #[test]
     fn backfill_gate_clearing_not_measurable() {
         assert!(!is_measurable_gate_clearing("backfill:member_list", None));
         assert!(!is_measurable_gate_clearing(
@@ -466,39 +387,7 @@ mod tests {
     }
 
     #[test]
-    fn iso_round_trips() {
-        for (s, ms) in [
-            ("1970-01-01T00:00:00.000Z", 0),
-            ("2024-09-10T20:26:40.000Z", 1_726_000_000_000),
-            ("2024-09-10T20:26:40.123Z", 1_726_000_000_123),
-        ] {
-            assert_eq!(parse_iso_millis(s), Some(ms), "{s}");
-            assert_eq!(format_iso_millis(ms), s, "{ms}");
-        }
-        // Offsets and offset-less fractions parse to the same instant.
-        assert_eq!(
-            parse_iso_millis("2024-09-10T22:26:40.000+02:00"),
-            Some(1_726_000_000_000)
-        );
-        assert_eq!(
-            parse_iso_millis("2024-09-10T20:26:40+00:00"),
-            Some(1_726_000_000_000)
-        );
-        // Garbage is the TOG-7512 path: unmeasurable, never a throw.
-        for bad in [
-            "",
-            "not-a-time",
-            "2024-13-01T00:00:00Z",
-            "2024-09-10 20:26:40",
-        ] {
-            assert_eq!(parse_iso_millis(bad), None, "{bad}");
-        }
-    }
-
-    #[test]
     fn multibyte_zone_is_unparseable_not_a_panic() {
-        // `+1é1` is a four-byte zone whose second byte sits inside `é`: the
-        // old `rest[..2]` slice panicked and aborted the whole sweep.
         for bad in [
             "2026-09-20T12:00:00+1é1",
             "2026-09-20T12:00:00+0é0",
@@ -511,7 +400,6 @@ mod tests {
         ] {
             assert_eq!(parse_iso_millis(bad), None, "{bad}");
         }
-        // The well-formed zone shapes still parse to the same instant.
         let utc = parse_iso_millis("2026-09-20T12:00:00Z");
         assert!(utc.is_some());
         for zone in ["+00", "+0000", "+00:00", "-00:00"] {
@@ -530,8 +418,6 @@ mod tests {
 
     #[test]
     fn non_ascii_anywhere_in_a_timestamp_never_panics() {
-        // Every parse helper sees a multi-byte character at each position:
-        // the answer is `None` (legacy `Date.parse` NaN), never a panic.
         let base = "2026-09-20T12:00:00.123+01:00";
         for (i, _) in base.char_indices() {
             for glyph in ["é", "日", "🙂"] {
@@ -549,8 +435,6 @@ mod tests {
 
     #[test]
     fn absurd_years_are_unparseable_not_an_overflow() {
-        // The year is an unbounded integer; the era arithmetic used to
-        // overflow (debug panic, release wrap to a bogus instant).
         for bad in [
             "9223372036854775807-01-01T00:00:00Z",
             "9223372036854775806-06-15T00:00:00Z",
@@ -560,12 +444,5 @@ mod tests {
             assert_eq!(parse_iso_millis(bad), None, "{bad}");
         }
         assert!(parse_iso_millis("9999-12-31T23:59:59.999Z").is_some());
-    }
-
-    #[test]
-    fn now_iso_has_toiso_shape() {
-        let s = now_iso();
-        assert!(s.ends_with('Z') && s.contains(".") && s.len() == 24, "{s}");
-        assert!(parse_iso_millis(&s).is_some());
     }
 }

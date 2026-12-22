@@ -62,8 +62,7 @@
 // here also needs a Durable Object config without `exports` (this
 // wrangler.toml uses exports, which Cloudflare documents as unsupported for
 // gradual deployments) or a separate non-DO fixture Worker.
-// Production wiring is passive (see docs/gradual-promote-caller.md); never
-// claim unwired stages as proof.
+// Production has no gradual caller; never claim unwired stages as proof.
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 

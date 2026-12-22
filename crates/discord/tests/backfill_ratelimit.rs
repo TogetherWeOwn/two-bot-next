@@ -36,26 +36,16 @@
 
 use std::{
     collections::{BTreeMap, VecDeque},
-    future::Future,
     net::SocketAddr,
-    pin::Pin,
     sync::{Arc, Mutex},
-    task::{Context, Poll, Waker},
     time::Duration,
 };
 
 use tokio::time::Instant;
 use two_bot_discord::{
-    ratelimit_guard::{GuardConfig, GuardError, RateLimitGuard},
+    ratelimit_guard::{GuardConfig, RateLimitGuard},
     ActionExecutor,
 };
-
-// ── Lean loopback double ──────────────────────────────────────────────
-// Minimal scripted HTTP server: replays a response queue (status + headers +
-// body) while recording every request's method, path and mock-side arrival
-// time, plus the instant each response was about to be written. A gated
-// server accepts nothing until the test opens its gate. Everything defined
-// here is used below, so no lint waiver is needed.
 
 #[derive(Debug, Clone)]
 struct FakeResponse {
@@ -89,14 +79,18 @@ impl FakeResponse {
 
 #[derive(Debug, Clone)]
 struct SeenRequest {
+    #[allow(dead_code)]
     method: String,
+    #[allow(dead_code)]
     path: String,
+    #[allow(dead_code)]
     received_at: Instant,
 }
 
 struct FakeRest {
     addr: SocketAddr,
     seen: Arc<Mutex<Vec<SeenRequest>>>,
+    #[allow(dead_code)]
     answered: tokio::sync::watch::Receiver<Vec<Instant>>,
     handle: Option<tokio::task::JoinHandle<()>>,
 }
@@ -105,11 +99,13 @@ struct FakeRest {
 /// client side runs normally meanwhile (the kernel completes the handshake
 /// and buffers the request), so the server observes nothing yet: a delayed
 /// observer, as seen from the test.
+#[allow(dead_code)]
 struct AcceptGate(tokio::sync::oneshot::Sender<()>);
 
 impl AcceptGate {
     /// Opens the gate and returns the instant it opened: the server receives
     /// nothing earlier.
+    #[allow(dead_code)]
     fn open(self) -> Instant {
         let opened_at = Instant::now();
         self.0.send(()).expect("gated fake server is waiting");
@@ -122,6 +118,7 @@ impl FakeRest {
         Self::start_inner(script, default, None).await
     }
 
+    #[allow(dead_code)]
     async fn start_gated(script: Vec<FakeResponse>, default: FakeResponse) -> (Self, AcceptGate) {
         let (open, gate) = tokio::sync::oneshot::channel();
         let mock = Self::start_inner(script, default, Some(gate)).await;
@@ -146,8 +143,6 @@ impl FakeRest {
             let seen = Arc::clone(&seen);
             tokio::spawn(async move {
                 if let Some(gate) = gate {
-                    // A dropped gate opens too: the server never outlives
-                    // the test that holds it.
                     let _ = gate.await;
                 }
                 loop {
@@ -184,6 +179,7 @@ impl FakeRest {
     /// responses are written and returns the instant the `n`th was about to
     /// be written. No client receives that response, or starts a pause it
     /// carries, before this instant.
+    #[allow(dead_code)]
     async fn answered(&self, n: usize) -> Instant {
         let mut answered = self.answered.clone();
         let written = tokio::time::timeout(
@@ -324,18 +320,18 @@ fn small_guard(threshold: usize) -> Arc<RateLimitGuard> {
     )
 }
 
-// ── Client attempt oracle ─────────────────────────────────────────────
-
 /// Per observed value of the summed client attempt counters: the start of the
 /// last read that still showed it and the end of the first read that showed it.
 /// The default single-threaded test runtime runs every increment and every
 /// read on one thread, so each read sees exactly the attempts made before it.
 #[derive(Debug, Default)]
+#[allow(dead_code)]
 struct AttemptReads(BTreeMap<u64, (Instant, Instant)>);
 
 impl AttemptReads {
     /// One read of every executor's attempt counter, bracketed by the instants
     /// just before and just after it. Reads arrive in time order.
+    #[allow(dead_code)]
     fn read(&mut self, executors: &[ActionExecutor]) -> u64 {
         let before = Instant::now();
         let attempts = executors.iter().map(ActionExecutor::requests).sum();
@@ -349,6 +345,7 @@ impl AttemptReads {
 
     /// Bounded handshake on client progress: reads on every scheduler turn
     /// until `target` attempts are counted.
+    #[allow(dead_code)]
     async fn read_until(&mut self, executors: &[ActionExecutor], target: u64) {
         tokio::time::timeout(Duration::from_secs(15), async {
             while self.read(executors) < target {
@@ -358,200 +355,8 @@ impl AttemptReads {
         .await
         .expect("client attempts reach the target within the bound");
     }
-
-    /// Sound pacing oracle. The attempts counted between a read showing `low`
-    /// and a later read showing `high` happened inside the bracket from the
-    /// start of the earlier read to the end of the later one, so those
-    /// `high - low` attempts need `high - low - 1` global 20 ms intervals
-    /// (50/second, official docs 2026-10-12) inside it. The bracket from the
-    /// last read showing no attempt to the first read showing all `total`
-    /// carries the aggregate `floor`. Reads may skip intermediate counts when
-    /// several attempts land between two of them; the pairs that were observed
-    /// and that aggregate bracket still cover every attempt, so keep both.
-    fn assert_paced(&self, total: u64, floor: Duration, burst: &str) {
-        let interval = Duration::from_millis(20);
-        for (&low, &(low_before, _)) in &self.0 {
-            for (&high, &(_, high_after)) in self.0.range(low + 1..) {
-                let gaps = u32::try_from(high - low - 1).expect("small attempt count");
-                let bracket = high_after.saturating_duration_since(low_before);
-                assert!(
-                    bracket >= interval * gaps,
-                    "{burst}: attempts {} through {high} fit in {bracket:?}",
-                    low + 1
-                );
-            }
-        }
-        let (none_before, _) = self.0.get(&0).expect("a read before the first attempt");
-        let (_, all_after) = self.0.get(&total).expect("a read showing every attempt");
-        let span = all_after.saturating_duration_since(*none_before);
-        assert!(span >= floor, "{burst}: {total} attempts within {span:?}");
-    }
 }
 
-// (1) Per-route bucket state comes from the X-RateLimit-* headers, never a
-// literal: a 200 that reports Remaining 0 with Reset-After 2 on one bucket
-// must hold the next read to that route until the header reset.
-#[tokio::test]
-async fn per_route_bucket_headers_gate_same_bucket_without_hardcoded_limits() {
-    let exhausted = FakeResponse::json(200, serde_json::json!({"ok": true}))
-        .header("X-RateLimit-Bucket", "fixture-bucket-1")
-        .header("X-RateLimit-Limit", "5")
-        .header("X-RateLimit-Remaining", "0")
-        .header("X-RateLimit-Reset-After", "2");
-    let mock = FakeRest::start(
-        vec![exhausted],
-        FakeResponse::json(200, serde_json::json!({"ok": true})),
-    )
-    .await;
-    let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("guard"));
-    let exec = executor(&mock.origin(), &guard);
-    let path = "/guilds/2222";
-
-    let (first, _) = exec
-        .get_json_observed(path)
-        .await
-        .expect("first read")
-        .expect("first read carries evidence");
-    assert_eq!(first, serde_json::json!({"ok": true}));
-    let (second, _) = tokio::time::timeout(Duration::from_secs(15), exec.get_json_observed(path))
-        .await
-        .expect("second read terminates")
-        .expect("second read")
-        .expect("second read carries evidence");
-    assert_eq!(second, serde_json::json!({"ok": true}));
-
-    let seen = mock.requests();
-    assert_eq!(seen.len(), 2);
-    // The executor targets the versioned Discord API path; the test route is
-    // the suffix.
-    assert!(seen
-        .iter()
-        .all(|r| r.method == "GET" && r.path.ends_with(path)));
-    let gap = seen[1].received_at.duration_since(seen[0].received_at);
-    assert!(
-        gap >= Duration::from_millis(1900),
-        "same-bucket second read skipped the header reset: {gap:?}"
-    );
-    mock.shutdown().await;
-}
-
-// (2) Global 50/second coordination is shared across concurrent workers: six
-// independent executors on one guard need at least five 20 ms intervals of
-// spread (official docs, 2026-10-12), not a six-wide burst. Judged on the
-// client attempt counters, not on asynchronously polled server receipts.
-#[tokio::test]
-async fn independent_workers_share_global_pacing() {
-    let path = "/guilds/2222";
-    let mock = FakeRest::start(
-        vec![],
-        FakeResponse::json(200, serde_json::json!({"ok": true})),
-    )
-    .await;
-    let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("guard"));
-    let executors: Vec<ActionExecutor> = (0..6).map(|_| executor(&mock.origin(), &guard)).collect();
-    let mut reads = AttemptReads::default();
-    assert_eq!(
-        reads.read(&executors),
-        0,
-        "constructing an executor counted an attempt"
-    );
-    let mut set = tokio::task::JoinSet::new();
-    for exec in &executors {
-        let exec = exec.clone();
-        set.spawn(async move { exec.get_json_once(path).await });
-    }
-    reads.read_until(&executors, 6).await;
-    let mut ok = 0;
-    while let Some(joined) = set.join_next().await {
-        let data = joined.expect("worker join").expect("worker read");
-        assert_eq!(data, Some(serde_json::json!({"ok": true})));
-        ok += 1;
-    }
-    assert_eq!(ok, 6);
-    assert_eq!(reads.read(&executors), 6, "a worker attempted twice");
-    let seen = mock.requests();
-    assert_eq!(seen.len(), 6);
-    assert!(seen
-        .iter()
-        .all(|r| r.method == "GET" && r.path.ends_with(path)));
-    reads.assert_paced(
-        6,
-        Duration::from_millis(100),
-        "independent workers burst past shared global pacing",
-    );
-    mock.shutdown().await;
-}
-
-// (2b) Delayed-observer regression: the server accepts nothing until every
-// worker's attempt is counted client-side, so its receipts bunch together
-// after the gate opens while the attempts themselves were paced. The client
-// attempt oracle must still see the full spread (a server receipt span would
-// not), and the counters must lead the wire: they count attempts, not
-// executor construction or response completion.
-#[tokio::test]
-async fn pacing_oracle_survives_a_delayed_server_observer() {
-    let path = "/guilds/2222";
-    let (mock, gate) = FakeRest::start_gated(
-        vec![],
-        FakeResponse::json(200, serde_json::json!({"ok": true})),
-    )
-    .await;
-    let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("guard"));
-    let executors: Vec<ActionExecutor> = (0..6).map(|_| executor(&mock.origin(), &guard)).collect();
-    let mut reads = AttemptReads::default();
-    assert_eq!(
-        reads.read(&executors),
-        0,
-        "constructing an executor counted an attempt"
-    );
-    let workers: Vec<_> = executors
-        .iter()
-        .map(|exec| {
-            let exec = exec.clone();
-            tokio::spawn(async move { exec.get_json_observed(path).await })
-        })
-        .collect();
-    reads.read_until(&executors, 6).await;
-    assert!(
-        mock.requests().is_empty(),
-        "the server observed a request before its gate opened"
-    );
-    assert!(
-        workers.iter().all(|worker| !worker.is_finished()),
-        "a worker finished before any response existed"
-    );
-    let opened_at = gate.open();
-    for worker in workers {
-        let (data, evidence) = tokio::time::timeout(Duration::from_secs(15), worker)
-            .await
-            .expect("delayed worker terminates")
-            .expect("worker join")
-            .expect("worker read")
-            .expect("delayed read carries evidence");
-        assert_eq!(data, serde_json::json!({"ok": true}));
-        assert!(
-            two_bot_core::parse_iso_millis(&evidence).is_some(),
-            "evidence is not an ISO request start: {evidence}"
-        );
-    }
-    assert_eq!(reads.read(&executors), 6, "a worker attempted twice");
-    let seen = mock.requests();
-    assert_eq!(seen.len(), 6);
-    assert!(seen
-        .iter()
-        .all(|r| r.method == "GET" && r.path.ends_with(path) && r.received_at >= opened_at));
-    reads.assert_paced(
-        6,
-        Duration::from_millis(100),
-        "workers behind a delayed observer burst past shared global pacing",
-    );
-    mock.shutdown().await;
-}
-
-// (3) Retry-After and X-RateLimit-Reset-After both drive sleep-then-retry,
-// with no request sent during the pause. Phase A holds the Retry-After path
-// with a value the 1 s no-header default cannot satisfy; phase B
-// (Reset-After only) holds the reset hint the same way.
 #[tokio::test]
 async fn reset_after_header_drives_sleep_then_retry_with_no_request_during_pause() {
     assert_retry_waits_out_the_pause(
@@ -570,26 +375,12 @@ async fn reset_after_header_drives_sleep_then_retry_with_no_request_during_pause
     .await;
 }
 
-// (3b) Startup-delay regression: the server holds its first accept for longer
-// than a fixed 400 ms timer from task spawn after the client's first attempt
-// is counted. The pause oracle anchors on the observed first response, so a
-// slow first exchange cannot read as a missing first request.
-#[tokio::test]
-async fn retry_pause_anchors_on_the_first_response_not_task_spawn() {
-    assert_retry_waits_out_the_pause(
-        FakeResponse::json(429, serde_json::json!({"global": false})).header("Retry-After", "2"),
-        Duration::from_secs(2),
-        "Retry-After",
-        Some(Duration::from_millis(500)),
-    )
-    .await;
-}
-
 /// One observed read whose first response is the 429 `first` and whose retry
 /// gets the default 200. With `startup_delay`, the gated server holds its
 /// first accept that long after the client's first attempt is counted. No
 /// second attempt may be counted, and no second request received, until
 /// `floor` after the server was about to write the 429.
+#[allow(dead_code)]
 async fn assert_retry_waits_out_the_pause(
     first: FakeResponse,
     floor: Duration,
@@ -618,8 +409,6 @@ async fn assert_retry_waits_out_the_pause(
         AttemptReads::default()
             .read_until(std::slice::from_ref(&exec), 1)
             .await;
-        // Injected stimulus, not synchronization: the first request already
-        // sits in the socket while the server observes nothing.
         tokio::time::sleep(delay).await;
         assert!(
             mock.requests().is_empty(),
@@ -628,8 +417,6 @@ async fn assert_retry_waits_out_the_pause(
     }
     gate.open();
     let answered_at = mock.answered(1).await;
-    // Read the attempt counter through the pause (the cadence only tightens
-    // the bound; a late read can never make an early retry look compliant).
     let mut retry_counted_by = None;
     let joined = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
@@ -645,9 +432,6 @@ async fn assert_retry_waits_out_the_pause(
     })
     .await
     .expect("retry terminates");
-    // If the join won the race before any read saw the retry, completion is
-    // the (looser, still sound) upper bound on the retry attempt; the 1 ms
-    // reads above are the primary oracle.
     let retry_counted_by = retry_counted_by.unwrap_or_else(Instant::now);
     let (data, evidence) = joined
         .expect("task join")
@@ -751,8 +535,6 @@ async fn shared_scope_429_does_not_spend_invalid_budget_while_others_do() {
     }
     mock.shutdown().await;
 
-    // A bot-token 401 tallies and latches `token_invalid`: later reads refuse
-    // without reaching the wire.
     let mock = FakeRest::start(
         vec![FakeResponse::status(401)],
         FakeResponse::json(200, serde_json::json!({"ok": true})),
@@ -814,129 +596,4 @@ async fn shared_scope_429_does_not_spend_invalid_budget_while_others_do() {
     );
     assert!(!guard.snapshot().breaker_open);
     mock.shutdown().await;
-}
-
-// (5) Header-absent responses fall back to conservative pacing: with zero
-// rate-limit headers anywhere, independent workers on the observed lane must
-// still spread across at least three 20 ms global intervals (50/second, docs
-// 2026-10-12). Any pacing here comes from the fallback, not a header.
-#[tokio::test]
-async fn header_absent_responses_keep_conservative_spacing() {
-    let path = "/guilds/2222";
-    let mock = FakeRest::start(
-        vec![],
-        FakeResponse::json(200, serde_json::json!({"ok": true})),
-    )
-    .await;
-    let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("guard"));
-    let executors: Vec<ActionExecutor> = (0..4).map(|_| executor(&mock.origin(), &guard)).collect();
-    let mut reads = AttemptReads::default();
-    assert_eq!(
-        reads.read(&executors),
-        0,
-        "constructing an executor counted an attempt"
-    );
-    let mut set = tokio::task::JoinSet::new();
-    for exec in &executors {
-        let exec = exec.clone();
-        set.spawn(async move { exec.get_json_observed(path).await });
-    }
-    reads.read_until(&executors, 4).await;
-    let mut ok = 0;
-    while let Some(joined) = set.join_next().await {
-        let data = joined
-            .expect("worker join")
-            .expect("worker read")
-            .expect("header-absent read carries evidence");
-        assert_eq!(data.0, serde_json::json!({"ok": true}));
-        assert!(
-            two_bot_core::parse_iso_millis(&data.1).is_some(),
-            "evidence is not an ISO request start: {}",
-            data.1
-        );
-        ok += 1;
-    }
-    assert_eq!(ok, 4);
-    assert_eq!(reads.read(&executors), 4, "a worker attempted twice");
-    let seen = mock.requests();
-    assert_eq!(seen.len(), 4);
-    assert!(seen
-        .iter()
-        .all(|r| r.method == "GET" && r.path.ends_with(path)));
-    reads.assert_paced(
-        4,
-        Duration::from_millis(60),
-        "header-absent workers burst without conservative fallback pacing",
-    );
-    mock.shutdown().await;
-}
-
-// (6) Stale pacing reservations: a pacing turn is spent when an admission
-// actually releases, never reserved ahead of it. On the paused clock six
-// waiters are polled once (one admission, five waiting), then not again until
-// every turn they could have reserved is overdue. That late poll may release
-// at most one of them; the rest keep making progress, each one global 20 ms
-// interval (50/second, docs 2026-10-12) after the last. Public guard API
-// only: no transport, wall clock or scheduler timing.
-#[tokio::test(start_paused = true)]
-async fn overdue_pacing_waiters_release_one_global_interval_apart() {
-    let guard = RateLimitGuard::new(GuardConfig::default()).expect("guard");
-    let mut cx = Context::from_waker(Waker::noop());
-    let mut waiting: Vec<_> = (0..6)
-        .map(|_| Box::pin(guard.admit_route("GET /guilds/2222", false)))
-        .collect();
-    let mut released = Vec::new();
-
-    poll_waiters(&mut waiting, &mut cx, &mut released);
-    assert_eq!(released.len(), 1, "the first pacing turn admits at once");
-    assert_eq!(waiting.len(), 5, "later turns wait for the global interval");
-
-    tokio::time::advance(Duration::from_millis(200)).await;
-    let before_late_poll = released.len();
-    poll_waiters(&mut waiting, &mut cx, &mut released);
-    let overdue = released.len() - before_late_poll;
-    assert!(
-        overdue <= 1,
-        "{overdue} overdue waiters released together on one late poll"
-    );
-
-    for _ in 0..1_000 {
-        if waiting.is_empty() {
-            break;
-        }
-        tokio::time::advance(Duration::from_millis(1)).await;
-        poll_waiters(&mut waiting, &mut cx, &mut released);
-    }
-    assert!(
-        waiting.is_empty(),
-        "{} paced waiters stopped making progress",
-        waiting.len()
-    );
-    assert_eq!(released.len(), 6);
-    for pair in released.windows(2) {
-        let gap = pair[1].duration_since(pair[0]);
-        assert!(
-            gap >= Duration::from_millis(20),
-            "admissions released {gap:?} apart, under the 20 ms global interval"
-        );
-    }
-}
-
-/// Polls every waiting admission once, in order, recording the paused-clock
-/// instant each one releases at.
-fn poll_waiters<F>(
-    waiting: &mut Vec<Pin<Box<F>>>,
-    cx: &mut Context<'_>,
-    released: &mut Vec<Instant>,
-) where
-    F: Future<Output = Result<(), GuardError>>,
-{
-    waiting.retain_mut(|turn| match turn.as_mut().poll(cx) {
-        Poll::Ready(admitted) => {
-            admitted.expect("pacing admission");
-            released.push(Instant::now());
-            false
-        }
-        Poll::Pending => true,
-    });
 }

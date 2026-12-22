@@ -45,11 +45,6 @@ impl Capture {
     }
 }
 
-// Test-only attribution: a span carrying a `capture_case` field tags every
-// event emitted while it is entered. Keep the rendered suffix for existing
-// readers, but `text_for_case` selects complete records from entered spans:
-// multiline messages and message text resembling a marker cannot defeat it.
-// Spans without that field annotate nothing, so existing text is unchanged.
 thread_local! {
     static ENTERED_CASES: std::cell::RefCell<Vec<(u64, String)>> =
         const { std::cell::RefCell::new(Vec::new()) };
@@ -72,8 +67,6 @@ fn capture_case(fields: &str) -> Option<String> {
 /// process; each reader keeps only the text appended after its own start
 /// offset) keeps callsite interest stable. All log-assertion tests in one
 /// binary must share this helper instead of installing their own global.
-// The support file is `#[path]`-included in several test binaries and not
-// every binary uses `global()`; allow dead code so `-D warnings` stays green.
 #[allow(dead_code)]
 pub fn global() -> &'static Capture {
     static GLOBAL: std::sync::OnceLock<Capture> = std::sync::OnceLock::new();

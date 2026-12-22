@@ -23,7 +23,7 @@ function harness(t: TestContext) {
   const db = new DatabaseSync(":memory:");
   t.after(() => db.close());
   const values = new Map<string, unknown>();
-  const state = { alarm: null as number | null, failArming: false, placements: 0, timeout: 0 };
+  const state = { alarm: null as number | null, failArming: false, failWrites: false, placements: 0, timeout: 0 };
   const container = {
     running: false,
     start() {
@@ -41,7 +41,10 @@ function harness(t: TestContext) {
   };
   const ctx = { container, storage: {
     get: async (key: string) => values.get(key),
-    put: async (key: string, value: unknown) => { values.set(key, value); },
+    put: async (key: string, value: unknown) => {
+      if (state.failWrites) throw new Error("storage unavailable");
+      values.set(key, value);
+    },
     sql: { exec: (query: string, ...args: string[]) => db.prepare(query).all(...args) },
     setAlarm: async (when: number) => {
       if (state.failArming) throw new Error("schedule write failed");
@@ -105,4 +108,14 @@ test("a failed replacement keeps the previous alarm and its task", async t => {
   await resumed.alarm();
   assert.deepEqual(resumed.tasks.map(task => task.id), [previous.taskId]);
   assert.equal(state.alarm, null);
+});
+
+test("a storage outage after a confirmed native stop still reports the stop", async t => {
+  const { open, state, container } = harness(t);
+  const bot = open();
+  container.running = true;
+  Object.assign(container, { async destroy() { container.running = false; } });
+  state.failWrites = true;
+  await bot.destroy();
+  assert.equal(container.running, false);
 });

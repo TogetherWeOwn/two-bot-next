@@ -63,8 +63,6 @@ test("private AutoMod entry denies unauthenticated or mismatched work before inv
     assert.deepEqual(await invokeProtectedAutomodJob(req, worker, approved, invoke), refused(), name);
   }
 
-  // A permissive decoder would replace the invalid byte inside the string
-  // and pass syntactically valid JSON on to the parser.
   const invalidUtf8 = new TextEncoder().encode(`{"action":"start!","issuedLease":${leaseJson}}`);
   invalidUtf8[invalidUtf8.indexOf(0x21)] = 0xff;
   const invalidRequest = request(invalidUtf8);

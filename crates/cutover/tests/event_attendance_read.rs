@@ -88,7 +88,6 @@ async fn only_finalized_mapped_observations_are_returned() {
         assert!(read().await.unwrap().is_none(), "must refuse after {mutation}");
         sqlx::query(undo).execute(pool).await.unwrap();
     }
-    // An invalid tagged row must not be dropped in favor of a valid one.
     sqlx::query(
         "INSERT INTO event_voice_sessions (guild_id, member_id, channel_id, joined_at, event_keys)
          SELECT guild_id, '300000000000000005', channel_id, joined_at, event_keys
@@ -105,7 +104,6 @@ async fn only_finalized_mapped_observations_are_returned() {
         ("2026-01-01 00:00Z", None, Some("12000-01-01")),
         ("2026-01-01 01:16Z", None, None),
     ] {
-        // Parse these fixture values in Postgres; Rust cannot encode infinity.
         sqlx::query(
             "UPDATE event_voice_sessions SET joined_at = $1::text::timestamptz,
                  left_at = $2::text::timestamptz, name_observed_at = $3::text::timestamptz
@@ -167,8 +165,6 @@ async fn only_finalized_mapped_observations_are_returned() {
             .await
             .unwrap();
     }
-    // A legitimate reschedule keeps identity; a replacement with identical
-    // scheduled bounds must not inherit old observations.
     sqlx::query("UPDATE event_instance_windows SET starts_at = '2026-01-01 00:05Z'")
         .execute(pool)
         .await

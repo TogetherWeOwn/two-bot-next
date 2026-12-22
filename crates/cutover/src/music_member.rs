@@ -45,6 +45,29 @@ pub enum WriteRefusal {
     NotMember,
 }
 
+/// Members whose requester tags may appear in this live session.
+pub async fn visible_requesters(
+    pool: &PgPool,
+    guild: &str,
+    members: &[String],
+    opened_ms: i64,
+) -> Result<Vec<String>, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT member FROM unnest($2::text[]) AS ids(member)
+         WHERE NOT EXISTS (SELECT FROM public.retention_deletion_requests
+                           WHERE guild_id = $1 AND user_id = member AND status = 'pending')
+           AND NOT EXISTS (SELECT FROM public.music_member_erasure_fences
+                           WHERE guild_id = $1
+                             AND member_key = sha256(convert_to($1 || ':' || member, 'UTF8'))
+                             AND fenced_at >= to_timestamp($3::double precision / 1000) - interval '1 second')",
+    )
+    .bind(guild)
+    .bind(members)
+    .bind(opened_ms)
+    .fetch_all(pool)
+    .await
+}
+
 /// Advance the member's cutoff. The caller holds [`LOCK_TABLES`] and commits
 /// this with the purge.
 pub(crate) async fn fence_erased_member(
@@ -214,8 +237,6 @@ async fn erase_departed_member_in(
     if !suppressed {
         fence_erased_member(tx, guild, member).await?;
     }
-    // The existing music locks serialize history writes. A rolling migration
-    // may still have the older music tables alone.
     let mut savepoint = tx.begin().await?;
     let result = sqlx::query(DELETE_HISTORY)
         .bind(guild)
@@ -224,7 +245,6 @@ async fn erase_departed_member_in(
         .await
         .map(|_| ());
     skip_missing_table(savepoint, result).await?;
-    // Use a separate savepoint so a missing playlist table preserves history cleanup.
     let mut savepoint = tx.begin().await?;
     let result = sqlx::query(DELETE_PLAYLISTS)
         .bind(guild)
@@ -256,7 +276,6 @@ impl DeparturePurge {
                 .then_some(Self::Fenced));
         }
 
-        // Use the checkpoint's membership table, resolved by its search path.
         sqlx::query("LOCK TABLE members IN ROW EXCLUSIVE MODE")
             .execute(&mut *tx)
             .await?;
@@ -568,7 +587,6 @@ pub fn playlist_name<'a>(name: &Secret<&'a str>) -> Result<&'a str, sqlx::Error>
 }
 
 fn playlist_write_error(error: sqlx::Error) -> sqlx::Error {
-    // PostgreSQL constraint diagnostics can include the bound name.
     match error {
         sqlx::Error::Database(error) => sqlx::Error::Protocol(format!(
             "playlist write failed [{}]",

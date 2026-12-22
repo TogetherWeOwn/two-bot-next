@@ -81,7 +81,6 @@ fn project(scope: AttendanceScope<'_>, record: &FinalizedAttendance) -> Result<V
             scope,
             member_id: row.member_id,
             channel_id: row.channel_id,
-            // An unknown stamp earns attendance credit, not a room name.
             channel_name: row
                 .name_observed_at
                 .map_or("", |_| row.channel_name.as_str()),
@@ -94,8 +93,6 @@ fn project(scope: AttendanceScope<'_>, record: &FinalizedAttendance) -> Result<V
             left_us: Some(micros(row.left_at)),
         })
         .collect();
-    // The store already proved finality at the inclusive cutoff. Use that
-    // bound, not the bot clock, to project the store-authorized snapshot.
     let cutoff = window.ends_us.saturating_add(GRACE_US);
     project_attendance(&window, &sessions, cutoff).map_err(|refusal| match refusal {
         AttendanceRefusal::NoRecord => ReadRefusal::NotFound,
@@ -112,8 +109,7 @@ mod tests {
     fn finalized_fixture() -> FinalizedAttendance {
         use time::Duration;
 
-        // Pretend the store's clock has reached cutoff while the bot's hasn't.
-        let starts_at = OffsetDateTime::from_unix_timestamp(253_370_764_800).unwrap(); // Year 9999.
+        let starts_at = OffsetDateTime::from_unix_timestamp(253_370_764_800).unwrap();
         let ten = starts_at + Duration::minutes(10);
         let session =
             |member_id, channel_id, channel_name: &str, stamped: bool, joined_at, left_at| {

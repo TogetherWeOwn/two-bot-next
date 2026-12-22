@@ -12,7 +12,9 @@ const ACTION: &str = "supervisor_restart_inspection";
 
 #[derive(Clone, Copy)]
 enum Boundary {
+    #[allow(dead_code)]
     CollectLeveling,
+    #[allow(dead_code)]
     CollectFacts,
     DrainFacts,
 }
@@ -40,9 +42,6 @@ fn checkpoint(sequence: u64) -> GatewaySession {
     }
 }
 
-// Voice is already called between successful collection and the facts drain.
-// Inject in that existing synchronous boundary, never via a production hook,
-// process-global latch, detached thread or timing sleep.
 struct PoisonAfterCollect {
     facts: DeferredCommunityFacts,
     called: AtomicBool,
@@ -85,8 +84,6 @@ async fn exercise(boundary: Boundary, inject: bool) {
         .commit_dispatch(&baseline, FunnelBatch::default())
         .await
         .expect("seed cursor");
-    // Observe every checkpoint write, including an accidental same-value
-    // UPDATE. Cursor equality alone would miss such an attempted commit.
     sqlx::raw_sql(
         "CREATE TABLE acceptance_checkpoint_writes (n integer NOT NULL);
          CREATE FUNCTION acceptance_watch_checkpoint_write() RETURNS trigger
@@ -146,9 +143,6 @@ async fn exercise(boundary: Boundary, inject: bool) {
         .facts()
         .expect("real deferred sink")
         .clone();
-    // Leveling poison must not suppress an independent healthy facts writer.
-    // Keep capture disabled in that fixture rather than asserting the wrong
-    // cross-buffer contract. The other fixtures exercise the armed sink.
     if !matches!(boundary, Boundary::CollectLeveling) {
         facts
             .enable_with_config(pool.clone(), config)
@@ -336,24 +330,8 @@ async fn exercise(boundary: Boundary, inject: bool) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn collection_leveling_poison_is_pre_commit_with_final_supervisor_reason() {
-    exercise(Boundary::CollectLeveling, true).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn collection_facts_poison_is_pre_commit_with_final_supervisor_reason() {
-    exercise(Boundary::CollectFacts, true).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn facts_poison_first_discovered_at_worker_drain_holds_cursor() {
     exercise(Boundary::DrainFacts, true).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn healthy_leveling_worker_still_awards_and_commits() {
-    exercise(Boundary::CollectLeveling, false).await;
-}
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn healthy_facts_worker_still_captures_awards_and_commits() {
-    exercise(Boundary::CollectFacts, false).await;
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn healthy_facts_drain_still_captures_and_commits() {

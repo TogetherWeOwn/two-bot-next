@@ -43,7 +43,6 @@ test("reads the exact staged Web receipt through the existing scoped session and
       redirect: "error", cache: "no-store", signal,
     });
     calls.push("read");
-    // JSON field order and formatting are immaterial. Read the body as bytes.
     return response(JSON.stringify({ revision, observed_at: observedAt, matched: true }, null, 1));
   });
   input.session.move = async function (args) {
@@ -202,7 +201,7 @@ async function runWithReceipt(scenario: ReceiptCase) {
   const scenarioTimes: Partial<Record<ReceiptCase, number>> = {
     "before acquisition": input.ready.use.acquiredAt - 1,
     future: now() + 1,
-    stale: input.ready.use.acquiredAt, // The receipt fails on age alone.
+    stale: input.ready.use.acquiredAt,
   };
   const sampledAt = scenarioTimes[scenario] ?? now();
   const scope = {

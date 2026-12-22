@@ -214,17 +214,10 @@ impl Vote {
             self.status = VoteKickStatus::Cancelled(VoteCancellation::TargetLeft);
             self.terminal_at_ms = Some(now_ms);
         } else if facts.authority_unknown() || facts.target_protected(self.reference.target_id) {
-            // Fail closed on an unavailable guild-authority lookup, and cancel
-            // when the target gained owner/creator status or Kick Members /
-            // Administrator after the vote started. No kick is emitted.
-            // Either way this is a terminal transition and starts the
-            // post-terminal cooldown (VK-02).
             self.status = VoteKickStatus::Cancelled(VoteCancellation::TargetProtected);
             self.terminal_at_ms = Some(now_ms);
         } else if now_ms >= self.expires_at_ms {
             self.status = VoteKickStatus::Expired;
-            // Expiry happened at the deadline even if observed late: backdate
-            // so a late refresh or lazy sweep does not extend the cooldown.
             self.terminal_at_ms = Some(self.expires_at_ms);
         } else if self.progress.yes >= self.progress.required {
             self.status = VoteKickStatus::Passed;
@@ -308,9 +301,6 @@ impl VoteKickCore {
             keep
         });
         self.pending_evicted.extend(evicted);
-        // A new command must not be blocked by an elapsed vote when the timer
-        // has not refreshed it yet. No passing decision is made on this path,
-        // but the lazy expiry is a terminal transition and starts the cooldown.
         for vote in self.votes.values_mut() {
             if vote.status == VoteKickStatus::Active && now_ms >= vote.expires_at_ms {
                 vote.status = VoteKickStatus::Expired;
@@ -384,8 +374,6 @@ impl VoteKickCore {
         if !facts.occupants.contains(&target_id) {
             return Err(VoteKickError::TargetNotOccupant);
         }
-        // Fail closed in the interaction's guild: without authoritative
-        // privilege evidence no vote, ballot, or enforcement effect follows.
         if facts.authority_unknown() {
             return Err(VoteKickError::AuthorityUnavailable);
         }
@@ -405,9 +393,6 @@ impl VoteKickCore {
         }) {
             return Err(VoteKickError::ActiveVoteExists);
         }
-        // Refusal order after the active guard: target cooldown, then the
-        // initiator cap. Both refuse without creating a vote, ballot,
-        // enforcement effect or initiator-history entry.
         let in_cooldown = self.votes.values().any(|vote| {
             vote.status != VoteKickStatus::Active
                 && vote.reference.guild_id == facts.guild_id
@@ -419,8 +404,6 @@ impl VoteKickCore {
         if in_cooldown {
             return Err(VoteKickError::Cooldown);
         }
-        // The window was pruned above, so this counts without creating a key:
-        // a refused start reserves no initiator history either.
         let key = (facts.guild_id, initiator_id);
         let recent = self.initiator_starts.get(&key).map_or(0, Vec::len);
         if recent >= VOTE_KICK_INITIATOR_LIMIT {
@@ -490,8 +473,6 @@ impl VoteKickCore {
         if voter_id == reference.target_id || !facts.occupants.contains(&voter_id) {
             return Err(VoteKickError::IneligibleVoter);
         }
-        // Expiry/departure/protection precede a new ballot. Roster changes may
-        // also settle an existing majority without counting this ballot.
         let kick = vote.advance(facts, now_ms);
         if vote.status != VoteKickStatus::Active {
             return Ok(vote.update(kick));
@@ -606,11 +587,8 @@ mod tests {
         for (actor, target, error) in cases {
             let mut core = VoteKickCore::new();
             assert_eq!(core.start(100, facts, actor, target, &clock), Err(error));
-            // Refusal has not reserved the ID or target.
             assert!(core.start(100, facts, 4, 9, &clock).is_ok());
         }
-        // Each privileged class is denied separately at start with no
-        // vote, ballot, or enforcement effect.
         {
             let privileged = privileged_room(&[2, 3, 4, 9]);
             let mut core = VoteKickCore::new();
@@ -620,7 +598,6 @@ mod tests {
             );
             assert!(core.start(100, facts, 4, 9, &clock).is_ok());
         }
-        // An unavailable guild-authority lookup fails closed.
         {
             let unknown = unknown_authority_room(&[2, 3, 4, 9]);
             let mut core = VoteKickCore::new();
@@ -849,8 +826,6 @@ mod tests {
                 .unwrap(),
             update
         );
-        // The cancellation starts the post-terminal cooldown: a fresh ID is
-        // refused inside it and creates nothing, then succeeds at its end.
         assert_eq!(
             core.start(101, facts, 2, 9, &clock),
             Err(VoteKickError::Cooldown)
@@ -875,7 +850,6 @@ mod tests {
         let reference = start(&mut core, facts, &clock);
         let left = room(&[2, 3, 4]);
         core.refresh(reference, left, &clock).unwrap();
-        // Past the horizon the terminal vote is evicted, so its ID starts a fresh Active vote.
         clock.set(1_000 + VOTE_KICK_COOLDOWN_MS + 1);
         let fresh = core.start(100, facts, 2, 9, &clock).unwrap();
         assert_eq!(fresh.status, VoteKickStatus::Active);
@@ -917,8 +891,6 @@ mod tests {
 
     #[test]
     fn privileged_promotion_mid_vote_cancels_before_enforcement() {
-        // VK-01 recheck: a promotion granted mid-vote must not be bypassed. A
-        // passed vote for a promoted target produces no kick effect.
         let facts = room(&[2, 3, 4, 9]);
         let promoted = privileged_room(&[2, 3, 4, 9]);
         let clock = Clock::new();
@@ -926,8 +898,6 @@ mod tests {
         let reference = start(&mut core, facts, &clock);
         core.cast(reference, facts, 2, VoteBallot::Yes, &clock)
             .unwrap();
-        // The second Yes would pass on the old roster; the recheck sees the
-        // privilege first and cancels instead.
         let update = core
             .cast(reference, promoted, 3, VoteBallot::Yes, &clock)
             .unwrap();
@@ -936,7 +906,6 @@ mod tests {
             VoteKickStatus::Cancelled(VoteCancellation::TargetProtected)
         );
         assert_eq!(update.kick, None);
-        // A refresh on the promoted facts stays cancelled and emits nothing.
         let again = core.refresh(reference, promoted, &clock).unwrap();
         assert_eq!(
             again.status,
@@ -947,8 +916,6 @@ mod tests {
 
     #[test]
     fn unavailable_lookup_mid_vote_cancels_without_enforcement() {
-        // Failing closed mid-vote: losing guild-authority evidence cancels the
-        // vote rather than letting a later ballot pass it.
         let facts = room(&[2, 3, 4, 9]);
         let unknown = unknown_authority_room(&[2, 3, 4, 9]);
         let clock = Clock::new();
@@ -968,9 +935,6 @@ mod tests {
 
     #[test]
     fn protected_boundary_owner_admin_and_ordinary_member() {
-        // Owner and original creator stay ProtectedTarget; a privileged
-        // (Kick Members / Administrator) target is PrivilegedTarget; an
-        // ordinary occupant with no privilege remains votable end to end.
         let facts = room(&[2, 3, 4, 9]);
         let clock = Clock::new();
         for (target, error) in [
@@ -990,7 +954,6 @@ mod tests {
             core.start(100, unknown_authority_room(&[2, 3, 4, 9]), 4, 9, &clock),
             Err(VoteKickError::AuthorityUnavailable)
         );
-        // Ordinary target: start, two Yes ballots, pass with a decision.
         let mut core = VoteKickCore::new();
         let reference = start(&mut core, facts, &clock);
         core.cast(reference, facts, 2, VoteBallot::Yes, &clock)
@@ -1066,8 +1029,6 @@ mod tests {
                 Err(VoteKickError::ReusedVoteId)
             );
         }
-        // The pass starts the post-terminal cooldown: a fresh vote is refused
-        // inside it, then succeeds exactly at its end with no inherited ballots.
         assert_eq!(
             core.start(101, facts, 2, 9, &clock),
             Err(VoteKickError::Cooldown)
@@ -1097,8 +1058,6 @@ mod tests {
         let clock = Clock::new();
         let mut core = VoteKickCore::new();
         let old = start(&mut core, facts, &clock);
-        // At the active-window deadline the elapsed vote has expired, but its
-        // post-terminal cooldown still refuses a fresh vote.
         clock.set(121_000);
         assert_eq!(
             core.start(101, facts, 2, 9, &clock),
@@ -1118,8 +1077,6 @@ mod tests {
         );
     }
 
-    // ---- (VK-03) bounded retention ----
-
     #[test]
     fn expired_cooldown_entries_reaped_without_new_starts() {
         let facts = room(&[2, 3, 4, 9]);
@@ -1132,8 +1089,6 @@ mod tests {
             .cast(reference, facts, 3, VoteBallot::Yes, &clock)
             .unwrap();
         assert_eq!(passed.status, VoteKickStatus::Passed);
-        // Through the horizon inclusive the vote (and its replay rejection)
-        // is still retained, even when a prune runs first.
         clock.set(1_000 + VOTE_KICK_COOLDOWN_MS);
         assert!(core.prune(&clock).is_empty());
         assert_eq!(core.votes.len(), 1);
@@ -1141,20 +1096,12 @@ mod tests {
             core.start(100, facts, 2, 9, &clock),
             Err(VoteKickError::ReusedVoteId)
         );
-        // Strictly past the horizon a timer prune reaps the vote with no new
-        // start, and reports the evicted ID for parent map cleanup.
         clock.set(1_000 + VOTE_KICK_COOLDOWN_MS + 1);
         assert_eq!(core.prune(&clock), vec![100]);
         assert!(core.votes.is_empty());
-        // The 10-minute initiator window has not elapsed yet, so the
-        // initiator entry is still live: only the cooldown state was reaped.
         assert_eq!(core.initiator_starts.len(), 1);
-        // A fresh interaction ID starts cleanly on the same target.
         let fresh = core.start(101, facts, 2, 9, &clock).unwrap();
         assert_eq!(fresh.status, VoteKickStatus::Active);
-        // Past the initiator window (measured from the fresh start, which
-        // refreshed it) a prune drops the key itself, leaving no empty
-        // history behind.
         clock.set(1_000 + VOTE_KICK_COOLDOWN_MS + 1 + VOTE_KICK_INITIATOR_WINDOW_MS + 1);
         core.prune(&clock);
         assert!(core.initiator_starts.is_empty());
@@ -1162,10 +1109,6 @@ mod tests {
 
     #[test]
     fn retained_state_stays_bounded_across_sustained_churn() {
-        // Drive many start -> terminal cycles with distinct guilds, targets,
-        // initiators and IDs while the clock advances, pruning as the parent
-        // timer would. Retained maps must stay proportional to the live
-        // window (active TTL + cooldown; initiator window), not total history.
         let clock = Clock::new();
         let mut core = VoteKickCore::new();
         let step_ms: u64 = 60_000;
@@ -1188,7 +1131,6 @@ mod tests {
             };
             let id = 10_000 + cycle;
             core.start(id, facts, initiator, target, &clock).unwrap();
-            // Settle terminal at the deadline, then prune as the timer would.
             clock.set(now + VOTE_KICK_TTL_MS);
             let reference = VoteKickRef {
                 id,
@@ -1199,30 +1141,24 @@ mod tests {
             let settled = core.refresh(reference, facts, &clock).unwrap();
             assert_eq!(settled.status, VoteKickStatus::Expired);
             total_evicted += core.prune(&clock).len();
-            // No empty initiator history lingers.
             assert!(core
                 .initiator_starts
                 .values()
                 .all(|starts| !starts.is_empty()));
             if cycle > 15 {
-                // Live votes: terminals within the 5-minute cooldown horizon
-                // (~5 cycles at this step) plus the just-settled one.
                 assert!(
                     core.votes.len() <= 8,
                     "cycle {cycle}: {} votes retained",
                     core.votes.len()
                 );
-                // Live initiator keys: starts within the 10-minute window.
                 assert!(
                     core.initiator_starts.len() <= 12,
                     "cycle {cycle}: {} initiator keys retained",
                     core.initiator_starts.len()
                 );
-                // Reaping keeps pace: every cycle retires an old vote.
                 assert!(total_evicted > 0, "cycle {cycle}: nothing reaped yet");
             }
         }
-        // Past every horizon a final prune drains the remainder: nothing leaks.
         clock.set(1_000 + cycles * step_ms + VOTE_KICK_INITIATOR_WINDOW_MS + 1);
         total_evicted += core.prune(&clock).len();
         assert_eq!(total_evicted as u64, cycles);

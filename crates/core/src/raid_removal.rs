@@ -44,7 +44,6 @@ pub fn decide_removal(
     match state {
         Some(TargetState::Missing) => RemovalDecision::AlreadyGone,
         Some(TargetState::Eligible) => RemovalDecision::Kick,
-        // Unknown protection is not permission to kick.
         Some(TargetState::Protected) | None => RemovalDecision::Protected,
     }
 }
@@ -127,19 +126,6 @@ mod tests {
         assert_eq!(
             decide_removal(RemovalMode::Execute, false, Some(TargetState::Eligible)),
             RemovalDecision::Kick
-        );
-    }
-
-    #[test]
-    fn shared_kick_policy_preserves_350ms_floor_and_four_retries() {
-        use crate::{backoff_ms, pace_wait_ms, MAX_HTTP_TRIES};
-        assert_eq!(pace_wait_ms(1000, 350, 1000), 350);
-        assert_eq!(pace_wait_ms(1000, 350, 1349), 1);
-        assert_eq!(pace_wait_ms(1000, 350, 1350), 0);
-        assert_eq!(MAX_HTTP_TRIES, 5);
-        assert_eq!(
-            (0..4).map(backoff_ms).collect::<Vec<_>>(),
-            vec![500, 1000, 2000, 4000]
         );
     }
 

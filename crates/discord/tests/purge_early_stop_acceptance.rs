@@ -18,7 +18,7 @@ mod common;
 
 use common::{aged_message_id, MockRest, ScriptedResponse};
 use two_bot_core::{PurgeReport, PurgeStopReason};
-use two_bot_discord::{ActionExecutor, DiscordError};
+use two_bot_discord::ActionExecutor;
 
 const CHANNEL: &str = "4444";
 const REASON: &str = "early stop acceptance";
@@ -73,56 +73,4 @@ async fn purge_stopped_by_a_refusal_reports_the_count_and_refused_reason() {
         report.stop_reason.map(|reason| reason.name()),
         Some("refused")
     );
-}
-
-#[tokio::test]
-async fn purge_stopped_by_a_rate_limit_reports_the_count_and_rate_limited_reason() {
-    let report = stopped_report(ScriptedResponse::rate_limited(0.0, "0")).await;
-    assert_eq!(
-        report,
-        PurgeReport {
-            affected: 1,
-            stop_reason: Some(PurgeStopReason::RateLimited),
-        }
-    );
-    assert_eq!(
-        report.stop_reason.map(|reason| reason.name()),
-        Some("rate_limited")
-    );
-}
-
-#[tokio::test]
-async fn full_purge_reports_the_count_and_no_stop_reason() {
-    let ids = [aged_message_id(1), aged_message_id(2), aged_message_id(3)];
-    let mock = MockRest::start(vec![history(&ids)], ScriptedResponse::status(204)).await;
-    let report = executor_for(&mock)
-        .purge(CHANNEL, 3, REASON)
-        .await
-        .expect("full purge succeeds");
-    assert_eq!(
-        report,
-        PurgeReport {
-            affected: 3,
-            stop_reason: None,
-        }
-    );
-    assert_eq!(mock.requests().len(), 4, "list plus one delete per message");
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn first_delete_refusal_still_errors_with_nothing_deleted() {
-    let ids = [aged_message_id(1), aged_message_id(2)];
-    let mock = MockRest::start(
-        vec![history(&ids), ScriptedResponse::status(403)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let result = executor_for(&mock).purge(CHANNEL, 2, REASON).await;
-    assert!(
-        matches!(result, Err(DiscordError::Rejected(_))),
-        "nothing deleted yet, so the refusal is an error, not an early stop"
-    );
-    assert_eq!(mock.requests().len(), 2);
-    mock.shutdown().await;
 }

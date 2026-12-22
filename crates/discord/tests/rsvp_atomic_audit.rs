@@ -73,7 +73,6 @@ async fn live_mock() -> MockRest {
         } else if request.method == "GET" && request.path.contains("/scheduled-events/") {
             ScriptedResponse::json(200, json!({"id": EVENT, "guild_id": GUILD, "status": 1}))
         } else if request.method == "PATCH" && request.path.contains("/webhooks/") {
-            // Deferred edits require an ID-bearing 200 receipt.
             ScriptedResponse::json(200, json!({"id": "99"}))
         } else {
             ScriptedResponse::status(500)
@@ -243,8 +242,6 @@ async fn audit_insert_failure_on_first_rsvp_leaves_no_response_or_audit() {
     assert_eq!(counts(fixture.pool()).await, (0, 0, 0));
     mock.shutdown().await;
 
-    // Success control: with the fault removed, the same member's first write
-    // produces the expected response and exactly one audit row.
     remove_audit_fault(fixture.pool()).await;
     let mock = live_mock().await;
     run(fixture.pool(), &mock, &rsvp(901, "going")).await;
@@ -278,7 +275,6 @@ async fn audit_insert_failure_on_rsvp_rewrite_preserves_exact_prior_state() {
     let Some(fixture) = pool().await else {
         return;
     };
-    // Establish the preceding response and audit through the live path.
     let mock = live_mock().await;
     run(fixture.pool(), &mock, &rsvp(910, "going")).await;
     assert_eq!(
@@ -298,16 +294,11 @@ async fn audit_insert_failure_on_rsvp_rewrite_preserves_exact_prior_state() {
     let mock = live_mock().await;
     run(fixture.pool(), &mock, &rsvp(911, "interested")).await;
     assert_safe_refusal(&last_edit_content(&mock, EmbedKind::Danger));
-    // The exact prior response (status and timestamp) and the exact prior
-    // audit history survive: no replacement was partially committed.
     assert_eq!(stored_response(fixture.pool()).await, Some(before_response));
     assert_eq!(stored_audits(fixture.pool()).await, before_audits);
     assert_eq!(counts(fixture.pool()).await, (1, 1, 0));
     mock.shutdown().await;
 
-    // Success control: with the fault removed, the going -> interested rewrite
-    // lands with the changed receipt, and its audit row appends after the
-    // preserved history.
     remove_audit_fault(fixture.pool()).await;
     let mock = live_mock().await;
     run(fixture.pool(), &mock, &rsvp(912, "interested")).await;

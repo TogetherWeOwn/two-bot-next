@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Token-free Docker image smoke; only the container this script creates is removed."""
+# ci-skip: needs the built image; the container smoke job runs it with --self-test and IMAGE_ID; expires 2027-12-31
 
 import json
 import re
@@ -20,7 +20,7 @@ def validate(text):
     names = set()
     run_id = None
     for number, line in enumerate(lines, 1):
-        event = json.loads(line)  # Blank/plain-text lines fail too.
+        event = json.loads(line)
         if not isinstance(event, dict):
             raise AssertionError(f"line {number} is not an object")
         for key in ("ts", "level", "msg", "target"):
@@ -48,10 +48,8 @@ def smoke(image):
     name = "two-bot-json-smoke-" + uuid.uuid4().hex[:12]
     created = False
     try:
-        # No env-file, mounts, published ports, token, database, or network access.
         docker("create", "--name", name, "--network", "none", image)
         created = True
-        # Take the binary path from the image, not a hard-coded home directory.
         binary = docker("inspect", "--format", "{{index .Config.Entrypoint 0}}", name).strip()
         docker("start", name)
         deadline = time.monotonic() + 30
@@ -68,11 +66,11 @@ def smoke(image):
             if time.monotonic() >= deadline:
                 raise AssertionError("token-free container never became healthy")
             time.sleep(0.2)
-        docker("stop", "--time", "10", name)  # SIGTERM + graceful HTTP drain.
+        docker("stop", "--time", "10", name)
         exit_code = docker("inspect", "--format", "{{.State.ExitCode}}", name).strip()
         if exit_code != "0":
             raise AssertionError(f"container exited {exit_code}, expected graceful exit 0")
-        text = docker("logs", name)  # Combined stdout and stderr, every line checked.
+        text = docker("logs", name)
         count = validate(text)
         print(f"PASS: {count} JSON lines, token-free healthcheck and SIGTERM lifecycle")
     finally:

@@ -114,10 +114,6 @@ pub async fn supervise(
     status: SharedStatus,
     shutdown: watch::Receiver<bool>,
 ) -> Result<(), UnregisteredJob> {
-    // Fail fast before any task spawns: a name mismatch is a registration bug,
-    // not a runtime outcome, and must never surface as a supervisor-task panic.
-    // The guard is scoped: the read lock must be released before tasks spawn,
-    // or their first status write would block on it forever.
     {
         let statuses = status.read().await;
         check_registered(&jobs, &statuses)?;
@@ -162,13 +158,10 @@ async fn record_completion(
     result: Result<(), ErrorClass>,
 ) {
     let mut statuses = status.write().await;
-    // Spawn-time validation (`check_registered`, called by `supervise`) proves
-    // every supervised name resolves, and entries are never removed at runtime.
     let Some(current) = statuses.get_mut(name) else {
         unreachable!("supervise validated every job name at spawn: {name}");
     };
     current.running = false;
-    // Steam import is observed through readiness and logs within the scrape budget.
     let emit_metrics = name != crate::steam_jobs::NAME;
     match result {
         Ok(()) => {
@@ -219,16 +212,9 @@ async fn run_job(
     let mut cadence = job.cadence;
     let mut interval = cadence_interval(first_deadline, cadence);
     let mut recheck = cadence_interval(first_deadline + CADENCE_RECHECK, CADENCE_RECHECK);
-    // Scheduled instant of the tick that started the latest run: the anchor
-    // a reschedule counts the new cadence from. Before the first run, a
-    // changed cadence applies from the first tick instead of moving it.
     let mut last_run_tick: Option<Instant> = None;
     let mut active: Option<JoinHandle<Result<(), ErrorClass>>> = None;
     let mut completed_at = None;
-    // A live-cadence decrease that becomes due while an action runs cannot
-    // fire immediately (no overlap): remember one pending prompt run and
-    // re-arm it when the action completes, instead of deferring by a full
-    // new cadence. A single flag is enough because Skip collapses bursts.
     let mut pending_live_run = false;
     loop {
         tokio::select! {
@@ -251,20 +237,12 @@ async fn run_job(
                     if let Some(last_run) = last_run_tick {
                         let due = last_run + next;
                         if due > now {
-                            // This is an obsolete tick from the old cadence.
-                            // Do not run early just because the old interval
-                            // became ready before the cadence recheck.
                             interval = cadence_interval(due, next);
                             continue;
                         }
-                        // The new interval was already due. Run once now and
-                        // anchor the next tick to this prompt run, not the
-                        // stale timer deadline.
                         run_tick = now;
                         interval = cadence_interval(now + next, next);
                     } else {
-                        // Keep the first run immediate; use the new value for
-                        // the cadence after it.
                         interval = cadence_interval(deadline + next, next);
                     }
                 }
@@ -273,11 +251,7 @@ async fn run_job(
                     _ = stopped(&mut shutdown) => break,
                     statuses = status.write() => statuses,
                 };
-                // Cancellation may have arrived while the lock became available.
                 if *shutdown.borrow() || shutdown.has_changed().is_err() { break; }
-                // Spawn-time validation (`check_registered`, called by
-                // `supervise`) proves every supervised name resolves, and
-                // entries are never removed at runtime.
                 let Some(current) = statuses.get_mut(job.name) else {
                     unreachable!("supervise validated every job name at spawn: {}", job.name);
                 };
@@ -288,26 +262,17 @@ async fn run_job(
                 let action = Arc::clone(&job.action);
                 let timeout = job.timeout;
                 active = Some(tokio::spawn(async move {
-                    // Construct inside the task too: a panicking factory is isolated.
                     tokio::time::timeout(timeout, async move { action().await }).await
                         .unwrap_or(Err(ErrorClass::Timeout))
                 }));
             }
             _ = recheck.tick(), if job.cadence_source.is_some() => {
-                // Between ticks: a changed cadence reschedules the pending
-                // tick to last-run + new cadence. If that instant is already
-                // past, the run fires once promptly and the phase re-anchors
-                // at it (not at the stale grid, which consumers gating on
-                // their last actual run would still refuse); Skip collapses
-                // any further missed slots, so the job never bursts.
                 if let Some(next) = refreshed_cadence(&job.cadence_source, &mut cadence) {
                     let now = Instant::now();
                     let (first, prompt) = last_run_tick.map_or((first_deadline, false), |tick| {
                         let due = tick + next;
                         if due <= now { (now, true) } else { (due, false) }
                     });
-                    // An idle prompt fires through the reset interval itself;
-                    // only an active slot needs a remembered run for later.
                     pending_live_run = prompt && active.is_some();
                     interval = cadence_interval(first, next);
                 }

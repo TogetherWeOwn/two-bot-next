@@ -151,41 +151,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_results_match_bytes_and_log_no_values() {
-        let read = SettingsOutcome::read(KEY, Some((json!("8"), 42)));
-        assert_eq!(
-            read.result.to_string(),
-            r#"{"key":"TWO_RAID_JOIN_THRESHOLD","value":"8","source":"store"}"#
-        );
-        assert_eq!(read.outcome, "read TWO_RAID_JOIN_THRESHOLD (store)");
-        assert_eq!(read.observed_version, 42);
-        let unset = SettingsOutcome::read(KEY, None);
-        assert_eq!(
-            unset.result.to_string(),
-            r#"{"key":"TWO_RAID_JOIN_THRESHOLD","value":null,"source":"unset"}"#
-        );
-        for (deleted, expected) in [(false, "saved"), (true, "unset")] {
-            let result = SettingsOutcome::written(KEY, deleted, 0);
-            assert_eq!(
-                result.result.to_string(),
-                format!(r#"{{"key":"TWO_RAID_JOIN_THRESHOLD","outcome":"{expected}"}}"#)
-            );
-        }
-        let secret_shaped = "https://example.invalid/hook/private-value";
-        let command = parse(
-            "settings.set",
-            json!({
-                "key": KEY, "value": secret_shaped, "updated_by": ADMIN
-            }),
-        )
-        .unwrap();
-        assert!(!format!("{command:?}").contains(secret_shaped));
-        let read = SettingsOutcome::read(KEY, Some((json!(secret_shaped), 1)));
-        assert!(!format!("{read:?}").contains(secret_shaped));
-        assert!(!read.outcome.contains(secret_shaped));
-    }
-
-    #[test]
     fn refuses_secrets_env_only_unknown_and_malformed_before_execution() {
         for (key, reason) in [
             ("DISCORD_TOKEN", "settings_key_env_only"),

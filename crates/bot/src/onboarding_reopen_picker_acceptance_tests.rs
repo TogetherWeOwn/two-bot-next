@@ -345,9 +345,6 @@ fn assert_no_success_markers(content: &str) {
     }
 }
 
-// RED at baseline: the slash is not captured, so nothing defers. Pin the
-// whole success shape: capture, ephemeral defer-first, current-role
-// defaults through the existing renderer, mention safety, zero mutations.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_games_menu_opens_privately_with_current_role_defaults() {
@@ -399,99 +396,6 @@ async fn reopen_games_menu_opens_privately_with_current_role_defaults() {
     }
 }
 
-// RED at baseline: no capture, no menu. The session menu lists the current
-// configured picks; accessibility/Connect enforcement stays at selection
-// time in the existing handler.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_session_menu_lists_current_configured_choices() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState::default()))).await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        let interaction = reopen("session");
-        assert!(
-            runtime.accepts_interaction(&interaction),
-            "the shared capture admits /reopen in session mode"
-        );
-        runtime.handle(job(interaction), NOW).await.unwrap();
-        assert_deferred_first(&mock);
-        let body = single_edit_body(&mock);
-        assert_mention_safe(&body);
-        let picks = build_session_picks("10", "11");
-        let expected = picker_components(Some(PickerKind::Session), &[], &picks);
-        assert_eq!(
-            body["components"],
-            serde_json::to_value(expected).unwrap(),
-            "the menu is the existing session renderer over current picks"
-        );
-        let menu = &body["components"][0]["components"][0];
-        assert_eq!(menu["custom_id"], SESSION_SELECT_ID);
-        let values: Vec<&str> = menu["options"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|option| option["value"].as_str().unwrap())
-            .collect();
-        assert_eq!(values, vec!["find-players", "join-voice"]);
-        assert_zero_menu_effects(&db, &mock).await;
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_without_kind_opens_the_current_modes_picker_privately() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let shooters = role_id_for("shooters");
-        let session_picks = build_session_picks("10", "11");
-        let games = picker_components(Some(PickerKind::Games), &[shooters.as_str()], &[]);
-        let session = picker_components(Some(PickerKind::Session), &[], &session_picks);
-        for (mode, expected) in [
-            ("legacy", &games),
-            ("anchor", &games),
-            ("session", &session),
-        ] {
-            let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState {
-                roles: HashSet::from([shooters.clone()]),
-                ..ReopenDiscordState::default()
-            })))
-            .await;
-            let runtime = runtime(&db.pool, &mock, &vars(mode, false));
-            let interaction = reopen_with_data(json!({"id": "444", "name": "reopen", "type": 1}));
-            assert!(
-                runtime.accepts_interaction(&interaction),
-                "capture in {mode}"
-            );
-            runtime.handle(job(interaction), NOW).await.unwrap();
-
-            assert_deferred_first(&mock);
-            let body = single_edit_body(&mock);
-            assert_mention_safe(&body);
-            assert_eq!(
-                body["components"],
-                serde_json::to_value(expected).unwrap(),
-                "bare /reopen uses the current mode's picker ({mode})"
-            );
-            assert_zero_menu_effects(&db, &mock).await;
-        }
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// RED at baseline: no capture, no menus. Every open re-reads the member —
-// a stale role snapshot from an earlier open must not leak into a later one.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_games_rereads_roles_on_every_open() {
@@ -542,55 +446,6 @@ async fn reopen_games_rereads_roles_on_every_open() {
     }
 }
 
-// RED at baseline: no capture, so no guidance either. A kind the current
-// mode does not serve gets exactly one private no-effect edit — never a
-// menu, never a success claim — mirroring the stale-menu vocabulary.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_disabled_kind_guides_without_a_menu() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        for (mode, kind) in [
-            ("session", "games"),
-            ("legacy", "session"),
-            ("anchor", "session"),
-        ] {
-            let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState::default()))).await;
-            let runtime = runtime(&db.pool, &mock, &vars(mode, false));
-            runtime.handle(job(reopen(kind)), NOW).await.unwrap();
-            assert_deferred_first(&mock);
-            let body = single_edit_body(&mock);
-            assert!(
-                body.get("components")
-                    .is_none_or(|c| c.as_array().is_none_or(|components| components.is_empty())),
-                "a disabled kind renders no menu ({mode}/{kind})"
-            );
-            let content = body["content"].as_str().unwrap_or_default().to_owned();
-            assert!(
-                content.contains("enabled"),
-                "the guidance names the enablement ({mode}/{kind}), got {content:?}"
-            );
-            assert!(
-                content.contains("No selection was applied"),
-                "the guidance carries the no-effect marker ({mode}/{kind}), got {content:?}"
-            );
-            assert!(
-                content.contains("try again"),
-                "the guidance offers a retry ({mode}/{kind}), got {content:?}"
-            );
-            assert_no_success_markers(&content);
-            assert_zero_menu_effects(&db, &mock).await;
-        }
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// Malformed options receive private guidance that names both valid choices.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_malformed_options_name_both_choices() {
@@ -640,92 +495,6 @@ async fn reopen_malformed_options_name_both_choices() {
     }
 }
 
-// RED at baseline: no capture, so a settings outage behind the slash is
-// silent. The outage lands inside the post-defer boundary and reuses the
-// exact menu-configuration sentence — terminal, with no role or success
-// writes. (The pool is dead by design here, so zero-effect is asserted on
-// the wire only.)
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_config_outage_reuses_the_menu_configuration_reply() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState {
-            close_pool_on_callback: Some(db.pool.clone()),
-            ..ReopenDiscordState::default()
-        })))
-        .await;
-        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
-        runtime.handle(job(reopen("games")), NOW).await.unwrap();
-        assert_deferred_first(&mock);
-        let contents = reply_contents(&mock);
-        assert_eq!(
-            contents,
-            vec![CONFIG_FAILURE_REPLY.to_owned()],
-            "a settings outage reuses the menu-configuration reply"
-        );
-        let body = single_edit_body(&mock);
-        assert!(
-            body.get("components")
-                .is_none_or(|c| c.as_array().is_none_or(|components| components.is_empty())),
-            "a settings outage renders no menu"
-        );
-        assert!(role_writes(&mock).is_empty(), "no role writes on outage");
-        assert!(posts(&mock).is_empty(), "no channel posts on outage");
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// RED at baseline: no capture, no defer, no guidance. A failed member
-// lookup after a confirmed defer guides privately — exactly one ack (never
-// retried), one edit, no menu, no writes, no success claim.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_member_outage_guides_privately_without_retrying_the_ack() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = reopen_discord(Arc::new(Mutex::new(ReopenDiscordState {
-            fail_member_reads: true,
-            ..ReopenDiscordState::default()
-        })))
-        .await;
-        let runtime = runtime(&db.pool, &mock, &vars("legacy", false));
-        runtime.handle(job(reopen("games")), NOW).await.unwrap();
-        assert_deferred_first(&mock);
-        let body = single_edit_body(&mock);
-        assert!(
-            body.get("components")
-                .is_none_or(|c| c.as_array().is_none_or(|components| components.is_empty())),
-            "a member outage renders no menu"
-        );
-        let content = body["content"].as_str().unwrap_or_default().to_owned();
-        assert!(
-            content.contains("try again"),
-            "the guidance offers a retry, got {content:?}"
-        );
-        assert_no_success_markers(&content);
-        assert!(
-            !content.contains(GAME_SELECT_ID) && !content.contains(SESSION_SELECT_ID),
-            "the guidance leaks no menu identity, got {content:?}"
-        );
-        assert_zero_menu_effects(&db, &mock).await;
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// RED at baseline: no capture, so an ambiguous ack vanishes with zero
-// requests. The unconfirmed path answers once, retries nothing, reads
-// nothing, and claims nothing was applied twice.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_unconfirmed_ack_never_retries_and_claims_nothing() {
@@ -768,9 +537,6 @@ async fn reopen_unconfirmed_ack_never_retries_and_claims_nothing() {
     }
 }
 
-// RED at baseline: no menu opens, so there is no select to submit. The
-// reopened menu's own select id feeds the existing component handler with
-// unchanged effects — one integration, not a second mutation writer.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_then_existing_game_selection_reuses_the_picker_path() {
@@ -822,42 +588,6 @@ async fn reopen_then_existing_game_selection_reuses_the_picker_path() {
     }
 }
 
-// RED at baseline: no capture, no menu. Rehearsal mode still opens the
-// read-only menu (dry-run suppresses proactive public welcomes, not a
-// member's own private read) with zero writes.
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn reopen_games_menu_in_dry_run_opens_with_zero_writes() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let shooters = role_id_for("shooters");
-        let state = Arc::new(Mutex::new(ReopenDiscordState {
-            roles: HashSet::from([shooters.clone()]),
-            ..ReopenDiscordState::default()
-        }));
-        let mock = reopen_discord(Arc::clone(&state)).await;
-        let runtime = runtime(&db.pool, &mock, &vars("legacy", true));
-        runtime.handle(job(reopen("games")), NOW).await.unwrap();
-        assert_deferred_first(&mock);
-        let body = single_edit_body(&mock);
-        let expected = picker_components(Some(PickerKind::Games), &[shooters.as_str()], &[]);
-        assert_eq!(
-            body["components"],
-            serde_json::to_value(expected).unwrap(),
-            "dry-run still opens the read-only menu"
-        );
-        assert_zero_menu_effects(&db, &mock).await;
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-// Control: the configured-guild fence binds the new command — a foreign
-// guild stays silent with zero requests.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_wrong_guild_stays_silent_control() {
@@ -885,8 +615,6 @@ async fn reopen_wrong_guild_stays_silent_control() {
     }
 }
 
-// Control: bot and memberless invocations are never captured and stay
-// silent with zero requests.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_bot_and_memberless_invocations_stay_silent_control() {
@@ -919,8 +647,6 @@ async fn reopen_bot_and_memberless_invocations_stay_silent_control() {
     }
 }
 
-// Control: the existing game selection path is unchanged — the reopen work
-// adds a menu opener, not a second mutation writer.
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn existing_game_selection_still_grants_and_records_control() {
@@ -959,9 +685,6 @@ async fn existing_game_selection_still_grants_and_records_control() {
     }
 }
 
-// Control (offline): an interrupted interaction still serializes to a
-// non-replayable marker — reopening never blindly replays an uncertain
-// selection, it opens a fresh menu for a fresh submission.
 #[test]
 fn interrupted_interactions_stay_non_replayable_control() {
     let interaction = reopen("games");

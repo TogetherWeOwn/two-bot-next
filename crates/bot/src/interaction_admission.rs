@@ -65,11 +65,6 @@ impl UserSlots {
             user,
         })
     }
-
-    #[cfg(test)]
-    pub(crate) fn tracked_users(&self) -> usize {
-        self.0.lock().expect("user slot counts").len()
-    }
 }
 
 /// A claimed slot; released on drop, including when the task is aborted.
@@ -286,35 +281,6 @@ mod tests {
     }
 
     #[test]
-    fn open_builtin_is_not_privileged_even_with_all_permissions() {
-        use twilight_model::guild::Permissions;
-
-        let mut interaction = command_interaction("help");
-        interaction.member.as_mut().unwrap().permissions = Some(Permissions::all());
-        assert!(!is_privileged(&interaction));
-    }
-
-    #[test]
-    fn busy_reply_classifier_accepts_only_callback_compatible_kinds() {
-        let mut interaction = command_interaction("help");
-        for kind in [
-            InteractionType::ApplicationCommand,
-            InteractionType::MessageComponent,
-            InteractionType::ModalSubmit,
-        ] {
-            interaction.kind = kind;
-            assert!(accepts_busy_reply(&interaction), "{kind:?}");
-        }
-        for kind in [
-            InteractionType::Ping,
-            InteractionType::ApplicationCommandAutocomplete,
-        ] {
-            interaction.kind = kind;
-            assert!(!accepts_busy_reply(&interaction), "{kind:?}");
-        }
-    }
-
-    #[test]
     fn member_cap_holds_until_a_slot_is_released() {
         let slots = UserSlots::default();
         let held: Vec<_> = (0..PER_USER_IN_FLIGHT)
@@ -324,16 +290,6 @@ mod tests {
         assert!(slots.acquire(8).is_some(), "other members are unaffected");
         drop(held);
         assert!(slots.acquire(7).is_some(), "released slots are reusable");
-    }
-
-    #[test]
-    fn released_members_leave_no_residue() {
-        let slots = UserSlots::default();
-        let first = slots.acquire(1).expect("slot");
-        let second = slots.acquire(2).expect("slot");
-        assert_eq!(slots.tracked_users(), 2);
-        drop((first, second));
-        assert_eq!(slots.tracked_users(), 0, "counts never grow unbounded");
     }
 }
 

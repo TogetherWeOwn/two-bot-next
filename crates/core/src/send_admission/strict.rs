@@ -5,8 +5,6 @@ impl PgSendAdmission {
         &self,
     ) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         Box::pin(async move {
-            // This autocommitted statement arms the fence before returning a permit.
-            // An unacknowledged commit is never permission to send.
             let row = sqlx::query(
                 "INSERT INTO public.discord_send_admission \
                    (token_key, in_flight, generation, in_flight_since_ms, pending_settlement_generation) \

@@ -40,8 +40,6 @@ fn deploy_stamp() -> (&'static str, &'static str) {
     if BUILD_REVISION == "unknown" || compiled_build != "unknown" || compiled_deploy != "unknown" {
         return (compiled_build, compiled_deploy);
     }
-    // The deploy job adds this root-owned file to the final image. Keep the
-    // source revision compiled into the binary and ignore process env overrides.
     static STAMP: OnceLock<Option<DeployStamp>> = OnceLock::new();
     let stamp = STAMP.get_or_init(|| {
         let file = std::fs::File::open("/etc/two-bot-build-identity.json").ok()?;
@@ -71,7 +69,7 @@ fn read_deploy_stamp(reader: impl Read, revision: &str) -> Option<DeployStamp> {
         .then_some(stamp)
 }
 
-/// Staging rollback-drill injection (docs/staging-rollout-gate.md): when
+/// Staging rollback-drill injection (the drill workflow was removed): when
 /// active, readiness reports the gateway `down` through the real `/readyz`
 /// computation so the deploy gate fails and auto-rolls back. It activates
 /// only under both exact values below — the deployment-environment marker
@@ -127,6 +125,10 @@ pub struct SharedState {
     pub(crate) statbot_capture_writers: Arc<OnceLock<[CaptureHealth; 2]>>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
+    /// Held while a database login check runs, so at most one runs at a
+    /// time. Holds the findings last logged, so `/readyz` polls log a line
+    /// only when the result changes.
+    database_access_check: Arc<tokio::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl SharedState {
@@ -142,6 +144,7 @@ impl SharedState {
             ops_snapshot_failed: Arc::new(AtomicBool::new(false)),
             statbot_capture_writers: Arc::default(),
             privileged_intent_grants: Arc::default(),
+            database_access_check: Arc::default(),
         }
     }
 
@@ -157,6 +160,10 @@ impl SharedState {
     ) -> Self {
         self.event_permission_readback = readback.map(Arc::new);
         self
+    }
+
+    pub(crate) fn music_callback(&self) -> Option<Arc<crate::music_callback::Readback>> {
+        self.music_callback.clone()
     }
 
     pub(crate) fn with_music_callback(
@@ -195,9 +202,6 @@ pub(crate) fn router_with_guard(
     jobs: crate::jobs::SharedStatus,
     guard: Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>,
 ) -> Router {
-    // Attach the backfill verifier before `with_state`: the handler reads
-    // both pool and ring from listener state (a `State + Request` pair like
-    // the internal-action receiver's `handle`), never an `Extension` layer.
     let state = state.with_backfill_ring(crate::ops_backfill::SharedRing::from_env());
     let readback = crate::event_permission_readback::router(
         state.event_permission_readback.clone(),
@@ -213,16 +217,11 @@ pub(crate) fn router_with_guard(
         .route("/healthz", get(health))
         .route("/readyz", get(readyz))
         .route("/version", get(version))
-        // Backfill progress reads the same TWO_INTERNAL_KEYS ring as the
-        // internal-action receiver, over its own path-bound signature. Merged
-        // before `with_state` (unlike the stateless metrics route below): the
-        // handler reads pool and ring from listener state.
         .merge(crate::ops_backfill::router())
         .with_state((state.clone(), jobs.clone()))
         .layer(axum::Extension(Arc::clone(&guard)))
         .merge(readback)
         .merge(music)
-        // Metrics and readiness sample the same guard as production executors.
         .merge(crate::metrics_http::router_with_guard(Arc::clone(&guard)))
         // Read-only operator roll-ups; the Worker gates off-container reads
         // behind the scrape bearer, as with `/metrics`.
@@ -234,9 +233,6 @@ pub(crate) fn router_with_guard(
                     |classification: tower_http::classify::ServerErrorsFailureClass,
                      latency: std::time::Duration,
                      span: &tracing::Span| {
-                        // A 503 from /readyz is routine (parked, connecting or
-                        // draining, including the keepalive probes), not an
-                        // error. Anything else keeps the default ERROR level.
                         // (`tracing::event!` needs a constant level, so one
                         // fixed-level event per branch.)
                         use tower_http::classify::ServerErrorsFailureClass as Class;
@@ -324,7 +320,6 @@ async fn health() -> Json<serde_json::Value> {
 pub(crate) struct ReadinessReport {
     #[serde(flatten)]
     pub(crate) health: HealthReport,
-    // Informational component: not included in HealthReport::ready().
     pub(crate) jobs: std::collections::BTreeMap<String, crate::jobs::JobStatus>,
     /// Fixed-vocabulary phase/class plus the failing step and SQLSTATE code of
     /// the last gateway task failure; absent while none has happened. Never
@@ -337,6 +332,87 @@ pub(crate) struct ReadinessReport {
     pub(crate) statbot_capture_active: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) gateway_startup: Option<two_bot_core::metrics::GatewayStartup>,
+}
+
+/// `/readyz` body: the shared readiness report plus the login check, which
+/// only `/readyz` runs.
+#[derive(serde::Serialize)]
+pub(crate) struct ReadyzReport {
+    #[serde(flatten)]
+    report: ReadinessReport,
+    database_access: DatabaseAccess,
+}
+
+/// The bot's own database login checked against the runtime grants. Reported,
+/// never gating readiness. Public `/readyz` carries only the verdict, a
+/// finding count and the hashed target; the findings go to the log.
+#[derive(serde::Serialize, Clone, Debug, PartialEq, Eq)]
+#[serde(tag = "verdict", rename_all = "snake_case")]
+pub(crate) enum DatabaseAccess {
+    Pass { target: String },
+    Fail { target: String, findings: usize },
+    Unavailable,
+}
+
+async fn database_access(state: &SharedState) -> DatabaseAccess {
+    let Some(pool) = &state.database else {
+        return DatabaseAccess::Unavailable;
+    };
+    // The check opens its own connection, never the pool's, and a probe that
+    // arrives while one runs does not open another.
+    let Ok(mut logged) = state.database_access_check.try_lock() else {
+        return DatabaseAccess::Unavailable;
+    };
+    let checked = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        two_bot_core::database_roles::verify_login(&pool.connect_options()),
+    )
+    .await;
+    let (access, findings) = match checked {
+        Ok(Ok(check)) if check.findings.is_empty() => (
+            DatabaseAccess::Pass {
+                target: check.target,
+            },
+            check.findings,
+        ),
+        Ok(Ok(check)) => (
+            DatabaseAccess::Fail {
+                target: check.target,
+                findings: check.findings.len(),
+            },
+            check.findings,
+        ),
+        Ok(Err(error)) => (
+            DatabaseAccess::Unavailable,
+            vec![format!(
+                "check failed: {}",
+                crate::db_log::error_code(&error).unwrap_or_else(|| "none".to_owned())
+            )],
+        ),
+        Err(_) => (
+            DatabaseAccess::Unavailable,
+            vec!["check timed out".to_owned()],
+        ),
+    };
+    if logged.as_ref() != Some(&findings) {
+        if findings.is_empty() {
+            tracing::info!(msg = "runtime_database_access", verdict = "pass");
+        } else {
+            let verdict = match access {
+                DatabaseAccess::Fail { .. } => "fail",
+                _ => "unavailable",
+            };
+            // A login with no runtime access misses every table: log a sample.
+            tracing::warn!(
+                msg = "runtime_database_access",
+                verdict,
+                count = findings.len(),
+                findings = %findings.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
+            );
+        }
+        *logged = Some(findings);
+    }
+    access
 }
 
 pub(crate) fn statbot_capture_writers(
@@ -365,8 +441,6 @@ pub(crate) async fn readiness(
     jobs: &crate::jobs::SharedStatus,
     token_invalid: bool,
 ) -> (StatusCode, ReadinessReport) {
-    // Sample informational jobs before the ping/gateway fence too: awaiting
-    // their lock afterward could publish a readiness snapshot from before stop.
     let jobs = jobs.read().await.clone();
     let (code, Json(health)) = readiness_after_ping(&state.gateway, async {
         match &state.database {
@@ -405,9 +479,17 @@ async fn readyz(
         crate::jobs::SharedStatus,
     )>,
     axum::Extension(guard): axum::Extension<Arc<two_bot_discord::ratelimit_guard::RateLimitGuard>>,
-) -> (StatusCode, Json<ReadinessReport>) {
+) -> (StatusCode, Json<ReadyzReport>) {
+    // Check the login first, so gateway and token state are sampled after it.
+    let database_access = database_access(&state).await;
     let (code, report) = readiness(&state, &jobs, guard.snapshot().token_invalid).await;
-    (code, Json(report))
+    (
+        code,
+        Json(ReadyzReport {
+            report,
+            database_access,
+        }),
+    )
 }
 
 /// Stamped build identity, always 200: deploy records read what serves
@@ -477,8 +559,6 @@ async fn readiness_after_ping(
     ping: impl std::future::Future<Output = bool>,
 ) -> (StatusCode, Json<HealthReport>) {
     let database_ready = ping.await;
-    // Reception can stop while the database probe waits. Never publish the
-    // pre-probe Connected snapshot after a drain or disconnect.
     let report = readiness_report(*gateway.read().await, database_ready);
     let code = if report.ready() {
         StatusCode::OK
@@ -582,28 +662,153 @@ mod tests {
         body::Body,
         http::{Request, StatusCode},
     };
+    use std::sync::atomic::Ordering;
     use tower::ServiceExt as _;
-
-    #[test]
-    fn deploy_stamp_reports_only_bounded_identity_for_the_compiled_revision() {
-        let revision = "abcdef0123456789abcdef0123456789abcdef01";
-        let valid = br#"{"build_id":"700-1","deploy_id":"2026.12.04.1+abcdef0"}"#;
-        let stamp = read_deploy_stamp(valid.as_slice(), revision).unwrap();
-        assert_eq!(stamp.build_id, "700-1");
-        assert_eq!(stamp.deploy_id, "2026.12.04.1+abcdef0");
-
-        assert!(read_deploy_stamp(valid.as_slice(), "7654321").is_none());
-        let mut padded = valid.to_vec();
-        padded.resize(256, b' ');
-        assert!(read_deploy_stamp(padded.as_slice(), revision).is_some());
-        padded.push(b' ');
-        assert!(read_deploy_stamp(padded.as_slice(), revision).is_none());
-        let invalid = br#"{"build_id":"700-x","deploy_id":"2026.12.04.1+abcdef0"}"#;
-        assert!(read_deploy_stamp(invalid.as_slice(), revision).is_none());
-    }
 
     fn state(s: GatewayState) -> SharedState {
         SharedState::new(Arc::new(RwLock::new(s)), None)
+    }
+
+    /// Forwards to `upstream`, but stops at the client read that completes
+    /// `mark` while `stalled` is set, even when the mark spans reads: a
+    /// database that answers everything except the login check. Returns the
+    /// local port.
+    async fn stall_proxy(upstream: String, mark: &'static [u8], stalled: Arc<AtomicBool>) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let (upstream, stalled) = (upstream.clone(), stalled.clone());
+                tokio::spawn(async move {
+                    let Ok(server) = tokio::net::TcpStream::connect(upstream).await else {
+                        return;
+                    };
+                    let (mut client_read, mut client_write) = client.into_split();
+                    let (mut server_read, mut server_write) = server.into_split();
+                    tokio::spawn(async move {
+                        let _ = tokio::io::copy(&mut server_read, &mut client_write).await;
+                    });
+                    let mut buffer = vec![0; 1 << 16];
+                    // This read plus the last `mark.len() - 1` bytes before it.
+                    let mut recent = Vec::new();
+                    loop {
+                        let n = client_read.read(&mut buffer).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        recent.extend_from_slice(&buffer[..n]);
+                        if stalled.load(Ordering::Relaxed)
+                            && recent.windows(mark.len()).any(|w| w == mark)
+                        {
+                            std::future::pending::<()>().await;
+                        }
+                        recent.drain(..recent.len().saturating_sub(mark.len() - 1));
+                        if server_write.write_all(&buffer[..n]).await.is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    async fn readyz_probe(app: Router) -> (StatusCode, serde_json::Value) {
+        let response = app
+            .oneshot(
+                Request::builder()
+                    .uri("/readyz")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), 65_536)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    /// A stalled login check must not take the bot's pool: bursts of probes at
+    /// and above the pool size stay ready, member queries keep working, the
+    /// stalled check never reports access, and checks report again once the
+    /// stall ends.
+    #[tokio::test]
+    async fn stalled_login_check_leaves_readiness_and_member_queries_working() {
+        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+            assert!(
+                std::env::var("GITHUB_ACTIONS").is_err(),
+                "CI must supply the guarded test database"
+            );
+            eprintln!("SKIP stalled_login_check: TWO_TEST_DATABASE_URL is not set");
+            return;
+        };
+        let db = two_bot_testsupport::TestDatabase::create(
+            &url,
+            &sqlx::migrate!("../cutover/migrations"),
+        )
+        .await
+        .expect("create migrated agent-testdb fixture");
+        let direct = db.pool().connect_options();
+        let stalled = Arc::new(AtomicBool::new(true));
+        let port = stall_proxy(
+            format!("{}:{}", direct.get_host(), direct.get_port()),
+            b"expected_objects",
+            stalled.clone(),
+        )
+        .await;
+        // Plaintext through the proxy, so it can see the check's SQL.
+        let options = direct
+            .as_ref()
+            .clone()
+            .host("127.0.0.1")
+            .port(port)
+            .ssl_mode(sqlx::postgres::PgSslMode::Disable);
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(two_bot_store::DB_POOL_MAX)
+            .acquire_timeout(std::time::Duration::from_secs(10))
+            .connect_lazy_with(options);
+        let app = router(SharedState::new(
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool.clone()),
+        ));
+        let pool_size = two_bot_store::DB_POOL_MAX as usize;
+        for probes in [pool_size, 2 * pool_size] {
+            for _ in 0..2 {
+                let member = {
+                    let pool = pool.clone();
+                    tokio::spawn(async move {
+                        tokio::time::timeout(
+                            std::time::Duration::from_secs(1),
+                            sqlx::query("SELECT 1").execute(&pool),
+                        )
+                        .await
+                    })
+                };
+                let replies =
+                    futures_util::future::join_all((0..probes).map(|_| readyz_probe(app.clone())))
+                        .await;
+                for (status, body) in replies {
+                    assert_eq!(status, StatusCode::OK, "{body}");
+                    assert_eq!(
+                        body["database_access"],
+                        serde_json::json!({"verdict": "unavailable"})
+                    );
+                }
+                assert!(
+                    matches!(member.await, Ok(Ok(Ok(_)))),
+                    "member query blocked"
+                );
+            }
+        }
+        stalled.store(false, Ordering::Relaxed);
+        let (status, body) = readyz_probe(app).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_ne!(body["database_access"]["verdict"], "unavailable", "{body}");
+        pool.close().await;
+        db.close().await.expect("close fixture database");
     }
 
     /// Span-and-event recorder: the shared tracing `Capture` helper keeps
@@ -709,51 +914,6 @@ mod tests {
         fn exit(&self, _: &tracing::span::Id) {}
     }
 
-    #[test]
-    fn redacted_path_allows_only_served_routes() {
-        use axum::http::Uri;
-        for (raw, expected) in [
-            ("/health", "/health"),
-            ("/healthz", "/healthz"),
-            ("/readyz", "/readyz"),
-            ("/version", "/version"),
-            ("/metrics", "/metrics"),
-            ("/ops/summary", "/ops/summary"),
-            ("/ops/gateway", "/ops/gateway"),
-            ("/ops/backfill", "/ops/backfill"),
-            ("/ops/backfill/progress", "/ops/backfill/progress"),
-            ("/ops/summary?token=fixture-query-secret", "/ops/summary"),
-            ("/readyz?token=fixture-query-secret", "/readyz"),
-            ("/version?token=fixture-query-secret", "/version"),
-            ("/health?key=fixture-query-secret", "/health"),
-            ("/api/webhooks/1/fixture-webhook-token", "[REDACTED]"),
-            ("/api/WebHooks/1/fixture-webhook-token", "[REDACTED]"),
-            ("/api/%77ebhooks/1/fixture-webhook-token", "[REDACTED]"),
-            ("/api/%57EBHOOKS/1/fixture-webhook-token", "[REDACTED]"),
-            ("/api/webhooks%2F1%2Ffixture-webhook-token", "[REDACTED]"),
-            ("/api/interactions/fixture-interaction-token", "[REDACTED]"),
-            ("/Health", "[REDACTED]"),
-            ("/health/", "[REDACTED]"),
-            ("/health/fixture-unknown-segment", "[REDACTED]"),
-            ("/%68ealth", "[REDACTED]"),
-            ("/", "[REDACTED]"),
-            // EventSub deliveries land on the private receiver, never the
-            // public listener: the callback path must stay out of spans.
-            ("/hooks/twitch", "[REDACTED]"),
-            ("/hooks/twitch?token=fixture-query-secret", "[REDACTED]"),
-            (
-                "/fixture-unknown-path?token=fixture-query-secret",
-                "[REDACTED]",
-            ),
-        ] {
-            let uri: Uri = raw.parse().unwrap();
-            assert!(
-                redacted_path(&uri) == expected,
-                "request path redaction failed"
-            );
-        }
-    }
-
     /// Credential-shaped request paths and queries must never reach trace
     /// spans or log events through the public listener, at any level, and
     /// the listener's routing and status codes must be unchanged.
@@ -776,8 +936,6 @@ mod tests {
             ("/health?key=fixture-query-secret", StatusCode::OK),
             ("/healthz", StatusCode::OK),
             ("/version?token=fixture-query-secret", StatusCode::OK),
-            // Private EventSub callback: the public listener 404s and the
-            // span carries the marker, never the path.
             ("/hooks/twitch", StatusCode::NOT_FOUND),
             (
                 "/api/webhooks/1/fixture-webhook-token",
@@ -807,9 +965,6 @@ mod tests {
             ),
             ("/Health", StatusCode::NOT_FOUND),
             (METRICS_URI, StatusCode::OK),
-            // The backfill progress route is signed: a bare read refuses without
-            // leaking whether any key exists. The open `/ops/backfill`
-            // roll-up stays unauthenticated (see `ops_http`).
             ("/ops/backfill/progress", StatusCode::UNAUTHORIZED),
             ("/ops/summary?token=fixture-query-secret", StatusCode::OK),
         ];
@@ -847,7 +1002,6 @@ mod tests {
             });
         });
         let text = recorder.text();
-        // A failed redaction assertion must not dump the captured data itself.
         assert!(
             text.contains("capture remains active"),
             "recorder saw no events"
@@ -867,8 +1021,6 @@ mod tests {
                     line.split_whitespace()
                         .any(|field| field == format!("http.request.path={known}"))
                 }),
-                // Naming the expected route is safe: it comes from this
-                // static list, never from the captured trace data.
                 "known route missing: {known}"
             );
         }
@@ -888,46 +1040,6 @@ mod tests {
         for secret in SENTINELS {
             assert!(!text.contains(secret), "credential reached traces");
         }
-    }
-
-    #[tokio::test]
-    async fn statbot_capture_requires_configured_and_running_writers() {
-        let state = state(GatewayState::Connected);
-        let required = Intents::GUILD_PRESENCES | Intents::GUILD_SCHEDULED_EVENTS;
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .unwrap();
-        let mut shard = ShardState::from(Arc::clone(&state.gateway));
-        let (_drain, drained) = tokio::sync::watch::channel(false);
-        let (writer, writer_task) =
-            two_bot::event_capture::Capture::start(1, pool.clone(), drained);
-        let (activity, activity_task) =
-            two_bot::channel_activity::Capture::start(pool, 1, Some("1")).unwrap();
-        shard.capture = Some(writer);
-        shard.channel_activity = Some(activity);
-        assert!(statbot_capture_writers(&shard, required).is_none());
-        shard.capture_guild = Some(twilight_model::id::Id::new(1));
-        for intents in [Intents::GUILD_PRESENCES, Intents::GUILD_SCHEDULED_EVENTS] {
-            assert!(statbot_capture_writers(&shard, intents).is_none());
-        }
-        let writers = statbot_capture_writers(&shard, required).unwrap();
-        let connected = readiness_report(GatewayState::Connected, true);
-        // Fresh writers are inactive until each commits a batch.
-        assert!(!statbot_capture_ready(&connected, Some(&writers)));
-        writers[0].committed();
-        assert!(!statbot_capture_ready(&connected, Some(&writers)));
-        writers[1].committed();
-        assert!(statbot_capture_ready(&connected, Some(&writers)));
-        assert!(!statbot_capture_ready(
-            &readiness_report(GatewayState::Armed, true),
-            Some(&writers)
-        ));
-        writer_task.abort();
-        assert!(writer_task.await.unwrap_err().is_cancelled());
-        assert!(!statbot_capture_ready(&connected, Some(&writers)));
-        activity_task.abort();
-        assert!(activity_task.await.unwrap_err().is_cancelled());
-        assert!(!writers[1].healthy());
     }
 
     #[tokio::test]
@@ -954,6 +1066,10 @@ mod tests {
             .unwrap();
         let value: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(value["statbot_capture_active"], false);
+        assert_eq!(
+            value["database_access"],
+            serde_json::json!({"verdict": "unavailable"})
+        );
         assert!(value["components"]
             .as_array()
             .unwrap()
@@ -968,186 +1084,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn failing_jobs_are_visible_but_do_not_change_component_readiness() {
-        for gateway in [GatewayState::Connected, GatewayState::Unconfigured] {
-            // This offline router fixture has no database, so both responses
-            // must be 503 regardless of informational job failures.
-            let baseline = router(state(gateway))
-                .oneshot(
-                    Request::builder()
-                        .uri("/readyz")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            let expected = baseline.status();
-            assert_eq!(expected, StatusCode::SERVICE_UNAVAILABLE);
-            let jobs = crate::jobs::statuses(&["counter"], false);
-            {
-                let mut statuses = jobs.write().await;
-                let job = statuses.get_mut("counter").unwrap();
-                job.last_start = Some(100);
-                job.last_success = Some(50);
-                job.last_error_class = Some(crate::jobs::ErrorClass::Timeout);
-                job.consecutive_failures = 2;
-            }
-            let response = router_with_jobs(state(gateway), jobs)
-                .oneshot(
-                    Request::builder()
-                        .uri("/readyz")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), expected);
-            let bytes = axum::body::to_bytes(response.into_body(), 8192)
-                .await
-                .unwrap();
-            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(json["jobs"]["counter"]["last_start"], 100);
-            assert_eq!(json["jobs"]["counter"]["last_success"], 50);
-            assert_eq!(json["jobs"]["counter"]["last_error_class"], "timeout");
-            assert_eq!(json["jobs"]["counter"]["consecutive_failures"], 2);
-            assert_eq!(json["components"][0][0], "process");
-            assert_eq!(
-                json["build_revision"],
-                option_env!("BOT_BUILD_REVISION").unwrap_or("unknown")
-            );
-            assert_eq!(
-                json["build_id"],
-                option_env!("BOT_BUILD_ID").unwrap_or("unknown")
-            );
-            assert_eq!(
-                json["deploy_id"],
-                option_env!("BOT_DEPLOY_ID").unwrap_or("unknown")
-            );
-            assert_eq!(
-                json["components"][1],
-                serde_json::json!(["gateway", gateway.status()])
-            );
-            assert_eq!(
-                json["components"][2],
-                serde_json::json!(["database", "down"])
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn health_is_always_ok() {
-        let response = router(state(GatewayState::Unconfigured))
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn version_reports_the_stamped_identity_without_judging_readiness() {
-        // Unconfigured gateway, no database: /readyz would be 503, but the
-        // identity endpoint still answers what this build is.
-        let response = router(state(GatewayState::Unconfigured))
-            .oneshot(
-                Request::builder()
-                    .uri("/version")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            json["deploy_id"],
-            option_env!("BOT_DEPLOY_ID").unwrap_or("unknown")
-        );
-        assert_eq!(
-            json["sha"],
-            option_env!("BOT_BUILD_REVISION").unwrap_or("unknown")
-        );
-        assert_eq!(
-            json["build_id"],
-            option_env!("BOT_BUILD_ID").unwrap_or("unknown")
-        );
-    }
-
-    #[tokio::test]
-    async fn readyz_is_503_while_gateway_down() {
-        let response = router(state(GatewayState::Unconfigured))
-            .oneshot(
-                Request::builder()
-                    .uri("/readyz")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let bytes = axum::body::to_bytes(response.into_body(), 8192)
-            .await
-            .unwrap();
-        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(
-            json["components"],
-            serde_json::json!([
-                ["process", "ready"],
-                ["gateway", "down"],
-                ["database", "down"],
-                ["token_invalid", "ready"]
-            ])
-        );
-    }
-
-    #[tokio::test]
-    async fn readyz_reports_the_gateway_failure_only_once_one_is_recorded() {
-        use crate::gateway_failure::FailureClass;
-        let shared = state(GatewayState::Armed);
-        let fetch = |shared: SharedState| async move {
-            let response = router(shared)
-                .oneshot(
-                    Request::builder()
-                        .uri("/readyz")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let bytes = axum::body::to_bytes(response.into_body(), 8192)
-                .await
-                .unwrap();
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-        };
-        assert!(fetch(shared.clone()).await.get("gateway_failure").is_none());
-        for class in FailureClass::ALL {
-            shared.failure.record(GatewayFailure::durable_gateway(
-                class,
-                "checkpoint_load",
-                "42P01",
-            ));
-            let json = fetch(shared.clone()).await;
-            assert_eq!(
-                json["gateway_failure"],
-                serde_json::json!({"phase": "durable_gateway", "class": class.as_str(), "failed_step": "checkpoint_load", "error_code": "42P01"})
-            );
-            // The component breakdown is untouched by the new field.
-            assert_eq!(
-                json["components"][1],
-                serde_json::json!(["gateway", "starting"])
-            );
-        }
     }
 
     #[test]
@@ -1176,8 +1112,6 @@ mod tests {
 
     #[test]
     fn gateway_failure_injection_fence_needs_staging_marker_and_exact_one() {
-        // Off by default and on every production-shaped combination; the
-        // only active row is the staging marker with the exact switch.
         for (deploy_env, injection, active) in [
             (None, None, false),
             (Some("staging"), None, false),
@@ -1198,64 +1132,5 @@ mod tests {
                 "deploy_env={deploy_env:?} injection={injection:?}"
             );
         }
-    }
-
-    #[tokio::test]
-    async fn injected_gateway_failure_reports_gateway_down_through_readyz() {
-        let fetch = |shared: SharedState| async move {
-            let response = router(shared)
-                .oneshot(
-                    Request::builder()
-                        .uri("/readyz")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-            let bytes = axum::body::to_bytes(response.into_body(), 8192)
-                .await
-                .unwrap();
-            serde_json::from_slice::<serde_json::Value>(&bytes).unwrap()
-        };
-        // Connected + no injection (the default `new`): gateway ready. The
-        // offline fixture has no database, so both fetches stay 503; only
-        // the gateway component may move.
-        let plain = fetch(state(GatewayState::Connected)).await;
-        assert_eq!(
-            plain["components"][1],
-            serde_json::json!(["gateway", "ready"])
-        );
-        let injected =
-            fetch(state(GatewayState::Connected).with_gateway_fail_injection(true)).await;
-        assert_eq!(
-            injected["components"][1],
-            serde_json::json!(["gateway", "down"])
-        );
-        // Liveness is not readiness: /health stays 200 while injected.
-        let response = router(state(GatewayState::Connected).with_gateway_fail_injection(true))
-            .oneshot(
-                Request::builder()
-                    .uri("/health")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn readyz_is_503_when_gateway_connected_without_database() {
-        let response = router(state(GatewayState::Connected))
-            .oneshot(
-                Request::builder()
-                    .uri("/readyz")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }

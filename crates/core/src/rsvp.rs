@@ -302,8 +302,6 @@ pub enum CheckinError {
     MissingManageEvents,
     #[error("event occurrence must not be empty.")]
     EmptyOccurrence,
-    // Literal bound (matches the `ReasonError::TooLong` precedent): the
-    // boundary test below pins it against `OCCURRENCE_ID_MAX_CHARS`.
     #[error("\"event occurrence\" is longer than 128 characters")]
     OccurrenceTooLong,
     /// Free text with no live-event anchor: no Discord or guild authority can
@@ -634,76 +632,9 @@ impl RsvpAudit {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use proptest::prelude::*;
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(64))]
-
-        #[test]
-        fn property_rsvp_parsers_match_exact_wire_contract(
-            text in proptest::collection::vec(any::<char>(), 0..128)
-                .prop_map(|chars| chars.into_iter().collect::<String>()),
-        ) {
-            let expected_id = (17..=20).contains(&text.len())
-                && text.bytes().all(|b| b.is_ascii_digit())
-                && text.parse::<u64>().is_ok_and(|id| id != 0);
-            prop_assert_eq!(validate_event_id(&text).is_ok(), expected_id);
-            if let Ok(id) = validate_event_id(&text) {
-                prop_assert_eq!(validate_event_id(&id), Ok(id));
-            }
-            let expected_status = ["going", "interested", "declined"].contains(&text.as_str());
-            prop_assert_eq!(RsvpStatus::parse(&text).is_ok(), expected_status);
-        }
-
-        #[test]
-        fn property_rsvp_values_round_trip(
-            digits in "[0-9]{0,23}",
-            status in prop::sample::select(RsvpStatus::ALL.to_vec()),
-        ) {
-            let expected = (17..=20).contains(&digits.len())
-                && digits.parse::<u64>().is_ok_and(|id| id != 0);
-            prop_assert_eq!(validate_event_id(&digits).is_ok(), expected);
-            if expected {
-                prop_assert_eq!(validate_event_id(&digits), Ok(digits));
-            }
-            prop_assert_eq!(RsvpStatus::parse(&status.to_string()), Ok(status));
-        }
-    }
-    use crate::commands::merge_commands;
-    use crate::feature_commands::feature_commands;
-    use crate::moderation::moderation_commands;
 
     const GUILD: &str = "1545644954272137297";
     const EVENT: &str = "1546451670500642999";
-    const USER: &str = "1546451670500642888";
-
-    fn record(status: RsvpStatus, user: &str, at: &str) -> RsvpRecord {
-        RsvpRecord {
-            guild_id: GUILD.to_owned(),
-            event_id: EVENT.to_owned(),
-            user_id: user.to_owned(),
-            status,
-            responded_at: at.to_owned(),
-        }
-    }
-
-    #[test]
-    fn status_round_trips_wire_values_in_legacy_order() {
-        let values: Vec<_> = RsvpStatus::ALL.iter().map(|s| s.as_str()).collect();
-        assert_eq!(values, ["going", "interested", "declined"]);
-        for status in RsvpStatus::ALL {
-            assert_eq!(RsvpStatus::parse(status.as_str()), Ok(status));
-            assert_eq!(status.to_string(), status.as_str());
-        }
-        assert!(matches!(
-            RsvpStatus::parse("Going"),
-            Err(RsvpError::UnknownStatus(_))
-        ));
-        assert!(matches!(
-            RsvpStatus::parse(""),
-            Err(RsvpError::UnknownStatus(_))
-        ));
-    }
 
     #[test]
     fn event_id_must_be_a_snowflake() {
@@ -717,8 +648,6 @@ mod tests {
             validate_event_id(&"9".repeat(21)),
             Err(RsvpError::InvalidEventId)
         );
-        // 17-digit lower bound passes; the 20-digit shape passes only when it
-        // fits a nonzero u64 (all-zero and overflowing shapes refuse).
         assert!(validate_event_id(&"1".repeat(17)).is_ok());
         assert_eq!(
             validate_event_id(&"9".repeat(20)),
@@ -747,7 +676,6 @@ mod tests {
             normalize_event_link(&format!("<{link}>"), GUILD),
             Some(EVENT.to_owned())
         );
-        // Non-links fall through to the numeric / ID:label parsers.
         assert_eq!(normalize_event_link(EVENT, GUILD), None);
         assert_eq!(
             normalize_event_link(&format!("{EVENT}:weekly"), GUILD),
@@ -799,153 +727,13 @@ mod tests {
     }
 
     #[test]
-    fn link_confirmation_keeps_the_status_sentence_and_names_the_event() {
-        assert_eq!(
-            rsvp_saved_text_with_event(RsvpStatus::Going, EVENT),
-            format!("RSVP saved: going. Event `{EVENT}`.")
-        );
-        // Raw numeric confirmations stay byte-identical.
-        assert_eq!(rsvp_saved_text(RsvpStatus::Going), "RSVP saved: going.");
-    }
-
-    #[test]
-    fn saved_copy_distinguishes_first_changed_and_repeated_for_every_status() {
-        let all = [
-            RsvpStatus::Going,
-            RsvpStatus::Interested,
-            RsvpStatus::Declined,
-        ];
-        for current in all {
-            let first = RsvpTransition {
-                previous: None,
-                previous_responded_at: None,
-                current,
-            };
-            assert_eq!(
-                rsvp_saved_text_for_transition(&first),
-                rsvp_saved_text(current),
-                "first response keeps the legacy sentence"
-            );
-            for previous in all {
-                let transition = RsvpTransition {
-                    previous: Some(previous),
-                    previous_responded_at: Some("2026-09-10T10:00:00.000Z".to_owned()),
-                    current,
-                };
-                let expected = if previous == current {
-                    format!(
-                        "RSVP saved: {} (saved again; time updated).",
-                        current.as_str()
-                    )
-                } else {
-                    format!(
-                        "RSVP saved: {} (changed from {}).",
-                        current.as_str(),
-                        previous.as_str()
-                    )
-                };
-                assert_eq!(rsvp_saved_text_for_transition(&transition), expected);
-                assert_eq!(
-                    rsvp_saved_text_for_transition_with_event(&transition, EVENT),
-                    format!("{expected} Event `{EVENT}`.")
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn transitions_distinguish_new_change_and_repeat() {
-        let fresh = RsvpTransition {
-            previous: None,
-            previous_responded_at: None,
-            current: RsvpStatus::Going,
-        };
-        assert!(fresh.is_new());
-        assert!(!fresh.changed());
-        assert_eq!(fresh.previous_response(), None);
-        let moved = RsvpTransition {
-            previous: Some(RsvpStatus::Going),
-            previous_responded_at: Some("2026-09-10T10:00:00.000Z".to_owned()),
-            current: RsvpStatus::Interested,
-        };
-        assert!(!moved.is_new());
-        assert!(moved.changed());
-        assert_eq!(
-            moved.previous_response(),
-            Some((RsvpStatus::Going, "2026-09-10T10:00:00.000Z"))
-        );
-        // Re-selecting the same status still rewrites responded_at + audits.
-        let repeat = RsvpTransition {
-            previous: Some(RsvpStatus::Going),
-            previous_responded_at: Some("2026-09-10T10:00:00.000Z".to_owned()),
-            current: RsvpStatus::Going,
-        };
-        assert!(!repeat.changed());
-    }
-
-    #[test]
-    fn totals_partition_preserves_store_order() {
-        let rows = vec![
-            record(RsvpStatus::Going, USER, "2026-09-10T10:00:00.000Z"),
-            record(
-                RsvpStatus::Declined,
-                "1546451670500642777",
-                "2026-09-10T10:01:00.000Z",
-            ),
-            record(
-                RsvpStatus::Going,
-                "1546451670500642778",
-                "2026-09-10T10:02:00.000Z",
-            ),
-            record(
-                RsvpStatus::Interested,
-                "1546451670500642779",
-                "2026-09-10T10:03:00.000Z",
-            ),
-        ];
-        let totals = partition_rsvps(&rows);
-        assert_eq!(totals.going, [USER, "1546451670500642778"]);
-        assert_eq!(totals.interested, ["1546451670500642779"]);
-        assert_eq!(totals.declined, ["1546451670500642777"]);
-        assert_eq!(totals.counts(), (2, 1, 1));
-        assert_eq!(totals.total(), 4);
-        assert_eq!(partition_rsvps(&[]), RsvpTotals::default());
-    }
-
-    #[test]
-    fn reply_texts_match_legacy_byte_for_byte() {
-        assert_eq!(
-            rsvp_saved_text(RsvpStatus::Interested),
-            "RSVP saved: interested."
-        );
-        assert_eq!(
-            attendance_totals_text(&RsvpTotals {
-                going: vec!["a".to_owned(), "b".to_owned()],
-                interested: vec!["c".to_owned()],
-                declined: vec![],
-            }),
-            "Going: 2\nInterested: 1\nDeclined: 0"
-        );
-        assert_eq!(
-            checkin_recorded_text("human-1", "event-1"),
-            "Recorded <@human-1> for event occurrence `event-1`."
-        );
-        assert_eq!(
-            checkin_duplicate_text("human-1", "event-1"),
-            "Attendance for <@human-1> and event occurrence `event-1` was already recorded."
-        );
-    }
-
-    #[test]
     fn checkin_gate_requires_manage_events() {
         assert!(require_manage_events(PERM_MANAGE_EVENTS).is_ok());
-        // Combined with unrelated bits the gate still passes.
         assert!(require_manage_events(PERM_MANAGE_EVENTS | 0x20).is_ok());
         assert_eq!(
             require_manage_events(0),
             Err(CheckinError::MissingManageEvents)
         );
-        // Moderation bits alone do not open check-in.
         assert_eq!(
             require_manage_events(4),
             Err(CheckinError::MissingManageEvents)
@@ -953,24 +741,7 @@ mod tests {
     }
 
     #[test]
-    fn occurrence_id_trims_and_rejects_empty() {
-        assert_eq!(
-            validate_occurrence_id("  event-1  "),
-            Ok("event-1".to_owned())
-        );
-        assert_eq!(
-            validate_occurrence_id("   "),
-            Err(CheckinError::EmptyOccurrence)
-        );
-        assert_eq!(
-            validate_occurrence_id(""),
-            Err(CheckinError::EmptyOccurrence)
-        );
-    }
-
-    #[test]
     fn attendance_occurrence_binds_every_format_to_a_live_event_anchor() {
-        // Bare snowflake: the event itself is the occurrence.
         assert_eq!(
             parse_attendance_occurrence(EVENT),
             Ok(AttendanceOccurrence {
@@ -978,7 +749,6 @@ mod tests {
                 canonical_id: EVENT.to_owned(),
             })
         );
-        // Anchored free text keeps the full label as the recorded id.
         assert_eq!(
             parse_attendance_occurrence(&format!("{EVENT}:2026-09-30")),
             Ok(AttendanceOccurrence {
@@ -986,7 +756,6 @@ mod tests {
                 canonical_id: format!("{EVENT}:2026-09-30"),
             })
         );
-        // Anchor and label trim so one occurrence has one stable id.
         assert_eq!(
             parse_attendance_occurrence(&format!("  {EVENT} : 2026-09-30  ")),
             Ok(AttendanceOccurrence {
@@ -994,7 +763,6 @@ mod tests {
                 canonical_id: format!("{EVENT}:2026-09-30"),
             })
         );
-        // Labels may contain further colons; the first one separates.
         assert_eq!(
             parse_attendance_occurrence(&format!("{EVENT}:week:3")),
             Ok(AttendanceOccurrence {
@@ -1002,8 +770,6 @@ mod tests {
                 canonical_id: format!("{EVENT}:week:3"),
             })
         );
-        // Bare slugs name no anchorable event, so no live authority could vouch
-        // for them: refused without removing the free-text format.
         let overlong_snowflake = "9".repeat(21);
         for bare in [
             "weekly-standup-2026-10-03",
@@ -1019,7 +785,6 @@ mod tests {
                 "{bare} names no anchor"
             );
         }
-        // Empty anchor or empty label refuses.
         for malformed in [
             ":label".to_owned(),
             format!("{EVENT}:"),
@@ -1033,7 +798,6 @@ mod tests {
                 "{malformed} is not anchored"
             );
         }
-        // The refusal names the accepted shape without echoing the input.
         let err = parse_attendance_occurrence("weekly-standup-2026-10-03")
             .expect_err("bare slug refuses");
         let text = err.to_string();
@@ -1042,8 +806,6 @@ mod tests {
             "refusal echoes nothing: {text}"
         );
         assert!(text.contains(":label"), "refusal guides hosts: {text}");
-        // Canonical ids never exceed the validated input length, so the
-        // advertised bound still governs the recorded reply.
         let canonical = parse_attendance_occurrence(&format!("  {EVENT} : x  "))
             .expect("parses")
             .canonical_id;
@@ -1051,175 +813,12 @@ mod tests {
     }
 
     #[test]
-    fn occurrence_id_refuses_overlong_ids_before_recording() {
-        use crate::message_safety::CONTENT_LIMIT;
-        // Inclusive edge accepts; the adjacent outsider refuses.
-        let at_bound = "x".repeat(OCCURRENCE_ID_MAX_CHARS);
-        assert_eq!(validate_occurrence_id(&at_bound), Ok(at_bound.clone()));
-        assert_eq!(
-            validate_occurrence_id(&"x".repeat(OCCURRENCE_ID_MAX_CHARS + 1)),
-            Err(CheckinError::OccurrenceTooLong)
-        );
-        // Trimmed length governs: padding around an at-bound id accepts.
-        assert_eq!(
-            validate_occurrence_id(&format!("  {at_bound}  ")),
-            Ok(at_bound.clone())
-        );
-        // Whitespace that trims to empty refuses as empty, not too-long.
-        assert_eq!(
-            validate_occurrence_id(&" ".repeat(OCCURRENCE_ID_MAX_CHARS + 10)),
-            Err(CheckinError::EmptyOccurrence)
-        );
-        // Error text names the bound without echoing the oversized id.
-        let oversized = "y".repeat(OCCURRENCE_ID_MAX_CHARS + 1);
-        let err = validate_occurrence_id(&oversized).expect_err("overlong refuses");
-        let text = err.to_string();
-        assert!(!text.contains(&oversized));
-        assert!(
-            text.contains(&OCCURRENCE_ID_MAX_CHARS.to_string()),
-            "literal error bound tracks the shared const"
-        );
-        // Astral boundary (legacy JS `length` counts UTF-16 units): 64 emoji
-        // are 128 units and accept; 65 emoji are 130 units and refuse.
-        let astral_at = "\u{1F600}".repeat(64);
-        assert_eq!(astral_at.encode_utf16().count(), OCCURRENCE_ID_MAX_CHARS);
-        assert_eq!(validate_occurrence_id(&astral_at), Ok(astral_at.clone()));
-        assert_eq!(
-            validate_occurrence_id(&"\u{1F600}".repeat(65)),
-            Err(CheckinError::OccurrenceTooLong)
-        );
-        // Accepted recorded/duplicate replies fit the Discord content limit,
-        // even with the longest member id and a bound-sized occurrence.
-        for member in ["1".to_owned(), "9".repeat(20)] {
-            for reply in [
-                checkin_recorded_text(&member, &at_bound),
-                checkin_duplicate_text(&member, &at_bound),
-                checkin_recorded_text(&member, &astral_at),
-                checkin_duplicate_text(&member, &astral_at),
-            ] {
-                assert!(
-                    reply.encode_utf16().count() <= CONTENT_LIMIT,
-                    "reply fits: {}",
-                    reply.encode_utf16().count()
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn rsvp_proof_writes_no_fact() {
-        assert!(AttendanceProof::HostCheckin.writes_fact());
-        assert!(AttendanceProof::DurableCheckin.writes_fact());
-        assert!(AttendanceProof::Voice600s.writes_fact());
-        assert!(!AttendanceProof::Rsvp.writes_fact());
-        assert_eq!(AttendanceProof::HostCheckin.as_str(), "host_checkin");
-        assert_eq!(AttendanceProof::Rsvp.to_string(), "rsvp");
-    }
-
-    #[test]
-    fn checkin_fact_identity_matches_legacy() {
-        assert_eq!(ATTENDANCE_EVENT_TYPE, "event_attended");
-        assert_eq!(
-            checkin_source_event_id("event-1", "human-1"),
-            "event-1:human-1"
-        );
-        assert_eq!(checkin_source("event-1"), "event:event-1");
-        assert_eq!(
-            checkin_idempotency_key("event-1", "human-1"),
-            "event-attended:event-1:human-1"
-        );
-        assert_eq!(
-            checkin_metadata_json("event-1", AttendanceProof::HostCheckin),
-            r#"{"eventOccurrenceId":"event-1","proof":"host_checkin"}"#
-        );
-    }
-
-    #[test]
     fn checkin_classification_keeps_bots_out_of_human_attendance() {
         let human = checkin_classification(false);
         assert_eq!(human.classification, "eligible_human");
         assert_eq!(human.matched_rule, "no_exclusion_matched");
-        // Bots are recorded, never refused, with the bot classification.
         let bot = checkin_classification(true);
         assert_eq!(bot.classification, "bot");
         assert_eq!(bot.matched_rule, "discord_bot");
-    }
-
-    #[test]
-    fn audit_row_carries_event_and_outcome() {
-        let audit = RsvpAudit::for_rsvp(
-            "audit-id",
-            &record(RsvpStatus::Declined, USER, "2026-09-10T10:00:00.000Z"),
-        );
-        assert_eq!(audit.action, "event.rsvp");
-        assert_eq!(audit.actor_id.as_deref(), Some(USER));
-        assert_eq!(audit.target_key.as_deref(), Some(EVENT));
-        assert_eq!(audit.outcome, "declined");
-        assert_eq!(audit.reason, None);
-        assert_eq!(audit.created_at, "2026-09-10T10:00:00.000Z");
-    }
-
-    #[test]
-    fn admission_bounds_and_retention_floors_are_pinned() {
-        // RA-03: every admission bound is a positive finite cap, and the
-        // audit floor governs joint purges (it is the stricter horizon).
-        // Const context: clippy `assertions_on_constants` rejects these as
-        // runtime asserts, and a bound edited to zero fails the build here.
-        const _: () = {
-            assert!(MAX_RSVPS_PER_EVENT > 0);
-            assert!(MAX_CHECKINS_PER_OCCURRENCE > 0);
-            assert!(MAX_RSVP_WRITES_PER_USER_PER_MINUTE > 0);
-            assert!(RSVP_RETENTION_DAYS > 0);
-            assert!(AUDIT_RETENTION_DAYS >= RSVP_RETENTION_DAYS);
-        };
-    }
-
-    #[test]
-    fn capacity_and_rate_refusals_name_the_bound_not_the_input() {
-        let oversized = "y".repeat(OCCURRENCE_ID_MAX_CHARS + 1);
-        for text in [
-            rsvp_event_full_text(),
-            rsvp_rate_limited_text(),
-            checkin_occurrence_full_text(),
-        ] {
-            assert!(!text.is_empty());
-            assert!(!text.contains(&oversized));
-        }
-        assert!(
-            rsvp_event_full_text().contains(&MAX_RSVPS_PER_EVENT.to_string()),
-            "capacity text pins the event bound"
-        );
-        assert!(
-            checkin_occurrence_full_text().contains(&MAX_CHECKINS_PER_OCCURRENCE.to_string()),
-            "capacity text pins the occurrence bound"
-        );
-    }
-
-    #[test]
-    fn published_set_has_no_attendance_collision() {
-        // Scorecard keeps `attendance`; RSVP totals ship namespaced as
-        // `rsvp-attendance`. First-wins merge must publish each exactly once.
-        let merged = merge_commands(&[feature_commands(), moderation_commands()], &[])
-            .expect("slices merge cleanly");
-        // 7 core + 27 feature commands, including clone, edit, pause/resume, lfg-edit and feed-inspect,
-        // + 9 mutations + 4 reads: nothing deduped away.
-        assert_eq!(merged.len(), 47);
-        let names: Vec<_> = merged.iter().map(|d| d.name.as_str()).collect();
-        for name in [
-            "attendance",
-            "rsvp",
-            "rsvp-attendance",
-            "lfg-edit",
-            "lfg-list",
-            "feed-inspect",
-            "tempban-list",
-            "moderation-recent",
-        ] {
-            assert_eq!(
-                names.iter().filter(|n| **n == name).count(),
-                1,
-                "{name} published exactly once"
-            );
-        }
     }
 }

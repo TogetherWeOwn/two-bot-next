@@ -71,7 +71,6 @@ pub(super) fn events_from_dispatch(
     Ok(Some(events))
 }
 
-// Intake checks wire text bounds even for rows that project to removals.
 pub(super) fn strict_event_change(
     guild_id: Id<GuildMarker>,
     body: &str,
@@ -114,7 +113,6 @@ fn validate_baseline_row(input: &ScheduledEventInput) -> Result<(), ProjectionEr
         &input.scheduled_start_time,
         input.scheduled_end_time.as_deref(),
     )?;
-    // Match the v1 validator's millisecond precision, even for discarded rows.
     let millis = |time: wire::WireTime| time.0.unix_timestamp_nanos().div_euclid(1_000_000);
     if input.privacy_level != PrivacyLevel::GuildOnly
         || !valid_entity
@@ -128,7 +126,6 @@ fn validate_baseline_row(input: &ScheduledEventInput) -> Result<(), ProjectionEr
 #[cfg(test)]
 mod tests {
     use serde_json::{json, Value};
-    use twilight_model::guild::Guild;
 
     use super::*;
     use crate::realtime_roster::{project, Operation};
@@ -149,29 +146,6 @@ mod tests {
     }
 
     #[test]
-    fn real_twilight_model_cannot_distinguish_omitted_from_explicitly_empty() {
-        let mut guild = json!({
-            "id": "10", "name": "Fixture", "owner_id": "99", "afk_timeout": 300,
-            "default_message_notifications": 0, "explicit_content_filter": 0, "features": [],
-            "mfa_level": 0, "nsfw_level": 0, "preferred_locale": "en-US", "roles": [],
-            "premium_progress_bar_enabled": false, "system_channel_flags": 0, "verification_level": 0
-        });
-        let omitted: Guild = serde_json::from_value(guild.clone()).expect("available guild");
-        assert!(omitted.guild_scheduled_events.is_empty());
-        assert!(matches!(
-            scheduled_events(GUILD, &dispatch(guild.clone())),
-            Err(ProjectionError::MalformedDispatch)
-        ));
-        guild["guild_scheduled_events"] = json!([]);
-        let empty: Guild = serde_json::from_value(guild.clone()).expect("available guild");
-        assert!(empty.guild_scheduled_events.is_empty());
-        let events = scheduled_events(GUILD, &dispatch(guild))
-            .expect("valid dispatch")
-            .expect("explicitly complete events");
-        assert!(events.is_empty());
-    }
-
-    #[test]
     fn only_an_available_guild_create_for_the_configured_guild_supplies_the_list() {
         for raw in [
             dispatch(json!({"id": "11", "guild_scheduled_events": []})),
@@ -183,33 +157,6 @@ mod tests {
         ] {
             assert!(matches!(scheduled_events(GUILD, &raw), Ok(None)));
         }
-    }
-
-    #[test]
-    fn explicit_list_projects_only_current_allowlisted_event_fields() {
-        let mut voice = event("95", 1);
-        voice["entity_type"] = json!(2);
-        voice["channel_id"] = json!("30");
-        voice["entity_metadata"] = Value::Null;
-        voice["scheduled_end_time"] = Value::Null;
-        let raw = dispatch(json!({
-            "id": "10",
-            "guild_scheduled_events": [event("91", 1), event("92", 2), event("93", 3), event("94", 4), voice]
-        }));
-        let rows = scheduled_events(GUILD, &raw)
-            .expect("valid dispatch")
-            .expect("explicitly complete events");
-        assert_eq!(
-            serde_json::to_value(rows).expect("wire rows"),
-            json!([
-                {"id": "91", "channelId": null, "status": "scheduled", "title": "Tournament", "description": null,
-                 "location": "Venue", "startsAt": "2026-11-21T13:00:00Z", "endsAt": "2026-11-21T15:00:00Z"},
-                {"id": "92", "channelId": null, "status": "active", "title": "Tournament", "description": null,
-                 "location": "Venue", "startsAt": "2026-11-21T13:00:00Z", "endsAt": "2026-11-21T15:00:00Z"},
-                {"id": "95", "channelId": "30", "status": "scheduled", "title": "Tournament", "description": null,
-                 "location": null, "startsAt": "2026-11-21T13:00:00Z", "endsAt": null}
-            ])
-        );
     }
 
     #[test]

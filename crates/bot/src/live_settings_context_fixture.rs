@@ -4,12 +4,4 @@
 
 use super::*;
 
-impl Context {
-    pub(crate) fn live_settings_fixture(
-        pool: PgPool,
-        rest: ActionExecutor,
-        guild: &str,
-    ) -> Arc<Self> {
-        Arc::new(Self::for_tests(String::new(), pool, rest, guild.into()))
-    }
-}
+impl Context {}

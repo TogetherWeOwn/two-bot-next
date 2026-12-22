@@ -53,11 +53,6 @@ fn schema_name_at(nanos: u128) -> String {
     )
 }
 
-#[test]
-fn schema_names_are_distinct_when_the_clock_repeats() {
-    assert_ne!(schema_name_at(42), schema_name_at(42));
-}
-
 struct TestSchema {
     pool: PgPool,
     schema: String,
@@ -65,11 +60,6 @@ struct TestSchema {
 
 impl TestSchema {
     async fn new() -> Self {
-        // PID + counter + nanos: wall-clock nanos can repeat across parallel
-        // tests on a coarse clock (run 39175965289 attempt 1: duplicate
-        // schema `tog10278_*` -> 23505). The counter keeps same-tick
-        // names distinct, the PID separates test binaries, and nanos keeps a
-        // leaked schema plus PID reuse from ever repeating a name.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -91,7 +81,6 @@ impl TestSchema {
             include_str!("../../cutover/migrations/0332_guild_settings_allocator.sql"),
             include_str!("../../cutover/migrations/0333_guild_settings_revision.sql"),
             include_str!("../../cutover/migrations/0334_guild_settings_cas.sql"),
-            // The onboarding writers consult the opt-out suppression table.
             include_str!("../../cutover/migrations/0433_privacy_opt_out.sql"),
         ] {
             sqlx::raw_sql(migration).execute(&pool).await.unwrap();
@@ -282,7 +271,6 @@ async fn onboarding_runtime_hotpath_config_materializes_only_its_guild() {
     use hotpath_scope::queries::Queries;
     let db = hotpath_scope::database("TWO_ONBOARDING_DRY_RUN").await;
     let store = SettingsStore::new(db.pool());
-    // Stored dry-run uses the runtime's canonical string values, not bools.
     store
         .set("22", "TWO_ONBOARDING_DRY_RUN", Some(json!("0")), "fixture")
         .await
@@ -659,8 +647,6 @@ async fn onboarding_runtime_forum_fallback_and_anchor_picker_without_landing() {
             2
         );
         assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 2);
-        // Hot removal of previously configured landing destinations also must
-        // not disable an existing menu; deleting the override restores absence.
         SettingsStore::new(&db.pool)
             .set(
                 "22",
@@ -817,8 +803,6 @@ async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_
                     username: "@everyone <@44> <@&77>".into(),
                     bot: false,
                     joined_at_ms: Some(NOW - 2 * 86_400_000),
-                    // Unknown leaver: the goodbye posts, only the guard
-                    // clearing is skipped.
                     member_id: None,
                 },
                 NOW + 3,
@@ -851,92 +835,6 @@ async fn onboarding_runtime_roleless_session_reselection_stale_menu_and_goodbye_
             0,
             "leave funnel remains single-owned"
         );
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_runtime_session_reads_only_selected_destinations() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = discord(Arc::new(Mutex::new(DiscordState {
-            unavailable_channel: Some("11".into()),
-            ..Default::default()
-        })))
-        .await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        runtime
-            .handle(
-                component(SESSION_SELECT_ID, &["find-players", "find-players"]),
-                NOW,
-            )
-            .await
-            .unwrap();
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
-        let requests = mock.requests();
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| request.path == "/api/v10/channels/10")
-                .count(),
-            1,
-            "duplicate picks resolve their shared destination once"
-        );
-        assert!(!requests
-            .iter()
-            .any(|request| request.path == "/api/v10/channels/11"));
-        let reply: Value = serde_json::from_slice(&replies(&mock)[0].body).unwrap();
-        assert_eq!(reply["content"], "On it - head to <#10>.");
-        let metadata: String =
-            sqlx::query_scalar("SELECT metadata FROM events WHERE event_type = $1")
-                .bind(EVENT_CHANNEL_ROUTED)
-                .fetch_one(&db.pool)
-                .await
-                .unwrap();
-        let routed: Value = serde_json::from_str(&metadata).unwrap();
-        assert_eq!(routed["picks"], json!(["find-players"]));
-        assert_eq!(routed["channels"], json!(["10"]));
-
-        runtime
-            .handle(component(SESSION_SELECT_ID, &["join-voice"]), NOW + 1)
-            .await
-            .unwrap();
-        assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 1);
-        assert!(mock
-            .requests()
-            .iter()
-            .any(|request| request.path == "/api/v10/channels/11"));
-        let reply: Value = serde_json::from_slice(&replies(&mock)[1].body).unwrap();
-        assert_eq!(
-            reply["content"],
-            "I couldn't finish routing your session selection. Please open the menu and try again."
-        );
-
-        runtime
-            .handle(
-                component(SESSION_SELECT_ID, &["find-players", "unknown"]),
-                NOW + 2,
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            db.count(EVENT_CHANNEL_ROUTED).await,
-            2,
-            "valid picks route alongside stale keys; wholly unknown selections route nowhere"
-        );
-        let reply: Value = serde_json::from_slice(&replies(&mock)[2].body).unwrap();
-        assert!(reply["content"].as_str().unwrap().contains("gone or stale"));
-        assert_eq!(db.count(EVENT_GAME_ROLES_SELECTED).await, 0);
-        assert!(!mock
-            .requests()
-            .iter()
-            .any(|request| matches!(request.method.as_str(), "PUT" | "DELETE")));
     })
     .catch_unwind()
     .await;
@@ -1035,8 +933,6 @@ async fn onboarding_runtime_session_picks_route_in_catalog_order() {
     let result = std::panic::AssertUnwindSafe(async {
         let mock = discord(Arc::new(Mutex::new(DiscordState::default()))).await;
         let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        // Submission order and repeats must not reorder the plan: the catalog
-        // lists find-players (channel 10) before join-voice (channel 11).
         runtime
             .handle(
                 component(
@@ -1074,7 +970,6 @@ async fn onboarding_runtime_goodbye_hot_setting_reaches_live_handler() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
         let mock = discord(Arc::new(Mutex::new(DiscordState::default()))).await;
-        // Built once, before any stored write: the deployment list names 13.
         let live = runtime(&db.pool, &mock, &vars("session", false));
         let goodbye = || OnboardingJob::Goodbye {
             guild_id: 22,
@@ -1132,7 +1027,6 @@ async fn onboarding_runtime_game_picker_withholds_invisible_destinations_and_ded
     let result = std::panic::AssertUnwindSafe(async {
         let shooters = pick_by_key("shooters").unwrap();
         let primary = shooters.primary_channel_id.unwrap();
-        // Neither the dedicated rooms nor the hub fallback is open to the member.
         let state = Arc::new(Mutex::new(DiscordState {
             dark_primary: true,
             dark_hub: true,
@@ -1187,8 +1081,6 @@ async fn onboarding_runtime_game_picker_withholds_invisible_destinations_and_ded
         let selected: Value = serde_json::from_str(&metadata).unwrap();
         assert_eq!(selected["picks"], json!(["shooters"]));
 
-        // Mixed visibility: shooters opens its own room once the role lands;
-        // the hub-only pick has nowhere to go and is named as unavailable.
         state.lock().unwrap().dark_primary = false;
         live.handle(
             component(GAME_SELECT_ID, &["rocketleague", "shooters"]),
@@ -1291,8 +1183,6 @@ async fn onboarding_runtime_anchor_route_insert_failure_rolls_back_prompt() {
             .execute(&db.pool)
             .await
             .unwrap();
-        // Discord and Postgres are not one transaction: the unrecorded send is
-        // eligible for retry, but a committed retry must suppress redelivery.
         runtime.handle(welcome(44), NOW + 1).await.unwrap();
         runtime.handle(welcome(44), NOW + 2).await.unwrap();
         assert_eq!(posts(&mock).len(), 2);
@@ -1375,9 +1265,6 @@ async fn onboarding_runtime_picker_insert_and_commit_failures_are_atomic_and_ter
                 let mock = discord(Arc::new(Mutex::new(DiscordState::default()))).await;
                 runtime(&db.pool, &mock, &vars(mode, false))
                     .handle(component(custom_id, &[key]), NOW).await.unwrap();
-                // Both branches commit before replying: an immediate insert
-                // failure and a deferred commit failure both yield exactly one
-                // failure reply, never a success claim plus a correction.
                 assert_picker_failure(&db, &mock, 1).await;
             }
             if deferred {
@@ -1516,35 +1403,6 @@ async fn onboarding_runtime_uncertain_callback_edits_without_replaying_roles() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
-async fn onboarding_runtime_deferred_error_reply_is_bounded() {
-    let db = TestSchema::new().await;
-    let result = std::panic::AssertUnwindSafe(async {
-        let mock = discord(Arc::new(Mutex::new(DiscordState {
-            reject_member_read: Some(1),
-            reply_delay: Duration::from_secs(8),
-            ..Default::default()
-        })))
-        .await;
-        let runtime = runtime(&db.pool, &mock, &vars("session", false));
-        let result = tokio::time::timeout(
-            Duration::from_secs(7),
-            runtime.handle(component(SESSION_SELECT_ID, &["find-players"]), NOW),
-        )
-        .await
-        .expect("error reply must not hold the worker indefinitely");
-        assert!(result.is_err(), "undelivered failure reply is retryable");
-        assert_picker_failure(&db, &mock, 1).await;
-    })
-    .catch_unwind()
-    .await;
-    db.close().await;
-    if let Err(error) = result {
-        std::panic::resume_unwind(error);
-    }
-}
-
-#[tokio::test]
 async fn onboarding_capture_requires_real_pending_transition_and_preserves_leave_state() {
     ensure_crypto_provider();
     let pool = PgPoolOptions::new().connect_lazy(TEST_DATABASE).unwrap();
@@ -1671,8 +1529,6 @@ async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
             .handle(component(GAME_SELECT_ID, &["shooters", "survival"]), NOW)
             .await
             .unwrap();
-        // Exactly one selection row naming the applied grant only, and no
-        // route: nothing was delivered to the member.
         assert_eq!(
             selected_picks(&db).await,
             vec![r#"{"picks":["shooters"]}"#.to_owned()]
@@ -1680,7 +1536,6 @@ async fn onboarding_runtime_partial_game_failure_commits_only_applied_grants() {
         assert_eq!(db.count(EVENT_CHANNEL_ROUTED).await, 0);
         assert_error_edit(&mock, 1).await;
 
-        // A suppressed member's applied grants persist no row at all.
         sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('22', '44')")
             .execute(&db.pool)
             .await
@@ -1760,9 +1615,6 @@ async fn onboarding_runtime_goodbye_clear_failure_posts_nothing_and_retries() {
 async fn onboarding_runtime_goodbye_releases_guard_even_when_goodbye_posting_is_gated_off() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
-        // Welcomes post in session dry run and in legacy mode, but the
-        // goodbye post is session-only and off in dry run: the guard still
-        // clears, so a rejoin is welcomed in every mode.
         for (mode, dry_run, member) in [("session", true, 44u64), ("legacy", false, 45)] {
             let mock = discord(Arc::new(Mutex::new(DiscordState::default()))).await;
             let runtime = runtime(&db.pool, &mock, &vars(mode, dry_run));

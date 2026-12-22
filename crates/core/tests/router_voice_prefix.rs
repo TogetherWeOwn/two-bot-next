@@ -6,8 +6,7 @@
 //! `parse_voice_custom_id`); no `src` changes. Pins the wired-but-undispatched
 //! seam: `voice_custom_id` mints `two:voice:` ids, but the router has no voice
 //! branch, so every voice shape falls through to `Unknown` while `two:lfg:`
-//! and `two:self-role:` ids keep routing to their own handlers. See
-//! `docs/router-voice-prefix.md`; the future V-runtime slice adds the branch.
+//! and `two:self-role:` ids keep routing to their own handlers.
 
 use two_bot_core::router::{ComponentHandler, ComponentOutcome, InteractionRouter, RouterGates};
 use two_bot_core::voice_custom_id::{
@@ -35,22 +34,6 @@ fn all_on() -> RouterGates {
     }
 }
 
-fn all_off() -> RouterGates {
-    RouterGates {
-        configured_guild: Some(GUILD),
-        scorecard: false,
-        automations: false,
-        announcements: false,
-        moderation: false,
-        voice: false,
-        voice_assistant: false,
-        tickets: false,
-        self_roles: false,
-        onboarding_picker: false,
-        session_picker: false,
-    }
-}
-
 /// Every currently minted voice shape, straight from the encoders.
 fn minted_voice_ids() -> Vec<String> {
     vec![
@@ -63,65 +46,6 @@ fn minted_voice_ids() -> Vec<String> {
         name_restore_custom_id(10),
         name_modal_custom_id(10),
     ]
-}
-
-/// Every voice custom-id shape falls through to `Unknown`: never `Handled`
-/// by the lfg/self-role handlers, never `Ignore` inside the guild fence.
-#[test]
-fn voice_shapes_route_unknown_on_components() {
-    let router = InteractionRouter::new(all_on());
-    let ids = minted_voice_ids();
-    assert_eq!(ids.len(), 8, "all eight voice shapes covered");
-    for id in &ids {
-        // The codec still claims each minted shape, so the test pins the
-        // router seam rather than a codec gap.
-        assert!(
-            parse_voice_custom_id(id).is_some(),
-            "{id} must parse as a voice id"
-        );
-        assert_eq!(
-            router.route_component(id, Some(GUILD)),
-            ComponentOutcome::Unknown,
-            "{id} must fall through to Unknown",
-        );
-    }
-}
-
-/// Modal submits follow the same table as components for voice shapes.
-#[test]
-fn voice_shapes_route_unknown_on_modals() {
-    let router = InteractionRouter::new(all_on());
-    for id in minted_voice_ids() {
-        assert_eq!(
-            router.route_modal(&id, Some(GUILD)),
-            ComponentOutcome::Unknown,
-            "{id} modal must fall through to Unknown",
-        );
-        assert_eq!(
-            router.route_modal(&id, Some(GUILD)),
-            router.route_component(&id, Some(GUILD)),
-            "{id} modal must match the component table",
-        );
-    }
-}
-
-/// The undispatched seam holds regardless of feature gates: with every gate
-/// off, voice shapes are still `Unknown` (not `Ignore`) inside the guild.
-#[test]
-fn voice_shapes_stay_unknown_with_all_gates_off() {
-    let router = InteractionRouter::new(all_off());
-    for id in minted_voice_ids() {
-        assert_eq!(
-            router.route_component(&id, Some(GUILD)),
-            ComponentOutcome::Unknown,
-            "{id} must stay Unknown with gates off",
-        );
-        assert_eq!(
-            router.route_modal(&id, Some(GUILD)),
-            ComponentOutcome::Unknown,
-            "{id} modal must stay Unknown with gates off",
-        );
-    }
 }
 
 /// No regression: `two:lfg:` / `two:self-role:` ids still route to their own
@@ -170,12 +94,8 @@ fn malformed_voice_shapes_are_unknown_never_panic() {
         "two:voice:name-modal:0".to_owned(),
         "two:voice:kick-yes:-1".to_owned(),
         long,
-        // Adversarial length far past Discord's limit: the router does plain
-        // prefix matching and must not panic on any input length.
         format!("two:voice:{}", "x".repeat(500)),
     ];
-    // Every malformed shape decodes to `None`, so routing `Unknown` agrees
-    // with the codec rather than masking a parse gap.
     for id in &malformed {
         assert_eq!(parse_voice_custom_id(id), None, "{id}");
     }

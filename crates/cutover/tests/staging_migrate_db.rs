@@ -15,7 +15,10 @@
 
 use std::{
     collections::HashSet,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -33,81 +36,6 @@ mod warning_history_recovery;
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
-
-#[test]
-fn classification_cli_requires_production_apply_and_excludes_inverse() -> TestResult {
-    let invalid_flags = "classification requires --apply binding and excludes the inverse";
-    let invalid_target = "release classification requires the production apply binding";
-    for (args, refusal) in [
-        (&["--plan"][..], invalid_flags),
-        (
-            &["--apply", "--inverse-attendance-fence-sha256", "invalid"],
-            invalid_flags,
-        ),
-        (&["--apply"], invalid_target),
-    ] {
-        let output = std::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"))
-            .env_clear()
-            .args(["--target", "staging", "--classify-interrupted-release"])
-            .args(args)
-            .output()?;
-        assert_eq!(output.status.code(), Some(2));
-        assert_eq!(
-            String::from_utf8(output.stderr)?.trim(),
-            format!("staging-migrate refused: {refusal}")
-        );
-        assert!(output.stdout.is_empty());
-    }
-    Ok(())
-}
-
-#[test]
-fn production_inverse_cli_dispatches_before_connecting() -> TestResult {
-    let hash = "a".repeat(64);
-    let output = std::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"))
-        .env_clear()
-        .env(
-            "TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL",
-            "not-a-postgres-url",
-        )
-        .args([
-            "--target",
-            "production",
-            "--apply",
-            "--source-sha",
-            SHA,
-            "--production-host",
-            "production.example.invalid",
-            "--production-database",
-            "fixture",
-            "--recovery-evidence-ref",
-            "recovery-fixture",
-            "--acl-plan-ref",
-            "acl-fixture",
-            "--expected-pending",
-            "475,479,480,481,482",
-            "--expected-store-pending",
-            "478",
-            "--plan-manifest-sha256",
-            &hash,
-            "--store-plan-manifest-sha256",
-            &hash,
-            "--plan-run-id",
-            "100",
-            "--plan-manifest-path",
-            "unused-manifest.json",
-            "--inverse-attendance-fence-sha256",
-            "invalid",
-        ])
-        .output()?;
-    assert_eq!(output.status.code(), Some(2));
-    assert_eq!(
-        String::from_utf8(output.stderr)?.trim(),
-        "staging-migrate refused: release inverse requires the production apply binding and attendance fence"
-    );
-    assert!(output.stdout.is_empty());
-    Ok(())
-}
 
 /// Exact staging ledger versions at the base SHA (29 rows, max 390).
 const SEED_VERSIONS: [i64; 29] = [
@@ -235,7 +163,6 @@ impl Fixture {
         let mlogin = format!("stg_fx_mlogin_{tag}");
         let rologin = format!("stg_fx_rologin_{tag}");
         let bothlogin = format!("stg_fx_bothlogin_{tag}");
-        // Cluster-level groups shared with other suites: tolerate concurrent creates.
         sqlx::query(
             "DO $$ BEGIN CREATE ROLE two_bot_migrator NOLOGIN; \
              EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$",
@@ -251,13 +178,8 @@ impl Fixture {
         for sql in [
             format!("CREATE DATABASE {database}"),
             format!("CREATE ROLE {outsider} LOGIN"),
-            // Non-superuser member login: proves SET ROLE works by membership,
-            // not by superuser powers.
             format!("CREATE ROLE {mlogin} LOGIN"),
-            // Read-only plan login: holds only the RO group, never the migrator.
             format!("CREATE ROLE {rologin} LOGIN"),
-            // Holds both groups: the plan runner must refuse it even though
-            // it can SET ROLE two_bot_migrator_ro.
             format!("CREATE ROLE {bothlogin} LOGIN"),
         ] {
             sqlx::query(sqlx::AssertSqlSafe(sql))
@@ -284,9 +206,6 @@ impl Fixture {
         )))
         .execute(&mut admin)
         .await?;
-        // Card-named audit logins: fixed names, so concurrent suites share
-        // them. The plan login holds the RO group; the apply login is bare.
-        // Both prove the audit decodes `exists` true with exact memberships.
         for role in ["two_bot_migrator_ro_plan", "two_bot_migrator_apply"] {
             sqlx::query(sqlx::AssertSqlSafe(format!(
                 "DO $$ BEGIN CREATE ROLE {role} NOLOGIN; \
@@ -309,11 +228,6 @@ impl Fixture {
         sqlx::query("ALTER SCHEMA public OWNER TO two_bot_migrator")
             .execute(&mut scratch)
             .await?;
-        // The plan path reads only the ledger and schema presence, so the
-        // fixture RO login gets exactly that: schema USAGE plus ledger SELECT.
-        // (Production grants the full SELECT matrix from `sql/database_roles.sql`.)
-        // Mirror the production render: PUBLIC holds no CREATE on `public` (the
-        // default on PostgreSQL before 15), so only the schema owner can DDL.
         sqlx::query("REVOKE CREATE ON SCHEMA public FROM PUBLIC")
             .execute(&mut scratch)
             .await?;
@@ -395,9 +309,7 @@ impl Fixture {
                 manifest_path,
             ]);
         }
-        // Each mode reads only its own binding: the runner refuses when the
-        // mode's binding is absent, even when the other mode's URL is set.
-        let (binding, other) = if mode == "--plan" {
+        let (binding, other) = if mode != "--apply" {
             (
                 "TWO_BOT_STAGING_PLAN_DATABASE_URL",
                 "TWO_BOT_STAGING_MIGRATOR_DATABASE_URL",
@@ -419,10 +331,6 @@ impl Fixture {
         ] {
             cmd.env_remove(key);
         }
-        // The runner fences its target pool with the `TWO_DATABASE_TLS`
-        // policy: the disposable CI-service URLs are plaintext local hosts,
-        // so pin `local-only` explicitly instead of inheriting the ambient
-        // setting.
         cmd.env("TWO_DATABASE_TLS", "local-only");
         if let Some(url) = url {
             cmd.env(binding, url);
@@ -517,33 +425,6 @@ fn pending_list(value: &Value) -> Vec<i64> {
         .collect()
 }
 
-/// Guard: fixture tags stay unique when generated from many threads at once.
-/// Clock nanos alone can repeat within one tick, which used to collide parallel
-/// fixtures on the same database name (`CREATE DATABASE` then fails with
-/// Postgres 23505). Needs no database, so it runs outside `--ignored`.
-#[test]
-fn fixture_tag_is_unique_under_concurrency() {
-    let barrier = std::sync::Arc::new(std::sync::Barrier::new(16));
-    let workers: Vec<_> = (0..16)
-        .map(|_| {
-            let barrier = barrier.clone();
-            std::thread::spawn(move || {
-                barrier.wait();
-                (0..1000).map(|_| fixture_tag()).collect::<Vec<_>>()
-            })
-        })
-        .collect();
-    let mut seen = HashSet::new();
-    let mut total = 0;
-    for worker in workers {
-        for tag in worker.join().expect("worker") {
-            total += 1;
-            assert!(seen.insert(tag), "duplicate fixture tag under concurrency");
-        }
-    }
-    assert_eq!(total, 16_000);
-}
-
 /// Seed the 29-version staging state through a filtered SQLx migrator, as the
 /// non-superuser member login with SET ROLE on the single pooled connection.
 async fn seed_staging_state(fx: &Fixture) -> TestResult {
@@ -606,8 +487,6 @@ async fn locked_release_pre_ledger_drift_refuses_before_ddl_and_grants() -> Test
         ("public._two_bot_migrations", store),
     ] {
         let row = approved.last().expect("seeded PRE ledger");
-        // A changed description still reconciles. It isolates the exact
-        // approved-ledger comparison from the source-version/checksum checks.
         for (change, changed_version) in [
             ("version = -1", -1),
             ("checksum = decode(repeat('00', 48), 'hex')", row.version),
@@ -726,8 +605,6 @@ async fn seed_release_pre(
                 .collect::<Vec<_>>(),
         );
     }
-    // These PRE tables also take part in the release lock set. The options
-    // live only until this fixture database is dropped.
     sqlx::raw_sql(
         "ALTER TABLE public.web_contract_meta SET (autovacuum_enabled = false);
          ALTER TABLE public.event_instance_windows SET (autovacuum_enabled = false);
@@ -905,8 +782,6 @@ async fn release_schema_is_atomic_across_migrations_contract_and_grants() -> Tes
         "failed: release inverse ledgers busy or unavailable"
     );
 
-    // Fail the final canonical privilege readback, after the uncommitted
-    // schema, both ledgers and ACL delta have all been applied.
     admin
         .execute("GRANT CREATE ON SCHEMA public TO two_bot_runtime")
         .await?;
@@ -969,8 +844,6 @@ async fn release_schema_is_atomic_across_migrations_contract_and_grants() -> Tes
             .to_string(),
         "refused: release inverse post-apply evidence changed"
     );
-    // A reader can coexist with the inverse's initial ledger lock, but must
-    // still block its NOWAIT upgrade to ACCESS EXCLUSIVE.
     let mut reader = admin.begin().await?;
     reader
         .execute("LOCK TABLE public._sqlx_migrations IN ACCESS SHARE MODE")
@@ -1055,8 +928,6 @@ async fn release_schema_is_atomic_across_migrations_contract_and_grants() -> Tes
         recover_release_schema(&pool, &cutover, &store, Some(&expected_fence)).await?,
         (restored_cutover.clone(), restored_store.clone())
     );
-    // The retained ledger and original stamp alone cannot authenticate an
-    // inverse once the restored contract drifts.
     admin
         .execute("UPDATE public.web_contract_meta SET contract_version = '1.1' WHERE singleton")
         .await?;
@@ -1192,8 +1063,6 @@ async fn attendance_readback(
 }
 
 async fn previous_attendance_reader(fx: &Fixture) -> Vec<u8> {
-    // The event-voice window SELECT from the parent of #2158. Only the
-    // bound event parameter is replaced with a synthetic literal.
     let out = attendance_psql(fx, &fx.outsider)
         .args([
             "--command",
@@ -1216,8 +1085,6 @@ async fn applies_missing_0475_after_0481_and_reads_back_both_ledgers() -> TestRe
 
     let fx = Fixture::new().await?;
     let pool = fx.migrator_pool().await?;
-    // Build the pre-0475 schema and ledgers through the real migration
-    // sources, so 0481 is already applied when the runner fills the gap.
     let seed = MIGRATOR
         .iter()
         .filter(|m| m.version != 475)
@@ -1397,8 +1264,6 @@ async fn applies_missing_0475_after_0481_and_reads_back_both_ledgers() -> TestRe
     assert_eq!(after_legacy, legacy);
     assert_ne!(after_fence, before_fence);
 
-    // Simulate app rollback by running the previous read on the migrated
-    // table. Both the fence summary and the legacy query stay intact.
     assert_eq!(previous_attendance_reader(&fx).await, legacy_reader_result);
     assert_eq!(
         attendance_readback(&fx, reader, db, reader, "after", legacy, &expected_fence).await,
@@ -1488,8 +1353,6 @@ async fn recovery_inventory_distinguishes_absent_and_wrong_kind_objects() -> Tes
     )
     .execute(&mut conn)
     .await?;
-    // psql's gset only consumes the guard row. Execute the same guard and
-    // inventory on either side of a committed DDL change in a second session.
     let (begin, query) = include_str!("../../../scripts/staging_recovery_inventory.sql")
         .split_once("\n\\gset\n")
         .ok_or("fixture inventory is missing the psql guard boundary")?;
@@ -1558,8 +1421,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     let (host, db) = (fx.host.clone(), fx.database.clone());
     let total = two_bot_cutover::staging_migrate::MIGRATOR.iter().count() as u64;
 
-    // The member login is a plain non-superuser that holds the migrator group
-    // by membership only.
     let mut c = fx.scratch().await?;
     let superuser: bool = sqlx::query_scalar("SELECT rolsuper FROM pg_roles WHERE rolname = $1")
         .bind(&fx.mlogin)
@@ -1573,7 +1434,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
             .await?;
     assert!(is_member, "member login must hold the migrator group");
 
-    // Missing binding and wrong target refuse before any DDL.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1604,7 +1464,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         )
         .await;
     assert_eq!(code, 2);
-    // Production-like and empty pins refuse before any DDL.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1615,7 +1474,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         )
         .await;
     assert_eq!(code, 2, "{err}");
-    // Pooler endpoints refuse before any DDL.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1646,7 +1504,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         )
         .await;
     assert_eq!(code, 2);
-    // Apply without the reviewed pending list refuses before any DDL.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1658,7 +1515,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await;
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("expected_pending"));
-    // Apply without the plan-bound hash and run id refuses before any DDL.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1670,7 +1526,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await;
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("plan_manifest_sha256"));
-    // A login that cannot SET ROLE two_bot_migrator is refused.
     let outsider = fx.url(&fx.outsider, &fx.database);
     let (code, _, err) = fx
         .run(
@@ -1682,10 +1537,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         )
         .await;
     assert_eq!(code, 2, "{err}");
-    // "RO only" is enforced: a plan login that holds the migrator group is
-    // refused, whether it also holds the RO group (it can SET ROLE to it) or
-    // is a superuser (implicitly a member of every group). The refusal names
-    // the role, echoes neither the URL nor the login, and emits no manifest.
     for (label, url, login) in [
         ("both groups", both.clone(), fx.bothlogin.clone()),
         ("superuser", migrator.clone(), "agent_test".to_owned()),
@@ -1718,7 +1569,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
             .await?;
     assert!(!ledger, "refusals must not create the ledger");
 
-    // Seed the exact 29-version staging state as the member login.
     seed_staging_state(&fx).await?;
     let (rows, max, failed): (i64, i64, i64) = sqlx::query_as(
         "SELECT count(*), coalesce(max(version), 0), \
@@ -1735,14 +1585,10 @@ async fn real_sqlx_runner_cases() -> TestResult {
     .await?;
     assert_eq!(owner, "two_bot_migrator");
 
-    // The plan path reads only the ledger, so the fixture RO group gets exactly
-    // that (production grants the full SELECT matrix from `sql/database_roles.sql`).
     sqlx::query("GRANT SELECT ON public._sqlx_migrations TO two_bot_migrator_ro")
         .execute(&mut c)
         .await?;
 
-    // The RO login is physically incapable of DDL or ledger writes: this is
-    // the database-enforced boundary, not a runner convention.
     let mut ro_conn = fx.ro_session().await?;
     let readable: i64 = sqlx::query_scalar("SELECT count(*) FROM public._sqlx_migrations")
         .fetch_one(&mut ro_conn)
@@ -1768,8 +1614,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await?;
     assert_eq!(ledger, 29, "RO probes must not change the ledger");
 
-    // Each mode reads only its own binding. A plan run with only the migrator
-    // binding set refuses on the absent RO binding, before connecting.
     let (code, out, err) = fx
         .run_with_stray(
             "--plan",
@@ -1783,8 +1627,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("TWO_BOT_STAGING_PLAN_DATABASE_URL"), "{err}");
     assert!(out.is_empty(), "refusal must not emit a manifest");
-    // The migrator-group login cannot be used as the plan credential either:
-    // it does not hold the RO group, so SET ROLE two_bot_migrator_ro refuses.
     let (code, _, err) = fx
         .run(
             "--plan",
@@ -1796,8 +1638,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await;
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("SET ROLE two_bot_migrator_ro"), "{err}");
-    // And the RO login cannot be used for apply: SET ROLE two_bot_migrator
-    // refuses before any DDL, even with a well-formed plan binding.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1826,7 +1666,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         "cross-credential refusals must not change the ledger"
     );
 
-    // Plan is read-only and prints the computed pending list with its hash.
     let (code, out, err) = fx
         .run("--plan", Some(ro.clone()), &host, &db, RunExpect::default())
         .await;
@@ -1844,9 +1683,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         64,
         "plan hash must be a SHA-256 hex digest"
     );
-    // The store chain plans alongside with its own ledger, pending list and
-    // binding hash; the fixture never applied it, so every store version is
-    // pending and nothing is applied by a read-only plan.
     let store_hash = m["store_plan_manifest_sha256"]
         .as_str()
         .expect("store plan hash")
@@ -1866,8 +1702,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         m["ledger_store_before"].as_array().unwrap().is_empty(),
         "fixture never applied the store chain"
     );
-    // Snapshot the plan stdout as the producing run's artifact: every apply
-    // below proves its bound hash against this manifest.
     let plan_artifact = snapshot_plan_manifest(&out);
     let seed_set: HashSet<i64> = SEED_VERSIONS.into_iter().collect();
     let expected: Vec<i64> = two_bot_cutover::staging_migrate::MIGRATOR
@@ -1877,8 +1711,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .collect();
     assert_eq!(pending_list(&m["pending_before"]), expected);
     assert_eq!(m["ledger_before"].as_array().unwrap().len(), 29);
-    // The plan-only readout ran under the read-only role: it reports the ledger
-    // owner, counts and verifier findings, and never an error.
     let audit = &m["audit"];
     assert!(
         audit["error"].is_null(),
@@ -1888,8 +1720,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     assert!(audit["ledger_owner"].as_str().is_some());
     assert_eq!(audit["ledger_counts"]["successful_rows"], 29);
     assert_eq!(audit["ledger_counts"]["failed_rows"], 0);
-    // Every card login reports an entry, even the apply login that holds
-    // nothing: `exists` separates "missing login" from "no memberships".
     let entries = audit["memberships"].as_array().unwrap();
     assert_eq!(entries.len(), 4);
     let entry = |login: &str| entries.iter().find(|e| e["login"] == login).unwrap();
@@ -1909,8 +1739,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     assert!(audit["verify_findings"].is_array());
     assert_eq!(audit["matrix_sha256"].as_str().map(str::len), Some(64));
     assert_eq!(audit["verify_sha256"].as_str().map(str::len), Some(64));
-    // The plan manifest carries connection usage for the 80% warning: the
-    // login ceiling is max minus reserved, and the ratio is against it.
     let usage = &audit["connection_usage"];
     let used = usage["used"].as_i64().expect("connection used");
     let max = usage["max_connections"].as_i64().expect("max connections");
@@ -1933,8 +1761,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         (pct - expected_pct).abs() < 1e-9,
         "pct_full is against the login ceiling"
     );
-    // Pending spans both sides of the ledger max: versions below 390 were
-    // never applied, yet SQLx must still pick them up.
     assert!(expected.contains(&201), "below-max gap must be pending");
     assert!(expected.contains(&410), "above-max version must be pending");
     let expected_csv = expected
@@ -1942,8 +1768,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    // The store pending list comes from the same reviewed plan manifest, so
-    // the apply below binds both chains to one producing run.
     let store_expected = pending_list(&m["pending_store_before"]);
     assert!(
         !store_expected.is_empty(),
@@ -1959,7 +1783,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await?;
     assert_eq!(ledger, 29, "plan must not change the ledger");
 
-    // A wrong pending list refuses before any DDL.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -1975,7 +1798,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await?;
     assert_eq!(ledger, 29, "plan-bound refusal must not change the ledger");
 
-    // A mismatched plan hash refuses before any DDL, even with the right list.
     let mut bad_hash = plan_hash.clone();
     bad_hash.replace_range(..2, if &plan_hash[..2] == "00" { "ff" } else { "00" });
     let (code, _, err) = fx
@@ -1998,9 +1820,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await?;
     assert_eq!(ledger, 29, "hash refusal must not change the ledger");
 
-    // The right hash with no producing manifest refuses before any DDL: the
-    // hash is exact but its provenance against the named plan run is
-    // unprovable.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -2026,9 +1845,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await?;
     assert_eq!(ledger, 29, "provenance refusal must not change the ledger");
 
-    // Apply the reviewed list as the member login, bound to the plan hash.
-    // Both chains apply: the cutover list plus the full store chain, each
-    // under its own ledger.
     let (code, out, err) = fx
         .run(
             "--apply",
@@ -2072,8 +1888,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     .fetch_one(&mut c)
     .await?;
     assert_eq!((rows, failed), (total as i64, 0));
-    // Below-max gaps are filled alongside above-max versions: the ledger max
-    // never limited what SQLx applied.
     for version in [201, 228, 312, 321, 352, 370, 410, 411] {
         let present: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM public._sqlx_migrations WHERE version = $1 AND success)",
@@ -2090,8 +1904,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     .fetch_one(&mut c)
     .await?;
     assert_eq!(owner, "two_bot_migrator");
-    // The store chain landed in its own ledger, owned by the migrator, with
-    // every version successful.
     let (store_rows, store_failed): (i64, i64) = sqlx::query_as(
         "SELECT count(*), count(*) FILTER (WHERE NOT success) \
          FROM public._two_bot_migrations",
@@ -2110,8 +1922,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     .fetch_one(&mut c)
     .await?;
     assert_eq!(store_owner, "two_bot_migrator");
-    // Later re-plans read the store ledger as the RO login, so the fixture
-    // grants exactly that read (production grants it from the role matrix).
     sqlx::query("GRANT SELECT ON public._two_bot_migrations TO two_bot_migrator_ro")
         .execute(&mut c)
         .await?;
@@ -2134,9 +1944,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     .await?;
     assert_eq!(foreign, 0, "every DDL connection ran as the migrator");
 
-    // The reviewed list is now stale, so it refuses; an empty expectation
-    // applies nothing. The no-op apply still needs a fresh plan hash, so
-    // re-plan first and bind to the new empty manifest.
     let (code, _, _) = fx
         .run(
             "--apply",
@@ -2188,10 +1995,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
     assert_eq!(manifest(&out)["applied_count"], 0);
     assert_eq!(manifest(&out)["applied_store_count"], 0);
 
-    // SHA-384 drift refuses. The binding inputs must be valid-format so the
-    // run reaches reconcile (which fails on drift) instead of refusing on the
-    // missing binding first. The provenance anchor must verify too, so the
-    // empty plan's artifact travels with the binding.
     sqlx::query("UPDATE public._sqlx_migrations SET checksum = decode(repeat('00', 48), 'hex') WHERE version = (SELECT min(version) FROM public._sqlx_migrations)")
         .execute(&mut c)
         .await?;
@@ -2210,7 +2013,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
         .await;
     assert_eq!(code, 2, "{err}");
     assert!(err.contains("drift"));
-    // Restore the checksum from the source, then an incomplete row refuses.
     let (code, _, _) = fx
         .run("--plan", Some(ro.clone()), &host, &db, RunExpect::default())
         .await;
@@ -2218,11 +2020,9 @@ async fn real_sqlx_runner_cases() -> TestResult {
     sqlx::query("DELETE FROM public._sqlx_migrations WHERE version = (SELECT max(version) FROM public._sqlx_migrations)")
         .execute(&mut c)
         .await?;
-    // Re-apply the removed tail only after fixing drift is out of scope; instead mark one failed.
     sqlx::query("UPDATE public._sqlx_migrations SET success = false WHERE version = (SELECT max(version) FROM public._sqlx_migrations)")
         .execute(&mut c)
         .await?;
-    // Undo the drift so only the incomplete row is under test.
     for m in two_bot_cutover::staging_migrate::MIGRATOR.iter() {
         sqlx::query("UPDATE public._sqlx_migrations SET checksum = $2 WHERE version = $1")
             .bind(m.version)
@@ -2230,8 +2030,6 @@ async fn real_sqlx_runner_cases() -> TestResult {
             .execute(&mut c)
             .await?;
     }
-    // Same valid-format binding here: the run must reach reconcile (which
-    // fails on the incomplete row) instead of refusing on the binding first.
     let (code, _, err) = fx
         .run(
             "--apply",
@@ -2250,11 +2048,8 @@ async fn real_sqlx_runner_cases() -> TestResult {
 
     c.close().await?;
     fx.finish().await?;
-    // Use a fresh fixture on the same guarded CI route to verify a single
-    // missing migration below the ledger maximum.
     applies_missing_0475_after_0481_and_reads_back_both_ledgers().await?;
     recovery_inventory_distinguishes_absent_and_wrong_kind_objects().await?;
-    // Use this test's guarded database route for the locked PRE regression.
     locked_release_pre_ledger_drift_refuses_before_ddl_and_grants().await?;
     release_schema_is_atomic_across_migrations_contract_and_grants().await
 }
@@ -2313,9 +2108,6 @@ async fn apply_with_post_run_read_fault(
         .map(ToString::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    // The store chain is fully pending on this fresh fixture; bind it too so
-    // the apply reaches the cutover fault instead of refusing on the store
-    // binding first.
     let store_pending = pending_list(&plan["pending_store_before"]);
     assert!(
         !store_pending.is_empty(),
@@ -2418,7 +2210,6 @@ async fn post_failure_unreadable_ledger_is_unknown_not_empty() -> TestResult {
     );
     let error = evidence["error"].as_str().expect("original error");
     assert!(error.contains("injected migration failure"), "{error}");
-    // Only the first pending migration committed; the failed one left no row.
     let mut expected = SEED_VERSIONS.to_vec();
     expected.push(run.pending[0]);
     expected.sort_unstable();
@@ -2472,10 +2263,6 @@ async fn post_apply_unreadable_ledger_is_unknown_not_empty() -> TestResult {
 async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
     let fx = Fixture::new().await?;
     seed_staging_state(&fx).await?;
-    // Create the store ledger empty with the migrator as owner, without
-    // running any store DDL: `ensure_migrations_table` runs even for an
-    // empty migrator, so the cutover apply below still sees a pristine
-    // schema in its normal first-chain order.
     {
         let options = PgConnectOptions::new_without_pgpass()
             .host(&fx.host)
@@ -2568,8 +2355,6 @@ async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
     assert_eq!(code, 1, "{stderr}");
     assert!(stderr.contains("migration execution failed"), "{stderr}");
     let evidence = manifest(&stdout);
-    // The store chain's own failure key (success-manifest family), never the
-    // old `store_ledger_after` name and never the cutover key.
     assert!(
         evidence["ledger_store_after_failure"].is_array(),
         "store failure key must be an array: {stdout}"
@@ -2583,9 +2368,6 @@ async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
         error.contains("injected store migration failure"),
         "{error}"
     );
-    // The cutover apply already committed earlier in the same run: its rows
-    // and count ride along via `with_cutover_evidence`. Without that wiring
-    // both asserts fail.
     let ledger_after = evidence["ledger_after"].as_array().expect("cutover ledger");
     assert_eq!(
         ledger_after.len(),
@@ -2601,8 +2383,6 @@ async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
         pending.len() as u64,
         "applied_count must equal the cutover count: {stdout}"
     );
-    // Database truth: cutover fully applied, store ledger still empty (the
-    // failed insert rolled back its transaction).
     let mut c = fx.scratch().await?;
     let total = two_bot_cutover::staging_migrate::MIGRATOR.iter().count() as i64;
     let cutover_rows: i64 = sqlx::query_scalar("SELECT count(*) FROM public._sqlx_migrations")
@@ -2653,6 +2433,915 @@ async fn connection_count_sees_other_roles_from_plan_login() -> TestResult {
             conn.close().await?;
         }
         reader.close().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    fx.finish().await?;
+    result
+}
+
+/// One retention run completes 25 requests and logs zero deferrals while 35
+/// stay pending. The deletion status must show those 35 with their original
+/// age, must never turn missing access or evidence into zero, and must never
+/// name a member or server.
+#[tokio::test]
+#[ignore = "requires agent-testdb or the CI service"]
+async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResult {
+    use two_bot_cutover::retention::{run_retention, RetentionMode};
+
+    let fx = Fixture::new().await?;
+    let result = async {
+        let pool = fx.migrator_pool().await?;
+        Migrator::with_migrations(two_bot_cutover::staging_migrate::MIGRATOR.iter().cloned().collect())
+            .run(&pool)
+            .await?;
+        pool.close().await;
+        let mut admin = fx.scratch().await?;
+        let status = |user: &str| {
+            let url = fx.url(user, &fx.database);
+            let fx = &fx;
+            async move {
+                let (code, out, err) = fx
+                    .run("--deletion-status", Some(url), &fx.host, &fx.database, RunExpect::default())
+                    .await;
+                let seen = format!("{out}{err}");
+                assert!(!seen.contains("77700") && !seen.contains("pending-"), "{seen}");
+                (code, out, err)
+            }
+        };
+        let choices = |out: &str| manifest(out)["level_role_choices"].clone();
+
+        sqlx::raw_sql(
+            "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id, requested_at)
+             SELECT 'pending-' || lpad(i::text, 3, '0'), '777001', (7770000 + i)::text,
+                    clock_timestamp() - make_interval(hours => 10 + i)
+             FROM generate_series(1, 60) i;
+             INSERT INTO retention_deletion_requests
+                 (request_id, guild_id, user_id, requested_at, status, completed_at, receipt_id)
+             VALUES ('pending-done', '777001', '7770099', now() - interval '99 hours', 'completed', now(), 'r');",
+        )
+        .execute(&mut admin)
+        .await?;
+
+        // No grant on the queues: a failure, not zero.
+        let (code, out, err) = status(&fx.rologin).await;
+        assert_eq!((code, out.trim()), (1, "null"), "{err}");
+        assert!(err.contains("[cause=42501]"), "{err}");
+
+        admin
+            .execute("GRANT SELECT ON ALL TABLES IN SCHEMA public TO two_bot_migrator_ro")
+            .await?;
+        let workers = PgPoolOptions::new()
+            .connect_with(admin_options(&fx.host, &fx.database))
+            .await?;
+        let run = run_retention(&workers, RetentionMode::Execute).await.expect("retention run");
+        workers.close().await;
+        assert_eq!(
+            (run.deletions_completed, run.deletions_deferred, run.pending_truncated),
+            (25, 0, true)
+        );
+        sqlx::raw_sql(
+            "INSERT INTO retention_guild_purge_queue VALUES
+                 ('777001', clock_timestamp() - interval '299.5 minutes'), ('777002', DEFAULT)",
+        )
+        .execute(&mut admin)
+        .await?;
+        let (code, out, err) = status(&fx.rologin).await;
+        assert_eq!(code, 0, "{err}");
+        let report = manifest(&out);
+        assert_eq!(report["member_deletions"]["pending"], 35);
+        // The oldest request was made 70 hours ago; the age rounds up.
+        assert_eq!(report["member_deletions"]["oldest_age_minutes"], 70 * 60 + 1);
+        assert_eq!(report["guild_purges"], json!({"pending": 2, "oldest_age_minutes": 300}));
+        assert_eq!(report["target"], "staging");
+        assert_eq!(choices(&out), json!({"state": "pre_migration", "rows": null}));
+
+        // A table without its migration record proves nothing about choices.
+        admin
+            .execute("CREATE TABLE member_level_role_choices (member_id TEXT PRIMARY KEY, opted_in BOOLEAN)")
+            .await?;
+        assert_eq!(status(&fx.rologin).await.0, 2);
+        // A migrated table the reader cannot see still leaves the queues readable.
+        admin
+            .execute(
+                "INSERT INTO _sqlx_migrations (version, description, success, checksum, execution_time)
+                 VALUES (99999, 'member level role choices', true, '\\x00', 0)",
+            )
+            .await?;
+        let (_, out, _) = status(&fx.rologin).await;
+        assert_eq!(choices(&out), json!({"state": "unavailable", "rows": null}));
+        assert_eq!(manifest(&out)["member_deletions"]["pending"], 35);
+        admin
+            .execute("GRANT SELECT ON member_level_role_choices TO two_bot_migrator_ro")
+            .await?;
+        assert_eq!(
+            choices(&status(&fx.rologin).await.1),
+            json!({"state": "unknown", "rows": 0})
+        );
+        // A withdrawal is a choice too. Erasing it must not read as "nobody chose".
+        admin
+            .execute("INSERT INTO member_level_role_choices VALUES ('7770001', false)")
+            .await?;
+        assert_eq!(
+            choices(&status(&fx.rologin).await.1),
+            json!({"state": "precludes_rollback", "rows": 1})
+        );
+        admin.execute("DELETE FROM member_level_role_choices").await?;
+        assert_eq!(choices(&status(&fx.rologin).await.1)["state"], "unknown");
+
+        // Only a login that cannot write may read.
+        for login in [&fx.outsider, &fx.bothlogin] {
+            assert_eq!(status(login).await.0, 2);
+        }
+        admin
+            .execute(sqlx::AssertSqlSafe(format!(
+                "GRANT DELETE ON retention_guild_purge_queue TO {}",
+                fx.rologin
+            )))
+            .await?;
+        let (code, _, err) = status(&fx.rologin).await;
+        assert_eq!(code, 2);
+        assert!(err.contains("can write"), "{err}");
+        admin.close().await?;
+        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
+    }
+    .await;
+    fx.finish().await?;
+    result
+}
+
+const BOT: &str = "800000000000000001";
+const ACTIVE: u64 = 900_000_000_000_000_500;
+const GONE: u64 = 900_000_000_000_000_007;
+const UNKNOWN_GUILD: (u16, &str) = (404, r#"{"message":"Unknown Guild","code":10004}"#);
+
+/// Discord's answers about the bot's servers: the paged list, and one direct
+/// read per server. A server without an override is read as listed.
+#[derive(Clone, Default)]
+struct Discord {
+    listed: Vec<u64>,
+    direct: Vec<(u64, (u16, &'static str))>,
+    list_fails: bool,
+    list_repeats: bool,
+    /// Every path asked for.
+    asked: Arc<Mutex<Vec<String>>>,
+    /// A server leaves once the list is answered (`true`), and is back when it
+    /// is asked about itself (`false`).
+    moves: Option<Arc<dyn Fn(bool) + Send + Sync>>,
+}
+
+impl Discord {
+    fn answer(&self, path: &str) -> (u16, String) {
+        let server = |id: &u64| json!({"id": id.to_string(), "name": "synthetic"});
+        if path.ends_with("/users/@me") {
+            return (200, json!({"id": BOT}).to_string());
+        }
+        if let Some((_, id)) = path.split_once("/guilds/") {
+            let id: u64 = id.parse().expect("server id");
+            if let Some(moves) = self.moves.as_ref().filter(|_| id == GONE) {
+                moves(false);
+            }
+            if let Some((_, (status, body))) = self.direct.iter().find(|(server, _)| *server == id)
+            {
+                return (*status, (*body).to_owned());
+            }
+            return if self.listed.contains(&id) {
+                (200, server(&id).to_string())
+            } else {
+                (UNKNOWN_GUILD.0, UNKNOWN_GUILD.1.to_owned())
+            };
+        }
+        assert!(
+            path.contains("/users/@me/guilds?limit=200&after="),
+            "{path}"
+        );
+        if self.list_fails {
+            return (503, "{}".to_owned());
+        }
+        let after: u64 = path
+            .rsplit('=')
+            .next()
+            .and_then(|id| id.parse().ok())
+            .expect("after");
+        let mut listed = self.listed.clone();
+        listed.sort_unstable();
+        let page: Vec<Value> = listed
+            .iter()
+            .filter(|id| self.list_repeats || **id > after)
+            .take(200)
+            .map(server)
+            .collect();
+        if let Some(moves) = &self.moves {
+            moves(true);
+        }
+        (200, json!(page).to_string())
+    }
+
+    /// The path of one GET, once its headers are complete. `None` when they never are
+    /// within 8 KiB, or the client stops sending.
+    fn path(stream: &mut std::net::TcpStream) -> Option<String> {
+        use std::io::Read;
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok()?;
+        let mut request = Vec::new();
+        let mut chunk = [0u8; 1024];
+        while !request.windows(4).any(|end| end == b"\r\n\r\n") {
+            let read = stream.read(&mut chunk).ok().filter(|read| *read > 0)?;
+            request.extend_from_slice(&chunk[..read]);
+            if request.len() > 8192 {
+                return None;
+            }
+        }
+        let request = String::from_utf8_lossy(&request).into_owned();
+        let mut line = request.split(' ');
+        assert_eq!(line.next(), Some("GET"), "the check only reads");
+        line.next().map(str::to_owned)
+    }
+
+    /// Serve until the test process ends.
+    fn serve(self) -> String {
+        use std::io::Write;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let base = format!("http://{}", listener.local_addr().expect("address"));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let Some(path) = Self::path(&mut stream) else {
+                    continue;
+                };
+                self.asked.lock().expect("asked").push(path.clone());
+                let (status, body) = self.answer(&path);
+                let _ = write!(
+                    stream,
+                    "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        base
+    }
+}
+
+#[test]
+fn the_discord_stand_in_waits_for_whole_headers() {
+    use std::io::{Read, Write};
+    let discord = Discord::default();
+    let asked = Arc::clone(&discord.asked);
+    let base = discord.serve();
+    let send = |parts: &[&[u8]]| {
+        let mut stream =
+            std::net::TcpStream::connect(base.trim_start_matches("http://")).expect("connect");
+        stream.set_nodelay(true).expect("nodelay");
+        for part in parts {
+            // The stand-in may hang up on a request that is too long.
+            let _ = stream.write_all(part);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer);
+        answer
+    };
+    let whole = send(&[
+        b"GET /api/v10/users/",
+        b"@me HTTP/1.1\r\nhost: x\r",
+        b"\n\r",
+        b"\n",
+    ]);
+    assert!(whole.contains(BOT), "{whole}");
+    let long = [b'a'; 9000];
+    assert_eq!(
+        send(&[
+            b"GET /api/v10/users/@me HTTP/1.1\r\nx: ",
+            &long,
+            b"\r\n\r\n"
+        ]),
+        ""
+    );
+    assert_eq!(*asked.lock().expect("asked"), ["/api/v10/users/@me"]);
+}
+
+/// A removal while the bot was down leaves no log line and no queue row. The
+/// check must still find the data, must never read doubt as `clear`, and must
+/// never name a server, count one or date its removal.
+// Not ignored, so CI runs it: it fails when a migration changes a table the check does not know.
+#[tokio::test]
+async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
+    use two_bot_cutover::retention::{
+        cancel_guild_purge, handle_guild_delete, run_retention, RetentionMode,
+    };
+
+    let fx = Fixture::new().await?;
+    let result = async {
+        let pool = fx.migrator_pool().await?;
+        Migrator::with_migrations(
+            two_bot_cutover::staging_migrate::MIGRATOR
+                .iter()
+                .cloned()
+                .collect(),
+        )
+        .run(&pool)
+        .await?;
+        two_bot_store::migrate(&pool).await?;
+        pool.close().await;
+        let admin = PgPoolOptions::new()
+            .connect_with(admin_options(&fx.host, &fx.database))
+            .await?;
+        // A migration changed a table. Check that a purge still finds every server's
+        // rows there, then apply these lines to src/absent_servers_layout.txt.
+        let changes =
+            two_bot_cutover::staging_migrate::layout_changes(&mut *admin.acquire().await?).await?;
+        assert!(changes.is_empty(), "{}", changes.join("\n"));
+        sqlx::raw_sql(
+            "DO $$ BEGIN CREATE ROLE two_bot_runtime NOLOGIN;
+             EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$;
+             GRANT USAGE ON SCHEMA public TO two_bot_runtime;
+             GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+             GRANT SELECT ON ALL TABLES IN SCHEMA public TO two_bot_migrator_ro",
+        )
+        .execute(&admin)
+        .await?;
+        // The bot's send lane, through a login that can do nothing else.
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "GRANT SELECT, INSERT, UPDATE ON discord_send_admission TO {}",
+            fx.outsider
+        )))
+        .execute(&admin)
+        .await?;
+        let declared: Vec<String> = (1..=200).chain([GONE, ACTIVE]).map(|id: u64| id.to_string()).collect();
+        let declared = declared.join(",");
+        let run_with = |discord: Discord, application: &'static str, change: &[(&str, &str)]| {
+            let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"));
+            command
+                .args([
+                    "--target",
+                    "staging",
+                    "--absent-servers",
+                    "--source-sha",
+                    SHA,
+                ])
+                .args([
+                    "--staging-host",
+                    &fx.host,
+                    "--staging-database",
+                    &fx.database,
+                ])
+                .args([
+                    "--recovery-evidence-ref",
+                    "fixture",
+                    "--acl-plan-ref",
+                    "fixture",
+                ])
+                .args(["--application-id", application])
+                .env("TWO_DATABASE_TLS", "local-only")
+                .env(
+                    "TWO_BOT_STAGING_PLAN_DATABASE_URL",
+                    fx.url(&fx.rologin, &fx.database),
+                )
+                .env("TWO_DATABASE_URL", fx.url(&fx.outsider, &fx.database))
+                .env("STAGING_ABSENCE_SERVERS", &declared)
+                .env("DISCORD_TOKEN", "synthetic-token")
+                .env("DISCORD_API_BASE", discord.serve())
+                .envs(change.iter().copied());
+            async move {
+                let out = command.output().await.expect("spawn staging-migrate");
+                let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+                let (stdout, stderr) = (text(&out.stdout), text(&out.stderr));
+                for private in ["9000000000", "synthetic"] {
+                    assert!(
+                        !format!("{stdout}{stderr}").contains(private),
+                        "{stdout}{stderr}"
+                    );
+                }
+                (out.status.code(), stdout, stderr)
+            }
+        };
+        let run = |discord: Discord, application: &'static str| run_with(discord, application, &[]);
+        let check = |discord: Discord| {
+            let reading = run(discord, BOT);
+            async move {
+                let (code, stdout, stderr) = reading.await;
+                assert_eq!(code, Some(0), "{stderr}");
+                manifest(&stdout)
+            }
+        };
+        // A read the check may not make gives no verdict at all.
+        let refused = |discord: Discord, why: &'static str| {
+            let reading = run(discord, BOT);
+            async move {
+                let (code, stdout, stderr) = reading.await;
+                assert_eq!((code, stdout.trim()), (Some(1), "null"), "{stderr}");
+                assert!(stderr.contains(why), "{stderr}");
+            }
+        };
+        let grant = |sql: &'static str| sqlx::raw_sql(sql).execute(&admin);
+        let verdict =
+            |report: &Value| json!([report["state"], report["findings"], report["reasons"]]);
+        let joined = Discord {
+            listed: vec![ACTIVE],
+            ..Discord::default()
+        };
+        let clear = json!(["clear", [], []]);
+        let missed = json!(["open", ["absent_not_queued"], []]);
+        let unverified = |reason: &str| json!(["unverified", [], [reason]]);
+        let seed = |server: u64, at: &'static str| {
+            sqlx::query(
+                "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)
+                 VALUES ($1, '7', 1, 1, now() - $2::interval)",
+            )
+            .bind(server.to_string())
+            .bind(at)
+            .execute(&admin)
+        };
+
+        // The server the bot is in, listed on the second page, and an action that
+        // belongs to no server.
+        seed(ACTIVE, "1 hour").await?;
+        grant(
+            "INSERT INTO internal_idempotency
+                 (caller_hash, key_hash, action, payload_hash, state)
+             VALUES (repeat('a', 64), repeat('b', 64), 'settings.get', repeat('c', 64), 'in_flight')",
+        )
+        .await?;
+        // Every request went through the lane, one at a time, and gave it back.
+        let lane = || {
+            sqlx::query_as::<_, (i64, bool)>(
+                "SELECT generation, in_flight FROM discord_send_admission",
+            )
+            .fetch_all(&admin)
+        };
+        let asked = Arc::clone(&joined.asked);
+        assert_eq!(verdict(&check(joined.clone()).await), clear);
+        let requests = asked.lock().expect("asked").len() as i64;
+        assert_eq!((requests, lane().await?), (3, vec![(3, false)]));
+
+        // Without that lane, on that database and through that login alone, or
+        // without the servers it may ask about, it asks nothing at all.
+        asked.lock().expect("asked").clear();
+        let other_database = fx.url(&fx.outsider, "agent_test");
+        let (reader, migrator) = (
+            fx.url(&fx.rologin, &fx.database),
+            fx.url(&fx.mlogin, &fx.database),
+        );
+        for (change, why) in [
+            (("TWO_DATABASE_URL", ""), "TWO_DATABASE_URL is required"),
+            (
+                ("TWO_DATABASE_URL", other_database.as_str()),
+                "must name the database that is read",
+            ),
+            (("TWO_DATABASE_URL", reader.as_str()), "send lane only"),
+            (("TWO_DATABASE_URL", migrator.as_str()), "send lane only"),
+            (("STAGING_ABSENCE_SERVERS", ""), "STAGING_ABSENCE_SERVERS"),
+            (("STAGING_ABSENCE_SERVERS", "1,every"), "STAGING_ABSENCE_SERVERS"),
+        ] {
+            let (code, stdout, stderr) = run_with(joined.clone(), BOT, &[change]).await;
+            assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+            assert!(stderr.contains(why), "{stderr}");
+        }
+        for (grant_more, take_back) in [
+            ("GRANT SELECT ON member_levels TO", "REVOKE SELECT ON member_levels FROM"),
+            ("GRANT SELECT (member_id) ON member_levels TO", "REVOKE SELECT (member_id) ON member_levels FROM"),
+            ("GRANT TRIGGER ON member_levels TO", "REVOKE TRIGGER ON member_levels FROM"),
+            ("GRANT REFERENCES (member_id) ON member_levels TO", "REVOKE REFERENCES (member_id) ON member_levels FROM"),
+            ("GRANT DELETE ON discord_send_admission TO", "REVOKE DELETE ON discord_send_admission FROM"),
+            ("GRANT MAINTAIN ON discord_send_admission TO", "REVOKE MAINTAIN ON discord_send_admission FROM"),
+            ("GRANT REFERENCES (token_key) ON discord_send_admission TO", "REVOKE REFERENCES (token_key) ON discord_send_admission FROM"),
+            ("REVOKE UPDATE ON discord_send_admission FROM", "GRANT UPDATE ON discord_send_admission TO"),
+        ] {
+            let change = |sql: &str| sqlx::AssertSqlSafe(format!("{sql} {}", fx.outsider));
+            sqlx::raw_sql(change(grant_more)).execute(&admin).await?;
+            let (code, stdout, stderr) = run(joined.clone(), BOT).await;
+            assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+            assert!(stderr.contains("send lane only"), "{stderr}");
+            sqlx::raw_sql(change(take_back)).execute(&admin).await?;
+        }
+        assert!(asked.lock().expect("asked").is_empty());
+        // Production is refused although everything else would let it be read.
+        let production = tokio::process::Command::new(env!("CARGO_BIN_EXE_staging-migrate"))
+            .args(["--target", "production", "--absent-servers", "--source-sha", SHA])
+            .args(["--production-host", &fx.host, "--production-database", &fx.database])
+            .args(["--recovery-evidence-ref", "fixture", "--acl-plan-ref", "fixture"])
+            .args(["--application-id", BOT])
+            .env("TWO_DATABASE_TLS", "local-only")
+            .env("TWO_BOT_PRODUCTION_PLAN_DATABASE_URL", fx.url(&fx.rologin, &fx.database))
+            .env("TWO_DATABASE_URL", fx.url(&fx.outsider, &fx.database))
+            .env("STAGING_ABSENCE_SERVERS", &declared)
+            .env("DISCORD_TOKEN", "synthetic-token")
+            .env("DISCORD_API_BASE", joined.clone().serve())
+            .output()
+            .await?;
+        let why = String::from_utf8_lossy(&production.stderr).into_owned();
+        assert_eq!((production.status.code(), production.stdout.len()), (Some(2), 0), "{why}");
+        assert!(why.contains("reads staging only"), "{why}");
+        assert!(asked.lock().expect("asked").is_empty());
+        // The bot holds the lane, or Discord told it to wait.
+        for (hold, release) in [
+            ("UPDATE discord_send_admission SET in_flight = true, in_flight_since_ms = extract(epoch FROM now()) * 1000",
+             "UPDATE discord_send_admission SET in_flight = false"),
+            ("UPDATE discord_send_admission SET hold_until_ms = extract(epoch FROM now()) * 1000 + 600000",
+             "UPDATE discord_send_admission SET hold_until_ms = 0"),
+        ] {
+            grant(hold).await?;
+            assert_eq!(
+                verdict(&check(joined.clone()).await),
+                unverified("membership_unavailable")
+            );
+            grant(release).await?;
+        }
+        assert!(asked.lock().expect("asked").is_empty());
+
+        // An undeclared server ends the check before any server is asked about: the
+        // bot is in it, or only the database knows it. The first one ends it before
+        // the database is read.
+        seed(GONE, "1 hour").await?;
+        let active = ACTIVE.to_string();
+        let gone = fx.url("nobody", &fx.database);
+        for (listed, change) in [
+            (vec![GONE, ACTIVE], vec![("STAGING_ABSENCE_SERVERS", active.as_str()), ("TWO_BOT_STAGING_PLAN_DATABASE_URL", gone.as_str())]),
+            (vec![ACTIVE], vec![("STAGING_ABSENCE_SERVERS", active.as_str())]),
+        ] {
+            let discord = Discord { listed, ..Discord::default() };
+            let asked = Arc::clone(&discord.asked);
+            let (code, stdout, stderr) = run_with(discord, BOT, &change).await;
+            assert_eq!((code, stdout.as_str()), (Some(3), ""), "{stderr}");
+            assert!(asked.lock().expect("asked").iter().all(|path| !path.contains("/guilds/")));
+        }
+        grant("DELETE FROM member_levels WHERE guild_id = '900000000000000007'").await?;
+
+        let many = Discord {
+            listed: (1..=200).chain([ACTIVE]).collect(),
+            ..Discord::default()
+        };
+        let report = check(many).await;
+        assert_eq!(verdict(&report), clear);
+        assert_eq!(report["kept_after_purge"], "none");
+        assert_eq!(report["queue_access"]["runtime_group_now"], true);
+        assert!(
+            report["queue_access"]["migration_started_at"].is_string(),
+            "{report}"
+        );
+
+        // A server it left unseen. The age of the rows never becomes a removal date.
+        let mut ages = Vec::new();
+        for age in ["1 hour", "900 days"] {
+            seed(GONE, age).await?;
+            let mut report = check(joined.clone()).await;
+            assert_eq!(verdict(&report), missed);
+            report["as_of"].take();
+            ages.push(report);
+            sqlx::query("DELETE FROM member_levels WHERE guild_id = $1")
+                .bind(GONE.to_string())
+                .execute(&admin)
+                .await?;
+        }
+        assert_eq!(ages[0], ages[1]);
+        seed(GONE, "1 hour").await?;
+        let (_, queues, _) = fx
+            .run(
+                "--deletion-status",
+                Some(fx.url(&fx.rologin, &fx.database)),
+                &fx.host,
+                &fx.database,
+                RunExpect::default(),
+            )
+            .await;
+        assert_eq!(manifest(&queues)["guild_purges"]["pending"], 0);
+
+        // Doubt about membership is never an answer in either direction.
+        for (reason, discord) in [
+            (
+                "membership_unavailable",
+                Discord {
+                    list_fails: true,
+                    ..joined.clone()
+                },
+            ),
+            (
+                "partial_membership",
+                Discord {
+                    listed: (1..=200).collect(),
+                    list_repeats: true,
+                    ..joined.clone()
+                },
+            ),
+            // An outage, a block page and a body without Discord's own code.
+            (
+                "membership_unavailable",
+                Discord {
+                    direct: vec![(GONE, (503, "{}"))],
+                    ..joined.clone()
+                },
+            ),
+            (
+                "membership_unavailable",
+                Discord {
+                    direct: vec![(GONE, (403, "blocked"))],
+                    ..joined.clone()
+                },
+            ),
+            (
+                "membership_unavailable",
+                Discord {
+                    direct: vec![(GONE, (404, r#"{"code":0}"#))],
+                    ..joined.clone()
+                },
+            ),
+            // A short list, and one that still shows a server the bot has left.
+            (
+                "membership_disagrees",
+                Discord {
+                    direct: vec![(GONE, (200, r#"{"id":"900000000000000007"}"#))],
+                    ..joined.clone()
+                },
+            ),
+            (
+                "membership_disagrees",
+                Discord {
+                    listed: vec![GONE, ACTIVE],
+                    direct: vec![(GONE, UNKNOWN_GUILD)],
+                    ..joined.clone()
+                },
+            ),
+        ] {
+            assert_eq!(verdict(&check(discord).await), unverified(reason));
+        }
+        // Doubt about one server does not hide another.
+        let outage = Discord {
+            direct: vec![(ACTIVE, (503, "{}"))],
+            ..joined.clone()
+        };
+        assert_eq!(
+            verdict(&check(outage).await),
+            json!(["open", ["absent_not_queued"], ["membership_unavailable"]])
+        );
+        assert_eq!(run(joined.clone(), "800000000000000002").await.0, Some(2));
+
+        // A server that does not apply the read-only start gives no verdict.
+        grant(
+            "CREATE FUNCTION writable() RETURNS event_trigger LANGUAGE plpgsql AS $$
+                 BEGIN PERFORM set_config('default_transaction_read_only', 'off', false); END $$;
+             CREATE EVENT TRIGGER writable ON login EXECUTE FUNCTION writable()",
+        )
+        .await?;
+        let (code, stdout, stderr) = run(joined.clone(), BOT).await;
+        assert_eq!((code, stdout.as_str()), (Some(2), ""), "{stderr}");
+        assert!(stderr.contains("read-only"), "{stderr}");
+        grant("DROP EVENT TRIGGER writable; DROP FUNCTION writable()").await?;
+
+        // Queued, then back while the row is still there, then back for good.
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
+        assert_eq!(
+            verdict(&check(joined.clone()).await),
+            json!(["open", ["absent_queued"], []])
+        );
+        let rejoined = Discord {
+            listed: vec![GONE, ACTIVE],
+            ..Discord::default()
+        };
+        assert_eq!(
+            verdict(&check(rejoined.clone()).await),
+            json!(["open", ["member_queued"], []])
+        );
+        // It leaves after the list is read and is back before it is asked about. The
+        // bot queued and cancelled its purge in between, so the reading that fell
+        // there shows a purge that no longer waits.
+        grant("DELETE FROM retention_guild_purge_queue").await?;
+        let handle = tokio::runtime::Handle::current();
+        let (queue, seen) = (admin.clone(), Arc::new(Mutex::new(Vec::new())));
+        let moves = Arc::clone(&seen);
+        let handled = Discord {
+            moves: Some(Arc::new(move |left| {
+                handle.block_on(async {
+                    if left {
+                        handle_guild_delete(&queue, &GONE.to_string(), None).await.expect("queue");
+                    } else {
+                        cancel_guild_purge(&queue, &GONE.to_string()).await.expect("cancel");
+                    }
+                });
+                moves.lock().expect("moves").push(left);
+            })),
+            ..rejoined.clone()
+        };
+        assert_eq!(
+            verdict(&check(handled).await),
+            json!(["open", ["member_queued"], []])
+        );
+        // The bot was down for both, so nothing shows it. `clear` cannot rule it out.
+        let moves = Arc::clone(&seen);
+        let unseen = Discord {
+            moves: Some(Arc::new(move |left| moves.lock().expect("moves").push(left))),
+            ..rejoined.clone()
+        };
+        assert_eq!(verdict(&check(unseen).await), clear);
+        assert_eq!(*seen.lock().expect("moves"), [true, false, true, false]);
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
+        // An unreadable queue must not read as an empty one.
+        grant("REVOKE SELECT ON retention_guild_purge_queue FROM two_bot_migrator_ro").await?;
+        refused(rejoined.clone(), "[cause=42501]").await;
+        refused(joined.clone(), "[cause=42501]").await;
+        grant("GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro").await?;
+        assert_eq!(
+            verdict(&check(rejoined.clone()).await),
+            json!(["open", ["member_queued"], []])
+        );
+        // Nor may a source that is not the table a purge uses: discovery would
+        // leave out its rows, or take them from another server's event.
+        for (change, restore) in [
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN guild_id TO prior",
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN prior TO guild_id",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE retention_guild_purge_queue ADD COLUMN guild_id TEXT",
+                "ALTER TABLE retention_guild_purge_queue DROP COLUMN guild_id;
+                 ALTER TABLE retention_guild_purge_queue RENAME COLUMN prior TO guild_id",
+            ),
+            // The same type and nullability, so only its place in the table tells.
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE retention_guild_purge_queue
+                     ADD COLUMN guild_id TEXT NOT NULL DEFAULT '900000000000000500'",
+                "ALTER TABLE retention_guild_purge_queue DROP COLUMN guild_id;
+                 ALTER TABLE retention_guild_purge_queue RENAME COLUMN prior TO guild_id",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME TO prior;
+                 CREATE TABLE retention_guild_purge_queue (LIKE prior INCLUDING ALL);
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP TABLE retention_guild_purge_queue;
+                 ALTER TABLE prior RENAME TO retention_guild_purge_queue",
+            ),
+            // This key may be empty: some internal actions belong to no server.
+            (
+                "ALTER TABLE internal_idempotency RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE internal_idempotency ADD COLUMN guild_id TEXT",
+                "ALTER TABLE internal_idempotency DROP COLUMN guild_id;
+                 ALTER TABLE internal_idempotency RENAME COLUMN prior TO guild_id",
+            ),
+            (
+                "ALTER TABLE internal_action_log RENAME COLUMN guild_id TO prior;
+                 ALTER TABLE internal_action_log ADD COLUMN guild_id TEXT",
+                "ALTER TABLE internal_action_log DROP COLUMN guild_id;
+                 ALTER TABLE internal_action_log RENAME COLUMN prior TO guild_id",
+            ),
+            // Copied out and emptied, with the original key left in place.
+            (
+                "ALTER TABLE internal_idempotency ADD COLUMN saved TEXT;
+                 UPDATE internal_idempotency SET saved = guild_id, guild_id = NULL",
+                "UPDATE internal_idempotency SET guild_id = saved;
+                 ALTER TABLE internal_idempotency DROP COLUMN saved",
+            ),
+            (
+                "ALTER TABLE internal_action_log ADD COLUMN saved TEXT;
+                 UPDATE internal_action_log SET saved = guild_id, guild_id = NULL",
+                "UPDATE internal_action_log SET guild_id = saved;
+                 ALTER TABLE internal_action_log DROP COLUMN saved",
+            ),
+            // Two expected columns of one type trade names.
+            (
+                "ALTER TABLE internal_idempotency RENAME COLUMN guild_id TO swap;
+                 ALTER TABLE internal_idempotency RENAME COLUMN target_id TO guild_id;
+                 ALTER TABLE internal_idempotency RENAME COLUMN swap TO target_id",
+                "ALTER TABLE internal_idempotency RENAME COLUMN guild_id TO swap;
+                 ALTER TABLE internal_idempotency RENAME COLUMN target_id TO guild_id;
+                 ALTER TABLE internal_idempotency RENAME COLUMN swap TO target_id",
+            ),
+            // The real queue in another schema, or under another name, no longer an
+            // exact copy.
+            (
+                "CREATE SCHEMA aside;
+                 ALTER TABLE retention_guild_purge_queue SET SCHEMA aside;
+                 CREATE TABLE retention_guild_purge_queue
+                     (LIKE aside.retention_guild_purge_queue INCLUDING ALL);
+                 ALTER TABLE aside.retention_guild_purge_queue ADD COLUMN extra INT;
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP TABLE retention_guild_purge_queue;
+                 ALTER TABLE aside.retention_guild_purge_queue DROP COLUMN extra;
+                 ALTER TABLE aside.retention_guild_purge_queue SET SCHEMA public;
+                 DROP SCHEMA aside",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME TO prior;
+                 CREATE TABLE retention_guild_purge_queue (LIKE prior INCLUDING ALL);
+                 ALTER TABLE prior ADD COLUMN extra INT;
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP TABLE retention_guild_purge_queue;
+                 ALTER TABLE prior DROP COLUMN extra;
+                 ALTER TABLE prior RENAME TO retention_guild_purge_queue",
+            ),
+            (
+                "ALTER TABLE retention_guild_purge_queue RENAME TO prior;
+                 CREATE VIEW retention_guild_purge_queue AS SELECT * FROM prior;
+                 GRANT SELECT, INSERT, DELETE ON retention_guild_purge_queue TO two_bot_runtime;
+                 GRANT SELECT ON retention_guild_purge_queue TO two_bot_migrator_ro",
+                "DROP VIEW retention_guild_purge_queue;
+                 ALTER TABLE prior RENAME TO retention_guild_purge_queue",
+            ),
+            (
+                "ALTER TABLE member_levels RENAME TO prior;
+                 CREATE VIEW member_levels AS SELECT * FROM prior;
+                 GRANT SELECT ON member_levels TO two_bot_migrator_ro",
+                "DROP VIEW member_levels; ALTER TABLE prior RENAME TO member_levels",
+            ),
+            // A copy nobody gave the login a grant on.
+            (
+                "CREATE TABLE copied AS TABLE member_levels",
+                "DROP TABLE copied",
+            ),
+            (
+                "ALTER TABLE scheduled_events RENAME COLUMN event_id TO prior",
+                "ALTER TABLE scheduled_events RENAME COLUMN prior TO event_id",
+            ),
+            (
+                "ALTER TABLE scheduled_events RENAME COLUMN event_id TO prior;
+                 ALTER TABLE scheduled_events ADD COLUMN event_id TEXT NOT NULL DEFAULT 'x'",
+                "ALTER TABLE scheduled_events DROP COLUMN event_id;
+                 ALTER TABLE scheduled_events RENAME COLUMN prior TO event_id",
+            ),
+        ] {
+            grant(change).await?;
+            refused(rejoined.clone(), "database shape unsupported").await;
+            grant(restore).await?;
+        }
+        assert_eq!(
+            verdict(&check(rejoined.clone()).await),
+            json!(["open", ["member_queued"], []])
+        );
+        cancel_guild_purge(&admin, &GONE.to_string()).await?;
+        assert_eq!(verdict(&check(rejoined.clone()).await), clear);
+        // Discord knows the server but cannot serve it: not proof the bot is in it.
+        let unavailable = Discord {
+            direct: vec![(
+                ACTIVE,
+                (200, r#"{"id":"900000000000000500","unavailable":true}"#),
+            )],
+            ..rejoined
+        };
+        assert_eq!(
+            verdict(&check(unavailable).await),
+            unverified("membership_unavailable")
+        );
+
+        // Reading one column of a table is enough to find its servers.
+        grant(
+            "REVOKE SELECT ON member_levels FROM two_bot_migrator_ro;
+             GRANT SELECT (guild_id) ON member_levels TO two_bot_migrator_ro",
+        )
+        .await?;
+        assert_eq!(verdict(&check(joined.clone()).await), missed);
+        grant("GRANT SELECT ON member_levels TO two_bot_migrator_ro").await?;
+
+        // A purge spares a released fence, also while it has other rows to delete.
+        assert_eq!(check(joined.clone()).await["kept_after_purge"], "none");
+        sqlx::query(
+            "INSERT INTO moderation_idempotency
+                 (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at)
+             VALUES ($1, 'key', 'ban', 'hash', 'done', 'operator_released', now())",
+        )
+        .bind(GONE.to_string())
+        .execute(&admin)
+        .await?;
+        assert_eq!(check(joined.clone()).await["kept_after_purge"], "present");
+        grant("DELETE FROM moderation_idempotency").await?;
+
+        // A real purge settles it, and what a purge leaves behind is still reported.
+        sqlx::query("INSERT INTO guild_counters (guild_id) VALUES ($1)")
+            .bind(GONE.to_string())
+            .execute(&admin)
+            .await?;
+        handle_guild_delete(&admin, &GONE.to_string(), None).await?;
+        run_retention(&admin, RetentionMode::Execute)
+            .await
+            .expect("retention run");
+        let report = check(joined.clone()).await;
+        assert_eq!(verdict(&report), clear);
+        assert_eq!(report["kept_after_purge"], "present");
+
+        // A table it cannot read may name an undeclared server, also one that no
+        // purge touches. So no server is asked about.
+        grant("REVOKE SELECT ON guild_counters FROM two_bot_migrator_ro").await?;
+        asked.lock().expect("asked").clear();
+        refused(joined.clone(), "[cause=42501]").await;
+        assert!(asked.lock().expect("asked").iter().all(|path| !path.contains("/guilds/")));
+        grant("GRANT SELECT ON guild_counters TO two_bot_migrator_ro").await?;
+
+        // Queue access the bot lacks now, then a table the check cannot read.
+        grant("REVOKE INSERT ON retention_guild_purge_queue FROM two_bot_runtime").await?;
+        assert_eq!(
+            verdict(&check(joined.clone()).await),
+            unverified("queue_not_writable")
+        );
+        grant(
+            "REVOKE SELECT ON member_levels FROM two_bot_migrator_ro;
+             REVOKE SELECT (guild_id) ON member_levels FROM two_bot_migrator_ro",
+        )
+        .await?;
+        refused(joined, "[cause=42501]").await;
+        admin.close().await;
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }
     .await;

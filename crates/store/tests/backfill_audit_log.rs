@@ -81,11 +81,6 @@ use two_bot_discord::{
 };
 use two_bot_store::{migrate, DB_POOL_MAX};
 
-// ── Fixture constants: clearly fake ids, fixed clock ─────────────────────
-// `424242` is a fixture guild, never a deployment snowflake. `1001`-`1004`
-// are opaque fixture entry ids ordered oldest-first against the fixed
-// 2026-10-12 fixture clock, so the 45d boundary is deterministic: `1002`
-// (44d old) is inside, `1001` (46d old) is outside.
 const GUILD_ID: &str = "424242";
 const WINDOW_START: &str = "2026-08-28T00:00:00.000000+00:00";
 
@@ -149,10 +144,6 @@ fn entry_ids(page: &serde_json::Value) -> Vec<String> {
         .map(|e| e["id"].as_str().expect("fixture id").to_owned())
         .collect()
 }
-
-// ── Loopback audit-log double ────────────────────────────────────────────
-// Scripted Discord audit-log pages plus query/arrival recording. No database,
-// never staging or production.
 
 #[derive(Debug, Clone)]
 struct FakeResponse {
@@ -323,11 +314,6 @@ fn query_param(path: &str, key: &str) -> Option<String> {
     None
 }
 
-// ── Rate-limit client entry point ────────────────────────────────────────
-// The ONLY REST path the tests (and the builder) may use. Every audit-log
-// read goes through `ActionExecutor::get_json_observed`; a direct twilight
-// client or raw hyper send here would be a fence violation by construction.
-
 fn executor_for(origin: &str) -> (ActionExecutor, Arc<RateLimitGuard>) {
     let guard = Arc::new(RateLimitGuard::new(GuardConfig::default()).expect("fixture guard"));
     let exec = ActionExecutor::with_proxy_and_guard(
@@ -367,10 +353,6 @@ async fn fetch_audit_page(
         .unwrap_or_else(|| panic!("audit-log fixture page must be readable: {path}"))
         .0
 }
-
-// ── Disposable database fixture ──────────────────────────────────────────
-// Isolated schema per test on the authorized test database only. Mirrors
-// `backfill_cursors.rs` byte for byte where the contracts overlap.
 
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
@@ -438,7 +420,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema
@@ -547,10 +528,6 @@ async fn fetch_audit_entry_ids(pool: &Pool<Postgres>, guild_id: &str) -> Vec<Str
     .unwrap()
 }
 
-// (1) Pagination honors limit 1-100 with before/after cursors across the 45d
-// window: page two continues where page one ended, `after` walks back toward
-// newer entries, out-of-range limits never reach the wire out of range, and
-// entries older than the window are dropped before storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22948"]
 async fn audit_log_pagination_limit_1_to_100_before_after_covers_45d_window() {
@@ -574,16 +551,11 @@ async fn audit_log_pagination_limit_1_to_100_before_after_covers_45d_window() {
         entry_ids(&second),
         vec!["1002".to_owned(), "1001".to_owned()]
     );
-    // `after` walks back toward newer entries (docs: ordering follows the
-    // cursor direction).
     let newer = fetch_audit_page(&exec, GUILD_ID, 2, None, Some("1002")).await;
     assert_eq!(
         entry_ids(&newer),
         vec!["1004".to_owned(), "1003".to_owned()]
     );
-    // Out-of-range limits must never reach the wire out of range: a correct
-    // builder clamps to 1-100 (served below) or refuses without I/O (nothing
-    // recorded). Either outcome keeps every RECORDED limit in range.
     for bad_limit in [0, 101] {
         let path = audit_path(GUILD_ID, bad_limit, None, None);
         let _ = exec.get_json_observed(&path).await;
@@ -620,7 +592,6 @@ async fn audit_log_pagination_limit_1_to_100_before_after_covers_45d_window() {
     );
     assert_eq!(query_param(&seen[2].path, "after"), Some("1002".to_owned()));
 
-    // Window + persistence: 44d-old `1002` lands, 46d-old `1001` never does.
     assert!(in_window("2026-08-29T00:00:00.000000+00:00"));
     assert!(!in_window("2026-08-27T00:00:00.000000+00:00"));
     let fixture = Fixture::new().await;
@@ -642,10 +613,6 @@ async fn audit_log_pagination_limit_1_to_100_before_after_covers_45d_window() {
     fixture.finish().await;
 }
 
-// (2) Every audit-log request rides the rate-limit client. The test holds an
-// `ActionExecutor` and never a raw REST client; the mock observes exactly the
-// admitted requests, and the guard accounts the run without high-cardinality
-// detail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; also requires the audit-logs route on the rate-limit client; quarantined red, tracked by TOG-22948"]
 async fn audit_log_requests_ride_rate_limit_client_never_direct_rest() {
@@ -680,9 +647,6 @@ async fn audit_log_requests_ride_rate_limit_client_never_direct_rest() {
     }
 }
 
-// (3) The audit cursor persists per window: crash-restart resumes from the
-// persisted cursor mid-window, never by replaying the window from zero, and
-// an untouched family stays cursorless (never a zero/empty row).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22948"]
 async fn audit_cursor_persists_per_window_and_resumes_mid_window() {
@@ -690,7 +654,6 @@ async fn audit_cursor_persists_per_window_and_resumes_mid_window() {
     let (exec, _) = executor_for(&mock.origin);
     let mut fixture = Fixture::new().await;
 
-    // Page one checkpointed before the crash: oldest persisted entry wins.
     put_cursor(&fixture.pool, "audit", "1003").await;
     fixture.restart_pool().await;
     assert_eq!(
@@ -706,7 +669,6 @@ async fn audit_cursor_persists_per_window_and_resumes_mid_window() {
             .unwrap();
     assert_eq!(zero_rows, 0, "no zero/empty cursor row may exist");
 
-    // Resume continues past the checkpoint instead of replaying the window.
     let page = fetch_audit_page(&exec, GUILD_ID, 2, Some("1003"), None).await;
     assert_eq!(entry_ids(&page), vec!["1002".to_owned()]);
     let seen = mock.requests();
@@ -728,15 +690,10 @@ async fn audit_cursor_persists_per_window_and_resumes_mid_window() {
     fixture.finish().await;
 }
 
-// (4) Privacy fence (same as event-store S1): persisted audit rows hold ids,
-// timestamps and enum fields only. The table carries exactly the six fence
-// columns, values round-trip, and no body/reason text reaches storage.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22948"]
 async fn audit_rows_hold_ids_timestamps_enums_only() {
     let fixture = Fixture::new().await;
-    // The source fixtures above carry `reason`/`options` body text; only the
-    // id/timestamp/enum projection below may reach SQL.
     insert_audit_entry(
         &fixture.pool,
         GUILD_ID,
@@ -820,9 +777,6 @@ async fn audit_rows_hold_ids_timestamps_enums_only() {
     fixture.finish().await;
 }
 
-// (5) A 429/`Retry-After` fixture pauses without losing place: no request is
-// sent during the header wait, the retry reuses the same `before` cursor, and
-// every entry still lands in order with the cursor advanced past the pause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22948"]
 async fn audit_429_retry_after_pauses_without_losing_place() {

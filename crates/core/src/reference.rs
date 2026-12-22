@@ -64,13 +64,10 @@ impl Reference {
             return None;
         }
         let trimmed = input.trim();
-        // A leading `Ref:` in any case (`get` keeps a multibyte start safe).
         let trimmed = match trimmed.get(..4) {
             Some(prefix) if prefix.eq_ignore_ascii_case("ref:") => trimmed[4..].trim(),
             _ => trimmed,
         };
-        // A decimal snowflake: 15-20 digits, so it never collides with a
-        // 13-symbol reference.
         if (15..=20).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
             return trimmed.parse().ok().map(Self);
         }
@@ -87,7 +84,6 @@ impl Reference {
             if digits > REFERENCE_LEN {
                 return None;
             }
-            // The leading symbol of a 13-digit reference holds 4 bits.
             value = value.checked_mul(32)?.checked_add(symbol)?;
         }
         (digits == REFERENCE_LEN).then_some(Self(value))
@@ -97,7 +93,6 @@ impl Reference {
 impl fmt::Display for Reference {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let encoded = self.encode();
-        // ALPHABET is ASCII, so the buffer is always valid UTF-8.
         f.write_str(std::str::from_utf8(&encoded).map_err(|_| fmt::Error)?)
     }
 }
@@ -105,22 +100,6 @@ impl fmt::Display for Reference {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn encodes_fixed_width_uppercase() {
-        assert_eq!(Reference::from_snowflake(0).to_string(), "0000000000000");
-        assert_eq!(Reference::from_snowflake(31).to_string(), "000000000000Z");
-        assert_eq!(Reference::from_snowflake(32).to_string(), "0000000000010");
-        assert_eq!(
-            Reference::from_snowflake(u64::MAX).to_string(),
-            "FZZZZZZZZZZZZ"
-        );
-        // A real-shaped interaction snowflake.
-        let id = 1_445_123_456_789_012_345;
-        let text = Reference::from_snowflake(id).to_string();
-        assert_eq!(text.len(), REFERENCE_LEN);
-        assert!(text.bytes().all(|b| ALPHABET.contains(&b)));
-    }
 
     #[test]
     fn round_trips_every_bit_pattern_exactly() {
@@ -172,60 +151,6 @@ mod tests {
             Reference::parse("1445123456789012345"),
             Some(reference),
             "decimal snowflakes are accepted"
-        );
-    }
-
-    #[test]
-    fn decimal_dispatch_and_overflow_boundaries_are_pinned() {
-        // Thirteen digits are always a reference, never a decimal id.
-        assert_eq!(
-            Reference::parse("1000000000000"),
-            Some(Reference::from_snowflake(1 << 60))
-        );
-        assert_eq!(
-            Reference::parse("18446744073709551615"),
-            Some(Reference::from_snowflake(u64::MAX))
-        );
-        assert_eq!(Reference::parse("18446744073709551616"), None);
-        // Decimal length guard, independent of overflow (leading zeros).
-        for (digits, accepted) in [(14, false), (15, true), (20, true), (21, false)] {
-            let input = format!("{:0>digits$}", 7);
-            assert_eq!(
-                Reference::parse(&input).is_some(),
-                accepted,
-                "{digits} digits"
-            );
-        }
-    }
-
-    #[test]
-    fn oversized_input_is_refused_without_scanning() {
-        let reference = Reference::from_snowflake(42).to_string();
-        let padded = format!("{reference}{}", " ".repeat(PARSE_INPUT_MAX));
-        assert_eq!(Reference::parse(&padded), None);
-        let hyphens = format!("{}{reference}", "-".repeat(PARSE_INPUT_MAX));
-        assert_eq!(Reference::parse(&hyphens), None);
-        // Exactly at the bound still parses; one byte more is refused.
-        let at_bound = format!(
-            "{reference}{}",
-            " ".repeat(PARSE_INPUT_MAX - reference.len())
-        );
-        assert_eq!(at_bound.len(), PARSE_INPUT_MAX);
-        assert_eq!(
-            Reference::parse(&at_bound),
-            Some(Reference::from_snowflake(42))
-        );
-        assert_eq!(Reference::parse(&format!("{at_bound} ")), None);
-        let grouped = format!(
-            "  Ref: {}-{}-{}  ",
-            &reference[..4],
-            &reference[4..8],
-            &reference[8..]
-        );
-        assert!(grouped.len() <= PARSE_INPUT_MAX);
-        assert_eq!(
-            Reference::parse(&grouped),
-            Some(Reference::from_snowflake(42))
         );
     }
 

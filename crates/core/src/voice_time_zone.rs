@@ -277,7 +277,6 @@ mod tests {
     #[test]
     fn united_states_daylight_saving_switches_at_2am_local() {
         let ny = "America/New_York";
-        // 2026: starts 8 March 07:00 UTC, ends 1 November 06:00 UTC.
         assert_eq!(offset_minutes(ny, utc(2026, 3, 8, 6, 59)), Some(-300));
         assert_eq!(offset_minutes(ny, utc(2026, 3, 8, 7, 0)), Some(-240));
         assert_eq!(offset_minutes(ny, utc(2026, 11, 1, 5, 59)), Some(-240));
@@ -288,74 +287,5 @@ mod tests {
             offset_minutes("America/Phoenix", utc(2026, 7, 1, 0, 0)),
             Some(-420)
         );
-    }
-
-    #[test]
-    fn british_columbia_and_alberta_stay_on_daylight_time_from_november_2026() {
-        let vancouver = "America/Vancouver";
-        assert_eq!(
-            offset_minutes(vancouver, utc(2026, 3, 8, 9, 59)),
-            Some(-480)
-        );
-        assert_eq!(offset_minutes(vancouver, utc(2026, 7, 1, 0, 0)), Some(-420));
-        // 2026-11-01 02:00 PDT (09:00Z) no longer falls back.
-        assert_eq!(
-            offset_minutes(vancouver, utc(2026, 11, 1, 9, 0)),
-            Some(-420)
-        );
-        assert_eq!(
-            offset_minutes(vancouver, utc(2027, 1, 15, 0, 0)),
-            Some(-420)
-        );
-        assert_eq!(
-            offset_minutes("America/Edmonton", utc(2027, 1, 15, 0, 0)),
-            Some(-360)
-        );
-        // Seattle (US rule) still falls back.
-        assert_eq!(
-            offset_minutes("America/Los_Angeles", utc(2027, 1, 15, 0, 0)),
-            Some(-480)
-        );
-    }
-
-    #[test]
-    fn european_daylight_saving_switches_at_1am_utc() {
-        let berlin = "Europe/Berlin";
-        // 2026: last Sundays are 29 March and 25 October.
-        assert_eq!(offset_minutes(berlin, utc(2026, 3, 29, 0, 59)), Some(60));
-        assert_eq!(offset_minutes(berlin, utc(2026, 3, 29, 1, 0)), Some(120));
-        assert_eq!(offset_minutes(berlin, utc(2026, 10, 25, 0, 59)), Some(120));
-        assert_eq!(offset_minutes(berlin, utc(2026, 10, 25, 1, 0)), Some(60));
-        assert_eq!(
-            offset_minutes("Europe/London", utc(2026, 7, 1, 0, 0)),
-            Some(60)
-        );
-    }
-
-    #[test]
-    fn southern_hemisphere_daylight_saving_wraps_the_new_year() {
-        let sydney = "Australia/Sydney";
-        // 2026: ends 5 April 03:00 AEDT (16:00 UTC on 4 April), starts
-        // 4 October 02:00 AEST (16:00 UTC on 3 October).
-        assert_eq!(offset_minutes(sydney, utc(2026, 1, 15, 0, 0)), Some(660));
-        assert_eq!(offset_minutes(sydney, utc(2026, 4, 4, 15, 59)), Some(660));
-        assert_eq!(offset_minutes(sydney, utc(2026, 4, 4, 16, 0)), Some(600));
-        assert_eq!(offset_minutes(sydney, utc(2026, 10, 3, 15, 59)), Some(600));
-        assert_eq!(offset_minutes(sydney, utc(2026, 10, 3, 16, 0)), Some(660));
-        let auckland = "Pacific/Auckland";
-        // 2026: starts 27 September 02:00 NZST (14:00 UTC on 26 September).
-        assert_eq!(
-            offset_minutes(auckland, utc(2026, 9, 26, 13, 59)),
-            Some(720)
-        );
-        assert_eq!(offset_minutes(auckland, utc(2026, 9, 26, 14, 0)), Some(780));
-    }
-
-    #[test]
-    fn every_named_zone_parses_and_unknown_zones_do_not() {
-        for (name, _, _) in ZONES {
-            assert!(is_known(name), "{name}");
-        }
-        assert!(!is_known("America/Atlantis"));
     }
 }

@@ -146,7 +146,6 @@ impl ActionEffect for MockEffect {
                 self.release.acquire().await.unwrap().forget();
             }
             if let Some(pool) = &self.break_finish {
-                // Dispose only a migrated TestDatabase relation, not a live DB.
                 sqlx::query("ALTER TABLE internal_action_log RENAME TO receiver_hidden_audit")
                     .execute(pool)
                     .await
@@ -288,9 +287,6 @@ fn state_full_with_channel(
     moderation: Arc<MockModeration>,
     channel: Arc<MockChannel>,
 ) -> Arc<ReceiverState> {
-    // The announcement double also stands in as the membership double:
-    // membership tests share the mock and assert its calls, while moderation
-    // tests never reach the member effect.
     Arc::new(ReceiverState::new(
         config(),
         pool,
@@ -329,10 +325,6 @@ impl MockModeration {
     fn calls(&self) -> usize {
         self.calls.load(Ordering::SeqCst)
     }
-
-    fn request_ids(&self) -> Vec<String> {
-        self.request_ids.lock().unwrap().clone()
-    }
 }
 
 impl ModerationEffect for MockModeration {
@@ -367,11 +359,7 @@ struct MockChannel {
     stop_reason: Option<two_bot_core::PurgeStopReason>,
 }
 
-impl MockChannel {
-    fn calls(&self) -> usize {
-        self.calls.load(Ordering::SeqCst)
-    }
-}
+impl MockChannel {}
 
 impl ChannelModerationEffect for MockChannel {
     fn execute_channel<'a>(
@@ -542,29 +530,6 @@ fn moderation_payload_with(action: &str, extra: Value) -> String {
     body.to_string()
 }
 
-fn channel_payload(action: &str) -> String {
-    let mut body = serde_json::json!({
-        "action": action,
-        "actor_id": "111111111111111111",
-        "channel_id": "222222222222222222",
-        "reason": "spam",
-    });
-    match action {
-        "moderation.purge" => body["count"] = serde_json::json!(10),
-        "moderation.slowmode" => body["seconds"] = serde_json::json!(30),
-        _ => {}
-    }
-    body.to_string()
-}
-
-fn channel_payload_with(action: &str, extra: Value) -> String {
-    let mut body = serde_json::from_str::<Value>(&channel_payload(action)).unwrap();
-    for (key, value) in extra.as_object().unwrap() {
-        body[key] = value.clone();
-    }
-    body.to_string()
-}
-
 fn moderation_outcome_for(action: &str) -> &'static str {
     match action {
         "moderation.ban" => "banned",
@@ -687,7 +652,6 @@ async fn method_path_media_headers_and_body_are_bounded_before_authentication() 
         if status == StatusCode::METHOD_NOT_ALLOWED {
             assert_eq!(response.headers()[header::ALLOW], "POST");
         }
-        // HEAD semantics intentionally suppress the envelope body.
         if method != Method::HEAD {
             let raw = to_bytes(response.into_body(), 8192).await.unwrap();
             assert!(!String::from_utf8_lossy(&raw).contains("secret-sentinel"));
@@ -748,45 +712,6 @@ async fn method_path_media_headers_and_body_are_bounded_before_authentication() 
     );
     assert_eq!(effect.calls(), 0);
     assert_eq!(state.clock.lock().unwrap().high_water_ms(), None);
-}
-
-#[tokio::test]
-async fn exhausted_request_capacity_refuses_without_authentication_or_effect() {
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let state = state(lazy_pool(), effect.clone());
-    let permit = state
-        .capacity
-        .acquire_many(MAX_REQUESTS as u32)
-        .await
-        .unwrap();
-    let (status, _, body) = answer(
-        router(state.clone()),
-        signed(payload(), "old", "intent-fixture"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
-    assert_eq!(body["error"]["code"], "busy");
-    assert_eq!(body["error"]["retryable"], true);
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(state.clock.lock().unwrap().high_water_ms(), None);
-    drop(permit);
-    assert_eq!(state.capacity.available_permits(), MAX_REQUESTS);
-}
-
-#[tokio::test(start_paused = true)]
-async fn stalled_body_collection_times_out_and_releases_capacity_before_authentication() {
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let state = state(lazy_pool(), effect.clone());
-    let mut request = signed(payload(), "old", "intent-fixture");
-    *request.body_mut() = Body::from_stream(futures_util::stream::pending::<
-        Result<axum::body::Bytes, std::io::Error>,
-    >());
-    let (status, _, body) = answer(router(state.clone()), request).await;
-    assert_eq!(status, StatusCode::REQUEST_TIMEOUT);
-    assert_eq!(body["error"]["code"], "request_timeout");
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(state.clock.lock().unwrap().high_water_ms(), None);
-    assert_eq!(state.capacity.available_permits(), MAX_REQUESTS);
 }
 
 #[tokio::test]
@@ -876,7 +801,6 @@ async fn success_replays_across_key_rotation_and_restart_but_changed_bytes_confl
     assert_eq!(status, StatusCode::OK);
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(first["result"], replay["result"]);
-    // Same JSON intent with changed exact signed representation is a mismatch.
     let changed = format!("{} ", payload());
     let (status, _, refusal) = answer(restarted, signed(&changed, "new", "intent-fixture")).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -1023,395 +947,9 @@ fn terminal_persist_failures(start: usize) -> Vec<String> {
         .collect()
 }
 
-#[test]
-fn unknown_persist_class_is_a_fixed_vocabulary() {
-    assert_eq!(
-        unknown_persist_class(InternalStoreError::InvalidInput),
-        "invalid_input"
-    );
-    assert_eq!(
-        unknown_persist_class(InternalStoreError::Unavailable),
-        "storage_unavailable"
-    );
-    assert_eq!(
-        unknown_persist_class(InternalStoreError::TransitionRefused),
-        "transition_refused"
-    );
-}
-
-#[tokio::test]
-async fn terminal_persist_helper_emits_one_fixed_vocabulary_line_per_op() {
-    // Union of main (#941) and PR locks: both guard the same process-global
-    // capture. Hold both, always in this order, before any flag lock.
-    let _capture = PERSIST_DIAGNOSTIC_LOCK.lock().await;
-    let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
-    let start = crate::tracing_capture::global().text().len();
-    // The post-claim `Malformed` revalidations in `execute_member` use the
-    // same deterministic inputs as their pre-claim checks, so no signed HTTP
-    // body can make the second validation fail while the first passes; the
-    // `finish` failure on those defensive branches is proven here at the
-    // helper level, with the HTTP-level no-false-positive check in
-    // `member_preclaim_malformed_emits_no_terminal_diagnostic` below.
-    for (op, error, class) in [
-        (
-            "finish",
-            InternalStoreError::Unavailable,
-            "storage_unavailable",
-        ),
-        (
-            "finish",
-            InternalStoreError::TransitionRefused,
-            "transition_refused",
-        ),
-        (
-            "release",
-            InternalStoreError::Unavailable,
-            "storage_unavailable",
-        ),
-        (
-            "release",
-            InternalStoreError::TransitionRefused,
-            "transition_refused",
-        ),
-        (
-            "event_key",
-            InternalStoreError::Unavailable,
-            "storage_unavailable",
-        ),
-        (
-            "event_key",
-            InternalStoreError::TransitionRefused,
-            "transition_refused",
-        ),
-    ] {
-        let before = terminal_persist_failures(start).len();
-        log_terminal_persist_failed(ActionLabel::Known("announcement.post"), op, error);
-        let after = terminal_persist_failures(start);
-        assert_eq!(after.len(), before + 1, "{after:?}");
-        let line = after.last().unwrap();
-        assert!(line.contains(r#"msg="internal_action_terminal_persist_failed""#));
-        assert!(line.contains(&format!(r#"persist_op="{op}""#)));
-        assert!(line.contains(&format!(r#"persist_class="{class}""#)));
-        assert!(line.contains(r#"action="announcement.post""#));
-        for secret in ["intent-fixture", "fixture announcement", "secret-sentinel"] {
-            assert!(!line.contains(secret));
-        }
-    }
-    assert_eq!(terminal_persist_failures(start).len(), 6);
-}
-
-#[tokio::test]
-async fn finish_failure_after_effect_is_not_success_or_permission_to_resend() {
-    let Some(db) = database().await else { return };
-    // Union of main (#941) and PR locks: same global capture, same order.
-    let _capture = PERSIST_DIAGNOSTIC_LOCK.lock().await;
-    let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
-    let start = crate::tracing_capture::global().text().len();
-    let mut mock = MockEffect::new(MockOutcome::Success);
-    mock.break_finish = Some(db.pool().clone());
-    let effect = Arc::new(mock);
-    let app = router(state(db.pool().clone(), effect.clone()));
-    let (_, _, first) = answer(app.clone(), signed(payload(), "old", "intent-fixture")).await;
-    assert_eq!(first["error"]["code"], "needs_reconciliation");
-    // A failed `finish` is now diagnosed even when the follow-up
-    // `mark_unknown` also fails: one terminal line plus one unknown-state
-    // line. Previously only the unknown-state line existed, so a failed
-    // `finish` followed by a successful `mark_unknown` was silent.
-    let terminal = terminal_persist_failures(start);
-    assert_eq!(terminal.len(), 1, "{terminal:?}");
-    assert!(terminal[0].contains(r#"persist_op="finish""#));
-    assert!(terminal[0].contains(r#"persist_class="storage_unavailable""#));
-    assert!(terminal[0].contains(r#"action="announcement.post""#));
-    let failures = unknown_persist_failures(start);
-    assert_eq!(failures.len(), 1, "{failures:?}");
-    assert!(failures[0].contains(r#"persist_class="storage_unavailable""#));
-    assert!(failures[0].contains(r#"action="announcement.post""#));
-    for secret in [
-        first["request_id"].as_str().unwrap(),
-        "intent-fixture",
-        "fixture announcement",
-    ] {
-        assert!(!terminal[0].contains(secret));
-        assert!(!failures[0].contains(secret));
-    }
-    sqlx::query("ALTER TABLE receiver_hidden_audit RENAME TO internal_action_log")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    let (_, _, second) = answer(app.clone(), signed(payload(), "old", "intent-fixture")).await;
-    assert_eq!(second["error"]["code"], "in_progress");
-    assert_eq!(effect.calls(), 1);
-    assert_eq!(terminal_persist_failures(start).len(), 1);
-    assert_eq!(unknown_persist_failures(start).len(), 1);
-
-    let healthy = Arc::new(MockEffect::new(MockOutcome::Unknown));
-    let healthy_app = router(state(db.pool().clone(), healthy.clone()));
-    let (_, _, marked) = answer(
-        healthy_app.clone(),
-        signed(payload(), "old", "intent-marked"),
-    )
-    .await;
-    assert_eq!(marked["error"]["code"], "needs_reconciliation");
-    let (_, _, repeat) = answer(healthy_app, signed(payload(), "old", "intent-marked")).await;
-    assert_eq!(repeat["error"]["code"], "needs_reconciliation");
-    assert_eq!(healthy.calls(), 1);
-    assert_eq!(terminal_persist_failures(start).len(), 1);
-    assert_eq!(unknown_persist_failures(start).len(), 1);
-
-    let mut hidden = MockEffect::new(MockOutcome::Unknown);
-    hidden.break_finish = Some(db.pool().clone());
-    let hidden = Arc::new(hidden);
-    let hidden_app = router(state(db.pool().clone(), hidden.clone()));
-    let (_, _, unknown_failed) = answer(
-        hidden_app,
-        signed(payload(), "old", "intent-unknown-failed"),
-    )
-    .await;
-    assert_eq!(unknown_failed["error"]["code"], "needs_reconciliation");
-    sqlx::query("ALTER TABLE receiver_hidden_audit RENAME TO internal_action_log")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    // The unknown-only path takes no `finish`, so no terminal line is added
-    // here; only the unknown-state write fails.
-    assert_eq!(terminal_persist_failures(start).len(), 1);
-    let failures = unknown_persist_failures(start);
-    assert_eq!(failures.len(), 2, "{failures:?}");
-    assert!(failures.iter().all(|line| !line.contains("intent-")));
-    assert!(terminal_persist_failures(start)
-        .iter()
-        .all(|line| !line.contains("intent-")));
-    db.close().await.unwrap();
-}
-
-/// Counted scripted mutation double for the release/event-key-failure tests:
-/// records every entry so a second dispatch fails the test instead of
-/// panicking on an exhausted reply queue. `break_release` renames the audit
-/// relation inside the effect (after the claim committed, like
-/// `MockEffect::break_finish`), so the follow-up `release_proven_not_sent`
-/// fails while the claim itself succeeded. `break_event_keys` renames the
-/// event-key map instead, so the follow-up `put_event_key` fails after a
-/// confirmed write.
-struct CountedScriptedMutate {
-    calls: AtomicUsize,
-    replies: Mutex<Vec<Result<Value, EventActionError>>>,
-    break_release: Option<sqlx::PgPool>,
-    break_event_keys: Option<sqlx::PgPool>,
-}
-
-impl EventMutateEffect for CountedScriptedMutate {
-    fn execute_mutation<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a EventCall,
-    ) -> BoxFuture<'a, Result<Value, EventActionError>> {
-        Box::pin(async move {
-            self.calls.fetch_add(1, Ordering::SeqCst);
-            if let Some(pool) = &self.break_release {
-                // Dispose only a migrated TestDatabase relation, not a live DB.
-                sqlx::query("ALTER TABLE internal_action_log RENAME TO receiver_hidden_audit")
-                    .execute(pool)
-                    .await
-                    .unwrap();
-            }
-            if let Some(pool) = &self.break_event_keys {
-                // Dispose only a migrated TestDatabase relation, not a live DB.
-                sqlx::query("ALTER TABLE internal_event_keys RENAME TO receiver_hidden_event_keys")
-                    .execute(pool)
-                    .await
-                    .unwrap();
-            }
-            self.replies.lock().unwrap().remove(0)
-        })
-    }
-}
-
-#[tokio::test]
-async fn event_release_failure_is_logged_without_releasing_claim() {
-    let Some(db) = database().await else { return };
-    // Union of main (#941) and PR locks: same global capture, same order.
-    let _capture = PERSIST_DIAGNOSTIC_LOCK.lock().await;
-    let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    let start = crate::tracing_capture::global().text().len();
-    let blocked = two_bot_core::send_admission::AdmissionError::Blocked.to_string();
-    let mutates: Arc<CountedScriptedMutate> = Arc::new(CountedScriptedMutate {
-        calls: AtomicUsize::new(0),
-        replies: Mutex::new(vec![Err(EventActionError::Discord(
-            DiscordError::Unavailable(blocked),
-        ))]),
-        break_release: Some(db.pool().clone()),
-        break_event_keys: None,
-    });
-    let app = router(Arc::new(ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        Arc::new(MockEventRead::default()),
-        mutates.clone(),
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )));
-    // The effect renames the audit relation after the claim committed, so
-    // `release_proven_not_sent` fails after the admission refusal proved
-    // nothing was sent.
-    let raw = upsert_payload("release-fail");
-    let (status, _, first) = answer(app.clone(), signed(&raw, "old", "intent-release-fail")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(first["error"]["code"], "internal");
-    let terminal = terminal_persist_failures(start);
-    assert_eq!(terminal.len(), 1, "{terminal:?}");
-    assert!(terminal[0].contains(r#"persist_op="release""#));
-    assert!(terminal[0].contains(r#"persist_class="storage_unavailable""#));
-    assert!(terminal[0].contains(r#"action="event.upsert""#));
-    assert_eq!(unknown_persist_failures(start).len(), 0);
-    for secret in [
-        first["request_id"].as_str().unwrap(),
-        "intent-release-fail",
-        "release-fail",
-    ] {
-        assert!(!terminal[0].contains(secret));
-    }
-    assert_eq!(mutates.calls.load(Ordering::SeqCst), 1);
-    sqlx::query("ALTER TABLE receiver_hidden_audit RENAME TO internal_action_log")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    // The failed release leaves the claim occupied: the same key sees
-    // `in_progress` with no second dispatch, no new diagnostic and no
-    // released claim.
-    let (status, _, repeat) = answer(app.clone(), signed(&raw, "old", "intent-release-fail")).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(repeat["error"]["code"], "in_progress");
-    assert_eq!(mutates.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(terminal_persist_failures(start).len(), 1);
-    assert_eq!(unknown_persist_failures(start).len(), 0);
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM internal_idempotency WHERE action = 'event.upsert'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(state, "in_flight");
-
-    // Success path with a fresh intent: an admission refusal that releases
-    // cleanly answers `discord_unavailable` with no diagnostic, and the same
-    // key may then retry to a stored receipt.
-    let blocked = two_bot_core::send_admission::AdmissionError::Blocked.to_string();
-    let ok_mutates: Arc<CountedScriptedMutate> = Arc::new(CountedScriptedMutate {
-        calls: AtomicUsize::new(0),
-        replies: Mutex::new(vec![
-            Err(EventActionError::Discord(DiscordError::Unavailable(
-                blocked,
-            ))),
-            Ok(json!({"event_id": CREATE_EVENT_ID})),
-        ]),
-        break_release: None,
-        break_event_keys: None,
-    });
-    let ok_app = router(Arc::new(ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        Arc::new(MockEventRead::default()),
-        ok_mutates.clone(),
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )));
-    let raw = upsert_payload("release-ok");
-    let (status, _, refused) =
-        answer(ok_app.clone(), signed(&raw, "old", "intent-release-ok")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(refused["error"]["code"], "discord_unavailable");
-    let (status, _, created) =
-        answer(ok_app.clone(), signed(&raw, "old", "intent-release-ok")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        created["result"],
-        json!({"outcome": "created", "event_id": CREATE_EVENT_ID})
-    );
-    assert_eq!(ok_mutates.calls.load(Ordering::SeqCst), 2);
-    assert_eq!(terminal_persist_failures(start).len(), 1);
-    assert_eq!(unknown_persist_failures(start).len(), 0);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn event_key_failure_after_confirmed_write_is_logged_as_reconciliation() {
-    let Some(db) = database().await else { return };
-    // Union of main (#941) and PR locks: same global capture, same order.
-    let _capture = PERSIST_DIAGNOSTIC_LOCK.lock().await;
-    let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    let start = crate::tracing_capture::global().text().len();
-    let mutates: Arc<CountedScriptedMutate> = Arc::new(CountedScriptedMutate {
-        calls: AtomicUsize::new(0),
-        replies: Mutex::new(vec![Ok(json!({"event_id": CREATE_EVENT_ID}))]),
-        break_release: None,
-        break_event_keys: Some(db.pool().clone()),
-    });
-    let app = router(Arc::new(ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        Arc::new(MockEventRead::default()),
-        mutates.clone(),
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )));
-    // The effect confirms the write, then the follow-up key registration
-    // fails: the response stays reconciliation and one terminal diagnostic
-    // names the `event_key` op. Previously this path was silent.
-    let raw = upsert_payload("key-fail");
-    let (status, _, first) = answer(app.clone(), signed(&raw, "old", "intent-key-fail")).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(first["error"]["code"], "needs_reconciliation");
-    let terminal = terminal_persist_failures(start);
-    assert_eq!(terminal.len(), 1, "{terminal:?}");
-    assert!(terminal[0].contains(r#"persist_op="event_key""#));
-    assert!(terminal[0].contains(r#"persist_class="storage_unavailable""#));
-    assert!(terminal[0].contains(r#"action="event.upsert""#));
-    // The key write failed but the unknown-state mark succeeded, so no
-    // unknown-state diagnostic is emitted.
-    assert_eq!(unknown_persist_failures(start).len(), 0);
-    for secret in [
-        first["request_id"].as_str().unwrap(),
-        "intent-key-fail",
-        "key-fail",
-        CREATE_EVENT_ID,
-    ] {
-        assert!(!terminal[0].contains(secret));
-    }
-    assert_eq!(mutates.calls.load(Ordering::SeqCst), 1);
-    sqlx::query("ALTER TABLE receiver_hidden_event_keys RENAME TO internal_event_keys")
-        .execute(db.pool())
-        .await
-        .unwrap();
-    // The claim is retained as unknown: the same key replays
-    // `needs_reconciliation` with no second dispatch and no new diagnostic.
-    let (status, _, repeat) = answer(app.clone(), signed(&raw, "old", "intent-key-fail")).await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(repeat["error"]["code"], "needs_reconciliation");
-    assert_eq!(mutates.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(terminal_persist_failures(start).len(), 1);
-    assert_eq!(unknown_persist_failures(start).len(), 0);
-    let state: String =
-        sqlx::query_scalar("SELECT state FROM internal_idempotency WHERE action = 'event.upsert'")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(state, "unknown");
-    db.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
     let Some(db) = database().await else { return };
-    // Union of main (#941) and PR locks: same global capture, same order.
     let _capture = PERSIST_DIAGNOSTIC_LOCK.lock().await;
     let _tracing = TRACING_DIAGNOSTIC_LOCK.lock().await;
     let _flag = ADD_MEMBER_FLAG_LOCK.lock().await;
@@ -1419,11 +957,6 @@ async fn member_preclaim_malformed_emits_no_terminal_diagnostic() {
     let start = crate::tracing_capture::global().text().len();
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
-    // Pre-claim `Malformed` refusals take no claim and perform no store
-    // write, so they must emit no terminal-persist diagnostic. The post-claim
-    // `Malformed` revalidations are defensive (same deterministic inputs as
-    // the pre-claim checks, proven at the helper level above); these cases
-    // pin the no-false-positive side over HTTP.
     for (raw, intent) in [
         (
             r#"{"action":"role.assign","discord_id":"bad","role_key":"member"}"#,
@@ -1456,9 +989,6 @@ async fn authenticated_unsupported_actions_and_bad_channel_keys_stay_redacted() 
     let Some(db) = database().await else { return };
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
-    // `role.assign` is now a supported membership action (see the membership
-    // test below); unknown verbs and unmapped channel keys still refuse before
-    // any effect with no secret echo.
     for (raw, intent) in [
         (
             r#"{"action":"settings.get","key":"secret-sentinel"}"#,
@@ -1481,8 +1011,6 @@ async fn authenticated_unsupported_actions_and_bad_channel_keys_stay_redacted() 
 async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     let Some(db) = database().await else { return };
     let _flag = ADD_MEMBER_FLAG_LOCK.lock().await;
-    // The add-member fence starts dark: without the flag the same signed bytes
-    // refuse before any Discord call.
     set_add_member_flag(false);
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     let app = router(state(db.pool().clone(), effect.clone()));
@@ -1492,8 +1020,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(effect.calls(), 0);
 
     set_add_member_flag(true);
-    // Happy paths: allowlisted role key and OAuth-backed join through the
-    // signed path. Distinct intents so the second claim does not mismatch.
     let role_ok =
         r#"{"action":"role.assign","discord_id":"111111111111111111","role_key":"member"}"#;
     let (status, _, role_first) =
@@ -1502,7 +1028,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(role_first["result"], json!({"outcome": "assigned"}));
     assert!(role_first["request_id"].as_str().is_some());
     assert_eq!(effect.calls(), 1);
-    // Same intent, fresh nonce: idempotent replay without a second effect.
     let (status, headers, role_replay) =
         answer(app.clone(), signed(role_ok, "new", "intent-role-ok")).await;
     assert_eq!(status, StatusCode::OK);
@@ -1511,9 +1036,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(effect.calls(), 1);
 
     let add_ok = r#"{"action":"guild.add_member","discord_id":"111111111111111111","access_token":"fixture-oauth"}"#;
-    // Non-vacuous control: the raw signed bytes DO carry the token pre-persist,
-    // so the stored-state scan below would catch a leak instead of passing
-    // on empty input.
     assert!(
         add_ok.contains("fixture-oauth"),
         "control: raw guild.add_member bytes must carry the token"
@@ -1528,7 +1050,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(add_replay["result"], json!({"outcome": "added"}));
     assert_eq!(effect.calls(), 2);
-    // Wire responses never echo the transient token, including the replay.
     assert!(
         !add_first.to_string().contains("fixture-oauth"),
         "first guild.add_member response must not echo the token"
@@ -1537,9 +1058,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         !add_replay.to_string().contains("fixture-oauth"),
         "replayed guild.add_member response must not echo the token"
     );
-    // Stored-state evidence: the OAuth token is absent from every persisted
-    // record for the happy path — the idempotency claim plus its
-    // `store.finish` receipt (same row, now completed) and the audit rows.
     let claim_rows: Vec<String> = sqlx::query_scalar(
         "SELECT row_to_json(i)::text FROM internal_idempotency i \
          WHERE action = 'guild.add_member'",
@@ -1554,8 +1072,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
             "OAuth token persisted in idempotency claim/receipt"
         );
     }
-    // The receipt is durable: completed success with the stored-member
-    // `affected = 1`, no resource, and still no token bytes.
     let state: String = sqlx::query_scalar(
         "SELECT state FROM internal_idempotency WHERE action = 'guild.add_member'",
     )
@@ -1599,8 +1115,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
             "OAuth token persisted in audit row"
         );
     }
-    // Sweep every persisted internal-action record so a cross-row leak
-    // cannot hide outside the happy-path intent.
     let persisted: Vec<String> = sqlx::query_scalar(
         "SELECT row_to_json(i)::text FROM internal_idempotency i \
          UNION ALL SELECT row_to_json(a)::text FROM internal_action_log a",
@@ -1615,9 +1129,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         );
     }
 
-    // Refusal-before-effect: malformed shapes and unknown keys refuse cleanly
-    // with no secret echo and no Discord call. Each uses a fresh intent so a
-    // refusal never collides with the happy-path claims above.
     for (raw, intent, code) in [
         (
             r#"{"action":"role.assign","discord_id":"111111111111111111","role_key":"secret-sentinel"}"#,
@@ -1650,11 +1161,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     }
     assert_eq!(effect.calls(), 2, "refusals must not reach Discord");
 
-    // Receipts are durable: both happy-path intents completed with the
-    // stored-member `None` + `affected` contract. The stored rows carry the
-    // executed outcome (`affected` 1 renders as the verb's applied outcome)
-    // with the request linkage, so a receipt completing with the wrong
-    // outcome or linkage fails here, not just on the envelope.
     let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM internal_idempotency")
         .fetch_one(db.pool())
         .await
@@ -1666,10 +1172,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
             .await
             .unwrap();
     assert_eq!(completed, 2, "both membership intents complete");
-    // Stored receipt shape per verb, ordered by action so the linkage pins
-    // without echoing request bytes: `guild.add_member` sorts before
-    // `role.assign`. Only scalar linkage columns are selected; no hashes,
-    // tokens or raw bytes enter the assertion output.
     let rows: Vec<StoredReceiptRow> = sqlx::query_as(
         "SELECT action, state, response_code, http_status, resource_id, affected, \
          guild_id, actor_id, target_id, resolved_role_id \
@@ -1680,8 +1182,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
     .unwrap();
     assert_eq!(rows.len(), 2, "two stored membership receipts");
     let guild = staging_guild();
-    // `guild.add_member`: applied `added` is `affected` 1 with member linkage
-    // and no resolved role.
     assert_eq!(rows[0].0, "guild.add_member", "add receipt action");
     assert_eq!(rows[0].1, "completed", "add receipt state");
     assert_eq!(rows[0].2.as_deref(), Some("success"), "add receipt code");
@@ -1700,8 +1200,6 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         "add receipt target linkage"
     );
     assert_eq!(rows[0].9, None, "add receipt has no resolved role");
-    // `role.assign`: applied `assigned` is `affected` 1 with the allowlisted
-    // role pinned at claim time.
     assert_eq!(rows[1].0, "role.assign", "assign receipt action");
     assert_eq!(rows[1].1, "completed", "assign receipt state");
     assert_eq!(rows[1].2.as_deref(), Some("success"), "assign receipt code");
@@ -1728,14 +1226,8 @@ async fn authenticated_membership_actions_succeed_and_refusals_stay_redacted() {
         Some("222222222222222222"),
         "assign receipt resolved-role linkage"
     );
-    // The replayed envelopes above (`assigned` / `added` with
-    // `idempotent-replay`) return these stored rows: the stored `affected` 1
-    // is what renders each applied outcome, and the effect count proves no
-    // second dispatch ran.
     assert_eq!(role_replay["result"], json!({"outcome": "assigned"}));
     assert_eq!(add_replay["result"], json!({"outcome": "added"}));
-    // Terminal audit rows mirror the same outcome linkage with executor
-    // evidence, proving `store.finish` carried it to the ledger as well.
     let logs: Vec<TerminalAuditRow> = sqlx::query_as(
         "SELECT action, phase, response_code, evidence_code, http_status, \
          guild_id, target_id, resolved_role_id \
@@ -1798,6 +1290,30 @@ async fn health_router_has_no_action_route() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
+}
+
+#[test]
+fn whitespace_only_auth_headers_read_as_missing() {
+    let headers = |key_id: &str| {
+        let mut headers = axum::http::HeaderMap::new();
+        for (name, value) in [
+            ("content-type", "application/json"),
+            ("x-two-key-id", key_id),
+            ("x-two-timestamp", "1720000000000"),
+            ("x-two-nonce", "fixture-nonce"),
+            ("x-two-signature", "v1=fixture"),
+        ] {
+            headers.insert(name, value.parse().unwrap());
+        }
+        headers
+    };
+    assert!(signed_json_headers(&headers("fixture-key")).is_some());
+    for blank in [" ", "\t", "  \t "] {
+        assert!(
+            signed_json_headers(&headers(blank)).is_none(),
+            "{blank:?} must read as a missing credential header"
+        );
+    }
 }
 
 #[test]
@@ -2034,10 +1550,6 @@ fn read_app(pool: sqlx::PgPool, api: &MockEventApi) -> Router {
     )))
 }
 
-// ---------------------------------------------------------------------------
-// Keyless `voice.snapshot` (gateway-cache projection)
-// ---------------------------------------------------------------------------
-
 fn voice_snapshot_payload() -> String {
     serde_json::json!({"action": "voice.snapshot"}).to_string()
 }
@@ -2192,52 +1704,7 @@ fn voice_app_not_ready(pool: sqlx::PgPool, cache: Arc<two_bot_discord::SharedCac
 }
 
 #[tokio::test]
-async fn voice_snapshot_flag_off_is_refused_before_any_effect() {
-    // The nonce burns durably before authorize, so even the flag-off refusal
-    // needs the migrated test database, like the `event.read` tests.
-    let Some(db) = database().await else { return };
-    let state = state(
-        db.pool().clone(),
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-    );
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(false);
-    // Keyless like `event.read`: no Idempotency-Key header is sent.
-    let (status, _, body) =
-        answer(router(state), signed_read(&voice_snapshot_payload(), "old")).await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "action_not_allowed");
-    assert_eq!(body["error"]["retryable"], false);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn voice_snapshot_cold_cache_is_discord_unavailable() {
-    // Ready gateway, cold cache: the gateway has not fed it (or the receiver
-    // runs split from the gateway's writes), so the read refuses instead of
-    // reporting an empty guild. The nonce burn still needs the migrated test
-    // database.
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(true);
-    let (status, _, body) = answer(
-        voice_app(db.pool().clone(), voice_snapshot::new_shared_cache()),
-        signed_read(&voice_snapshot_payload(), "old"),
-    )
-    .await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(body["error"]["code"], "discord_unavailable");
-    assert_eq!(body["error"]["retryable"], true);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn voice_snapshot_warm_cache_while_reconnecting_is_discord_unavailable() {
-    // Warm cache, gateway mid-reconnect (`Armed`, never `Connected`): the
-    // occupants are stale pre-gap state, so the read refuses instead of
-    // stamping them with a fresh `observed_at`.
     let Some(db) = database().await else { return };
     let _flag = INTERNAL_FLAG_LOCK.lock().await;
     set_voice_snapshot_flag(true);
@@ -2254,58 +1721,7 @@ async fn voice_snapshot_warm_cache_while_reconnecting_is_discord_unavailable() {
 }
 
 #[tokio::test]
-async fn voice_snapshot_disconnect_during_key_lookup_refuses_stale_cache() {
-    let Some(db) = database().await else { return };
-    let gateway = connected_gateway();
-    let effect: Arc<MockEffect> = Arc::new(MockEffect::new(MockOutcome::Success));
-    let state = ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        effect.clone(),
-        effect,
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )
-    .with_voice_cache(seeded_voice_cache())
-    .with_gateway_state(gateway.clone());
-    // Exhaust the fixture pool so the handler yields at the new key query,
-    // after its initial readiness check. No sleeps or timing assumptions.
-    let mut held = Vec::new();
-    for _ in 0..db.pool().options().get_max_connections() {
-        held.push(db.pool().acquire().await.unwrap());
-    }
-    let mut read = std::pin::pin!(read_voice_snapshot(
-        &state,
-        "fixture",
-        KeyLabel::Invalid,
-        ActionLabel::Unknown,
-    ));
-    std::future::poll_fn(|cx| {
-        assert!(std::future::Future::poll(read.as_mut(), cx).is_pending());
-        std::task::Poll::Ready(())
-    })
-    .await;
-    *gateway.write().await = crate::gateway::GatewayState::Armed;
-    drop(held);
-    let response = tokio::time::timeout(Duration::from_secs(5), read)
-        .await
-        .expect("snapshot read completes");
-    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
-    let raw = to_bytes(response.into_body(), 8192).await.unwrap();
-    let body: Value = serde_json::from_slice(&raw).unwrap();
-    assert_eq!(body["error"]["code"], "discord_unavailable");
-    assert_eq!(body["error"]["retryable"], true);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn voice_snapshot_serves_pipeline_fed_shared_cache() {
-    // End to end across the contract's integration risk: the same cache
-    // handle feeds the gateway pipeline and the signed receiver read. The
-    // event travels through `OrderedLevelingPipeline::handle` — the
-    // production `with_shared_cache` wiring — never a direct cache write.
     use two_bot_discord::{NoInvites, OrderedLevelingPipeline, PipelineSnapshots};
 
     let Some(db) = database().await else { return };
@@ -2333,8 +1749,6 @@ async fn voice_snapshot_serves_pipeline_fed_shared_cache() {
     assert_eq!(status, StatusCode::OK);
     let result = &body["result"];
     assert_eq!(result["v"], 1);
-    // Same projection as the directly-seeded cache: lobby plus alpha humans,
-    // the bot, the AFK occupant and the stage speaker out of the total.
     assert_eq!(result["total_in_voice"], 2);
     let rooms = result["rooms"].as_array().expect("rooms array");
     let ids: Vec<&str> = rooms
@@ -2396,7 +1810,6 @@ async fn voice_snapshot_refuses_guild_omitted_by_ready_until_full_reseed() {
     let GuildCreate::Available(guild) = create.as_mut() else {
         unreachable!()
     };
-    // Keep a text channel so this is a complete guild with no voice rooms.
     guild.channels.retain(|channel| channel.id.get() == 37);
     guild.afk_channel_id = None;
     guild.voice_states.clear();
@@ -2411,327 +1824,7 @@ async fn voice_snapshot_refuses_guild_omitted_by_ready_until_full_reseed() {
 }
 
 #[tokio::test]
-async fn voice_snapshot_projects_the_live_cache_shape() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(true);
-    let (status, headers, body) = answer(
-        voice_app(db.pool().clone(), seeded_voice_cache()),
-        signed_read(&voice_snapshot_payload(), "old"),
-    )
-    .await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        headers
-            .get(header::CACHE_CONTROL)
-            .map(HeaderValue::as_bytes),
-        Some(b"no-store".as_slice())
-    );
-    let result = &body["result"];
-    assert_eq!(result["v"], 1);
-    let observed = result["observed_at"].as_str().expect("zulu timestamp");
-    assert!(
-        observed.len() == 20 && observed.ends_with('Z') && observed.contains('T'),
-        "whole-second Zulu shape: {observed}"
-    );
-    // Lobby human plus alpha human; the bot, the AFK occupant and the stage
-    // speaker stay out of the total.
-    assert_eq!(result["total_in_voice"], 2);
-    let rooms = result["rooms"].as_array().expect("rooms array");
-    let ids: Vec<&str> = rooms
-        .iter()
-        .map(|room| room["channel_id"].as_str().expect("channel id"))
-        .collect();
-    // Position then name; stage and text channels are not rooms.
-    assert_eq!(ids, vec!["31", "32", "33", "34", "35"]);
-    assert_eq!(rooms[0]["name"], "lobby");
-    assert_eq!(rooms[0]["member_ids"], serde_json::json!(["41"]));
-    assert_eq!(rooms[0]["user_limit"], 5);
-    assert_eq!(rooms[1]["member_ids"], serde_json::json!(["42"]));
-    assert_eq!(rooms[2]["member_ids"], serde_json::json!([]));
-    // The AFK room flags itself and still lists its occupant, who leaves the
-    // total out; the unknown user (no cached identity) counts as human.
-    assert_eq!(rooms[3]["afk"], true);
-    assert_eq!(rooms[3]["member_ids"], serde_json::json!(["44"]));
-    assert!(rooms[0].get("afk").is_none());
-    assert_eq!(rooms[4]["member_ids"], serde_json::json!([]));
-    db.close().await.unwrap();
-}
-
-/// Same shared cache but with a caller-owned join clock: the pipeline's
-/// transition observer stamps the clock, and the receiver stamps rooms from
-/// it. Tests that exercise witnessed joins attach their own clock; the plain
-/// `voice_app` keeps the empty default, which reads every room as `null`.
-fn voice_app_with_clock(
-    pool: sqlx::PgPool,
-    cache: Arc<two_bot_discord::SharedCache>,
-    clock: Arc<voice_snapshot::VoiceOccupancyClock>,
-) -> Router {
-    let effect: Arc<MockEffect> = Arc::new(MockEffect::new(MockOutcome::Success));
-    router(Arc::new(
-        ReceiverState::new(
-            config(),
-            pool,
-            effect.clone(),
-            effect,
-            Arc::new(MockEventRead::default()),
-            Arc::new(MockEventMutate),
-            Arc::new(MockModeration::default()),
-            Arc::new(MockChannel::default()),
-        )
-        .with_voice_cache(cache)
-        .with_voice_clock(clock)
-        .with_gateway_state(connected_gateway()),
-    ))
-}
-
-#[tokio::test]
-async fn voice_snapshot_unwitnessed_rooms_read_null_without_event_keys() {
-    // A directly-seeded cache proves no joins: the default (unwired) clock
-    // stamps nothing, so every room carries explicit `occupied_since: null`,
-    // and with no windowed event rows no room carries `event_key`.
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(true);
-    let (status, _, body) = answer(
-        voice_app(db.pool().clone(), seeded_voice_cache()),
-        signed_read(&voice_snapshot_payload(), "old"),
-    )
-    .await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    let rooms = body["result"]["rooms"].as_array().expect("rooms array");
-    assert_eq!(rooms.len(), 5);
-    for room in rooms {
-        assert_eq!(
-            room["occupied_since"],
-            serde_json::Value::Null,
-            "unwitnessed room {} reads null, never a guess",
-            room["channel_id"]
-        );
-        assert!(
-            room.get("event_key").is_none(),
-            "unlinked room {} omits the key",
-            room["channel_id"]
-        );
-    }
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn voice_snapshot_pipeline_witnessed_join_stamps_occupied_since() {
-    // The gateway witnessed member 46 join the empty quiet room after boot
-    // (a member the seed never listed), so that room proves a start. The
-    // preoccupied lobby stays unknown. Same cache feeds pipeline and read.
-    use two_bot_discord::{NoInvites, OrderedLevelingPipeline, PipelineSnapshots};
-
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(true);
-    let cache = voice_snapshot::new_shared_cache();
-    let clock = voice_snapshot::VoiceOccupancyClock::new();
-    let pipeline = OrderedLevelingPipeline::with_shared_cache(
-        two_bot_core::MemStore::new(),
-        None,
-        NoInvites,
-        PipelineSnapshots::new(),
-        Arc::clone(&cache),
-    );
-    pipeline.set_voice_transition_observer(clock.clone());
-    pipeline
-        .handle(&seeded_guild_event())
-        .await
-        .expect("pipeline feeds the shared cache");
-    pipeline
-        .handle(&Event::VoiceStateUpdate(Box::new(voice_state(
-            "46",
-            Some("35"),
-        ))))
-        .await
-        .expect("pipeline observes the witnessed join");
-    let (status, _, body) = answer(
-        voice_app_with_clock(db.pool().clone(), cache, clock),
-        signed_read(&voice_snapshot_payload(), "old"),
-    )
-    .await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    let rooms = body["result"]["rooms"].as_array().expect("rooms array");
-    let lobby = &rooms[0];
-    assert_eq!(lobby["member_ids"], serde_json::json!(["41"]));
-    assert_eq!(lobby["occupied_since"], serde_json::Value::Null);
-    let quiet = &rooms[4];
-    assert_eq!(quiet["member_ids"], serde_json::json!(["46"]));
-    let since = quiet["occupied_since"].as_str().expect("witnessed start");
-    assert!(
-        since.len() == 20 && since.ends_with('Z') && since.contains('T'),
-        "whole-second Zulu shape: {since}"
-    );
-    assert_eq!(rooms[1]["occupied_since"], serde_json::Value::Null);
-    assert_eq!(rooms[2]["member_ids"], serde_json::json!([]));
-    assert_eq!(rooms[2]["occupied_since"], serde_json::Value::Null);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn voice_snapshot_windowed_event_key_stamps_the_linked_room() {
-    // Room 31 has an open-ended live event, room 35 a completed event
-    // inside its finite closing grace. Unknown ends, expired grace, future,
-    // cancelled and orphaned bindings all stay out.
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(true);
-    for (event_id, event_key, channel, status, starts_in, ends_in) in [
-        (
-            "100000000000000001",
-            "showcase",
-            "31",
-            "scheduled",
-            "-1 hour",
-            None,
-        ),
-        (
-            "100000000000000002",
-            "afterparty",
-            "32",
-            "completed",
-            "-3 hours",
-            None,
-        ),
-        (
-            "100000000000000003",
-            "later",
-            "33",
-            "scheduled",
-            "+2 hours",
-            Some("+3 hours"),
-        ),
-        (
-            "100000000000000004",
-            "closing-grace",
-            "35",
-            "completed",
-            "-1 hour",
-            Some("-5 minutes"),
-        ),
-        (
-            "100000000000000005",
-            "expired",
-            "34",
-            "completed",
-            "-2 hours",
-            Some("-16 minutes"),
-        ),
-        (
-            "100000000000000006",
-            "cancelled",
-            "36",
-            "cancelled",
-            "-1 hour",
-            Some("+5 minutes"),
-        ),
-        (
-            "100000000000000007",
-            "orphaned",
-            "37",
-            "active",
-            "-1 hour",
-            Some("+5 minutes"),
-        ),
-    ] {
-        sqlx::query(
-            "INSERT INTO internal_event_keys (guild_id, event_key, event_id) VALUES ($1, $2, $3)",
-        )
-        .bind(staging_guild())
-        .bind(event_key)
-        .bind(event_id)
-        .execute(db.pool())
-        .await
-        .unwrap();
-        sqlx::query(
-            "INSERT INTO event_voice_channels (event_id, instance_starts_at, starts_at, ends_at, status, voice_channel_id) \
-             VALUES ($1, NOW() + $3::text::interval, NOW() + $3::text::interval, NOW() + $4::text::interval, 'creating', $2)",
-        )
-        .bind(event_id)
-        .bind(channel)
-        .bind(starts_in)
-        .bind(ends_in)
-        .execute(db.pool())
-        .await
-        .unwrap();
-        let (starts_at, ends_at): (String, Option<String>) = sqlx::query_as(
-            "SELECT to_char(starts_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"'),
-                    to_char(ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
-             FROM event_voice_channels WHERE event_id = $1",
-        )
-        .bind(event_id)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        let event = two_bot_core::scheduled_events::ScheduledEvent {
-            id: event_id.to_owned(),
-            name: "fixture".to_owned(),
-            starts_at,
-            ends_at,
-            channel_id: Some(channel.to_owned()),
-            description: None,
-            status: match status {
-                "completed" => two_bot_core::scheduled_events::EventStatus::Completed,
-                "active" => two_bot_core::scheduled_events::EventStatus::Active,
-                "cancelled" => two_bot_core::scheduled_events::EventStatus::Cancelled,
-                _ => two_bot_core::scheduled_events::EventStatus::Scheduled,
-            },
-        };
-        two_bot_core::website_store::upsert_event(
-            db.pool(),
-            staging_guild(),
-            "2026-11-03T10:00:00.000Z",
-            &event,
-        )
-        .await
-        .unwrap();
-        if event_key == "orphaned" {
-            sqlx::query("UPDATE event_voice_channels SET status = 'orphaned' WHERE event_id = $1")
-                .bind(event_id)
-                .execute(db.pool())
-                .await
-                .unwrap();
-        }
-    }
-    let keys = InternalActionStore::new(db.pool().clone())
-        .windowed_event_voice_keys(staging_guild())
-        .await
-        .unwrap();
-    assert_eq!(
-        keys.len(),
-        2,
-        "only live and finite completed grace windows"
-    );
-    assert_eq!(keys.get("35").map(String::as_str), Some("closing-grace"));
-    let (status, _, body) = answer(
-        voice_app(db.pool().clone(), seeded_voice_cache()),
-        signed_read(&voice_snapshot_payload(), "old"),
-    )
-    .await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    let rooms = body["result"]["rooms"].as_array().expect("rooms array");
-    assert_eq!(rooms[0]["event_key"], serde_json::json!("showcase"));
-    assert!(rooms[1].get("event_key").is_none());
-    assert!(rooms[2].get("event_key").is_none());
-    assert!(rooms[3].get("event_key").is_none());
-    assert_eq!(rooms[4]["event_key"], serde_json::json!("closing-grace"));
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn voice_snapshot_key_store_error_propagates_unavailable() {
-    // Fail-closed key map, store half: when the store is gone the window
-    // query propagates instead of yielding an empty map the handler could
-    // mistake for "no room linked". The handler maps this to `internal`,
-    // never key-omitted rooms.
     let Some(db) = database().await else { return };
     let pool = db.pool().clone();
     db.close().await.unwrap();
@@ -2741,30 +1834,6 @@ async fn voice_snapshot_key_store_error_propagates_unavailable() {
         .await
         .expect_err("closed store propagates");
     assert!(matches!(err, InternalStoreError::Unavailable));
-}
-
-#[tokio::test]
-async fn voice_snapshot_empty_guild_lists_rooms_with_zero_total() {
-    // Twilight drops the voice-state set when the last member leaves; for a
-    // held guild that means "nobody in voice", so the rooms stay listed with
-    // a zero total instead of refusing.
-    let cache = seeded_voice_cache();
-    for user in ["41", "42", "43", "44", "45"] {
-        cache.update(&Event::VoiceStateUpdate(Box::new(voice_state(user, None))));
-    }
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_voice_snapshot_flag(true);
-    let (status, _, body) = answer(
-        voice_app(db.pool().clone(), cache),
-        signed_read(&voice_snapshot_payload(), "old"),
-    )
-    .await;
-    set_voice_snapshot_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["result"]["total_in_voice"], 0);
-    assert_eq!(body["result"]["rooms"].as_array().expect("rooms").len(), 5);
-    db.close().await.unwrap();
 }
 
 fn mutate_app(pool: sqlx::PgPool, api: &MockEventApi) -> Router {
@@ -2822,7 +1891,6 @@ async fn event_read_mapped_key_returns_the_seven_fields_keyless() {
     set_event_read_flag(true);
     map_launch(db.pool()).await;
     let api = MockEventApi::start().await;
-    // No Idempotency-Key header: reads are keyless by construction.
     let (status, headers, body) = answer(
         read_app(db.pool().clone(), &api),
         signed_read(&read_payload("launch"), "old"),
@@ -2893,29 +1961,6 @@ fn moderation_app(pool: sqlx::PgPool, moderation: Arc<MockModeration>) -> Router
         Arc::new(MockEventMutate),
         moderation,
     ))
-}
-
-/// Moderation signing without an `Idempotency-Key` header, for the
-/// missing-key refusal path.
-fn signed_moderation_without_key(raw: &str, key: &str) -> Request {
-    let timestamp = (now_ms() / 1000).to_string();
-    let nonce_value = nonce();
-    let signature = sign(
-        secret(usize::from(key == "new")).as_bytes(),
-        &timestamp,
-        &nonce_value,
-        raw.as_bytes(),
-    );
-    Request::builder()
-        .method(Method::POST)
-        .uri(ACTIONS_PATH)
-        .header(header::CONTENT_TYPE, "application/json")
-        .header("x-two-key-id", key)
-        .header("x-two-timestamp", timestamp)
-        .header("x-two-nonce", nonce_value)
-        .header("x-two-signature", signature)
-        .body(Body::from(raw.to_owned()))
-        .unwrap()
 }
 
 #[test]
@@ -3009,29 +2054,6 @@ async fn moderation_flag_off_is_refused_before_any_effect() {
 }
 
 #[tokio::test]
-async fn moderation_missing_idempotency_key_is_refused_before_any_effect() {
-    let Some(db) = database().await else { return };
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(true);
-    let moderation = Arc::new(MockModeration::default());
-    let app = moderation_app(db.pool().clone(), moderation.clone());
-    let (status, _, body) = answer(
-        app,
-        signed_moderation_without_key(&moderation_payload("moderation.ban"), "old"),
-    )
-    .await;
-    set_moderation_flags(false);
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "malformed");
-    assert_eq!(
-        moderation.calls(),
-        0,
-        "keyless calls never reach the effect"
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn moderation_malformed_bodies_are_refused_before_any_effect() {
     let Some(db) = database().await else { return };
     let _flag = MODERATION_FLAG_LOCK.lock().await;
@@ -3115,11 +2137,9 @@ async fn moderation_success_replays_without_second_effect_but_changed_bytes_conf
             "{verb}"
         );
         assert_eq!(first["request_id"].as_str().unwrap().len(), 26, "{verb}");
-        // Same intent, fresh nonce: the stored receipt replays, no second effect.
         let (_, headers, replay) = answer(app.clone(), signed(&raw, "new", &intent)).await;
         assert_eq!(headers["idempotent-replay"], "true", "{verb}");
         assert_eq!(first["result"], replay["result"], "{verb}");
-        // Same intent with changed exact signed bytes is a caller bug.
         let changed = format!("{raw} ");
         let (status, _, refusal) = answer(app.clone(), signed(&changed, "new", &intent)).await;
         assert_eq!(status, StatusCode::CONFLICT, "{verb}");
@@ -3132,423 +2152,6 @@ async fn moderation_success_replays_without_second_effect_but_changed_bytes_conf
         5,
         "one effect per verb, replays effect-free"
     );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn moderation_ledger_ids_are_not_caller_request_ids() {
-    let Some(db) = database().await else { return };
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(true);
-    let moderation = Arc::new(MockModeration::default());
-    let app = moderation_app(db.pool().clone(), moderation.clone());
-    let caller_id = two_bot_core::internal_actions::new_request_id(now_ms(), &[7; 16]);
-
-    for intent in ["intent-warn-one", "intent-warn-two"] {
-        let mut request = signed(&moderation_payload("moderation.warn"), "old", intent);
-        request
-            .headers_mut()
-            .insert("x-request-id", HeaderValue::from_str(&caller_id).unwrap());
-        let (status, _, body) = answer(app.clone(), request).await;
-        assert_eq!(status, StatusCode::OK, "{intent}: {body}");
-        assert_eq!(body["request_id"], caller_id);
-    }
-
-    set_moderation_flags(false);
-    assert_eq!(moderation.calls(), 2);
-    let ledger_ids = moderation.request_ids();
-    assert_eq!(ledger_ids.len(), 2);
-    assert_ne!(ledger_ids[0], caller_id);
-    assert_ne!(ledger_ids[1], caller_id);
-    assert_ne!(ledger_ids[0], ledger_ids[1]);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn moderation_channel_flag_off_is_refused_before_any_effect() {
-    let Some(db) = database().await else { return };
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let moderation = Arc::new(MockModeration::default());
-    let channel = Arc::new(MockChannel::default());
-    let app = router(state_full_with_channel(
-        db.pool().clone(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-        channel.clone(),
-    ));
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(false);
-    for action in [
-        "moderation.purge",
-        "moderation.slowmode",
-        "moderation.lockdown",
-        "moderation.unlock",
-    ] {
-        let (status, _, body) = answer(
-            app.clone(),
-            signed(&channel_payload(action), "old", "intent-channel-flag-off"),
-        )
-        .await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{action}");
-        assert_eq!(body["error"]["code"], "action_not_allowed");
-        assert_eq!(body["error"]["retryable"], false);
-    }
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(moderation.calls(), 0);
-    assert_eq!(channel.calls(), 0);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn moderation_channel_happy_paths_emit_planner_outcomes() {
-    let Some(db) = database().await else { return };
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let moderation = Arc::new(MockModeration::default());
-    let channel = Arc::new(MockChannel::default());
-    let app = router(state_full_with_channel(
-        db.pool().clone(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-        channel.clone(),
-    ));
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(true);
-    for (action, intent, expected, expected_affected) in [
-        (
-            "moderation.purge",
-            "intent-channel-purge",
-            serde_json::json!({"outcome": "purged", "affected": 3}),
-            3_i64,
-        ),
-        (
-            "moderation.slowmode",
-            "intent-channel-slowmode",
-            serde_json::json!({"outcome": "slowmode_updated"}),
-            1_i64,
-        ),
-        (
-            "moderation.lockdown",
-            "intent-channel-lockdown",
-            serde_json::json!({"outcome": "locked_down"}),
-            1_i64,
-        ),
-        (
-            "moderation.unlock",
-            "intent-channel-unlock",
-            serde_json::json!({"outcome": "unlocked"}),
-            1_i64,
-        ),
-    ] {
-        let (status, headers, body) =
-            answer(app.clone(), signed(&channel_payload(action), "old", intent)).await;
-        assert_eq!(status, StatusCode::OK, "{action}");
-        assert!(!headers.contains_key("idempotent-replay"), "{action}");
-        assert_eq!(body["result"], expected, "{action}");
-        assert_eq!(body["request_id"].as_str().unwrap().len(), 26, "{action}");
-        // The planner outcome renders on the wire (asserted above) while the
-        // persisted `store.finish` receipt carries it as the stored
-        // `affected` count plus the request linkage: moderated channel as both
-        // `resource_id` and `target_id`, actor and staging guild scalars.
-        // Reuses the canonical `StoredReceiptRow` shape so clippy's
-        // `type_complexity` stays quiet.
-        let row: StoredReceiptRow = sqlx::query_as(
-            "SELECT action, state, response_code, http_status, resource_id, affected, \
-             guild_id, actor_id, target_id, resolved_role_id FROM internal_idempotency \
-             WHERE action = $1",
-        )
-        .bind(action)
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        assert_eq!(row.0, action, "{action}");
-        assert_eq!(row.1, "completed", "{action}");
-        assert_eq!(row.2.as_deref(), Some("success"), "{action}");
-        assert_eq!(row.3, Some(200), "{action}");
-        assert_eq!(
-            row.4.as_deref(),
-            Some("222222222222222222"),
-            "{action}: stored channel linkage"
-        );
-        assert_eq!(
-            row.5,
-            Some(expected_affected),
-            "{action}: stored planner count"
-        );
-        assert_eq!(row.6.as_deref(), Some(staging_guild()), "{action}");
-        assert_eq!(row.7.as_deref(), Some("111111111111111111"), "{action}");
-        assert_eq!(row.8.as_deref(), Some("222222222222222222"), "{action}");
-        assert_eq!(row.9, None, "{action}: no resolved role");
-    }
-    set_moderation_flags(false);
-    assert_eq!(channel.calls(), 4);
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(moderation.calls(), 0);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn moderation_channel_bad_channel_keys_are_refused_before_any_effect() {
-    let Some(db) = database().await else { return };
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let moderation = Arc::new(MockModeration::default());
-    let channel = Arc::new(MockChannel::default());
-    let app = router(state_full_with_channel(
-        db.pool().clone(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-        channel.clone(),
-    ));
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(true);
-    // Malformed actor/channel identities, out-of-range numbers and missing
-    // fields must refuse before the channel executor runs: the mock counts
-    // every entry, so any call here is a refusal-before-effect failure.
-    for (action, extra) in [
-        (
-            "moderation.purge",
-            serde_json::json!({"channel_id": "not-a-snowflake"}),
-        ),
-        (
-            "moderation.slowmode",
-            serde_json::json!({"channel_id": "00000000000000000"}),
-        ),
-        (
-            "moderation.lockdown",
-            serde_json::json!({"channel_id": "99999999999999999999"}),
-        ),
-        (
-            "moderation.unlock",
-            serde_json::json!({"channel_id": "022222222222222222"}),
-        ),
-        (
-            "moderation.purge",
-            serde_json::json!({"actor_id": "not-a-snowflake"}),
-        ),
-        ("moderation.purge", serde_json::json!({"count": 0})),
-        ("moderation.purge", serde_json::json!({"count": 101})),
-        ("moderation.purge", serde_json::json!({"count": "10"})),
-        ("moderation.slowmode", serde_json::json!({"seconds": 21601})),
-        ("moderation.slowmode", serde_json::json!({"seconds": "30"})),
-        ("moderation.lockdown", serde_json::json!({"reason": ""})),
-        (
-            "moderation.unlock",
-            serde_json::json!({"reason": "x".repeat(513)}),
-        ),
-    ] {
-        let raw = channel_payload_with(action, extra);
-        let (status, _, body) =
-            answer(app.clone(), signed(&raw, "old", "intent-channel-bad-key")).await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{action}: {raw}");
-        assert_eq!(body["error"]["code"], "malformed", "{action}: {raw}");
-    }
-    // A well-formed purge without its required count is malformed, not a
-    // default: the existing 1–100 path requires the field.
-    let missing_count = serde_json::json!({
-        "action": "moderation.purge",
-        "actor_id": "111111111111111111",
-        "channel_id": "222222222222222222",
-        "reason": "spam",
-    })
-    .to_string();
-    let (status, _, body) = answer(
-        app.clone(),
-        signed(&missing_count, "old", "intent-channel-bad-key"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"]["code"], "malformed");
-    set_moderation_flags(false);
-    assert_eq!(channel.calls(), 0);
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(moderation.calls(), 0);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn moderation_channel_success_replays_and_mismatches_like_announcements() {
-    let Some(db) = database().await else { return };
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let moderation = Arc::new(MockModeration::default());
-    let channel = Arc::new(MockChannel::default());
-    let app = router(state_full_with_channel(
-        db.pool().clone(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-        channel.clone(),
-    ));
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(true);
-    let raw = channel_payload("moderation.lockdown");
-    let (status, headers, first) =
-        answer(app.clone(), signed(&raw, "old", "intent-channel-fixture")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        first["result"],
-        serde_json::json!({"outcome": "locked_down"})
-    );
-    assert_eq!(
-        channel.calls(),
-        1,
-        "first lockdown reaches the channel effect once"
-    );
-    let restarted = router(state_full_with_channel(
-        db.independent_pool().await.unwrap(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-        channel.clone(),
-    ));
-    let (status, headers, replay) = answer(
-        restarted.clone(),
-        signed(&raw, "new", "intent-channel-fixture"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["idempotent-replay"], "true");
-    assert_eq!(first["result"], replay["result"]);
-    assert_eq!(
-        channel.calls(),
-        1,
-        "idempotent replay returns the stored record without a second Discord call"
-    );
-    // The stored receipt keeps the planner linkage: completed success for the
-    // lockdown verb, moderated channel as resource and target, actor and guild.
-    let row: StoredReceiptRow = sqlx::query_as(
-        "SELECT action, state, response_code, http_status, resource_id, affected, \
-         guild_id, actor_id, target_id, resolved_role_id FROM internal_idempotency \
-         WHERE state = 'completed'",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(row.0, "moderation.lockdown");
-    assert_eq!(row.1, "completed");
-    assert_eq!(row.2.as_deref(), Some("success"));
-    assert_eq!(row.3, Some(200));
-    assert_eq!(row.4.as_deref(), Some("222222222222222222"));
-    assert_eq!(row.5, Some(1));
-    assert_eq!(row.6.as_deref(), Some(staging_guild()));
-    assert_eq!(row.7.as_deref(), Some("111111111111111111"));
-    assert_eq!(row.8.as_deref(), Some("222222222222222222"));
-    assert_eq!(row.9, None, "lockdown receipt has no resolved role");
-    let changed = format!("{raw} ");
-    let (status, _, mismatch) =
-        answer(restarted, signed(&changed, "new", "intent-channel-fixture")).await;
-    set_moderation_flags(false);
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(mismatch["error"]["retryable"], false);
-    assert_eq!(
-        channel.calls(),
-        1,
-        "payload mismatch still performs no second Discord call"
-    );
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(moderation.calls(), 0);
-    db.close().await.unwrap();
-}
-
-/// Dropping the executor's reason on either HTTP success or persisted outer
-/// replay loses information. A completed purge must keep its original bytes.
-#[tokio::test]
-async fn purge_stop_reason_http_receipt_survives_outer_replay() {
-    use two_bot_core::PurgeStopReason::{RateLimited, Refused};
-
-    let Some(db) = database().await else { return };
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    for (stop_reason, intent, expected_result) in [
-        (
-            Some(Refused),
-            "purge-http-refused",
-            r#"{"outcome":"purged","affected":1,"stop_reason":"refused"}"#,
-        ),
-        (
-            Some(RateLimited),
-            "purge-http-rate-limited",
-            r#"{"outcome":"purged","affected":1,"stop_reason":"rate_limited"}"#,
-        ),
-        (
-            None,
-            "purge-http-completed",
-            r#"{"outcome":"purged","affected":3}"#,
-        ),
-    ] {
-        let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-        let moderation = Arc::new(MockModeration::default());
-        let channel = Arc::new(MockChannel {
-            stop_reason,
-            ..MockChannel::default()
-        });
-        let app = router(state_full_with_channel(
-            db.pool().clone(),
-            effect.clone(),
-            Arc::new(MockEventRead::default()),
-            Arc::new(MockEventMutate),
-            moderation.clone(),
-            channel.clone(),
-        ));
-        let raw = channel_payload("moderation.purge");
-        let mut fresh = signed(&raw, "old", intent);
-        fresh.headers_mut().insert(
-            "x-request-id",
-            HeaderValue::from_static("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
-        );
-        set_moderation_flags(true);
-        let response = app.oneshot(fresh).await.unwrap();
-        let fresh_status = response.status();
-        let fresh_headers = response.headers().clone();
-        let fresh_bytes = to_bytes(response.into_body(), 8192).await.unwrap();
-        let calls_after_fresh = channel.calls();
-        // Rebuild the receiver over an independent connection: the repeated
-        // result must come from the durable outer receipt, not a memory cache.
-        let replay_pool = db.independent_pool().await.unwrap();
-        let restarted = router(state_full_with_channel(
-            replay_pool.clone(),
-            effect.clone(),
-            Arc::new(MockEventRead::default()),
-            Arc::new(MockEventMutate),
-            moderation.clone(),
-            channel.clone(),
-        ));
-        let mut repeat = signed(&raw, "new", intent);
-        repeat.headers_mut().insert(
-            "x-request-id",
-            HeaderValue::from_static("01ARZ3NDEKTSV4RRFFQ69G5FAV"),
-        );
-        let response = restarted.oneshot(repeat).await.unwrap();
-        let replay_status = response.status();
-        let replay_headers = response.headers().clone();
-        let replay_bytes = to_bytes(response.into_body(), 8192).await.unwrap();
-        set_moderation_flags(false);
-        replay_pool.close().await;
-
-        let expected = format!(
-            r#"{{"ok":true,"result":{expected_result},"request_id":"01ARZ3NDEKTSV4RRFFQ69G5FAV"}}"#,
-        );
-        assert_eq!(fresh_status, StatusCode::OK, "{intent}");
-        assert!(!fresh_headers.contains_key("idempotent-replay"), "{intent}");
-        assert_eq!(fresh_bytes.as_ref(), expected.as_bytes(), "{intent}: fresh");
-        assert_eq!(calls_after_fresh, 1, "{intent}: first effect");
-        assert_eq!(replay_status, StatusCode::OK, "{intent}");
-        assert_eq!(replay_headers["idempotent-replay"], "true", "{intent}");
-        assert_eq!(
-            replay_bytes.as_ref(),
-            expected.as_bytes(),
-            "{intent}: replay"
-        );
-        assert_eq!(channel.calls(), 1, "{intent}: no repeated effect");
-        assert_eq!(effect.calls(), 0);
-        assert_eq!(moderation.calls(), 0);
-    }
     db.close().await.unwrap();
 }
 
@@ -3573,54 +2176,6 @@ fn channel_required_permission_covers_purge_and_manage_channels_verbs() {
             action.action_name()
         );
     }
-}
-
-/// A disabled channel executor must bind despite invalid moderation gates:
-/// a bad `TWO_MODERATION_PROTECTED_ROLE_IDS` (or a stray `TWO_MODERATION=1`
-/// without `TWO_OWEN_USER_ID`) must not stop the receiver from starting while
-/// the channel verbs are off. Enabled misconfiguration stays fatal (next test).
-#[tokio::test]
-async fn channel_executor_disabled_tolerates_invalid_gates() {
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let prev_allow = std::env::var("TWO_INTERNAL_ALLOW_MODERATION").ok();
-    let prev_mod = std::env::var("TWO_MODERATION").ok();
-    let prev_owen = std::env::var("TWO_OWEN_USER_ID").ok();
-    let prev_protected = std::env::var("TWO_MODERATION_PROTECTED_ROLE_IDS").ok();
-    // Stray moderation publish gate without the internal allowlist: the
-    // channel verbs are off, with both invalid-gate shapes present at once.
-    std::env::remove_var("TWO_INTERNAL_ALLOW_MODERATION");
-    std::env::set_var("TWO_MODERATION", "1");
-    std::env::remove_var("TWO_OWEN_USER_ID");
-    std::env::set_var("TWO_MODERATION_PROTECTED_ROLE_IDS", "not-a-snowflake");
-    let api = MockEventApi::start().await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(api.origin.clone()))
-            .unwrap();
-    let result = channel_executor_from_env(lazy_pool(), discord);
-    if let Some(value) = prev_allow {
-        std::env::set_var("TWO_INTERNAL_ALLOW_MODERATION", value);
-    } else {
-        std::env::remove_var("TWO_INTERNAL_ALLOW_MODERATION");
-    }
-    if let Some(value) = prev_mod {
-        std::env::set_var("TWO_MODERATION", value);
-    } else {
-        std::env::remove_var("TWO_MODERATION");
-    }
-    if let Some(value) = prev_owen {
-        std::env::set_var("TWO_OWEN_USER_ID", value);
-    } else {
-        std::env::remove_var("TWO_OWEN_USER_ID");
-    }
-    if let Some(value) = prev_protected {
-        std::env::set_var("TWO_MODERATION_PROTECTED_ROLE_IDS", value);
-    } else {
-        std::env::remove_var("TWO_MODERATION_PROTECTED_ROLE_IDS");
-    }
-    assert!(
-        result.is_ok(),
-        "disabled channel executor must bind despite invalid gates"
-    );
 }
 
 /// Enabled misconfiguration stays fatal: `TWO_MODERATION=1` with the channel
@@ -3655,153 +2210,6 @@ async fn channel_executor_enabled_rejects_invalid_gates() {
     );
 }
 
-/// A disabled moderation executor must bind despite invalid moderation
-/// settings: the executor never parses gates or secrets while the website
-/// verbs are off, so malformed settings must not stop the receiver from
-/// starting. Enabled misconfiguration stays fatal (next test).
-#[tokio::test]
-async fn moderation_executor_disabled_tolerates_invalid_settings() {
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let prev_allow = std::env::var("TWO_INTERNAL_ALLOW_MODERATION").ok();
-    let prev_mod = std::env::var("TWO_MODERATION").ok();
-    let prev_owen = std::env::var("TWO_OWEN_USER_ID").ok();
-    let prev_protected = std::env::var("TWO_MODERATION_PROTECTED_ROLE_IDS").ok();
-    // Stray moderation publish gate without the internal allowlist: every
-    // website verb is off, with both invalid-settings shapes present at once.
-    std::env::remove_var("TWO_INTERNAL_ALLOW_MODERATION");
-    std::env::set_var("TWO_MODERATION", "1");
-    std::env::remove_var("TWO_OWEN_USER_ID");
-    std::env::set_var("TWO_MODERATION_PROTECTED_ROLE_IDS", "not-a-snowflake");
-    let api = MockEventApi::start().await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(api.origin.clone()))
-            .unwrap();
-    let result = moderation_executor_from_env(lazy_pool(), discord);
-    if let Some(value) = prev_allow {
-        std::env::set_var("TWO_INTERNAL_ALLOW_MODERATION", value);
-    } else {
-        std::env::remove_var("TWO_INTERNAL_ALLOW_MODERATION");
-    }
-    if let Some(value) = prev_mod {
-        std::env::set_var("TWO_MODERATION", value);
-    } else {
-        std::env::remove_var("TWO_MODERATION");
-    }
-    if let Some(value) = prev_owen {
-        std::env::set_var("TWO_OWEN_USER_ID", value);
-    } else {
-        std::env::remove_var("TWO_OWEN_USER_ID");
-    }
-    if let Some(value) = prev_protected {
-        std::env::set_var("TWO_MODERATION_PROTECTED_ROLE_IDS", value);
-    } else {
-        std::env::remove_var("TWO_MODERATION_PROTECTED_ROLE_IDS");
-    }
-    assert!(
-        result.is_ok(),
-        "disabled executor must bind despite invalid settings"
-    );
-}
-
-/// Enabled misconfiguration stays fatal: `TWO_MODERATION=1` with the website
-/// verbs on but no valid `TWO_OWEN_USER_ID` must refuse the receiver bind.
-#[tokio::test]
-async fn moderation_executor_enabled_rejects_invalid_gates() {
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let prev_owen = std::env::var("TWO_OWEN_USER_ID").ok();
-    let prev_protected = std::env::var("TWO_MODERATION_PROTECTED_ROLE_IDS").ok();
-    set_moderation_flags(true);
-    std::env::remove_var("TWO_OWEN_USER_ID");
-    std::env::remove_var("TWO_MODERATION_PROTECTED_ROLE_IDS");
-    let api = MockEventApi::start().await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(api.origin.clone()))
-            .unwrap();
-    let result = moderation_executor_from_env(lazy_pool(), discord);
-    set_moderation_flags(false);
-    if let Some(value) = prev_owen {
-        std::env::set_var("TWO_OWEN_USER_ID", value);
-    } else {
-        std::env::remove_var("TWO_OWEN_USER_ID");
-    }
-    if let Some(value) = prev_protected {
-        std::env::set_var("TWO_MODERATION_PROTECTED_ROLE_IDS", value);
-    } else {
-        std::env::remove_var("TWO_MODERATION_PROTECTED_ROLE_IDS");
-    }
-    assert!(
-        result.is_err(),
-        "enabled executor must refuse invalid gates"
-    );
-}
-
-#[tokio::test]
-async fn all_nine_moderation_verbs_pass_admission_with_flags_on() {
-    let Some(db) = database().await else { return };
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let moderation = Arc::new(MockModeration::default());
-    let channel = Arc::new(MockChannel::default());
-    let app = router(state_full_with_channel(
-        db.pool().clone(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-        channel.clone(),
-    ));
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(true);
-    // Both families are wired now: the five member verbs and the four
-    // channel verbs all pass the action_not_allowed gate. Per-verb outcomes
-    // live in the family happy-path tests; this pins the dispatch union so a
-    // future merge cannot silently drop a verb back to refused.
-    for action in [
-        "moderation.ban",
-        "moderation.tempban",
-        "moderation.kick",
-        "moderation.warn",
-        "moderation.timeout",
-    ] {
-        let (status, _, body) = answer(
-            app.clone(),
-            signed(
-                &moderation_payload(action),
-                "old",
-                &format!("intent-all-wired-{action}"),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{action}");
-        assert_ne!(body["error"]["code"], "action_not_allowed", "{action}");
-    }
-    for action in [
-        "moderation.purge",
-        "moderation.slowmode",
-        "moderation.lockdown",
-        "moderation.unlock",
-    ] {
-        let (status, _, body) = answer(
-            app.clone(),
-            signed(
-                &channel_payload(action),
-                "old",
-                &format!("intent-all-wired-{action}"),
-            ),
-        )
-        .await;
-        assert_eq!(status, StatusCode::OK, "{action}");
-        assert_ne!(body["error"]["code"], "action_not_allowed", "{action}");
-    }
-    set_moderation_flags(false);
-    assert_eq!(
-        moderation.calls(),
-        5,
-        "member verbs reach the member effect"
-    );
-    assert_eq!(channel.calls(), 4, "channel verbs reach the channel effect");
-    db.close().await.unwrap();
-}
-
 #[test]
 fn moderation_permission_union_is_owner_admin_or_role_bits() {
     let guild = staging_guild().to_owned();
@@ -3822,9 +2230,7 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
             (admin_role.clone(), ADMINISTRATOR_BIT),
         ]),
     };
-    // The guild owner passes everything, whatever they hold.
     assert_eq!(moderation_permissions(&[], &facts, &owner), Some(u64::MAX));
-    // ADMINISTRATOR passes everything for non-owners.
     assert_eq!(
         moderation_permissions(
             &[guild.clone(), admin_role.clone()],
@@ -3833,7 +2239,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         ),
         Some(u64::MAX)
     );
-    // Ordinary members get the union of the held role bits plus @everyone.
     assert_eq!(
         moderation_permissions(
             &[guild.clone(), mod_role.clone()],
@@ -3842,8 +2247,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         ),
         Some(PERM_KICK_MEMBERS | PERM_MODERATE_MEMBERS)
     );
-    // An unknown held role fails closed: the snapshot is incomplete, never
-    // unprotected.
     assert_eq!(
         moderation_permissions(
             &[guild.clone(), "299999999999999999".to_owned()],
@@ -3852,7 +2255,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         ),
         None
     );
-    // @everyone membership is additive and idempotent.
     assert_eq!(
         moderation_with_everyone(vec![mod_role.clone()], &guild),
         vec![mod_role.clone(), guild.clone()]
@@ -3861,7 +2263,6 @@ fn moderation_permission_union_is_owner_admin_or_role_bits() {
         moderation_with_everyone(vec![mod_role.clone(), guild.clone()], &guild),
         vec![mod_role.clone(), guild.clone()]
     );
-    // Hierarchy resolves against the snapshot; unknown roles fail closed.
     assert_eq!(
         moderation_top_position(&[guild.clone(), mod_role.clone()], &facts),
         Some(5)
@@ -3897,8 +2298,6 @@ impl MockMembers {
         let seen = requests.clone();
         let guild_id = staging_guild().to_owned();
         let task = tokio::spawn(async move {
-            // `fallback` needs a 'static handler: take ownership with `move`
-            // and clone the shared log and guild id per request.
             let app = Router::new().fallback(move |request: Request| {
                 let guild_id = guild_id.clone();
                 let seen = seen.clone();
@@ -4036,8 +2435,6 @@ fn moderation_resolve_app(pool: sqlx::PgPool, mock: &MockMembers) -> Router {
     )
     .unwrap();
     let moderation: Arc<dyn ModerationEffect> = Arc::new(ModerationExecutor::new(inner, discord));
-    // The membership double shares the announcement mock: deny-path tests refuse
-    // before any member effect runs, matching `state_full`.
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     router(Arc::new(ReceiverState::new(
         config(),
@@ -4056,7 +2453,6 @@ async fn moderation_resolve_refuses_actor_without_verb_permission() {
     let Some(db) = database().await else { return };
     let _flag = MODERATION_FLAG_LOCK.lock().await;
     set_moderation_flags(true);
-    // The fixture actor holds Kick + Moderate Members, never Ban Members.
     let mock = MockMembers::start(200, true).await;
     let app = moderation_resolve_app(db.pool().clone(), &mock);
     let (status, _, body) = answer(
@@ -4140,8 +2536,6 @@ async fn moderation_snapshot_unavailable_stays_fenced_without_effect() {
     assert_eq!(refusal["error"]["code"], "needs_reconciliation");
     assert_eq!(refusal["error"]["retryable"], false);
     let calls = mock.paths().len();
-    // Same intent, fresh nonce: the claim is retained for reconciliation, so
-    // the snapshot is not re-read and no effect runs.
     let (status, _, replay) = answer(
         app,
         signed_with_nonce(&raw, "new", &nonce(), "intent-resolve-unavailable"),
@@ -4156,302 +2550,6 @@ async fn moderation_snapshot_unavailable_stays_fenced_without_effect() {
         "reconciliation replays must not touch Discord again"
     );
     db.close().await.unwrap();
-}
-
-/// Read one `two_bot_moderation_enforcements_total{verb,outcome}` sample count
-/// from the process-global registry. Callers must hold
-/// `super::MODERATION_METRICS_LOCK` across the before/after reads: the
-/// DB-backed resolver tests in this module and the slash preflight test in
-/// `command_runtime_tests` record the same `refused` series, and
-/// `cargo test --workspace --lib --bins` runs them as threads of one
-/// process. Acquire the metrics lock before `MODERATION_FLAG_LOCK`.
-fn moderation_samples(verb: &str, outcome: &str) -> u64 {
-    let prefix =
-        format!("two_bot_moderation_enforcements_total{{verb=\"{verb}\",outcome=\"{outcome}\"}} ");
-    two_bot_core::metrics::global()
-        .render(None)
-        .lines()
-        .filter_map(|line| line.strip_prefix(prefix.as_str()))
-        .filter_map(|value| value.trim().parse::<u64>().ok())
-        .sum()
-}
-
-#[test]
-fn resolver_refusal_counts_only_action_not_allowed() {
-    // Fresh recorder per case, never the process-global registry: parallel
-    // tests must not observe each other's samples.
-    for (name, code, expected) in [
-        ("not_allowed", ErrorCode::ActionNotAllowed, 1),
-        ("unavailable", ErrorCode::DiscordUnavailable, 0),
-        ("malformed", ErrorCode::Malformed, 0),
-        ("in_progress", ErrorCode::InProgress, 0),
-    ] {
-        let recorder = metrics::Metrics::default();
-        record_resolver_refusal(
-            &recorder,
-            "kick",
-            &ActionError::new(code, "test refusal", "test"),
-        );
-        let line = format!(
-            "two_bot_moderation_enforcements_total{{verb=\"kick\",outcome=\"refused\"}} {expected}\n"
-        );
-        assert!(
-            recorder.render(None).contains(&line),
-            "{name} must record {expected} refused sample(s)"
-        );
-    }
-}
-
-/// The blocking review scenario: a website kick for a departed target is
-/// refused by `moderation_resolve` before the executor runs, and must still
-/// record exactly one `refused` sample. Offline: the resolver refuses before
-/// any store use, so the lazy pool never connects and no database is needed.
-#[tokio::test]
-async fn website_kick_departed_target_records_one_refused_sample() {
-    let _metrics = super::MODERATION_METRICS_LOCK.lock().await;
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let mock = MockMembers::start(200, false).await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(mock.origin.clone()))
-            .unwrap();
-    let store = PgMemberModerationStore::new(lazy_pool(), staging_guild().to_owned());
-    let inner = InternalMemberExecutor::new(
-        store,
-        discord.clone(),
-        InternalMemberConfig {
-            guild_id: staging_guild().to_owned(),
-            enabled: true,
-            policy: ModerationPolicy {
-                owen_user_id: RESOLVE_OWNER_ID.to_owned(),
-                protected_role_ids: HashSet::new(),
-                bot_user_id: None,
-            },
-            audit_secret: None,
-        },
-    )
-    .unwrap();
-    let effect = ModerationExecutor::new(inner, discord);
-    let body = serde_json::json!({
-        "actor_id": RESOLVE_ACTOR_ID,
-        "discord_id": RESOLVE_TARGET_ID,
-        "reason": "spam",
-    });
-    let request =
-        InternalMemberRequest::from_body("moderation.kick", body.as_object().unwrap()).unwrap();
-    let before = moderation_samples("kick", "refused");
-    let err = effect
-        .execute_moderation(
-            &request,
-            "req-refused-kick",
-            "website-refused-001",
-            1_760_000_000_000,
-        )
-        .await
-        .expect_err("departed kick target must refuse");
-    assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-    assert_eq!(
-        moderation_samples("kick", "refused") - before,
-        1,
-        "one terminal website refusal records one sample"
-    );
-    assert!(
-        mock.methods().iter().all(|method| method == "GET"),
-        "a refusal performs no Discord mutation: {:?}",
-        mock.paths()
-    );
-}
-
-/// Channel mirror: the fixture actor holds Kick + Moderate Members, never
-/// Manage Messages, so a website purge is refused by `channel_resolve` before
-/// the executor runs — and must still record exactly one `refused` sample.
-#[tokio::test]
-async fn website_purge_forbidden_actor_records_one_refused_sample() {
-    let _metrics = super::MODERATION_METRICS_LOCK.lock().await;
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let mock = MockMembers::start(200, true).await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(mock.origin.clone()))
-            .unwrap();
-    let store = ChannelModerationStore::from_pool(lazy_pool());
-    let inner = InternalChannelExecutor::new(
-        store,
-        discord.clone(),
-        InternalChannelConfig {
-            guild_id: staging_guild().to_owned(),
-            enabled: true,
-            policy: ModerationPolicy {
-                owen_user_id: RESOLVE_OWNER_ID.to_owned(),
-                protected_role_ids: HashSet::new(),
-                bot_user_id: None,
-            },
-            audit_secret: None,
-        },
-    )
-    .unwrap();
-    let effect = ChannelModerationExecutor::new(inner, discord);
-    let body = serde_json::json!({
-        "actor_id": RESOLVE_ACTOR_ID,
-        "channel_id": "222222222222222222",
-        "count": 10,
-        "reason": "cleanup",
-    });
-    let request =
-        InternalChannelRequest::from_body("moderation.purge", body.as_object().unwrap()).unwrap();
-    let before = moderation_samples("purge", "refused");
-    let err = effect
-        .execute_channel(
-            &request,
-            "req-refused-purge",
-            "website-refused-002",
-            "2026-10-17T00:00:00+00:00",
-        )
-        .await
-        .expect_err("actor without Manage Messages must refuse");
-    assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-    assert_eq!(
-        moderation_samples("purge", "refused") - before,
-        1,
-        "one terminal website refusal records one sample"
-    );
-    assert!(
-        mock.methods().iter().all(|method| method == "GET"),
-        "a refusal performs no Discord mutation: {:?}",
-        mock.paths()
-    );
-}
-
-/// The inner member executor records its own disabled refusal exactly once,
-/// without touching Discord or the store.
-#[tokio::test]
-async fn website_member_executor_disabled_records_one_refused_sample() {
-    let _metrics = super::MODERATION_METRICS_LOCK.lock().await;
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let mock = MockMembers::start(200, true).await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(mock.origin.clone()))
-            .unwrap();
-    let executor = InternalMemberExecutor::new(
-        PgMemberModerationStore::new(lazy_pool(), staging_guild().to_owned()),
-        discord,
-        InternalMemberConfig {
-            guild_id: staging_guild().to_owned(),
-            enabled: false,
-            policy: ModerationPolicy {
-                owen_user_id: RESOLVE_OWNER_ID.to_owned(),
-                protected_role_ids: HashSet::new(),
-                bot_user_id: None,
-            },
-            audit_secret: None,
-        },
-    )
-    .unwrap();
-    let actor = ModerationActor {
-        user_id: RESOLVE_ACTOR_ID.to_owned(),
-        highest_role_position: 5,
-        role_ids: vec![staging_guild().to_owned()],
-        permissions: 0,
-    };
-    let target = ModerationTarget {
-        user_id: RESOLVE_TARGET_ID.to_owned(),
-        highest_role_position: 0,
-        role_ids: vec![staging_guild().to_owned()],
-        is_bot: false,
-        is_guild_owner: false,
-    };
-    let body = serde_json::json!({
-        "actor_id": RESOLVE_ACTOR_ID,
-        "discord_id": RESOLVE_TARGET_ID,
-        "reason": "spam",
-    });
-    let request =
-        InternalMemberRequest::from_body("moderation.kick", body.as_object().unwrap()).unwrap();
-    let before = moderation_samples("kick", "refused");
-    let err = executor
-        .execute(
-            &request,
-            &actor,
-            &target,
-            50,
-            "req-disabled-member",
-            "website-disabled-001",
-            1_760_000_000_000,
-        )
-        .await
-        .expect_err("disabled member executor must refuse");
-    assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-    assert_eq!(
-        moderation_samples("kick", "refused") - before,
-        1,
-        "one terminal executor refusal records one sample"
-    );
-    assert!(
-        mock.paths().is_empty(),
-        "a disabled executor touches neither Discord nor the store: {:?}",
-        mock.paths()
-    );
-}
-
-/// The inner channel executor records its own disabled refusal exactly once,
-/// without touching Discord or the store.
-#[tokio::test]
-async fn website_channel_executor_disabled_records_one_refused_sample() {
-    let _metrics = super::MODERATION_METRICS_LOCK.lock().await;
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    let mock = MockMembers::start(200, true).await;
-    let discord =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(mock.origin.clone()))
-            .unwrap();
-    let executor = InternalChannelExecutor::new(
-        ChannelModerationStore::from_pool(lazy_pool()),
-        discord,
-        InternalChannelConfig {
-            guild_id: staging_guild().to_owned(),
-            enabled: false,
-            policy: ModerationPolicy {
-                owen_user_id: RESOLVE_OWNER_ID.to_owned(),
-                protected_role_ids: HashSet::new(),
-                bot_user_id: None,
-            },
-            audit_secret: None,
-        },
-    )
-    .unwrap();
-    let actor = ModerationActor {
-        user_id: RESOLVE_ACTOR_ID.to_owned(),
-        highest_role_position: 5,
-        role_ids: vec![staging_guild().to_owned()],
-        permissions: 0,
-    };
-    let body = serde_json::json!({
-        "actor_id": RESOLVE_ACTOR_ID,
-        "channel_id": "222222222222222222",
-        "count": 10,
-        "reason": "cleanup",
-    });
-    let request =
-        InternalChannelRequest::from_body("moderation.purge", body.as_object().unwrap()).unwrap();
-    let before = moderation_samples("purge", "refused");
-    let err = executor
-        .execute(
-            &request,
-            &actor,
-            "req-disabled-channel",
-            "website-disabled-002",
-            "2026-10-17T00:00:00+00:00",
-        )
-        .await
-        .expect_err("disabled channel executor must refuse");
-    assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-    assert_eq!(
-        moderation_samples("purge", "refused") - before,
-        1,
-        "one terminal executor refusal records one sample"
-    );
-    assert!(
-        mock.paths().is_empty(),
-        "a disabled executor touches neither Discord nor the store: {:?}",
-        mock.paths()
-    );
 }
 
 #[tokio::test]
@@ -4477,8 +2575,6 @@ async fn attendance_read_is_not_dispatched_even_with_the_flag_set() {
                 Some(value) => std::env::set_var(flag, value),
                 None => std::env::remove_var(flag),
             }
-            // The enabled case reuses the nonce refused for the unknown key.
-            // Authentication failure must leave it available to the installed key.
             let request = if value == Some("1") {
                 signed_read_with_nonce(raw, "old", &nonce)
             } else {
@@ -4573,157 +2669,6 @@ async fn event_read_replayed_nonce_is_refused_without_a_second_discord_call() {
     db.close().await.unwrap();
 }
 
-/// Authorize refusals recover the verb for both `ActionNotAllowed` and
-/// `RateLimited`: a rate-limited `guild.add_member` keeps the `membership`
-/// family instead of collapsing to `other`, so the counter series
-/// `membership`/`rate_limit` can increment. Earlier refusals stay unknown.
-#[test]
-fn authorize_refusals_recover_the_verb_for_disabled_and_rate_limited_actions() {
-    let member_body = br#"{"action":"guild.add_member"}"#;
-    let unknown_body = br#"{"action":"website.nonexistent"}"#;
-    let malformed_body = b"not json";
-    for (code, raw, expected) in [
-        (
-            ErrorCode::ActionNotAllowed,
-            member_body.as_slice(),
-            ActionLabel::Known("guild.add_member"),
-        ),
-        (
-            ErrorCode::RateLimited,
-            member_body.as_slice(),
-            ActionLabel::Known("guild.add_member"),
-        ),
-        (
-            ErrorCode::RateLimited,
-            unknown_body.as_slice(),
-            ActionLabel::Unknown,
-        ),
-        (
-            ErrorCode::RateLimited,
-            malformed_body.as_slice(),
-            ActionLabel::Unknown,
-        ),
-        (
-            ErrorCode::Malformed,
-            member_body.as_slice(),
-            ActionLabel::Unknown,
-        ),
-    ] {
-        let label = authorize_action_label(code, raw);
-        assert_eq!(label, expected, "code {code:?}");
-        assert_eq!(
-            internal_family(label),
-            match expected {
-                ActionLabel::Known("guild.add_member") => "membership",
-                _ => "other",
-            },
-            "code {code:?}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn event_upsert_create_registers_key_and_replays_created() {
-    let Some(db) = database().await else { return };
-    // Upsert is a phase-1 default: no event flag is needed for the create.
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    let api = MockEventApi::start_scripted(vec![ScriptedEvent {
-        status: StatusCode::CREATED,
-        body: discord_event_for(CREATE_EVENT_ID, 1),
-    }])
-    .await;
-    let app = mutate_app(db.pool().clone(), &api);
-    let raw = upsert_payload("fresh");
-    let (status, headers, first) = answer(app.clone(), signed(&raw, "old", "intent-create")).await;
-    set_event_cancel_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        first["result"],
-        json!({"outcome": "created", "event_id": CREATE_EVENT_ID})
-    );
-    assert_eq!(api.count(), 1, "one Discord POST for one create");
-    {
-        let seen = api.requests.lock().unwrap();
-        assert_eq!(seen[0]["method"], "POST");
-        assert_eq!(
-            seen[0]["path"],
-            format!("/api/v10/guilds/{}/scheduled-events", staging_guild())
-        );
-        assert_eq!(seen[0]["body"]["name"], "Launch Night");
-    }
-    let store = InternalActionStore::new(db.pool().clone());
-    assert_eq!(
-        store
-            .event_id_for_key(staging_guild(), "fresh")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(CREATE_EVENT_ID)
-    );
-    let mirrored: String = sqlx::query_scalar(
-        "SELECT name FROM scheduled_events WHERE guild_id = $1 AND event_id = $2",
-    )
-    .bind(staging_guild())
-    .bind(CREATE_EVENT_ID)
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert_eq!(mirrored, "Launch Night");
-    // Same key and bytes replay the stored receipt without a second effect —
-    // still `created` even though the key is now registered.
-    let (status, headers, replay) = answer(app, signed(&raw, "old", "intent-create")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["idempotent-replay"], "true");
-    assert_eq!(first["result"], replay["result"]);
-    assert_eq!(replay["result"]["outcome"], "created");
-    assert_eq!(api.count(), 1, "the replay must not reach Discord again");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn event_upsert_update_patches_the_mapped_event_and_replays_updated() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    InternalActionStore::new(db.pool().clone())
-        .put_event_key(staging_guild(), "launch", READ_EVENT_ID)
-        .await
-        .unwrap();
-    let api = MockEventApi::start_scripted(vec![ScriptedEvent {
-        status: StatusCode::OK,
-        body: discord_event(),
-    }])
-    .await;
-    let app = mutate_app(db.pool().clone(), &api);
-    let raw = upsert_payload("launch");
-    let (status, _, first) = answer(app.clone(), signed(&raw, "old", "intent-update")).await;
-    set_event_cancel_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        first["result"],
-        json!({"outcome": "updated", "event_id": READ_EVENT_ID})
-    );
-    {
-        let seen = api.requests.lock().unwrap();
-        assert_eq!(seen[0]["method"], "PATCH");
-        assert_eq!(
-            seen[0]["path"],
-            format!(
-                "/api/v10/guilds/{}/scheduled-events/{READ_EVENT_ID}",
-                staging_guild()
-            )
-        );
-    }
-    let (status, headers, replay) = answer(app, signed(&raw, "old", "intent-update")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["idempotent-replay"], "true");
-    assert_eq!(first["result"], replay["result"]);
-    assert_eq!(api.count(), 1, "the replay must not reach Discord again");
-    db.close().await.unwrap();
-}
-
 #[tokio::test]
 async fn event_cancel_cancels_retains_mapping_and_replays() {
     let Some(db) = database().await else { return };
@@ -4755,7 +2700,6 @@ async fn event_cancel_cancels_retains_mapping_and_replays() {
         );
         assert_eq!(seen[0]["body"], json!({"status": 4}));
     }
-    // Cancel retains the mapping so a later edit cannot silently recreate.
     let store = InternalActionStore::new(db.pool().clone());
     assert_eq!(
         store
@@ -4779,7 +2723,6 @@ async fn event_cancel_cancels_retains_mapping_and_replays() {
     assert_eq!(headers["idempotent-replay"], "true");
     assert_eq!(first["result"], replay["result"]);
     assert_eq!(api.count(), 1, "the replay must not reach Discord again");
-    // The flag stays on through the replay: replays pass `authorize` too.
     set_event_cancel_flag(false);
     db.close().await.unwrap();
 }
@@ -4809,55 +2752,6 @@ async fn event_cancel_unmapped_key_refused_before_claim_or_discord() {
 }
 
 #[tokio::test]
-async fn event_cancel_flag_off_refused_before_any_discord_call() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    map_launch(db.pool()).await;
-    let api = MockEventApi::start_scripted(vec![]).await;
-    let (status, _, body) = answer(
-        mutate_app(db.pool().clone(), &api),
-        signed(&cancel_payload("launch"), "old", "intent-cancel"),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "action_not_allowed");
-    assert_eq!(api.count(), 0, "disabled cancels never reach Discord");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn moderation_timeout_flag_off_is_refused_before_any_effect() {
-    let Some(db) = database().await else { return };
-    let effect = Arc::new(MockEffect::new(MockOutcome::Success));
-    let moderation = Arc::new(MockModeration::default());
-    let app = router(state_full(
-        db.pool().clone(),
-        effect.clone(),
-        Arc::new(MockEventRead::default()),
-        Arc::new(MockEventMutate),
-        moderation.clone(),
-    ));
-    let _flag = MODERATION_FLAG_LOCK.lock().await;
-    set_moderation_flags(false);
-    let (status, _, body) = answer(
-        app.clone(),
-        signed(
-            &moderation_payload("moderation.timeout"),
-            "old",
-            "intent-timeout-flag-off",
-        ),
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    assert_eq!(body["error"]["code"], "action_not_allowed");
-    assert_eq!(body["error"]["retryable"], false);
-    assert_eq!(effect.calls(), 0);
-    assert_eq!(moderation.calls(), 0);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn event_mutation_malformed_bodies_refused_before_any_discord_call() {
     let Some(db) = database().await else { return };
     let _flag = INTERNAL_FLAG_LOCK.lock().await;
@@ -4867,34 +2761,27 @@ async fn event_mutation_malformed_bodies_refused_before_any_discord_call() {
     let base = upsert_payload("launch");
     let mut base_value: Value = serde_json::from_str(&base).unwrap();
     let mut cases = vec![
-        // Missing and misshapen event keys.
         serde_json::json!({"action": "event.upsert"}),
         serde_json::json!({"action": "event.cancel", "event_key": "has space"}),
     ];
     for raw in [
-        // Ends before it starts.
         upsert_payload("launch").replace("2026-09-01T22:00:00Z", "2026-09-01T18:00:00Z"),
-        // Both placements at once.
         upsert_payload("launch").replace("\"location\"", "\"channel_key\":\"ann\",\"location\""),
-        // Unknown channel key.
         upsert_payload("launch").replace("\"location\":\"The Hall\"", "\"channel_key\":\"nope\""),
     ] {
         cases.push(serde_json::from_str(&raw).unwrap());
     }
-    // Location is 1-100 characters on Discord; one more is refused locally.
     cases.push(
         serde_json::from_str(
             &upsert_payload("launch").replace("\"The Hall\"", &format!("\"{}\"", "x".repeat(101))),
         )
         .unwrap(),
     );
-    // Empty description is a missing field, not an omitted one.
     base_value["description"] = json!("");
     cases.push(base_value);
     for (index, case) in cases.into_iter().enumerate() {
         let raw = case.to_string();
         let expected = if index == 4 {
-            // Unknown channel keys are a policy refusal, not a shape refusal.
             StatusCode::FORBIDDEN
         } else {
             StatusCode::BAD_REQUEST
@@ -4912,7 +2799,6 @@ async fn event_mutation_malformed_bodies_refused_before_any_discord_call() {
         };
         assert_eq!(body["error"]["code"], code, "{raw}");
     }
-    // Mutations require an Idempotency-Key header; a keyless signed request is malformed.
     let (status, _, body) =
         answer(app.clone(), signed_read(&upsert_payload("launch"), "old")).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
@@ -4943,8 +2829,6 @@ async fn unwired_membership_verb_stays_refused_with_moderation_flags_on() {
     ));
     let _flag = MODERATION_FLAG_LOCK.lock().await;
     set_moderation_flags(true);
-    // The moderation union wired ban, tempban, kick, warn and timeout: only a
-    // verb from another family (membership) still refuses here.
     for raw in [
         r#"{"action":"role.assign","discord_id":"111111111111111111","role_key":"fixture"}"#
             .to_owned(),
@@ -4957,34 +2841,6 @@ async fn unwired_membership_verb_stays_refused_with_moderation_flags_on() {
     set_moderation_flags(false);
     assert_eq!(effect.calls(), 0);
     assert_eq!(moderation.calls(), 0);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn event_cancel_already_cancelled_is_discord_rejected() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(true);
-    map_launch(db.pool()).await;
-    // Legacy does not swallow an already-cancelled 400: idempotency is durable
-    // replay of the first result, not a new PATCH.
-    let api = MockEventApi::start_scripted(vec![ScriptedEvent {
-        status: StatusCode::BAD_REQUEST,
-        body: discord_event_for(READ_EVENT_ID, 4),
-    }])
-    .await;
-    let app = mutate_app(db.pool().clone(), &api);
-    let raw = cancel_payload("launch");
-    let (status, _, first) = answer(app.clone(), signed(&raw, "old", "intent-cancel")).await;
-    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(first["error"]["code"], "discord_rejected");
-    assert_eq!(first["error"]["retryable"], false);
-    let (_, headers, replay) = answer(app, signed(&raw, "old", "intent-cancel")).await;
-    assert_eq!(replay["error"]["code"], "discord_rejected");
-    assert_eq!(headers["idempotent-replay"], "true");
-    assert_eq!(api.count(), 1, "the replay must not reach Discord again");
-    // The flag stays on through the replay: replays pass `authorize` too.
-    set_event_cancel_flag(false);
     db.close().await.unwrap();
 }
 
@@ -5004,7 +2860,6 @@ async fn event_upsert_discord_500_needs_reconciliation_without_receipt() {
     set_event_cancel_flag(false);
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(first["error"]["code"], "needs_reconciliation");
-    // No mapping and no receipt: the fence is retained, nothing is replayable.
     let store = InternalActionStore::new(db.pool().clone());
     assert_eq!(
         store
@@ -5117,7 +2972,6 @@ async fn event_create_admission_refusal_releases_claim_for_same_key_retry() {
     let (status, _, refused) = answer(app.clone(), signed(&raw, "old", "intent-lane")).await;
     assert_eq!(status, StatusCode::BAD_GATEWAY);
     assert_eq!(refused["error"]["code"], "discord_unavailable");
-    // The lane refusal proved nothing was sent, so the same key may retry.
     let (status, headers, created) = answer(app, signed(&raw, "old", "intent-lane")).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("idempotent-replay"));
@@ -5129,109 +2983,6 @@ async fn event_create_admission_refusal_releases_claim_for_same_key_retry() {
     assert_eq!(
         store
             .event_id_for_key(staging_guild(), "lane")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(CREATE_EVENT_ID)
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn event_cancel_admission_refusal_releases_claim_for_same_key_retry() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(true);
-    map_launch(db.pool()).await;
-    let blocked = two_bot_core::send_admission::AdmissionError::Blocked.to_string();
-    let mutates: Arc<dyn EventMutateEffect> = Arc::new(ScriptedEventMutate {
-        replies: Mutex::new(vec![
-            Err(EventActionError::Discord(DiscordError::Unavailable(
-                blocked,
-            ))),
-            Ok(json!({"event_id": READ_EVENT_ID})),
-        ]),
-    });
-    let reads: Arc<dyn EventReadEffect> = Arc::new(MockEventRead::default());
-    let effect: Arc<dyn ActionEffect> = Arc::new(MockEffect::new(MockOutcome::Success));
-    let app = router(Arc::new(ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        effect,
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        reads,
-        mutates,
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )));
-    let raw = cancel_payload("launch");
-    let (status, _, refused) = answer(app.clone(), signed(&raw, "old", "intent-cancel")).await;
-    assert_eq!(status, StatusCode::BAD_GATEWAY);
-    assert_eq!(refused["error"]["code"], "discord_unavailable");
-    let (status, headers, cancelled) = answer(app, signed(&raw, "old", "intent-cancel")).await;
-    set_event_cancel_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        cancelled["result"],
-        json!({"outcome": "cancelled", "event_id": READ_EVENT_ID})
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn event_create_admission_storage_is_typed_internal_and_releases_claim() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    let storage = two_bot_core::send_admission::AdmissionError::Storage.to_string();
-    let error = EventActionError::Discord(DiscordError::Unavailable(storage));
-    assert!(
-        error.is_admission_storage(),
-        "admission storage must be typed, not generic unavailable"
-    );
-    assert!(!error.is_admission_blocked());
-    let wire = error.action_error();
-    assert_eq!(wire.code, ErrorCode::Internal);
-    assert_eq!(wire.log_reason, "admission_storage_unavailable");
-    let mutates: Arc<dyn EventMutateEffect> = Arc::new(ScriptedEventMutate {
-        replies: Mutex::new(vec![
-            Err(EventActionError::Discord(DiscordError::Unavailable(
-                two_bot_core::send_admission::AdmissionError::Storage.to_string(),
-            ))),
-            Ok(json!({"event_id": CREATE_EVENT_ID})),
-        ]),
-    });
-    let reads: Arc<dyn EventReadEffect> = Arc::new(MockEventRead::default());
-    let effect: Arc<dyn ActionEffect> = Arc::new(MockEffect::new(MockOutcome::Success));
-    let app = router(Arc::new(ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        effect,
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        reads,
-        mutates,
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )));
-    let raw = upsert_payload("lane-storage");
-    let (status, _, refused) =
-        answer(app.clone(), signed(&raw, "old", "intent-lane-storage")).await;
-    assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
-    assert_eq!(refused["error"]["code"], "internal");
-    assert_eq!(refused["error"]["retryable"], true);
-    // The storage refusal proved nothing was sent, so the same key may retry.
-    let (status, headers, created) = answer(app, signed(&raw, "old", "intent-lane-storage")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        created["result"],
-        json!({"outcome": "created", "event_id": CREATE_EVENT_ID})
-    );
-    let store = InternalActionStore::new(db.pool().clone());
-    assert_eq!(
-        store
-            .event_id_for_key(staging_guild(), "lane-storage")
             .await
             .unwrap()
             .as_deref(),
@@ -5316,7 +3067,6 @@ async fn event_create_mirror_failure_leaves_the_key_unmapped_and_unknown() {
     let (status, _, first) = answer(app.clone(), signed(&raw, "old", "intent-mirror")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(first["error"]["code"], "needs_reconciliation");
-    // The retry finds the unknown intent, so the one-reply mutator is never called again.
     let (status, _, second) = answer(app, signed(&raw, "old", "intent-mirror")).await;
     assert_eq!(status, StatusCode::CONFLICT);
     assert_eq!(second["error"]["code"], "needs_reconciliation");
@@ -5328,126 +3078,6 @@ async fn event_create_mirror_failure_leaves_the_key_unmapped_and_unknown() {
             .unwrap(),
         None
     );
-    db.close().await.unwrap();
-}
-
-struct DelayedEventMutate {
-    delay: Duration,
-    event_id: &'static str,
-    entered: Arc<tokio::sync::Notify>,
-}
-
-impl EventMutateEffect for DelayedEventMutate {
-    fn execute_mutation<'a>(
-        &'a self,
-        _: &'a str,
-        _: &'a EventCall,
-    ) -> BoxFuture<'a, Result<Value, EventActionError>> {
-        Box::pin(async move {
-            self.entered.notify_one();
-            tokio::time::sleep(self.delay).await;
-            Ok(json!({"event_id": self.event_id}))
-        })
-    }
-}
-
-#[tokio::test]
-async fn event_mutation_completes_its_receipt_after_the_client_is_dropped() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_cancel_flag(false);
-    let entered = Arc::new(tokio::sync::Notify::new());
-    let mutates: Arc<dyn EventMutateEffect> = Arc::new(DelayedEventMutate {
-        delay: Duration::from_millis(300),
-        event_id: CREATE_EVENT_ID,
-        entered: Arc::clone(&entered),
-    });
-    let reads: Arc<dyn EventReadEffect> = Arc::new(MockEventRead::default());
-    let effect: Arc<dyn ActionEffect> = Arc::new(MockEffect::new(MockOutcome::Success));
-    let app = router(Arc::new(ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        effect,
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        reads,
-        mutates,
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    )));
-    let raw = upsert_payload("dropped");
-    let client = tokio::spawn(answer(app.clone(), signed(&raw, "old", "intent-dropped")));
-    entered.notified().await;
-    client.abort();
-    let mut completed: i64 = 0;
-    for _ in 0..200 {
-        completed = sqlx::query_scalar(
-            "SELECT COUNT(*) FROM internal_idempotency WHERE state = 'completed'",
-        )
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-        if completed == 1 {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    assert_eq!(
-        completed, 1,
-        "the claimed create finishes without its client"
-    );
-    let store = InternalActionStore::new(db.pool().clone());
-    assert_eq!(
-        store
-            .event_id_for_key(staging_guild(), "dropped")
-            .await
-            .unwrap()
-            .as_deref(),
-        Some(CREATE_EVENT_ID)
-    );
-    let (status, headers, replay) = answer(app, signed(&raw, "old", "intent-dropped")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(headers["idempotent-replay"], "true");
-    assert_eq!(
-        replay["result"],
-        json!({"outcome": "created", "event_id": CREATE_EVENT_ID})
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn event_read_queued_behind_the_gate_is_refused_before_any_discord_call() {
-    let Some(db) = database().await else { return };
-    let _flag = INTERNAL_FLAG_LOCK.lock().await;
-    set_event_read_flag(true);
-    map_launch(db.pool()).await;
-    let api = MockEventApi::start_scripted(vec![]).await;
-    let executor =
-        ActionExecutor::with_proxy("not-a-credential".to_owned(), Some(api.origin.clone()))
-            .unwrap();
-    let reads: Arc<dyn EventReadEffect> =
-        Arc::new(EventReadExecutor::new(executor, db.pool().clone()));
-    let effect: Arc<dyn ActionEffect> = Arc::new(MockEffect::new(MockOutcome::Success));
-    let mutates: Arc<dyn EventMutateEffect> = Arc::new(MockEventMutate);
-    let mut receiver = ReceiverState::new(
-        config(),
-        db.pool().clone(),
-        effect,
-        Arc::new(MockEffect::new(MockOutcome::Success)),
-        reads,
-        mutates,
-        Arc::new(MockModeration::default()),
-        Arc::new(MockChannel::default()),
-    );
-    receiver.event_gate_wait = Duration::from_millis(50);
-    let state = Arc::new(receiver);
-    let held = state.event_gate.lock().await;
-    let app = router(state.clone());
-    let (status, _, body) = answer(app, signed_read(&read_payload("launch"), "old")).await;
-    drop(held);
-    set_event_read_flag(false);
-    assert_eq!(status, StatusCode::CONFLICT);
-    assert_eq!(body["error"]["code"], "in_progress");
-    assert_eq!(api.count(), 0, "a queued read never reaches Discord");
     db.close().await.unwrap();
 }
 

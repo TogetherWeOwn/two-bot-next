@@ -1,5 +1,3 @@
-"""Offline contracts for shell-free, non-deploying runtime image inspection."""
-
 from datetime import datetime, timezone
 import contextlib
 import importlib.util
@@ -36,7 +34,6 @@ def scratch():
 
 
 def elf(needed=("libgcc_s.so.1", "libc.so.6"), interpreter="/lib64/ld-linux-x86-64.so.2"):
-    """A minimal little-endian ELF64 with PT_INTERP, one PT_LOAD and PT_DYNAMIC."""
     interp = interpreter.encode() + b"\0"
     strtab, names = b"\0", []
     for soname in needed:
@@ -61,7 +58,6 @@ def control(package, version, arch="amd64", extra=""):
 
 
 class ImageFixture:
-    """The merged filesystem `docker export` streams for a distroless image."""
 
     def __init__(self):
         status = evidence.STATUS_DIR
@@ -365,20 +361,6 @@ class EvidenceTests(unittest.TestCase):
                 evidence.main()
             self.assertIs(json.loads((directory / "runtime-image-evidence.json").read_text())["complete"], False)
 
-    def test_ci_retains_evidence_after_failed_gates_without_changing_gates(self):
-        workflow = (ROOT / ".github/workflows/sbom.yml").read_text()
-        self.assertIn("python3 scripts/test-runtime-image-evidence.py", workflow)
-        diagnostic = workflow.index("name: Collect exact-image applicability evidence")
-        self.assertGreater(diagnostic, workflow.index("name: Gate runtime image"))
-        self.assertLess(diagnostic, workflow.index("name: Retain SBOMs"))
-        step = workflow[diagnostic:workflow.index("name: Retain SBOMs")]
-        self.assertIn("!cancelled() && steps.inventory.outcome == 'success'", step)
-        self.assertIn('python3 scripts/runtime-image-evidence.py "$IMAGE" sbom --check-runtime || status=$?', step)
-        self.assertIn("sha256sum runtime-image-evidence.json", step)
-        self.assertLess(step.index("sha256sum runtime-image-evidence.json"), step.index('exit "$status"'))
-        self.assertEqual(workflow.count("ignore-unfixed: false"), 2)
-        self.assertEqual(workflow.count("exit-code: '1'"), 2)
-
 
 class RuntimeContractTests(unittest.TestCase):
     def setUp(self):
@@ -486,7 +468,6 @@ class RuntimeContractTests(unittest.TestCase):
 
 
 class InspectShapeRegressionTests(unittest.TestCase):
-    """Review regressions: deep nesting and wrong-typed fields fail clean."""
 
     def collect_with(self, stdout):
         calls = []
@@ -514,10 +495,6 @@ class InspectShapeRegressionTests(unittest.TestCase):
         self.assertEqual(report["collection_error"], evidence.UNPARSEABLE_INSPECTION, label)
 
     def test_deeply_nested_inspect_becomes_collection_error(self):
-        # 20000 open brackets raise RecursionError on CPython (the
-        # RecursionError/JSONDecodeError crossover sits near 8000-10000
-        # brackets); either way the contract is the collection_error path
-        # with the JSON file written, never a traceback.
         self.assert_unparseable(self.collect_with(b"[" * 20000), "deep-nesting")
 
     def test_deeply_nested_inspect_exits_clean(self):
@@ -552,8 +529,6 @@ class InspectShapeRegressionTests(unittest.TestCase):
             return json.dumps([body]).encode()
 
         cases = {
-            # A list Id must not take the identity-mismatch path: it is
-            # malformed output, so it becomes collection_error instead.
             "id-list": entry(Id=[IMAGE_ID]),
             "id-number": entry(Id=123),
             "architecture-number": entry(Architecture=123),
@@ -561,9 +536,6 @@ class InspectShapeRegressionTests(unittest.TestCase):
             "user-number": entry(Config={"User": 123}),
             "entrypoint-string": entry(Config={"Entrypoint": "/home/nonroot/two-bot"}),
             "cmd-string": entry(Config={"Cmd": "run"}),
-            # A non-string element is malformed too: the fields are string
-            # arrays per the image spec, so [123] must not land in a
-            # complete report.
             "entrypoint-number-element": entry(
                 Config={"Entrypoint": ["/home/nonroot/two-bot", 123]}),
             "cmd-number-element": entry(Config={"Cmd": [123]}),

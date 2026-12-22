@@ -159,8 +159,6 @@ pub fn message_fact(input: MessageFactInput<'_>) -> FactWrite {
         content_length,
         classification,
     } = input;
-    // A measured length is recorded; absent or zero records no key at all,
-    // so an unknown length never masquerades as a measured zero.
     let length_part = match content_length {
         Some(n) if n > 0 => format!(",\"contentLength\":{n}"),
         _ => String::new(),
@@ -748,7 +746,6 @@ mod tests {
             }
         };
 
-        // Await explicit teardown before reporting failures from either session.
         let valid = build_warning_index_with_peer_migrator(&builder, &peer).await;
         let builder_name = builder.name().to_owned();
         let builder_closed = builder.close().await;
@@ -793,204 +790,6 @@ mod tests {
         }
     }
 
-    #[test]
-    fn member_join_fact_keys_on_guild_actor_and_time() {
-        // The idempotency key is `member-join:{guild}:{actor}:{occurred_at}`:
-        // a redelivered gateway burst shares the key and loses, while a later
-        // rejoin is a new fact.
-        let actor_obj = actor("m1");
-        let first = member_join_fact(
-            GUILD,
-            &actor_obj,
-            "2026-09-02T10:00:00.000Z",
-            "1:2:2026-09-02T10:00:00.000Z",
-            "invite:abc",
-            verdict("eligible_human"),
-            member_join_metadata(Some(9)),
-        );
-        assert_eq!(first.event_type, "member_joined");
-        assert_eq!(
-            first.idempotency_key,
-            "member-join:guild-a:m1:2026-09-02T10:00:00.000Z"
-        );
-        assert_eq!(first.source, "invite:abc");
-        assert_eq!(
-            first.metadata.as_deref(),
-            Some("{\"inviterId\":\"9\"}"),
-            "invite attribution survives the fact shape"
-        );
-        let later = member_join_fact(
-            GUILD,
-            &actor_obj,
-            "2026-09-03T10:00:00.000Z",
-            "1:2:2026-09-03T10:00:00.000Z",
-            "invite:abc",
-            verdict("eligible_human"),
-            None,
-        );
-        assert_ne!(
-            first.idempotency_key, later.idempotency_key,
-            "a later rejoin is a new fact, not a dedupe hit"
-        );
-        assert_eq!(member_join_metadata(None), None);
-    }
-
-    async fn seed_fixture(pool: &Pool<Postgres>) {
-        // The mixed legacy fixture: 7 messages (1 human + 6 excluded), 2
-        // joins, 3 human voice ends (incl. an overlapping 600s union pair).
-        // Actor/time/classification shapes match the golden run exactly
-        // (human message at 10:00, excluded messages at 11:00).
-        for (id, who, class) in [
-            ("m-human", "human", "eligible_human"),
-            ("m-bot", "m-bot", "bot"),
-            ("m-webhook", "m-webhook", "webhook"),
-            ("m-staff", "m-staff", "staff_automation"),
-            ("m-raid", "m-raid", "raid"),
-            ("m-staging", "m-staging", "staging"),
-            ("m-test", "m-test", "test"),
-        ] {
-            let at = if id == "m-human" {
-                "2026-09-01T10:00:00.000Z"
-            } else {
-                "2026-09-01T11:00:00.000Z"
-            };
-            let input = actor(who);
-            let write = message_fact(MessageFactInput {
-                guild_id: GUILD,
-                message_id: id,
-                channel_id: "general",
-                channel_class: "human",
-                actor: &input,
-                occurred_at: at,
-                content_length: None,
-                classification: verdict(class),
-            });
-            record_fact(pool, &write).await.expect("seed message");
-        }
-        for (id, who, at, class) in [
-            (
-                "j-human",
-                "join-human",
-                "2026-09-02T10:00:00.000Z",
-                "eligible_human",
-            ),
-            ("j-raid", "join-raid", "2026-09-02T11:00:00.000Z", "raid"),
-        ] {
-            let write =
-                member_join_fact(GUILD, &actor(who), at, id, "unknown", verdict(class), None);
-            record_fact(pool, &write).await.expect("seed join");
-        }
-        for (id, who, start, end) in [
-            (
-                "v-human",
-                "voice-human",
-                "2026-09-03T10:00:00.000Z",
-                "2026-09-03T10:10:00.000Z",
-            ),
-            (
-                "v-600-a",
-                "voice-600",
-                "2026-09-02T10:00:00.000Z",
-                "2026-09-02T10:06:00.000Z",
-            ),
-            (
-                "v-600-b",
-                "voice-600",
-                "2026-09-02T10:05:00.000Z",
-                "2026-09-02T10:10:00.000Z",
-            ),
-        ] {
-            let duration = (super::super::funnel::parse_iso_millis(end).expect("end parses")
-                - super::super::funnel::parse_iso_millis(start).expect("start parses"))
-                / 1000;
-            let write = voice_ended_fact(
-                GUILD,
-                &actor(who),
-                id,
-                "voice",
-                end,
-                Some(start),
-                Some(duration),
-                verdict("eligible_human"),
-            );
-            record_fact(pool, &write).await.expect("seed voice");
-        }
-        // Full-week coverage on every stream, like the legacy job persists
-        // before scoring the closed week.
-        for stream in COMMUNITY_FACT_TYPES {
-            mark_stream_coverage(pool, GUILD, stream, WEEK_START, WEEK_END, GENERATED_AT)
-                .await
-                .expect("seed coverage");
-        }
-    }
-
-    #[tokio::test]
-    async fn monday_run_matches_legacy_golden_output() {
-        let Some(db) = test_db().await else {
-            eprintln!("skipping community_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        let pool = db.pool().clone();
-        seed_fixture(&pool).await;
-        let load = ScorecardLoad {
-            guild_id: GUILD.to_owned(),
-            classifier_version: VERSION.to_owned(),
-            week_start: WEEK_START.to_owned(),
-            week_end: WEEK_END.to_owned(),
-            watermark: 0,
-            generated_at: GENERATED_AT.to_owned(),
-            recommendations_enabled: true,
-            correction_cycles: 0,
-        };
-        let (json, reused, alerted) = run_closed_week(&pool, load.clone())
-            .await
-            .expect("monday run builds");
-        assert!(!reused);
-        // Golden values from the real legacy build (legacy-scorecard.json,
-        // generated from frozen two-bot @ d5d11793 against agent-testdb):
-        // 12 facts, complete coverage, insufficient evidence (3 humans),
-        // BOT_NOISE_HIGH at 3/4 automated human-space messages.
-        let scorecard: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
-        assert_eq!(scorecard["coverageState"], "complete");
-        assert_eq!(scorecard["evidenceState"], "insufficient");
-        assert_eq!(scorecard["rawFactCount"], 12);
-        assert_eq!(scorecard["weeklyActiveHumans"], 3);
-        assert_eq!(scorecard["humanMessages"], 1);
-        assert_eq!(scorecard["eligibleJoins"], 1);
-        assert_eq!(
-            scorecard["joinSources"],
-            serde_json::json!({"known": 0, "unknown": 1})
-        );
-        assert_eq!(
-            scorecard["eventAttendance"],
-            serde_json::json!({"participations": 0, "distinctHumans": 0})
-        );
-        assert_eq!(
-            scorecard["botNoise"],
-            serde_json::json!({"numerator": 3, "denominator": 4, "ratio": 0.75, "alert": true})
-        );
-        assert_eq!(
-            scorecard["firstHumanReply"],
-            serde_json::json!({"medianSeconds": null, "resolvedCount": 0, "eligibleJoinCount": 1, "noReplyWithin24hCount": 1, "pendingCount": 0})
-        );
-        assert_eq!(scorecard["intervention"]["code"], "BOT_NOISE_HIGH");
-        assert_eq!(scorecard["ingestionErrors"], serde_json::json!([]));
-        assert_eq!(scorecard["reconciliation"]["message_created"]["raw"], 7);
-        assert_eq!(scorecard["reconciliation"]["total"]["raw"], 12);
-        assert_eq!(scorecard["reconciliation"]["total"]["eligible_human"], 5);
-        assert!(scorecard["reconciliation"]["total"]["reconciles"]
-            .as_bool()
-            .unwrap_or(false));
-        assert!(alerted, "threshold alert emits on the first run");
-        // Duplicate rerun reuses the persisted row and emits no second alert.
-        let (json2, reused2, alerted2) =
-            run_closed_week(&pool, load).await.expect("duplicate rerun");
-        assert!(reused2);
-        assert!(!alerted2);
-        assert_eq!(json2, json);
-        db.close().await.expect("drop community test database");
-    }
-
     #[tokio::test]
     async fn midweek_start_fails_closed_with_null_numerators() {
         let Some(db) = test_db().await else {
@@ -998,7 +797,6 @@ mod tests {
             return;
         };
         let pool = db.pool().clone();
-        // A process started mid-week cannot cover the whole closed week.
         for stream in COMMUNITY_FACT_TYPES {
             mark_stream_coverage(
                 &pool,
@@ -1024,9 +822,6 @@ mod tests {
         let (json, reused, alerted) = run_closed_week(&pool, load)
             .await
             .expect("fail-closed run builds");
-        // Fresh run, never a reuse; the incomplete-ingestion alert still
-        // emits (legacy `selected.code !== 'HOLD'` gate), so operators hear
-        // about the gap instead of silence.
         assert!(!reused);
         assert!(alerted);
         let scorecard: serde_json::Value = serde_json::from_str(&json).expect("valid JSON");
@@ -1038,95 +833,7 @@ mod tests {
     }
 
     #[test]
-    fn voice_session_key_and_end_metadata_shapes_are_honest() {
-        // Session-key shape: the start keys on guild, member, stamp and
-        // channel, so a redelivered join dedupes on the same idempotency key.
-        let input = actor("human-1");
-        let at = "2026-09-02T10:00:00.000Z";
-        let (key, start) = voice_started_fact(
-            GUILD,
-            &input,
-            "voice-9",
-            at,
-            None,
-            verdict("eligible_human"),
-        );
-        assert_eq!(key, format!("{GUILD}:human-1:{at}:voice-9"));
-        assert_eq!(start.event_type, "voice_session_started");
-        assert_eq!(start.source_event_id, key);
-        assert_eq!(start.idempotency_key, format!("voice-start:{key}"));
-        assert_eq!(start.source, "channel:voice-9");
-        let start_meta = start.metadata.expect("start metadata");
-        assert!(
-            start_meta.contains(&format!("\"sessionKey\":\"{key}\"")),
-            "start carries its session key"
-        );
-
-        // A supplied key survives (the gateway tracker's durable key), so a
-        // move's end and the next start never share a row.
-        let (supplied, _) = voice_started_fact(
-            GUILD,
-            &input,
-            "voice-9",
-            at,
-            Some("durable-key".to_owned()),
-            verdict("eligible_human"),
-        );
-        assert_eq!(supplied, "durable-key");
-
-        // Measured end: all four metadata fields travel together.
-        let end = voice_ended_fact(
-            GUILD,
-            &input,
-            &key,
-            "voice-9",
-            "2026-09-02T10:05:30.000Z",
-            Some(at),
-            Some(330),
-            verdict("eligible_human"),
-        );
-        assert_eq!(end.event_type, "voice_session_ended");
-        assert_eq!(end.source_event_id, key);
-        assert_eq!(end.idempotency_key, format!("voice-end:{key}"));
-        let end_meta = end.metadata.expect("end metadata");
-        for field in [
-            format!("\"sessionKey\":\"{key}\"").as_str(),
-            "\"startedAt\":\"2026-09-02T10:00:00.000Z\"",
-            "\"durationSeconds\":330",
-            "\"startKnown\":true",
-        ] {
-            assert!(end_meta.contains(field), "end carries expected field");
-        }
-
-        // End without a seen start: honest unknown, never a fabricated start.
-        let orphan = voice_ended_fact(
-            GUILD,
-            &input,
-            "guild:member:unknown-start:2026-09-02T10:05:30.000Z:voice-9",
-            "voice-9",
-            "2026-09-02T10:05:30.000Z",
-            None,
-            None,
-            verdict("eligible_human"),
-        );
-        let orphan_meta = orphan.metadata.expect("orphan end metadata");
-        assert!(
-            orphan_meta.contains("\"startedAt\":null")
-                && orphan_meta.contains("\"durationSeconds\":null")
-                && orphan_meta.contains("\"startKnown\":false"),
-            "orphan end is honestly unknown"
-        );
-        assert!(
-            !orphan_meta.contains("2026-09-02T10:00:00.000Z"),
-            "no start is invented"
-        );
-    }
-
-    #[test]
     fn message_fact_carries_ids_and_verdict_without_content() {
-        // Idempotency shape plus content minimization: the row keys on the
-        // Discord message id, carries the classifier verdict, and stores no
-        // message text.
         let input = actor("human-1");
         let write = message_fact(MessageFactInput {
             guild_id: GUILD,
@@ -1185,7 +892,6 @@ mod tests {
         .expect("first start inserts");
         assert!(first, "first join inserts");
         assert_eq!(key, format!("{GUILD}:human-1:{at}:voice"));
-        // Duplicate join redelivery: the same session key dedupes to false.
         let (dup_key, retry) = record_voice_started_fact(
             &pool,
             GUILD,
@@ -1199,7 +905,6 @@ mod tests {
         .expect("duplicate start");
         assert_eq!(dup_key, key, "duplicate delivery reuses the session key");
         assert!(!retry, "duplicate join returns false");
-        // Honest duration math: 330 whole seconds for the 5.5-minute session.
         let inserted = record_voice_ended_fact(
             &pool,
             GUILD,

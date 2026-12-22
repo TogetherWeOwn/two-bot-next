@@ -21,8 +21,6 @@ pub struct Case {
     pub skipped: usize,
     pub conflicts: &'static [&'static str],
     pub final_rows: Vec<StoredCommand>,
-    // Original per-name occurrence ordinal, including refused parsed occurrences.
-    // The action distinguishes fresh rows from rewrites, including convergence.
     pub audits: &'static [(&'static str, usize, &'static str)],
 }
 

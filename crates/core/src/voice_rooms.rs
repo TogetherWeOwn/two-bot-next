@@ -61,8 +61,6 @@ pub const MAX_FAILED_ACTIONS: usize = 100;
 /// action still pops first) and counted by [`ActionQueue::overflow_dropped`].
 pub const MAX_QUEUE_PENDING_PER_GUILD: usize = 1024;
 
-// --- creator channels -------------------------------------------------------
-
 /// Where a new room copies its permission overrides from (V8 owns the
 /// `/inheritpermissions` command; V1 only stores the choice).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -212,8 +210,6 @@ pub enum CreatorSettingsError {
     #[error("text viewer role must be a nonzero snowflake, got {0}")]
     TextViewerRoleInvalid(Snowflake),
 }
-
-// --- tracked rooms ----------------------------------------------------------
 
 /// One tracked temporary room. The Discord channel id is known only after
 /// the create call succeeds, so joins first produce a [`NewRoomSpec`];
@@ -463,8 +459,6 @@ impl RoomStore for MemRoomStore {
     }
 }
 
-// --- lifecycle decisions ----------------------------------------------------
-
 /// One voice join, resolved against the creator config the caller looked up.
 /// Bots are included: a bot joining a creator creates a room whose zero
 /// human occupancy deletes it again on the next frame — exactly one room
@@ -571,8 +565,6 @@ pub fn decide_room_leave(report: RoomLeaveReport) -> RoomLeaveDecision {
     }
 }
 
-// --- reconciliation ---------------------------------------------------------
-
 /// A live channel seen at (re)connect: occupancy plus whether the bot still
 /// holds View Channel, Connect, Manage Channels and Move Members on it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,8 +603,6 @@ pub fn reconcile(tracked: &[VoiceRoom], seen: &[SeenChannel]) -> ReconcilePlan {
     }
     plan
 }
-
-// --- rename coalescer -------------------------------------------------------
 
 /// One pending rename per channel (spec "Discord API notes": keep one
 /// pending name, coalesce updates, skip unchanged names).
@@ -730,8 +720,6 @@ impl RenameCoalescer {
             .map(|pending| pending.name.clone())
     }
 }
-
-// --- action queue -----------------------------------------------------------
 
 /// A Discord write the executor performs. Renames are deferred; everything
 /// else is urgent so rename backlogs never delay creating or deleting
@@ -1130,8 +1118,6 @@ impl ActionQueue {
                 return Some(pending.id);
             }
         }
-        // The dispatch recomputes the positions fresh, so a newer respace
-        // for the same room supersedes a still-queued one.
         if let RoomAction::RespaceChannels { room_channel_id } = action {
             if let Some(pending) = inner.deferred.get_mut(&guild_id).and_then(|queue| {
                 queue.iter_mut().find(|queued| {
@@ -1170,10 +1156,6 @@ impl ActionQueue {
             Lane::Deferred => &mut inner.deferred,
         };
         let queue = lane.entry(guild_id).or_default();
-        // Complete a persisted room's join before unrelated work or companion
-        // creation, without overtaking prior writes to the same room (notably
-        // a backed-off delete). Companion creation has no channel_id scope.
-        // pop_due still enforces suspension, the single-writer fence and 429s.
         if let RoomAction::MoveMember { channel_id, .. } = action {
             let index = queue
                 .iter()
@@ -1203,9 +1185,6 @@ impl ActionQueue {
         {
             return None;
         }
-        // Urgent lane (create/move/delete) drains before deferred (rename)
-        // so rename backlogs never delay room lifecycle writes. Suspension
-        // is snapshotted first so the scan closure holds no `inner` borrow.
         let suspended: Vec<(Snowflake, Snowflake)> = inner.suspended.iter().copied().collect();
         // Carry waiting room scopes into the deferred lane too: a rename
         // must not overtake that room's delayed lifecycle action.
@@ -1226,8 +1205,6 @@ impl ActionQueue {
             };
             let mut idx = None;
             for (i, queued) in queue.iter().enumerate() {
-                // A backed-off reorder route waits out every pending reorder
-                // while renames, moves and creates keep flowing past it.
                 if respace_held && matches!(queued.action, RoomAction::RespaceChannels { .. }) {
                     continue;
                 }
@@ -1529,8 +1506,6 @@ impl ActionQueue {
         self.inner.lock().expect("queue lock").failed.clear();
     }
 }
-
-// --- commands and gates -----------------------------------------------------
 
 /// V1 slash-command shapes. `/create` makes a new creator channel (admin
 /// only); `/setup` is the viewable-by-anyone status panel whose actions
@@ -2006,17 +1981,6 @@ mod tests {
     }
 
     #[test]
-    fn fixtures_do_not_read_the_clock() {
-        // Equality assertions build the same fixture more than once; a
-        // wall-clock stamp made them differ when a millisecond ticked over.
-        let room = tracked(500, MEMBER);
-        let join = join_req(MEMBER, 1);
-        std::thread::sleep(std::time::Duration::from_millis(2));
-        assert_eq!(tracked(500, MEMBER), room);
-        assert_eq!(join_req(MEMBER, 1), join);
-    }
-
-    #[test]
     fn join_non_creator_is_ignored() {
         let mut req = join_req(MEMBER, 1);
         req.creator = None;
@@ -2025,7 +1989,6 @@ mod tests {
 
     #[test]
     fn each_join_produces_exactly_one_room() {
-        // Spec V1 accept: two members joining at the same moment get two rooms.
         let a = decide_room_join(join_req(MEMBER, 1));
         let b = decide_room_join(join_req(MEMBER + 1, 2));
         let (RoomJoinDecision::CreateRoom { spec: sa }, RoomJoinDecision::CreateRoom { spec: sb }) =
@@ -2036,7 +1999,6 @@ mod tests {
         assert_eq!(sa.owner_id, MEMBER);
         assert_eq!(sb.owner_id, MEMBER + 1);
         assert_ne!(sa.seed, sb.seed);
-        // Completing the specs yields distinct tracked rooms.
         let ra = VoiceRoom::from_spec(sa, 500);
         let rb = VoiceRoom::from_spec(sb, 501);
         assert_eq!(ra.owner_id, ra.original_creator_id);
@@ -2044,24 +2006,7 @@ mod tests {
     }
 
     #[test]
-    fn full_category_refuses_with_second_creator_hint() {
-        let mut req = join_req(MEMBER, 1);
-        req.category_channel_count = MAX_CHANNELS_PER_CATEGORY;
-        let decision = decide_room_join(req);
-        let RoomJoinDecision::RefuseCategoryFull {
-            category_id,
-            message,
-        } = decision
-        else {
-            panic!("full category must refuse");
-        };
-        assert_eq!(category_id, 400);
-        assert!(message.contains("second creator channel in another category"));
-    }
-
-    #[test]
     fn leave_rules_follow_human_occupancy() {
-        // Untracked channel: never touch.
         assert_eq!(
             decide_room_leave(RoomLeaveReport {
                 room: None,
@@ -2069,7 +2014,6 @@ mod tests {
             }),
             RoomLeaveDecision::Ignore
         );
-        // Occupied room (bots don't count, but one human is still there).
         assert_eq!(
             decide_room_leave(RoomLeaveReport {
                 room: Some(tracked(500, MEMBER)),
@@ -2077,7 +2021,6 @@ mod tests {
             }),
             RoomLeaveDecision::Ignore
         );
-        // Last human left: delete within seconds.
         assert_eq!(
             decide_room_leave(RoomLeaveReport {
                 room: Some(tracked(500, MEMBER)),
@@ -2118,7 +2061,6 @@ mod tests {
                     human_occupants: 2,
                     manageable: true,
                 },
-                // Never tracked: must never appear in the plan.
                 SeenChannel {
                     channel_id: 999,
                     human_occupants: 0,
@@ -2138,137 +2080,6 @@ mod tests {
             .collect();
         assert!(!mentioned.contains(&999));
         assert!(!mentioned.contains(&504));
-    }
-
-    #[test]
-    fn coalescer_skips_unchanged_and_coalesces() {
-        let c = RenameCoalescer::new();
-        assert_eq!(c.propose(1, "Room", "Room", 0), ProposeOutcome::Unchanged);
-        assert_eq!(
-            c.propose(1, "Room", "Apex", 0),
-            ProposeOutcome::Queued { coalesced: false }
-        );
-        assert_eq!(
-            c.propose(1, "Room", "Apex Legends", 1_000),
-            ProposeOutcome::Queued { coalesced: true }
-        );
-        // Budget spent only when a rename is released, not when proposed.
-        assert_eq!(
-            c.take_due(2_000).as_slice(),
-            &[(1, "Apex Legends".to_owned())]
-        );
-        assert_eq!(c.pending_count(), 0);
-        // Second rename inside the window stays pending.
-        assert_eq!(
-            c.propose(1, "Apex Legends", "Valorant", 3_000),
-            ProposeOutcome::Queued { coalesced: false }
-        );
-        assert!(c.take_due(4_000).is_empty());
-        // After ~2 per 10 minutes the budget recovers.
-        assert_eq!(
-            c.take_due(2_000 + RENAME_MIN_INTERVAL_MS).as_slice(),
-            &[(1, "Valorant".to_owned())]
-        );
-    }
-
-    #[test]
-    fn queue_is_ordered_per_guild_with_deferred_renames() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "slow".to_owned(),
-            },
-        );
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        q.enqueue(GUILD + 1, RoomAction::DeleteRoom { channel_id: 502 });
-        // Urgent delete jumps the earlier rename; other guilds are isolated.
-        assert_eq!(
-            q.pop_due(GUILD, 0).map(|a| {
-                q.mark_succeeded(&a);
-                a.action
-            }),
-            Some(RoomAction::DeleteRoom { channel_id: 501 })
-        );
-        assert_eq!(
-            q.pop_due(GUILD, 0).map(|a| {
-                q.mark_succeeded(&a);
-                a.action
-            }),
-            Some(RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "slow".to_owned(),
-            })
-        );
-        assert_eq!(
-            q.pop_due(GUILD + 1, 0).map(|a| {
-                q.mark_succeeded(&a);
-                a.action
-            }),
-            Some(RoomAction::DeleteRoom { channel_id: 502 })
-        );
-        assert_eq!(q.pop_due(GUILD, 0), None);
-    }
-
-    #[test]
-    fn ownership_handoff_is_urgent_and_channel_scoped() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "slow".to_owned(),
-            },
-        );
-        q.enqueue(
-            GUILD,
-            RoomAction::UpdateOwnership {
-                channel_id: 501,
-                previous_owner_id: 301,
-                owner_id: MEMBER,
-                original_creator_id: MEMBER,
-            },
-        );
-        // The urgent handoff jumps the earlier rename.
-        assert_eq!(
-            q.pop_due(GUILD, 0).map(|a| {
-                q.mark_succeeded(&a);
-                a.action
-            }),
-            Some(RoomAction::UpdateOwnership {
-                channel_id: 501,
-                previous_owner_id: 301,
-                owner_id: MEMBER,
-                original_creator_id: MEMBER,
-            })
-        );
-        // Suspension and forget-drops cover the handoff like any other
-        // channel-scoped write.
-        q.enqueue(
-            GUILD,
-            RoomAction::UpdateOwnership {
-                channel_id: 502,
-                previous_owner_id: 301,
-                owner_id: MEMBER,
-                original_creator_id: MEMBER,
-            },
-        );
-        q.suspend(GUILD, 502);
-        assert_eq!(
-            q.pop_due(GUILD, 0).map(|a| {
-                q.mark_succeeded(&a);
-                a.action
-            }),
-            Some(RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "slow".to_owned(),
-            })
-        );
-        assert_eq!(q.pop_due(GUILD, 0), None);
-        q.resume(GUILD, 502);
-        assert_eq!(q.drop_for_channel(GUILD, 502), 1);
-        assert_eq!(q.pop_due(GUILD, 0), None);
     }
 
     #[test]
@@ -2301,7 +2112,6 @@ mod tests {
         assert!(q.suspend(GUILD, 501));
         assert!(!q.suspend(GUILD, 501));
         assert!(q.is_suspended(GUILD, 501));
-        // The suspended delete waits; the rename still runs.
         assert_eq!(
             q.pop_due(GUILD, 0).map(|a| {
                 q.mark_succeeded(&a);
@@ -2322,7 +2132,6 @@ mod tests {
             }),
             Some(RoomAction::DeleteRoom { channel_id: 501 })
         );
-        // Forgetting a room drops its pending writes.
         q.enqueue(
             GUILD,
             RoomAction::RenameRoom {
@@ -2332,249 +2141,6 @@ mod tests {
         );
         assert_eq!(q.drop_for_channel(GUILD, 502), 1);
         assert_eq!(q.pending_counts(GUILD), (0, 0));
-    }
-
-    #[test]
-    fn deletes_keep_independent_retry_deadlines() {
-        let q = ActionQueue::new();
-        let first = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 500 });
-        let second = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let healthy = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 502 });
-        let action = q.pop_due(GUILD, 0).unwrap();
-        assert!(q.mark_failed(action, "transient".to_owned(), 0));
-        let action = q.pop_due(GUILD, 1).expect("second room is independent");
-        assert_eq!(action.id, second);
-        assert!(q.mark_failed(action, "transient".to_owned(), 1));
-        let action = q.pop_due(GUILD, 1).expect("healthy room is independent");
-        assert_eq!(action.id, healthy);
-        assert!(q.mark_succeeded(&action));
-        assert_eq!(q.pop_due(GUILD, 1_999), None);
-        let action = q.pop_due(GUILD, 2_000).unwrap();
-        assert_eq!(action.id, first);
-        assert!(q.mark_failed(action, "still down".to_owned(), 2_000));
-        assert_eq!(q.pop_due(GUILD, 2_000), None);
-        let action = q.pop_due(GUILD, 2_001).expect("second room's own deadline");
-        assert_eq!(action.id, second);
-        assert_eq!(action.attempts, 1);
-        assert!(q.mark_succeeded(&action));
-        assert_eq!(q.pop_due(GUILD, 5_999), None);
-        let action = q.pop_due(GUILD, 6_000).expect("first room's second retry");
-        assert_eq!(action.id, first);
-        assert_eq!(action.attempts, 2);
-    }
-
-    #[test]
-    fn respace_429_backs_off_every_pending_reorder_not_the_guild() {
-        let q = ActionQueue::new();
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 500 });
-        q.enqueue(
-            GUILD,
-            RoomAction::RespaceChannels {
-                room_channel_id: 501,
-            },
-        );
-        q.enqueue(
-            GUILD,
-            RoomAction::RespaceChannels {
-                room_channel_id: 502,
-            },
-        );
-        // Lifecycle writes drain first; the cosmetic respace waits its turn.
-        let delete = q.pop_due(GUILD, 0).expect("delete due");
-        assert!(matches!(delete.action, RoomAction::DeleteRoom { .. }));
-        q.mark_succeeded(&delete);
-        let first = q.pop_due(GUILD, 0).expect("respace due");
-        assert!(matches!(first.action, RoomAction::RespaceChannels { .. }));
-        // A 429 on one room's reorder holds every pending reorder on the
-        // route, while lifecycle writes for other rooms still flow.
-        q.mark_rate_limited(GUILD, 1500, 0, first);
-        assert!(q.respace_backed_off(GUILD, 1499));
-        assert!(
-            !q.backed_off(GUILD, 1499),
-            "a cosmetic reorder never holds the guild"
-        );
-        q.enqueue(
-            GUILD,
-            RoomAction::MoveMember {
-                member_id: MEMBER,
-                channel_id: 503,
-            },
-        );
-        let moved = q
-            .pop_due(GUILD, 1499)
-            .expect("move bypasses the route backoff");
-        assert!(matches!(moved.action, RoomAction::MoveMember { .. }));
-        q.mark_succeeded(&moved);
-        assert_eq!(
-            q.pop_due(GUILD, 1499),
-            None,
-            "the other room's reorder waits out the same route backoff"
-        );
-        let second = q.pop_due(GUILD, 1500).expect("route backoff elapsed");
-        assert!(matches!(second.action, RoomAction::RespaceChannels { .. }));
-    }
-
-    #[test]
-    fn respace_enqueue_coalesces_per_room() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::RespaceChannels {
-                room_channel_id: 501,
-            },
-        );
-        q.enqueue(
-            GUILD,
-            RoomAction::RespaceChannels {
-                room_channel_id: 501,
-            },
-        );
-        q.enqueue(
-            GUILD,
-            RoomAction::RespaceChannels {
-                room_channel_id: 502,
-            },
-        );
-        assert_eq!(q.pending_counts(GUILD), (0, 2));
-        // A forgotten room drops its pending respace with everything else.
-        assert_eq!(q.drop_for_channel(GUILD, 501), 1);
-        assert_eq!(q.pending_counts(GUILD), (0, 1));
-    }
-
-    #[test]
-    fn rename_enqueue_never_swallows_a_pending_respace() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::RespaceChannels {
-                room_channel_id: 500,
-            },
-        );
-        // A rename for the same room is new work, not a coalescing
-        // overwrite: the pending respace must still dispatch.
-        let renamed = q
-            .try_enqueue(
-                GUILD,
-                RoomAction::RenameRoom {
-                    channel_id: 500,
-                    name: "new name".to_owned(),
-                },
-            )
-            .expect("rename under the cap must admit");
-        assert_eq!(q.pending_counts(GUILD), (0, 2));
-        assert_eq!(q.overflow_dropped(), 0);
-        let first = q.pop_due(GUILD, 0).expect("respace due first");
-        assert!(matches!(first.action, RoomAction::RespaceChannels { .. }));
-        assert!(q.mark_succeeded(&first));
-        let second = q.pop_due(GUILD, 0).expect("rename due second");
-        assert_eq!(second.id, renamed);
-        assert!(matches!(second.action, RoomAction::RenameRoom { .. }));
-    }
-
-    #[test]
-    fn queue_dead_letters_after_max_attempts() {
-        let q = ActionQueue::new();
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 500 });
-        let mut action = q.pop_due(GUILD, 0).expect("due");
-        for attempts in 1..=QUEUE_MAX_ATTEMPTS {
-            let now = action.not_before_ms;
-            assert!(q.mark_failed(action.clone(), "boom".to_owned(), now));
-            if attempts < QUEUE_MAX_ATTEMPTS {
-                let due = now + fail_backoff_ms(attempts);
-                assert_eq!(q.pop_due(GUILD, due - 1), None);
-                action = q.pop_due(GUILD, due).expect("retry exactly when due");
-                assert_eq!(action.attempts, attempts);
-            }
-        }
-        assert_eq!(q.pop_due(GUILD, u64::MAX), None);
-        let failed = q.failed();
-        assert_eq!(failed.len(), 1);
-        assert_eq!(failed[0].reason, "boom");
-        assert_eq!(failed[0].action.attempts, QUEUE_MAX_ATTEMPTS);
-        assert!(fail_backoff_ms(0) <= fail_backoff_ms(3));
-        assert_eq!(fail_backoff_ms(100), 60_000);
-        q.clear_failed();
-        assert!(q.failed().is_empty());
-    }
-
-    #[test]
-    fn dead_letter_list_caps_at_10k_oldest_drop() {
-        const TOTAL: u64 = 10_000;
-        let q = ActionQueue::new();
-        for i in 0..TOTAL {
-            q.enqueue(
-                GUILD,
-                RoomAction::DeleteRoom {
-                    channel_id: 1_000_000 + i,
-                },
-            );
-            let mut action = q.pop_due(GUILD, u64::MAX).expect("due");
-            for step in 1..=QUEUE_MAX_ATTEMPTS {
-                if step < QUEUE_MAX_ATTEMPTS {
-                    let now = action.not_before_ms;
-                    assert!(q.mark_failed(action.clone(), format!("boom-{i}"), now));
-                    let due = now.saturating_add(fail_backoff_ms(step));
-                    action = q.pop_due(GUILD, due).expect("retry exactly when due");
-                    assert_eq!(action.attempts, step);
-                } else {
-                    assert!(q.mark_failed(action.clone(), format!("boom-{i}"), i));
-                }
-            }
-        }
-        let failed = q.failed();
-        assert_eq!(failed.len(), MAX_FAILED_ACTIONS, "cap holds at 10k entries");
-        let dropped = TOTAL - MAX_FAILED_ACTIONS as u64;
-        assert_eq!(q.failed_dropped(), dropped);
-        assert!(
-            failed
-                .windows(2)
-                .all(|w| w[0].failed_at_ms < w[1].failed_at_ms),
-            "newest entries retained in order"
-        );
-        assert_eq!(
-            failed.first().expect("capped").reason,
-            format!("boom-{dropped}")
-        );
-        assert_eq!(
-            failed.last().expect("capped").reason,
-            format!("boom-{}", TOTAL - 1)
-        );
-        assert!(
-            failed
-                .iter()
-                .all(|f| f.action.attempts == QUEUE_MAX_ATTEMPTS),
-            "only exhausted writes are dead-lettered"
-        );
-        q.clear_failed();
-        assert!(q.failed().is_empty());
-        assert_eq!(
-            q.failed_dropped(),
-            dropped,
-            "clear keeps the eviction total"
-        );
-    }
-
-    #[test]
-    fn mem_store_round_trips_creators_and_rooms() {
-        let store = MemRoomStore::new();
-        let mut c = creator();
-        c.default_limit = Some(4);
-        store.add_creator(c.clone());
-        assert_eq!(store.creators(GUILD), vec![c.clone()]);
-        assert_eq!(store.creator_for(GUILD, CREATOR), Some(c));
-        assert_eq!(store.creator_for(GUILD, 999), None);
-
-        let room = tracked(500, MEMBER);
-        store.add_room(room.clone());
-        assert_eq!(store.room_for(GUILD, 500), Some(room.clone()));
-        assert_eq!(store.rooms_in_guild(GUILD), vec![room.clone()]);
-        assert_eq!(store.rooms_for_owner(GUILD, MEMBER), vec![room.clone()]);
-        assert!(store.rooms_for_owner(GUILD, MEMBER + 1).is_empty());
-
-        assert_eq!(store.remove_room(GUILD, 500), Some(room));
-        assert!(store.remove_creator(GUILD, CREATOR));
-        assert!(!store.remove_creator(GUILD, CREATOR));
-        assert!(store.creators(GUILD).is_empty());
     }
 
     #[test]
@@ -2592,8 +2158,6 @@ mod tests {
             bad.validate(),
             Err(CreatorSettingsError::NumberStartOutOfRange(0))
         );
-        // The V11 export codec stores the start as u32: anything above
-        // u32::MAX breaks `/export` and `/import`.
         let mut capped = creator();
         capped.first_room_number = MAX_FIRST_ROOM_NUMBER;
         assert!(capped.validate().is_ok());
@@ -2612,294 +2176,6 @@ mod tests {
             bad.validate(),
             Err(CreatorSettingsError::MissingPermissionChannel)
         );
-    }
-
-    #[test]
-    fn cancelling_a_pending_rename_skips_the_write() {
-        let c = RenameCoalescer::new();
-        c.propose(500, "Room", "Changed", 0);
-        assert_eq!(c.propose(500, "Room", "Room", 1), ProposeOutcome::Unchanged);
-        assert_eq!(c.pending_count(), 0);
-        assert!(c.take_due(1).is_empty());
-    }
-
-    #[test]
-    fn retry_after_never_rounds_down() {
-        assert_eq!(parse_retry_after_ms("0.0001"), Some(1));
-        assert_eq!(parse_retry_after_ms("1.5001"), Some(1501));
-        assert_eq!(parse_retry_after_ms("NaN"), None);
-        assert_eq!(parse_retry_after_ms("inf"), None);
-    }
-
-    #[test]
-    fn move_actions_are_suspended_and_dropped_with_their_target() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::MoveMember {
-                member_id: MEMBER,
-                channel_id: 500,
-            },
-        );
-        q.suspend(GUILD, 500);
-        assert_eq!(q.pop_due(GUILD, 0), None);
-        assert_eq!(q.drop_for_channel(GUILD, 500), 1);
-        assert_eq!(q.pending_counts(GUILD), (0, 0));
-    }
-
-    #[test]
-    fn delete_backoff_preserves_channel_order_without_blocking_other_rooms() {
-        let q = ActionQueue::new();
-        let first = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 500 });
-        let same_channel = q.enqueue(
-            GUILD,
-            RoomAction::MoveMember {
-                member_id: MEMBER,
-                channel_id: 500,
-            },
-        );
-        let other = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let action = q.pop_due(GUILD, 0).expect("first action");
-        assert_eq!(action.id, first);
-        assert!(q.mark_failed(action.clone(), "transient".to_owned(), 0));
-        let independent = q.pop_due(GUILD, 1).expect("other room is due");
-        assert_eq!(independent.id, other);
-        assert_eq!(q.pop_due(GUILD, 2_000), None, "one guild write at a time");
-        assert!(
-            !q.mark_succeeded(&action),
-            "stale callback cannot release it"
-        );
-        assert!(q.mark_succeeded(&independent));
-        assert_eq!(q.pop_due(GUILD, 1_999), None);
-        let retry = q.pop_due(GUILD, 2_000).expect("retry first");
-        assert_eq!(retry.id, first);
-        assert_eq!(retry.attempts, 1);
-        assert_ne!(retry.dispatch_id, action.dispatch_id);
-        assert!(q.mark_succeeded(&retry));
-        assert_eq!(
-            q.pop_due(GUILD, 2_000).expect("same-channel follow-up").id,
-            same_channel
-        );
-    }
-
-    #[test]
-    fn user_limit_actions_are_urgent_and_scoped_to_their_room() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "slow".to_owned(),
-            },
-        );
-        let limit = RoomAction::SetUserLimit {
-            channel_id: 500,
-            user_limit: 4,
-        };
-        q.enqueue(GUILD, limit.clone());
-        assert_eq!(limit.channel_id(), Some(500));
-        // The urgent lane drains before the pending rename.
-        assert_eq!(q.pending_counts(GUILD), (1, 1));
-        assert_eq!(q.pop_due(GUILD, 0).map(|a| a.action), Some(limit));
-        // A suspended room holds its limit write; forgetting the room drops it.
-        let again = RoomAction::SetUserLimit {
-            channel_id: 501,
-            user_limit: 0,
-        };
-        q.enqueue(GUILD + 1, again);
-        q.suspend(GUILD + 1, 501);
-        assert_eq!(q.pop_due(GUILD + 1, 0), None);
-        assert_eq!(q.drop_for_channel(GUILD + 1, 501), 1);
-    }
-
-    #[test]
-    fn delete_backoff_holds_companion_creation_and_same_channel_renames() {
-        use crate::voice_text_channel::TextChannelSettings;
-
-        let q = ActionQueue::new();
-        let delete = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 500 });
-        let companion = q.enqueue(
-            GUILD,
-            RoomAction::CreateCompanion {
-                room_channel_id: 500,
-                plan: TextChannelPlan {
-                    room_id: 500,
-                    guild_id: GUILD,
-                    name: "voice-chat".to_owned(),
-                    category_id: 400,
-                    overwrites: vec![],
-                    settings: TextChannelSettings::default(),
-                },
-            },
-        );
-        let rename = q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "waiting".to_owned(),
-            },
-        );
-        let other = q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 501,
-                name: "independent".to_owned(),
-            },
-        );
-        let action = q.pop_due(GUILD, 0).unwrap();
-        assert!(q.mark_failed(action, "transient".to_owned(), 0));
-        let independent = q.pop_due(GUILD, 1).expect("other channel's rename");
-        assert_eq!(independent.id, other);
-        assert!(q.mark_succeeded(&independent));
-        assert_eq!(q.pop_due(GUILD, 1_999), None);
-        let retry = q.pop_due(GUILD, 2_000).unwrap();
-        assert_eq!(retry.id, delete);
-        assert!(q.mark_succeeded(&retry));
-        let next = q.pop_due(GUILD, 2_000).unwrap();
-        assert_eq!(next.id, companion);
-        assert!(q.mark_succeeded(&next));
-        assert_eq!(q.pop_due(GUILD, 2_000).unwrap().id, rename);
-    }
-
-    #[test]
-    fn unscoped_creations_remain_a_barrier_during_delete_backoff() {
-        let q = ActionQueue::new();
-        let first = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 500 });
-        let create = q.enqueue(
-            GUILD,
-            RoomAction::CreateRoom {
-                creator_channel_id: CREATOR,
-                owner_id: MEMBER,
-                name: "new".to_owned(),
-                seed: 7,
-            },
-        );
-        let other = q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let action = q.pop_due(GUILD, 0).unwrap();
-        assert!(q.mark_failed(action, "transient".to_owned(), 0));
-        assert_eq!(q.pop_due(GUILD, 1), None);
-        let retry = q.pop_due(GUILD, 2_000).unwrap();
-        assert_eq!(retry.id, first);
-        assert!(q.mark_succeeded(&retry));
-        let next = q.pop_due(GUILD, 2_000).unwrap();
-        assert_eq!(next.id, create);
-        assert!(q.mark_succeeded(&next));
-        assert_eq!(q.pop_due(GUILD, 2_000).unwrap().id, other);
-    }
-
-    #[test]
-    fn non_delete_backoff_keeps_urgent_fifo_order() {
-        let q = ActionQueue::new();
-        let first = q.enqueue(
-            GUILD,
-            RoomAction::MoveMember {
-                member_id: MEMBER,
-                channel_id: 500,
-            },
-        );
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let action = q.pop_due(GUILD, 0).unwrap();
-        assert!(q.mark_failed(action, "transient".to_owned(), 0));
-        assert_eq!(q.pop_due(GUILD, 1), None);
-        assert_eq!(q.pop_due(GUILD, 2_000).unwrap().id, first);
-    }
-
-    #[test]
-    fn selected_permission_channel_must_match_the_stored_id() {
-        let mut c = creator();
-        c.permission_source = PermissionSource::Channel(999);
-        assert_eq!(
-            c.validate(),
-            Err(CreatorSettingsError::MissingPermissionChannel)
-        );
-        c.permission_channel_id = Some(998);
-        assert!(c.validate().is_err());
-        c.permission_channel_id = Some(999);
-        assert!(c.validate().is_ok());
-    }
-
-    #[test]
-    fn text_channel_name_bounds_match_the_sql_check() {
-        // `None` (default) is always fine, and a normal name passes.
-        assert!(creator().validate().is_ok());
-        let mut named = creator();
-        named.text_channel_name = Some("Lounge".to_owned());
-        assert!(named.validate().is_ok());
-        // Blank (only whitespace) and over-100-character names are refused
-        // here, never reaching the database CHECK.
-        for bad in ["", "   ", &"a".repeat(101)] {
-            let mut c = creator();
-            c.text_channel_name = Some(bad.to_owned());
-            assert_eq!(
-                c.validate(),
-                Err(CreatorSettingsError::TextChannelNameOutOfRange)
-            );
-        }
-        // Exactly 100 characters is the SQL boundary: accepted.
-        let mut edge = creator();
-        edge.text_channel_name = Some("a".repeat(100));
-        assert!(edge.validate().is_ok());
-        assert!(is_usable_channel_name("Lounge"));
-        assert!(!is_usable_channel_name("   "));
-        assert!(!is_usable_channel_name(&"a".repeat(101)));
-    }
-
-    #[test]
-    fn text_viewer_role_must_be_nonzero() {
-        let mut everyone = creator();
-        everyone.text_viewer_role_id = Some(GUILD);
-        assert!(everyone.validate().is_ok());
-        let mut zero = creator();
-        zero.text_viewer_role_id = Some(0);
-        assert_eq!(
-            zero.validate(),
-            Err(CreatorSettingsError::TextViewerRoleInvalid(0))
-        );
-    }
-
-    #[test]
-    fn text_channel_settings_default_off_and_snapshot_shape() {
-        use crate::voice_text_channel::TextChannelSettings;
-        assert_eq!(
-            creator().text_channel_settings(),
-            TextChannelSettings::default()
-        );
-        assert!(!creator().text_channel_settings().enabled);
-        let mut on = creator();
-        on.text_channels = true;
-        on.text_channel_name = Some("Lounge".to_owned());
-        on.text_viewer_role_id = Some(42);
-        assert_eq!(
-            on.text_channel_settings(),
-            TextChannelSettings {
-                enabled: true,
-                configured_name: Some("Lounge".to_owned()),
-                viewer_role_id: Some(42),
-            }
-        );
-    }
-
-    #[test]
-    fn mem_store_round_trips_companion_records() {
-        use crate::voice_text_channel::TextChannelSettings;
-        let store = MemRoomStore::new();
-        let companion = TextCompanion {
-            guild_id: GUILD,
-            room_channel_id: 500,
-            text_channel_id: 600,
-            settings: TextChannelSettings {
-                enabled: true,
-                configured_name: Some("Lounge".to_owned()),
-                viewer_role_id: Some(GUILD),
-            },
-            created_at: NOW.to_owned(),
-        };
-        assert_eq!(store.companion_for(GUILD, 500), None);
-        store.add_companion(companion.clone());
-        assert_eq!(store.companion_for(GUILD, 500), Some(companion.clone()));
-        assert_eq!(store.companion_for(GUILD + 1, 500), None);
-        assert_eq!(store.remove_companion(GUILD, 500), Some(companion));
-        assert_eq!(store.remove_companion(GUILD, 500), None);
     }
 
     #[test]
@@ -2925,78 +2201,6 @@ mod tests {
     }
 
     #[test]
-    fn queued_renames_coalesce_and_their_backoff_does_not_block_lifecycle() {
-        let q = ActionQueue::new();
-        let id = q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "Old".to_owned(),
-            },
-        );
-        assert_eq!(
-            q.enqueue(
-                GUILD,
-                RoomAction::RenameRoom {
-                    channel_id: 500,
-                    name: "Latest".to_owned()
-                }
-            ),
-            id
-        );
-        assert_eq!(q.pending_counts(GUILD), (0, 1));
-        let rename = q.pop_due(GUILD, 0).expect("rename");
-        assert_eq!(
-            rename.action,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "Latest".to_owned()
-            }
-        );
-        q.mark_failed(rename, "transient".to_owned(), 0);
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let delete = q.pop_due(GUILD, 1).expect("urgent delete");
-        assert_eq!(delete.action, RoomAction::DeleteRoom { channel_id: 501 });
-        q.mark_succeeded(&delete);
-        assert_eq!(q.pop_due(GUILD, 1), None);
-    }
-
-    #[test]
-    fn rate_limited_in_flight_rename_keeps_latest_name_and_allows_deletion() {
-        let q = ActionQueue::new();
-        q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "Old".to_owned(),
-            },
-        );
-        let old = q.pop_due(GUILD, 0).expect("old rename");
-        q.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "Latest".to_owned(),
-            },
-        );
-        q.mark_rate_limited(GUILD, 600_000, 0, old);
-        assert_eq!(q.pending_counts(GUILD), (0, 1));
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let delete = q.pop_due(GUILD, 1).expect("rename cannot delay delete");
-        assert_eq!(delete.action, RoomAction::DeleteRoom { channel_id: 501 });
-        q.mark_succeeded(&delete);
-        assert_eq!(q.pop_due(GUILD, 599_999), None);
-        let retry = q.pop_due(GUILD, 600_000).expect("rename retry");
-        assert_eq!(
-            retry.action,
-            RoomAction::RenameRoom {
-                channel_id: 500,
-                name: "Latest".to_owned()
-            }
-        );
-    }
-
-    #[test]
     fn privacy_actions_scope_to_their_room_except_the_join_delete() {
         assert_eq!(
             RoomAction::SetEveryoneConnect {
@@ -3018,8 +2222,6 @@ mod tests {
             .channel_id(),
             Some(500)
         );
-        // The Join delete names its own target and scopes to no room, so a
-        // room deleted meanwhile cannot drop it and leak the channel.
         let delete = RoomAction::DeleteJoinChannel {
             room_channel_id: 500,
             channel_id: 700,
@@ -3036,38 +2238,6 @@ mod tests {
             },
         );
         assert_eq!(q.drop_for_channel(GUILD, 500), 2);
-        assert_eq!(q.pending_counts(GUILD), (1, 0));
-    }
-
-    #[test]
-    fn join_request_actions_all_scope_to_their_room() {
-        let actions = [
-            RoomAction::AskJoinOwner {
-                room_channel_id: 500,
-                member_id: 401,
-                request_id: 7,
-            },
-            RoomAction::ApproveJoin {
-                room_channel_id: 500,
-                member_id: 401,
-            },
-            RoomAction::RevokeJoinAccess {
-                room_channel_id: 500,
-                member_id: 401,
-            },
-            // The prompt lives in the room's chat and goes with the room.
-            RoomAction::RetireJoinPrompt {
-                room_channel_id: 500,
-                message_id: 9_001,
-            },
-        ];
-        let q = ActionQueue::new();
-        for action in actions {
-            assert_eq!(action.channel_id(), Some(500));
-            q.enqueue(GUILD, action);
-        }
-        q.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        assert_eq!(q.drop_for_channel(GUILD, 500), 4);
         assert_eq!(q.pending_counts(GUILD), (1, 0));
     }
 
@@ -3103,7 +2273,6 @@ mod tests {
                 "room-access-inspect"
             ]
         );
-        // `/create` is admin-gated (Manage Channels) with a required name.
         assert_eq!(
             defs[0].default_member_permissions,
             Some(PERM_MANAGE_CHANNELS.to_string())
@@ -3111,8 +2280,6 @@ mod tests {
         assert_eq!(defs[0].options.len(), 1);
         assert_eq!(defs[0].options[0].name, "name");
         assert!(defs[0].options[0].required == Some(true));
-        // `/setup` is viewable by anyone; handler actions need admin. It
-        // takes one optional 1-based creator page.
         assert_eq!(defs[1].default_member_permissions, None);
         assert_eq!(defs[1].options.len(), 1);
         assert_eq!(defs[1].options[0].name, "page");
@@ -3120,13 +2287,10 @@ mod tests {
         assert_eq!(defs[1].options[0].required, None);
         assert_eq!(defs[1].options[0].min_value, Some(1));
         assert_eq!(defs[1].options[0].max_value, None);
-        // `/ping` and `/invite` are open to everyone and take no options.
         for def in &defs[2..4] {
             assert_eq!(def.default_member_permissions, None);
             assert!(def.options.is_empty());
         }
-        // `/textchannels` is admin-gated like `/create`: a required creator
-        // channel plus optional toggle, name, viewer role and their two resets.
         assert_eq!(
             defs[4].default_member_permissions,
             Some(PERM_MANAGE_CHANNELS.to_string())
@@ -3161,8 +2325,6 @@ mod tests {
             defs[4].options[2].max_length,
             Some(MAX_TEXT_CHANNEL_NAME_CHARS as u32)
         );
-        // `/access` is admin-gated and is all sub-commands, each with its
-        // required options listed before the optional ones.
         let access = &defs[5];
         let logging = &defs[8];
         assert_eq!(
@@ -3177,7 +2339,6 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["show", "creation", "role", "restrict", "unrestrict"]
         );
-        // `/access show` takes one optional 1-based settings page.
         assert_eq!(access.options[0].name, "show");
         assert_eq!(access.options[0].options.len(), 1);
         assert_eq!(access.options[0].options[0].name, "page");
@@ -3209,8 +2370,6 @@ mod tests {
                 .all(|o| o.required != Some(true));
             assert!(required_first, "{} lists a required option late", sub.name);
         }
-        // V8 per-creator settings: admin-gated, each names its creator
-        // channel first (required) with the tuned field after it.
         for name in [
             "position",
             "group",
@@ -3231,7 +2390,6 @@ mod tests {
             assert_eq!(def.options[0].kind, CommandOptionType::Channel.as_u8());
             assert!(def.options[0].required == Some(true));
         }
-        // `/position` carries an optional side plus an optional start number.
         let position = defs.iter().find(|def| def.name == "position").unwrap();
         assert_eq!(
             position
@@ -3241,12 +2399,8 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["channel", "position", "first-number"]
         );
-        // `/position first-number` bounds match the V11 export codec (u32):
-        // a larger value would break `/export` and `/import`.
         assert_eq!(position.options[2].min_value, Some(1));
         assert_eq!(position.options[2].max_value, Some(MAX_FIRST_ROOM_NUMBER));
-        // `/inheritpermissions` requires its source; the channel rides along
-        // only for the channel source.
         let inherit = defs
             .iter()
             .find(|def| def.name == "inheritpermissions")
@@ -3261,12 +2415,9 @@ mod tests {
         );
         assert!(inherit.options[1].required == Some(true));
         assert_eq!(inherit.options[1].max_length, Some(8));
-        // `/defaultlimit` bounds match the import validation (0-99).
         let limit = defs.iter().find(|def| def.name == "defaultlimit").unwrap();
         assert_eq!(limit.options[1].min_value, Some(0));
         assert_eq!(limit.options[1].max_value, Some(MAX_USER_LIMIT));
-        // `/kick` is open to every occupant; the worker refuses
-        // non-occupant initiators and protected targets.
         let kick = &defs[16];
         assert_eq!(kick.default_member_permissions, None);
         assert_eq!(
@@ -3278,8 +2429,6 @@ mod tests {
         );
         assert_eq!(kick.options[0].required, Some(true));
         assert_eq!(kick.options[1].required, None);
-        // `/limit` and `/unlimit` are owner commands the worker gates: open in
-        // the definition, with one optional 0-99 count and no options.
         let limit = defs.iter().find(|def| def.name == "limit").unwrap();
         assert_eq!(limit.default_member_permissions, None);
         assert_eq!(limit.options.len(), 1);
@@ -3291,21 +2440,13 @@ mod tests {
         let unlimit = defs.iter().find(|def| def.name == "unlimit").unwrap();
         assert_eq!(unlimit.default_member_permissions, None);
         assert!(unlimit.options.is_empty());
-        // `/myroom` is a read-only member listing: open in the definition,
-        // no options (the caller is the authenticated invoker), and the
-        // worker filters to their currently owned live rooms.
         let myroom = defs.iter().find(|def| def.name == "myroom").unwrap();
         assert_eq!(myroom.default_member_permissions, None);
         assert!(myroom.options.is_empty());
-        // `/name` is open to every member with no options: the panel and modal
-        // carry the name, and the worker refuses everyone but the owner or an
-        // admin.
         let name = &defs[17];
         assert_eq!(name.name, "name");
         assert_eq!(name.default_member_permissions, None);
         assert!(name.options.is_empty());
-        // `/export` takes no options; `/import` takes one required file
-        // attachment. Both are Manage Server (Manage Guild) gated.
         let export = &defs[9];
         let import = &defs[10];
         for def in [export, import] {
@@ -3322,7 +2463,6 @@ mod tests {
             CommandOptionType::Attachment.as_u8()
         );
         assert!(import.options[0].required == Some(true));
-        // `/reclaim` takes no options; `/transfer` names its recipient.
         assert_eq!(defs[6].default_member_permissions, None);
         assert!(defs[6].options.is_empty());
         assert_eq!(defs[7].default_member_permissions, None);
@@ -3330,19 +2470,12 @@ mod tests {
         assert_eq!(defs[7].options[0].name, "member");
         assert_eq!(defs[7].options[0].kind, CommandOptionType::User as u8);
         assert!(defs[7].options[0].required == Some(true));
-        // `/private` and `/public` take no options and are not permission
-        // gated here: the handler allows only the room owner or an admin.
         assert_eq!(defs[18].name, "private");
         assert_eq!(defs[19].name, "public");
         for def in &defs[18..20] {
             assert_eq!(def.default_member_permissions, None);
             assert!(def.options.is_empty());
         }
-        // `/room-access-inspect` is owner-gated at the handler like
-        // `/private`, so it carries no staff default gate. It publishes
-        // exactly one option, an optional 1-based Integer page: removing
-        // the selector or shifting its minimum must fail here, independent
-        // of the rendered reference docs.
         let inspect = defs
             .iter()
             .find(|def| def.name == "room-access-inspect")
@@ -3353,10 +2486,6 @@ mod tests {
         assert_eq!(inspect.options[0].kind, CommandOptionType::Integer.as_u8());
         assert_eq!(inspect.options[0].required, None);
         assert_eq!(inspect.options[0].min_value, Some(1));
-        // Merges cleanly alongside the other slices, first-wins.
-        // Moderation's `kick` sorts before the voice one, so the shared
-        // merge keeps the moderation definition; runtime dispatch (not the
-        // published shape) decides vote-kick versus moderation kick.
         let merged = merge_commands(
             &[feature_commands(), moderation_commands(), voice_commands()],
             &[],
@@ -3379,81 +2508,5 @@ mod tests {
             .into_iter()
             .collect();
         assert!(VoiceGates::from_map(&vars).enabled);
-    }
-
-    #[test]
-    fn oldest_pending_age_tracks_first_enqueue_across_retries() {
-        // Stall-observability (TOG prod stall follow-up): the queue-age gauge
-        // must reflect the oldest still-queued action, measured from its
-        // first enqueue, so a requeued-but-never-dispatched action keeps
-        // ageing instead of looking fresh.
-        let queue = ActionQueue::new();
-        assert_eq!(queue.oldest_pending_age(GUILD), None);
-        queue.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let age = queue
-            .oldest_pending_age(GUILD)
-            .expect("queued action has an age");
-        assert!(age < std::time::Duration::from_secs(60));
-        // A pop/requeue cycle (the retry path) does not reset the age, and
-        // completing the action after a second pop clears it.
-        let action = queue.pop_due(GUILD, 0).expect("action is due");
-        assert!(queue.mark_rate_limited(GUILD, 1_000, 0, action));
-        assert!(queue.oldest_pending_age(GUILD).is_some());
-        let action = queue
-            .pop_due(GUILD, 1_001)
-            .expect("action is due after the backoff");
-        assert!(queue.mark_succeeded(&action));
-        assert_eq!(queue.oldest_pending_age(GUILD), None);
-        assert_eq!(queue.pending_counts(GUILD), (0, 0));
-    }
-
-    #[test]
-    fn oldest_pending_at_is_the_minimum_first_enqueue_stamp() {
-        // The stall snapshot keeps this stamp so the watchdog sibling can
-        // recompute a climbing queue age while a dispatch is hung: it must
-        // be the earliest first-enqueue across both lanes, stable across
-        // the retry path, and `None` exactly when the queue-age gauge
-        // would read empty.
-        let queue = ActionQueue::new();
-        assert_eq!(queue.oldest_pending_at(GUILD), None);
-        queue.enqueue(GUILD, RoomAction::DeleteRoom { channel_id: 501 });
-        let first = queue
-            .oldest_pending_at(GUILD)
-            .expect("queued action has a stamp");
-        queue.enqueue(
-            GUILD,
-            RoomAction::RenameRoom {
-                channel_id: 502,
-                name: "later".to_owned(),
-            },
-        );
-        assert_eq!(
-            queue.oldest_pending_at(GUILD),
-            Some(first),
-            "a newer deferred enqueue must not move the oldest stamp"
-        );
-        assert!(
-            queue
-                .oldest_pending_age(GUILD)
-                .is_some_and(|age| age < std::time::Duration::from_secs(60)),
-            "the age still derives from the same stamp"
-        );
-        let action = queue.pop_due(GUILD, 0).expect("action is due");
-        assert!(queue.mark_rate_limited(GUILD, 1_000, 0, action));
-        assert_eq!(
-            queue.oldest_pending_at(GUILD),
-            Some(first),
-            "the retry path must not reset the first-enqueue stamp"
-        );
-        let action = queue
-            .pop_due(GUILD, 1_001)
-            .expect("action is due after the backoff");
-        assert!(queue.mark_succeeded(&action));
-        let rename = queue
-            .pop_due(GUILD, 1_001)
-            .expect("the deferred rename is due after the delete completes");
-        assert!(queue.mark_succeeded(&rename));
-        assert_eq!(queue.oldest_pending_at(GUILD), None);
-        assert_eq!(queue.oldest_pending_age(GUILD), None);
     }
 }

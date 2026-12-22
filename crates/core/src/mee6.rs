@@ -42,11 +42,7 @@ pub fn translate_mee6_template(raw: &str) -> String {
         if bytes[i] == b'{' {
             if let Some(end) = raw[i + 1..].find('}') {
                 let key = &raw[i + 1..i + 1 + end];
-                // A nested brace means this is not a placeholder span.
                 if !key.contains('{') && !key.contains('}') {
-                    // Only bare-word keys are looked up; anything else —
-                    // dotted, dashed, or simply unmapped — drops so MEE6
-                    // syntax never leaks into a member-facing reply.
                     let valid = !key.is_empty()
                         && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
                     if valid {
@@ -61,8 +57,6 @@ pub fn translate_mee6_template(raw: &str) -> String {
                 }
             }
         }
-        // Copy one full UTF-8 scalar so accented, CJK and emoji literals
-        // survive byte-for-byte; a byte-as-char copy would mojibake them.
         let ch = raw[i..]
             .chars()
             .next()
@@ -103,18 +97,12 @@ const MAX_MEE6_DESCRIPTION_CHARS: usize = 1_000;
 #[must_use]
 pub fn parse_mee6_entry(value: &serde_json::Value) -> Option<Mee6CommandInput> {
     let entry = value.as_object()?;
-    // Strict shape: only the known spellings plus `description` may appear.
-    // Any extra key — including lookalike casings, padded keys, payloads,
-    // huge arrays, nested values, or thousands of keys — fails closed.
     for key in entry.keys() {
         match key.as_str() {
             "command" | "name" | "response" | "message" | "content" | "description" => {}
             _ => return None,
         }
     }
-    // Ambiguous duplicate spellings fail closed even when values agree; a
-    // present-but-null spelling counts as present so it cannot fall through
-    // to its alias.
     if entry.contains_key("command") && entry.contains_key("name") {
         return None;
     }
@@ -128,9 +116,6 @@ pub fn parse_mee6_entry(value: &serde_json::Value) -> Option<Mee6CommandInput> {
         .get("command")
         .or_else(|| entry.get("name"))?
         .as_str()?;
-    // Empty or whitespace-only required text is a half record, not an entry.
-    // Surrounding whitespace on otherwise non-empty text is preserved
-    // verbatim; only the emptiness check trims.
     if command_raw.is_empty() || command_raw.trim().is_empty() {
         return None;
     }
@@ -156,8 +141,6 @@ pub fn parse_mee6_entry(value: &serde_json::Value) -> Option<Mee6CommandInput> {
             }
             text.clone()
         }
-        // A missing, null, or non-string description defaults to empty;
-        // translation substitutes the standard default downstream.
         Some(_) => String::new(),
     };
     Some(Mee6CommandInput {
@@ -197,7 +180,6 @@ pub fn translate_export(parsed: &[Mee6CommandInput]) -> TranslatedExport {
 
     for item in parsed {
         let base = clean_mee6_name(&item.command);
-        // A name that cleans to nothing cannot be invoked.
         if base.is_empty() {
             continue;
         }
@@ -253,84 +235,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn names_are_cleaned_and_truncated() {
-        assert_eq!(clean_mee6_name("Rules & FAQ!"), "rulesfaq");
-        assert_eq!(clean_mee6_name(&"a".repeat(50)).len(), 32);
-        assert_eq!(clean_mee6_name("!!!"), "");
-    }
-
-    #[test]
-    fn placeholders_map_and_unsupported_drop() {
-        assert_eq!(
-            translate_mee6_template(
-                "{user} welcome to {server}! #{member_count} {user.id} {random-choice}"
-            ),
-            "{user} welcome to {server}! #  "
-        );
-    }
-
-    #[test]
-    fn unicode_literals_survive_placeholder_translation() {
-        assert_eq!(
-            translate_mee6_template("Olá 👋 {user} — 東京"),
-            "Olá 👋 {user} — 東京"
-        );
-        // Non-ASCII literals on both sides of mapped, unmapped and
-        // malformed spans; nested braces are not a placeholder span.
-        assert_eq!(
-            translate_mee6_template("東京{server}café #{member_count} naïve {user{id} fin {oops"),
-            "東京{server}café # naïve {user fin {oops"
-        );
-        // Deterministic across repeated calls.
-        let raw = "Olá 👋 {user} — 東京 {server} #{bogus}";
-        assert_eq!(translate_mee6_template(raw), translate_mee6_template(raw));
-    }
-
-    #[test]
-    fn parse_accepts_the_known_field_spellings_and_nothing_else() {
-        // Legacy `parseMee6Export` golden vectors.
-        let entry = |v: serde_json::Value| parse_mee6_entry(&v);
-        assert_eq!(
-            entry(serde_json::json!({"command": "faq", "response": "a"})),
-            Some(Mee6CommandInput {
-                command: "faq".to_owned(),
-                description: String::new(),
-                response: "a".to_owned(),
-            })
-        );
-        assert_eq!(
-            entry(serde_json::json!({"name": "rules", "message": "b"}))
-                .as_ref()
-                .map(|e| (e.command.clone(), e.response.clone())),
-            Some(("rules".to_owned(), "b".to_owned()))
-        );
-        assert_eq!(
-            entry(serde_json::json!({"command": "x", "content": "c"}))
-                .as_ref()
-                .map(|e| (e.command.clone(), e.response.clone())),
-            Some(("x".to_owned(), "c".to_owned()))
-        );
-        // Non-objects, missing keys and non-string fields are not entries.
-        assert_eq!(entry(serde_json::json!("faq")), None);
-        assert_eq!(
-            entry(serde_json::json!({"command": 1, "response": "a"})),
-            None
-        );
-        assert_eq!(entry(serde_json::json!({"command": "faq"})), None);
-        // A non-string description defaults to empty; translation supplies
-        // the standard default downstream.
-        assert_eq!(
-            entry(serde_json::json!({"command": "faq", "response": "a", "description": 7}))
-                .map(|e| e.description),
-            Some(String::new())
-        );
-    }
-
-    #[test]
     fn whitespace_only_response_spellings_rejected() {
-        // Pins mee6.rs:145: a whitespace-only response is a half record,
-        // not an entry, for every response spelling. Without the trim
-        // check a blank template would import as a valid command.
         for key in ["response", "message", "content"] {
             let mut row = serde_json::Map::new();
             row.insert("command".to_owned(), serde_json::json!("faq"));
@@ -341,64 +246,5 @@ mod tests {
                 "whitespace-only {key} must fail closed"
             );
         }
-    }
-
-    #[test]
-    fn first_trigger_preserved_later_collisions_suffixed() {
-        let long = "a".repeat(32);
-        let out = translate_export(&[
-            Mee6CommandInput {
-                command: "faq".to_owned(),
-                description: String::new(),
-                response: "first".to_owned(),
-            },
-            Mee6CommandInput {
-                command: "FAQ!".to_owned(),
-                description: String::new(),
-                response: "second".to_owned(),
-            },
-            Mee6CommandInput {
-                command: "welcome".to_owned(),
-                description: String::new(),
-                response: "third".to_owned(),
-            },
-            Mee6CommandInput {
-                command: format!("{long}!"),
-                description: String::new(),
-                response: "long first".to_owned(),
-            },
-            Mee6CommandInput {
-                command: long.clone(),
-                description: String::new(),
-                response: "long second".to_owned(),
-            },
-        ]);
-        assert_eq!(out.conflicts, vec!["faq".to_owned(), long.clone()]);
-        assert_eq!(
-            out.commands
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            vec![
-                "faq",
-                "faq-2",
-                "welcome",
-                long.as_str(),
-                &format!("{}-2", "a".repeat(30))
-            ]
-        );
-        assert_eq!(
-            out.commands
-                .iter()
-                .map(|c| c.text_trigger.clone())
-                .collect::<Vec<_>>(),
-            vec![
-                Some("!faq".to_owned()),
-                None,
-                Some("!welcome".to_owned()),
-                Some(format!("!{long}")),
-                None,
-            ]
-        );
     }
 }

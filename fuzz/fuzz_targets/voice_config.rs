@@ -51,7 +51,6 @@ fn inventory() -> &'static GuildInventory {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // The inventory is trusted and fixed, never derived from uploaded JSON.
     if let Ok(config) = import_configuration(data, inventory()) {
         let encoded = export_configuration(&config, inventory()).unwrap();
         let decoded = import_configuration(&encoded, inventory()).unwrap();

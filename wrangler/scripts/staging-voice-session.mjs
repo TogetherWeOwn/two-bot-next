@@ -38,7 +38,7 @@ async function readReceipt(reader, signal) {
 
   const text = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bodyBytes.subarray(0, bytes));
   const body = JSON.parse(text);
-  // JSON.parse collapses duplicate keys. Count wire keys so the validators can reject duplicates.
+  // JSON.parse collapses duplicate keys.
   const keys = Array.from(text.matchAll(/"(?:[^"\\]|\\[\s\S])*"(\s*:)?/g)).filter((token) => token[1]);
   return { body, keyCount: keys.length };
 }
@@ -71,13 +71,6 @@ export function stagingVoiceSessionScopeMatches({ session, fixture, expectedRevi
     && matches(version_id, WORKER_VERSION) && matches(commit, COMMIT);
 }
 
-/**
- * Build the protected runner's scoped session from the approved staging fixture and Web
- * revision pins. The injected scope owns both request and move and must use
- * the same installed Web session for both. Request has Fetch semantics,
- * including the final URL, redirect flag and a response byte stream.
- * Lease-relative freshness belongs to the runner's preflight.
- */
 export function bindStagingVoiceSession(inputs = {}) {
   if (!stagingVoiceSessionScopeMatches(inputs)) throw unconfirmed();
   const { session, fixture: { discordId, channelIds }, expectedRevision: { version_id: versionId, commit } } = inputs;
@@ -95,7 +88,6 @@ export function bindStagingVoiceSession(inputs = {}) {
         try {
           void (reader ? reader.cancel() : response.body?.cancel())?.catch(() => {});
         } catch {
-          // Cleanup failures must not escape the refusal or hold up the runner.
         } finally {
           response = undefined;
         }
@@ -133,7 +125,6 @@ export function bindStagingVoiceSession(inputs = {}) {
         };
         return await Promise.race([aborted, observe()]);
       } catch {
-        // Transport, parsing and cancellation errors can include private input.
         throw unconfirmed();
       } finally {
         if (onAbort) signal.removeEventListener("abort", onAbort);

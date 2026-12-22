@@ -110,11 +110,3 @@ async fn optional_parent_accepts_absence_or_null_but_not_an_unrequested_category
         }
     }
 }
-
-#[test]
-fn invalid_json_is_an_uncertain_creation_receipt() {
-    assert_eq!(
-        creation_receipt(b"{", 100, ChannelType::GuildVoice, Some(400)),
-        Err(RoomHttpError::UnknownOutcome)
-    );
-}

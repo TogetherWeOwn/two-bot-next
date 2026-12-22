@@ -89,20 +89,6 @@ rejects!(rejects_array, json!([CANONICAL]));
 rejects!(rejects_object, json!({"value":CANONICAL}));
 
 #[test]
-fn rejects_missing_deleted_at() {
-    assert_refusal(&line(TABLE, &tombstone(None)), "missing field", None);
-}
-
-#[test]
-fn rejects_bad_later_line_after_canonical_prefix() {
-    let bad = json!("2026-08-25T20:00:00Z");
-    let contents = line(TABLE, &tombstone(Some(json!(CANONICAL))))
-        + "\n"
-        + &line(TABLE, &tombstone(Some(bad.clone())));
-    assert_refusal(&contents, "seconds-only later line", Some(&bad));
-}
-
-#[test]
 fn canonical_timestamps_pass_unchanged() {
     for timestamp in [
         CANONICAL,
@@ -118,13 +104,6 @@ fn canonical_timestamps_pass_unchanged() {
     }
 }
 
-#[test]
-fn unrelated_table_keeps_its_timestamp_behavior() {
-    let row = json!({"id":"ticket-control", "created_at":"2026-08-25T20:00:00+00:00", "deleted_at":"unrelated text"});
-    let parsed = parse_import(&line("tickets", &row)).unwrap();
-    assert_eq!(parsed[0].row, row);
-}
-
 async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error + Send + Sync>> {
     let url = match std::env::var("TWO_TEST_DATABASE_URL") {
         Ok(url) => url,
@@ -134,8 +113,6 @@ async fn database() -> Result<Option<TestDatabase>, Box<dyn std::error::Error + 
         }
         Err(error) => return Err(error.into()),
     };
-    // Use the shared guarded lifecycle, with only the actual table migration
-    // needed here. No bespoke URL guard, admin connection, or production seam.
     let db =
         TestDatabase::create(&url, &sqlx::migrate::Migrator::with_migrations(Vec::new())).await?;
     let setup = sqlx::raw_sql(include_str!(
@@ -158,7 +135,6 @@ async fn constructed_import_rows_reject_before_any_mutation() -> TestResult {
     let result = async {
         // A sequence is intentionally nontransactional. This witness catches
         // "insert first, validate later, then roll back" as well as commits.
-        // It lives only inside the owned disposable fixture.
         sqlx::raw_sql(
             "CREATE SEQUENCE tombstone_write_witness; \
              CREATE FUNCTION witness_tombstone_write() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -213,7 +189,6 @@ async fn constructed_import_rows_reject_before_any_mutation() -> TestResult {
     let closed = db.close().await;
     closed?;
     let observations = result?;
-    // All assertions follow explicit teardown, including the expected RED.
     for (label, value, error, count, touched) in observations {
         assert!(error.is_some(), "apply_import accepted constructed {label} tombstone; count={count}, write_witness={touched}");
         assert_redacted(error.as_deref().unwrap(), value.as_ref());

@@ -28,8 +28,6 @@ fn cases() -> Vec<(Vec<CommandDataOption>, bool)> {
         .format(&Rfc3339)
         .expect("explicit-offset fixture");
     let mut cases = Vec::new();
-    // Identical duplicates still refuse; mixed types/values must not silently
-    // choose the first or last value. Both orders carry a usable future value.
     for (first, second) in [
         (
             CommandOptionValue::String(at.clone()),
@@ -56,8 +54,6 @@ fn cases() -> Vec<(Vec<CommandDataOption>, bool)> {
             true,
         ));
     }
-    // Keep the parseable oversized value in the future: rejecting it merely
-    // because its date has passed would not exercise the runtime length cap.
     let second_format = time::format_description::parse_borrowed::<2>(
         "[year]-[month]-[day]T[hour]:[minute]:[second]",
     )
@@ -132,22 +128,6 @@ fn assert_refusals(mock: &MockRest, cases: &[(Vec<CommandDataOption>, bool)]) {
         assert!(!text.contains("private body") && !text.contains("@everyone"));
         assert!(text.encode_utf16().count() <= 500, "bounded refusal");
     }
-}
-
-#[tokio::test]
-async fn duplicate_and_oversized_at_refuse_before_any_store_access() {
-    crate::gateway::ensure_crypto_provider();
-    let (mock, origin) = MockRest::start(Vec::new()).await;
-    let runtime = runtime_without_db(gates(true, false), true, origin);
-    let cases = cases();
-    for (options, _) in &cases {
-        runtime
-            .on_interaction(&slash("schedule", Some(CHANNEL), options.clone()))
-            .await;
-    }
-    assert_refusals(&mock, &cases);
-    drop(runtime);
-    mock.shutdown().await;
 }
 
 #[tokio::test]

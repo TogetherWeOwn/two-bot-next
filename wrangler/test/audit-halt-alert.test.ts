@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import {
-  EMPTY_STATE, RULES, evaluateMetrics, evaluatePromotionGate, packetFilename,
+  EMPTY_STATE, RULES, evaluateMetrics, packetFilename,
   parseExposition, ruleFor, runbookUrl, transitionMessages,
   type MetricsAlertState,
 } from "../src/alert-rules.ts";
@@ -11,33 +11,12 @@ import {
 } from "../src/metrics-scrape.ts";
 import { metricsBody } from "./fixtures/metrics.ts";
 
-/**
- * Acceptance contract for the audit-delivery halt alert.
- *
- * Source facts these tests encode:
- * - `two_bot_audit_delivery_halt` is a label-free gauge: `1` while the
- *   persistent audit kill switch is engaged, `0` once cleared, set once per
- *   readable `audit_retry` sweep (docs/metrics.md). An unreadable sweep
- *   produces no new gauge reading, so at this layer it is indistinguishable
- *   from an absent series: it must neither fire nor recover.
- * - An engaged switch left on must raise one ticket instead of waiting for a
- *   human to notice the series by hand; a brief/transient halt stays quiet.
- * - The evaluator's transient filter for streak rules (db pool saturation,
- *   send-admission blocked, receiver refusals, dispatch drops) is three
- *   consecutive qualifying samples at the keepalive cadence; the halt rule
- *   uses the same sustained-run shape and ticket severity.
- * - No audit content, halt-reason text or free-text labels may ever reach a
- *   firing key or a transition message.
- */
-
 const KEY = "audit_delivery_halt";
 const SERIES = "two_bot_audit_delivery_halt";
 const START = 1_000_000;
 
 const halt = (value: number | string): string[] => [`${SERIES} ${value}`];
 
-/** Feed samples at a 60 s keepalive cadence so streak- and time-shaped
- * evaluators both see a realistic sequence. */
 function run(samples: string[][], state: MetricsAlertState = EMPTY_STATE, start = START) {
   const results: ReturnType<typeof evaluateMetrics>[] = [];
   let current = state;
@@ -55,7 +34,6 @@ function firingState(): MetricsAlertState {
   return results.at(-1)!.state;
 }
 
-/** GitHub-style heading slugs for a doc's text; literal underscores survive. */
 function headingAnchors(text: string): Set<string> {
   return new Set([...text.matchAll(/^#+ (.+)$/gm)].map((m) =>
     m[1]!.toLowerCase().replace(/[^a-z0-9 _-]/g, "").replace(/ /g, "-")));
@@ -67,7 +45,6 @@ test("audit halt rule is catalogued as a ticket with the shared spelling, valida
   assert.ok(RULES.some((r) => r.id === KEY));
   assert.equal(rule?.severity, "ticket", "an engaged halt tickets; it never pages");
   assert.match(rule?.summary ?? "", /audit/i);
-  // Fired packets share one rule-id spelling with the Rust evidence catalog.
   assert.equal(packetFilename(KEY, "2026-10-09T20-11-06Z"), "evidence-audit_delivery_halt-2026-10-09T20-11-06Z.json");
   const rust = readFileSync(new URL("../../crates/core/src/evidence.rs", import.meta.url), "utf8");
   const ids = /pub const ALERT_RULE_IDS: \[&str; \d+\] = \[([\s\S]*?)\];/.exec(rust);
@@ -76,19 +53,13 @@ test("audit halt rule is catalogued as a ticket with the shared spelling, valida
     [...ids[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!).includes(KEY),
     "Rust ALERT_RULE_IDS lacks the shared audit halt spelling",
   );
-  // The series is a validated label-free scrape input (required or
-  // optional-when-present), so a labeled row cannot smuggle free text in.
   assert.deepEqual(
     ALERT_INPUT_LABELS[SERIES] ?? ALERT_OPTIONAL_INPUT_LABELS[SERIES],
     {},
     `${SERIES} is not registered as a label-free alert input`,
   );
-  // The packet runbook link resolves to a checked-in heading (the anchor
-  // documents intended-vs-stuck diagnosis and the unhalt procedure).
   const anchors = headingAnchors(readFileSync(new URL("../../docs/runbook.md", import.meta.url), "utf8"));
   assert.ok(anchors.has(rule!.runbook.split("#")[1]!), `missing runbook heading for ${rule!.runbook}`);
-  // A halt ticket is never a promotion rollback trigger.
-  assert.deepEqual(evaluatePromotionGate([KEY]), { fail: false, reasons: [] });
 });
 
 test("sustained halt tickets on the third consecutive engaged sample and notifies once", () => {
@@ -108,19 +79,15 @@ test("sustained halt tickets on the third consecutive engaged sample and notifie
 });
 
 test("transient halt stays quiet", () => {
-  // Engaged then cleared inside the sustained bound: never a ticket.
   for (const sequence of [[1, 0], [1, 1, 0], [1, 0, 1, 0]] as const) {
     const results = run(sequence.map(halt));
     assert.deepEqual(results.map((r) => r.firing), sequence.map(() => []), `sequence ${sequence}`);
   }
-  // A cleared switch that was never sustained produces no resolved message.
   const quiet = run([halt(1), halt(0)]);
   assert.deepEqual(transitionMessages(quiet[0]!.firing, quiet[1]!.firing), []);
 });
 
 test("a cleared sample resets the sustained run", () => {
-  // 1,1,0,1,1 is still quiet, and only the third consecutive engaged
-  // sample after the break tickets.
   const results = run([1, 1, 0, 1, 1, 1].map(halt));
   assert.deepEqual(results.slice(0, 5).map((r) => r.firing), [[], [], [], [], []]);
   assert.deepEqual(results.at(-1)!.firing, [KEY]);
@@ -141,20 +108,14 @@ test("recovery resolves once and a later halt needs a fresh sustained run", () =
 });
 
 test("missing, labeled and out-of-domain samples never fire from a fresh evaluator", () => {
-  // Only valid engaged readings count toward a sustained run.
   assert.deepEqual(run([[], [], []]).map((r) => r.firing), [[], [], []]);
   assert.deepEqual(run([halt(2), halt(2), halt(2)]).map((r) => r.firing), [[], [], []], "out-of-domain values are not engagement");
   assert.deepEqual(run([halt(1), [], halt(1)]).map((r) => r.firing), [[], [], []], "an absent sample does not count toward the sustained run");
-  // The first sample a fresh evaluator ever sees cannot ticket by itself.
   assert.deepEqual(run([halt(1)])[0]!.firing, []);
 });
 
 test("missing or malformed samples never falsely recover a firing ticket", () => {
   const firing = firingState();
-  // An unreadable sweep surfaces here as no new reading: absent series,
-  // duplicated rows, a labeled row, NaN and an out-of-domain value (the
-  // gauge contract is exactly 0 or 1) all hold the active ticket instead
-  // of manufacturing a recovery.
   const held: string[][] = [
     [],
     halt("NaN"),
@@ -166,7 +127,6 @@ test("missing or malformed samples never falsely recover a firing ticket", () =>
     const result = run([lines], firing, START + 180 + i * 60)[0]!;
     assert.deepEqual(result.firing, [KEY], `malformed sample ${JSON.stringify(lines)} must hold the ticket`);
   });
-  // A real recovery is still seen after held samples.
   assert.deepEqual(run([halt(0)], firing, START + 600)[0]!.firing, []);
 });
 
@@ -205,8 +165,6 @@ test("a full validated scrape carries the halt series into the evaluator label-f
 test("sustained halt tickets end to end from a real scrape shape and a labeled scrape is rejected whole", () => {
   const hostile = "example.invalid/member/123?halt=operator-note";
   const base = metricsBody().split("\n").filter((line) => !line.startsWith(SERIES));
-  // A scrape carrying a labeled halt row is rejected whole, before any
-  // state write, rather than evaluated with the label intact.
   assert.equal(parseAlertScrape([...base, `${SERIES}{reason="https://${hostile}"} 1`].join("\n")), null);
   const scrape = (value: number) => parseAlertScrape([...base, `${SERIES} ${value}`].join("\n"));
   let state = EMPTY_STATE;

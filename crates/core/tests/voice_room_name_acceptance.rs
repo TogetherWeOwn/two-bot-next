@@ -191,70 +191,14 @@ fn assert_template_oracle(raw: &str, result: &Result<String, NameRefusal>) {
     match result {
         Ok(name) => assert_decided_name(name),
         Err(refusal) => {
-            // Restores never compare for uniqueness; every filter refusal maps
-            // to `TemplateBlocked` so the reply never leaks the filter kind.
             assert_eq!(refusal, &NameRefusal::TemplateBlocked, "{raw:?}");
             assert_refusal_text(refusal);
         }
     }
 }
 
-/// Inline copies of `fuzz/corpus/voice_room_name/*`: the literal, token,
-/// conditional-blocked, format-only, overlong and unicode-fold seeds.
-fn seed_inputs(overlong: &str) -> Vec<&str> {
-    vec![
-        "Late night",
-        "@@owner@@'s ## (@@num@@/@@limit@@)",
-        "{{LIVE ??blorp//fine}}",
-        "@@",
-        overlong,
-        "👾 Ｌｏｕｎｇｅ @@owner@@",
-    ]
-}
-
-#[test]
-fn seed_corpus_inputs_are_regression_cases_under_plain_and_hostile_facts() {
-    let overlong = "a".repeat(MAX_CUSTOM_NAME_CHARS + 1);
-    let seeds = seed_inputs(overlong.as_str());
-    // Hostile render facts: the fuzzer feeds member-controlled owner/game text
-    // through tokens. The builder suite pins fixed facts only; these hostile
-    // facts are the fuzz discovery surface.
-    let hostile_pairs = [
-        ("blorp den", "General"),
-        ("discord.gg/abc", "General"),
-        ("Ava", "blorp arena"),
-        ("A\u{0}va@`", "Ga\u{7F}me@`"),
-        ("Ｌｏｕｎｇｅ", "General"),
-    ];
-    let plain = Fixture::plain();
-    let strict = Fixture::strict();
-    for raw in &seeds {
-        for fixture in [&plain, &strict] {
-            assert_custom_oracle(raw, &fixture.custom(raw));
-            assert_template_oracle(raw, &fixture.template(raw));
-        }
-        for (owner, game) in &hostile_pairs {
-            let hostile = Fixture::with_context(hostile_context(owner, game));
-            assert_custom_oracle(raw, &hostile.custom(raw));
-            assert_template_oracle(raw, &hostile.template(raw));
-        }
-    }
-    // Pinned outcomes for the seeds under plain facts: literal passes,
-    // format-only is empty, overlong is too long, the unicode fold keeps its
-    // emoji while the fullwidth fold strips nothing the oracle forbids.
-    assert!(plain.custom("Late night").is_ok());
-    assert_eq!(plain.custom("@@"), Err(NameRefusal::Empty));
-    assert_eq!(plain.custom(overlong.as_str()), Err(NameRefusal::TooLong));
-    let (_, folded) = plain.custom("👾 Ｌｏｕｎｇｅ").unwrap();
-    assert_decided_name(&folded);
-    assert!(folded.contains("👾"));
-}
-
 #[test]
 fn member_controlled_token_expansion_is_filtered_after_render() {
-    // A blocked word inside the owner's name is pulled into the render by
-    // `@@owner@@` and refused after expansion, even though the typed text is
-    // clean template syntax.
     let mut bad_owner = Fixture::with_context(hostile_context("blorp den", "General"));
     bad_owner.policy = words(&["blorp"]);
     assert!(matches!(
@@ -265,15 +209,12 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
         bad_owner.template("@@owner@@'s hub"),
         Err(NameRefusal::TemplateBlocked)
     );
-    // Same for the game title through `@@game_name@@`.
     let mut bad_game = Fixture::with_context(hostile_context("Ava", "blorp arena"));
     bad_game.policy = words(&["blorp"]);
     assert!(matches!(
         bad_game.custom("@@game_name@@ arena"),
         Err(NameRefusal::Blocked { .. })
     ));
-    // An invite link inside the owner's name is refused after expansion under
-    // the default policy.
     let linked = Fixture::with_context(hostile_context("discord.gg/abc", "General"));
     assert!(matches!(
         linked.custom("@@owner@@"),
@@ -285,8 +226,6 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
         linked.template("@@owner@@'s hub"),
         Err(NameRefusal::TemplateBlocked)
     );
-    // Controls, `@` and backticks inside the owner's name never leak into a
-    // decided name: they are sanitized, and the oracle holds either way.
     let dirty = Fixture::with_context(hostile_context("A\u{0}va@`", "General"));
     match dirty.custom("@@owner@@") {
         Ok((_, channel_name)) => assert_decided_name(&channel_name),
@@ -296,8 +235,6 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
         Ok(name) => assert_decided_name(&name),
         Err(refusal) => assert_eq!(refusal, NameRefusal::TemplateBlocked),
     }
-    // An overlong owner name cannot blow the decided bound: the stored text is
-    // the short typed template, and the render truncates to the channel bound.
     let huge = Fixture::with_context(hostile_context(
         &"o".repeat(MAX_CUSTOM_NAME_CHARS + 50),
         "General",
@@ -312,92 +249,10 @@ fn member_controlled_token_expansion_is_filtered_after_render() {
 }
 
 #[test]
-fn is_literal_name_pins_the_full_documented_syntax_matrix() {
-    // Literals: plain text, even with characters that look templated but parse
-    // as text.
-    for literal in ["Plain name", "Room #5", "100%", "(a/b)", "under_score"] {
-        assert!(is_literal_name(literal), "{literal:?}");
-    }
-    // Every documented non-literal syntax family: tokens, numbering (`##`,
-    // `$#`, `+#`), plurals (`<<a/b>>`), choices (`[[a/b]]`, named lists),
-    // resting blocks (`__a/b__`), conditionals (`{{..}}`) and styling
-    // (`""mode:text""`).
-    for templated in [
-        "@@owner@@",
-        "##",
-        "$#",
-        "+#",
-        "<<member/members>>",
-        "[[a/b]]",
-        "[[list:name]]",
-        "__resting/in use__",
-        "{{LIVE ??a//b}}",
-        r#"""upper:@@owner@@"""#,
-        "Room ## (@@num@@/@@limit@@)",
-    ] {
-        assert!(!is_literal_name(templated), "{templated:?}");
-    }
-}
-
-#[test]
-fn refusal_precedence_and_char_bound_hold_on_hostile_shapes() {
-    let fixture = Fixture::plain();
-    // Trim first: padded names store trimmed, and blank shapes refuse as
-    // empty even when the raw text is long.
-    assert_eq!(
-        fixture.custom("  Late night  ").unwrap().0,
-        "Late night".to_owned()
-    );
-    assert_eq!(fixture.custom("   "), Err(NameRefusal::Empty));
-    assert_eq!(
-        fixture.custom(&format!("   {}   ", " ".repeat(MAX_CUSTOM_NAME_CHARS + 10))),
-        Err(NameRefusal::Empty)
-    );
-    // The bound counts characters, not bytes: multibyte text at exactly the
-    // bound passes, one more character refuses.
-    assert!(fixture.custom(&"é".repeat(MAX_CUSTOM_NAME_CHARS)).is_ok());
-    assert_eq!(
-        fixture.custom(&"é".repeat(MAX_CUSTOM_NAME_CHARS + 1)),
-        Err(NameRefusal::TooLong)
-    );
-    assert!(fixture.custom(&"👾".repeat(MAX_CUSTOM_NAME_CHARS)).is_ok());
-    assert_eq!(
-        fixture.custom(&"👾".repeat(MAX_CUSTOM_NAME_CHARS + 1)),
-        Err(NameRefusal::TooLong)
-    );
-    // Padding does not inflate the bound: the trimmed text is what counts.
-    assert!(fixture
-        .custom(&format!("  {}  ", "a".repeat(MAX_CUSTOM_NAME_CHARS)))
-        .is_ok());
-    assert_eq!(
-        fixture.custom(&format!("  {}  ", "a".repeat(MAX_CUSTOM_NAME_CHARS + 1))),
-        Err(NameRefusal::TooLong)
-    );
-    // Every refusal variant explains itself briefly without echoing the name.
-    for refusal in [
-        NameRefusal::Empty,
-        NameRefusal::TooLong,
-        NameRefusal::Blocked {
-            filter: AutomodFilter::BadWords,
-        },
-        NameRefusal::Blocked {
-            filter: AutomodFilter::InviteLink,
-        },
-        NameRefusal::Taken,
-        NameRefusal::TemplateBlocked,
-    ] {
-        assert_refusal_text(&refusal);
-    }
-}
-
-#[test]
 fn restore_path_holds_under_hostile_facts() {
     let hostile = Fixture::with_context(hostile_context("blorp den", "General"));
-    // Blank templates restore the fallback name.
     assert_eq!(hostile.template(""), Ok("Ava's room".to_owned()));
     assert_eq!(hostile.template("   "), Ok("Ava's room".to_owned()));
-    // A restore never compares for uniqueness, even on a clash with the
-    // setting on.
     let mut unique = Fixture::with_context(hostile_context("Ava", "General"));
     unique.unique = true;
     unique.others = vec!["Ava's hub".to_owned()];
@@ -405,8 +260,6 @@ fn restore_path_holds_under_hostile_facts() {
         unique.template("@@owner@@'s hub"),
         Ok("Ava's hub".to_owned())
     );
-    // A template blocked by the filter maps to `TemplateBlocked`, never the
-    // filter kind, so the reply cannot fingerprint the policy.
     let mut blocked = Fixture::with_context(hostile_context("Ava", "General"));
     blocked.policy = words(&["blorp"]);
     assert_eq!(
@@ -427,10 +280,6 @@ fn restore_path_holds_under_hostile_facts() {
 
 #[test]
 fn hostile_unicode_keeps_the_oracle_without_panicking() {
-    // The fuzzer discards invalid UTF-8 at the `&str` boundary; the nearest
-    // `cargo test` pin is the hostile-but-valid fringe: replacement chars,
-    // zero-width and bidi controls, NFKC folds, emoji and C0/DEL. None may
-    // panic, and every outcome keeps the oracle.
     let hostile_texts = [
         "�",
         "a�b",

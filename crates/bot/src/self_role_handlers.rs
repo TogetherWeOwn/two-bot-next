@@ -159,7 +159,6 @@ impl SelfRoleService {
         let gates = match SelfRoleGates::from_env() {
             Ok(gates) => gates,
             Err(err) => {
-                // Parked, not ignored: old panels stay unserved until fixed.
                 tracing::error!(
                     error = %err,
                     "TWO_SELF_ROLE_PANELS or TWO_SELF_ROLE_DRY_RUN invalid; self-roles disabled"
@@ -361,7 +360,6 @@ impl SelfRoleService {
         }
         let panels = self.live_panels();
         let Some(panel) = panels.iter().find(|p| p.id == parsed.panel_id) else {
-            // Parses, but names no live panel: the panel was removed.
             return true;
         };
         let Some(message) = interaction.message.as_ref() else {
@@ -374,12 +372,9 @@ impl SelfRoleService {
             return false;
         }
         if message.id.get().to_string() != panel.message_id {
-            // Same panel, new source message in any channel: the panel moved
-            // on and this press is on its former source.
             return true;
         }
         if message.channel_id.get().to_string() != panel.channel_id {
-            // Live message id in the wrong channel: spoofed, not stale.
             return false;
         }
         match (panel.mode, data.component_type, parsed.option_key) {
@@ -446,8 +441,6 @@ impl SelfRoleService {
     }
 
     pub async fn handle(&self, input: &SelfRoleInput) -> SelfRoleResult {
-        // Pin the catalogue and revision together. The store rechecks this
-        // revision under the settings writer lock before creating durable work.
         let snapshot = self.live_source().map(|live| live.snapshot());
         let panels =
             panels_from_snapshot(&self.runtime.guild_id, &self.panels, snapshot.as_deref());
@@ -524,8 +517,6 @@ impl SelfRoleService {
             }
             .into_iter();
             for slot in 0..budget {
-                // Alternate each complete start-panel rotation, not sweep
-                // parity (which would pin a panel's priority for even counts).
                 let terminal_first = (sweep / panels.len() + slot) % 2 == 1;
                 let next = if terminal_first {
                     terminal
@@ -575,6 +566,7 @@ impl SelfRoleService {
             }
             Err(error) => {
                 warn!(?error, event_id = %event_id, "self-role admission unresolved");
+                two_bot_core::interaction_scope::record_failure("self_role_pending");
                 return SelfRoleResult::Pending;
             }
         };
@@ -610,6 +602,7 @@ impl SelfRoleService {
                 }
                 warn!(?error, event_id = %event_id, "self-role execution unresolved");
                 self.runtime.park(&mut prepared).await;
+                two_bot_core::interaction_scope::record_failure("self_role_pending");
                 SelfRoleResult::Pending
             }
         }

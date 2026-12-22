@@ -1,4 +1,3 @@
-/** Local workerd acceptance with a mocked mapping store; no deployed services. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -10,8 +9,6 @@ const handler = stripTypeScriptTypes(
   readFileSync(new URL("../src/redirect.ts", import.meta.url), "utf8"),
 );
 
-// Only this fixture accepts a synthetic clock header. Both the handler and
-// cache are the production implementation, running inside one workerd isolate.
 const fixture = `${handler}
 let now = 0;
 const misses = new RedirectMissCache({ ttlMs: 5000, maxEntries: 2 }, () => now);

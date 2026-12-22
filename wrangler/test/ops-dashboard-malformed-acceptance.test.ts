@@ -1,31 +1,3 @@
-/**
- * Protected acceptance suite: malformed ops-summary reports.
- *
- * Drives the actually served dashboard page script (fetched through the
- * Worker, executed in a Node VM) with queued summary responses. The
- * contract under test:
- *
- * - A malformed readiness JSON shape (null component entries, null job
- *   values, non-pair component entries, a non-object report) settles the
- *   poll without an unhandled rejection.
- * - A malformed report replaces any previously rendered readiness with an
- *   explicit failure state: the summary carries the page's existing
- *   failure styling (`class="bad"`) plus unavailable/invalid/failed text,
- *   and shows neither the READY nor the NOT READY heading.
- * - The `updated <timestamp>` status is written only after a report has
- *   been successfully validated and rendered, so a malformed report never
- *   leaves the previous READY result displayed as current.
- * - The next valid poll recovers in the same page session, with no
- *   reconnect, and every poll keeps sending both service-token headers.
- * - Valid 200 READY, valid 503 NOT READY, escaped dynamic text and the
- *   existing non-JSON failure line are unchanged (the control tests).
- *
- * Synthetic stubs only — no endpoint, database, credential or deployment
- * is contacted.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-dashboard-malformed-acceptance.test.ts
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -75,7 +47,6 @@ async function servedPageScript(): Promise<string> {
 type QueuedResponse = {
   status: number;
   contentType: string;
-  /** Value returned by `res.json()`; omit to make `res.json()` throw. */
   data?: unknown;
 };
 
@@ -146,9 +117,6 @@ function runPageScript(script: string, queue: QueuedResponse[]) {
     console,
   };
   vm.createContext(sandbox);
-  // Expose poll for the drive below; the served-script parse surface is
-  // covered by the existing dashboard suite, so appending this hook cannot
-  // hide a SyntaxError in the raw script.
   vm.runInContext(`${script}\n;globalThis.__hook = { poll };`, sandbox);
   const hook = vm.runInContext("__hook", sandbox) as { poll: () => Promise<void> };
   return { elements, listeners, hook, fetchCalls };
@@ -204,8 +172,6 @@ function assertServiceTokenHeaders(
     );
   }
 }
-
-// --- Controls: behavior that must stay unchanged (green before the fix) ---
 
 test("control: valid 200 renders READY and stamps updated", async () => {
   const script = await servedPageScript();
@@ -270,8 +236,6 @@ test("control: non-JSON 401 keeps the existing failure line", async () => {
   );
 });
 
-// --- Malformed shapes from a clean slate ---
-
 const MALFORMED: { name: string; data: unknown }[] = [
   {
     name: "null component entry",
@@ -325,8 +289,6 @@ test("malformed 503 (null component entry) is a failure state, not NOT READY", a
   assertExplicitFailureState(elements, "malformed 503");
 });
 
-// --- Stale-readiness replacement and next-poll recovery ---
-
 for (const { name, data } of MALFORMED.slice(0, 2)) {
   test(`stale READY is replaced when the next poll is malformed (${name})`, async () => {
     const script = await servedPageScript();
@@ -371,7 +333,6 @@ test("next valid poll recovers after a malformed report without reconnecting", a
   await assert.doesNotReject(hook.poll(), "malformed poll must settle");
   assertExplicitFailureState(elements, "malformed poll");
 
-  // Same page session, same poll function: no Connect click, no reload.
   await assert.doesNotReject(hook.poll());
   assertReady(elements, "recovery poll");
   assert.ok(

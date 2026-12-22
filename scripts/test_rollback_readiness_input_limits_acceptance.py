@@ -1,16 +1,3 @@
-"""Protected offline acceptance contract for rollback-readiness input budgets.
-
-Breaks caught: missing cumulative gzip budget, cap-after-parse/read-all file
-handling, character-count instead of byte-count limits, exclusive boundaries,
-and unvalidated createdAt text reaching verdict output. No production changes.
-
-The Builder supplies DECOMPRESSED_CAP, SEQUENCES_FILE_CAP and CONFIG_FILE_CAP
-module constants. Tests lower them to 8 KiB to exercise real gzip/files cheaply;
-create=True lets the unimplemented baseline reach behavioral assertions rather
-than fail importing a missing constant. Production defaults are not prescribed.
-Fixed refusal messages below are the output contract, never parser/input text.
-"""
-
 import builtins
 import contextlib
 import gzip
@@ -95,7 +82,6 @@ class RollbackInputLimitsAcceptanceTests(unittest.TestCase):
         lines = archive_lines(manifest())
         raw = b"\n".join(lines) + b"\n"
         self.assertLessEqual(len(raw), size)
-        # Whitespace in a row line preserves both JSON and end/count semantics.
         lines[1] += b" " * (size - len(raw))
         return b"\n".join(lines) + b"\n"
 
@@ -187,7 +173,6 @@ class RollbackInputLimitsAcceptanceTests(unittest.TestCase):
         self.assert_refuses("manifest", STREAM_REASON)
 
     def test_per_line_cap_remains_enforced_below_total_budget(self):
-        # Both lines are individually valid JSON; only the row exceeds LINE_CAP.
         raw = self.sized_archive(4096)
         self.write_archive(raw)
         with mock.patch.object(probe, "LINE_CAP", 1024):

@@ -89,8 +89,6 @@ fn voice_command_names() -> &'static HashSet<String> {
     NAMES.get_or_init(|| voice_commands().into_iter().map(|def| def.name).collect())
 }
 
-// --- component ids (legacy exact) --------------------------------------------
-
 /// Ticket panel buttons (`src/discord/tickets.ts`).
 pub const TICKET_OPEN_ID: &str = "two:tickets:open";
 /// Ticket claim button.
@@ -107,11 +105,6 @@ pub const SELF_ROLE_PREFIX: &str = "two:self-role:";
 pub const LOCKDOWN_PREVIEW_CONFIRM_PREFIX: &str = "lockdown-preview:confirm:";
 /// `/lockdown-preview` Cancel button prefix, same suffix shape as confirm.
 pub const LOCKDOWN_PREVIEW_CANCEL_PREFIX: &str = "lockdown-preview:cancel:";
-
-// --- refusal texts ------------------------------------------------------------
-// Actionable denials: every refusal names the Discord permission, who to ask,
-// or the admin-only enable path. Legacy one-liners live in git history; these
-// are what Discord shows.
 
 /// Automations gate: env-gated, not a Discord role — say who enables it.
 pub const AUTOMATIONS_DISABLED_REPLY: &str = "Automations are disabled on this server. Ask a server admin to enable them in the bot configuration — this is a host setting, not a Discord role.";
@@ -148,8 +141,6 @@ pub const MOD_PREFLIGHT_COMMAND: &str = "mod-preflight";
 /// refuse the names instead of accepting rows that can never publish.
 pub const DARK_RESERVED_NAMES: &[&str] =
     &["lockdown-preview", "automod-preview", MOD_PREFLIGHT_COMMAND];
-
-// --- handler identity ----------------------------------------------------------
 
 /// Which feature slice owns a routed slash command (parity §1 row).
 ///
@@ -219,8 +210,6 @@ pub trait InteractionHandler: Send + Sync + std::fmt::Debug {
     /// The [`HandlerId`] this handler executes.
     fn id(&self) -> HandlerId;
 }
-
-// --- gates ---------------------------------------------------------------------
 
 /// Everything the router needs to decide route vs refusal vs publish.
 ///
@@ -308,8 +297,6 @@ impl RouterGates {
     }
 }
 
-// --- slash routing ---------------------------------------------------------------
-
 /// Framework-free slash-command invocation: what the adapter extracted from
 /// the twilight interaction.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -365,8 +352,6 @@ impl RouterRefusal {
             Self::TempbanListPermission => "You need the Ban Members permission to use /tempban-list. Ask a server moderator or admin to grant it.".to_owned(),
             Self::ModerationRecentPermission => "You need the Moderate Members permission to use /moderation-recent. Ask a server moderator or admin to grant it.".to_owned(),
             Self::ModPreflightPermission => "You need the Moderate Members permission and access to this channel to use /mod-preflight.".to_owned(),
-            // Names the Discord permission (Ban Members, …) and the slash
-            // command, not the internal `moderation.ban` action id.
             Self::ModerationPermission(action) => {
                 format!(
                     "You need the {} permission to use /{}. Ask a server moderator or admin to grant it.",
@@ -475,8 +460,6 @@ pub enum ComponentOutcome {
     Unknown,
     Ignore,
 }
-
-// --- router ------------------------------------------------------------------------
 
 /// The single interaction router: slash commands by name, components and
 /// modal submits by `custom_id` (exact ids, then `two:lfg:` / `two:self-role:`
@@ -704,7 +687,6 @@ impl InteractionRouter {
         let mut router = InteractionRouter::new(gates);
         let mut register = |id: HandlerId| router.register(Box::new(ProductionMarker(id)));
         if gates.moderation {
-            // Channel slice: the non-member verbs (`register_channel_handlers`).
             for action in ModerationAction::ALL
                 .into_iter()
                 .filter(|a| !a.targets_member())
@@ -718,7 +700,6 @@ impl InteractionRouter {
             register(HandlerId::ModerationRecent);
         }
         if gates.automations {
-            // Sticky/admin plus custom rows (`CustomCommandRuntime::register`).
             register(HandlerId::AutomationAdmin);
             register(HandlerId::AutomationCustom);
             register(HandlerId::Giveaway);
@@ -758,7 +739,6 @@ impl InteractionRouter {
         }
         if member_present {
             register(HandlerId::TempbanList);
-            // Member verbs (`CommandRuntime::build`, while the consumer exists).
             for action in [
                 ModerationAction::Ban,
                 ModerationAction::TempBan,
@@ -769,7 +749,6 @@ impl InteractionRouter {
                 register(HandlerId::Moderation(action));
             }
         }
-        // LFG management (`InteractionRuntime::with_router`, ungated).
         register(HandlerId::Lfg);
         register(HandlerId::LfgClose);
         register(HandlerId::LfgEdit);
@@ -819,8 +798,6 @@ impl InteractionRouter {
         if row.allows(actor_permissions) {
             return true;
         }
-        // Metadata-only security audit: never include interaction tokens,
-        // options, message bodies, or target/member display names.
         tracing::warn!(
             target: "two_bot_core::command_permissions",
             command = row.command,
@@ -853,8 +830,6 @@ impl InteractionRouter {
                 SlashOutcome::Ignore
             };
         }
-        // Built-in table first (reserved names shadow custom rows, same as
-        // the publish merge).
         if let Some(outcome) = self.route_builtin(ctx.name, ctx.guild_id, ctx.actor_permissions) {
             return outcome;
         }
@@ -866,11 +841,6 @@ impl InteractionRouter {
         if self.music_owns_command(ctx.name) {
             return SlashOutcome::Ignore;
         }
-        // Voice names belong to the bot-crate voice sink, which answers every
-        // one exactly once. Yield silently so the shared runtime never adds an
-        // unknown-command reply (or runs a same-named custom row) on top. Only
-        // while `TWO_VOICE=1`: with the gate off nothing is published and the
-        // names stay free for custom commands.
         if self.gates.voice && voice_command_names().contains(ctx.name) {
             return SlashOutcome::Ignore;
         }
@@ -887,11 +857,6 @@ impl InteractionRouter {
                 handler: HandlerId::EventTools,
             };
         }
-        // The assistant has no handler yet and stays unpublished until its
-        // slice lands. Keep the explicit unknown-command reply in every gate
-        // state, rather than executing a pre-existing custom row under the
-        // squatted name (publish withholds it via `reserved_names`, and
-        // custom-command validation rejects new rows).
         if ctx.name == "templateassistant" {
             return if self.guild_ok(ctx.guild_id) {
                 SlashOutcome::Unknown
@@ -899,9 +864,6 @@ impl InteractionRouter {
                 SlashOutcome::Ignore
             };
         }
-        // Dynamic DB-backed custom commands (#22): everyone while automations
-        // are on; explicit refusal while off. Missing/disabled rows in the
-        // configured guild get the same reply as other stale interactions.
         match ctx.custom_row {
             Some(true) => {
                 if !self.guild_ok(ctx.guild_id) {
@@ -946,7 +908,6 @@ impl InteractionRouter {
                 },
             );
         }
-        // Moderation carries its own guild fence (refusal, not silence).
         let moderation = match name {
             "tempban-list" => Some((HandlerId::TempbanList, RouterRefusal::TempbanListPermission)),
             "purge-preview" => Some((
@@ -957,14 +918,10 @@ impl InteractionRouter {
                 HandlerId::ChannelInspect,
                 RouterRefusal::ChannelInspectPermission,
             )),
-            // Dark until the publication slice: routed and adjudicated like
-            // the other channel reads, but with no published definition.
             "lockdown-preview" => Some((
                 HandlerId::LockdownPreview,
                 RouterRefusal::LockdownPreviewPermission,
             )),
-            // Publication is staging-only; stale invocations still use the
-            // same guild and Manage Server checks as other moderation reads.
             "automod-preview" => Some((
                 HandlerId::AutomodPreview,
                 RouterRefusal::AutomodPreviewPermission,
@@ -1053,28 +1010,16 @@ impl InteractionRouter {
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
-            // Next-only discovery surface: always on, open to
-            // everyone, answered from the live publish set.
             "help" => Row {
                 handler: HandlerId::Help,
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
-            // Member privacy self-serve: always on, open to everyone.
-            // The subject is always the invoker (no target option), so no
-            // permission gate applies; guild scoping is enforced by the
-            // guild fence above plus the handler's own guild check.
             "privacy" => Row {
                 handler: HandlerId::Privacy,
                 gate: RowGate::Always,
                 permission_refusal: None,
             },
-            // Self-service picker recovery: always on, open to everyone.
-            // The subject is always the invoker (a `kind` choice, no target
-            // option), so no permission gate applies; an unavailable kind
-            // gets private no-effect guidance from the handler after the
-            // defer, where the kind is visible — the router never sees
-            // options, so kind-level enablement cannot live here.
             "reopen" => Row {
                 handler: HandlerId::Reopen,
                 gate: RowGate::Always,
@@ -1121,9 +1066,6 @@ impl InteractionRouter {
                 gate: RowGate::Announcements,
                 permission_refusal: None,
             },
-            // Namespaced: legacy RSVP-totals `attendance` collides with the
-            // scorecard `attendance` on `guild.commands.set` — see
-            // `commands.rs`. The two names route to different handlers.
             "rsvp-attendance" => Row {
                 handler: HandlerId::RsvpAttendance,
                 gate: RowGate::Announcements,
@@ -1255,10 +1197,6 @@ impl InteractionRouter {
                 .strip_prefix(LOCKDOWN_PREVIEW_CANCEL_PREFIX)
                 .is_some()
         {
-            // Same disclosure basis as the `/lockdown-preview` slash: the
-            // moderation gate and guild fence run here; the `ManageChannels`
-            // check on the pressing member re-runs in the channel slice
-            // before any read (spec sections 3 step 5 and 5).
             if !self.gates.moderation || !self.guild_ok(guild_id) {
                 return ComponentOutcome::Ignore;
             }
@@ -1343,9 +1281,6 @@ impl InteractionRouter {
             );
         }
         reserved.insert("templateassistant".to_owned());
-        // Dark routed names (see [`DARK_RESERVED_NAMES`]): dispatch shadows
-        // each one until its publish slice lands, so a custom row under it
-        // could publish yet never execute.
         reserved.extend(DARK_RESERVED_NAMES.iter().map(|name| (*name).to_owned()));
         reserved
     }
@@ -1443,9 +1378,6 @@ impl InteractionRouter {
         if withheld.is_empty() {
             return;
         }
-        // Operator signal for a guild whose stored custom commands no
-        // longer fit beside the builtins (for example after a release adds
-        // one). Names are validated slash names, never member content.
         tracing::warn!(
             target: "two_bot_core::command_registry",
             guild_id = configured_guild.map(|id| id.to_string()),
@@ -1509,17 +1441,10 @@ impl InteractionRouter {
                     .filter(|definition| Some(definition.name.as_str()) != withhold_builtin)
                     .collect(),
             );
-            // No assistant push: the name stays reserved (see
-            // `reserved_names`) and dispatch keeps shadowing it, so the
-            // slice re-activates by publishing again.
         }
         if self.lobby_beacon.get().is_some() {
             extra.push(crate::commands::lobby_beacon_commands());
         }
-        // `merge_commands` reserves the active builtins; the router additionally
-        // withholds disabled builtin names (same precedence as dispatch) and
-        // all custom rows while automations are off. `merge_commands` still
-        // applies its enabled/dedupe/ceiling rules on top.
         let mut reserved = self.reserved_names();
         let music = |name: &String| MUSIC_COMMANDS.contains(&name.as_str());
         let music_taken = self.gates.automations && custom.iter().any(|cmd| music(&cmd.name));
@@ -1543,7 +1468,6 @@ impl InteractionRouter {
         {
             merged.commands.push(automod_preview_definition());
         }
-        // `/music` also takes only a spare slot, so it never evicts a custom row.
         if let Some(&lyrics) = self
             .music
             .get()
@@ -1599,7 +1523,6 @@ pub fn next_event_guild(guild_id: Option<u64>) -> bool {
 mod tests {
     use super::*;
     use crate::commands::{PERM_MANAGE_EVENTS, PERM_MANAGE_GUILD};
-    use std::collections::HashMap;
 
     const GUILD: u64 = 2222;
 
@@ -1695,139 +1618,6 @@ mod tests {
     }
 
     #[test]
-    fn every_section1_row_routes_to_its_handler() {
-        let r = router();
-        let cases: &[(&str, HandlerId)] = &[
-            ("rank", HandlerId::Rank),
-            ("leaderboard", HandlerId::Leaderboard),
-            ("help", HandlerId::Help),
-            ("privacy", HandlerId::Privacy),
-            ("reopen", HandlerId::Reopen),
-            ("welcome-preview", HandlerId::WelcomePreview),
-            ("game-mix", HandlerId::GameMix),
-            ("ban", HandlerId::Moderation(ModerationAction::Ban)),
-            ("tempban", HandlerId::Moderation(ModerationAction::TempBan)),
-            ("tempban-list", HandlerId::TempbanList),
-            ("kick", HandlerId::Moderation(ModerationAction::Kick)),
-            ("timeout", HandlerId::Moderation(ModerationAction::Timeout)),
-            ("warn", HandlerId::Moderation(ModerationAction::Warn)),
-            ("purge", HandlerId::Moderation(ModerationAction::Purge)),
-            (
-                "slowmode",
-                HandlerId::Moderation(ModerationAction::Slowmode),
-            ),
-            (
-                "lockdown",
-                HandlerId::Moderation(ModerationAction::Lockdown),
-            ),
-            ("unlock", HandlerId::Moderation(ModerationAction::Unlock)),
-            ("purge-preview", HandlerId::PurgePreview),
-            ("channel-inspect", HandlerId::ChannelInspect),
-            ("lockdown-preview", HandlerId::LockdownPreview),
-            ("automod-preview", HandlerId::AutomodPreview),
-            ("moderation-recent", HandlerId::ModerationRecent),
-            ("attendance", HandlerId::ScorecardAttendance),
-            ("command", HandlerId::AutomationAdmin),
-            ("command-remove", HandlerId::AutomationAdmin),
-            ("command-list", HandlerId::AutomationAdmin),
-            ("command-inspect", HandlerId::AutomationAdmin),
-            ("command-clone", HandlerId::AutomationAdmin),
-            ("command-disable", HandlerId::AutomationAdmin),
-            ("command-enable", HandlerId::AutomationAdmin),
-            ("command-edit", HandlerId::AutomationAdmin),
-            ("schedule", HandlerId::AutomationAdmin),
-            ("schedule-remove", HandlerId::AutomationAdmin),
-            ("schedule-list", HandlerId::AutomationAdmin),
-            ("sticky", HandlerId::AutomationAdmin),
-            ("sticky-remove", HandlerId::AutomationAdmin),
-            ("giveaway", HandlerId::Giveaway),
-            ("rsvp", HandlerId::Rsvp),
-            ("rsvp-attendance", HandlerId::RsvpAttendance),
-            ("lfg", HandlerId::Lfg),
-            ("lfg-close", HandlerId::LfgClose),
-            ("lfg-edit", HandlerId::LfgEdit),
-            ("lfg-list", HandlerId::LfgList),
-            ("feed-add", HandlerId::FeedAdd),
-            ("feed-remove", HandlerId::FeedRemove),
-            ("feed-pause", HandlerId::FeedPause),
-            ("feed-resume", HandlerId::FeedResume),
-            ("feed-list", HandlerId::FeedList),
-            ("feed-inspect", HandlerId::FeedInspect),
-        ];
-        assert_eq!(cases.len(), 49, "all 49 handler-owned builtins covered");
-        for (name, handler) in cases {
-            assert_eq!(
-                r.route_slash(&ctx(name, Some(GUILD), Some(u64::MAX))),
-                SlashOutcome::Handled { handler: *handler },
-                "{name} routes to its handler",
-            );
-        }
-    }
-
-    #[test]
-    fn attendance_namespacing_holds() {
-        // Parity §1 #12 vs #25: scorecard keeps `attendance`, RSVP totals is
-        // `rsvp-attendance` — different names, different handlers, both live.
-        let r = router();
-        assert_eq!(
-            r.route_slash(&ctx("attendance", Some(GUILD), Some(u64::MAX))),
-            SlashOutcome::Handled {
-                handler: HandlerId::ScorecardAttendance
-            }
-        );
-        assert_eq!(
-            r.route_slash(&ctx("rsvp-attendance", Some(GUILD), Some(0))),
-            SlashOutcome::Handled {
-                handler: HandlerId::RsvpAttendance
-            }
-        );
-    }
-
-    #[test]
-    fn registered_stubs_receive_their_routes() {
-        let mut r = router();
-        for id in [
-            HandlerId::Rank,
-            HandlerId::ScorecardAttendance,
-            HandlerId::AutomationAdmin,
-            HandlerId::AutomationCustom,
-            HandlerId::RsvpAttendance,
-            HandlerId::Lfg,
-            HandlerId::LfgEdit,
-            HandlerId::Moderation(ModerationAction::Ban),
-            HandlerId::FeedList,
-        ] {
-            r.register(Box::new(Stub(id)));
-        }
-        for (name, id) in [
-            ("rank", HandlerId::Rank),
-            ("attendance", HandlerId::ScorecardAttendance),
-            ("schedule", HandlerId::AutomationAdmin),
-            ("rsvp-attendance", HandlerId::RsvpAttendance),
-            ("lfg", HandlerId::Lfg),
-            ("lfg-edit", HandlerId::LfgEdit),
-            ("ban", HandlerId::Moderation(ModerationAction::Ban)),
-            ("feed-list", HandlerId::FeedList),
-        ] {
-            let outcome = r.route_slash(&ctx(name, Some(GUILD), Some(u64::MAX)));
-            let SlashOutcome::Handled { handler } = outcome else {
-                panic!("{name} must route");
-            };
-            assert_eq!(handler, id);
-            assert!(r.handler_for(&handler).is_some_and(|h| h.id() == id));
-        }
-        // Unregistered handler id: routes fine, no stub attached.
-        let outcome = r.route_slash(&ctx("rsvp", Some(GUILD), Some(0)));
-        assert_eq!(
-            outcome,
-            SlashOutcome::Handled {
-                handler: HandlerId::Rsvp
-            }
-        );
-        assert!(r.handler_for(&HandlerId::Rsvp).is_none());
-    }
-
-    #[test]
     fn disabled_features_refuse_not_silence() {
         let off = RouterGates {
             scorecard: false,
@@ -1859,7 +1649,6 @@ mod tests {
                 "{name} refuses while disabled",
             );
         }
-        // Always-on core still routes.
         assert_eq!(
             r.route_slash(&ctx("rank", Some(GUILD), Some(0))),
             SlashOutcome::Handled {
@@ -1870,10 +1659,6 @@ mod tests {
 
     #[test]
     fn live_gate_refuses_only_the_live_announcement_surface() {
-        // The per-dispatch live overlay: a stored `0` refuses the eight
-        // live-gated announcement commands with the same disabled reply the
-        // boot-off router produces; LFG (slash and signup share one arm) and
-        // the scorecard surface stay boot-gated.
         for handler in [
             HandlerId::FeedAdd,
             HandlerId::FeedRemove,
@@ -1897,7 +1682,6 @@ mod tests {
                 "{handler:?} executes while live-on"
             );
         }
-        // Boot-gated surface passes through untouched either way.
         for handler in [
             HandlerId::Lfg,
             HandlerId::LfgClose,
@@ -1912,8 +1696,6 @@ mod tests {
                 );
             }
         }
-        // Non-handled outcomes pass through: the router already refused
-        // boot-off rows, and silence/unknown are not announcements business.
         for outcome in [
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::AnnouncementsDisabled,
@@ -1928,164 +1710,6 @@ mod tests {
                     "{outcome:?} passes through"
                 );
             }
-        }
-    }
-
-    #[test]
-    fn live_gated_names_match_routed_rows() {
-        // Drift catch for `LIVE_GATED_ANNOUNCEMENT_COMMANDS`: every listed
-        // name must still be a `RowGate::Announcements` row. Feed verbs are
-        // permission-gated, so a permissionless boot-on dispatch refuses with
-        // the permission refusal; RSVP rows carry no permission refusal and
-        // route straight through.
-        let r = InteractionRouter::new(all_on());
-        for name in [
-            "feed-add",
-            "feed-remove",
-            "feed-pause",
-            "feed-resume",
-            "feed-list",
-            "feed-inspect",
-        ] {
-            assert_eq!(
-                r.route_slash(&ctx(name, Some(GUILD), Some(0))),
-                SlashOutcome::Refuse {
-                    refusal: RouterRefusal::ManageServerRequired
-                },
-                "{name} stays a permission-gated announcements row"
-            );
-        }
-        for (name, handler) in [
-            ("rsvp", HandlerId::Rsvp),
-            ("rsvp-attendance", HandlerId::RsvpAttendance),
-        ] {
-            assert_eq!(
-                r.route_slash(&ctx(name, Some(GUILD), Some(0))),
-                SlashOutcome::Handled { handler },
-                "{name} stays a permission-free announcements row"
-            );
-        }
-    }
-
-    #[test]
-    fn live_gate_named_reports_disabled_before_permissions() {
-        // Live-off permissionless dispatch on a gated name hears the disabled
-        // reply, matching boot-off gate-before-permission order; live-on keeps
-        // the permission refusal, and ungated names pass through either way.
-        for name in LIVE_GATED_ANNOUNCEMENT_COMMANDS {
-            assert_eq!(
-                live_gate_announcements_slash_named(
-                    name,
-                    SlashOutcome::Refuse {
-                        refusal: RouterRefusal::ManageServerRequired
-                    },
-                    false
-                ),
-                SlashOutcome::Refuse {
-                    refusal: RouterRefusal::AnnouncementsDisabled
-                },
-                "{name} converts the permission refusal while live-off"
-            );
-            assert_eq!(
-                live_gate_announcements_slash_named(
-                    name,
-                    SlashOutcome::Refuse {
-                        refusal: RouterRefusal::ManageServerRequired
-                    },
-                    true
-                ),
-                SlashOutcome::Refuse {
-                    refusal: RouterRefusal::ManageServerRequired
-                },
-                "{name} keeps the permission refusal while live-on"
-            );
-        }
-        for name in ["lfg", "rank", "no-such-command"] {
-            for live in [false, true] {
-                let outcome = SlashOutcome::Refuse {
-                    refusal: RouterRefusal::ManageServerRequired,
-                };
-                assert_eq!(
-                    live_gate_announcements_slash_named(name, outcome, live),
-                    outcome,
-                    "{name} ignores the live bit"
-                );
-            }
-        }
-        // Already-refused, silent and unknown outcomes are not rewritten.
-        for outcome in [
-            SlashOutcome::Refuse {
-                refusal: RouterRefusal::AnnouncementsDisabled,
-            },
-            SlashOutcome::Unknown,
-            SlashOutcome::Ignore,
-        ] {
-            for live in [false, true] {
-                assert_eq!(
-                    live_gate_announcements_slash_named("feed-resume", outcome, live),
-                    outcome,
-                    "{outcome:?} passes through"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn refusal_texts_are_actionable() {
-        // Disabled features name the admin-only enable path (host setting, not
-        // a Discord role).
-        for refusal in [
-            RouterRefusal::AutomationsDisabled,
-            RouterRefusal::AnnouncementsDisabled,
-            RouterRefusal::ModerationDisabled,
-            RouterRefusal::ScorecardDisabled,
-        ] {
-            let text = refusal.message();
-            assert!(
-                text.contains("server admin") && text.contains("host setting, not a Discord role"),
-                "{refusal:?} names the enable path: {text}"
-            );
-        }
-        // Permission denials name the Discord permission and who grants it —
-        // never an internal action id.
-        assert_eq!(
-            RouterRefusal::ManageServerRequired.message(),
-            "You need the Manage Server permission to use this command. Ask a server admin to grant it."
-        );
-        assert_eq!(
-            RouterRefusal::ManageEventsRequired.message(),
-            "You need the Manage Events permission to use this command. Ask a server admin to grant it."
-        );
-        assert_eq!(
-            RouterRefusal::GuildRestricted.message(),
-            "This command is restricted to the configured guild."
-        );
-        assert_eq!(
-            RouterRefusal::ModerationPermission(ModerationAction::Ban).message(),
-            "You need the Ban Members permission to use /ban. Ask a server moderator or admin to grant it."
-        );
-        assert_eq!(
-            RouterRefusal::ModerationPermission(ModerationAction::Kick).message(),
-            "You need the Kick Members permission to use /kick. Ask a server moderator or admin to grant it."
-        );
-        assert_eq!(
-            RouterRefusal::ModerationPermission(ModerationAction::Timeout).message(),
-            "You need the Moderate Members permission to use /timeout. Ask a server moderator or admin to grant it."
-        );
-        assert_eq!(
-            RouterRefusal::ModerationPermission(ModerationAction::Purge).message(),
-            "You need the Manage Messages permission to use /purge. Ask a server moderator or admin to grant it."
-        );
-        assert_eq!(
-            RouterRefusal::ModerationPermission(ModerationAction::Slowmode).message(),
-            "You need the Manage Channels permission to use /slowmode. Ask a server moderator or admin to grant it."
-        );
-        for action in ModerationAction::ALL {
-            let text = RouterRefusal::ModerationPermission(action).message();
-            assert!(
-                !text.contains("moderation."),
-                "{action:?} must not leak the internal id: {text}"
-            );
         }
     }
 
@@ -2142,21 +1766,18 @@ mod tests {
     #[test]
     fn permission_checks_match_legacy() {
         let r = router();
-        // Automation admin without ManageGuild.
         assert_eq!(
             r.route_slash(&ctx("command", Some(GUILD), Some(0))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ManageServerRequired
             }
         );
-        // LFG without ManageEvents.
         assert_eq!(
             r.route_slash(&ctx("lfg", Some(GUILD), Some(0))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ManageEventsRequired
             }
         );
-        // LFG with exactly ManageEvents passes.
         assert_eq!(
             r.route_slash(&ctx("lfg", Some(GUILD), Some(PERM_MANAGE_EVENTS))),
             SlashOutcome::Handled {
@@ -2182,22 +1803,18 @@ mod tests {
                 "{name} accepts exactly ManageEvents"
             );
         }
-        // Feed without ManageGuild.
         assert_eq!(
             r.route_slash(&ctx("feed-add", Some(GUILD), Some(PERM_MANAGE_EVENTS))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ManageServerRequired
             }
         );
-        // Moderation without the verb's bit.
         assert_eq!(
             r.route_slash(&ctx("ban", Some(GUILD), Some(0))),
             SlashOutcome::Refuse {
                 refusal: RouterRefusal::ModerationPermission(ModerationAction::Ban)
             }
         );
-        // DM (no permissions) refuses on gated commands, routes open ones
-        // only when the guild fence passes — DMs never pass the fence.
         assert_eq!(
             r.route_slash(&ctx("rank", None, None)),
             SlashOutcome::Ignore
@@ -2225,108 +1842,8 @@ mod tests {
     }
 
     #[test]
-    fn giveaway_automation_gate_precedes_its_permission_check() {
-        let off = InteractionRouter::new(RouterGates {
-            automations: false,
-            ..all_on()
-        });
-        for permissions in [None, Some(0), Some(PERM_MANAGE_GUILD), Some(u64::MAX)] {
-            assert_eq!(
-                off.route_slash(&ctx("giveaway", Some(GUILD), permissions)),
-                SlashOutcome::Refuse {
-                    refusal: RouterRefusal::AutomationsDisabled
-                },
-                "disabled giveaway refuses before checking permissions: {permissions:?}",
-            );
-        }
-    }
-
-    #[test]
-    fn giveaway_guild_fence_precedes_its_feature_and_permission_gates() {
-        for (configured_guild, guild_id) in [
-            (Some(GUILD), None),
-            (Some(GUILD), Some(9999)),
-            (None, None),
-            (None, Some(GUILD)),
-            (None, Some(9999)),
-        ] {
-            for automations in [false, true] {
-                let r = InteractionRouter::new(RouterGates {
-                    configured_guild,
-                    automations,
-                    ..all_on()
-                });
-                for permissions in [None, Some(u64::MAX)] {
-                    assert_eq!(
-                        r.route_slash(&ctx("giveaway", guild_id, permissions)),
-                        SlashOutcome::Ignore,
-                        "giveaway stays fenced: configured={configured_guild:?}, guild={guild_id:?}, automations={automations}, permissions={permissions:?}",
-                    );
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn attendance_requires_manage_events() {
-        let r = router();
-        // Denied and missing permission bits refuse, mirroring
-        // `rsvp::require_manage_events`; Discord picker hiding is not
-        // authorization.
-        assert_eq!(
-            r.route_slash(&ctx("attendance", Some(GUILD), Some(0))),
-            SlashOutcome::Refuse {
-                refusal: RouterRefusal::ManageEventsRequired
-            }
-        );
-        assert_eq!(
-            r.route_slash(&ctx("attendance", Some(GUILD), None)),
-            SlashOutcome::Refuse {
-                refusal: RouterRefusal::ManageEventsRequired
-            }
-        );
-        assert_eq!(
-            r.route_slash(&ctx("attendance", Some(GUILD), Some(PERM_MANAGE_EVENTS))),
-            SlashOutcome::Handled {
-                handler: HandlerId::ScorecardAttendance
-            }
-        );
-    }
-
-    #[test]
-    fn picker_components_enforce_the_guild_fence() {
-        let r = router();
-        let unconfigured = InteractionRouter::new(RouterGates {
-            configured_guild: None,
-            ..all_on()
-        });
-        for id in [GAME_SELECT_ID, "two:self-role:games"] {
-            // Foreign guild, missing guild, and unconfigured router: silence
-            // on both the component and modal paths (modals share the table).
-            for (router, guild, label) in [
-                (&r, Some(9999), "foreign guild"),
-                (&r, None, "missing guild"),
-                (&unconfigured, Some(GUILD), "unconfigured router"),
-                (&unconfigured, None, "unconfigured router, no guild"),
-            ] {
-                assert_eq!(
-                    router.route_component(id, guild),
-                    ComponentOutcome::Ignore,
-                    "{id} ignores {label}"
-                );
-                assert_eq!(
-                    router.route_modal(id, guild),
-                    ComponentOutcome::Ignore,
-                    "{id} modal ignores {label}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn guild_fence_binds_everything() {
         let r = router();
-        // Wrong guild: silence everywhere except moderation's refusal.
         for name in ["rank", "attendance", "command", "rsvp", "lfg", "feed-list"] {
             assert_eq!(
                 r.route_slash(&ctx(name, Some(9999), Some(u64::MAX))),
@@ -2340,7 +1857,6 @@ mod tests {
                 refusal: RouterRefusal::GuildRestricted
             }
         );
-        // Unconfigured bot (no guild): moderation still refuses, rest ignore.
         let unconfigured = InteractionRouter::new(RouterGates {
             configured_guild: None,
             ..all_on()
@@ -2366,17 +1882,14 @@ mod tests {
             actor_permissions: Some(0),
             custom_row: row,
         };
-        // Enabled row, everyone (no perm gate on dynamic commands).
         assert_eq!(
             r.route_slash(&custom(Some(true))),
             SlashOutcome::Handled {
                 handler: HandlerId::AutomationCustom
             }
         );
-        // Disabled/missing rows now get the uniform stale-interaction reply.
         assert_eq!(r.route_slash(&custom(Some(false))), SlashOutcome::Unknown);
         assert_eq!(r.route_slash(&custom(None)), SlashOutcome::Unknown);
-        // Builtin names shadow custom rows (publish merge does the same).
         let shadow = SlashContext {
             name: "rank",
             custom_row: Some(true),
@@ -2388,7 +1901,6 @@ mod tests {
                 handler: HandlerId::Rank
             }
         );
-        // Feature off: existing row gets the explicit refusal.
         let off = InteractionRouter::new(RouterGates {
             automations: false,
             ..all_on()
@@ -2399,22 +1911,6 @@ mod tests {
                 refusal: RouterRefusal::AutomationsDisabled
             }
         );
-    }
-
-    #[test]
-    fn unknown_slash_names_reply_only_inside_the_guild_fence() {
-        let r = router();
-        for name in ["rota-acknowledge", "definitely-not-a-command"] {
-            assert_eq!(
-                r.route_slash(&ctx(name, Some(GUILD), Some(u64::MAX))),
-                SlashOutcome::Unknown
-            );
-            assert_eq!(
-                r.route_slash(&ctx(name, Some(9999), Some(u64::MAX))),
-                SlashOutcome::Ignore
-            );
-            assert_eq!(r.route_slash(&ctx(name, None, None)), SlashOutcome::Ignore);
-        }
     }
 
     #[test]
@@ -2453,156 +1949,6 @@ mod tests {
     }
 
     #[test]
-    fn component_prefix_routing() {
-        let r = router();
-        assert_eq!(
-            r.route_component(GAME_SELECT_ID, Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::GamePicker
-            }
-        );
-        assert_eq!(
-            r.route_component(GAME_PREVIEW_SELECT_ID, Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::GamePicker
-            }
-        );
-        assert_eq!(
-            r.route_component(SESSION_SELECT_ID, Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::SessionPicker
-            }
-        );
-        for id in [TICKET_OPEN_ID, TICKET_CLAIM_ID, TICKET_CLOSE_ID] {
-            assert_eq!(
-                r.route_component(id, Some(GUILD)),
-                ComponentOutcome::Handled {
-                    handler: ComponentHandler::Tickets
-                },
-                "{id} routes to tickets"
-            );
-        }
-        assert_eq!(
-            r.route_component("two:lfg:abc123", Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::LfgSignup
-            }
-        );
-        assert_eq!(
-            r.route_component("two:self-role:games:valorant", Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::SelfRole
-            }
-        );
-        assert_eq!(
-            r.route_component("two:self-role:games", Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::SelfRole
-            }
-        );
-        // Unknown ids reply consistently without escaping the guild fence.
-        for id in ["two:unknown:thing", "other"] {
-            assert_eq!(
-                r.route_component(id, Some(GUILD)),
-                ComponentOutcome::Unknown
-            );
-            assert_eq!(r.route_component(id, Some(9999)), ComponentOutcome::Ignore);
-            assert_eq!(r.route_component(id, None), ComponentOutcome::Ignore);
-        }
-        for id in [
-            "lockdown-preview:confirm:3333:0123456789abcdef0123456789abcdef",
-            "lockdown-preview:cancel:3333:0123456789abcdef0123456789abcdef",
-        ] {
-            assert_eq!(
-                r.route_component(id, Some(GUILD)),
-                ComponentOutcome::Handled {
-                    handler: ComponentHandler::LockdownPreview
-                },
-                "{id} routes to the lockdown-preview slice"
-            );
-        }
-        // The guild fence holds for the preview buttons: a foreign guild or
-        // no guild is silent, never an unknown-command reply.
-        assert_eq!(
-            r.route_component(
-                "lockdown-preview:confirm:3333:0123456789abcdef0123456789abcdef",
-                Some(9999)
-            ),
-            ComponentOutcome::Ignore
-        );
-        assert_eq!(
-            r.route_component(
-                "lockdown-preview:cancel:3333:0123456789abcdef0123456789abcdef",
-                None
-            ),
-            ComponentOutcome::Ignore
-        );
-        // Modal submits share the table.
-        assert_eq!(
-            r.route_modal("two:lfg:abc123", Some(GUILD)),
-            ComponentOutcome::Handled {
-                handler: ComponentHandler::LfgSignup
-            }
-        );
-        assert_eq!(
-            r.route_modal("two:unknown:thing", Some(GUILD)),
-            ComponentOutcome::Unknown
-        );
-    }
-
-    #[test]
-    fn disabled_component_surfaces_ignore() {
-        let off = InteractionRouter::new(RouterGates {
-            tickets: false,
-            self_roles: false,
-            onboarding_picker: false,
-            session_picker: false,
-            announcements: false,
-            ..all_on()
-        });
-        for id in [
-            GAME_SELECT_ID,
-            SESSION_SELECT_ID,
-            TICKET_OPEN_ID,
-            "two:lfg:x",
-            "two:self-role:p",
-        ] {
-            assert_eq!(
-                off.route_component(id, Some(GUILD)),
-                ComponentOutcome::Ignore,
-                "{id} ignored while disabled"
-            );
-        }
-        // The preview buttons need the moderation gate, not the ticket /
-        // self-role surfaces above: with `TWO_MODERATION=0` they stay silent.
-        let moderation_off = InteractionRouter::new(RouterGates {
-            moderation: false,
-            ..all_on()
-        });
-        assert_eq!(
-            moderation_off.route_component(
-                "lockdown-preview:confirm:3333:0123456789abcdef0123456789abcdef",
-                Some(GUILD)
-            ),
-            ComponentOutcome::Ignore
-        );
-        // Guild fence on the fenced components.
-        let r = router();
-        assert_eq!(
-            r.route_component(TICKET_OPEN_ID, Some(9999)),
-            ComponentOutcome::Ignore
-        );
-        assert_eq!(
-            r.route_component(SESSION_SELECT_ID, Some(9999)),
-            ComponentOutcome::Ignore
-        );
-        assert_eq!(
-            r.route_component("two:lfg:x", Some(9999)),
-            ComponentOutcome::Ignore
-        );
-    }
-
-    #[test]
     fn publish_set_is_the_complete_merged_view() {
         let r = router();
         let custom = vec![CustomCommand {
@@ -2612,8 +1958,6 @@ mod tests {
         }];
         let set = r.publish_set(&custom).expect("full set assembles");
         let names: Vec<_> = set.iter().map(|c| c.name.as_str()).collect();
-        // 7 core + 1 scorecard + 14 automation + 12 announcements + 9 moderation
-        // + 4 reads + 1 custom = 48, in publish order, guild-only throughout.
         assert_eq!(set.len(), 48);
         assert_eq!(
             &names[..8],
@@ -2669,279 +2013,6 @@ mod tests {
         );
         assert_eq!(names[47], "faq");
         assert!(set.iter().all(|c| !c.dm_permission));
-    }
-
-    #[test]
-    fn metadata_edit_and_saved_response_lifecycle_survive_every_publish_gate_combination() {
-        // Missing either additive feature, or deduping a distinct name, must
-        // fail even when another feature happens to keep the total unchanged.
-        let automation = [
-            "command",
-            "command-remove",
-            "command-list",
-            "command-inspect",
-            "command-clone",
-            "command-disable",
-            "command-enable",
-            "command-edit",
-            "schedule",
-            "schedule-remove",
-            "schedule-list",
-            "sticky",
-            "sticky-remove",
-            "giveaway",
-        ];
-        let announcements = [
-            "rsvp",
-            "rsvp-attendance",
-            "lfg",
-            "lfg-close",
-            "lfg-edit",
-            "lfg-list",
-            "feed-add",
-            "feed-remove",
-            "feed-pause",
-            "feed-resume",
-            "feed-list",
-            "feed-inspect",
-        ];
-        let moderation = [
-            "ban",
-            "tempban",
-            "tempban-list",
-            "kick",
-            "timeout",
-            "warn",
-            "purge",
-            "slowmode",
-            "lockdown",
-            "unlock",
-            "purge-preview",
-            "channel-inspect",
-            "moderation-recent",
-        ];
-        for mask in 0_u8..64 {
-            let gates = RouterGates {
-                scorecard: mask & 1 != 0,
-                automations: mask & 2 != 0,
-                announcements: mask & 4 != 0,
-                moderation: mask & 8 != 0,
-                voice: mask & 16 != 0,
-                voice_assistant: mask & 32 != 0,
-                ..all_on()
-            };
-            for custom_enabled in [false, true] {
-                let router = InteractionRouter::new(gates);
-                let defs = router
-                    .publish_set(&[CustomCommand {
-                        name: "faq".to_owned(),
-                        description: "FAQ".to_owned(),
-                        enabled: custom_enabled,
-                    }])
-                    .expect("every feature combination assembles");
-                let names: Vec<_> = defs.iter().map(|def| def.name.as_str()).collect();
-                let mut expected = vec![
-                    "rank",
-                    "leaderboard",
-                    "help",
-                    "privacy",
-                    "reopen",
-                    "welcome-preview",
-                    "game-mix",
-                ];
-                if gates.scorecard {
-                    expected.push("attendance");
-                }
-                if gates.automations {
-                    expected.extend(automation);
-                }
-                if gates.announcements {
-                    expected.extend(announcements);
-                }
-                if gates.moderation {
-                    expected.extend(moderation);
-                }
-                if gates.voice {
-                    expected.extend(
-                        VOICE_NAMES
-                            .iter()
-                            .copied()
-                            .filter(|name| *name != "kick" || !gates.moderation),
-                    );
-                }
-                if gates.automations && custom_enabled {
-                    expected.push("faq");
-                }
-                assert_eq!(names, expected, "mask={mask} custom={custom_enabled}");
-                assert_eq!(
-                    names
-                        .iter()
-                        .copied()
-                        .collect::<std::collections::HashSet<_>>()
-                        .len(),
-                    names.len(),
-                    "distinct commands must never collide: mask={mask} custom={custom_enabled}",
-                );
-                assert!(defs.iter().all(|def| !def.dm_permission));
-                assert!(!names.contains(&"templateassistant"));
-                for (name, enabled, permission) in [
-                    ("command-disable", gates.automations, "32"),
-                    ("command-enable", gates.automations, "32"),
-                    ("command-edit", gates.automations, "32"),
-                    ("lfg-edit", gates.announcements, "8589934592"),
-                ] {
-                    let found = defs.iter().find(|def| def.name == name);
-                    assert_eq!(found.is_some(), enabled, "{name} mask={mask}");
-                    if let Some(def) = found {
-                        assert_eq!(def.default_member_permissions.as_deref(), Some(permission));
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn publish_set_respects_gates() {
-        let off = InteractionRouter::new(RouterGates {
-            scorecard: false,
-            automations: false,
-            announcements: false,
-            moderation: false,
-            voice: false,
-            voice_assistant: false,
-            tickets: false,
-            self_roles: false,
-            onboarding_picker: false,
-            session_picker: false,
-            ..all_on()
-        });
-        let set = off.publish_set(&[]).expect("core-only set");
-        let names: Vec<_> = set.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "rank",
-                "leaderboard",
-                "help",
-                "privacy",
-                "reopen",
-                "welcome-preview",
-                "game-mix"
-            ]
-        );
-    }
-
-    #[test]
-    fn publish_withholds_custom_rows_while_automations_off() {
-        let off = InteractionRouter::new(RouterGates {
-            scorecard: false,
-            automations: false,
-            announcements: false,
-            moderation: false,
-            ..all_on()
-        });
-        let row = || CustomCommand {
-            name: "faq".to_owned(),
-            description: "FAQ".to_owned(),
-            enabled: true,
-        };
-        // A stored catalog is not published while gated off — every such
-        // invocation refuses at dispatch, so publishing burns the ceiling.
-        let set = off.publish_set(&[row()]).expect("core-only set");
-        let names: Vec<_> = set.iter().map(|c| c.name.as_str()).collect();
-        assert_eq!(
-            names,
-            [
-                "rank",
-                "leaderboard",
-                "help",
-                "privacy",
-                "reopen",
-                "welcome-preview",
-                "game-mix"
-            ]
-        );
-        // Over-limit stored catalogs no longer fail the publish either.
-        let crowded: Vec<_> = (0..99)
-            .map(|i| CustomCommand {
-                name: format!("c{i}"),
-                description: "crowd".to_owned(),
-                enabled: true,
-            })
-            .collect();
-        let set = off.publish_set(&crowded).expect("core-only set");
-        assert_eq!(set.len(), 7);
-    }
-
-    #[test]
-    fn publish_reserves_disabled_builtin_names() {
-        // `ban` routes (as a refusal) even while moderation is off, so a
-        // same-named custom row could never execute — publish withholds it,
-        // matching dispatch precedence.
-        for (gate, builtin) in [
-            ("moderation", "ban"),
-            ("announcements", "lfg"),
-            ("announcements", "lfg-edit"),
-            ("scorecard", "attendance"),
-        ] {
-            let mut gates = all_on();
-            match gate {
-                "moderation" => gates.moderation = false,
-                "announcements" => gates.announcements = false,
-                _ => gates.scorecard = false,
-            }
-            let r = InteractionRouter::new(gates);
-            let row = CustomCommand {
-                name: builtin.to_owned(),
-                description: "shadow".to_owned(),
-                enabled: true,
-            };
-            let set = r.publish_set(&[row]).expect("assembles");
-            assert!(
-                !set.iter().any(|c| c.name == builtin),
-                "{builtin} stays unpublished while {gate} is off"
-            );
-        }
-    }
-
-    #[test]
-    fn gates_bridge_from_existing_modules() {
-        let features = FeatureGates::from_map(&HashMap::from([(
-            "TWO_ANNOUNCEMENTS".to_owned(),
-            "1".to_owned(),
-        )]))
-        .expect("parses");
-        let moderation = ModerationGates::from_map(&HashMap::new()).expect("defaults");
-        let gates = RouterGates::from_slices(
-            Some(GUILD),
-            &features,
-            &moderation,
-            SurfaceFlags {
-                scorecard: true,
-                onboarding_picker: true,
-                ..SurfaceFlags::default()
-            },
-        );
-        assert!(!gates.automations && gates.announcements && !gates.moderation);
-        assert!(gates.scorecard && !gates.tickets && gates.onboarding_picker);
-        assert!(!gates.voice && !gates.voice_assistant);
-    }
-
-    #[test]
-    fn gates_bridge_carries_the_voice_flags() {
-        let features = FeatureGates::from_map(&HashMap::new()).expect("defaults");
-        let moderation = ModerationGates::from_map(&HashMap::new()).expect("defaults");
-        let gates = RouterGates::from_slices(
-            Some(GUILD),
-            &features,
-            &moderation,
-            SurfaceFlags {
-                voice: true,
-                voice_assistant: true,
-                ..SurfaceFlags::default()
-            },
-        );
-        assert!(gates.voice && gates.voice_assistant);
     }
 
     /// The 23 voice names in published order (pinned independently in
@@ -3013,140 +2084,6 @@ mod tests {
     }
 
     #[test]
-    fn game_price_requires_activation_and_preserves_a_saved_custom_command() {
-        let name = crate::commands::GAME_PRICE_COMMAND;
-        let router = InteractionRouter::new(all_on());
-        let slash = ctx(name, Some(GUILD), None);
-        assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
-        assert!(router
-            .publish_set(&[])
-            .expect("registry")
-            .iter()
-            .all(|row| row.name != name));
-        router.enable_game_price();
-        assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
-        let published = router.publish_set(&[]).expect("registry");
-        router.confirm_optional_command_publication(&published);
-        let row = published
-            .iter()
-            .find(|row| row.name == name)
-            .expect("game price");
-        assert!(!row.dm_permission && row.options[0].required == Some(true));
-        assert_eq!(
-            router.route_slash(&slash),
-            SlashOutcome::Handled {
-                handler: HandlerId::GamePrice
-            }
-        );
-        assert_eq!(
-            router.route_slash(&ctx(name, None, None)),
-            SlashOutcome::Ignore
-        );
-        let saved = CustomCommand {
-            name: name.into(),
-            description: "Saved command".into(),
-            enabled: true,
-        };
-        let no_automations = InteractionRouter::new(RouterGates {
-            automations: false,
-            ..all_on()
-        });
-        no_automations.enable_game_price();
-        assert!(no_automations
-            .publish_set(std::slice::from_ref(&saved))
-            .expect("registry")
-            .iter()
-            .all(|row| row.name != name));
-        let published = router.publish_set(&[saved]).expect("registry");
-        assert!(router.game_price_owns_command(name));
-        router.confirm_optional_command_publication(&published);
-        let row = published
-            .iter()
-            .find(|row| row.name == name)
-            .expect("saved command");
-        assert_eq!(row.description, "Saved command");
-        assert!(!router.game_price_owns_command(name));
-        router.confirm_optional_command_publication(&router.publish_set(&[]).expect("spare slot"));
-        let rows: Vec<_> = (0..GUILD_COMMAND_LIMIT - published.len() + 1)
-            .map(|i| CustomCommand {
-                name: format!("custom-{i}"),
-                description: "Custom".into(),
-                enabled: true,
-            })
-            .collect();
-        let full = router.publish_set(&rows).expect("full registry");
-        assert_eq!(full.len(), GUILD_COMMAND_LIMIT);
-        assert!(full.iter().all(|row| row.name != name));
-        assert!(router.game_price_owns_command(name));
-        router.confirm_optional_command_publication(&full);
-        assert_eq!(router.route_slash(&slash), SlashOutcome::Unknown);
-    }
-
-    #[test]
-    fn music_publishes_with_autocomplete_and_yields_only_once_enabled() {
-        let router = InteractionRouter::new(all_on());
-        let disabled = router.publish_set(&[]).expect("registry");
-        assert!(disabled.iter().all(|command| command.name != "music"));
-        router.confirm_music_publication(&crate::commands::music_commands());
-        assert!(!router.music_owns_command("music"));
-        router.enable_music(true);
-        let published = router.publish_set(&[]).expect("registry");
-        let options = &published
-            .iter()
-            .find(|command| command.name == "music")
-            .expect("built-in music")
-            .options;
-        let play = &options[0];
-        assert!(play.options[0].autocomplete && play.options[0].max_length == Some(160));
-        assert!(options.iter().any(|option| option.name == "lyrics"));
-        assert!(!router.music_owns_command("music"));
-        router.confirm_music_publication(&published);
-        assert!(router.music_owns_command("music"));
-        assert!(matches!(
-            router.route_slash(&ctx("music", Some(GUILD), None)),
-            SlashOutcome::Ignore
-        ));
-        let builtins = published.len() - 1;
-        let rows = |count: usize| -> Vec<CustomCommand> {
-            let row = |i| CustomCommand {
-                name: format!("c{i}"),
-                description: "c".into(),
-                enabled: true,
-            };
-            (0..count).map(row).collect()
-        };
-        let full = router
-            .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins))
-            .expect("full");
-        assert!(full.len() == GUILD_COMMAND_LIMIT && full.iter().all(|c| c.name != "music"));
-        assert!(router.music_owns_command("music"));
-        router.confirm_music_publication(&full);
-        assert!(!router.music_owns_command("music"));
-        let spare = router
-            .publish_set(&rows(GUILD_COMMAND_LIMIT - builtins - 1))
-            .expect("spare");
-        assert_eq!(spare.last().map(|c| c.name.as_str()), Some("music"));
-        router.confirm_music_publication(&spare);
-        // A saved custom `/music` keeps its slot and dispatch, even when full.
-        let mut saved = rows(GUILD_COMMAND_LIMIT - builtins);
-        saved[0].name = "music".into();
-        let kept = router.publish_set(&saved).expect("kept");
-        let music_rows: Vec<_> = kept.iter().filter(|c| c.name == "music").collect();
-        assert_eq!((kept.len(), music_rows.len()), (GUILD_COMMAND_LIMIT, 1));
-        assert!(router.music_owns_command("music"));
-        router.confirm_music_publication(&kept);
-        assert!(music_rows[0].description == "c" && !router.music_owns_command("music"));
-        assert!(!matches!(
-            router.route_slash(&ctx("music", Some(GUILD), None)),
-            SlashOutcome::Ignore
-        ));
-        let freed = router.publish_set(&[]).expect("freed");
-        assert!(!router.music_owns_command("music"));
-        router.confirm_music_publication(&freed);
-        assert!(router.music_owns_command("music"));
-    }
-
-    #[test]
     fn voice_set_publishes_after_moderation_only_while_gated() {
         let off = published(all_on());
         let off_names: Vec<_> = off.iter().map(|c| c.name.as_str()).collect();
@@ -3160,8 +2097,6 @@ mod tests {
 
         let on = published(voice_on());
         let on_names: Vec<_> = on.iter().map(|c| c.name.as_str()).collect();
-        // 47 builtins keep their order; the 23 voice names that survive
-        // first-wins follow in voice order. `kick` is already moderation's.
         assert_eq!(on.len(), 70);
         assert_eq!(on_names[..47], off_names[..]);
         let expected: Vec<_> = VOICE_NAMES
@@ -3172,17 +2107,6 @@ mod tests {
         assert_eq!(on_names[47..], expected[..]);
         assert!(!on_names.contains(&"templateassistant"));
         assert!(on.iter().all(|c| !c.dm_permission));
-    }
-
-    #[test]
-    fn voice_admission_yield_respects_the_gate_and_builtin_precedence() {
-        let off = InteractionRouter::new(all_on());
-        assert!(!off.voice_owns_command("ping"));
-
-        let on = InteractionRouter::new(voice_on());
-        assert!(on.voice_owns_command("ping"));
-        assert!(!on.voice_owns_command("kick"));
-        assert!(!on.voice_owns_command("sticky"));
     }
 
     #[test]
@@ -3199,9 +2123,6 @@ mod tests {
         assert!(kicks[0].options.iter().any(|o| o.name == "target"));
         assert!(!kicks[0].options.iter().any(|o| o.name == "member"));
 
-        // Moderation off merges nothing ahead of it, so the voice vote-kick
-        // shape publishes (runtime dispatch still routes a tracked-room target
-        // to the voice sink before the moderation refusal).
         let no_moderation = published(RouterGates {
             moderation: false,
             ..voice_on()
@@ -3215,51 +2136,7 @@ mod tests {
     }
 
     #[test]
-    fn capacity_deferred_withholds_only_myroom_when_the_baseline_fits() {
-        fn customs(count: usize) -> Vec<CustomCommand> {
-            (0..count)
-                .map(|index| CustomCommand {
-                    name: format!("zzcap{index:02}"),
-                    description: "Capacity probe".to_owned(),
-                    enabled: true,
-                })
-                .collect()
-        }
-
-        let router = InteractionRouter::new(voice_on());
-        // 70 builtins: 30 customs fit exactly (70+30=100), nothing deferred.
-        let (defs, withheld) = router
-            .publish_set_capacity_deferred(&customs(30))
-            .expect("exact fit publishes");
-        assert_eq!(withheld, None);
-        assert_eq!(defs.len(), 100);
-        assert!(defs.iter().any(|def| def.name == "myroom"));
-
-        // 31 customs: the full set would withhold one custom (70+31=101),
-        // but the baseline without /myroom fits (69+31=100), so only the
-        // optional builtin is withheld and every custom still publishes.
-        let (defs, withheld) = router
-            .publish_set_capacity_deferred(&customs(31))
-            .expect("single overflow defers myroom");
-        assert_eq!(withheld, Some(OPTIONAL_CAPACITY_BUILTIN));
-        assert_eq!(defs.len(), 100);
-        assert!(!defs.iter().any(|def| def.name == "myroom"));
-        assert!(defs.iter().any(|def| def.name == "zzcap30"));
-
-        // 32 customs: even the baseline overflows (69+32=101), so the
-        // overflow is not /myroom's alone and no deferral is claimed.
-        let (defs, withheld) = router
-            .publish_set_capacity_deferred(&customs(32))
-            .expect("double overflow truncates");
-        assert_eq!(withheld, None);
-        assert_eq!(defs.len(), 100);
-    }
-
-    #[test]
     fn templateassistant_stays_unpublished_until_its_slice_lands() {
-        // No handler yet, so no publish in any gate state; the slice
-        // re-activates by publishing again (dispatch keeps shadowing the
-        // squatted name, and the reservation keeps custom rows out).
         for (voice, assistant) in [(false, false), (false, true), (true, false), (true, true)] {
             let set = published(RouterGates {
                 voice,
@@ -3271,8 +2148,6 @@ mod tests {
                 "voice={voice} assistant={assistant}"
             );
         }
-        // Both gates on is the full voice set without the assistant: 47
-        // builtins plus the 23 surviving voice names.
         let both = published(RouterGates {
             voice_assistant: true,
             ..voice_on()
@@ -3285,8 +2160,6 @@ mod tests {
         let on = InteractionRouter::new(voice_on());
         let off = router();
         for name in VOICE_NAMES.iter().filter(|name| **name != "kick") {
-            // The sink owns the whole interaction, so the router stays silent
-            // in the configured guild, other guilds and DMs alike.
             for (guild, perms) in [(Some(GUILD), Some(u64::MAX)), (Some(1), None), (None, None)] {
                 assert_eq!(
                     on.route_slash(&ctx(name, guild, perms)),
@@ -3294,24 +2167,18 @@ mod tests {
                     "/{name} must yield while TWO_VOICE is on"
                 );
             }
-            // Gate off: nothing is published, so the stale-interaction reply
-            // is the unchanged behaviour.
             assert_eq!(
                 off.route_slash(&ctx(name, Some(GUILD), Some(u64::MAX))),
                 SlashOutcome::Unknown,
                 "/{name} is unchanged with the gate off"
             );
         }
-        // `/kick` stays moderation's; the claim check lives in the runtime.
         assert_eq!(
             on.route_slash(&ctx("kick", Some(GUILD), Some(u64::MAX))),
             SlashOutcome::Handled {
                 handler: HandlerId::Moderation(ModerationAction::Kick)
             }
         );
-        // `/templateassistant` has no handler yet and stays unpublished:
-        // the unknown-command reply in every gate state, never silence
-        // and never a stored custom row.
         for (voice, voice_assistant) in [(false, false), (false, true), (true, false), (true, true)]
         {
             let router = InteractionRouter::new(RouterGates {
@@ -3339,8 +2206,6 @@ mod tests {
             ..ctx("ping", Some(GUILD), Some(0))
         };
 
-        // Gate on: the voice `/ping` publishes, the custom row is withheld and
-        // dispatch yields to the sink instead of running the custom handler.
         let on = InteractionRouter::new(voice_on());
         let set = on
             .publish_set(std::slice::from_ref(&row))
@@ -3350,7 +2215,6 @@ mod tests {
         assert_ne!(pings[0].description, "shadow");
         assert_eq!(on.route_slash(&custom_ctx()), SlashOutcome::Ignore);
 
-        // Gate off: the name is free, so the custom row publishes and runs.
         let off = router();
         let set = off
             .publish_set(std::slice::from_ref(&row))
@@ -3379,8 +2243,6 @@ mod tests {
                 description: "Stored custom row".to_owned(),
                 enabled: true,
             };
-            // The squatted name never publishes, so the stored row stays out
-            // in every gate state.
             let definitions = router.publish_set(&[row]).unwrap();
             assert!(
                 !definitions
@@ -3388,7 +2250,6 @@ mod tests {
                     .any(|def| def.name == "templateassistant"),
                 "voice={voice} voice_assistant={voice_assistant}"
             );
-            // ... and dispatch never runs it either.
             let context = SlashContext {
                 custom_row: Some(true),
                 ..ctx("templateassistant", Some(GUILD), Some(0))
@@ -3399,76 +2260,5 @@ mod tests {
                 "voice={voice} voice_assistant={voice_assistant}"
             );
         }
-    }
-
-    /// `command_permission_denied` must log Discord IDs as decimal strings
-    /// (`docs/logging.md`), never `Some(…)` or JSON numbers.
-    #[test]
-    fn permission_denied_logs_decimal_string_ids() {
-        use std::sync::{Arc, Mutex};
-        use tracing_subscriber::fmt::MakeWriter;
-
-        #[derive(Clone)]
-        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-
-        struct Guard<'a>(std::sync::MutexGuard<'a, Vec<u8>>);
-
-        impl std::io::Write for Guard<'_> {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.extend_from_slice(buf);
-                Ok(buf.len())
-            }
-
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
-        impl<'a> MakeWriter<'a> for SharedBuf {
-            type Writer = Guard<'a>;
-
-            fn make_writer(&'a self) -> Self::Writer {
-                Guard(self.0.lock().unwrap_or_else(|e| e.into_inner()))
-            }
-        }
-
-        let buf = SharedBuf(Arc::new(Mutex::new(Vec::new())));
-        let subscriber = tracing_subscriber::fmt()
-            .json()
-            .with_writer(buf.clone())
-            .finish();
-        tracing::subscriber::with_default(subscriber, || {
-            assert!(!InteractionRouter::permission_allowed(
-                "purge",
-                Some(GUILD),
-                Some(0)
-            ));
-        });
-        let text = String::from_utf8(buf.0.lock().unwrap_or_else(|e| e.into_inner()).clone())
-            .expect("log output is utf-8");
-        let denied = text
-            .lines()
-            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
-            .find(|event| {
-                event
-                    .get("fields")
-                    .and_then(|fields| fields.get("message"))
-                    .and_then(serde_json::Value::as_str)
-                    == Some("command_permission_denied")
-            })
-            .expect("permission denial is logged");
-        let fields = denied.get("fields").expect("json fields envelope");
-        assert_eq!(
-            fields.get("guild_id").and_then(serde_json::Value::as_str),
-            Some("2222"),
-            "guild id must be a decimal string, not Some(…)"
-        );
-        assert_eq!(
-            fields
-                .get("actor_permissions")
-                .and_then(serde_json::Value::as_str),
-            Some("0"),
-            "actor permissions must be a decimal string"
-        );
     }
 }

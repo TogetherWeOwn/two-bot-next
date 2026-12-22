@@ -53,7 +53,6 @@ def load_versions(job_log, sha):
 
 
 def project_settings(readback, expected):
-    """Keep the deployed settings needed for the receipt and refuse drift."""
     if not isinstance(readback, dict):
         raise InvalidEvidence("public Worker observability readback is missing or malformed")
     projected = {}
@@ -87,7 +86,7 @@ def main(argv=None):
     parser.add_argument("--job-id", required=True, help="successful music production job ID from that run")
     parser.add_argument("--sha", required=True, help="Music source SHA supplied to the workflow")
     parser.add_argument("--public-settings", required=True, type=Path, help="sanitized public Worker observability JSON")
-    parser.add_argument("--card-ref", help="Ref value from the card refusal, if collected")
+    parser.add_argument("--card-ref", help="request_id of the card refusal's log entry, if collected")
     args = parser.parse_args(argv)
     try:
         if not re.fullmatch(SHA, args.sha) or any(

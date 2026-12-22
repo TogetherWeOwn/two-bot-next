@@ -12,12 +12,14 @@ and the [README](../../README.md#architecture) has the crate map.
   fence, staging lifecycle) in Durable Object SQLite. Preserve that state.
 - **Domain logic is framework-free.** `crates/core` holds commands, settings and stores
   behind interfaces; Twilight stays in `crates/discord`.
-- **Shared database contract.** The bot and two-web-next share PlanetScale Postgres; a
-  schema change stays compatible with both and runs through the staging migration first.
+- **Shared database contract.** The bot and two-web-next share PlanetScale Postgres. A
+  schema change stays compatible with two-web-next and with the live release
+  (expand/contract), because `deploy-production.yml` applies it before the new code serves.
 - **Secrets** are held in `two_bot_core::Secret<T>` and exposed only at the transport
   boundary ([SECURITY.md](../../SECURITY.md)).
-- **Deploys** admit only the runtime image CI built and tested on `main`; production
-  promotes a staging-qualified commit ([production deploy reference](../production-deploy.md)).
+- **Deploys.** Every merge to `main` deploys production: `wrangler deploy` builds the
+  image from the Dockerfile at that commit ([production deploy reference](../production-deploy.md)).
+  A labeled PR preview is the only staging deploy.
 
 ## Trust boundaries
 

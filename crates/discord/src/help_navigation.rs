@@ -20,7 +20,6 @@ use crate::brand::{
 
 pub const HELP_TITLE: &str = "Together We Own help";
 pub(crate) const HELP_SURFACE: &str = "Help";
-// Bump when page chrome, navigation labels, or control behavior changes.
 const RENDER_VERSION: &str = "discovery-v1";
 
 /// A successful discovery reply from the gateway's Help owner.

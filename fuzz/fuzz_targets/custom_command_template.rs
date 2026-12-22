@@ -32,11 +32,6 @@ fn is_placeholder_key(key: &str) -> bool {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Input-independent base cases: known-good templates still validate and
-    // render, oversized/unknown still refuse as bounded errors, and the
-    // hostile extraction/render pins hold without the fuzzer. Any behavior
-    // change must update this target on its own card; silent drift fails the
-    // fuzzer instead.
     validate_template("Hello {user} in {server}/{channel} aka {username}").expect("valid");
     assert_eq!(validate_template(""), Err(TemplateError::InvalidLength));
     assert_eq!(
@@ -48,14 +43,12 @@ fuzz_target!(|data: &[u8]| {
         validate_template("Hi {usre}"),
         Err(TemplateError::UnknownPlaceholder("usre".to_owned()))
     );
-    // Legacy literal shapes never become placeholders.
     validate_template("Hi {User} {USER} {} {user-name}").expect("all literal");
     assert_eq!(placeholders_in("{User} {}"), Vec::<String>::new());
     assert_eq!(
         placeholders_in("{user} and {user} and {server}"),
         ["user".to_owned(), "server".to_owned()]
     );
-    // Total-bounded extraction pin: 200 distinct keys collapse to the cap.
     let hostile: String = (0..200)
         .map(|i| {
             let mut n = i;
@@ -74,9 +67,6 @@ fuzz_target!(|data: &[u8]| {
     let capped = placeholders_in(&hostile);
     assert!(capped.len() <= MAX_PLACEHOLDERS);
     assert_eq!(capped.len(), MAX_PLACEHOLDERS);
-    // Hostile expansion pin: the byte tripwire refuses once buffered bytes
-    // breach it (here the second push sees 10_000 buffered bytes), reporting
-    // bytes always past the ceiling instead of the full 5M expansion.
     let big_ctx = TemplateContext {
         user: "y".repeat(10_000),
         username: String::new(),
@@ -92,8 +82,6 @@ fuzz_target!(|data: &[u8]| {
         "hostile expansion must refuse as bounded RenderTooLong"
     );
 
-    // Member-supplied templates arrive as UTF-8 text. Invalid UTF-8 is
-    // discarded, matching the other `&str` harnesses.
     let Ok(raw) = std::str::from_utf8(data) else {
         return;
     };
@@ -122,9 +110,6 @@ fuzz_target!(|data: &[u8]| {
         args: String::new(),
     };
 
-    // Placeholder extraction is total-bounded on every input: at most the cap,
-    // each a lowercase-alpha run, deduplicated in first-seen order, and
-    // deterministic.
     let found = placeholders_in(&template);
     assert!(
         found.len() <= MAX_PLACEHOLDERS,
@@ -143,11 +128,6 @@ fuzz_target!(|data: &[u8]| {
         "extraction is deterministic"
     );
 
-    // Validation fails closed on every input: oversized length refuses first
-    // with a unit-sized error, unknown placeholders refuse with the exact
-    // offending key, and success means every extracted key is known.
-    // All three error variants stay bounded (unit, key within the template,
-    // count within the ceiling).
     let template_units = template.encode_utf16().count();
     match validate_template(&template) {
         Err(TemplateError::InvalidLength) => assert!(
@@ -185,19 +165,12 @@ fuzz_target!(|data: &[u8]| {
         "validation is deterministic"
     );
 
-    // Rendering never panics on any input: success stays within Discord's
-    // ceiling, refusal carries the detected over-ceiling length, single-pass
-    // substitution never re-expands context text, and both paths are
-    // deterministic. No database, Discord client, network or secret is touched
-    // here; only these pure string functions run.
     match render_template(&template, &ctx) {
         Ok(out) => {
             assert!(
                 out.encode_utf16().count() <= MAX_RENDERED_CHARS,
                 "rendered output stays within the ceiling"
             );
-            // Context text renders verbatim, never re-scanned: a context value
-            // that looks like a placeholder stays literal in the output.
             assert_eq!(
                 render_template(&template, &ctx),
                 Ok(out.clone()),

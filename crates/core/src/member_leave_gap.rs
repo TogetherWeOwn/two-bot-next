@@ -252,18 +252,13 @@ pub fn classify_leave_gaps(
     for ((guild_id, member_id), (_, at)) in joins_by_member {
         let key = (guild_id, member_id);
         if left_members.contains(&key) {
-            // At least one leave row: the departure is recorded, whatever
-            // else is missing.
             result.resolved += 1;
             continue;
         }
         if on_roster.contains(&key) {
-            // Still here with no leave row is the correct state, not a gap.
             result.present += 1;
             continue;
         }
-        // Compare instants, but retain the source spelling in reports and
-        // proposed fills.
         let mut times = at;
         times.sort_by_key(|t| parse_iso_millis(t).unwrap_or(i64::MIN));
         let last_join = times.last().expect("member has a join").clone();
@@ -428,15 +423,10 @@ mod tests {
 
     #[test]
     fn offset_timestamps_compare_by_instant_not_string() {
-        // Same instant, different spellings: the +02:00 join sorts equal to
-        // the Z join, and a floor between the two spellings still applies by
-        // instant (the #411 fix).
         let joins = vec![join(Some(7), "2025-06-15T12:00:00.000+02:00")];
         let r = classify_leave_gaps(&joins, &[], &[], Some("2025-06-15T10:00:00.000Z"), &[]);
         assert_eq!(r.gaps.len(), 1);
-        // Equal instants: not before the floor → log-miss, not pre-coverage.
         assert_eq!(r.gaps[0].kind, GapKind::LogMiss);
-        // ...but a floor one millisecond later makes it pre-coverage.
         let r = classify_leave_gaps(&joins, &[], &[], Some("2025-06-15T10:00:00.001Z"), &[]);
         assert_eq!(r.gaps[0].kind, GapKind::PreCoverage);
     }

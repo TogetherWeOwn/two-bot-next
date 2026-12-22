@@ -153,7 +153,6 @@ async fn a_failed_or_cancelled_reservation_keeps_recovery_unavailable() {
     );
     assert!(recovery.baseline().is_none());
 
-    // Model a commit whose response was lost before the caller observed it.
     let mut stored_seq = 4;
     tokio::select! {
         biased;

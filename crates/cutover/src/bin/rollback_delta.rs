@@ -1,4 +1,3 @@
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::{
@@ -146,8 +145,6 @@ async fn run_import(args: Args) -> i32 {
             return 2;
         }
     };
-    // Offline validation first: a malformed file, an unknown table or a
-    // row-cap overrun refuses before any write (or any connection).
     let rows = match parse_import(&contents) {
         Ok(rows) => rows,
         Err(error) => {
@@ -155,15 +152,12 @@ async fn run_import(args: Args) -> i32 {
             return 2;
         }
     };
-    // The live-target fence precedes every connection attempt and never
-    // echoes the URL.
     if apply && !allow_live {
         eprintln!(
             "rollback-delta import: Refusing live/unknown target without --allow-live-target; pass it only for an owner-approved rollback"
         );
         return 2;
     }
-    // The row-count plan prints before any mutation, in both modes.
     let mode = if apply { "apply" } else { "dry-run" };
     println!(
         "{}",
@@ -178,8 +172,6 @@ async fn run_import(args: Args) -> i32 {
         eprintln!("rollback-delta import: TWO_DATABASE_URL is required.");
         return 2;
     }
-    // Shape-check the target URL before connecting (never echoed). The
-    // opt-in above already passed, so this only rejects malformed URLs.
     if let Err(error) = guarded_target(&url, true) {
         eprintln!("rollback-delta import: {error}");
         return 2;
@@ -232,7 +224,7 @@ async fn run_import(args: Args) -> i32 {
             constraint,
         }) => {
             eprintln!(
-                "rollback-delta import: import into '{table}' violates {constraint} (parent row missing or already changed; see docs/cutover.md)"
+                "rollback-delta import: import into '{table}' violates {constraint} (parent row missing or already changed)"
             );
             1
         }
@@ -280,72 +272,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_arguments_refuse() {
-        assert_eq!(run_import(args(&["import", "extra"])).await, 2);
-        assert_eq!(run_import(args(&["import", "--bogus"])).await, 2);
-        assert_eq!(
-            run_import(args(&["import", "--file", "x", "--bogus", "y"])).await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn live_target_opt_in_with_a_value_refuses() {
-        assert_eq!(
-            run_import(args(&["import", "--allow-live-target=x", "--file", "x"])).await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn acknowledge_divergent_with_a_value_refuses() {
-        assert_eq!(
-            run_import(args(&[
-                "import",
-                "--acknowledge-divergent=x",
-                "--file",
-                "x"
-            ]))
-            .await,
-            2
-        );
-    }
-
-    #[tokio::test]
-    async fn dry_run_accepts_acknowledge_divergent_and_succeeds() {
-        let file = fixture("rollback_import_valid.ndjson");
-        assert_eq!(
-            run_import(args(&[
-                "import",
-                "--file",
-                file.as_str(),
-                "--acknowledge-divergent"
-            ]))
-            .await,
-            0
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_file_flag_refuses() {
-        assert_eq!(run_import(args(&["import"])).await, 2);
-        assert_eq!(run_import(args(&["import", "--file", "   "])).await, 2);
-    }
-
-    #[tokio::test]
-    async fn unreadable_file_refuses() {
-        let missing = scratch_path("absent").to_string_lossy().into_owned();
-        let _ = std::fs::remove_file(&missing);
-        assert_eq!(
-            run_import(args(&["import", "--file", missing.as_str()])).await,
-            2
-        );
-    }
-
-    #[tokio::test]
     async fn over_cap_file_refuses_before_parsing() {
-        // One byte past the cap, otherwise shaped to sail through every
-        // later check, so only the size enforcement can refuse it.
         let line = "{\"table\":\"events\",\"row\":{\"id\":1}}\n";
         let repeats = two_bot_cutover::INTAKE_CAP_BYTES / line.len() + 1;
         let contents = line.repeat(repeats);

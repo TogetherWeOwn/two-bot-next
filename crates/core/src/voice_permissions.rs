@@ -53,7 +53,6 @@
 
 use crate::Snowflake;
 
-// Permission bits touched by this builder.
 pub const PERM_ADMINISTRATOR: u64 = 1 << 3;
 pub const PERM_MANAGE_CHANNELS: u64 = 1 << 4;
 pub const PERM_PRIORITY_SPEAKER: u64 = 1 << 8;

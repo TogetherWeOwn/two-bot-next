@@ -9,7 +9,6 @@ const LISTEN_BYTES = 10_240 - 64;
 const MBID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
 const PLAY_UUID = /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i;
 
-// Keep in step with music-core's ListenPayload. Source these fields from NNTune metadata.
 export type Track = {
   artist_name: string;
   track_name: string;
@@ -74,7 +73,6 @@ export function hasListenBrainzToken(env: { LISTENBRAINZ_TOKEN?: string }): bool
   return !!env.LISTENBRAINZ_TOKEN && !/[^!-~]/.test(env.LISTENBRAINZ_TOKEN);
 }
 
-/** Keep one instance per GuildMusic and combine its wake deadline with other alarm work. */
 export class Scrobbler {
   readonly #sql: SqlStorage;
   readonly #credential?: Secret<string>;
@@ -96,7 +94,6 @@ export class Scrobbler {
     this.#sql.exec("INSERT OR IGNORE INTO scrobble_retry VALUES (1, 0, ?)", BATCH_SIZE);
   }
 
-  /** playedMs is cumulative audio actually sent for this play, excluding pauses and seeks. */
   async record(play: Play, track: Track, durationMs: number, playedMs: number): Promise<boolean> {
     const now = Date.now();
     if (!this.#credential || !Number.isFinite(durationMs) || durationMs <= 0
@@ -145,7 +142,6 @@ export class Scrobbler {
         this.#credential, rows.length === 1 ? "single" : "import", rows.map((row) => row.payload),
       );
       if (outcome !== "retry") {
-        // Shrink a rejected batch until the bad row is isolated. Grow after successful sends.
         const nextBatch = outcome === "invalid" ? Math.max(1, Math.floor(rows.length / 2)) : Math.min(BATCH_SIZE, batch * 2);
         if (nextBatch !== batch) this.#sql.exec("UPDATE scrobble_retry SET batch = ? WHERE id = 1", nextBatch);
         if (outcome === "accepted" || rows.length === 1) {

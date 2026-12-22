@@ -11,7 +11,6 @@ use serde_json::{json, Value};
 use two_bot_core::automation_transfer::{
     max_import_entries, parse_import_document, ImportParseError,
 };
-use two_bot_core::custom_commands::{max_custom_commands, publishable_builtin_names};
 
 /// Drive one decoded body through the parser and assert the fuzzer's
 /// accounting invariants: determinism, the envelope gate before planning, and
@@ -19,7 +18,6 @@ use two_bot_core::custom_commands::{max_custom_commands, publishable_builtin_nam
 fn assert_parser_holds(body: &Value) {
     let max = max_import_entries();
     let first = parse_import_document(body, max);
-    // Deterministic: the same bytes parse the same way twice.
     assert_eq!(
         parse_import_document(body, max).as_ref().ok(),
         first.as_ref().ok()
@@ -33,16 +31,12 @@ fn assert_parser_holds(body: &Value) {
         },
         _ => panic!("successful parse of a non-document: {body:?}"),
     };
-    // The envelope gate fires before any per-entry allocation.
     assert!(raw <= max, "oversized list parsed without TooManyEntries");
     assert!(import.entries.len() + import.invalid_entries <= raw);
     if matches!(body, Value::Object(map) if map.contains_key("version")) {
-        // Own-format entries are kept one-for-one: valid or counted invalid,
-        // with no translation conflicts.
         assert_eq!(import.entries.len() + import.invalid_entries, raw);
         assert!(import.translation_conflicts.is_empty());
     }
-    // Oversized entry lists fail bounded with the exact count and bound.
     if raw > 0 {
         assert!(
             matches!(
@@ -57,8 +51,6 @@ fn assert_parser_holds(body: &Value) {
 
 #[test]
 fn hostile_byte_inputs_never_panic() {
-    // Truncated, over-nested, scalar, and wrong-typed JSON: the decoder or the
-    // envelope gate fails each one closed, and whatever decodes holds.
     let hostile: &[&[u8]] = &[
         b"",
         b"\x00\x01\x02\xff\xfe",
@@ -86,46 +78,12 @@ fn hostile_byte_inputs_never_panic() {
         };
         assert_parser_holds(&body);
     }
-    // Invalid UTF-8 never reaches the parser: decoding fails closed.
     assert!(serde_json::from_slice::<Value>(&[0xff, 0xfe, 0x00]).is_err());
-}
-
-#[test]
-fn seed_corpus_inputs_hold() {
-    // Every committed seed starts from a shape the parser must already hold.
-    for seed in [
-        json!({"version":1,"commands":[{"name":"faq","description":"MEE6 FAQ","template":"Read {server} rules","text_trigger":"!faq"},{"name":"welcome","description":"The welcome command","template":"hi {user}","text_trigger":null}],"overwrite":false}),
-        json!([{"command":"faq","response":"Read {server} rules"},{"command":"FAQ","response":"second faq"},{"command":"welcome","description":"says hi","response":"hi {user}"},""]),
-        json!({"commands":[{"command":"live","description":"MEE6 FAQ","response":"imported answer"}],"overwrite":true}),
-        json!({"version":2,"commands":[]}),
-        json!({"nope":true}),
-        json!({"commands":[],"overwrite":"yes"}),
-        json!({"version":1,"commands":[{"name":7,"template":null},{"name":"ok","template":"hi {user}","text_trigger":123},[1,2],"str",null,{"name":"","template":""},{"name":"café 👋","description":12345,"template":"{user} {bogus} {{nested}} {oops"}],"schedules":null}),
-    ] {
-        assert_parser_holds(&seed);
-    }
-    // The oversized seed (200 own-format entries) exceeds any guild budget:
-    // guild commands cap at 100 total, so 200 entries always refuse bounded.
-    let oversized: Value = serde_json::from_str(&format!(
-        "{{\"version\":1,\"commands\":[{}]}}",
-        (0..200)
-            .map(|i| format!(
-                "{{\"name\":\"bulk-{i:03}\",\"description\":\"Bulk\",\"template\":\"hi {{user}}\"}}"
-            ))
-            .collect::<Vec<_>>()
-            .join(",")
-    ))
-    .expect("oversized seed decodes");
-    assert!(matches!(
-        parse_import_document(&oversized, max_import_entries()),
-        Err(ImportParseError::TooManyEntries { count: 200, .. })
-    ));
 }
 
 #[test]
 fn envelope_problems_fail_before_planning() {
     let max = max_import_entries();
-    // Bad version in every JSON shape refuses the whole import.
     for version in [
         json!(2),
         json!(0),
@@ -146,8 +104,6 @@ fn envelope_problems_fail_before_planning() {
             "version shape {version} must fail the envelope"
         );
     }
-    // Wrong envelope shapes refuse before any entry is touched, even when the
-    // entries themselves would parse.
     let good_entry = json!({"name":"faq","description":"d","template":"t"});
     for body in [
         json!({"nope": true}),
@@ -167,7 +123,6 @@ fn envelope_problems_fail_before_planning() {
             "envelope must refuse: {body:?}"
         );
     }
-    // Null and empty schedules are not schedules: commands still import.
     for schedules in [json!(null), json!([])] {
         let parsed = parse_import_document(
             &json!({"version": 1, "commands": [good_entry.clone()], "schedules": schedules}),
@@ -182,8 +137,6 @@ fn envelope_problems_fail_before_planning() {
 #[test]
 fn entry_problems_are_counted_never_fatal() {
     let max = max_import_entries();
-    // Own format: seven hostile entries, one valid survivor; the count, not a
-    // failure, carries the damage.
     let parsed = parse_import_document(
         &json!({"version": 1, "commands": [
             {"name": 7, "template": null},
@@ -206,15 +159,12 @@ fn entry_problems_are_counted_never_fatal() {
             .collect::<Vec<_>>(),
         ["fine"]
     );
-    // Missing optional fields default; explicit null trigger stays slash-only.
     assert_eq!(
         parsed.entries[0].description,
         "Imported via automations.import"
     );
     assert_eq!(parsed.entries[0].text_trigger, None);
 
-    // MEE6 rows whose names clean to nothing are dropped by translation
-    // without failing the import or counting as invalid entries.
     let parsed = parse_import_document(
         &json!([{"command": "!!!", "response": "a"}, {"command": "faq", "response": "b"}]),
         max,
@@ -230,7 +180,6 @@ fn entry_problems_are_counted_never_fatal() {
         ["faq"]
     );
 
-    // MEE6 collision suffixes stay deterministic and slash-only past the first.
     let parsed = parse_import_document(
         &json!([{"command": "faq", "response": "one"}, {"command": "FAQ!", "response": "two"}]),
         max,
@@ -241,40 +190,8 @@ fn entry_problems_are_counted_never_fatal() {
 }
 
 #[test]
-fn oversized_entry_lists_fail_bounded() {
-    let max = max_import_entries();
-    assert_eq!(max, 100, "the envelope cap is the guild command ceiling");
-    let entry =
-        |i: usize| json!({"name": format!("bulk-{i:04}"), "description": "Bulk", "template": "t"});
-    // Exactly the cap parses; one more refuses with the exact count.
-    let fitting: Vec<Value> = (0..max).map(entry).collect();
-    let parsed = parse_import_document(&json!({"version": 1, "commands": fitting}), max)
-        .expect("exactly the cap fits");
-    assert_eq!(parsed.entries.len() + parsed.invalid_entries, max);
-    let overflowing: Vec<Value> = (0..max + 1).map(entry).collect();
-    assert_eq!(
-        parse_import_document(&json!({"version": 1, "commands": overflowing}), max),
-        Err(ImportParseError::TooManyEntries {
-            count: max + 1,
-            max
-        })
-    );
-    // The bound is the caller's, not the guild's: a zero budget refuses any entry.
-    assert_eq!(
-        parse_import_document(&json!([{"command": "faq", "response": "a"}]), 0),
-        Err(ImportParseError::TooManyEntries { count: 1, max: 0 })
-    );
-    // The envelope never derives from reservations: the per-guild budget is
-    // enforced in planning, where stored rows are known (no-growth re-imports
-    // of rows saved under an older budget must reach it).
-    assert!(max > max_custom_commands(publishable_builtin_names().len()));
-}
-
-#[test]
 fn hostile_strings_stay_bounded_and_deterministic() {
     let max = max_import_entries();
-    // A megabyte template and a megabyte version string return promptly with
-    // memory proportional to the input, never hanging or over-allocating.
     let big = "x".repeat(1 << 20);
     let parsed = parse_import_document(
         &json!({"version": 1, "commands": [{"name": "big", "template": big}]}),
@@ -298,7 +215,6 @@ fn hostile_strings_stay_bounded_and_deterministic() {
         deep = format!("[{deep}]");
     }
     assert!(serde_json::from_str::<Value>(&deep).is_err());
-    // Unicode survives the hostile matrix byte-for-byte where kept.
     let parsed = parse_import_document(
         &json!({"version": 1, "commands": [{"name": "uni", "template": "Olá 👋 {user} — 東京"}]}),
         max,

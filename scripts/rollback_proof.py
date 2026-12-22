@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""Run the on-demand staging-only rollback proof, or use the legacy scheduled watcher.
-
-`run --dry-run` prints the fixed dispatch contract without any network calls.
-`run` dispatches deploy-staging on main exactly once, using GitHub REST
-2026-03-10's returned workflow_run_id (never a search for the latest run).
-The child MUST fail its error-rate gate and successfully restore both snapshot
-members. A green child is a failure of the drill. `watch` is read-only except
-for its `incident` GitHub issue: a finding opens (or comments on) the one
-`staging-rollback-proof` issue, and a passing watch closes it.
-"""
+"""Run the on-demand staging-only rollback proof, or use the legacy scheduled watcher."""
 
 import argparse
 from datetime import datetime, timedelta, timezone
@@ -37,9 +28,8 @@ MAX_WAIT = 70 * 60
 MAX_AGE = timedelta(hours=30)
 SHA = re.compile(r"[0-9a-f]{40}")
 VERSION = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
-ROLLOUT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")  # staging_rollout.identifier
+ROLLOUT_ID = re.compile(r"[A-Za-z0-9_-]{1,128}")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-# Actions exposes step names, not YAML step ids. Keep these names pinned.
 REQUIRED_STEPS = {
     "Snapshot the pre-deploy rollback state": "success",
     "Deploy to staging": "success",
@@ -58,8 +48,6 @@ class ChildRunReadUnavailable(ProofError):
     """The first exact child lookup received a retryable HTTP status."""
 
 
-# A read-only GET that hit a GitHub 5xx or a transport fault can be repeated;
-# a POST dispatch never is. Only the numeric status is ever classified.
 TRANSIENT_STATUS = frozenset((b"500", b"502", b"503", b"504"))
 TRANSIENT_CODES = frozenset(("github_transport_failure", "github_request_transient_failure"))
 READ_RETRY_DELAYS = (5, 10)
@@ -83,8 +71,6 @@ def gh(path, *, body=None, binary=False, first_child_read=False, classify=False)
     if body is not None:
         args += ["--input", "-"]
     payload = json.dumps(body).encode() if body is not None else b""
-    # Dispatch bodies are tiny; never block writing a pipe-full of stdin before
-    # starting the readers. Drain BOTH output pipes, bounding bytes as received.
     require(len(payload) <= 4096, "github_request_too_large")
     output = bytearray()
     errors = bytearray()
@@ -114,7 +100,7 @@ def gh(path, *, body=None, binary=False, first_child_read=False, classify=False)
                                 output.extend(chunk)
                             else:
                                 errors.extend(chunk)
-                                del errors[:-4096]  # keep the tail: gh ends with the status
+                                del errors[:-4096]
                 child.wait(timeout=max(0.001, deadline - time.monotonic()))
             finally:
                 if child.poll() is None:
@@ -123,8 +109,6 @@ def gh(path, *, body=None, binary=False, first_child_read=False, classify=False)
     except (OSError, subprocess.TimeoutExpired):
         raise ProofError("github_transport_failure") from None
     if first_child_read:
-        # gh --include writes the HTTP status and headers ahead of its JSON.
-        # Only classify the status line, never remote JSON or stderr.
         headers, separator, output = output.partition(b"\r\n\r\n")
         status_line = headers.partition(b"\n")[0].removesuffix(b"\r")
         status = re.fullmatch(rb"HTTP/[0-9.]+ ([1-5][0-9]{2})(?: .*)?", status_line)
@@ -134,10 +118,6 @@ def gh(path, *, body=None, binary=False, first_child_read=False, classify=False)
         if child.returncode == 0:
             require(code == b"200", "child_run_read_invalid_http_status")
     if child.returncode and classify:
-        # gh ends a failed request with "gh: <message> (HTTP nnn)" or, for a
-        # body without a message, "gh: HTTP nnn". Classify only the final
-        # line's three-digit status, never its text. No status at all means
-        # gh never got a response (connection refused, reset, DNS).
         lines = bytes(errors).strip().splitlines()
         status = re.search(rb"HTTP ([1-5][0-9]{2})\)?$", lines[-1].strip()) if lines else None
         if status is None or status[1] in TRANSIENT_STATUS:
@@ -152,11 +132,6 @@ def gh(path, *, body=None, binary=False, first_child_read=False, classify=False)
 
 
 def read(path, *, binary=False, sleep=None):
-    """GET `path`, repeating a transient GitHub 5xx or transport fault twice.
-
-    The proof makes dozens of reads over up to 70 minutes; one 502 must not
-    discard a child that restored staging. Anything else fails at once, and
-    the fixed code of the last failure is the one reported."""
     sleep = time.sleep if sleep is None else sleep
     for delay in READ_RETRY_DELAYS:
         try:
@@ -200,8 +175,6 @@ def artifact_files(run_id, name):
             items = bundle.infolist()
             require(len(items) <= 30 and sum(item.file_size for item in items) <= MAX_BYTES,
                     "artifact_expansion_limit")
-            # Never extract paths. Only unique basenames of bounded JSON files
-            # are decoded, and no raw artifact data is printed or re-uploaded.
             files = {}
             for item in items:
                 name = Path(item.filename).name
@@ -281,8 +254,6 @@ def validate_shutdown(files, stop_files, run_id, requested_sha):
     def same_window(use):
         return same_attempt(use) and type(use.get("expiresAt")) is int and use["expiresAt"] == expiry
 
-    # Rollback may rebind the initial window. Finish pins release to the
-    # preceding status's build while preserving the original attempt and expiry.
     finish_sha, finish_deployment = status.get("sha"), status.get("deploymentId")
     prior, use = status.get("use"), release.get("use")
     require(all(same_attempt(row) for row in (window, finish, status, release))
@@ -303,7 +274,6 @@ def proof_dispatch(sha):
 
 
 def first_child_run(path, sleep):
-    # The dispatch can return the ID before GitHub exposes that run to GET.
     for delay in (5, 10):
         try:
             return gh(path, first_child_read=True)
@@ -329,9 +299,6 @@ def prove(*, requested_sha, on_dispatch=None, sleep=None, clock=time.monotonic):
         run_identity(run, WORKFLOW, "workflow_dispatch")
         require(run.get("id") == run_id and run.get("run_attempt") == 1, "run_id_or_attempt_changed")
         if run.get("status") == "completed":
-            # The run-name expression resolves after creation: early polls can
-            # read the workflow name while the child still becomes the
-            # rehearsal. Enforce the title only at completion (fail-closed).
             require(run.get("display_title") == REHEARSAL_TITLE, "child_not_rehearsal")
             break
         require(clock() < deadline, "staging_run_timeout_inspect_child_no_redispatch")
@@ -365,8 +332,6 @@ def check_freshness(*, now=None):
     require(len(runs) == 1, "daily_proof_missing")
     run = runs[0]
     run_identity(run, PROOF_WORKFLOW, "schedule")
-    # Grade the newest scheduled run, not the newest success: an older good
-    # proof must never hide today's failed, cancelled or stuck drill.
     require(run.get("status") == "completed" and run.get("conclusion") == "success",
             "daily_proof_not_green")
     require(timedelta(0) <= now - moment(run.get("created_at")) <= MAX_AGE, "daily_proof_stale")
@@ -401,9 +366,6 @@ def alert(code):
 
 
 def resolve(proof_completed_at):
-    # Every failed proof (scheduled or manual) alerts on this issue, so
-    # activity after the graded proof completed means a newer failure: hold
-    # the issue open rather than close it on an older pass.
     quiet_since = moment(proof_completed_at)
     client = incident_client()
     try:

@@ -44,16 +44,12 @@ struct Rehearsal {
 
 impl Rehearsal {
     async fn new() -> TestResult<Self> {
-        // Same fixed-endpoint guard as the MEE6 transaction suite: the host is
-        // chosen, never parsed from an app URL. No credential fallback.
         for key in ["PGOPTIONS", "PGSSLCERT", "PGSSLKEY", "PGSSLROOTCERT"] {
             assert!(
                 std::env::var_os(key).is_none(),
                 "inherited PG settings refused"
             );
         }
-        // Fixed hostname like the legacy-copy suite: CI resolves it to its
-        // service, and the copier's target guard only accepts agent-testdb.
         let host = "agent-testdb";
         let suffix = format!(
             "{}_{}",
@@ -64,8 +60,6 @@ impl Rehearsal {
             format!("two_bot_test_rehearsal_{suffix}_source"),
             format!("two_bot_test_rehearsal_{suffix}_target"),
         ];
-        // The copier's own fail-closed target guard: only owned
-        // two_bot_test_* databases on agent-testdb connect.
         let options = guarded_target(
             &format!("postgres://agent_test:@{host}:5432/{}", names[1]),
             false,
@@ -90,9 +84,6 @@ impl Rehearsal {
             .max_connections(2)
             .connect_with(options.database(&names[1]))
             .await?;
-        // The MEE6 import lands on the target through the public CutoverDb
-        // API, exactly like the operator tool. This applies the Next schema
-        // now, so the migrate in `initialize` below is a tracked no-op.
         let db = connect(
             &format!(
                 "postgres://agent_test:@{host}:5432/{}?sslmode=disable",
@@ -203,8 +194,8 @@ fn ready_groups() -> Vec<String> {
         .collect()
 }
 
-/// Pending or unknown groups fail loudly rather than being omitted
-/// (`docs/cutover.md:204`). No database needed.
+/// Pending or unknown groups fail loudly rather than being omitted.
+/// No database needed.
 #[test]
 fn pending_groups_fail_loudly_in_copy_and_verify() {
     let ready = ready_groups();
@@ -226,8 +217,6 @@ fn pending_groups_fail_loudly_in_copy_and_verify() {
             "verify must name the refused group: {verify_error}"
         );
     }
-    // An empty selection with pending groups outstanding refuses instead of
-    // claiming complete parity; `all` refuses on the copy side too.
     assert!(spec
         .select(&[])
         .unwrap_err()
@@ -277,13 +266,11 @@ async fn initialize(source: &PgPool, target: &PgPool) -> TestResult {
         "the pinned 0001–0042 set has repeated prefixes"
     );
     for path in paths {
-        // Pinned, vendored SQL files only; no operator-supplied path or SQL.
         sqlx::raw_sql(sqlx::AssertSqlSafe(std::fs::read_to_string(&path)?))
             .execute(source)
             .await
             .map_err(|error| format!("{}: {error}", path.file_name().unwrap().to_string_lossy()))?;
     }
-    // The complete Next schema, the same set the operator migrates.
     sqlx::migrate!("./migrations").run(target).await?;
     sqlx::raw_sql(include_str!("fixtures/legacy_copy_seed.sql"))
         .execute(source)
@@ -307,7 +294,6 @@ async fn scenario(
     let groups = ready_groups();
     let spec = MappingSpec::parse(&rehearsal_spec_json())?;
 
-    // 1–2. Dry-run plan, then apply. Planned and applied counts agree.
     let dry = copy(source, target, &tables, 100, false).await?;
     for (table, receipt) in tables.iter().zip(&dry) {
         assert!(receipt.source_rows > 0, "{} fixture is empty", table.source);
@@ -324,7 +310,6 @@ async fn scenario(
         group_planned(&tables, &applied)
     );
 
-    // 3. Verify: per-group verified counts equal planned/applied, all match.
     let (mut source_conn, mut target_conn) = verify_pair(host, source_name, target_name).await?;
     let report = verify(&mut source_conn, &mut target_conn, &spec, &groups, 10).await?;
     assert!(report.matches);
@@ -338,8 +323,6 @@ async fn scenario(
     source_conn.close().await?;
     target_conn.close().await?;
 
-    // 4. MEE6 import from the fixture: dry-run writes nothing, apply lands the
-    // plan, and replay changes zero member rows.
     let before = (member_snapshot(db).await?, audit_counts(db).await?);
     let plan = run_mee6_import(
         db,
@@ -377,9 +360,6 @@ async fn scenario(
     assert_eq!(manifest.accounting.updated, 0);
     let after_apply = member_snapshot(db).await?;
 
-    // 5. Rerun everything: the copy replays zero rows even with the imported
-    // members present (upsert-only, never deletes), and the import replays
-    // without touching a member row.
     let replay = copy(source, target, &tables, 100, true).await?;
     assert!(replay.iter().all(|r| r.changed == 0));
     let second = copy(source, target, &tables, 100, false).await?;
@@ -408,9 +388,6 @@ async fn scenario(
     assert_eq!(import_replay.accounting.unchanged, 2);
     assert_eq!(member_snapshot(db).await?, after_apply);
 
-    // 6. Drift: one changed target row fails verification and names the table.
-    // Scoped to the funnel group because the MEE6 import legitimately wrote
-    // leveling rows (member_levels, level_import_runs) after the copy.
     sqlx::query("UPDATE events SET source='drifted rehearsal' WHERE id=2")
         .execute(target)
         .await?;
@@ -429,8 +406,6 @@ async fn scenario(
     Ok(())
 }
 
-// The scenario runs in a task holding cloned handles so the parent still
-// owns cleanup when an assertion panics in the scenario task.
 #[tokio::test]
 async fn cutover_rehearsal_end_to_end() -> TestResult {
     let ctx = Rehearsal::new().await?;

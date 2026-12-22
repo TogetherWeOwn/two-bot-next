@@ -192,7 +192,6 @@ test("AutoMod dry-run start spends its grant under the staging gate", async () =
 test("AutoMod startup recovery needs same-lease drain stopped readback and absence", async () => {
   const f = fixture();
   await f.start(true).publish(input);
-  // Simulate a start that returned without establishing runtime isolation.
   f.state.effective.memberIntake = true;
   await assert.rejects(f.start(true).startDryRun(lease), refusal);
   assert.equal(f.state.running, true);
@@ -256,14 +255,12 @@ test("AutoMod startup timeout lets recovery check remote drain", async t => {
     deadline.abort();
     timeout.mock.restore();
     await Promise.all([starting, recovering]);
-    // The mock returns the original signal even if readback requests a fresh budget.
     assert.deepEqual(timeout.mock.calls.map(call => call.arguments), [[cutoff - startedAt]],
       `${stall} must use the original startup timeout`);
     assert.equal(f.journal()?.phase, "cleanup");
     assert.equal(f.events.includes("stop"), false);
     await assert.rejects(f.start().otherUse(f.other), refusal);
 
-    // The remote side settled even though the client never got its response.
     f.state.running = true;
     f.state.startupDrained = true;
     await f.start().recover(lease);
@@ -327,7 +324,6 @@ test("AutoMod lifecycle holds on undrained publication, ambiguous ownership or u
   await assert.rejects(f.start().recover(), refusal);
   assert.equal(f.events.includes("stop"), false);
 
-  // The remote write landed after the interrupted client lost its response.
   f.state.command = preview;
   f.state.drain = true;
   f.state.stopped = false;

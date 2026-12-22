@@ -282,7 +282,6 @@ fn truncate_utf16_tail(value: &str, limit: usize) -> String {
         } else if skip >= width {
             skip -= width;
         } else {
-            // Skip lands inside an astral char: drop it whole.
             skip = 0;
         }
     }
@@ -308,14 +307,9 @@ fn truncate_feed_list_source_distinguishing(source: &str, budget: usize) -> Stri
     if budget == 1 {
         return "…".to_string();
     }
-    // Below three units there is no room for both a truncation marker and a
-    // distinguishing tail, so the tail wins: same-host relays stay mappable
-    // to their sources at capacity (the row's fixed frame still carries the
-    // exact id, kind, state and channel).
     if budget == 2 {
         return truncate_utf16_tail(compact, 2);
     }
-    // Tail-biased split: the tail carries the id/path that differs.
     let remaining = budget - 1;
     let head_units = remaining / 3;
     let tail_units = remaining - head_units;
@@ -427,7 +421,6 @@ fn strip_embedded_links(segment: &str) -> (String, bool) {
         }
         removed = true;
         out.push_str("[embedded link removed]");
-        // Consume to whitespace, backtick or end; the run is hostile either way.
         let mut end = index;
         for ch in rest.chars() {
             if ch.is_whitespace() || ch == '`' {
@@ -475,8 +468,6 @@ fn redact_source_query(raw: &str, reasons: &mut Vec<&'static str>) -> String {
         query.push_str(&safe_name);
         if let Some(raw_value) = value {
             query.push('=');
-            // Decode only for classification; keep the original name
-            // and non-secret value spelling in the safe projection.
             let decoded_name = url::form_urlencoded::parse(pair.as_bytes())
                 .next()
                 .map(|(name, _)| name)
@@ -549,8 +540,6 @@ fn safe_source_projection(source: &str, budget: usize) -> (String, Vec<&'static 
             projection.push_str(&safe_query);
         }
     }
-    // Neutralize once more after truncation: elision can only cut, never join,
-    // but the pass is idempotent and keeps the guarantee local.
     let truncated = truncate_safe_source(&projection, budget);
     (
         crate::message_safety::neutralize_mentions(&truncated),
@@ -615,9 +604,6 @@ impl FeedRelay {
             "Saved relays show the last attempt only; they do not prove the source is reachable now."
                 .to_owned(),
         );
-        // Defensive: the per-part budgets already bound this, but legacy rows
-        // are untrusted and the reply must never exceed the cap. The id leads,
-        // so a clamp can only cost trailing context, never identity.
         truncate_utf16(&lines.join("\n"), DISCORD_MESSAGE_CONTENT_LIMIT)
     }
 }
@@ -626,8 +612,6 @@ pub fn feed_list_text(feeds: &[FeedRelay]) -> String {
     if feeds.is_empty() {
         return "No feed relays configured.".into();
     }
-    // Fast path: today's per-row 128-unit rendering when the whole list fits.
-    // This preserves empty/short output exactly.
     let full = feeds
         .iter()
         .map(|feed| feed_list_row_with_budget(feed, MAX_FEED_LIST_SOURCE_UNITS))
@@ -636,15 +620,6 @@ pub fn feed_list_text(feeds: &[FeedRelay]) -> String {
     if full.encode_utf16().count() <= DISCORD_MESSAGE_CONTENT_LIMIT {
         return full;
     }
-    // At capacity the fixed per-row overhead alone (~66-70 units for a
-    // 32-hex id plus kind/channel) fits, but 25 long sources do not. Shrink
-    // every source to a uniform budget so all exact `id` removal ids stay
-    // discoverable in list order within the single 2,000-unit response,
-    // instead of truncating trailing rows away. Short sources keep their
-    // full text; only long ones shrink to the shared budget. The capacity
-    // path middle-elides the scheme-stripped source (head…tail) so same-host
-    // relays stay pairwise distinguishable; the 128-unit fast path above
-    // keeps legacy prefix truncation byte-identical.
     let fixed_units = feeds
         .iter()
         .map(|feed| {
@@ -670,10 +645,6 @@ pub fn feed_list_text(feeds: &[FeedRelay]) -> String {
     if bounded.encode_utf16().count() <= DISCORD_MESSAGE_CONTENT_LIMIT {
         return bounded;
     }
-    // Defensive: fixed overhead alone exceeds the limit (e.g. pathological
-    // max-length ids or legacy-restored rows beyond the 25-relay cap). Emit
-    // the smallest exact-id rows, bounded to the message cap; the executor's
-    // message-safety clamp enforces the final 2,000-unit bound.
     let mut id_only = String::new();
     for feed in feeds {
         let row = format!("`{}`", feed.id);
@@ -688,8 +659,6 @@ pub fn feed_list_text(feeds: &[FeedRelay]) -> String {
         }
         id_only.push_str(&row);
     }
-    // Second fence so the return is bounded even if a single id row alone
-    // exceeds the cap (max 128-char ids cannot, but legacy data is untrusted).
     truncate_utf16(&id_only, DISCORD_MESSAGE_CONTENT_LIMIT)
 }
 
@@ -791,9 +760,6 @@ fn feed_list_page_row(feed: &FeedRelay, content_budget: usize) -> String {
     .encode_utf16()
     .count();
     if frame_units > content_budget {
-        // Defensive: reachable for restored/legacy rows whose fixed frame
-        // (an overlong channel id) exceeds the page budget. A tiny caller
-        // budget must still keep the removal id reachable, never drop the row.
         return truncate_utf16(&format!("`{}`", feed.id), content_budget);
     }
     feed_list_row_distinguishing(feed, content_budget - frame_units)
@@ -827,24 +793,15 @@ pub fn feed_list_page(feeds: &[FeedRelay], page: i64) -> String {
         }
         return feed_list_text(feeds);
     }
-    // Converge on the page count: the footer length depends on the total,
-    // and the total depends on the reserved footer overhead. Rows re-render
-    // per budget, so packing is NOT monotonic in the budget: a smaller
-    // budget can collapse frame-inflated rows to tiny id-only rows and
-    // shrink the page count. Accept fewer bodies than guessed instead of
-    // looping: the reserved overhead upper-bounds the actual footer (its
-    // length only grows with the total), and a single body packed under
-    // budget fits with its hint. The guess only ever increases and is bounded
-    // by one page per row, so this always terminates.
     let mut total_guess: usize = 1;
     loop {
         let overhead = if total_guess <= 1 {
-            FEED_LIST_INSPECT_HINT.encode_utf16().count() + 1 // joining newline
+            FEED_LIST_INSPECT_HINT.encode_utf16().count() + 1
         } else {
             feed_list_page_footer(total_guess as i64, total_guess as i64)
                 .encode_utf16()
                 .count()
-                + 1 // joining newline
+                + 1
         };
         let budget = DISCORD_MESSAGE_CONTENT_LIMIT.saturating_sub(overhead);
         let bodies = FeedRelay::list_pages_with_attempt(feeds, budget);
@@ -862,7 +819,6 @@ pub fn feed_list_page(feeds: &[FeedRelay], page: i64) -> String {
                 feed_list_page_footer(page, total)
             );
         }
-        // Bodies outnumber the guess, so the guess strictly increases.
         total_guess = bodies.len();
     }
 }
@@ -1041,7 +997,6 @@ fn bound_xml_resources(xml: &str) -> Result<(), FeedError> {
             offset = start + prefix_len + end + terminator.len();
             continue;
         }
-        // Reject DTDs before any parser work, including internal subsets.
         if rest.starts_with("<!") {
             return Err(FeedError::InvalidXml);
         }
@@ -1053,7 +1008,6 @@ fn bound_xml_resources(xml: &str) -> Result<(), FeedError> {
         if tag.starts_with("</") {
             depth = depth.checked_sub(1).ok_or(FeedError::InvalidXml)?;
         } else {
-            // A self-closing element also occupies a level while parsing.
             if depth >= MAX_XML_DEPTH {
                 return Err(FeedError::InvalidXml);
             }
@@ -1082,7 +1036,6 @@ fn bound_xml_resources(xml: &str) -> Result<(), FeedError> {
 }
 
 pub fn parse_xml_feed(xml: &str) -> Result<Vec<FeedItem>, FeedError> {
-    // Without the relay kind, use the widest budget accepted by any feed kind.
     parse_xml_feed_with_url_limit(xml, MAX_RSS_TWITCH_ITEM_URL_UTF16_UNITS, &Cell::new(0))
 }
 
@@ -1125,13 +1078,8 @@ fn parse_xml_feed_with_url_limit(
     )
     .map_err(|_| FeedError::InvalidXml)?;
     let root = doc.root_element();
-    // Qualified root name: legacy looks up `parsed.rss`/`parsed.feed`, so a
-    // prefixed root is not a feed at all rather than a local-name match.
     let entries: Vec<_> = match raw_tag_name(xml, root) {
         "rss" => {
-            // Legacy requires channel to be a single record. An attribute
-            // shadows its children; repeated channels project to an array,
-            // not a record. Item/entry arrays, in contrast, are supported.
             if raw_attribute(xml, root, "channel").is_some() {
                 return Ok(Vec::new());
             }
@@ -1163,21 +1111,13 @@ fn parse_xml_feed_with_url_limit(
     Ok(entries
         .into_iter()
         .filter_map(|entry| {
-            // An entry-level `link` attribute overwrites child `<link>`
-            // elements on the legacy record, so it shadows them entirely
-            // (even when empty, which then resolves to no URL).
             let raw_url = match raw_attribute(xml, entry, "link") {
-                // Already line-ending-normalized and JS-trimmed by
-                // `raw_attribute`, mirroring legacy's normalize-then-trim.
                 Some(attr) => attr,
                 None => {
                     let links: Vec<_> = entry
                         .children()
                         .filter(|node| named(xml, *node, "link"))
                         .collect();
-                    // Legacy `resolveLink` tests the RAW href: only an alternate whose
-                    // href is itself HTTP(S) is promoted. A mailto alternate must not
-                    // shadow the valid HTTPS alternate that follows it.
                     links
                         .iter()
                         .find(|node| {
@@ -1188,8 +1128,6 @@ fn parse_xml_feed_with_url_limit(
                                 .iter()
                                 .find(|node| is_http_href(&link_href_raw(xml, **node)))
                         })
-                        // Legacy falls back to the first non-empty href, not the
-                        // first link element: `hrefs[0]` is drawn from the filtered list.
                         .or_else(|| {
                             links
                                 .iter()
@@ -1199,12 +1137,6 @@ fn parse_xml_feed_with_url_limit(
                         .unwrap_or_default()
                 }
             };
-            // Legacy `textValue` short-circuits on the raw text: guid, then
-            // id, then the raw link. Entry-level attributes override
-            // same-named children and repeated children become an array that
-            // textValue rejects, so selection mirrors the legacy record
-            // shape, not just the first matching child. Identity decoding
-            // runs after selection so delivery keys hash the exact legacy form.
             let raw_key = [
                 raw_scalar_field(xml, entry, "guid"),
                 raw_scalar_field(xml, entry, "id"),
@@ -1265,8 +1197,6 @@ fn raw_tag_name<'a>(xml: &'a str, node: Node<'_, '_>) -> &'a str {
 fn inner_source<'a>(xml: &'a str, node: Node<'_, '_>) -> &'a str {
     let range = node.range();
     let inner = &xml[range];
-    // Strip one matching open/close tag pair; fall back to the full slice
-    // (self-closing or text node) when the shape is unexpected.
     let after_open = open_tag_end(inner);
     let before_close = inner.rfind('<').unwrap_or(inner.len());
     if after_open <= before_close {
@@ -1304,10 +1234,6 @@ fn open_tag_end(tag_and_rest: &str) -> usize {
 /// the child's own `#text`. Returns the raw source form (line endings
 /// normalized, numeric references untouched).
 fn raw_scalar_field(xml: &str, entry: Node<'_, '_>, name: &str) -> String {
-    // Entry-level attributes land on the parsed item record first, so
-    // `<item guid="attribute-key">` shadows `<guid>element-key</guid>`.
-    // A missing `=` contributes nothing (legacy `allowBooleanAttributes`
-    // is false), which `raw_attribute` already models as `None`.
     if let Some(attr) = raw_attribute(xml, entry, name) {
         return attr;
     }
@@ -1316,9 +1242,6 @@ fn raw_scalar_field(xml: &str, entry: Node<'_, '_>, name: &str) -> String {
         return String::new();
     };
     if matching.next().is_some() {
-        // Repeated children compress to an array; `textValue` only reads
-        // strings, numbers and single records, so the field is rejected and
-        // identity falls through exactly like legacy.
         return String::new();
     }
     raw_own_text(xml, first)
@@ -1350,24 +1273,16 @@ fn raw_own_text_inner(source: &str) -> String {
         if source[i..].starts_with("<![CDATA[") {
             let rest = &source[i + 9..];
             let end = rest.find("]]>").map(|j| i + 9 + j).unwrap_or(source.len());
-            // A text run buffered before CDATA keeps its position: flush it
-            // first so `pre<!--x--><![CDATA[ mid ]]>` stays `pre mid` instead
-            // of reordering to `mid pre`. CDATA is stored raw (`dontTrim`),
-            // so it appends even when empty or padding-only: `<![CDATA[]]>`
-            // still joins neighbours.
             flush_segment(&mut segment, &mut out);
             out.push_str(&source[i + 9..end]);
             i = (end + 3).min(source.len());
         } else if source[i..].starts_with("<!--") {
-            // Comments produce no node and flush nothing: neighbours join.
             let end = source[i..]
                 .find("-->")
                 .map(|j| i + j + 3)
                 .unwrap_or(source.len());
             i = end;
         } else if source[i..].starts_with("<?") {
-            // PIs are tagged nodes: plain text flushes around them and their
-            // content contributes nothing.
             flush_segment(&mut segment, &mut out);
             let end = source[i..]
                 .find("?>")
@@ -1377,18 +1292,11 @@ fn raw_own_text_inner(source: &str) -> String {
         } else if source[i..].starts_with("</") {
             i = tag_end(source, i);
         } else if bytes[i] == b'<' {
-            // Nested element: its content contributes nothing, but the plain
-            // text around it flushes as separate runs.
             flush_segment(&mut segment, &mut out);
             i = skip_element(source, i);
         } else {
             let end = source[i..].find('<').map(|j| i + j).unwrap_or(source.len());
             segment.push_str(&source[i..end]);
-            // Each plain-text run flushes when it meets markup: `pre <v>x</v>
-            // post` yields `pre` + `post`, not a trimmed `pre  post`.
-            // Comments are the exception: legacy skips them without flushing,
-            // so neighbours join into one run (`pre <!--c--> post` stays
-            // `pre  post`).
             if end < source.len() && !source[end..].starts_with("<!--") {
                 flush_segment(&mut segment, &mut out);
             }
@@ -1413,7 +1321,6 @@ fn normalize_line_endings(value: &str) -> String {
     while let Some(ch) = chars.next() {
         if ch == '\r' {
             out.push('\n');
-            // A CRLF pair is one line break: skip the LF that follows CR.
             if chars.clone().next() == Some('\n') {
                 chars.next();
             }
@@ -1577,8 +1484,6 @@ fn is_http_href(raw_href: &str) -> bool {
 /// drops them at this level.
 fn link_href_raw(xml: &str, node: Node<'_, '_>) -> String {
     if let Some(href) = raw_attribute(xml, node, "href") {
-        // Already line-ending-normalized and JS-trimmed by `raw_attribute`,
-        // mirroring legacy's normalize-then-`trimValues` order.
         return href;
     }
     let href_children: Vec<_> = node
@@ -1644,8 +1549,6 @@ fn raw_attribute(xml: &str, node: Node<'_, '_>, name: &str) -> Option<String> {
     let mut found: Option<String> = None;
     scan_attributes(&tag, &mut |attr_name, has_value| {
         if attr_name == name {
-            // Valueless: legacy drops it, so it clears any earlier valued
-            // duplicate and never resolves.
             found = has_value.map(|value| js_trim(&normalize_line_endings(value)).to_owned());
         }
         true
@@ -1660,7 +1563,6 @@ fn open_tag_attributes(xml: &str, node: Node<'_, '_>) -> Option<String> {
     let range = node.range();
     let open = open_tag_end(&xml[range.clone()]);
     let mut tag = &xml[range.start..range.start + open];
-    // Drop the element name.
     let first = tag.find(|c: char| c.is_whitespace() || c == '/')?;
     tag = &tag[first..];
     Some(tag.to_owned())
@@ -1688,7 +1590,6 @@ fn scan_attributes(tag: &str, visit: &mut dyn FnMut(&str, Option<&str>) -> bool)
         }
         let attr_name = &tag[start..i];
         if attr_name.is_empty() {
-            // Reached the closing `>` (or a stray separator): no more names.
             break;
         }
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {

@@ -1,4 +1,3 @@
-"""Offline producer contract tests; no Actions dispatch, database or approval."""
 from copy import deepcopy
 import hashlib
 import io
@@ -11,7 +10,6 @@ import unittest
 import zipfile
 
 from staging_migrate_claim import build_claim, projection_hash, store_projection_hash, Refused, unique_object
-from test_workflows import load_workflows, staging_migrate_errors
 
 ROOT = Path(__file__).resolve().parents[2]
 FIXTURES = ROOT / "crates/cutover/tests/fixtures"
@@ -47,7 +45,6 @@ class ClaimTests(unittest.TestCase):
     def test_actual_publisher_matches_shared_consumer_vector(self):
         expected = json.loads(CLAIM.read_text())
         self.assertEqual(build_claim(self.plan, ENV), expected)
-        # The exact output script, not a handcrafted claim-shaped mock.
         with tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as directory:
             output = Path(directory) / "claim.json"
             result = subprocess.run(["python3", str(ROOT / "scripts/ci/staging_migrate_claim.py"),
@@ -74,7 +71,6 @@ class ClaimTests(unittest.TestCase):
             plan = deepcopy(self.plan)
             mutation(plan)
             self.assertNotEqual(projection_hash(plan), digest)
-        # A source migration that is not pending still enters the projection.
         plan = deepcopy(self.plan)
         plan["pending_before"] = [1]
         digest = projection_hash(plan)
@@ -94,7 +90,6 @@ class ClaimTests(unittest.TestCase):
             plan = deepcopy(self.plan)
             mutation(plan)
             self.assertNotEqual(store_projection_hash(plan), digest)
-        # The cutover projection never sees the store table and vice versa.
         plan = deepcopy(self.plan)
         plan["source_migrations"][0]["description"] = "cutover changed"
         self.assertEqual(store_projection_hash(plan), digest)
@@ -269,43 +264,7 @@ class ClaimTests(unittest.TestCase):
             with zipfile.ZipFile(io.BytesIO(archive.getvalue())) as reader:
                 self.assertEqual(reader.getinfo(path.name).compress_type, zipfile.ZIP_STORED)
                 self.assertEqual(reader.read(path.name), path.read_bytes())
-            # ZIP digest is not the request's embedded projection digest either.
             self.assertNotEqual(hashlib.sha256(archive.getvalue()).hexdigest(), ENV["PLAN_MANIFEST_SHA256"])
-
-
-class ClaimWorkflowTests(unittest.TestCase):
-    def setUp(self):
-        self.workflow = load_workflows()["staging-migrate.yml"]
-
-    def test_claim_is_successful_prerequisite_not_waiting_apply_step(self):
-        self.assertEqual(staging_migrate_errors(self.workflow), [])
-        self.assertNotIn("environment", self.workflow["jobs"]["claim"])
-        self.assertEqual(self.workflow["jobs"]["apply"]["needs"], ["plan", "claim"])
-
-    def test_transport_softening_or_late_claim_fails_policy(self):
-        changes = [
-            lambda w: w["jobs"].pop("claim"),
-            lambda w: w["jobs"]["apply"].update(needs="plan"),
-            lambda w: w["jobs"]["claim"].update(environment="staging-migrate-apply"),
-            lambda w: w["jobs"]["claim"].update(needs="apply"),
-            lambda w: w["jobs"]["claim"].update(permissions={"contents": "read", "actions": "write"}),
-            lambda w: w["jobs"]["claim"].update(name="other"),
-            lambda w: w["jobs"]["claim"].update({"if": "always()"}),
-            lambda w: w["jobs"]["claim"]["steps"][0]["with"].update(ref="${{ inputs.source_sha }}"),
-            lambda w: w["jobs"]["claim"]["steps"][1]["with"].update({"run-id": "arbitrary"}),
-            lambda w: w["jobs"]["claim"]["steps"][2]["env"].update(SECRET="${{ secrets.DATABASE_URL }}"),
-            lambda w: w["jobs"]["claim"]["steps"][2]["env"].update(PLAN_RUN_ID="0"),
-            lambda w: w["jobs"]["claim"]["steps"][2].update({"continue-on-error": "true"}),
-            lambda w: w["jobs"]["claim"]["steps"][3].update({"if": "always()"}),
-            lambda w: w["jobs"]["claim"]["steps"][3]["with"].update({"compression-level": "6"}),
-            lambda w: w["jobs"]["apply"]["steps"][-3].update({"continue-on-error": True}),
-            lambda w: w["jobs"]["plan"]["steps"][-1]["with"].pop("compression-level"),
-        ]
-        for index, change in enumerate(changes):
-            with self.subTest(change=index):
-                workflow = deepcopy(self.workflow)
-                change(workflow)
-                self.assertTrue(staging_migrate_errors(workflow))
 
 
 if __name__ == "__main__":

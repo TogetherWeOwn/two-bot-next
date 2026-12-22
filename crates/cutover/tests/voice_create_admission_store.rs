@@ -89,38 +89,29 @@ async fn create_then_delete(
 #[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn burst_history_survives_restart_and_deleted_rooms_free_no_slot() -> TestResult {
     let db = database().await;
-    // Caps and cooldown out of the way: only the rolling burst limits bite.
     let open = config(10, 45, 0);
     let first = PgRoomStore::new(db.pool().clone());
     for offset in 0..3 {
         create_then_delete(&first, 300, 500 + offset as u64, &open, T0 + offset).await?;
     }
-    // Three accepted creates inside the window; every room is already gone.
     assert!(first.rooms_in_guild(GUILD).await?.is_empty());
     assert_eq!(
         refused(&first, 300, &open, T0 + 3).await?,
         RefusalReason::UserBurst
     );
 
-    // A restart is a brand-new store over a brand-new connection pool: only
-    // the database remembers the window.
     drop(first);
     let restarted = PgRoomStore::new(db.independent_pool().await?);
     assert_eq!(
         refused(&restarted, 300, &open, T0 + 4).await?,
         RefusalReason::UserBurst
     );
-    // The window is strict and rolling: the oldest accepted create (T0) leaves
-    // it at exactly T0 + 60, not a moment before.
     assert_eq!(
         refused(&restarted, 300, &open, T0 + 59).await?,
         RefusalReason::UserBurst
     );
     admitted(&restarted, 300, &open, T0 + 60).await?;
 
-    // The guild burst counts everyone's accepted creates: at T0+61 only member
-    // 300's creates at T0+2 and T0+60 are still in the window (T0 and T0+1 have
-    // left it), eight more members make ten, and the next create is refused.
     for member in 400..408 {
         admitted(&restarted, member, &open, T0 + 61).await?;
     }
@@ -128,7 +119,6 @@ async fn burst_history_survives_restart_and_deleted_rooms_free_no_slot() -> Test
         refused(&restarted, 500, &open, T0 + 61).await?,
         RefusalReason::GuildBurst
     );
-    // Once the window rolls past them all, creation resumes.
     admitted(&restarted, 500, &open, T0 + 61 + 60).await?;
     db.close().await?;
     Ok(())
@@ -138,7 +128,6 @@ async fn burst_history_survives_restart_and_deleted_rooms_free_no_slot() -> Test
 #[ignore = "requires TWO_TEST_DATABASE_URL on agent-testdb"]
 async fn concurrent_claims_across_stores_cannot_both_pass_the_guild_cap() -> TestResult {
     let db = database().await;
-    // Two stores on separate pools stand in for two bot processes.
     let stores = [
         PgRoomStore::new(db.pool().clone()),
         PgRoomStore::new(db.independent_pool().await?),
@@ -172,23 +161,17 @@ async fn caps_count_live_and_in_flight_rooms_and_cooldown_counts_rollbacks() -> 
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
 
-    // Cap of two rooms per member, cooldown of 30 s.
     let two = config(2, 40, 30);
     let in_flight = admitted(&store, 300, &two, T0).await?;
-    // The cooldown (30 s) is the first limit the next create trips...
     assert_eq!(
         refused(&store, 300, &two, T0 + 29).await?,
         RefusalReason::Cooldown
     );
-    // ...and exactly the cooldown later it passes (equality is allowed).
     let second = admitted(&store, 300, &two, T0 + 30).await?;
-    // Two in-flight reservations hold both slots.
     assert_eq!(
         refused(&store, 300, &two, T0 + 60).await?,
         RefusalReason::UserCap
     );
-    // Binding one to a tracked room hands its slot to `voice_rooms` without
-    // counting it twice: a settled reservation plus its room is one slot.
     store.persist_create(&in_flight, &room(300, 510)).await?;
     store.persist_create(&in_flight, &room(300, 510)).await?;
     assert!(
@@ -199,7 +182,6 @@ async fn caps_count_live_and_in_flight_rooms_and_cooldown_counts_rollbacks() -> 
         refused(&store, 300, &two, T0 + 61).await?,
         RefusalReason::UserCap
     );
-    // Rolling the other create back frees its slot, but not its cooldown.
     assert!(store.settle_create(&second).await?);
     let three = config(3, 40, 30);
     assert_eq!(
@@ -208,18 +190,13 @@ async fn caps_count_live_and_in_flight_rooms_and_cooldown_counts_rollbacks() -> 
     );
     admitted(&store, 300, &three, T0 + 61).await?;
 
-    // A guild at its cap refuses a different member before the cooldown.
     let tiny = config(5, 3, 30);
-    // Live rooms: 510 (member 300). In flight: the T0+61 claim above (its
-    // reservation is still unsettled). Third slot goes to a new member.
     admitted(&store, 301, &tiny, T0 + 62).await?;
     assert_eq!(
         refused(&store, 302, &tiny, T0 + 63).await?,
         RefusalReason::GuildCap
     );
 
-    // Age never proves absence: a crash, unknown POST or live 429 waiter
-    // retains its slot even after the former 300 s expiry and after a day.
     let lone = config(1, 40, 0);
     admitted(&store, 800, &lone, T0 + 1000).await?;
     for age in [299, 300, 86_400] {
@@ -246,8 +223,6 @@ async fn aged_claim_blocks_competing_store_and_resumes_without_new_history() -> 
             RefusalReason::GuildCap
         );
     }
-    // The slow old worker resumes. Its original slot never went to another
-    // worker, and transferring it does not count a second burst attempt.
     original.persist_create(&held, &room(300, 500)).await?;
     assert_eq!(
         refused(&restarted, 301, &cap, T0 + 86_400).await?,
@@ -298,9 +273,6 @@ async fn room_persist_and_settlement_are_not_separately_observable_to_claimers()
     let peer = PgRoomStore::new(db.independent_pool().await?);
     let cap = config(10, 2, 0);
     let held = admitted(&store, 300, &cap, T0).await?;
-    // Hold an INSERT after it has written the row, before reservation UPDATE.
-    // The barrier is database-scoped and transaction-owned: no fixed global
-    // test lock, sleeps-as-evidence or session lock returned to a pool.
     sqlx::raw_sql(
         "CREATE FUNCTION pause_room_transfer() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN
@@ -362,7 +334,6 @@ async fn failed_settlement_rolls_back_the_room_insert_and_retains_capacity() -> 
     let store = PgRoomStore::new(db.pool().clone());
     let cap = config(10, 1, 0);
     let held = admitted(&store, 300, &cap, T0).await?;
-    // Synthetic UPDATE-only refusal; never revoke real credentials/grants.
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_create_settlement() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN RAISE EXCEPTION 'fixture settlement refusal' USING ERRCODE = '42501'; END $$;
@@ -404,11 +375,8 @@ async fn bound_channel_witness_survives_restart_and_holds_the_slot_until_settled
     let store = PgRoomStore::new(db.pool().clone());
     let cap = config(10, 1, 0);
     let held = admitted(&store, 300, &cap, T0).await?;
-    // Nothing is witnessed before the create returns a channel.
     assert!(store.orphaned_create_channels(GUILD).await?.is_empty());
 
-    // Discord returned channel 500: bind it BEFORE any room row exists. Bind
-    // is idempotent for the same channel and refuses a different one.
     store.bind_create_channel(GUILD, &held, 500).await?;
     store.bind_create_channel(GUILD, &held, 500).await?;
     assert!(store.bind_create_channel(GUILD, &held, 501).await.is_err());
@@ -421,8 +389,6 @@ async fn bound_channel_witness_survives_restart_and_holds_the_slot_until_settled
         .await
         .is_err());
 
-    // The persist failed and the delete was refused: a restarted worker, a
-    // brand-new pool, still learns the channel and the slot is still held.
     drop(store);
     let restarted = PgRoomStore::new(db.independent_pool().await?);
     assert_eq!(
@@ -433,21 +399,16 @@ async fn bound_channel_witness_survives_restart_and_holds_the_slot_until_settled
         refused(&restarted, 301, &cap, T0 + 86_400).await?,
         RefusalReason::GuildCap
     );
-    // A claim bound to one channel cannot transfer to a different room.
     assert!(restarted
         .persist_create(&held, &room(300, 501))
         .await
         .is_err());
 
-    // Confirmed delete or 404: only now does the settlement free the slot,
-    // and the witness disappears with it. History still counts for the burst.
     assert!(restarted.settle_create(&held).await?);
     assert!(restarted.orphaned_create_channels(GUILD).await?.is_empty());
     assert!(!restarted.settle_create(&held).await?);
     let next = admitted(&restarted, 301, &cap, T0 + 86_401).await?;
 
-    // A bound claim whose persist later succeeds transfers atomically: the
-    // room is tracked, the claim settles, no witness remains, no double count.
     restarted.bind_create_channel(GUILD, &next, 502).await?;
     restarted.persist_create(&next, &room(301, 502)).await?;
     assert!(restarted.orphaned_create_channels(GUILD).await?.is_empty());
@@ -488,17 +449,13 @@ async fn zero_ids_are_refused_before_any_write() -> TestResult {
 async fn a_member_leaving_their_own_room_for_the_creator_is_not_capped_by_it() -> TestResult {
     let db = database().await;
     let store = PgRoomStore::new(db.pool().clone());
-    // One room per member, no cooldown: the member owns room 610 and has just
-    // left it for the creator, so 610 is empty and about to be deleted.
     let one = config(1, 40, 0);
     let first = admitted(&store, 600, &one, T0).await?;
     store.persist_create(&first, &room(600, 610)).await?;
-    // Without the discount the room they are leaving still holds their slot.
     assert_eq!(
         refused(&store, 600, &one, T0 + 5).await?,
         RefusalReason::UserCap
     );
-    // The worker passes the member's empty rooms; they no longer count.
     match store
         .claim_create_excluding(GUILD, 600, &[610], &one, T0 + 5)
         .await?
@@ -512,8 +469,6 @@ async fn a_member_leaving_their_own_room_for_the_creator_is_not_capped_by_it() -
             .into())
         }
     }
-    // A discount only covers the listed rooms: an unrelated occupied room of the
-    // same member still counts (the in-flight claim above now holds the slot too).
     assert_eq!(
         match store
             .claim_create_excluding(GUILD, 600, &[999], &one, T0 + 6)

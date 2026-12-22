@@ -1,4 +1,3 @@
-// Offline pipeline behavior only; this does not execute the native alarm or Actions scheduler.
 import assert from "node:assert/strict";
 import { pipelineUse } from "../../wrangler/scripts/staging-use-pipeline.mjs";
 

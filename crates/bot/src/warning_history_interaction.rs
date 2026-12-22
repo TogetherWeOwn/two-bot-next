@@ -38,14 +38,10 @@ enum Outcome {
 }
 
 enum Reply {
-    // A status replaces the original response with no page or controls.
     Status(Outcome),
-    // Next and Stop use the same opaque handle with distinct actions.
     Page(Box<InteractionResponseData>, Controls),
 }
 
-// The bound transport stands in for an authenticated human interaction in the
-// configured application and guild. Its caller scope cannot come from input.
 async fn handle(state: &HistoryState, io: &Fake<'_>, input: Input<'_>) {
     let deadline = Instant::now() + TOTAL;
     let caller = io.caller;

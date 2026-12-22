@@ -220,7 +220,6 @@ impl EventVoiceCategoryGate {
         let latched = match reason {
             EventVoiceTbdReason::NoCategory => &mut self.alerted_no_category,
             EventVoiceTbdReason::PermDenied => &mut self.alerted_perm_denied,
-            // Transient TBDs never page staff.
             EventVoiceTbdReason::RateLimited
             | EventVoiceTbdReason::Unavailable
             | EventVoiceTbdReason::OpensSoon => return,
@@ -280,8 +279,6 @@ impl EventVoiceCategoryGate {
                     self.alerted_perm_denied = false;
                     return PreflightDecision::Ready { category };
                 }
-                // Cheap steady-state denial: no backoff, so a fixed
-                // overwrite heals on the next tick.
                 Self::record_tick(EventVoiceTbdReason::PermDenied);
                 self.maybe_alert(alerts, EventVoiceTbdReason::PermDenied);
                 PreflightDecision::Waiting {
@@ -293,8 +290,6 @@ impl EventVoiceCategoryGate {
                     RoomHttpError::NotFound => EventVoiceTbdReason::NoCategory,
                     RoomHttpError::AccessDenied => EventVoiceTbdReason::PermDenied,
                     RoomHttpError::RateLimited { .. } => EventVoiceTbdReason::RateLimited,
-                    // Any other transport failure (including Unauthorized:
-                    // the tick must survive even a refused credential).
                     _ => EventVoiceTbdReason::Unavailable,
                 };
                 self.backoff_until = Some((now, reason));

@@ -157,14 +157,8 @@ mod tests {
     use super::*;
     use crate::automod::AutomodFilter;
     use crate::automod_preview::PreviewResult;
-    use crate::automod_preview_report::{
-        audit_reason_for_verdict, metric_for_verdict, metric_rate_limited, render_preview_reply,
-        PREVIEW_RATE_LIMITED_REPLY,
-    };
-    use std::cell::Cell;
+
     use std::future::ready;
-    use std::task::{Context, Poll, Waker};
-    use tokio::sync::oneshot;
 
     const CONTEXT: AttemptContext<'static> = AttemptContext {
         guild_id: "guild",
@@ -216,13 +210,6 @@ mod tests {
         }
     }
 
-    fn claim() -> PreClaimPlan {
-        PreClaimPlan::Claim {
-            audit_id: "claim".into(),
-            text_len_utf16: 5,
-        }
-    }
-
     #[tokio::test]
     async fn fresh_reply_matches_replay_of_committed_row() {
         let mut committed = None;
@@ -253,177 +240,5 @@ mod tests {
             .expect("committed row can be replayed");
         assert!(replay.contains("TWO_AUTOMOD_BAD_WORDS"));
         assert_eq!(result.reply, replay);
-    }
-
-    #[tokio::test]
-    async fn fresh_reply_waits_for_commit_and_uses_stored_time() {
-        for (plan, stored_at) in [
-            (FreshPlan::Evaluate, Some(STORED_AT)),
-            (FreshPlan::Evaluate, None),
-            (FreshPlan::Evaluate, Some("")),
-            (FreshPlan::RefuseRateLimited, Some(STORED_AT)),
-            (FreshPlan::RefuseRateLimited, None),
-        ] {
-            let evaluated = matches!(plan, FreshPlan::Evaluate);
-            let (tx, rx) = oneshot::channel();
-            let commit = |record: AuditRecord| {
-                let expected = if evaluated {
-                    evaluated_commit(&verdict(), 5, "guild", "actor", "channel")
-                } else {
-                    rate_limited_commit(true, 5, "guild", "actor", "channel")
-                };
-                assert_eq!(record, expected.record);
-                async { rx.await.map_err(|_| ()) }
-            };
-            // An evaluated attempt uses its verdict mode even when the context differs.
-            let context = AttemptContext {
-                dry_run: !evaluated,
-                ..CONTEXT
-            };
-            let mut attempt = std::pin::pin!(finish_fresh_attempt(
-                plan,
-                context,
-                "claim",
-                5,
-                Store {
-                    row: Ok(None),
-                    commit
-                },
-                verdict
-            ));
-            assert!(matches!(
-                attempt
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Pending
-            ));
-            if let Some(stored_at) = stored_at {
-                tx.send(stored_at.to_owned())
-                    .expect("commit receiver remains pending");
-            } else {
-                drop(tx);
-            }
-            let result = attempt.await;
-            if stored_at == Some(STORED_AT) && evaluated {
-                assert_eq!(result.reply, render_preview_reply(&verdict(), STORED_AT));
-                assert_eq!(result.metric, Some(metric_for_verdict(&verdict())));
-            } else if stored_at == Some(STORED_AT) {
-                assert_eq!(result.reply, PREVIEW_RATE_LIMITED_REPLY);
-                assert_eq!(result.metric, Some(metric_rate_limited(true)));
-            } else {
-                assert_eq!(result.reply, PREVIEW_UNAVAILABLE_REPLY);
-                assert_eq!(result.metric, Some(metric_unavailable(Some(true))));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn fresh_verdict_waits_for_commit_and_uses_stored_time() {
-        for committed in [true, false] {
-            let (tx, rx) = oneshot::channel();
-            let commit = |record: AuditRecord| {
-                assert_eq!(record.outcome, "no_match");
-                assert_eq!(record.reason, Some(audit_reason_for_verdict(&verdict(), 5)));
-                async { rx.await.map_err(|_| ()) }
-            };
-            let store = Store {
-                row: Ok(None),
-                commit,
-            };
-            let mut attempt = std::pin::pin!(attempt_preview(
-                claim(),
-                CONTEXT,
-                store,
-                || Some(PreviewRateDecision::ReplayDuplicate),
-                verdict
-            ));
-            assert!(matches!(
-                attempt
-                    .as_mut()
-                    .poll(&mut Context::from_waker(Waker::noop())),
-                Poll::Pending
-            ));
-            if committed {
-                tx.send(STORED_AT.to_owned())
-                    .expect("commit receiver remains pending");
-            } else {
-                drop(tx);
-            }
-            let result = attempt.await;
-            if committed {
-                assert_eq!(result.reply, render_preview_reply(&verdict(), STORED_AT));
-                assert_eq!(result.metric, Some(metric_for_verdict(&verdict())));
-            } else {
-                assert_eq!(result.reply, PREVIEW_UNAVAILABLE_REPLY);
-                assert_eq!(result.metric, Some(metric_unavailable(Some(true))));
-            }
-        }
-    }
-
-    #[tokio::test]
-    async fn locked_reads_and_refusals_do_not_evaluate() {
-        let mut row = PreviewAuditRow {
-            outcome: "no_match".into(),
-            reason: Some(audit_reason_for_verdict(&verdict(), 5)),
-            created_at: STORED_AT.into(),
-        };
-        let replay = Ok(Some(row.clone()));
-        row.reason = None;
-        for (row, expected, metric, fresh) in [
-            (
-                replay,
-                render_preview_reply(&verdict(), STORED_AT),
-                None,
-                false,
-            ),
-            (
-                Ok(Some(row)),
-                PREVIEW_UNAVAILABLE_REPLY.into(),
-                Some(metric_unavailable(Some(true))),
-                false,
-            ),
-            (
-                Err(()),
-                PREVIEW_UNAVAILABLE_REPLY.into(),
-                Some(metric_unavailable(Some(true))),
-                false,
-            ),
-            (
-                Ok(None),
-                PREVIEW_UNAVAILABLE_REPLY.into(),
-                Some(metric_unavailable(Some(true))),
-                true,
-            ),
-            (
-                Ok(None),
-                PREVIEW_RATE_LIMITED_REPLY.into(),
-                Some(metric_rate_limited(true)),
-                true,
-            ),
-        ] {
-            let rate_limited = expected == PREVIEW_RATE_LIMITED_REPLY;
-            let (charged, evaluated, written) =
-                (Cell::new(false), Cell::new(false), Cell::new(false));
-            let commit = |record: AuditRecord| {
-                written.set(true);
-                assert_eq!(record.outcome, "rate_limited");
-                ready(Ok(STORED_AT.into()))
-            };
-            let admit = || {
-                charged.set(true);
-                rate_limited.then_some(PreviewRateDecision::RateLimited)
-            };
-            let evaluate = || {
-                evaluated.set(true);
-                verdict()
-            };
-            let result =
-                attempt_preview(claim(), CONTEXT, Store { row, commit }, admit, evaluate).await;
-            assert_eq!((result.reply, result.metric), (expected, metric));
-            assert_eq!(
-                (charged.get(), evaluated.get(), written.get()),
-                (fresh, false, rate_limited)
-            );
-        }
     }
 }

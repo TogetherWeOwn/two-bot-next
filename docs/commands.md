@@ -20,7 +20,7 @@ is not artifact-source proof. This is the normal reference path, including for
 readers with a local checkout; it requires no local generation.
 
 Docs-only changes may deselect Rust and produce no command-reference artifact.
-Use that exact head's `ci-ok`, selector results and selected jobs as CI evidence;
+Use that exact head's `Check` run and its job results as CI evidence;
 do not generate locally to compensate. Another Rust-selected run's reference
 can be read as historical only: label it with its run/job links, PR head (if
 applicable) and checkout source SHA, not as evidence for the current head.
@@ -29,14 +29,15 @@ CI runs `python3 scripts/generate_command_reference.py` before test-target
 compilation or all-targets Clippy, then runs read-only reference tests. These are
 Actions steps, not a local verification recipe. Full suites and CI gates stay
 on GitHub Actions under the
-[verification policy](../CONTRIBUTING.md#verification-on-github-actions).
+[verification policy](operations/00_development.md#verification-github-actions-first).
 
 Local execution is allowed only to reproduce one failing test or crate under
-the [focused failure policy](../CONTRIBUTING.md#focused-failure-reproduction-only).
-Any heavy focused build uses the guarded `boat` PATH wrapper, sizing/budget/security
-controls, `--no-env`, a source-only export and verified cleanup. A permitted
+the [focused failure policy](operations/00_development.md#verification-github-actions-first).
+For a heavy focused build, use the official `boat run --push . -- <command>`
+from a clean source-only checkout. Keep secrets out of the export, check
+resource limits and verify cleanup. A permitted
 non-heavy controller reproduction/fallback uses the
-[bounded Cargo cache wrapper](build-cache.md); the generator's `--controller`
+[bounded Cargo cache wrapper](operations/00_development.md#verification-github-actions-first); the generator's `--controller`
 option enforces that admission, not permission to mirror CI. Never disable
 controller admission, run a heavy raw-host build, or use a fallback to run a
 full suite/CI mirror. If these limits cannot be met, reproduce on Actions or
@@ -64,6 +65,6 @@ the selected command or guarantee that the caller is authorized to use it.
 In TWO, `/next-event` privately links the first event you can open from the next
 five in the mirror after checking Discord's schedule, membership and channel access.
 
-The [staging E2E matrix](staging-e2e-command-matrix.md) and saved publication JSON
+The staging E2E matrix (`crates/core/src/e2e_matrix.rs`) and saved publication JSON
 fixtures remain independent authored contracts. Neither a generated reference nor
 those offline expectations claim a live staging observation.

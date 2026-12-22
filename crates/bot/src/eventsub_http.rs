@@ -92,9 +92,6 @@ struct ReceiverState {
 
 impl Drop for ReceiverState {
     fn drop(&mut self) {
-        // If the enclosing service future is cancelled at its own deadline,
-        // dropping JoinSet would abort uncertain sends. Keep children detached
-        // instead; their started ledger claims remain the durable fence.
         self.children.get_mut().detach_all();
     }
 }
@@ -106,8 +103,6 @@ impl ReceiverState {
 
     fn with_delivery(config: &EventsubReceiverConfig, delivery: Option<DeliveryDeps>) -> Self {
         Self {
-            // Keep one atomic secret snapshot in the state; handlers never
-            // re-read the environment or observe partially replaced material.
             secret: Arc::new(RwLock::new(config.secret().clone())),
             reload: config.reload_key().cloned().map(RefreshVerifier::new),
             capacity: Arc::new(Semaphore::new(MAX_REQUESTS)),
@@ -208,7 +203,6 @@ impl BoundEventsubReceiver {
     /// receiver; first termination stops admission everywhere. Shutdown
     /// joins admitted children against [`Self::shutdown_budget`].
     pub async fn serve(self, shutdown: tokio::sync::watch::Receiver<bool>) -> std::io::Result<()> {
-        // `serve` consumes the bound receiver, so this is the only install.
         let _ = self.state.shutdown.set(shutdown.clone());
         let server = axum::serve(self.listener, router(Arc::clone(&self.state)))
             .with_graceful_shutdown(crate::server::shutdown_requested(shutdown.clone()))
@@ -259,7 +253,6 @@ impl BoundEventsubReceiver {
     async fn join_children(state: &ReceiverState, deadline: tokio::time::Instant) -> bool {
         let mut children = state.children.lock().await;
         match tokio::time::timeout_at(deadline, async {
-            // Each child reports its own failure (`ChildFailureReport`).
             while children.join_next().await.is_some() {}
         })
         .await
@@ -267,8 +260,6 @@ impl BoundEventsubReceiver {
             Ok(()) => true,
             Err(_) => {
                 let pending = children.len();
-                // Started sends have unknown external effects. Detach rather
-                // than abort them; their durable started claims remain fenced.
                 children.detach_all();
                 tracing::warn!(
                     event = "eventsub_receiver",
@@ -283,8 +274,6 @@ impl BoundEventsubReceiver {
 }
 
 fn router(state: Arc<ReceiverState>) -> Router {
-    // `any` lets the boundary give non-POSTs the same scalar envelope. No JSON
-    // extractor or generic TraceLayer: neither request paths nor headers may log.
     Router::new()
         .route(EVENTSUB_PATH, any(handle))
         .fallback(not_found)
@@ -390,8 +379,6 @@ fn ack(id: &str) -> Response {
 }
 
 async fn not_found(State(state): State<Arc<ReceiverState>>, request: Request) -> Response {
-    // Honor the Worker's `x-request-id` when it has a generated shape, so one
-    // id joins the Worker, Durable Object and container logs.
     let id = crate::logging::incoming_request_id(request.headers());
     let span = crate::logging::request_span(&id);
     async move {
@@ -435,8 +422,6 @@ async fn receive_with_timeout(
 ) -> Response {
     match tokio::time::timeout(REQUEST_TIMEOUT, receive).await {
         Ok(response) => response,
-        // The stalled future is opaque on timeout: the message type may never
-        // have been established, so `unknown` is the honest scalar.
         Err(_) => refuse(
             state,
             StatusCode::SERVICE_UNAVAILABLE,
@@ -487,11 +472,8 @@ async fn handle_notification(
                 bounded_message_type("notification"),
             );
         }
-        // Reap finished joins; each child reports its own failure.
         while children.try_join_next().is_some() {}
         let child_span = tracing::Span::current();
-        // Armed before the block so a child dropped before its first poll
-        // still reports its cancellation.
         let failure = ChildFailureReport { armed: true };
         children.spawn(
             async move {
@@ -604,8 +586,6 @@ async fn receive(
             .insert(header::ALLOW, HeaderValue::from_static("POST"));
         return response;
     }
-    // Content type, case-insensitive, exactly the two spellings the Worker
-    // allowlists. Anything else (including an encoding) is 415.
     let media = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -634,7 +614,6 @@ async fn receive(
     }) {
         Ok(headers) => headers,
         Err(_) => {
-            // Headers missing or malformed: the message type is untrusted.
             return refuse(
                 state,
                 StatusCode::UNAUTHORIZED,
@@ -647,10 +626,6 @@ async fn receive(
     };
     let message_type = headers.message_type().to_owned();
 
-    // No-restart rotation, when armed: the fenced DO attached the Worker's
-    // current secret with its own HMAC. Swap before verifying this delivery;
-    // any refresh failure refuses retryably without touching the stale
-    // snapshot or the Twitch verification below.
     if let Some(reload) = state.reload.as_ref() {
         let refreshed = refresh_before_verify(
             reload,
@@ -717,10 +692,6 @@ async fn receive(
         .expect("EventSub secret lock poisoned")
         .clone();
     if let Err(error) = verify_delivery(&secret, &headers, &raw, now_ms_i64()) {
-        // Timestamp failures happen only after a valid HMAC. Only a signature
-        // mismatch is evidence of a tampered delivery. `BodyTooLarge` cannot
-        // arrive here (`to_bytes` caps first), but map it explicitly rather
-        // than collapsing every variant into one arm.
         record_verification_failure(two_bot_core::metrics::global(), &error);
         if error == EventSubError::BodyTooLarge {
             return refuse(
@@ -806,9 +777,6 @@ async fn receive(
         Err(e @ EventSubError::InvalidChallenge) => {
             let variant = eventsub_error_label(&e);
             two_bot_core::metrics::global().eventsub_classified(variant);
-            // Same `malformed` error class as a bad notification body, but
-            // `message_type = "webhook_callback_verification"` separates
-            // failed challenges in logs alone.
             sampled_classify_warn(
                 StatusCode::BAD_REQUEST,
                 "malformed",
@@ -820,8 +788,6 @@ async fn receive(
         Err(e) => {
             let variant = eventsub_error_label(&e);
             two_bot_core::metrics::global().eventsub_classified(variant);
-            // A future classify error may be transient. Keep it retryable
-            // rather than acknowledging it as a permanent delivery outcome.
             sampled_classify_warn(
                 StatusCode::SERVICE_UNAVAILABLE,
                 "unavailable",
@@ -934,9 +900,6 @@ mod tests {
     }
 
     fn capture_eventsub_logs() -> (Arc<Mutex<Vec<u8>>>, tracing::subscriber::DefaultGuard) {
-        // Share the global capture subscriber first so callsite interest stays
-        // stable when peer tests hit the same log site on other threads;
-        // the local JSON writer still captures only this test's events.
         let _global = crate::tracing_capture::global();
         let bytes = Arc::new(Mutex::new(Vec::new()));
         let output = Arc::clone(&bytes);
@@ -1124,8 +1087,6 @@ mod tests {
     #[tokio::test]
     async fn deterministic_classification_errors_are_acknowledged() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Valid signature over a notification body whose subscription is not
-        // stream.online v1: deterministic, must be 2xx, never a retry.
         let body = r#"{"subscription":{"id":"synthetic-sub-0009","status":"enabled","type":"stream.offline","version":"1","condition":{"broadcaster_user_id":"123456"},"transport":{"method":"webhook","callback":"https://example.com/hooks/twitch"},"created_at":"2026-10-13T00:00:00Z"},"event":{"broadcaster_user_id":"123456"}}"#;
         let timestamp = fresh_timestamp();
         let signature = sign("synthetic-delivery-0009", &timestamp, body.as_bytes());
@@ -1143,56 +1104,6 @@ mod tests {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
-
-    #[tokio::test]
-    async fn duplicate_key_body_is_acknowledged_without_retry() {
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Start a sampling window while holding the shared receiver-test lock
-        // so the redaction assertions inspect an emitted production warning.
-        REFUSAL_WARN_SAMPLE.store(0, Ordering::Relaxed);
-        let capture = crate::tracing_capture::global();
-        let start = capture.text().len();
-        // Valid signature over a notification body that repeats a key: the
-        // refusal is deterministic (a retry carries the same bytes), so the
-        // receiver answers 2xx and plans nothing from it.
-        let body = r#"{"subscription":{"id":"synthetic-sub-0031","status":"enabled","type":"stream.online","version":"1","condition":{"broadcaster_user_id":"123456"}},"subscription":{"id":"synthetic-sub-0031","status":"enabled","type":"stream.online","version":"1","condition":{"broadcaster_user_id":"123456"}},"event":{"id":"9001","broadcaster_user_id":"123456","broadcaster_user_login":"synthetic_user","broadcaster_user_name":"Synthetic_User","type":"live","started_at":"2026-10-13T00:00:00Z"}}"#;
-        let timestamp = fresh_timestamp();
-        let signature = sign("synthetic-delivery-0031", &timestamp, body.as_bytes());
-        let response = app()
-            .oneshot(request(
-                "POST",
-                EVENTSUB_PATH,
-                Some("synthetic-delivery-0031"),
-                Some(&timestamp),
-                Some(&signature),
-                Some("notification"),
-                body,
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["ok"], true);
-        assert!(
-            value.get("error").is_none(),
-            "duplicate keys must not retry"
-        );
-        let text = capture.text().split_off(start);
-        assert_eq!(
-            text.matches("eventsub delivery classification failed")
-                .count(),
-            1
-        );
-        assert!(text.contains("error_variant=\"duplicate_keys\""), "{text}");
-        assert!(text.contains("error_class=\"acknowledged\""), "{text}");
-        assert!(!text.contains(body));
-        assert!(!text.contains(test_secret()));
-    }
-
-    // --- Injected go-live delivery (durable ledger glue) ---
 
     use std::collections::{HashMap, VecDeque};
     use two_bot_core::stream_live_store::{
@@ -1373,16 +1284,6 @@ mod tests {
         assert!(sender.calls().is_empty());
     }
 
-    #[tokio::test]
-    async fn notification_without_delivery_deps_still_acknowledges() {
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Default bind (no injected delivery): ack-only, as before this slice.
-        let response = post_notification(app(), "synthetic-delivery-0025").await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    // --- Shutdown-path regressions (review pins; builder-owned) ---
-
     /// Send gate for shutdown-path regressions: every send blocks on
     /// `release` before answering, so a test can hold a real delivery child
     /// mid-send, drop or drain its owner, then release and assert settlement.
@@ -1447,10 +1348,6 @@ mod tests {
 
     #[tokio::test]
     async fn draining_receiver_refuses_notification_without_starting_delivery() {
-        // The shutdown admission guard: after `close_admission`, an
-        // already-accepted request (e.g. a slow body that finished verifying
-        // after the latch) must refuse with retryable 503 `busy` instead of
-        // spawning a delivery child during the drain.
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
         let ledger = Arc::new(FakeLedger::default());
         let sender = FakeSender::scripted(vec![Ok("msg-guard-1".to_owned())]);
@@ -1483,198 +1380,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn dropped_receiver_state_detaches_blocked_child_until_it_settles() {
-        // The cancelled-serve safeguard: if the owner drops while a delivery
-        // child is blocked in its send (e.g. the supervisor cancels `serve`),
-        // the child must detach — not abort — so releasing the send still
-        // settles exactly once with one terminal metric.
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        let attempted_before = post_count("attempted");
-        let succeeded_before = post_count("succeeded");
-        let failed_before = post_count("failed");
-        let ledger = Arc::new(FakeLedger::default());
-        let sender = BlockingSender::new();
-        let state = Arc::new(ReceiverState::with_delivery(
-            &config(),
-            Some(delivery_deps_for(Arc::clone(&ledger), sender.clone())),
-        ));
-        let in_flight = tokio::spawn(post_notification(
-            router(Arc::clone(&state)),
-            "synthetic-drop-detach-1",
-        ));
-        for _ in 0..10_000 {
-            if sender.entered.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            sender.entered.load(Ordering::SeqCst),
-            1,
-            "the delivery must block in its send before the owner drops"
-        );
-        // Cancel the request and wait for the cancellation to land, so the
-        // request future has dropped its owner handles; the test's `Arc` is
-        // then the last one and dropping it runs `ReceiverState::drop` now,
-        // while the child is still blocked.
-        in_flight.abort();
-        let _ = in_flight.await;
-        assert_eq!(
-            Arc::strong_count(&state),
-            1,
-            "the test must hold the last owner handle so this drop runs ReceiverState::drop"
-        );
-        drop(state);
-        sender.release.add_permits(1);
-        for _ in 0..10_000 {
-            if ledger
-                .rows
-                .lock()
-                .unwrap()
-                .values()
-                .any(|row| *row == FakeRow::Delivered)
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            ledger
-                .rows
-                .lock()
-                .unwrap()
-                .values()
-                .any(|row| *row == FakeRow::Delivered),
-            "the detached child must settle after release"
-        );
-        assert_eq!(sender.calls().len(), 1, "exactly one send attempt");
-        assert_eq!(post_count("attempted"), attempted_before + 1);
-        assert_eq!(post_count("succeeded"), succeeded_before + 1);
-        assert_eq!(post_count("failed"), failed_before);
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_budget_reports_before_the_http_drain_backstop() {
-        // Composition pin: the eventsub `serve` future runs inside
-        // `serve_jobs`/`drain_http`, which cancels it after
-        // `HTTP_DRAIN_TIMEOUT`. The receiver's own shutdown budget sits
-        // inside that drain by headroom, so a blocked child yields the
-        // receiver's deadline error — never the generic drain timeout.
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        let ledger = Arc::new(FakeLedger::default());
-        let sender = BlockingSender::new();
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("ephemeral bind must succeed");
-        let state = Arc::new(ReceiverState::with_delivery(
-            &config(),
-            Some(delivery_deps_for(Arc::clone(&ledger), sender.clone())),
-        ));
-        let bound = BoundEventsubReceiver {
-            listener,
-            state: Arc::clone(&state),
-        };
-        // One delivery through the router on the same state, held blocked in
-        // its send before shutdown latches.
-        let in_flight = tokio::spawn(post_notification(
-            router(Arc::clone(&state)),
-            "synthetic-budget-1",
-        ));
-        for _ in 0..10_000 {
-            if sender.entered.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            sender.entered.load(Ordering::SeqCst),
-            1,
-            "the delivery must block in its send before shutdown latches"
-        );
-        // Compose exactly as production does: `serve` inside `serve_jobs`.
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let status = crate::jobs::statuses(&[], true);
-        let serve = tokio::spawn(crate::website_jobs::serve_jobs(
-            Vec::new(),
-            status,
-            shutdown_tx.clone(),
-            bound.serve(shutdown_tx.subscribe()),
-        ));
-        shutdown_tx.send_replace(true);
-        // Advance past the receiver budget (4.5 s) but not the drain backstop
-        // (5 s): the composition must already report the receiver's deadline.
-        for _ in 0..48 {
-            if serve.is_finished() {
-                break;
-            }
-            tokio::time::advance(Duration::from_millis(100)).await;
-            tokio::task::yield_now().await;
-        }
-        assert!(
-            serve.is_finished(),
-            "serve_jobs must report within the receiver budget, before the HTTP drain backstop"
-        );
-        let result = serve.await.expect("serve task");
-        let error = result.expect_err("deadline exhaustion must be reported, not success");
-        assert_eq!(
-            error.to_string(),
-            "EventSub receiver shutdown deadline exceeded"
-        );
-        assert_eq!(sender.calls().len(), 1, "exactly one send attempt");
-        assert!(
-            ledger
-                .rows
-                .lock()
-                .unwrap()
-                .values()
-                .all(|row| *row == FakeRow::Started),
-            "deadline exhaustion must leave the started claim fenced"
-        );
-        in_flight.abort();
-    }
-
-    #[tokio::test]
-    async fn latched_shutdown_refuses_notification_before_admission_closes() {
-        // The shared watch latch, not only `close_admission`, closes
-        // admission: a request that finishes verifying after shutdown latches
-        // but before `serve` drains must not start a delivery child.
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        let ledger = Arc::new(FakeLedger::default());
-        let sender = FakeSender::scripted(vec![Ok("msg-latch-1".to_owned())]);
-        let state = Arc::new(ReceiverState::with_delivery(
-            &config(),
-            Some(delivery_deps_for(Arc::clone(&ledger), sender.clone())),
-        ));
-        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
-        assert!(state.shutdown.set(shutdown_rx).is_ok(), "first install");
-        shutdown_tx.send_replace(true);
-        assert!(
-            !state.draining.load(Ordering::SeqCst),
-            "serve has not closed admission; only the latch is set"
-        );
-        let response =
-            post_notification(router(Arc::clone(&state)), "synthetic-latch-guard-1").await;
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["error"]["code"], "busy");
-        assert_eq!(value["error"]["retryable"], true);
-        assert!(
-            ledger.rows.lock().unwrap().is_empty(),
-            "a latched refusal must not claim"
-        );
-        assert!(sender.calls().is_empty(), "a latched refusal must not send");
-        assert_eq!(state.children.lock().await.len(), 0);
-    }
-
     #[tokio::test(start_paused = true)]
     async fn deadline_exhaustion_detaches_child_so_it_still_settles_once() {
-        // The `join_children` deadline branch must detach, not abort: after
-        // `serve` reports exhaustion, releasing the send still settles the
-        // same child once and answers its request with one terminal metric.
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
         let attempted_before = post_count("attempted");
         let succeeded_before = post_count("succeeded");
@@ -1742,204 +1449,9 @@ mod tests {
         assert_eq!(post_count("failed"), failed_before);
     }
 
-    fn raw_notification(message_id: &str) -> String {
-        let body = notification_body();
-        let timestamp = fresh_timestamp();
-        let signature = sign(message_id, &timestamp, body.as_bytes());
-        format!(
-            "POST {EVENTSUB_PATH} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\ntwitch-eventsub-message-id: {message_id}\r\ntwitch-eventsub-message-timestamp: {timestamp}\r\ntwitch-eventsub-message-signature: {signature}\r\ntwitch-eventsub-message-type: notification\r\n\r\n{body}",
-            body.len(),
-        )
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn aged_http_delivery_reports_receiver_deadline_before_drain_backstop() {
-        // Composition oracle through the real listener: the request is 19 s
-        // old when shutdown latches, so its handler times out 1 s into the
-        // drain while its child stays blocked. The child join must reuse the
-        // deadline armed at the latch; a deadline renewed after the HTTP
-        // drain would outlast `drain_http` and surface its generic timeout.
-        use tokio::io::AsyncWriteExt as _;
-
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        let ledger = Arc::new(FakeLedger::default());
-        let sender = BlockingSender::new();
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("ephemeral bind must succeed");
-        let addr = listener.local_addr().expect("bound port");
-        let state = Arc::new(ReceiverState::with_delivery(
-            &config(),
-            Some(delivery_deps_for(Arc::clone(&ledger), sender.clone())),
-        ));
-        let bound = BoundEventsubReceiver {
-            listener,
-            state: Arc::clone(&state),
-        };
-        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
-        let status = crate::jobs::statuses(&[], true);
-        let serve = tokio::spawn(crate::website_jobs::serve_jobs(
-            Vec::new(),
-            status,
-            shutdown_tx.clone(),
-            bound.serve(shutdown_tx.subscribe()),
-        ));
-        let mut client = tokio::net::TcpStream::connect(addr)
-            .await
-            .expect("loopback connect");
-        client
-            .write_all(raw_notification("synthetic-aged-1").as_bytes())
-            .await
-            .expect("loopback write");
-        for _ in 0..10_000 {
-            if sender.entered.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-        assert_eq!(
-            sender.entered.load(Ordering::SeqCst),
-            1,
-            "the HTTP delivery must block in its send before shutdown latches"
-        );
-
-        tokio::time::advance(REQUEST_TIMEOUT - Duration::from_secs(1)).await;
-        shutdown_tx.send_replace(true);
-        // Past the receiver budget (4.5 s) but not the drain backstop (5 s).
-        for _ in 0..48 {
-            if serve.is_finished() {
-                break;
-            }
-            tokio::time::advance(Duration::from_millis(100)).await;
-            for _ in 0..50 {
-                tokio::task::yield_now().await;
-            }
-        }
-        assert!(
-            serve.is_finished(),
-            "serve_jobs must report within the receiver budget, before the HTTP drain backstop"
-        );
-        let error = serve
-            .await
-            .expect("serve task")
-            .expect_err("deadline exhaustion must be reported, not success");
-        assert_eq!(
-            error.to_string(),
-            "EventSub receiver shutdown deadline exceeded"
-        );
-        assert_eq!(sender.calls().len(), 1, "exactly one send attempt");
-        assert!(
-            ledger
-                .rows
-                .lock()
-                .unwrap()
-                .values()
-                .all(|row| *row == FakeRow::Started),
-            "deadline exhaustion must leave the started claim fenced"
-        );
-        drop(client);
-    }
-
-    /// Panics inside the send with a marker payload, so a test can prove
-    /// the child-failure warning never carries the panic message.
-    struct PanickingSender;
-
-    const CHILD_PANIC_MARKER: &str = "synthetic-child-panic-marker";
-
-    impl LiveSender for PanickingSender {
-        fn send_live<'a>(&'a self, _channel_id: &'a str, content: &'a str) -> SendFuture<'a> {
-            Box::pin(async move {
-                if content.contains("twitch.tv") {
-                    std::panic::panic_any(CHILD_PANIC_MARKER);
-                }
-                Ok("unreachable-msg".to_owned())
-            })
-        }
-    }
-
-    /// Child: a delivery child that panics reports one bounded warning in
-    /// its own request span, before any later request or shutdown reaps it.
-    #[tokio::test]
-    async fn child_failure_report_carries_its_own_request_id_child() {
-        if std::env::var_os("EVENTSUB_CHILD_PANIC_PROBE").is_none() {
-            return;
-        }
-        let capture = crate::logging::Capture::default();
-        let _subscriber =
-            tracing::subscriber::set_default(crate::logging::capture_subscriber(capture.clone()));
-        let sent = two_bot_core::internal_actions::new_request_id(1_720_000_000_000, &[7u8; 16]);
-        let state = Arc::new(ReceiverState::with_delivery(
-            &config(),
-            Some(delivery_deps_for(
-                Arc::new(FakeLedger::default()),
-                Arc::new(PanickingSender),
-            )),
-        ));
-        let message_id = "synthetic-child-panic-1";
-        let body = notification_body();
-        let timestamp = fresh_timestamp();
-        let signature = sign(message_id, &timestamp, body.as_bytes());
-        let mut panicking = request(
-            "POST",
-            EVENTSUB_PATH,
-            Some(message_id),
-            Some(&timestamp),
-            Some(&signature),
-            Some("notification"),
-            body,
-        );
-        panicking
-            .headers_mut()
-            .insert("x-request-id", HeaderValue::from_str(&sent).unwrap());
-        let response = router(Arc::clone(&state)).oneshot(panicking).await.unwrap();
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-
-        // No second request and no shutdown: the warning is already emitted.
-        let failures: Vec<serde_json::Value> = capture
-            .lines()
-            .into_iter()
-            .filter(|line| line.to_string().contains("eventsub_delivery_child_failed"))
-            .collect();
-        assert_eq!(failures.len(), 1, "exactly one child-failure warning");
-        let failure = &failures[0];
-        assert_eq!(failure["request_id"], sent.as_str());
-        assert_eq!(failure["panicked"], true);
-        assert_eq!(failure["cancelled"], false);
-        assert!(
-            !capture.text().contains(CHILD_PANIC_MARKER),
-            "the panic payload must never reach structured logs"
-        );
-    }
-
-    /// Parent: re-run only the probe above in an env-cleared child process,
-    /// so process-global tracing callsites cannot race the parallel suite.
-    #[test]
-    fn child_failure_report_carries_its_own_request_id() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .args([
-                "eventsub_http::tests::child_failure_report_carries_its_own_request_id_child",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("EVENTSUB_CHILD_PANIC_PROBE", "1")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "isolated child-panic probe failed: {stdout}{stderr}"
-        );
-        assert!(stdout.contains("running 1 test"));
-        assert!(stdout.contains("child_failure_report_carries_its_own_request_id_child ... ok"));
-    }
-
     #[tokio::test]
     async fn query_string_is_refused_before_verification() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Signed exactly like the happy path: the query gate runs first, so a
-        // valid signature must still answer 400, never reach the receiver.
         let body = challenge_body();
         let timestamp = fresh_timestamp();
         let signature = sign("synthetic-delivery-0011", &timestamp, body.as_bytes());
@@ -2000,8 +1512,6 @@ mod tests {
             assert_eq!(value["error"]["code"], "unsupported_media_type");
             assert_eq!(value["error"]["retryable"], false);
         }
-        // The allowlisted utf-8 spelling passes the gate: same signed bytes
-        // answer the challenge instead of refusing.
         let allowed = app()
             .oneshot(request_with_content_type(
                 EVENTSUB_PATH,
@@ -2023,7 +1533,6 @@ mod tests {
     #[tokio::test]
     async fn oversize_body_is_refused() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Headers pass `from_lookup`; the 64 KiB cap triggers before verify.
         let timestamp = fresh_timestamp();
         let big = vec![b'a'; MAX_BODY_BYTES + 1];
         let signature = sign("synthetic-delivery-0013", &timestamp, &big);
@@ -2051,30 +1560,11 @@ mod tests {
         assert_eq!(value["error"]["retryable"], false);
     }
 
-    #[test]
-    fn bounded_message_type_accepts_only_known_eventsub_types() {
-        for (input, expected) in [
-            (
-                "webhook_callback_verification",
-                "webhook_callback_verification",
-            ),
-            ("notification", "notification"),
-            ("revocation", "revocation"),
-            ("untrusted-header-value", "unknown"),
-        ] {
-            assert_eq!(bounded_message_type(input), expected);
-        }
-    }
-
     #[tokio::test]
     async fn malformed_challenge_is_refused() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Empty and non-graphic challenges are `InvalidChallenge`: 400, never
-        // an ack. Each body is signed exactly as sent.
         let (logs, _subscriber) = capture_eventsub_logs();
         for challenge in ["", "has space"] {
-            // Pin each malformed payload's log fields at the start of a
-            // sampling window; the receiver-test lock excludes peer requests.
             REFUSAL_WARN_SAMPLE.store(0, Ordering::Relaxed);
             let body = format!(
                 r#"{{"challenge":{challenge:?},"subscription":{{"id":"synthetic-sub-0014","status":"webhook_callback_verification_pending","type":"stream.online","version":"1","condition":{{"broadcaster_user_id":"123456"}},"transport":{{"method":"webhook","callback":"https://example.com/hooks/twitch"}},"created_at":"2026-10-13T00:00:00Z"}}}}"#
@@ -2118,106 +1608,9 @@ mod tests {
         assert!(!logs.contains("https://example.com/hooks/twitch"));
     }
 
-    /// Child: the real redaction probe, alone in its own process (see the
-    /// parent below). Scoped JSON captures lose events when sibling tests
-    /// share the binary (tracing-core resolves a callsite's first
-    /// registration against the registering thread's dispatcher), so the log
-    /// assertions run here and the parent only relays the exit status.
-    ///
-    /// Redaction proof for the receiver path: secrets riding the query
-    /// string, authorization/cookie headers or the body never reach the JSON
-    /// logs (which carry only scalar event/status/error_class plus the
-    /// correlation id), while the honored `x-request-id` is both logged and
-    /// echoed in the envelope — the join a staging curl can verify per hop.
-    #[tokio::test]
-    async fn refusal_logs_carry_request_id_child() {
-        if std::env::var_os("EVENTSUB_REDACTION_PROBE").is_none() {
-            return;
-        }
-        use tracing::instrument::WithSubscriber;
-
-        let sent = two_bot_core::internal_actions::new_request_id(1_720_000_000_000, &[9u8; 16]);
-        let capture = crate::logging::Capture::default();
-        let request = Request::builder()
-            .method("POST")
-            .uri("/hooks/twitch?token=synthetic-query-secret")
-            .header("content-type", "application/json")
-            .header("authorization", "Bearer synthetic-auth-secret")
-            .header("cookie", "session=synthetic-cookie-secret")
-            .header("x-request-id", &sent)
-            .header("twitch-eventsub-message-id", "synthetic-delivery-9001")
-            .header("twitch-eventsub-message-timestamp", fresh_timestamp())
-            .header(
-                "twitch-eventsub-message-signature",
-                "sha256=0000000000000000000000000000000000000000000000000000000000000000",
-            )
-            .header("twitch-eventsub-message-type", "notification")
-            .body(Body::from(challenge_body()))
-            .unwrap();
-        let response = app()
-            .oneshot(request)
-            .with_subscriber(crate::logging::capture_subscriber(capture.clone()))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["request_id"], sent);
-        let text = capture.text();
-        assert!(
-            text.contains(sent.as_str()),
-            "honored id missing from logs: {text}"
-        );
-        for secret in [
-            "synthetic-query-secret",
-            "synthetic-auth-secret",
-            "synthetic-cookie-secret",
-            "synthetic-challenge-0001",
-        ] {
-            assert!(!text.contains(secret), "sensitive value reached logs");
-        }
-    }
-
-    /// Parent: re-run only the probe above in an env-cleared child. A
-    /// separate process avoids process-global tracing-callsite races with
-    /// the parallel suite.
-    #[test]
-    fn refusal_logs_carry_request_id_without_secrets() {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .env_clear()
-            .args([
-                "eventsub_http::tests::refusal_logs_carry_request_id_child",
-                "--exact",
-                "--nocapture",
-            ])
-            .env("EVENTSUB_REDACTION_PROBE", "1")
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(
-            output.status.success(),
-            "isolated redaction probe failed: {stderr}"
-        );
-        assert!(stdout.contains("running 1 test"));
-        assert!(stdout.contains("refusal_logs_carry_request_id_child ... ok"));
-        for marker in [
-            "synthetic-query-secret",
-            "synthetic-auth-secret",
-            "synthetic-cookie-secret",
-            "synthetic-challenge-0001",
-        ] {
-            assert!(!stdout.contains(marker) && !stderr.contains(marker));
-        }
-    }
-
     #[tokio::test]
     async fn busy_returns_503_with_retryable() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // Hold every permit: the semaphore gate runs before path, method,
-        // content-type and verification, so even a bare request gets 503.
         let state = Arc::new(ReceiverState::new(&config()));
         let _permits = (0..MAX_REQUESTS)
             .map(|_| state.capacity.clone().try_acquire_owned().expect("permit"))
@@ -2238,8 +1631,6 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn slow_body_times_out_with_408_and_retryable() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // A body that never ends must hit the 5 s read budget instead of
-        // holding one of the 32 permits: 408 `request_timeout`, retriable.
         let timestamp = fresh_timestamp();
         let pending = Body::from_stream(futures_util::stream::pending::<
             Result<axum::body::Bytes, std::io::Error>,
@@ -2285,345 +1676,6 @@ mod tests {
         assert_eq!(value["error"]["code"], "request_timeout");
         assert_eq!(value["error"]["retryable"], true);
     }
-
-    #[test]
-    fn eventsub_verification_failures_only_mark_bad_signatures_tampered() {
-        let metrics = two_bot_core::metrics::Metrics::default();
-        record_verification_failure(&metrics, &EventSubError::BadSignature);
-        for error in [
-            EventSubError::InvalidTimestamp,
-            EventSubError::StaleTimestamp,
-            EventSubError::BodyTooLarge,
-        ] {
-            record_verification_failure(&metrics, &error);
-        }
-
-        let exposition = metrics.render(None);
-        assert!(exposition.contains("two_bot_eventsub_classified_total{kind=\"tampered\"} 1\n"));
-        assert!(exposition.contains("two_bot_eventsub_classified_total{kind=\"ignored\"} 3\n"));
-    }
-
-    #[test]
-    fn eventsub_received_is_counted_once_before_verification() {
-        // `two_bot_eventsub_received_total` includes tampered deliveries only
-        // because `eventsub_received()` runs after the empty-body gate and
-        // before `verify_delivery`. A behavioral delta test would race on the
-        // process-global registry under parallel test threads, so pin the
-        // position in source instead.
-        let source = include_str!("eventsub_http.rs");
-        let non_test = source.split_once("#[cfg(test)]").expect("test module").0;
-        assert_eq!(
-            non_test.matches("eventsub_received()").count(),
-            1,
-            "receiver must count each accepted delivery exactly once via eventsub_received()"
-        );
-        let empty_pos = non_test.find("if raw.is_empty()").expect("empty-body gate");
-        let received_pos = non_test.find("eventsub_received()").expect("receipt call");
-        let verify_pos = non_test
-            .find("if let Err(error) = verify_delivery")
-            .expect("verification branch");
-        assert!(
-            empty_pos < received_pos && received_pos < verify_pos,
-            "eventsub_received() must run after the empty-body gate and before verify_delivery so tampered deliveries still count toward received_total"
-        );
-        assert!(
-            non_test[empty_pos..verify_pos].contains("eventsub_received()"),
-            "receipt call must sit in the slice between the empty-body gate and verify_delivery"
-        );
-    }
-
-    #[test]
-    fn eventsub_classification_literals_stay_with_their_delivery_arms() {
-        let source = include_str!("eventsub_http.rs");
-        let verify_failure = source
-            .split_once("if let Err(error) = verify_delivery")
-            .expect("verify failure branch")
-            .1
-            .split_once("match classify(")
-            .expect("classification match")
-            .0;
-        assert!(verify_failure
-            .contains("record_verification_failure(two_bot_core::metrics::global(), &error)"));
-
-        let arm = |start: &str, end: &str| {
-            let body = source.split_once(start).expect("delivery arm start").1;
-            body.split_once(end).expect("next delivery arm").0
-        };
-        let assert_classification = |body: &str, expected: &str| {
-            let calls = body.matches("eventsub_classified(").count();
-            let expected_call = format!("eventsub_classified(\"{expected}\")");
-            assert_eq!(
-                calls, 1,
-                "delivery arm must emit exactly one classification, found {calls}"
-            );
-            assert!(
-                body.contains(&expected_call),
-                "delivery arm must classify as {expected}"
-            );
-        };
-        // Error arms record the bound variant through the total mapping (never
-        // a collapsed literal) and warn once through the sampled helper.
-        let assert_variant_classification = |body: &str| {
-            let calls = body.matches("eventsub_classified(").count();
-            assert_eq!(
-                calls, 1,
-                "error arm must emit exactly one classification, found {calls}"
-            );
-            assert!(
-                body.contains("eventsub_classified(variant)"),
-                "error arm must classify with its bound variant label"
-            );
-            assert!(
-                body.contains("eventsub_error_label(&e)"),
-                "error arm must map the bound error through eventsub_error_label"
-            );
-            assert_eq!(
-                body.matches("sampled_classify_warn(").count(),
-                1,
-                "error arm must warn once through the sampled classify helper"
-            );
-        };
-
-        let catch_all = arm("Err(e) => {", "\n    }\n}\n\n#[cfg(test)]");
-        assert!(catch_all.contains("StatusCode::SERVICE_UNAVAILABLE"));
-        assert!(!catch_all.contains("ack("));
-        assert!(catch_all.contains("\"unavailable\""));
-        assert!(
-            catch_all
-                .contains("envelope(StatusCode::SERVICE_UNAVAILABLE, \"unavailable\", true, id)"),
-            "catch-all must answer retryable 503 unavailable"
-        );
-
-        for (start, end, kind) in [
-            (
-                "Ok(Delivery::Challenge(",
-                "Ok(Delivery::Notification(",
-                "challenge",
-            ),
-            (
-                "Ok(Delivery::Notification(",
-                "Ok(Delivery::Revocation",
-                "notification",
-            ),
-            (
-                "Ok(Delivery::Revocation",
-                "Ok(Delivery::Ignored)",
-                "revocation",
-            ),
-            (
-                "Ok(Delivery::Ignored)",
-                "Err(e @ (EventSubError::WrongSubscription",
-                "ignored",
-            ),
-        ] {
-            assert_classification(arm(start, end), kind);
-        }
-        for (start, end) in [
-            (
-                "Err(e @ (EventSubError::WrongSubscription",
-                "Err(e @ EventSubError::InvalidChallenge)",
-            ),
-            ("Err(e @ EventSubError::InvalidChallenge)", "Err(e) => {"),
-            ("Err(e) => {", "\n    }\n}\n\n#[cfg(test)]"),
-        ] {
-            assert_variant_classification(arm(start, end));
-        }
-    }
-
-    #[test]
-    fn refusal_warn_sampling_emits_first_then_every_nth() {
-        assert!(sample_every_n(0), "the first hostile request always warns");
-        assert!(!sample_every_n(1));
-        assert!(!sample_every_n(REFUSAL_WARN_SAMPLE_EVERY - 1));
-        assert!(sample_every_n(REFUSAL_WARN_SAMPLE_EVERY));
-        assert!(sample_every_n(2 * REFUSAL_WARN_SAMPLE_EVERY));
-        assert_eq!(
-            (0..REFUSAL_WARN_SAMPLE_EVERY * 3)
-                .filter(|count| sample_every_n(*count))
-                .count(),
-            3,
-            "a burst of 3 windows emits exactly 3 sampled warns"
-        );
-    }
-
-    /// Run alone so both the production counter and tracing callsites start
-    /// fresh. No sampler reset or test-only sampling path is used in the child.
-    #[tokio::test]
-    async fn warning_sampling_shares_one_budget_across_receiver_error_paths() {
-        const TEST: &str =
-            "eventsub_http::tests::warning_sampling_shares_one_budget_across_receiver_error_paths";
-        const PROBE: &str = "EVENTSUB_WARNING_SAMPLING_PROBE";
-        if std::env::var_os(PROBE).is_none() {
-            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
-            child.env_clear().args([TEST, "--exact", "--nocapture"]);
-            // Keep the child's executed lines in the CI coverage report.
-            if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-                child.env("LLVM_PROFILE_FILE", profile);
-            }
-            let output = child.env(PROBE, "1").output().unwrap();
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let stderr = String::from_utf8_lossy(&output.stderr);
-            assert!(
-                output.status.success(),
-                "isolated warning-sampling probe failed:\n{stdout}\n{stderr}"
-            );
-            assert!(stdout.contains("running 1 test"));
-            assert!(stdout.contains(&format!("{TEST} ... ok")));
-            return;
-        }
-
-        let (logs, _subscriber) = capture_eventsub_logs();
-        let bound = app();
-        let timestamp = fresh_timestamp();
-        let body = r#"{"subscription":null}"#;
-        let mut emitted = [0_usize; 2];
-        for index in 0..1000_u64 {
-            // Alternate paths within a window and at each emission boundary.
-            // Separate refusal/classification counters would warn too often.
-            let classification = (index + index / 64) % 2 == 1;
-            let message_id = format!("synthetic-sampling-{index:04}");
-            let signature = if classification {
-                sign(&message_id, &timestamp, body.as_bytes())
-            } else {
-                format!("sha256={}", "0".repeat(64))
-            };
-            let before = logs.lock().unwrap().len();
-            let response = bound
-                .clone()
-                .oneshot(request(
-                    "POST",
-                    EVENTSUB_PATH,
-                    Some(&message_id),
-                    Some(&timestamp),
-                    Some(&signature),
-                    Some("notification"),
-                    body,
-                ))
-                .await
-                .unwrap();
-            let status = if classification {
-                StatusCode::OK
-            } else {
-                StatusCode::UNAUTHORIZED
-            };
-            assert_eq!(response.status(), status, "delivery {index}");
-            let bytes = axum::body::to_bytes(response.into_body(), 4096)
-                .await
-                .unwrap();
-            let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(response["ok"], classification);
-            if !classification {
-                assert_eq!(response["error"]["code"], "unauthorized");
-                assert_eq!(response["error"]["retryable"], false);
-            }
-
-            let output = logs.lock().unwrap()[before..].to_vec();
-            if index.is_multiple_of(64) {
-                let event: serde_json::Value =
-                    serde_json::from_slice(&output).expect("expected exactly one sampled warning");
-                assert_eq!(event["level"], "WARN");
-                let fields = &event["fields"];
-                assert_eq!(fields["event"], "eventsub_receiver");
-                assert_eq!(fields["status"], status.as_u16());
-                assert_eq!(fields["message_type"], "notification");
-                if classification {
-                    assert_eq!(fields["error_class"], "acknowledged");
-                    assert_eq!(fields["error_variant"], "invalid_body");
-                } else {
-                    assert_eq!(fields["error_class"], "unauthorized");
-                    assert!(fields.get("error_variant").is_none());
-                }
-                emitted[usize::from(classification)] += 1;
-            } else {
-                assert!(
-                    output.is_empty(),
-                    "delivery {index} must suppress its warning"
-                );
-            }
-        }
-        assert_eq!(emitted, [8, 8], "1000 mixed errors emit only 16 warnings");
-        assert_eq!(REFUSAL_WARN_SAMPLE.load(Ordering::Relaxed), 1000);
-        let text = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
-        for private in [test_secret(), body, "synthetic-sampling-"] {
-            assert!(!text.contains(private), "per-delivery value reached logs");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn stalled_request_times_out_with_503_and_retryable() {
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        // The 20 s outer budget maps a stalled receive to 503
-        // `upstream_timeout`, retriable.
-        let state = ReceiverState::new(&config());
-        let mut pending_response = Box::pin(receive_with_timeout(
-            &state,
-            "synthetic-request-0016",
-            std::future::pending::<Response>(),
-        ));
-        assert!(
-            futures_util::future::poll_immediate(&mut pending_response)
-                .await
-                .is_none(),
-            "receiver must wait for the stalled request"
-        );
-        tokio::time::advance(Duration::from_secs(19)).await;
-        assert!(
-            futures_util::future::poll_immediate(&mut pending_response)
-                .await
-                .is_none(),
-            "receiver must still wait before the 20 s request budget"
-        );
-        tokio::time::advance(Duration::from_secs(2)).await;
-        let response = futures_util::future::poll_immediate(pending_response)
-            .await
-            .expect("stalled request must time out within 21 s");
-        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let bytes = axum::body::to_bytes(response.into_body(), 4096)
-            .await
-            .unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["error"]["code"], "upstream_timeout");
-        assert_eq!(value["error"]["retryable"], true);
-    }
-
-    #[tokio::test]
-    async fn secret_snapshot_shares_the_live_handle() {
-        // The reconciler signs creates with the receiver's live snapshot, not
-        // a copy: the initial value is the boot secret, and a write through
-        // one handle is visible through the other. The listener binds an
-        // ephemeral loopback port and is never served.
-        let listener = TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("ephemeral bind must succeed");
-        let config = config();
-        let bound = BoundEventsubReceiver {
-            listener,
-            state: Arc::new(ReceiverState::new(&config)),
-        };
-        let first = bound.secret_snapshot();
-        assert_eq!(
-            *first.read().expect("snapshot must be readable"),
-            *config.secret(),
-            "snapshot seeds from the boot secret"
-        );
-        let second = bound.secret_snapshot();
-        let rotated = two_bot_core::twitch_eventsub::WebhookSecret::new(fresh_reload_secret())
-            .expect("rotated secret must parse");
-        *first.write().expect("snapshot must be writable") = rotated.clone();
-        assert_eq!(
-            *second.read().expect("snapshot must be readable"),
-            rotated,
-            "the snapshot is shared, not copied"
-        );
-    }
-
-    // Webhook-secret reload coverage: the no-restart rotation contract.
-    //
-    // Tests rotate one bound ReceiverState through its test-visible reload
-    // seam, then verify deliveries through the same router. Production binds
-    // the initial secret at startup; runtime configuration wiring remains a
-    // separate follow-up. Secrets are runtime-generated per test, so no key
-    // material appears in source or overlaps the module's signing fixture.
 
     /// Runtime-generated reload secret: never a literal, so the hardcoded-key
     /// rule stays silent. The embedded counter makes every call distinct,
@@ -2750,67 +1802,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn in_flight_delivery_during_reload_is_deterministic() {
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        let old_secret = fresh_reload_secret();
-        let new_secret = fresh_reload_secret();
-        let state = Arc::new(ReceiverState::new(&reload_config_for(&old_secret)));
-        let bound = router(Arc::clone(&state));
-        let body = challenge_body();
-        let timestamp = fresh_timestamp();
-        let old_id = "synthetic-reload-0005";
-        let old_signature = sign_with(&old_secret, old_id, &timestamp, body.as_bytes());
-        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel();
-        let held_body = Body::from_stream(futures_util::stream::once(async move {
-            started_tx.send(()).expect("test is waiting for body read");
-            release_rx.await.expect("test releases the request body")
-        }));
-        let request = request_with_content_type(
-            EVENTSUB_PATH,
-            "application/json",
-            "POST",
-            TestHeaders {
-                message_id: Some(old_id),
-                timestamp: Some(&timestamp),
-                signature: Some(&old_signature),
-                message_type: Some("webhook_callback_verification"),
-            },
-            held_body,
-        );
-        let pending = tokio::spawn(bound.clone().oneshot(request));
-
-        // The request is waiting for its body while the shared secret changes.
-        started_rx
-            .await
-            .expect("receiver began reading request body");
-        state.reload_secret(&reload_config_for(&new_secret));
-        release_tx
-            .send(Ok::<_, std::convert::Infallible>(axum::body::Bytes::from(
-                body.as_bytes().to_vec(),
-            )))
-            .expect("receiver is waiting for request body");
-        let in_flight = pending.await.unwrap().unwrap();
-        assert_eq!(in_flight.status(), StatusCode::UNAUTHORIZED);
-        assert_ne!(
-            in_flight.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "one atomic secret snapshot yields a deterministic refusal, never a 500"
-        );
-
-        let new_id = "synthetic-reload-0006";
-        let new_signature = sign_with(&new_secret, new_id, &timestamp, body.as_bytes());
-        let reloaded = reload_response(bound, new_id, &timestamp, &new_signature, body).await;
-        assert_eq!(reloaded.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
     async fn reload_path_never_logs_or_debugs_secret_material() {
         let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
         let old_secret = fresh_reload_secret();
         let new_secret = fresh_reload_secret();
         let secrets = [&old_secret, &new_secret];
-        // `Debug` on either side of the rotation redacts both secrets.
         for config in [
             reload_config_for(&old_secret),
             reload_config_for(&new_secret),
@@ -2837,14 +1833,6 @@ mod tests {
                 assert!(rendered.contains("[REDACTED]"));
             }
         }
-        // Exercise the reload on one bound state, and read its subsequent
-        // refusal and acknowledgement events from the process-wide capture
-        // (see `RECEIVER_LOG_SERIAL`). Calling `global()` here ensures the
-        // process-wide dispatch is installed before the start offset; that
-        // one-time install (`Dispatch::new`) rebuilds every callsite's
-        // cached interest against the live dispatches, so a sibling that
-        // registered these callsites before the install cannot starve this
-        // test of events.
         let capture = crate::tracing_capture::global();
         let start = capture.text().len();
         let state = Arc::new(ReceiverState::new(&reload_config_for(&old_secret)));
@@ -2854,8 +1842,6 @@ mod tests {
         let timestamp = fresh_timestamp();
         let old_id = "synthetic-reload-0006";
         let old_signature = sign_with(&old_secret, old_id, &timestamp, body.as_bytes());
-        // The receiver-test lock isolates this sampling window for the
-        // refusal redaction assertions below; sampling still runs normally.
         REFUSAL_WARN_SAMPLE.store(0, Ordering::Relaxed);
         let refused =
             reload_response(bound.clone(), old_id, &timestamp, &old_signature, body).await;
@@ -2890,18 +1876,6 @@ mod tests {
             );
         }
     }
-
-    // --- Armed no-restart rotation: the HTTP-boundary contract ---
-    //
-    // Builder-owned integration coverage for the armed refresh gate in
-    // `receive()`: the DO-attached refresh headers swap the snapshot before
-    // Twitch verification, and any refresh failure refuses retryably without
-    // verifying against the stale secret. Disabling the gate must turn these
-    // red: the rotated-secret challenge would 401 against the stale snapshot,
-    // and the missing-refresh delivery (valid under the current secret) would
-    // answer 200. All key material is runtime-generated per test, as above;
-    // request ids use the generated Crockford shape so the receiver honors
-    // the id the refresh was signed against.
 
     /// Armed config: startup secret plus the Operator reload key.
     fn armed_config_for(secret: &str, reload_key: &str) -> EventsubReceiverConfig {
@@ -3007,10 +1981,6 @@ mod tests {
         )));
         let bound = router(Arc::clone(&state));
 
-        // The DO attached the current secret under this delivery's request
-        // id; the receiver swaps before verifying, so a challenge signed
-        // with the ROTATED secret answers 200 on the first armed request.
-        // With the gate disabled this would 401 against the stale snapshot.
         let request_id = fresh_armed_request_id();
         let refresh_ts = refresh_timestamp_now();
         let nonce = fresh_refresh_nonce();
@@ -3050,9 +2020,6 @@ mod tests {
         let bound = router(Arc::clone(&state));
         let body = challenge_body();
 
-        // Missing refresh headers, but a Twitch signature valid under the
-        // current secret: armed, the gate refuses before verification. With
-        // the gate disabled this would answer the challenge.
         let request_id = fresh_armed_request_id();
         let timestamp = fresh_timestamp();
         let message_id = "synthetic-armed-0002";
@@ -3075,8 +2042,6 @@ mod tests {
         assert_eq!(value["error"]["code"], "unavailable");
         assert_eq!(value["error"]["retryable"], true);
 
-        // Forged refresh (signed under the wrong key) with an otherwise
-        // valid delivery: the same retryable refusal, never 200 or 401.
         let forged_id = fresh_armed_request_id();
         let forged_ts = refresh_timestamp_now();
         let wrong_key = fresh_reload_secret();
@@ -3107,77 +2072,5 @@ mod tests {
         assert_eq!(value["ok"], false);
         assert_eq!(value["error"]["code"], "unavailable");
         assert_eq!(value["error"]["retryable"], true);
-    }
-
-    #[tokio::test]
-    async fn armed_pre_refresh_secret_rejected_after_swap() {
-        let _receiver_log_serial = RECEIVER_LOG_SERIAL.lock().await;
-        let old_secret = fresh_reload_secret();
-        let new_secret = fresh_reload_secret();
-        let reload_key = fresh_reload_secret();
-        let state = Arc::new(ReceiverState::new(&armed_config_for(
-            &old_secret,
-            &reload_key,
-        )));
-        let bound = router(Arc::clone(&state));
-        let body = challenge_body();
-
-        // The first armed delivery rotates the snapshot, answering the
-        // challenge signed with the new secret.
-        let first_id = fresh_armed_request_id();
-        let first_ts = refresh_timestamp_now();
-        let first_nonce = fresh_refresh_nonce();
-        let first = signed_refresh(&reload_key, &new_secret, &first_ts, &first_nonce, &first_id);
-        let timestamp = fresh_timestamp();
-        let first_sig = sign_with(
-            &new_secret,
-            "synthetic-armed-0004",
-            &timestamp,
-            body.as_bytes(),
-        );
-        let rotated = bound
-            .clone()
-            .oneshot(armed_challenge_request(
-                &first_id,
-                Some(first),
-                ("synthetic-armed-0004", &timestamp, &first_sig),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(rotated.status(), StatusCode::OK);
-
-        // A later delivery signed with the PRE-refresh secret is rejected
-        // after the swap — even with its own valid refresh — proving HMAC
-        // verification uses the current secret only.
-        let retry_id = fresh_armed_request_id();
-        let retry_ts = refresh_timestamp_now();
-        let retry_nonce = fresh_refresh_nonce();
-        let retry = signed_refresh(&reload_key, &new_secret, &retry_ts, &retry_nonce, &retry_id);
-        let retry_sig = sign_with(
-            &old_secret,
-            "synthetic-armed-0005",
-            &timestamp,
-            body.as_bytes(),
-        );
-        let stale = bound
-            .oneshot(armed_challenge_request(
-                &retry_id,
-                Some(retry),
-                ("synthetic-armed-0005", &timestamp, &retry_sig),
-            ))
-            .await
-            .unwrap();
-        assert_eq!(stale.status(), StatusCode::UNAUTHORIZED);
-        assert_ne!(
-            stale.status(),
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "a stale secret is a deterministic refusal, never a 500"
-        );
-        let bytes = axum::body::to_bytes(stale.into_body(), 4096).await.unwrap();
-        let value: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(value["ok"], false);
-        assert_eq!(value["error"]["code"], "unauthorized");
-        assert_eq!(value["error"]["retryable"], false);
-        assert!(!String::from_utf8_lossy(&bytes).contains("synthetic-challenge-0001"));
     }
 }

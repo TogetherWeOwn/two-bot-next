@@ -1,36 +1,3 @@
-"""Duplicate-key refusal acceptance for scripts/worker_container_rollback.py (offline only).
-
-The ownership-control client parses the helper's stdout with a hookless
-``json.loads`` (``control_client``), so a repeated object key currently keeps
-the last value and the rollback grades it: a repeated ``owner`` or ``phase``
-can flip the fenced/active decision the restore acts on.
-
-Contract pinned here: any duplicate object key in that stdout — conflicting
-in both orders, identical values, nested, or hidden behind an escaped
-spelling — refuses with the existing fixed vocabulary
-``ownership_control_invalid_response`` (no detail), before any restore POST,
-with a nonzero exit, no evidence file, and no echo of the hostile keys or
-values. Duplicate-free stdout parses byte-identically to ``json.loads``.
-
-Staging restores also run inside the caller's finite-use window: the
-target version carries the bounded policy bindings, and the rollback's
-``restore-check`` precedes the fence-first status read. The duplicate
-refusal therefore happens after a passing window check and before any
-mutation, and never reaches ``rebind``. The finite-use pipeline is answered
-by its own acceptance stand-in, never by the ownership stdout stub, so a
-duplicate-key status cannot be graded as (or masked by) a window answer.
-Missing, other-attempt and expired windows refuse before any ownership
-call or POST.
-
-Stdlib only: the Cloudflare API is faked in memory, time is scripted, and
-the ownership helper and finite-use pipeline are a stubbed
-``subprocess.run`` dispatched by script name. Nothing here moves traffic or
-touches credentials.
-
-This file is the contract: satisfy it by changing the rollback script, not
-by editing these tests.
-"""
-
 import io
 import json
 import shutil
@@ -42,8 +9,6 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling module under test (no linter runs on scripts/).
 import staging_rollout as base
 import worker_container_rollback as rollback
 
@@ -60,12 +25,10 @@ WORKER_URL = "https://two-bot-next-staging.acceptance-fixture.workers.dev"
 STAGING_URL = "https://two-bot-next-staging.acceptance-fixture.workers.dev"
 OWNERSHIP_SCRIPT = "ownership-control.mjs"
 FINITE_USE_SCRIPT = "staging-use-pipeline.mjs"
-# The deploy's original finite-use window; rollback must keep it, not mint one.
 RUN_ID, RUN_ATTEMPT, EXPIRES_AT = "700", "2", "1700001000000"
 TOKEN = "t" * 40
 CF_CANARY = "dup" + "key" + "-cf-canary-1234567890abcdef"
 
-# Hostile markers are assembled at run time so the file stays scanner-clean.
 HOSTILE_KEY = "hos" + "tile" + "-dup-key"
 HOSTILE_VALUE = "hos" + "tile" + "-dup-value-9"
 
@@ -74,8 +37,6 @@ def good_image():
     return IMAGE_AT + "a" * 64
 
 
-# Duplicate-key control stdouts. Pre-fix each parses last-wins and the run
-# below completes; post-fix each refuses before any grading or POST.
 CONFLICT_FENCED_WINS = (
     '{"owner": {"phase": "active", "epoch": 7}, "running": true, '
     '"owner": {"phase": "fenced", "epoch": 8}}'
@@ -137,8 +98,6 @@ def ready_probe(version, revision=SHA, gateway="ready", health=200, status=200):
 
 
 class FakeClient(rollback.RollbackClient):
-    """In-memory Cloudflare: routes are (method, path) -> handler."""
-
     def __init__(self, routes):
         super().__init__(ACCOUNT, "token")
         self.routes = routes
@@ -179,15 +138,6 @@ def window_env(**overrides):
 
 
 class FiniteUseWindow:
-    """Acceptance-only stand-in for wrangler/scripts/staging-use-pipeline.mjs.
-
-    It holds one granted (run, attempt, expiry) and answers restore-check and
-    rebind with exit 0 only inside that grant; anything else (another
-    attempt, a later expiry, an expired grant, any other action such as a
-    fresh `begin`) exits 1. `trace` interleaves its actions with ownership
-    actions; `client` (when set) is snapshotted at each action.
-    """
-
     def __init__(self, attempt=RUN_ATTEMPT, expired=False, refuse=()):
         self.grant = (RUN_ID, attempt, EXPIRES_AT)
         self.expired, self.refuse = expired, set(refuse)
@@ -212,10 +162,6 @@ class FiniteUseWindow:
 
 
 def scripted_control(status_stdout, window=None):
-    """The real control client with a stubbed helper: status answers the
-    canned stdout, every other action answers a valid fenced record. The
-    finite-use pipeline goes to `window`, never to this canned stdout; any
-    other subprocess fails the test."""
     control = rollback.control_client("staging", "t" * 32, WORKER_URL, STAGING_URL,
                                       "test-actor")
     window = FiniteUseWindow() if window is None else window
@@ -237,15 +183,11 @@ def scripted_control(status_stdout, window=None):
 
 
 def staging_use(window, receipt="evidence.json.staging-use.jsonl"):
-    """The real finite-use adapter for direct Rollback runs; its subprocess
-    is answered by `window` through scripted_control's dispatcher."""
     return rollback.staging_restore_client(window_env(), WORKER_URL, "t" * 32,
                                            GOOD_VERSION, SHA, receipt)
 
 
 def world_routes():
-    """A world where BAD serves and GOOD is a validated manual target: the
-    fence-first status read precedes every restore POST."""
     prev = rollout_row("r-prev", good_image(), created="2026-10-14T00:00:00Z")
     created = {"n": 0}
     state = {"serving": [BAD_VERSION, GOOD_VERSION]}
@@ -304,7 +246,6 @@ class ControlParseTests(unittest.TestCase):
         with self.assertRaises(base.GateError) as caught:
             control("status")
         self.assertEqual(str(caught.exception), "ownership_control_invalid_response")
-        # The malformed-stdout path carries no detail; duplicates reuse it exactly.
         self.assertIsNone(caught.exception.detail)
 
     def test_conflicting_orders_refuse(self):
@@ -343,15 +284,11 @@ class RefusalBeforeActuationTests(unittest.TestCase):
                 self.assertEqual(str(caught.exception),
                                  "ownership_control_invalid_response")
                 self.assertEqual(posts_of(client), [])
-                # The window check passed first; the duplicate, not the
-                # window, is what refused, and nothing rebinds after it.
                 self.assertEqual(window.actions, ["restore-check"])
                 self.assertEqual(window.trace[0], ("use", "restore-check"))
                 self.assertNotIn(("control", "fence"), window.trace)
 
     def test_unique_status_completes_the_restore(self):
-        # Control: the world above is valid, so a duplicate-free status runs
-        # the whole restore green, pre- and post-fix.
         window = FiniteUseWindow()
         control, patcher = scripted_control(UNIQUE_STDOUT, window)
         self.addCleanup(patcher.stop)
@@ -369,8 +306,6 @@ class RefusalBeforeActuationTests(unittest.TestCase):
         self.assertEqual(evidence["staging_use"], "retained-window-rebound-ready")
         check, rebind = window.calls
         self.assertEqual((check["action"], rebind["action"]), ("restore-check", "rebind"))
-        # Same run/attempt/expiry for both; restore-check precedes every
-        # ownership action and POST; rebind follows takeover, precedes probes.
         self.assertEqual(check["window"], (RUN_ID, RUN_ATTEMPT, EXPIRES_AT))
         self.assertEqual(rebind["window"], check["window"])
         self.assertEqual(window.trace[0], ("use", "restore-check"))
@@ -390,8 +325,6 @@ class MainTests(unittest.TestCase):
         self.addCleanup(patcher.stop)
         client = FakeClient(world_routes())
         self.window.client = client
-        # A per-call directory that outlives drive(), so the evidence
-        # assertions below observe the run instead of a deleted tempdir.
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         evidence = str(Path(tmp) / "evidence.json")
@@ -403,8 +336,6 @@ class MainTests(unittest.TestCase):
                    CLOUDFLARE_API_TOKEN=CF_CANARY) if env is None else env
         out = io.StringIO()
         with mock.patch.object(rollback, "control_client", return_value=control):
-            # Timing is not pinned here: main() builds its own clock, so
-            # collapse the poll interval and keep the pre-fix full run instant.
             with mock.patch.object(rollback, "POLL_SECONDS", 0):
                 with redirect_stdout(out):
                     code = rollback.main(argv, environ=env,
@@ -425,8 +356,6 @@ class MainTests(unittest.TestCase):
                 self.assertNotIn(("control", "fence"), self.window.trace)
 
     def test_unique_status_main_restores_inside_the_retained_window(self):
-        # GREEN control: the only difference from the duplicate runs is the
-        # status stdout, so they fail on the duplicate, not on harness.
         code, out, evidence, posts = self.drive(UNIQUE_STDOUT)
         self.assertEqual(code, 0, out)
         self.assertTrue(posts)
@@ -440,8 +369,6 @@ class MainTests(unittest.TestCase):
             self.assertEqual(call["env"]["STAGING_USE_SHA"], SHA)
             self.assertEqual(call["env"]["STAGING_USE_RECEIPT"],
                              str(evidence) + ".staging-use.jsonl")
-            # Redacting adapter: no ambient Cloudflare credential, no
-            # captured child output that could reach the log.
             self.assertNotIn("CLOUDFLARE_API_TOKEN", call["env"])
             self.assertEqual(call["stdout"], rollback.subprocess.DEVNULL)
             self.assertEqual(call["stderr"], rollback.subprocess.DEVNULL)
@@ -471,7 +398,6 @@ class MainTests(unittest.TestCase):
                               "staging_restore_control_failed", out)
                 self.assertNotIn("diagnostic", out)
                 self.assertEqual(posts, [])
-                # No fresh recovery window, no ownership call of any kind.
                 self.assertEqual(window.trace, [("use", "restore-check")])
                 self.assertFalse(evidence.exists(), out)
 

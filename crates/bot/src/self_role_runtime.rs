@@ -32,7 +32,7 @@ use two_bot_discord::{
 
 #[cfg(not(test))]
 const STORE_TIMEOUT: Duration = Duration::from_secs(5);
-// Shared CI databases can stall for seconds; fixtures assert state, not latency.
+
 #[cfg(test)]
 const STORE_TIMEOUT: Duration = Duration::from_secs(60);
 const LANE_WAIT: Duration = Duration::from_secs(20);
@@ -211,7 +211,6 @@ async fn release_lane_or_warn(store: &SelfRoleStore, lane: &PanelClaim, event_id
 /// Drop aborts the task, including on cancellation of the surrounding operation.
 struct LeaseKeeper(RenewalTask);
 
-// Preserve explicit aborts by settlement/repair owners, including inert keepers.
 struct RenewalTask(Option<tokio::task::JoinHandle<()>>);
 
 impl RenewalTask {
@@ -258,8 +257,6 @@ impl LeaseKeeper {
         match Self::try_start(store, event, panel, lost.clone()) {
             Ok(keeper) => keeper,
             Err(_) => {
-                // Legacy callers cannot return a construction error. Fail closed
-                // synchronously, without spawning an unobserved renewal task.
                 lost.store(true, Ordering::SeqCst);
                 Self(RenewalTask(None))
             }
@@ -429,13 +426,9 @@ impl SelfRoleRuntime {
             return Err(RuntimeError::InvalidSnapshot);
         }
         if prepared.event.exchange_pending {
-            // A crashed/timeout exchange must not resume the original intention
-            // or become settled success just because a later read looks right.
             prepared.event.compensating = true;
             self.checkpoint(prepared).await?;
         }
-        // At most one remove and add per option in each phase. A moving external
-        // target cannot keep an event in an unbounded mutation/retry loop.
         for _ in 0..(panel.options.len() * 4 + 2) {
             if !prepared.owns().await? {
                 return Err(RuntimeError::Stale);
@@ -505,8 +498,6 @@ impl SelfRoleRuntime {
         ))
         .await?;
         if !stored {
-            // A later panel event may have rejected this audit while its remote
-            // exchange was in flight. Evidence is allowed; more sends are not.
             store_io(self.store.record_superseded_exchange(
                 &prepared.event,
                 &prepared.audit.effects,
@@ -572,7 +563,6 @@ impl SelfRoleRuntime {
             )
             .await
             {
-                // The journaled ticket already records pending uncertainty.
                 warn!(?error, "self-role timeout outcome note failed");
             }
         }
@@ -636,8 +626,6 @@ impl SelfRoleRuntime {
             Ok(exchange) => exchange,
             Err(error) => {
                 if journaled.load(Ordering::SeqCst) {
-                    // The shared step returns Err only BEFORE send. Retain send
-                    // intent history but do not invent remote uncertainty here.
                     resolve_attempt(
                         &mut attempted,
                         &prepared.audit.effects,
@@ -689,7 +677,7 @@ impl SelfRoleRuntime {
                     push_role(restored, role);
                 }
             }
-            Err(SelfRoleRestError::Ambiguous) => {} // retain unresolved intent
+            Err(SelfRoleRestError::Ambiguous) => {}
             Err(_) => resolve_attempt(
                 &mut prepared.audit.effects,
                 &prior_effects,
@@ -841,7 +829,6 @@ impl SelfRoleRuntime {
                 .finish_owned_audit(&prepared.audit, &prepared.event),
         )
         .await?;
-        // Keep the last actual committed target, not the simulated intention.
         if let Some(lane) = &prepared.panel {
             release_lane_or_warn(&self.store, lane, &prepared.audit.event_id).await;
         }
@@ -878,7 +865,6 @@ impl SelfRoleRuntime {
         if prepared.owns().await? {
             return Err(RuntimeError::InvalidSnapshot);
         }
-        // Stop the old keepers before safely releasing only our old fence.
         prepared._event_keeper.0.abort();
         prepared._panel_keeper.take();
         let old = prepared
@@ -886,9 +872,6 @@ impl SelfRoleRuntime {
             .as_ref()
             .ok_or(RuntimeError::InvalidSnapshot)?;
         store_io(self.store.release_panel_claim(old)).await?;
-        // Only immutable metadata crosses this handoff. The typed acquisition
-        // reloads persisted evidence and rotates ownership; the old event/lane
-        // cannot journal a repair or clear its own completed receipt provenance.
         let candidate = RecoverableAudit {
             event_id: prepared.audit.event_id.clone(),
             event_order: prepared.audit.event_order.clone(),
@@ -904,8 +887,6 @@ impl SelfRoleRuntime {
         if self.recover_terminal(&candidate, panel).await? {
             Ok(())
         } else {
-            // Processing, already-owned and completed rows grant no fresh repair
-            // authority. Leave them to their existing owner/discovery lifecycle.
             Err(RuntimeError::Stale)
         }
     }
@@ -983,7 +964,6 @@ impl SelfRoleRuntime {
             panel_id: panel.id.clone(),
         };
         let deadline = tokio::time::Instant::now() + LANE_WAIT;
-        // The jittered sleeps stay within the local base; trip if the shared const drifts.
         debug_assert_eq!(two_bot::lane_jitter::LANE_BACKOFF_BASE, LANE_BACKOFF);
         let mut contention: u32 = 0;
         let lane = loop {
@@ -1077,8 +1057,6 @@ impl SelfRoleRuntime {
                 if owner.pending {
                     return Err(RuntimeError::PendingExchange);
                 }
-                // This receipt is not settlement of the superseded event. The
-                // store rechecks both leases/target after panel -> audit waits.
                 return if store_io(
                     self.store
                         .finish_superseded_repair(&owner.claim, &lane.claim),
@@ -1150,8 +1128,6 @@ impl SelfRoleRuntime {
             Ok(exchange) => exchange,
             Err(error) => {
                 if ticket.initialized() {
-                    // Shared Err means definite no-send. It resolves only this
-                    // repair attempt, never inherited/earlier unknown work.
                     resolve_attempt(&mut attempted, &prior_effects, prior_pending, role, add);
                     owner.effects = attempted;
                     store_io(self.store.record_superseded_repair(
@@ -1348,8 +1324,6 @@ impl SelfRoleRuntime {
         let selection = match selection {
             Some(selection) => selection,
             None if !event.intent_initialized => {
-                // The original multi-select input was not durably initialized.
-                // Reject before REST, rather than inventing an empty selection.
                 return self
                     .reject(audit, &event, None, "interrupted_before_intent")
                     .await;
@@ -1380,7 +1354,6 @@ impl SelfRoleRuntime {
                 panel_id: panel.id.clone(),
             };
             let deadline = tokio::time::Instant::now() + LANE_WAIT;
-            // The jittered sleeps stay within the local base; trip if the shared const drifts.
             debug_assert_eq!(two_bot::lane_jitter::LANE_BACKOFF_BASE, LANE_BACKOFF);
             let mut contention: u32 = 0;
             loop {
@@ -1398,14 +1371,9 @@ impl SelfRoleRuntime {
                         break;
                     }
                     PanelClaimResult::Superseded(_) => {
-                        // No PreparedSelfRole exists yet. Preserve unfinished
-                        // work while making it discoverable by the dedicated
-                        // terminal repair path, never the generic settlement.
                         if !store_io(self.store.supersede_processing_audit(&event, &key)).await? {
                             return Err(RuntimeError::Stale);
                         }
-                        // The audit is rejected, but unresolved effects still
-                        // require a pending user result until separate repair.
                         if event.exchange_pending {
                             return Err(RuntimeError::PendingExchange);
                         }
@@ -1431,8 +1399,6 @@ impl SelfRoleRuntime {
         let panel_keeper = lane.as_ref().map(|claim| {
             LeaseKeeper::start(self.store.clone(), None, Some(claim.clone()), lost.clone())
         });
-        // All failure paths below release their lane. Infrastructure/stale errors
-        // leave the processing audit recoverable rather than falsely settled.
         let result = self
             .prepare_owned(&request, panel, &mut audit, &mut event, &mut lane)
             .await;
@@ -1503,14 +1469,10 @@ impl SelfRoleRuntime {
             .map(|option| option.role_id.clone())
             .collect();
         if let Some(failure) = snapshot.validate(&request.guild_id, panel, &offered) {
-            // Only the closed, member-explainable categories keep their code;
-            // every other failure stays the opaque generic one.
             return Ok(Err(failure
                 .safe_refusal()
                 .map_or("unsafe_live_roles", SafeRefusal::code)));
         }
-        // Seed only from a verifiable exclusive selection, never from new
-        // uncommitted input. A malformed/multiple initial selection stays unknown.
         if let Some(lane) = lane.as_mut().filter(|lane| !lane.target.committed) {
             let held: Vec<_> = panel
                 .options
@@ -1555,10 +1517,6 @@ impl SelfRoleRuntime {
             }
         }
         let before = event.pre_mutation_role_ids.iter().cloned().collect();
-        // Decode the original surface against the IMMUTABLE before snapshot,
-        // never against live roles. Require its target to match persisted intent.
-        // This preserves explicit-remove no-op outcomes and the clicked option
-        // on nonexclusive panels that already contain another held option.
         let plan = request
             .selection
             .plan(panel, &before)
@@ -1599,8 +1557,6 @@ impl SelfRoleRuntime {
     ) -> Result<Admission, RuntimeError> {
         if event.exchange_pending || event.compensating || event.effects != AuditEffects::default()
         {
-            // Policy/refusal during recovery cannot silently settle unfinished
-            // mutation or discard its pending remote work.
             if let Some(lane) = lane {
                 store_io(self.store.release_panel_claim(lane)).await?;
             }
@@ -1611,7 +1567,6 @@ impl SelfRoleRuntime {
             });
         }
         audit.code = Some(code.into());
-        // Recovery retains all cumulative and unresolved evidence on refusals.
         audit.effects = event.effects.clone();
         let result = store_io(self.store.finish_audit(&audit, event)).await;
         if let Some(lane) = lane {
@@ -1638,8 +1593,6 @@ fn recovery_selection(
         return Err(RuntimeError::InvalidSnapshot);
     }
     if audit.source == PanelMode::Select {
-        // Initialized empty is meaningful. Before initialization, recovery must
-        // refuse rather than interpreting the default arrays as empty input.
         let option_keys = event
             .desired_role_ids
             .iter()

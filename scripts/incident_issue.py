@@ -1,19 +1,4 @@
 #!/usr/bin/env python3
-"""File, dedupe and close `incident` GitHub issues for unattended checks.
-
-The one alert sink for the synthetic user-flow, the daily staging rollback
-proof and the daily digest (stdlib only). Alerts go to the agents that can
-fix the outage, not to a chat channel: Paperclip turns each open issue
-labelled `incident` into a DevOps task (docs/synthetic-user-flow.md).
-
-One open issue per check key. The key is a hidden body marker
-`<!-- incident-key: <key> -->`, so an ALERT while an issue is open adds a
-comment instead of a second issue, and RECOVERY comments then closes it.
-Authentication is the workflow GITHUB_TOKEN (issues: write) only; no new
-secret. Every failure raises IncidentError with fixed vocabulary (never a
-token, remote body or URL) so callers fail closed: an alert that cannot be
-written fails its step instead of passing silently.
-"""
 
 import http.client
 import json
@@ -36,8 +21,6 @@ LABEL = "incident"
 KEY = re.compile(r"[a-z0-9][a-z0-9:._-]{0,79}")
 MAX_RESPONSE_BYTES = 1 << 20
 PAGE_SIZE = 100
-# A bounded search: past this many open incident issues, fail closed rather
-# than miss the keyed one and open a duplicate.
 MAX_PAGES = 10
 MAX_TITLE = 200
 MAX_BODY = 6000
@@ -88,7 +71,6 @@ def _request(method, path, token, body=None):
 
 
 def _updated(issue):
-    """The issue's last-activity time, or None when absent or unreadable."""
     try:
         value = datetime.fromisoformat(issue["updated_at"].replace("Z", "+00:00"))
     except (KeyError, AttributeError, TypeError, ValueError):
@@ -97,7 +79,6 @@ def _updated(issue):
 
 
 def _open_keyed(env, key):
-    """Every open `incident` issue carrying this key, lowest number first."""
     token, repo = _context(env)
     tag = marker(key)
     matches = []
@@ -119,7 +100,6 @@ def _open_keyed(env, key):
 
 
 def find_open(env, key):
-    """Lowest-numbered open `incident` issue carrying this key, or None."""
     matches = _open_keyed(env, key)
     return matches[0]["number"] if matches else None
 
@@ -129,10 +109,6 @@ def _clip(text, limit):
 
 
 def open_incident(env, key, title, body):
-    """ALERT: open one issue for `key`, or comment on the one already open.
-
-    Returns ("opened" | "commented", issue number).
-    """
     if not KEY.fullmatch(key or ""):
         raise IncidentError("refusing: invalid incident key")
     token, repo = _context(env)
@@ -149,9 +125,6 @@ def open_incident(env, key, title, body):
     number = created.get("number") if isinstance(created, dict) else None
     if type(number) is not int or number <= 0:
         raise IncidentError("incident issue create returned no issue number")
-    # Two runs can both find no issue and both create one. Each re-reads
-    # after creating; whichever is not the lowest closes itself, so racers
-    # converge on one open issue without a workflow-level lock.
     first = find_open(env, key)
     if first is not None and first < number:
         _request("POST", f"/repos/{repo}/issues/{number}/comments", token,
@@ -165,19 +138,6 @@ def open_incident(env, key, title, body):
 
 
 def close_incident(env, key, body, quiet_since=None, activity_is_stale=None):
-    """RECOVERY: comment on and close every open issue for `key`.
-
-    Closing all of them also clears a duplicate that a race left open. With
-    `quiet_since` (an aware datetime), an issue with activity after it, or
-    no readable activity time, is held open instead: an alert after that
-    moment means the check failed again since the evidence of health. A caller
-    with serialized writers and durable observation provenance may supply
-    `activity_is_stale(issue)` to prove newer activity describes an older failure
-    generation. Without that explicit proof the timestamp fence is unchanged.
-    Returns ("held", lowest held) if any issue was held, even when others
-    were closed; ("closed", lowest closed) if all were closed; or
-    ("none-open", None) when no issue is open.
-    """
     if not KEY.fullmatch(key or ""):
         raise IncidentError("refusing: invalid incident key")
     token, repo = _context(env)

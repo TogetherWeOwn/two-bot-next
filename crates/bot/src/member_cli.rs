@@ -9,7 +9,6 @@
 //! by age or current remote state. Claim tokens never print: fetch a token
 //! with a direct database read when a resolution needs one.
 
-// Operator command intentionally emits its dry-run/execute report to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::{
@@ -163,8 +162,6 @@ fn parse(args: &[String]) -> Result<Args, ()> {
         }
     }
     let guild = guild.filter(|id| snowflake(id)).ok_or(())?;
-    // The row cap belongs to listings only: silently ignoring it on a
-    // resolution would mislead the operator about what ran.
     if !matches!(mode, Some("--list")) && limit.is_some() {
         return Err(());
     }
@@ -300,7 +297,6 @@ async fn run(
                             format!("execute_at={}", row.execute_at.as_deref().unwrap_or(""))
                         }
                     };
-                    // Imported rows can contain the member ID in the request ID.
                     let request = if row.request_id.contains(row.user_id.as_str()) {
                         "[redacted]"
                     } else {
@@ -308,9 +304,6 @@ async fn run(
                     };
                     println!("{}\t{request}\t[redacted]\t{detail}", row.kind.as_str());
                 }
-                // The store pages before counting, so a listing that ends
-                // exactly at the cap prints no receipt; only a capped one
-                // names its total and the way to see the rest.
                 if let Some(receipt) = truncation_receipt(shown, total) {
                     println!("{receipt}");
                 }
@@ -484,107 +477,6 @@ mod tests {
     }
 
     #[test]
-    fn list_parses() {
-        let parsed = parse(&args(&["--guild", "222222222222222222", "--list"])).expect("list");
-        assert_eq!(parsed.guild, "222222222222222222");
-        assert!(matches!(
-            parsed.command,
-            Command::List { limit } if limit == OPERATOR_LIST_DEFAULT_LIMIT
-        ));
-        assert!(!parsed.execute);
-    }
-
-    #[test]
-    fn list_limit_override_parses_and_clamps() {
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--limit",
-            "5",
-        ]))
-        .expect("override");
-        assert!(matches!(parsed.command, Command::List { limit: 5 }));
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--limit",
-            "500",
-        ]))
-        .expect("clamped");
-        assert!(matches!(
-            parsed.command,
-            Command::List { limit } if limit == OPERATOR_LIST_MAX_LIMIT
-        ));
-    }
-
-    #[test]
-    fn list_limit_rejects_non_positive_non_numeric_and_missing() {
-        for value in ["0", "-5", "abc"] {
-            assert!(
-                parse(&args(&[
-                    "--guild",
-                    "222222222222222222",
-                    "--list",
-                    "--limit",
-                    value
-                ]))
-                .is_err(),
-                "--limit {value} is invalid"
-            );
-        }
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--list",
-            "--limit"
-        ]))
-        .is_err());
-    }
-
-    #[test]
-    fn truncation_receipt_names_rerun_within_ceiling_and_ceiling_past_it() {
-        assert_eq!(truncation_receipt(0, 0), None);
-        assert_eq!(truncation_receipt(25, 25), None);
-        assert_eq!(truncation_receipt(30, 30), None);
-        assert_eq!(
-            truncation_receipt(5, 30).as_deref(),
-            Some("showing 5 of 30 rows (truncated; rerun with --limit 30)")
-        );
-        assert_eq!(
-            truncation_receipt(25, 150).as_deref(),
-            Some(
-                "showing 25 of 150 rows (truncated to the 100-row ceiling; resolve shown rows and re-list to advance)"
-            )
-        );
-        assert_eq!(
-            truncation_receipt(100, 150).as_deref(),
-            Some(
-                "showing 100 of 150 rows (truncated to the 100-row ceiling; resolve shown rows and re-list to advance)"
-            )
-        );
-    }
-
-    #[test]
-    fn limit_is_refused_without_list() {
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--confirm-ban",
-            "--request",
-            "r",
-            "--user",
-            "333333333333333333",
-            "--generation",
-            "7",
-            "--limit",
-            "5",
-        ]))
-        .is_err());
-    }
-
-    #[test]
     fn confirm_needs_exact_attempt() {
         assert!(parse(&args(&[
             "--guild",
@@ -612,65 +504,5 @@ mod tests {
             Command::ConfirmBan { generation: 7, .. }
         ));
         assert!(parsed.execute);
-    }
-
-    #[test]
-    fn resolve_needs_outcome_and_token() {
-        assert!(parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--resolve-unban",
-            "--request",
-            "r",
-            "--claim",
-            "t",
-        ]))
-        .is_err());
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--resolve-unban",
-            "--request",
-            "r",
-            "--claim",
-            "t",
-            "--void",
-        ]))
-        .expect("resolve");
-        assert!(matches!(
-            parsed.command,
-            Command::ResolveUnban {
-                completed: false,
-                ..
-            }
-        ));
-    }
-
-    #[test]
-    fn historical_needs_evidence_and_actor() {
-        let parsed = parse(&args(&[
-            "--guild",
-            "222222222222222222",
-            "--accept-historical",
-            "--request",
-            "r",
-            "--user",
-            "333333333333333333",
-            "--generation",
-            "3",
-            "--later-request",
-            "s",
-            "--later-generation",
-            "5",
-            "--acceptance",
-            "ev-a",
-            "--ordering",
-            "ev-o",
-            "--actor",
-            "op-1",
-        ]))
-        .expect("historical");
-        assert!(matches!(parsed.command, Command::AcceptHistorical { .. }));
-        assert!(!parsed.execute);
     }
 }

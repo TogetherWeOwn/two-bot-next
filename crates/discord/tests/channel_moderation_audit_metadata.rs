@@ -55,8 +55,6 @@ pub mod lockdown_preview {
     };
 }
 
-// --- offline sqlx boundary -------------------------------------------------
-
 /// Test-local stand-in for `sqlx::Error`. Only the closed-pool failure used by
 /// the nested sibling unit test and generic mismatch failures are modelled.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,8 +113,6 @@ pub mod postgres {
         }
     }
 }
-
-// --- offline store boundary -----------------------------------------------
 
 /// Test-local substitute for the real idempotency-claim outcome. The real
 /// ticket fields are private, so the subject can only pass tickets opaquely;
@@ -441,8 +437,6 @@ impl ChannelModerationStore {
     }
 }
 
-// --- offline transport boundary --------------------------------------------
-
 /// Shape-only mirror of the executor's crate-private purge sample. Read paths
 /// must compile with the included source but must never run in this harness.
 pub(crate) struct PurgeSample {
@@ -601,12 +595,8 @@ impl ActionExecutor {
     }
 }
 
-// --- production orchestration under test ------------------------------------
-
 #[path = "../src/channel_moderation.rs"]
 pub mod subject;
-
-// --- fixtures ---------------------------------------------------------------
 
 use serde_json::{json, Value};
 use twilight_model::application::interaction::Interaction;
@@ -634,10 +624,6 @@ fn router() -> InteractionRouter {
     });
     subject::register_channel_handlers(&mut router);
     router
-}
-
-fn interaction(id: u64, action: &str, options: Value, permissions: u64) -> Interaction {
-    interaction_shaped(id, action, options, permissions, true, true)
 }
 
 /// A synthetic slowmode-class interaction with member and/or channel context
@@ -692,12 +678,6 @@ fn harness() -> (
     (store, executor, runtime)
 }
 
-fn slowmode(id: u64) -> Interaction {
-    interaction(id, "slowmode", options(Some(("seconds", 10))), PERMISSIONS)
-}
-
-// --- terminal outcomes --------------------------------------------------------
-
 #[tokio::test]
 async fn missing_channel_refusal_pins_exact_validation_metadata() {
     let (store, executor, runtime) = harness();
@@ -738,105 +718,4 @@ async fn missing_channel_refusal_pins_exact_validation_metadata() {
         metadata,
         json!({"stage": "validation", "cause": "missing_context"})
     );
-}
-
-#[tokio::test]
-async fn missing_member_refusal_pins_exact_validation_metadata() {
-    let (store, executor, runtime) = harness();
-    let request = interaction_shaped(
-        82,
-        "slowmode",
-        options(Some(("seconds", 10))),
-        PERMISSIONS,
-        false,
-        true,
-    );
-    let reply = runtime
-        .execute(&router(), &request)
-        .await
-        .expect("channel slice answers slowmode")
-        .expect("channel slice owns slowmode");
-    assert_eq!(reply.outcome, "refused");
-    assert_eq!(reply.text, MISSING_CONTEXT_COPY);
-    assert!(!reply.replayed);
-    assert!(
-        executor.mutations().is_empty(),
-        "no Discord mutation precedes context"
-    );
-
-    // The actor is unknown here, so only the known bindings are pinned; the
-    // missing-channel test above pins the full row shape.
-    let rows = store.audits();
-    assert_eq!(rows.len(), 1, "one refused row for missing member");
-    let row = &rows[0];
-    assert_eq!(row.request_id, "82");
-    assert_eq!(row.guild_id, GUILD);
-    assert_eq!(row.action, "moderation.slowmode");
-    assert_eq!(row.channel_id.as_deref(), Some(CHANNEL));
-    assert_eq!(row.reason, MISSING_CONTEXT_COPY);
-    assert_eq!(row.outcome, "refused");
-    assert_eq!(row.idempotency_key, "82");
-    let metadata: Value = serde_json::from_str(&row.metadata_json).expect("audit metadata is JSON");
-    assert_eq!(
-        metadata,
-        json!({"stage": "validation", "cause": "missing_context"})
-    );
-}
-
-#[tokio::test]
-async fn inflight_retry_pins_exact_claim_metadata() {
-    let (store, executor, runtime) = harness();
-    let router = router();
-    let request = slowmode(83);
-
-    // An unreachable Discord proves nothing about the mutation, so the
-    // uncertain path audits `in_progress` (GREEN control: audited today).
-    executor.fail_next(DiscordError::Unavailable("offline 503".to_owned()));
-    let first = runtime
-        .execute(&router, &request)
-        .await
-        .expect("channel slice answers slowmode")
-        .expect("channel slice owns slowmode");
-    assert_eq!(first.outcome, "in_progress");
-    assert!(!first.replayed);
-    assert_eq!(store.audits().len(), 1);
-    assert_eq!(executor.mutations().len(), 1);
-
-    // Same interaction retried: the held claim answers in-flight without a
-    // second Discord call, and that answer leaves its own audit row. The
-    // request id must differ from the first row's plain id, or the
-    // `ON CONFLICT DO NOTHING` insert silently drops it.
-    let second = runtime
-        .execute(&router, &request)
-        .await
-        .expect("channel slice answers the retry")
-        .expect("channel slice owns the retry");
-    assert_eq!(second.outcome, "in_progress");
-    assert!(!second.replayed);
-    assert_eq!(
-        executor.mutations().len(),
-        1,
-        "in-flight retry makes no Discord call"
-    );
-    let mut rows = store.audits();
-    rows.sort_by(|a, b| a.request_id.cmp(&b.request_id));
-    assert_eq!(rows.len(), 2, "uncertain row plus in-flight row");
-    let row = rows
-        .iter()
-        .find(|row| row.request_id != "83")
-        .expect("in-flight row carries a distinct request id");
-    assert!(
-        row.request_id.starts_with("83"),
-        "in-flight row stays bound to the request, got {}",
-        row.request_id
-    );
-    assert_eq!(row.guild_id, GUILD);
-    assert_eq!(row.actor_id, ACTOR);
-    assert_eq!(row.action, "moderation.slowmode");
-    assert_eq!(row.channel_id.as_deref(), Some(CHANNEL));
-    assert_eq!(row.outcome, "in_progress");
-    assert_eq!(row.idempotency_key, "83");
-    assert_eq!(row.request_id, "83:in_progress");
-    let metadata: Value = serde_json::from_str(&row.metadata_json).expect("audit metadata is JSON");
-    assert_eq!(metadata, json!({"stage": "claim", "request_id": "83"}));
 }

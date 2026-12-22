@@ -5,12 +5,6 @@ import {
   type MetricsAlertState,
 } from "../src/alert-rules.ts";
 
-// Regression tests for the Paperclip Review 3/5 findings on the vote-kick
-// `voice_failures` arm: the missing-family hold must not latch
-// room-operation alerts, and the first valid sample must baseline instead of
-// paging on lifetime counts. This file is implementer-owned; the acceptance
-// file `voice-enforcement-failures-alert.test.ts` is untouched.
-
 const NOW = 1_000_000;
 function body(extra: string[]): string {
   return ["# HELP x y", "# TYPE x gauge", ...extra, ""].join("\n");
@@ -39,10 +33,7 @@ test("a dead-letter alert with no vote-kick family resolves on the next quiet wi
   const quiet = ev([]);
   const fired = ev([`two_bot_voice_dead_letters_total{action="create"} 1`], quiet.state);
   assert.deepEqual(fired.firing, ["voice_failures"]);
-  // No vote-kick family on the next quiet window: the room-operation alert
-  // must resolve, not latch via the vote-kick hold.
   assert.deepEqual(ev([], fired.state).firing, []);
-  // A ratio-breach alert behaves the same way.
   const ratioFired = ev([
     `two_bot_voice_operations_total{op="create",outcome="success"} 3`,
     `two_bot_voice_operations_total{op="create",outcome="discord"} 7`,
@@ -59,11 +50,9 @@ test("a missing family still holds a vote-kick-caused alert", () => {
 });
 
 test("the first valid sample baselines lifetime failures instead of paging", () => {
-  // Fresh state with lifetime counts: baseline only.
   const first = ev(vk({ discord_error: 3 }));
   assert.deepEqual(first.firing, []);
   assert.deepEqual(ev(vk({ discord_error: 4 }), first.state).firing, ["voice_failures"]);
-  // Legacy stored state without the new keys behaves the same way.
   const legacy = { ...ev(vk({ cooldown: 3 })).state } as Record<string, unknown>;
   for (const key of Object.keys(legacy)) {
     if (/kick|enforc|vk/i.test(key)) delete legacy[key];

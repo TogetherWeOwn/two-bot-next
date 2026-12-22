@@ -1,38 +1,3 @@
-/**
- * Acceptance tests: ticket on sustained event-store consumer lag.
- *
- * Contract under test (written blind, before any implementation; the `> 0`
- * bar was corrected to a 60 s threshold in review: a healthy
- * `received_at - event_time` spread is always slightly positive from insert
- * latency, so any-positive would fire forever once the setter has a caller):
- * - New Worker alert rule `event_store_consumer_lag`, severity `ticket`,
- *   appended after the existing catalog in `RULES` and Rust `ALERT_RULE_IDS`,
- *   preserving those positions when later rules append, with runbook anchor
- *   `runbook.md#alert-event-store-consumer-lag`.
- * - Input series `two_bot_event_store_consumer_lag_seconds`: the label-free
- *   f64 gauge from `crates/core/src/metrics.rs` (`0` when unobserved; the
- *   Rust setter already clamps non-finite/negative input to `0`). It is an
- *   optional-when-present scrape input, like the creator-map gauges, so a
- *   container old enough to lack it still scrapes. Fractional values are
- *   valid samples (it is a duration gauge, not a counter).
- * - Sustained means above `EVENT_STORE_LAG_THRESHOLD_SECONDS` (60 s, one
- *   keepalive window per `docs/event-store.md`) in `EVENT_STORE_LAG_SAMPLES`
- *   (3) consecutive valid samples, matching the repo's other sustained rules
- *   (dispatch drops, pool saturation, receiver refusals). Magnitude and
- *   growth above the threshold do not matter; any sustained breach counts.
- * - Samples at or below the threshold (including `0`/unobserved) never fire
- *   and are the only recovery proof: a valid at-or-below sample resets the
- *   streak and resolves a firing ticket (a process restart also returns the
- *   gauge to `0`, so restarts rebaseline the same way).
- * - Missing/invalid samples (absent family, duplicate, labeled, non-finite,
- *   negative) and failed scrapes break the streak but never falsely resolve
- *   a firing ticket, and never let label values reach state, firing keys or
- *   messages.
- *
- * New symbols (`EVENT_STORE_LAG_SAMPLES`, the `eventStoreLagStreak` state
- * field) are read through untyped views so this file typechecks before the
- * implementation exists; the assertions, not the compiler, are the red.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -53,7 +18,6 @@ const streakOf = (state: MetricsAlertState): unknown =>
   (state as unknown as Record<string, unknown>)["eventStoreLagStreak"];
 const read = (file: string) => readFileSync(new URL(`../../${file}`, import.meta.url), "utf8");
 
-/** Three consecutive above-threshold samples: the smallest firing state. */
 function firingState(): MetricsAlertState {
   let state = ev([line(90)]).state;
   state = ev([line(90)], state).state;
@@ -67,8 +31,6 @@ test("rule catalog: lag preserves the existing catalog prefix, ticket severity, 
   assert.equal(samples, 3, "sustained means 3 consecutive valid samples, like the other sustained rules");
   const threshold = (alertRules as unknown as Record<string, unknown>)["EVENT_STORE_LAG_THRESHOLD_SECONDS"];
   assert.equal(threshold, 60, "only lag above one keepalive window counts: healthy insert latency is always slightly positive");
-  // Pin the historical prefix, not the global tail: later additions must not
-  // displace any existing id, but may append after this rule.
   const catalogPrefix = [
     "job_stale",
     "job_consecutive_failures",
@@ -203,12 +165,9 @@ test("at-or-below-threshold samples never fire and resolve a firing ticket", () 
     state = result.state;
   }
   assert.equal(streakOf(state), 0);
-  // A healthy few-second spread (insert latency plus clock skew) stays quiet
-  // however long it lasts: only a full keepalive window of lag counts.
   let healthy = EMPTY_STATE;
   for (let i = 0; i < 5; i++) healthy = ev([line(5)], healthy).state;
   assert.deepEqual(healthy.firing, []);
-  // A firing ticket resolves on the first valid at-or-below sample.
   const firing = firingState();
   for (const value of [60, 5, 0]) {
     const quiet = ev([line(value)], firing);
@@ -237,8 +196,6 @@ test("recovery: return to zero resolves once, then a fresh sustained run is requ
   const resolved = transitionMessages(firing.firing, recovered.firing);
   assert.equal(resolved.length, 1);
   assert.match(resolved[0]!, new RegExp(`RESOLVED ${RULE}\\. Build: unknown\\. Logs: `));
-  // Reset/rebaseline: after recovery (or a restart, whose gauge also reads
-  // 0) one or two positive samples must not re-fire on the old streak.
   let state = recovered.state;
   state = ev([line(90)], state).state;
   state = ev([line(90)], state).state;
@@ -280,9 +237,6 @@ for (const [name, lines] of Object.entries(invalidSamples)) {
 }
 
 test("failed scrapes reset the lag streak but preserve a firing ticket", () => {
-  // Production path: a rejected or timed-out scrape stores
-  // interruptDispatchDrops(previous). Two positives, a failed scrape, then
-  // one positive must not fire: the positives were not consecutive.
   let partial = ev([line(90)]).state;
   partial = ev([line(90)], partial).state;
   assert.equal(streakOf(partial), 2);
@@ -294,7 +248,6 @@ test("failed scrapes reset the lag streak but preserve a firing ticket", () => {
   assert.deepEqual(fresh.firing, [], "pre-gap positives do not carry across the gap");
   assert.deepEqual(ev([line(90)], fresh).firing, [RULE]);
 
-  // A firing ticket survives the failed scrape: the spread keeps the ticket.
   const before = firingState();
   const held = interruptDispatchDrops(before);
   assert.deepEqual(held.firing, [RULE], "a failed scrape is not recovery evidence");
@@ -307,8 +260,6 @@ test("state survives DO reconstruction and legacy storage without the streak fie
   let state = ev([line(90)], JSON.parse(JSON.stringify(EMPTY_STATE)) as MetricsAlertState).state;
   state = ev([line(90)], JSON.parse(JSON.stringify(state)) as MetricsAlertState).state;
   assert.deepEqual(ev([line(90)], JSON.parse(JSON.stringify(state)) as MetricsAlertState).firing, [RULE]);
-  // Legacy storage predates the field: it must read as a zero streak, so the
-  // first positive sample after an upgrade never fires on its own.
   const legacy = { ...EMPTY_STATE } as MetricsAlertState;
   delete (legacy as unknown as Record<string, unknown>)["eventStoreLagStreak"];
   const first = ev([line(90)], legacy);

@@ -100,25 +100,14 @@ where
 {
     tokio::pin!(shutdown);
     for attempt in 0..policy.max_attempts {
-        // A shutdown that is already pending wins before any attempt. The
-        // `connect` and backoff sleep below are also raced against shutdown
-        // (biased, shutdown first): the recorded attempt timestamps still
-        // advance by exactly the scheduled delay when shutdown never fires.
         tokio::select! {
             biased;
             () = &mut shutdown => return SupervisedExit::ShutdownRequested,
             () = std::future::ready(()) => {}
         }
-        // Draining published during the previous backoff sleep (or before
-        // the episode started) is terminal: make no further attempts.
         if *state.read().await == GatewayState::Draining {
             return SupervisedExit::ShutdownRequested;
         }
-        // The connect future is built lazily inside the raced branch: calling
-        // `connect(attempt)` while building the `select!` futures would
-        // construct (and drop unpolled) an attempt even when shutdown wins
-        // the race. Deferring the call into the branch means a shutdown that
-        // is already ready never starts an attempt.
         let outcome = tokio::select! {
             biased;
             () = &mut shutdown => return SupervisedExit::ShutdownRequested,
@@ -128,8 +117,6 @@ where
         };
         match outcome {
             AttemptOutcome::Connected => {
-                // Guard Draining set during the unlocked connect await, the
-                // same stickiness every other Connected publish keeps.
                 let mut guard = state.write().await;
                 if *guard == GatewayState::Draining {
                     return SupervisedExit::ShutdownRequested;
@@ -138,9 +125,6 @@ where
                 return SupervisedExit::Reconnected;
             }
             AttemptOutcome::Retryable => {
-                // Check Draining before either publishing Armed or exhausting
-                // the budget. The final attempt still has to honor a drain
-                // that arrived during its unlocked connect await.
                 let mut guard = state.write().await;
                 if *guard == GatewayState::Draining {
                     return SupervisedExit::ShutdownRequested;
@@ -151,11 +135,6 @@ where
                 }
                 *guard = GatewayState::Armed;
                 drop(guard);
-                // `attempt` is within budget (checked above), so the delay
-                // exists; fall back to no wait rather than panic if a future
-                // policy rule ever disagrees. Race the sleep against
-                // shutdown so a SIGTERM during backoff ends the episode
-                // without waiting out the delay.
                 let delay = reconnect_delay(&policy, attempt).unwrap_or(Duration::ZERO);
                 tokio::select! {
                     biased;

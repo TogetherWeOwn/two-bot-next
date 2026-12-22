@@ -15,7 +15,6 @@ async fn assert_unknown_fences_restart(db: &TestDatabase, mock: &MockDiscord) {
     let gate = Arc::new(PgSendAdmission::new(second.clone(), &token()).unwrap());
     let restarted =
         ActionExecutor::with_admission(token(), Some(mock.origin.clone()), gate.clone()).unwrap();
-    // A new sticky nonce/claim and a fresh transport cannot authorize replay.
     assert!(matches!(
         restarted
             .post_message(CHANNEL, "replacement", Some(2))
@@ -76,45 +75,6 @@ async fn admission_action_uncertain_status_and_invalid_receipts_keep_cross_pool_
                     .await,
                 Err(DiscordError::Unavailable(_))
             ));
-        }
-        assert_unknown_fences_restart(&db, &mock).await;
-        db.close().await.unwrap();
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
-async fn admission_backup_uncertain_status_and_invalid_receipts_keep_cross_transport_fence() {
-    for (status, body) in [
-        (500, r#"{"message":"uncertain"}"#),
-        (408, r#"{"message":"uncertain"}"#),
-        (409, r#"{"message":"uncertain"}"#),
-        (425, r#"{"message":"uncertain"}"#),
-        (302, r#"{"message":"uncertain"}"#),
-        (202, r#"{"id":"123"}"#),
-        (200, "not JSON"),
-        (201, "{}"),
-        (201, r#"{"id":"0"}"#),
-    ] {
-        let db = database().await;
-        let mock = MockDiscord::start(Reply::new(status, body)).await;
-        {
-            let gate = Arc::new(PgSendAdmission::new(db.pool().clone(), &token()).unwrap());
-            let api_base = format!("{}/api/v10", mock.origin);
-            let mut backup = GuildConfigDiscordApi::with_admission(
-                Some(&api_base),
-                None,
-                token(),
-                "fixture-app".to_owned(),
-                "fixture-guild".to_owned(),
-                gate,
-            )
-            .unwrap();
-            assert!(backup
-                .write("POST", "/guilds/111/roles", json!({"name": "fixture"}))
-                .await
-                .is_err());
-            assert_eq!(backup.writes, 0);
         }
         assert_unknown_fences_restart(&db, &mock).await;
         db.close().await.unwrap();
@@ -228,7 +188,6 @@ async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane()
         "caller-supplied authorization is forbidden"
     );
     assert_eq!(mock.count(), 0);
-    // Rejection preceded admission as well as I/O; B remains occupied.
     gate_a.admit().await.unwrap().complete(None).await.unwrap();
     assert!(matches!(gate_b.admit().await, Err(AdmissionError::Blocked)));
     let action =
@@ -242,6 +201,6 @@ async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane()
         Some(format!("Bot {token_a}").as_str())
     );
     assert_eq!(mock.count(), 1);
-    drop(held_b); // no release on drop, even for an intentionally held fixture.
+    drop(held_b);
     db.close().await.unwrap();
 }

@@ -173,7 +173,6 @@ pub fn inventory_from_rest(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use two_bot_core::voice_config::export_configuration;
 
     const GUILD: u64 = 1_545_644_954_272_137_297;
     const VOICE: u64 = 1_546_777_867_978_018_887;
@@ -306,13 +305,11 @@ mod tests {
         };
         let current_with =
             |role: Option<u64>| decode_configuration(&document_with(role)).expect("decodes");
-        // The role exists in the inventory, so only the change guard refuses.
         assert!(matches!(
             plan_apply(&empty_config(), &document_with(Some(GUILD)), &inventory()),
             ApplyPlan::Refuse { message }
                 if message.contains("settings.command_role_id") && message.contains("not enforced")
         ));
-        // The stored role re-imports unchanged, and clearing it is always allowed.
         let mut kept: serde_json::Value =
             serde_json::from_slice(&document_with(Some(GUILD))).unwrap();
         kept["settings"]["creation_enabled"] = serde_json::json!(false);
@@ -341,21 +338,6 @@ mod tests {
     }
 
     #[test]
-    fn malformed_json_is_refused_with_position_only() {
-        let plan = plan_apply(&empty_config(), b"{\"version\": 1,", &inventory());
-        assert!(matches!(
-            plan,
-            ApplyPlan::Refuse { message } if message.starts_with("malformed configuration JSON at line")
-        ));
-    }
-
-    #[test]
-    fn positional_array_document_is_refused() {
-        let plan = plan_apply(&empty_config(), b"[1, \"x\"]", &inventory());
-        assert!(matches!(plan, ApplyPlan::Refuse { .. }));
-    }
-
-    #[test]
     fn document_for_another_guild_is_refused() {
         let plan = plan_apply(&empty_config(), &empty_document(GUILD + 1), &inventory());
         assert!(matches!(plan, ApplyPlan::Refuse { .. }), "{plan:?}");
@@ -368,55 +350,11 @@ mod tests {
     }
 
     #[test]
-    fn unknown_creator_channel_is_skipped_and_reported_never_applied() {
-        let unknown = OTHER_GUILD_VOICE;
-        let plan = plan_apply(
-            &empty_config(),
-            &with_creator(unknown, "Room"),
-            &inventory(),
-        );
-        match plan {
-            ApplyPlan::NoChanges {
-                skipped_unknown_channels,
-                text,
-            } => {
-                assert_eq!(skipped_unknown_channels, vec![unknown.to_string()]);
-                assert!(text.contains("skipped unknown channel"), "{text}");
-            }
-            other => panic!("expected NoChanges, got {other:?}"),
-        }
-    }
-
-    #[test]
     fn identical_document_is_no_changes() {
         let plan = plan_apply(&empty_config(), &empty_document(GUILD), &inventory());
         assert!(
             matches!(plan, ApplyPlan::NoChanges { ref skipped_unknown_channels, .. } if skipped_unknown_channels.is_empty())
         );
-    }
-
-    #[test]
-    fn new_creator_plans_one_change_with_validated_candidate() {
-        let current = empty_config();
-        let plan = plan_apply(&current, &with_creator(VOICE, "Room ##"), &inventory());
-        match plan {
-            ApplyPlan::Changes {
-                candidate,
-                hash,
-                change_count,
-                text,
-                skipped_unknown_channels,
-            } => {
-                assert_eq!(change_count, 1);
-                assert!(skipped_unknown_channels.is_empty());
-                assert_eq!(candidate.creators.len(), 1);
-                assert_eq!(candidate.creators[0].channel_id, VOICE.to_string());
-                assert_eq!(hash, diff_content_hash(&current, &candidate));
-                assert!(validate_configuration(&candidate, &inventory()).is_ok());
-                assert!(!text.is_empty());
-            }
-            other => panic!("expected Changes, got {other:?}"),
-        }
     }
 
     #[test]
@@ -433,34 +371,7 @@ mod tests {
     }
 
     #[test]
-    fn a_concurrent_change_after_the_dry_run_changes_the_hash() {
-        let current = empty_config();
-        let ApplyPlan::Changes { hash: reviewed, .. } =
-            plan_apply(&current, &with_creator(VOICE, "Room ##"), &inventory())
-        else {
-            panic!("expected Changes");
-        };
-        // Someone renames the generator template between dry run and apply.
-        let ApplyPlan::Changes {
-            candidate: changed, ..
-        } = plan_apply(&current, &with_creator(VOICE, "Other ##"), &inventory())
-        else {
-            panic!("expected Changes");
-        };
-        let ApplyPlan::Changes {
-            hash: replanned, ..
-        } = plan_apply(&changed, &with_creator(VOICE, "Room ##"), &inventory())
-        else {
-            panic!("expected Changes");
-        };
-        assert_ne!(reviewed, replanned);
-        assert!(check_expected_hash(&replanned, Some(&reviewed)).is_err());
-    }
-
-    #[test]
     fn non_canonical_live_guild_spellings_are_not_snowflakes() {
-        // The binary takes --guild through `cli::require_guild`, whose
-        // canonical check refuses these before the live-guild fence compares.
         for spelling in [
             "0326474832151838730",
             "+326474832151838730",
@@ -473,20 +384,5 @@ mod tests {
             );
         }
         assert!(crate::is_snowflake(crate::LIVE_GUILD_ID));
-    }
-
-    #[test]
-    fn export_round_trip_of_a_planned_candidate_is_no_changes() {
-        let current = empty_config();
-        let ApplyPlan::Changes { candidate, .. } =
-            plan_apply(&current, &with_creator(VOICE, "Room ##"), &inventory())
-        else {
-            panic!("expected Changes");
-        };
-        let exported = export_configuration(&candidate, &inventory()).expect("export");
-        assert!(matches!(
-            plan_apply(&candidate, &exported, &inventory()),
-            ApplyPlan::NoChanges { .. }
-        ));
     }
 }

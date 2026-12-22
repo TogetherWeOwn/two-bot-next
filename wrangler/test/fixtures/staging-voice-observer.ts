@@ -18,7 +18,6 @@ type Observation = {
 const GUILD_VOICE = 2;
 const MAX_AGE_MS = 60_000;
 
-/** Normalize a synthetic read for readChannels or observe from the pinned fixture. */
 export function mockVoiceObservation({ fixture, channelId, reading, readableChannelIds, notBefore, now }: {
   fixture: VoiceFixture;
   channelId: string;
@@ -43,8 +42,6 @@ export function mockVoiceObservation({ fixture, channelId, reading, readableChan
 
   const { connectedChannelId } = reading;
   if (connectedChannelId === undefined) throw new Error("mock_observer_unconfirmed");
-  // A disconnected reading needs explicit null and observer access to both rooms.
-  // When occupied, access follows the occupied room, which can differ from the target.
   const readable = connectedChannelId === null
     ? fixture.channelIds.every((id) => readableChannelIds.includes(id))
     : fixture.channelIds.includes(connectedChannelId) && readableChannelIds.includes(connectedChannelId);

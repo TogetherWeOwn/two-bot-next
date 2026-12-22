@@ -6,7 +6,7 @@ import { callbackRequest } from "../src/music/control.ts";
 import { Catalogue } from "../src/music/index.ts";
 import { notifyOps, OPS_ALERT_WINDOWS, type OpsAlertEvent } from "../src/music/ops-alert.ts";
 
-const HMAC = "ab".repeat(32); // a fixture key, not a credential
+const HMAC = "ab".repeat(32);
 const GUILD = "100000000000000001";
 const OTHER_GUILD = "100000000000000002";
 const CHANNEL = "300000000000000001";
@@ -19,7 +19,6 @@ async function signed(payload: object, key = HMAC) {
   return request!;
 }
 
-/** The main Worker's Durable Object with fake storage, a recorded Discord and a controllable clock. */
 function mainBot(t: TestContext, env: Record<string, unknown> = {}) {
   const time = { now: 1_800_000_000_000 };
   t.mock.method(Date, "now", () => time.now);
@@ -57,7 +56,7 @@ test("each event posts one fixed ops message per guild and dedupe window", async
     time.now += window - 1;
     assert.equal(await report({ event, guild: GUILD }), 204);
     assert.equal(posts.length, before + 1, event);
-    assert.equal(await report({ event, guild: OTHER_GUILD }), 204); // another guild has its own window
+    assert.equal(await report({ event, guild: OTHER_GUILD }), 204);
     time.now += 1;
     assert.equal(await report({ event, guild: GUILD }), 204);
     assert.equal(posts.length, before + 3, event);
@@ -68,7 +67,6 @@ test("each event posts one fixed ops message per guild and dedupe window", async
   assert.deepEqual(first!.body, {
     content: `TWO Music alert: ${EVENTS[0]} (guild ${GUILD})`, allowed_mentions: { parse: [], replied_user: false },
   });
-  // The text is fixed: only the event name and guild ID can differ.
   for (const post of posts) assert.match(post.body.content, /^TWO Music alert: music_[a-z_]+ \(guild \d{18}\)$/);
   assert.equal(OPS_ALERT_WINDOWS.music_card_cleanup_exhausted > OPS_ALERT_WINDOWS.music_catalogue_stale, true);
 });
@@ -105,7 +103,6 @@ test("only a correctly signed alert for a known event and guild is posted", asyn
     [event, GUILD],
   ]) assert.equal(await report(payload), 400, JSON.stringify(payload));
   assert.equal(await report({ event, guild: GUILD }), 204);
-  // A key other than two-bot's, and a tampered body, are refused before anything is read.
   const forged = await signed({ event, guild: OTHER_GUILD }, "cd".repeat(32));
   assert.equal((await bot.musicCallback(forged)).status, 400);
   const original = await signed({ event, guild: OTHER_GUILD });
@@ -131,7 +128,6 @@ test("music sends only the event name and guild ID, and never throws on a refuse
   await notifyOps({ MUSIC_CONTROL_HMAC: "not-a-key", MUSIC_GUILD_ID: GUILD, TWO_BOT: target(async () => new Response(null, { status: 204 })) }, "music_catalogue_stale");
   assert.equal(warnings.length, 4);
   for (const line of warnings) assert.match(line, /^\{"event":"music_ops_alert_undelivered","alert":"music_[a-z_]+"\}$/);
-  // No binding or no valid guild: nothing is sent and nothing is logged.
   const calls = seen.length;
   assert.equal(await notifyOps(env(undefined), "music_catalogue_stale"), true);
   assert.equal(await notifyOps(env(target(async () => new Response(null, { status: 204 })), ""), "music_catalogue_stale"), true);
@@ -153,7 +149,7 @@ function catalogue(t: TestContext, twoBot: Fetcher) {
     } },
     setAlarm: async () => {},
   };
-  const env = { TWO_BOT: twoBot, MUSIC_CONTROL_HMAC: HMAC, MUSIC_GUILD_ID: GUILD }; // no NNTune settings: every refresh fails
+  const env = { TWO_BOT: twoBot, MUSIC_CONTROL_HMAC: HMAC, MUSIC_GUILD_ID: GUILD };
   return { object: new Catalogue({ storage } as unknown as DurableObjectState, env as never), time, db };
 }
 
@@ -170,12 +166,12 @@ test("a stale catalogue reports once per six hours, after the failed refresh is 
   holder.db = db;
   await object.alarm();
   assert.deepEqual(calls, [{ event: "music_catalogue_stale", guild: GUILD }]);
-  assert.deepEqual(state, { cursor: null, alerted: time.now }); // already written when the alert left
+  assert.deepEqual(state, { cursor: null, alerted: time.now });
   await object.alarm();
   time.now += 6 * HOUR - 1;
   await object.alarm();
   assert.equal(calls.length, 1);
   time.now += 1;
-  await object.alarm(); // a refused alert never stopped the refresh from retrying
+  await object.alarm();
   assert.equal(calls.length, 2);
 });

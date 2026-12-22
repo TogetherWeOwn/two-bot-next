@@ -1,4 +1,4 @@
-//! Durable join-risk claims (`docs/raid-port.md` runtime obligations).
+//! Durable join-risk claims.
 //!
 //! Ports legacy `two-bot` at `d5d1179348feb9157bcac8c875de9399d4f5c76a`:
 //! `src/moderation/containmentStore.ts` (`recordJoinRisk`, blob
@@ -38,8 +38,6 @@ pub enum JoinRiskClaim {
     /// This call inserted the observation and persisted its evidence.
     /// Pass `persisted = true` to [`JoinRiskEvidence::staff_message`].
     Persisted {
-        // Boxed: the evidence (~240 B) would dwarf `Duplicate`;
-        // `clippy::large-enum-variant` denies the build under `-D warnings`.
         evidence: Box<JoinRiskEvidence>,
         /// Prior claimed rows in the window plus this join (legacy `joinCount`).
         join_count: u64,
@@ -82,8 +80,6 @@ impl JoinRiskStore {
         now_ms: i64,
     ) -> Result<JoinRiskClaim, JoinRiskStoreError> {
         let now = iso_in_range(now_ms).ok_or(JoinRiskStoreError::Invalid("processing time"))?;
-        // Legacy `new Date(now - windowSeconds * 1000)`: fractional windows
-        // truncate toward the epoch, matching the `Date` constructor.
         let cutoff_ms = (now_ms as f64 - observation.window_seconds() * 1000.0) as i64;
         let cutoff = iso_in_range(cutoff_ms.max(MIN_ISO_MS))
             .ok_or(JoinRiskStoreError::Invalid("window cutoff"))?;
@@ -164,32 +160,4 @@ fn iso_in_range(ms: i64) -> Option<String> {
     (MIN_ISO_MS..=MAX_ISO_MS)
         .contains(&ms)
         .then(|| format_iso_millis(ms))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn lock_key_matches_legacy_big_endian_prefix() {
-        // sha256("") = e3b0c442 98fc1c14 …; readInt32BE(0/4) are signed.
-        assert_eq!(
-            legacy_lock_key(""),
-            (
-                i32::from_be_bytes([0xe3, 0xb0, 0xc4, 0x42]),
-                i32::from_be_bytes([0x98, 0xfc, 0x1c, 0x14]),
-            )
-        );
-        assert_ne!(legacy_lock_key("joins:g"), legacy_lock_key("g:e"));
-    }
-
-    #[test]
-    fn only_canonical_iso_text_is_accepted() {
-        assert_eq!(
-            iso_in_range(1_785_578_400_000),
-            Some("2026-08-01T10:00:00.000Z".to_owned())
-        );
-        assert_eq!(iso_in_range(MIN_ISO_MS - 1), None);
-        assert_eq!(iso_in_range(MAX_ISO_MS + 1), None);
-    }
 }

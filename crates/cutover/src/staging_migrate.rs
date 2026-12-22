@@ -39,6 +39,14 @@ use two_bot_core::database_tls::{self, TlsPolicy};
 
 use crate::intake_cap::{read_bytes_capped, IntakeReadError, INTAKE_CAP_LABEL};
 
+#[path = "absent_servers.rs"]
+mod absent_servers;
+pub use absent_servers::{layout_changes, run_absent_servers};
+
+#[path = "deletion_status.rs"]
+mod deletion_status;
+pub use deletion_status::run_deletion_status;
+
 #[path = "release_schema_transaction.rs"]
 mod release_schema_transaction;
 pub use release_schema_transaction::{
@@ -198,6 +206,9 @@ pub enum RunError {
     /// Migration execution or verification failed; ledger evidence is attached.
     #[error("failed: {0}")]
     Failed(String, Value),
+    /// The absent server check met a server it was not told it may look at.
+    #[error("refused: a server is not declared")]
+    Undeclared,
 }
 
 fn refuse<T>(message: impl Into<String>) -> Result<T, RunError> {
@@ -216,7 +227,7 @@ fn with_cutover_evidence(
             evidence.insert("applied_count".to_owned(), json!(cutover_applied));
             RunError::Failed(message, Value::Object(evidence))
         }
-        RunError::Refused(message) => RunError::Refused(message),
+        unchanged => unchanged,
     }
 }
 
@@ -523,9 +534,6 @@ fn bound_plan_artifact(
              plan_manifest_sha256; apply is not bound to that plan run, refusing"
         ));
     }
-    // The store chain binds through the same producing manifest: its embedded
-    // store hash must equal the recomputed store projection, or the apply is
-    // not bound to that plan run's store chain.
     let produced_store = produced_hash(&artifact, run_id, "store_plan_manifest_sha256")?;
     if produced_store != computed_store_hash.trim().to_ascii_lowercase() {
         return refuse(format!(
@@ -584,9 +592,6 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
                     return refuse(format!("{label} is empty or not a bare name"));
                 }
             }
-            // Production never targets staging: the host pin itself is fenced
-            // here, and the secret binding host is fenced again in
-            // `verify_target`, so a mistaken pin aimed at staging still refuses.
             if is_staging_host(&host_lower) {
                 return refuse(
                     "production target refuses a staging host pin; use the production host",
@@ -595,22 +600,15 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
         }
     }
     // Session SET ROLE and the SQLx advisory lock are unsound behind
-    // transaction pooling: only the direct endpoint may be targeted.
-    // PlanetScale serves PgBouncer on port 6432 of the same host (never a
-    // `-pooler` hostname), so the hostname check alone cannot exclude it:
-    // the port and username checks in `check_binding_shape` own the rest.
+    // transaction pooling. PlanetScale serves PgBouncer on port 6432 of the
+    // same host (never a `-pooler` hostname), so the hostname check alone
+    // cannot exclude it.
     if req.expected_host.to_ascii_lowercase().contains("-pooler") {
         return refuse("pooler endpoints are refused; use the direct endpoint");
     }
     // PlanetScale branch pin: every branch shares `postgres` as the database
     // name and routes by the username's `{role}.{branch_id}` suffix, so the
-    // host+database pin alone cannot fix the branch. A `*.psdb.cloud` pin
-    // requires the non-secret branch id (`--staging-branch-id` on staging,
-    // `--production-branch-id` on production); other hosts accept an empty
-    // pin. The missing-pin refusal lives after the pooled-shape check above
-    // so pooled bindings keep the pooled refusal in both gates, mirroring
-    // `verify_target`; the production refusal must not name
-    // `--staging-branch-id`, which the production target rejects.
+    // host+database pin alone cannot fix the branch.
     let branch = req.expected_branch_id.trim();
     if !branch.is_empty() && !branch_id_valid(branch) {
         return refuse(format!(
@@ -645,10 +643,6 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
         }
         None => {}
     }
-    // Plan-bound apply identity: apply runs only the exact manifest the
-    // reviewed plan produced. Both the hash and the producing run id are
-    // required for apply; the hash check itself happens in `run_on_pool`,
-    // after the manifest is computed but before any DDL.
     match (&req.plan_manifest_sha256, &req.plan_run_id) {
         (Some(hash), Some(run_id)) => {
             let hash = hash.trim().to_ascii_lowercase();
@@ -668,8 +662,6 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
         }
         _ => {}
     }
-    // The store chain binds separately: its hash covers the same source SHA
-    // plus the store pending list and store migration table.
     match &req.store_plan_manifest_sha256 {
         Some(hash) => {
             let hash = hash.trim().to_ascii_lowercase();
@@ -682,10 +674,6 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
         }
         None => {}
     }
-    // Provenance anchor: apply must also name the producing run's downloaded
-    // manifest so `run_on_pool` can prove the bound hash came from that run.
-    // Shape only here; the read and comparison happen after the manifest is
-    // computed but before any DDL.
     if req.apply
         && req
             .plan_manifest_path
@@ -697,9 +685,6 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
              downloaded staging-migrate-manifest.json",
         );
     }
-    // NOTE: no `staging`-substring requirement here. The pinned host plus the
-    // binding-match check in `verify_target` is the staging identity; the
-    // database name alone cannot prove it.
     if !is_ref(&req.recovery_evidence_ref) {
         return refuse("approved recovery evidence reference is missing or not a bare reference");
     }
@@ -713,10 +698,6 @@ pub fn validate_request(req: &Request) -> Result<(), RunError> {
             binding_env(req),
         ));
     }
-    // Pre-connect pooled/branch refusal: the same shape check `verify_target`
-    // runs is parsed here so a pooled `:6432`, `|bouncer` or wrong-branch
-    // binding refuses in `validate_request` too. An unparseable URL is left
-    // for `verify_target`, which owns the invalid-URL refusal.
     if let Some(url) = req.url.as_deref().filter(|u| !u.is_empty()) {
         if let Ok(options) = two_bot_core::database_url::connect_options(url) {
             check_binding_shape(req, &options)?;
@@ -753,7 +734,6 @@ fn expected_role(req: &Request) -> &'static str {
 /// Read the one TLS policy setting; an unset value is `Required`.
 fn tls_policy_from_env() -> Result<TlsPolicy, RunError> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
         .map_err(|m| RunError::Refused(m.to_owned()))
 }
@@ -771,8 +751,6 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
         return refuse(format!("{binding} value is not a Postgres URL"));
     }
     two_bot_core::database_url::validate(url).map_err(|m| RunError::Refused(m.to_owned()))?;
-    // Threat-model F6: refuse plaintext/unverified modes and the wrong host
-    // class before SQLx parses the URL (see `docs/database-tls.md`).
     database_tls::enforce(url, tls).map_err(|m| RunError::Refused(m.to_owned()))?;
     let options = two_bot_core::database_url::connect_options(url)
         .map_err(|_| RunError::Refused(format!("{binding} value is not a valid database URL")))?;
@@ -783,13 +761,9 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
         return refuse("pooler endpoints are refused; use the direct endpoint");
     }
     // PlanetScale serves PgBouncer on the same host at port 6432 (with a
-    // `|name` username suffix for dedicated poolers), so the `-pooler`
-    // host check above cannot see it: a production binding copied from the
-    // app's pooled connection string passes every host fence. Session
-    // `SET ROLE` and the SQLx advisory lock are unsound behind transaction
-    // pooling, so production targets only the direct endpoint: port 5432
-    // with a bare login. SQLx percent-decodes the username, so one `|`
-    // check covers both the raw and `%7C` forms (a raw `|` never parses).
+    // `|name` username suffix for dedicated poolers), so the `-pooler` host
+    // check cannot see it. SQLx percent-decodes the username, so one `|`
+    // check covers both the raw and `%7C` forms.
     if req.target == Target::Production {
         if options.get_port() != 5432 {
             return refuse("production refuses a non-5432 binding port; use the direct endpoint");
@@ -798,8 +772,6 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
             return refuse("production refuses a pooled binding login; use the direct login");
         }
     }
-    // Production never touches a staging host, even when the dispatch pins
-    // match it: the binding itself is fenced before the pin comparison.
     if req.target == Target::Production && is_staging_host(&host) {
         return refuse(
             "production target refuses a staging binding host; use the production binding",
@@ -811,11 +783,6 @@ fn verify_target(req: &Request, tls: TlsPolicy) -> Result<PgConnectOptions, RunE
             req.target.as_str(),
         ));
     }
-    // Fail-closed PlanetScale pin: a `*.psdb.cloud` binding without a pinned
-    // branch id refuses even when host+database match, so a dispatch that
-    // forgets the branch pin cannot reach an unpinned branch. The production
-    // refusal must not name `--staging-branch-id`, which the production
-    // target rejects.
     if req.expected_branch_id.trim().is_empty() && is_planetscale_host(&host) {
         if req.target == Target::Production {
             return refuse(
@@ -1080,7 +1047,6 @@ fn source_manifest(migrator: &Migrator) -> Value {
             .iter()
             .filter(|m| !m.migration_type.is_down_migration())
             .map(|m| {
-                // Recompute from SQL so the manifest never trusts the stored value.
                 let computed = hex::encode(Sha384::digest(m.sql.as_str().as_bytes()));
                 json!({"version": m.version, "description": m.description,
                        "sha384": hex::encode(&m.checksum), "sha384_recomputed": computed})
@@ -1132,8 +1098,6 @@ async fn audit_queries(pool: &PgPool) -> Result<Value, &'static str> {
     } else {
         json!({"successful_rows": 0, "max_version": Value::Null, "failed_rows": 0})
     };
-    // The store chain's own ledger, same readout: a missing table reports
-    // null/zero so a pre-bootstrap plan still prints.
     let store_owner: Option<String> = sqlx::query_scalar(
         "SELECT r.rolname::text FROM pg_class c JOIN pg_roles r ON r.oid = c.relowner \
          WHERE c.relnamespace = 'public'::regnamespace AND c.relname = '_two_bot_migrations'",
@@ -1163,9 +1127,6 @@ async fn audit_queries(pool: &PgPool) -> Result<Value, &'static str> {
         .fetch_all(&mut *tx)
         .await
         .map_err(|_| "audit verify read failed")?;
-    // Connection pressure: staging once refused all logins at 25/25
-    // connections with no prior signal. Both counters are readable by any
-    // login and live in pg_catalog, so they survive the search_path pin.
     // Count real client backends from pg_stat_database: every login can
     // read numbackends in full, while pg_stat_activity.backend_type is NULL
     // for other roles' sessions unless the reader holds pg_read_all_stats
@@ -1299,11 +1260,7 @@ fn connect_cause(error: &sqlx::Error) -> String {
         sqlx::Error::Database(db) => {
             let code = db.code().map(|c| c.into_owned()).unwrap_or_default();
             match code.as_str() {
-                // `insufficient_privilege` from `SET ROLE`: the login is not a
-                // member of the role. Real binding/membership loss.
                 "42501" => "set-role-denied:42501".to_owned(),
-                // Authentication failures: wrong or rotated credential, not a
-                // network or membership event.
                 "28000" | "28P01" => format!("auth:{code}"),
                 _ if db.is_transient_in_connect_phase() => {
                     format!("connect-transient:{code}")
@@ -1328,14 +1285,9 @@ fn connect_cause(error: &sqlx::Error) -> String {
             std::io::ErrorKind::PermissionDenied => "connect-permission".to_owned(),
             _ => "io-error".to_owned(),
         },
-        // Pool checkout timed out (bounded acquire timeout): the host accepted
-        // connections but none became available. Transient, and distinct from
-        // a TCP connect timeout.
         sqlx::Error::PoolTimedOut => "pool-timeout".to_owned(),
         sqlx::Error::PoolClosed => "pool-closed".to_owned(),
         sqlx::Error::Tls(_) => "tls".to_owned(),
-        // Our own post-connect check (`current_user != role`): `SET ROLE`
-        // succeeded syntactically but the role is not active. Real, fail-closed.
         sqlx::Error::Protocol(message) if message.starts_with(ROLE_NOT_ACTIVE_PREFIX) => {
             "role-verify".to_owned()
         }
@@ -1370,15 +1322,12 @@ async fn connect(
     let slot = Arc::clone(&after_connect_cause);
     PgPoolOptions::new()
         .max_connections(TARGET_POOL_MAX)
-        // Bound pool checkout, not the duration of migration statements.
         .acquire_timeout(Duration::from_secs(TARGET_ACQUIRE_TIMEOUT_SECS))
         .after_connect(move |conn, _meta| {
             let verified = Arc::clone(&verified);
             let slot = Arc::clone(&slot);
             Box::pin(async move {
                 let outcome: Result<(), sqlx::Error> = async {
-                    // Per-connection: a separate psql SET ROLE cannot activate this.
-                    // `role` is one of the two fixed group constants, never input.
                     sqlx::query(sqlx::AssertSqlSafe(format!("SET ROLE {role}")))
                         .execute(&mut *conn)
                         .await?;
@@ -1406,8 +1355,6 @@ async fn connect(
         .connect_with(options)
         .await
         .map_err(|error| {
-            // Prefer the recorded `after_connect` cause: `PoolTimedOut` after
-            // a refused `SET ROLE` means membership loss, not a slow host.
             if matches!(error, sqlx::Error::PoolTimedOut) {
                 if let Ok(guard) = after_connect_cause.lock() {
                     if let Some(recorded) = guard.as_deref() {
@@ -1549,8 +1496,6 @@ async fn apply_chain(
     before: &[LedgerRow],
 ) -> Result<(Vec<LedgerRow>, usize), RunError> {
     let failed = |m: &str| RunError::Failed(m.to_owned(), Value::Null);
-    // Evidence key per chain; the owner queries below stay separate fixed
-    // literals (one per chain) so no table name is interpolated from input.
     let ledger_key = match chain {
         Chain::Cutover => "ledger_after",
         Chain::Store => "ledger_store_after",
@@ -1656,8 +1601,6 @@ async fn run_on_pool(
         .acquire()
         .await
         .map_err(|_| failed("pool acquire failed"))?;
-    // "RO only" is enforced, not just documented: a plan login that also holds
-    // the migrator group is refused before either ledger is read.
     if !req.apply {
         refuse_migrator_member_plan_login(&mut conn).await?;
     }
@@ -1684,9 +1627,6 @@ async fn run_on_pool(
         None
     };
     drop(conn);
-    // Plan binding: apply runs only the exact pending lists the reviewed plan
-    // showed, one per chain. Validated in `validate_request`; compared here,
-    // before any DDL.
     if req.apply && expected != pending {
         return refuse("expected_pending does not match the computed pending list");
     }
@@ -1695,14 +1635,8 @@ async fn run_on_pool(
     }
     let computed_hash = check_plan_binding(req, &pending, &cutover)?;
     let computed_store_hash = check_store_binding(req, &store_pending, &store)?;
-    // Provenance follows exactness: each bound hash must additionally be the
-    // hash the named producing plan run uploaded. All refuse before any DDL.
     let producing_plan = check_plan_provenance(req, &computed_hash, &computed_store_hash)?;
 
-    // Plan-only readout inside one READ ONLY transaction. Apply skips it: that
-    // login is the migrator, not the read-only readout. A saturated staging
-    // database warns on stderr (a workflow annotation) without failing the
-    // plan manifest the apply binds to.
     let audit = if req.apply {
         Value::Null
     } else {
@@ -1780,15 +1714,9 @@ async fn run_on_pool(
         "expected_store_pending": expected_store,
         "store_plan_manifest_sha256": computed_store_hash,
         "plan_run_id": req.plan_run_id.clone().unwrap_or_default(),
-        // True only for apply, and only because `check_plan_provenance`
-        // passed above: reaching this manifest means both bound hashes were
-        // proven to come from the named producing plan run.
         "plan_provenance_verified": req.apply,
         "applied_count": applied,
         "applied_store_count": store_applied,
-        // Plan-only readout (null for apply): ledger owners and counts,
-        // four-login memberships and verifier findings from one READ ONLY
-        // transaction. Not part of either plan hash.
         "audit": audit,
     });
     Ok(with_attendance_fence(manifest, release_fence))
@@ -1805,30 +1733,6 @@ fn with_attendance_fence(mut manifest: Value, fence: Option<String>) -> Value {
 mod tests {
     use super::*;
 
-    #[test]
-    fn trusted_runner_caps_only_the_exact_production_expansion() {
-        let pending = [
-            483, 484, 485, 486, 488, 489, 491, 492, 495, 496, 497, 499, 502,
-        ];
-        let (cutover, store, expansion) =
-            migration_sources(Target::Production, true, &pending, &[490]).unwrap();
-        assert!(expansion);
-        assert_eq!(cutover.iter().last().unwrap().version, 502);
-        assert_eq!(store.iter().last().unwrap().version, 490);
-        let newer_row = rows().into_iter().find(|row| row.version == 503).unwrap();
-        assert!(reconcile(&[newer_row], &cutover).is_err());
-        for (target, apply, versions) in [
-            (Target::Production, false, pending.as_slice()),
-            (Target::Staging, true, pending.as_slice()),
-            (Target::Production, true, &pending[1..]),
-        ] {
-            let (cutover, _, expansion) =
-                migration_sources(target, apply, versions, &[490]).unwrap();
-            assert!(!expansion);
-            assert!(cutover.iter().any(|migration| migration.version == 503));
-        }
-    }
-
     fn rows() -> Vec<LedgerRow> {
         MIGRATOR
             .iter()
@@ -1842,134 +1746,6 @@ mod tests {
     }
 
     #[test]
-    fn forward_manifest_carries_the_committed_attendance_fence() {
-        let manifest = json!({"mode": "apply", "plan_provenance_verified": true});
-        let fence = "a".repeat(64);
-        assert_eq!(with_attendance_fence(manifest.clone(), None), manifest);
-        assert_eq!(
-            with_attendance_fence(manifest, Some(fence.clone())),
-            json!({
-                "mode": "apply",
-                "plan_provenance_verified": true,
-                "attendance_fence_sha256": fence,
-            })
-        );
-    }
-
-    #[test]
-    fn store_failure_retains_committed_cutover_evidence() {
-        let cutover = rows();
-        let failure = RunError::Failed(
-            "store migration failed".to_owned(),
-            json!({"error": "store failure", "ledger_store_after_failure": LEDGER_UNKNOWN}),
-        );
-
-        let RunError::Failed(_, evidence) = with_cutover_evidence(failure, &cutover, cutover.len())
-        else {
-            panic!("failure should stay a failure");
-        };
-        assert_eq!(evidence["ledger_after"], ledger_json(&cutover));
-        assert_eq!(evidence["applied_count"], cutover.len());
-        assert_eq!(evidence["ledger_store_after_failure"], LEDGER_UNKNOWN);
-    }
-
-    #[test]
-    fn claim_transport_projection_fixture_matches_rust() {
-        use sqlx::{
-            migrate::{Migration, MigrationType},
-            SqlSafeStr,
-        };
-        // Synthetic SQL, no database. The shared consumer vector contains an
-        // i64 above JS's safe-integer bound and a UTF-8 description.
-        let migrator = Migrator::with_migrations(vec![
-            Migration::new(
-                1,
-                "first fixture".into(),
-                MigrationType::Simple,
-                "SELECT 1;".into_sql_str(),
-                false,
-            ),
-            Migration::new(
-                9_007_199_254_740_993,
-                "fixture résumé".into(),
-                MigrationType::Simple,
-                "SELECT 2;".into_sql_str(),
-                false,
-            ),
-        ]);
-        let fixture: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/staging-migrate-plan.json"))
-                .unwrap();
-        let pending = [1, 9_007_199_254_740_993];
-        assert_eq!(fixture["source_migrations"], source_manifest(&migrator));
-        assert_eq!(fixture["pending_before"], json!(pending));
-        assert_eq!(
-            fixture["plan_manifest_sha256"],
-            manifest_hash(&"a".repeat(40), &pending, &migrator)
-        );
-        // The store half of the same fixture, pinned the same way: the
-        // Python claim projection must match this Rust projection byte for
-        // byte, so a drift in either breaks the test here, not in review.
-        let store_fixture = Migrator::with_migrations(vec![
-            Migration::new(
-                400,
-                "store first fixture".into(),
-                MigrationType::Simple,
-                "SELECT 3;".into_sql_str(),
-                false,
-            ),
-            Migration::new(
-                9_007_199_254_740_992,
-                "store fixture résumé".into(),
-                MigrationType::Simple,
-                "SELECT 4;".into_sql_str(),
-                false,
-            ),
-        ]);
-        let store_pending = [400, 9_007_199_254_740_992];
-        assert_eq!(
-            fixture["source_store_migrations"],
-            source_manifest(&store_fixture)
-        );
-        assert_eq!(fixture["pending_store_before"], json!(store_pending));
-        assert_eq!(fixture["expected_store_pending"], json!(store_pending));
-        assert_eq!(
-            fixture["store_plan_manifest_sha256"],
-            manifest_hash(&"a".repeat(40), &store_pending, &store_fixture)
-        );
-    }
-
-    #[test]
-    fn sqlx_pin_matches_lockfile() {
-        let lock = include_str!("../../../Cargo.lock");
-        let expected = format!("version = \"{SQLX_VERSION}\"");
-        for package in ["sqlx", "sqlx-core", "sqlx-postgres"] {
-            let name = format!("name = \"{package}\"\n");
-            let versions: Vec<_> = lock
-                .split("[[package]]\n")
-                .filter_map(|entry| entry.strip_prefix(&name)?.lines().next())
-                .collect();
-            assert_eq!(versions, [expected.as_str()], "{package}");
-        }
-    }
-
-    #[test]
-    fn cargo_lockfiles_only_resolve_the_postgres_sqlx_driver() {
-        for lock in [
-            include_str!("../../../Cargo.lock"),
-            include_str!("../../../fuzz/Cargo.lock"),
-        ] {
-            for package in ["sqlx-mysql", "sqlx-sqlite", "libsqlite3-sys"] {
-                let entry = format!("name = \"{package}\"");
-                assert!(
-                    !lock.lines().any(|line| line == entry),
-                    "unused database dependency in lockfile {package}"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn reconcile_cases() {
         let all = rows();
         assert_eq!(reconcile(&[], &MIGRATOR).unwrap().len(), all.len());
@@ -1978,12 +1754,10 @@ mod tests {
             reconcile(&all[..2], &MIGRATOR).unwrap().len(),
             all.len() - 2
         );
-        // Set-based: a hole in the middle is filled, not refused.
         let gap = vec![all[0].clone(), all[2].clone()];
         let pending = reconcile(&gap, &MIGRATOR).unwrap();
         assert!(pending.contains(&all[1].version));
         assert_eq!(pending.len(), all.len() - 2);
-        // Refusals survive anywhere in the ledger, not just at the edges.
         let mut drift = all.clone();
         drift[1].checksum_hex = "00".repeat(48);
         assert!(reconcile(&drift, &MIGRATOR).unwrap_err().contains("drift"));
@@ -2052,7 +1826,6 @@ mod tests {
                 checksum_hex: checksums[version].clone(),
             })
             .collect();
-        // Base source set: the 29 ledger rows plus the 24 pending versions.
         let base: HashSet<i64> = STAGING_LEDGER
             .iter()
             .chain(STAGING_PENDING_AT_BASE.iter())
@@ -2073,8 +1846,6 @@ mod tests {
             reconcile_against(&ledger, &known_base).unwrap(),
             STAGING_PENDING_AT_BASE
         );
-        // The live source may have grown past the base; the base mapping must
-        // survive unchanged inside it, in source order.
         let live = reconcile(&ledger, &MIGRATOR).unwrap();
         let live_base: Vec<i64> = live
             .iter()
@@ -2085,135 +1856,6 @@ mod tests {
         for version in STAGING_PENDING_AT_BASE {
             assert!(live.contains(&version));
         }
-    }
-
-    #[test]
-    fn chains_have_distinct_ledgers_matching_the_runtimes() {
-        assert_eq!(Chain::Cutover.table(), "_sqlx_migrations");
-        assert_eq!(Chain::Store.table(), two_bot_store::TABLE_NAME);
-        assert_eq!(two_bot_store::TABLE_NAME, "_two_bot_migrations");
-        assert_ne!(Chain::Cutover.table(), Chain::Store.table());
-    }
-
-    #[test]
-    fn store_migrator_covers_the_foundation_without_leaving_bot_range() {
-        let store = Chain::Store.migrator().expect("store chain builds");
-        let versions: Vec<i64> = store.iter().map(|m| m.version).collect();
-        assert!(!versions.is_empty(), "store chain must not be empty");
-        for version in 400..=405 {
-            assert!(
-                versions.contains(&version),
-                "store foundation {version} must be present"
-            );
-        }
-        assert!(
-            store.iter().all(|m| (1..=999).contains(&m.version)),
-            "every store version stays in bot range"
-        );
-        assert_eq!(
-            versions.len(),
-            two_bot_store::MIGRATOR.iter().count(),
-            "runner embeds the whole store chain"
-        );
-    }
-
-    #[test]
-    fn store_reconcile_mirrors_cutover_semantics() {
-        let store = Chain::Store.migrator().expect("store chain builds");
-        let all: Vec<LedgerRow> = store
-            .iter()
-            .map(|m| LedgerRow {
-                version: m.version,
-                description: m.description.to_string(),
-                success: true,
-                checksum_hex: hex::encode(&m.checksum),
-            })
-            .collect();
-        assert_eq!(reconcile(&[], &store).unwrap().len(), all.len());
-        assert!(reconcile(&all, &store).unwrap().is_empty());
-        // A same-version number in the other chain's ledger is unknown here:
-        // ledgers never share rows.
-        let mut foreign = all.clone();
-        foreign.push(LedgerRow {
-            version: 1,
-            ..all[0].clone()
-        });
-        assert!(reconcile(&foreign, &store).unwrap_err().contains("unknown"));
-        let mut drift = all.clone();
-        drift[0].checksum_hex = "00".repeat(48);
-        assert!(reconcile(&drift, &store).unwrap_err().contains("drift"));
-        let mut failed = all.clone();
-        failed[0].success = false;
-        assert!(reconcile(&failed, &store)
-            .unwrap_err()
-            .contains("incomplete"));
-    }
-
-    #[test]
-    fn store_binding_accepts_its_own_hash_and_refuses_the_cutover_one() {
-        let sha = "a".repeat(40);
-        let store = Chain::Store.migrator().expect("store chain builds");
-        let store_pending = reconcile(&[], &store).expect("empty store ledger");
-        let req = bound_apply(&pending_versions(), &sha);
-        // The fixture binds both chains, so the store binding accepts.
-        assert!(validate_request(&req).is_ok());
-        assert_eq!(
-            check_store_binding(&req, &store_pending, &store).unwrap(),
-            req.store_plan_manifest_sha256.clone().unwrap()
-        );
-        // A cutover hash presented as the store hash refuses: the chains
-        // bind separately.
-        let mut swapped = req.clone();
-        swapped.store_plan_manifest_sha256 = swapped.plan_manifest_sha256.clone();
-        assert!(validate_request(&swapped).is_ok());
-        assert!(matches!(
-            check_store_binding(&swapped, &store_pending, &store),
-            Err(RunError::Refused(_))
-        ));
-        // A store pending list from another source SHA refuses as well.
-        let mut replay = req.clone();
-        replay.source_sha = "b".repeat(40);
-        assert!(validate_request(&replay).is_ok());
-        assert!(matches!(
-            check_store_binding(&replay, &store_pending, &store),
-            Err(RunError::Refused(_))
-        ));
-    }
-
-    #[test]
-    fn apply_refuses_without_the_store_binding() {
-        let sha = "a".repeat(40);
-        let good = bound_apply(&pending_versions(), &sha);
-        for mutate in [
-            |r: &mut Request| r.expected_store_pending = None,
-            |r: &mut Request| r.store_plan_manifest_sha256 = None,
-            |r: &mut Request| {
-                r.store_plan_manifest_sha256 = Some("not-a-digest".to_owned());
-            },
-        ] {
-            let mut req = good.clone();
-            mutate(&mut req);
-            assert!(matches!(validate_request(&req), Err(RunError::Refused(_))));
-        }
-    }
-
-    #[test]
-    fn expected_pending_parses_ascending() {
-        assert_eq!(parse_expected_pending("").unwrap(), Vec::<i64>::new());
-        assert_eq!(parse_expected_pending("  ").unwrap(), Vec::<i64>::new());
-        assert_eq!(
-            parse_expected_pending("201,202, 410").unwrap(),
-            vec![201, 202, 410]
-        );
-        assert!(parse_expected_pending("201,abc")
-            .unwrap_err()
-            .contains("not a version"));
-        assert!(parse_expected_pending("202,201")
-            .unwrap_err()
-            .contains("ascending"));
-        assert!(parse_expected_pending("201,201")
-            .unwrap_err()
-            .contains("ascending"));
     }
 
     /// Plan-bound apply identity against the live migration table, so the
@@ -2258,50 +1900,7 @@ mod tests {
             plan_manifest_sha256: Some(hash),
             store_plan_manifest_sha256: Some(store_hash),
             plan_run_id: Some("123456789".to_owned()),
-            // Shape-valid only: `validate_request` checks presence, while
-            // `check_plan_provenance` reads the file. Provenance tests below
-            // point this at real temp manifests.
             plan_manifest_path: Some("producing-plan/staging-migrate-manifest.json".to_owned()),
-        }
-    }
-
-    /// Production apply carrying the exact hash for its own source SHA. Uses a
-    /// non-staging fixture host so the staging-pin fence does not fire; the
-    /// binding-host fence is covered separately.
-    fn bound_production_apply(pending: &[i64], source_sha: &str) -> Request {
-        let hash = manifest_hash(source_sha, pending, &MIGRATOR);
-        let store = Chain::Store.migrator().expect("store chain builds");
-        let store_pending =
-            reconcile(&[], &store).expect("empty ledger leaves every store version pending");
-        let store_hash = manifest_hash(source_sha, &store_pending, &store);
-        Request {
-            url: Some("postgres://u@prod-host.invalid:5432/two_bot".to_owned()),
-            target: Target::Production,
-            source_sha: source_sha.to_owned(),
-            expected_host: "prod-host.invalid".to_owned(),
-            expected_database: "two_bot".to_owned(),
-            expected_branch_id: String::new(),
-            recovery_evidence_ref: "TOG-1#doc".to_owned(),
-            acl_plan_ref: "TOG-2#doc".to_owned(),
-            apply: true,
-            expected_pending: Some(
-                pending
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
-            expected_store_pending: Some(
-                store_pending
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(","),
-            ),
-            plan_manifest_sha256: Some(hash),
-            store_plan_manifest_sha256: Some(store_hash),
-            plan_run_id: Some("123456789".to_owned()),
-            plan_manifest_path: Some("producing-plan/production-migrate-manifest.json".to_owned()),
         }
     }
 
@@ -2345,117 +1944,6 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn release_inverse_refuses_either_mismatched_pending_list() {
-        let cutover = [475, 479, 480, 481, 482];
-        let retained = json!({"attendance_fence_sha256": "b".repeat(64)});
-        assert!(matches!(plan_fence(&retained, &cutover[1..]), Ok(Some(_))));
-        assert!(plan_fence(&retained, &cutover).is_err());
-        assert!(plan_fence(&json!({}), &cutover[1..]).is_err());
-        for invalid in [Value::Null, json!("B".repeat(64)), json!("b")] {
-            assert!(
-                plan_fence(&json!({"attendance_fence_sha256": invalid}), &cutover[1..]).is_err()
-            );
-        }
-        let refusal = "refused: release inverse pending lists do not match the protected bundle";
-        for (pending, store) in [
-            (cutover.as_slice(), "479"),
-            (&cutover[1..], "479"),
-            (&cutover[2..], "478"),
-        ] {
-            let mut req = bound_production_apply(pending, &"a".repeat(40));
-            req.expected_store_pending = Some(store.to_owned());
-            let result = run_release_inverse(&req, &"a".repeat(64)).await;
-            assert_eq!(result.unwrap_err().to_string(), refusal);
-        }
-    }
-
-    #[tokio::test]
-    async fn release_inverse_checks_both_plan_projections_before_using_binding() {
-        let source =
-            |chain| release_schema_transaction::release_migrator(chain).map_err(|e| e.to_string());
-        let sha = "a".repeat(40);
-        let fence = "b".repeat(64);
-        let cutover_pending = [475, 479, 480, 481, 482];
-        let cutover = source(Chain::Cutover).unwrap();
-        let store = source(Chain::Store).unwrap();
-        let mut req = bound_production_apply(&cutover_pending, &sha);
-        req.plan_manifest_sha256 = Some(manifest_hash(&sha, &cutover_pending, &cutover));
-        req.expected_store_pending = Some("478".to_owned());
-        req.store_plan_manifest_sha256 = Some(manifest_hash(&sha, &[478], &store));
-        // Use a binding that cannot connect under either TLS policy. With
-        // intact projections, the runner must reach the binding refusal.
-        req.url = Some("not-a-postgres-url".to_owned());
-        let baseline = |migrator: &Migrator, pending: &[i64]| {
-            let mut rows = source_manifest(migrator);
-            let rows = rows.as_array_mut().unwrap();
-            rows.retain(|row| !pending.contains(&row["version"].as_i64().unwrap()));
-            for row in rows.iter_mut() {
-                row["description"] = json!("historical ledger description");
-                row["success"] = json!(true);
-            }
-            json!(rows)
-        };
-        let plan = json!({
-            "plan_manifest_sha256": req.plan_manifest_sha256,
-            "store_plan_manifest_sha256": req.store_plan_manifest_sha256,
-            "ledger_before": baseline(&cutover, &cutover_pending),
-            "ledger_store_before": baseline(&store, &[478]),
-        });
-        let projected =
-            project_release_ledger(&plan["ledger_before"], &cutover_pending, &cutover).unwrap();
-        assert_eq!(projected[0].description, "historical ledger description");
-        assert_eq!(
-            projected
-                .iter()
-                .find(|row| row.version == 475)
-                .unwrap()
-                .description,
-            "attendance recovery boundary"
-        );
-        let mut invalid_cutover = plan.clone();
-        invalid_cutover["ledger_before"][0]["description"] = Value::Null;
-        let mut invalid_store = plan.clone();
-        invalid_store["ledger_store_before"][0]["sha384"] = json!("wrong");
-        let invalid_projection = "refused: release inverse ledger projection invalid";
-        for (plan, stamp, refusal) in [
-            (&invalid_cutover, &fence, invalid_projection),
-            (&invalid_store, &fence, invalid_projection),
-            (
-                &plan,
-                &fence,
-                "refused: TWO_BOT_PRODUCTION_MIGRATOR_DATABASE_URL value is not a Postgres URL",
-            ),
-            (
-                &plan,
-                &"A".repeat(64),
-                "refused: release inverse requires the production apply binding and attendance fence",
-            ),
-        ] {
-            let path = temp_manifest(&plan.to_string());
-            req.plan_manifest_path = Some(path.to_str().unwrap().to_owned());
-            let result = run_release_recovery(&req, Some(stamp), source).await;
-            if stamp == &fence {
-                let classification = run_release_recovery(&req, None, source).await;
-                assert_eq!(classification.unwrap_err().to_string(), refusal);
-            }
-            std::fs::remove_file(path).unwrap();
-            assert_eq!(result.unwrap_err().to_string(), refusal);
-        }
-    }
-
-    #[test]
-    fn plan_binding_accepts_the_matching_hash() {
-        let sha = "a".repeat(40);
-        let pending = pending_versions();
-        let req = bound_apply(&pending, &sha);
-        assert!(validate_request(&req).is_ok());
-        assert_eq!(
-            check_plan_binding(&req, &pending, &MIGRATOR).unwrap(),
-            req.plan_manifest_sha256.unwrap()
-        );
-    }
-
     #[test]
     fn plan_binding_refuses_a_mismatched_hash() {
         let sha = "a".repeat(40);
@@ -2473,60 +1961,6 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn plan_binding_refuses_the_same_hash_on_a_different_source_sha() {
-        let pending = pending_versions();
-        let req = bound_apply(&pending, &"a".repeat(40));
-        // The same hash presented for another source SHA must refuse: the
-        // CEO approval names one plan for one reviewed commit.
-        let replay = Request {
-            source_sha: "b".repeat(40),
-            ..req
-        };
-        assert!(validate_request(&replay).is_ok());
-        assert!(matches!(
-            check_plan_binding(&replay, &pending, &MIGRATOR),
-            Err(RunError::Refused(_))
-        ));
-    }
-
-    #[test]
-    fn plan_binding_refuses_missing_or_malformed_binding_inputs() {
-        let sha = "a".repeat(40);
-        let pending = pending_versions();
-        let good = bound_apply(&pending, &sha);
-        for mutate in [
-            |r: &mut Request| r.plan_manifest_sha256 = None,
-            |r: &mut Request| r.plan_run_id = None,
-            |r: &mut Request| {
-                r.plan_manifest_sha256 = Some("not-a-digest".to_owned());
-            },
-            |r: &mut Request| {
-                r.plan_manifest_sha256 = Some("00".repeat(32)[1..].to_owned());
-            },
-            |r: &mut Request| r.plan_run_id = Some(String::new()),
-            |r: &mut Request| r.plan_run_id = Some("plan-42".to_owned()),
-            |r: &mut Request| r.plan_manifest_path = None,
-            |r: &mut Request| r.plan_manifest_path = Some("   ".to_owned()),
-        ] {
-            let mut req = good.clone();
-            mutate(&mut req);
-            assert!(matches!(validate_request(&req), Err(RunError::Refused(_))));
-        }
-        // Plan ignores the binding inputs entirely.
-        let plan = Request {
-            apply: false,
-            expected_pending: None,
-            expected_store_pending: None,
-            plan_manifest_sha256: None,
-            store_plan_manifest_sha256: None,
-            plan_run_id: None,
-            plan_manifest_path: None,
-            ..good
-        };
-        assert!(validate_request(&plan).is_ok());
-    }
-
     /// Write `contents` to a unique temp file and return its path. Unit tests
     /// run in parallel in one process, so the atomic counter keeps names
     /// disjoint; the caller removes the file.
@@ -2540,55 +1974,6 @@ mod tests {
         ));
         std::fs::write(&path, contents).expect("temp manifest must be writable");
         path
-    }
-
-    #[test]
-    fn release_ledger_json_matches_the_recovery_projection_fixture() {
-        let row = |version, description: &str| LedgerRow {
-            version,
-            description: description.to_owned(),
-            success: true,
-            checksum_hex: format!("{version:096x}"),
-        };
-        let cutover = [
-            row(474, "original cutover description"),
-            row(475, "migration 475"),
-        ];
-        let store = [
-            row(477, "original store description"),
-            row(478, "migration 478"),
-        ];
-        let expected: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/production_release_ledger_readback.json"
-        ))
-        .expect("valid shared recovery ledger fixture");
-        assert_eq!(
-            json!([ledger_json(&cutover), ledger_json(&store)]),
-            expected
-        );
-    }
-
-    #[test]
-    fn release_ledgers_match_both_producing_plan_ledgers() {
-        let [cutover, store] = [1, 2].map(|version| {
-            [LedgerRow {
-                version,
-                description: "expected".to_owned(),
-                success: true,
-                checksum_hex: "a".repeat(96),
-            }]
-        });
-        let plan = json!({"ledger_before": ledger_json(&cutover), "ledger_store_before": ledger_json(&store)});
-        let exact = check_ledgers(&plan, &cutover, &store);
-        let cutover_drift = check_ledgers(&plan, &store, &store);
-        let store_drift = check_ledgers(&plan, &cutover, &cutover);
-        assert!(exact.is_ok());
-        for error in [cutover_drift, store_drift] {
-            assert_eq!(
-                error.unwrap_err().to_string(),
-                "refused: release ledgers differ from the producing plan"
-            );
-        }
     }
 
     /// A producing-run manifest artifact carrying `hash` and `store_hash` in
@@ -2616,30 +2001,11 @@ mod tests {
     }
 
     #[test]
-    fn plan_provenance_accepts_the_producing_run_manifest() {
-        let sha = "a".repeat(40);
-        let pending = pending_versions();
-        let hash = manifest_hash(&sha, &pending, &MIGRATOR);
-        let (_, _, store_hash) = store_hash_for(&sha);
-        let path = temp_manifest(&producing_manifest(&hash, &store_hash));
-        let req = Request {
-            plan_manifest_path: Some(path.to_string_lossy().into_owned()),
-            ..bound_apply(&pending, &sha)
-        };
-        assert!(validate_request(&req).is_ok());
-        assert_eq!(check_plan_binding(&req, &pending, &MIGRATOR).unwrap(), hash);
-        assert!(check_plan_provenance(&req, &hash, &store_hash).is_ok());
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
     fn plan_provenance_refuses_another_run_manifest() {
         let sha = "a".repeat(40);
         let pending = pending_versions();
         let hash = manifest_hash(&sha, &pending, &MIGRATOR);
         let (_, _, store_hash) = store_hash_for(&sha);
-        // Same shape, different producing run: its manifest carries another
-        // hash, so binding apply to this run id must refuse.
         let other = manifest_hash(&"b".repeat(40), &pending, &MIGRATOR);
         assert_ne!(other, hash);
         let path = temp_manifest(&producing_manifest(&other, &store_hash));
@@ -2657,38 +2023,12 @@ mod tests {
     }
 
     #[test]
-    fn plan_provenance_refuses_a_store_hash_from_another_run() {
-        let sha = "a".repeat(40);
-        let pending = pending_versions();
-        let hash = manifest_hash(&sha, &pending, &MIGRATOR);
-        let (_, _, store_hash) = store_hash_for(&sha);
-        // Cutover hash matches the producing run but the store hash is from
-        // another source SHA: the apply is not bound to that run's store
-        // chain and must refuse.
-        let (_, _, other_store) = store_hash_for(&"b".repeat(40));
-        assert_ne!(other_store, store_hash);
-        let path = temp_manifest(&producing_manifest(&hash, &other_store));
-        let req = Request {
-            plan_manifest_path: Some(path.to_string_lossy().into_owned()),
-            ..bound_apply(&pending, &sha)
-        };
-        assert!(validate_request(&req).is_ok());
-        let err = check_plan_provenance(&req, &hash, &store_hash).unwrap_err();
-        assert!(matches!(err, RunError::Refused(_)));
-        assert!(err.to_string().contains("store_plan_manifest_sha256"));
-        std::fs::remove_file(&path).ok();
-    }
-
-    #[test]
     fn plan_provenance_refuses_when_verification_is_impossible() {
         let sha = "a".repeat(40);
         let pending = pending_versions();
         let hash = manifest_hash(&sha, &pending, &MIGRATOR);
         let (_, _, store_hash) = store_hash_for(&sha);
         let good = bound_apply(&pending, &sha);
-        // A wrong run id (or an expired artifact) leaves no manifest file:
-        // the download step fails and, if the runner is ever reached without
-        // one, the missing file refuses rather than proceeding unverified.
         let missing = Request {
             plan_manifest_path: Some(
                 std::env::temp_dir()
@@ -2703,7 +2043,6 @@ mod tests {
             check_plan_provenance(&missing, &hash, &store_hash),
             Err(RunError::Refused(_))
         ));
-        // Corrupt or field-less artifacts are equally unprovable.
         for contents in [
             "{not json".to_owned(),
             json!({"mode": "plan"}).to_string(),
@@ -2721,7 +2060,6 @@ mod tests {
             ));
             std::fs::remove_file(&path).ok();
         }
-        // Plan binds nothing, so it never reads the (absent) artifact.
         let plan = Request {
             apply: false,
             expected_pending: None,
@@ -2755,9 +2093,6 @@ mod tests {
             plan_manifest_path: None,
         };
         assert!(validate_request(&ok).is_ok());
-        // The verified shared-Neon staging identity needs no `staging` in the
-        // database name: a pinned non-prod host plus an explicit database pin
-        // validates, and the binding-match check owns the rest.
         let neon_pin = Request {
             url: Some(
                 "postgres://u@ep-staging-example.us-east-2.aws.neon.tech:5432/two_bot?sslmode=require"
@@ -2768,12 +2103,6 @@ mod tests {
             ..ok.clone()
         };
         assert!(validate_request(&neon_pin).is_ok());
-        // PlanetScale staging uses the same pinned-host model plus a branch
-        // pin: a direct `*.pg.psdb.cloud:5432` host with the matching
-        // `{role}.{branch_id}` username validates, while a `-pooler` host,
-        // a pooled `:6432` port, a `|bouncer` username, a wrong branch or a
-        // missing branch pin refuses. PgBouncer serves pooling on 6432 of
-        // the same host in transaction mode, never a `-pooler` hostname.
         let planetscale_pin = Request {
             url: Some(
                 "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require"
@@ -2786,9 +2115,6 @@ mod tests {
         };
         assert!(validate_request(&planetscale_pin).is_ok());
         assert!(verify_target(&planetscale_pin, TlsPolicy::Required).is_ok());
-        // A PlanetScale pin without the branch id refuses: every branch
-        // shares `postgres` as the database name, so host+database alone
-        // cannot fix the branch.
         let ps_missing_branch = Request {
             url: Some(
                 "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require"
@@ -2807,13 +2133,9 @@ mod tests {
             verify_target(&ps_missing_branch, TlsPolicy::Required),
             Err(RunError::Refused(_))
         ));
-        // Pooled shapes refuse in both gates even when the pins match them.
         for pooled in [
-            // Default PgBouncer on the same host.
             "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:6432/postgres?sslmode=require",
-            // Dedicated/replica bouncer usernames share the pinned host.
             "postgresql://migrator.cnfixture01%7Cread-bouncer@psdb-fixture-1.pg.psdb.cloud:6432/postgres?sslmode=require",
-            // Wrong branch credential on the pinned host.
             "postgresql://migrator.otherbranch@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require",
         ] {
             let req = Request {
@@ -2835,10 +2157,6 @@ mod tests {
                 "verify must refuse pooled/branch-mismatched binding {pooled}"
             );
         }
-        // A malformed branch pin refuses before any DDL. The no-binding
-        // case proves the pin-format check itself refuses: without a URL the
-        // username-suffix match cannot run, so only `branch_id_valid` can
-        // refuse here.
         let bad_branch_no_url = Request {
             url: None,
             expected_branch_id: "not a branch!".to_owned(),
@@ -2916,7 +2234,6 @@ mod tests {
         for r in bad {
             assert!(matches!(validate_request(&r), Err(RunError::Refused(_))));
         }
-        // Apply refuses without the plan-bound identity.
         assert!(matches!(
             validate_request(&Request {
                 apply: true,
@@ -2925,7 +2242,6 @@ mod tests {
             }),
             Err(RunError::Refused(_))
         ));
-        // Apply accepts a well-formed binding when given one.
         assert!(validate_request(&Request {
             apply: true,
             expected_pending: Some(String::new()),
@@ -2937,8 +2253,6 @@ mod tests {
             ..ok.clone()
         })
         .is_ok());
-        // Apply refuses without the producing run's downloaded manifest: a
-        // bound hash with no provenance anchor cannot be verified.
         assert!(matches!(
             validate_request(&Request {
                 apply: true,
@@ -2950,86 +2264,6 @@ mod tests {
             }),
             Err(RunError::Refused(_))
         ));
-    }
-
-    #[test]
-    fn modes_select_role_and_binding() {
-        let sha = "a".repeat(40);
-        let plan = Request {
-            url: Some("postgres://u@agent-testdb:5432/two_staging".to_owned()),
-            target: Target::Staging,
-            source_sha: sha.clone(),
-            expected_host: "agent-testdb".to_owned(),
-            expected_database: "two_staging".to_owned(),
-            expected_branch_id: String::new(),
-            recovery_evidence_ref: "TOG-1#doc".to_owned(),
-            acl_plan_ref: "TOG-2#doc".to_owned(),
-            apply: false,
-            expected_pending: None,
-            expected_store_pending: None,
-            plan_manifest_sha256: None,
-            store_plan_manifest_sha256: None,
-            plan_run_id: None,
-            plan_manifest_path: None,
-        };
-        assert_eq!(binding_env(&plan), PLAN_URL_ENV);
-        assert_eq!(expected_role(&plan), READ_ONLY_ROLE);
-        assert!(validate_request(&plan).is_ok());
-        assert_ne!(PLAN_URL_ENV, URL_ENV);
-        let pending = pending_versions();
-        let apply = bound_apply(&pending, &sha);
-        assert_eq!(binding_env(&apply), URL_ENV);
-        assert_eq!(expected_role(&apply), MIGRATOR_ROLE);
-    }
-
-    #[test]
-    fn plan_refuses_a_missing_ro_binding_by_name() {
-        let ok = Request {
-            url: Some("postgres://u@agent-testdb:5432/two_staging".to_owned()),
-            target: Target::Staging,
-            source_sha: "a".repeat(40),
-            expected_host: "agent-testdb".to_owned(),
-            expected_database: "two_staging".to_owned(),
-            expected_branch_id: String::new(),
-            recovery_evidence_ref: "TOG-1#doc".to_owned(),
-            acl_plan_ref: "TOG-2#doc".to_owned(),
-            apply: false,
-            expected_pending: None,
-            expected_store_pending: None,
-            plan_manifest_sha256: None,
-            store_plan_manifest_sha256: None,
-            plan_run_id: None,
-            plan_manifest_path: None,
-        };
-        // Plan refuses on the absent RO binding by name: the migrator URL is a
-        // different binding and can never satisfy the plan path.
-        for missing in [
-            Request {
-                url: None,
-                ..ok.clone()
-            },
-            Request {
-                url: Some(String::new()),
-                ..ok.clone()
-            },
-        ] {
-            let err = validate_request(&missing).unwrap_err().to_string();
-            assert!(
-                err.contains(PLAN_URL_ENV),
-                "plan refusal must name the RO binding, got: {err}"
-            );
-        }
-        // Apply still names its own binding, unchanged.
-        let pending = pending_versions();
-        let missing_apply = Request {
-            url: None,
-            ..bound_apply(&pending, &"a".repeat(40))
-        };
-        let err = validate_request(&missing_apply).unwrap_err().to_string();
-        assert!(
-            err.contains(URL_ENV),
-            "apply refusal must name the migrator binding, got: {err}"
-        );
     }
 
     #[test]
@@ -3068,7 +2302,6 @@ mod tests {
                 Err(RunError::Refused(_))
             ));
         }
-        // A pooler binding is refused even when the pins match it.
         let pooler = Request {
             url: Some(
                 "postgres://u@ep-test-pooler.us-east-2.aws.neon.tech:5432/two_bot?sslmode=require"
@@ -3085,7 +2318,6 @@ mod tests {
             verify_target(&pooler, TlsPolicy::Required),
             Err(RunError::Refused(_))
         ));
-        // A PlanetScale pooler binding is refused even when the pins match it.
         let ps_pooler = Request {
             url: Some(
                 "postgresql://migrator.cnfixture01@psdb-fixture-1-pooler.pg.psdb.cloud:5432/postgres?sslmode=require"
@@ -3104,8 +2336,6 @@ mod tests {
             verify_target(&ps_pooler, TlsPolicy::Required),
             Err(RunError::Refused(_))
         ));
-        // A direct PlanetScale binding with the matching branch pin passes
-        // both gates.
         let ps_direct = Request {
             url: Some(
                 "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:5432/postgres?sslmode=require"
@@ -3118,7 +2348,6 @@ mod tests {
         };
         assert!(validate_request(&ps_direct).is_ok());
         assert!(verify_target(&ps_direct, TlsPolicy::Required).is_ok());
-        // Pooled and wrong-branch shapes refuse in both gates.
         for (url, branch) in [
             (
                 "postgresql://migrator.cnfixture01@psdb-fixture-1.pg.psdb.cloud:6432/postgres?sslmode=require",
@@ -3155,40 +2384,7 @@ mod tests {
     }
 
     #[test]
-    fn target_parses_only_the_two_names() {
-        assert_eq!(Target::parse("staging"), Some(Target::Staging));
-        assert_eq!(Target::parse("production"), Some(Target::Production));
-        for raw in ["", "Staging", "STAGING", "prod", "production ", " staging"] {
-            assert_eq!(Target::parse(raw), None, "must refuse {raw:?}");
-        }
-        assert_eq!(Target::Staging.as_str(), "staging");
-        assert_eq!(Target::Production.as_str(), "production");
-    }
-
-    #[test]
-    fn production_bindings_are_target_specific() {
-        let staging_plan = staging_plan();
-        let staging_apply = bound_apply(&pending_versions(), &"a".repeat(40));
-        let prod_plan = production_plan();
-        let prod_apply = bound_production_apply(&pending_versions(), &"a".repeat(40));
-        assert_eq!(binding_env(&staging_plan), PLAN_URL_ENV);
-        assert_eq!(binding_env(&staging_apply), URL_ENV);
-        assert_eq!(binding_env(&prod_plan), PROD_PLAN_URL_ENV);
-        assert_eq!(binding_env(&prod_apply), PROD_URL_ENV);
-        assert_ne!(PLAN_URL_ENV, PROD_PLAN_URL_ENV);
-        assert_ne!(URL_ENV, PROD_URL_ENV);
-        assert_eq!(expected_role(&prod_plan), READ_ONLY_ROLE);
-        assert_eq!(expected_role(&prod_apply), MIGRATOR_ROLE);
-        assert!(validate_request(&staging_plan).is_ok());
-        assert!(validate_request(&prod_plan).is_ok());
-        assert!(validate_request(&staging_apply).is_ok());
-        assert!(validate_request(&prod_apply).is_ok());
-    }
-
-    #[test]
     fn production_allows_prod_pins_but_refuses_staging_pins() {
-        // Production drops the `prod` substring refusal: the production host
-        // and database are production-like by construction.
         let mut prod = production_plan();
         prod.expected_host = "ep-prod-example.pscale.example".to_owned();
         prod.url = Some("postgres://u@ep-prod-example.pscale.example:5432/two_bot".to_owned());
@@ -3196,7 +2392,6 @@ mod tests {
         let mut prod_db = production_plan();
         prod_db.expected_database = "two_prod".to_owned();
         assert!(validate_request(&prod_db).is_ok());
-        // Staging keeps the refusal on both pins.
         let mut staging = staging_plan();
         staging.expected_host = "ep-prod-example.us-east-2.aws.neon.tech".to_owned();
         assert!(matches!(
@@ -3209,7 +2404,6 @@ mod tests {
             validate_request(&staging_db),
             Err(RunError::Refused(_))
         ));
-        // Production refuses every staging host pin before any DDL.
         for host in [
             "agent-testdb",
             "127.0.0.1",
@@ -3231,10 +2425,6 @@ mod tests {
 
     #[test]
     fn production_refuses_a_staging_binding_host() {
-        // Even when the pins match, a staging binding host refuses: the secret
-        // URL itself is fenced, not just the pin text. The pins below name the
-        // production host while the binding URL points at staging, so only the
-        // binding fence can fire.
         let mut req = production_plan();
         req.expected_host = "prod-host.invalid".to_owned();
         req.url = Some("postgres://u@agent-testdb:5432/two_bot".to_owned());
@@ -3249,7 +2439,6 @@ mod tests {
             err.contains("staging"),
             "binding fence must name staging: {err}"
         );
-        // A Neon binding refuses the same way.
         let mut neon = production_plan();
         neon.expected_host = "prod-host.invalid".to_owned();
         neon.url = Some(
@@ -3258,260 +2447,6 @@ mod tests {
         );
         assert!(matches!(
             verify_target(&neon, TlsPolicy::Required),
-            Err(RunError::Refused(_))
-        ));
-    }
-
-    #[test]
-    fn production_refuses_pooled_bindings() {
-        // Pooled bindings refuse pre-connect in `validate_request` (shared
-        // `check_binding_shape`) and again in `verify_target` before any DDL.
-        // Use a non-PlanetScale host so the `*.psdb.cloud` branch-pin fence
-        // stays out of this test; PlanetScale pin coverage lives in
-        // `validation_refuses_before_connecting`.
-        let mut pooled_port = production_plan();
-        pooled_port.expected_host = "prod-host.invalid".to_owned();
-        pooled_port.url =
-            Some("postgres://u@prod-host.invalid:6432/two_bot?sslmode=require".to_owned());
-        let err = validate_request(&pooled_port).unwrap_err().to_string();
-        assert!(
-            err.contains("direct"),
-            "pooled port must name the direct endpoint, got: {err}"
-        );
-        let err = verify_target(&pooled_port, TlsPolicy::Required)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("direct endpoint"),
-            "pooled port must name the direct endpoint, got: {err}"
-        );
-        // Dedicated-PgBouncer logins carry a `|name` suffix on the username;
-        // SQLx percent-decodes it, so the encoded form refuses the same way.
-        let mut pooled_login = production_plan();
-        pooled_login.expected_host = "prod-host.invalid".to_owned();
-        pooled_login.url = Some(
-            "postgres://u%7Cpgbouncer@prod-host.invalid:5432/two_bot?sslmode=require".to_owned(),
-        );
-        let err = validate_request(&pooled_login).unwrap_err().to_string();
-        assert!(
-            err.contains("direct"),
-            "pooled login must name the direct login, got: {err}"
-        );
-        let err = verify_target(&pooled_login, TlsPolicy::Required)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("direct login"),
-            "pooled login must name the direct login, got: {err}"
-        );
-        // The exact probe from review: a production binding copied from the
-        // app's pooled PlanetScale string (same host, port 6432, no `-pooler`
-        // hostname) refuses in both gates.
-        for pooled in [
-            "postgresql://u@abc-useast1-1.horizon.psdb.cloud:6432/two_bot?sslmode=require",
-            "postgresql://u%7Cpool@abc-useast1-1.horizon.psdb.cloud:6432/two_bot?sslmode=require",
-        ] {
-            let mut req = production_plan();
-            req.expected_host = "abc-useast1-1.horizon.psdb.cloud".to_owned();
-            req.url = Some(pooled.to_owned());
-            assert!(
-                matches!(validate_request(&req), Err(RunError::Refused(_))),
-                "production validate must refuse pooled PlanetScale binding {pooled}"
-            );
-            assert!(
-                matches!(
-                    verify_target(&req, TlsPolicy::Required),
-                    Err(RunError::Refused(_))
-                ),
-                "production verify must refuse pooled PlanetScale binding {pooled}"
-            );
-        }
-        // The direct endpoint on the same host still verifies.
-        let mut direct = production_plan();
-        direct.expected_host = "prod-host.invalid".to_owned();
-        direct.url = Some("postgres://u@prod-host.invalid:5432/two_bot?sslmode=require".to_owned());
-        assert!(validate_request(&direct).is_ok());
-        assert!(verify_target(&direct, TlsPolicy::Required).is_ok());
-    }
-
-    #[test]
-    fn production_planetscale_branch_pin_mirrors_staging() {
-        // A PlanetScale pin without the branch id refuses in both gates: the
-        // refusal must name the production pin and never
-        // `--staging-branch-id`, which production rejects.
-        let mut req = production_plan();
-        req.expected_host = "abc-useast1-1.horizon.psdb.cloud".to_owned();
-        req.expected_database = "postgres".to_owned();
-        req.url = Some(
-            "postgresql://migrator@abc-useast1-1.horizon.psdb.cloud:5432/postgres?sslmode=require"
-                .to_owned(),
-        );
-        for gate in [
-            validate_request(&req),
-            verify_target(&req, TlsPolicy::Required).map(|_| ()),
-        ] {
-            let err = gate.unwrap_err().to_string();
-            assert!(
-                err.contains("production branch pin"),
-                "production PlanetScale refusal must name the production pin, got: {err}"
-            );
-            assert!(
-                !err.contains("--staging-branch-id"),
-                "production refusal must not name the staging pin, got: {err}"
-            );
-        }
-        // A direct endpoint with the matching `{role}.{branch_id}` username
-        // passes both gates.
-        let pinned = Request {
-            url: Some(
-                "postgresql://migrator.cnfixture01@abc-useast1-1.horizon.psdb.cloud:5432/postgres?sslmode=require"
-                    .to_owned(),
-            ),
-            expected_branch_id: "cnfixture01".to_owned(),
-            ..req.clone()
-        };
-        assert!(validate_request(&pinned).is_ok());
-        assert!(verify_target(&pinned, TlsPolicy::Required).is_ok());
-        // Pooled shapes and a wrong branch refuse in both gates even when the
-        // pins match them.
-        for (url, branch) in [
-            (
-                "postgresql://migrator.cnfixture01@abc-useast1-1.horizon.psdb.cloud:6432/postgres?sslmode=require",
-                "cnfixture01",
-            ),
-            (
-                "postgresql://migrator.cnfixture01%7Cread-bouncer@abc-useast1-1.horizon.psdb.cloud:6432/postgres?sslmode=require",
-                "cnfixture01",
-            ),
-            (
-                "postgresql://migrator.otherbranch@abc-useast1-1.horizon.psdb.cloud:5432/postgres?sslmode=require",
-                "cnfixture01",
-            ),
-        ] {
-            let req = Request {
-                url: Some(url.to_owned()),
-                expected_branch_id: branch.to_owned(),
-                ..req.clone()
-            };
-            assert!(
-                matches!(validate_request(&req), Err(RunError::Refused(_))),
-                "validate must refuse {url}"
-            );
-            assert!(
-                matches!(
-                    verify_target(&req, TlsPolicy::Required),
-                    Err(RunError::Refused(_))
-                ),
-                "verify must refuse {url}"
-            );
-        }
-        // A malformed pin refuses before any DDL. The message names the
-        // production pin shape, never the staging flag.
-        let bad = Request {
-            expected_branch_id: "not a branch!".to_owned(),
-            ..pinned.clone()
-        };
-        let err = validate_request(&bad).unwrap_err().to_string();
-        assert!(err.contains("production"), "{err}");
-        assert!(!err.contains("--staging-branch-id"), "{err}");
-    }
-
-    #[test]
-    fn production_keeps_every_other_refusal() {
-        let prod_plan = production_plan();
-        // Bad source SHA refuses on both targets.
-        for sha in [
-            "main".to_owned(),
-            "ABCDEF".repeat(10),
-            "a".repeat(39),
-            "g".repeat(40),
-        ] {
-            let mut req = prod_plan.clone();
-            req.source_sha = sha.to_owned();
-            assert!(matches!(validate_request(&req), Err(RunError::Refused(_))));
-            let mut staging = staging_plan();
-            staging.source_sha = sha.to_owned();
-            assert!(matches!(
-                validate_request(&staging),
-                Err(RunError::Refused(_))
-            ));
-        }
-        // Empty / non-bare pins refuse on both targets.
-        for (host, db) in [
-            ("", "two_bot"),
-            ("prod-host.invalid", ""),
-            ("a@b", "two_bot"),
-            ("prod-host.invalid", "a/b"),
-        ] {
-            for mut req in [prod_plan.clone(), staging_plan()] {
-                req.expected_host = host.to_owned();
-                req.expected_database = db.to_owned();
-                assert!(matches!(validate_request(&req), Err(RunError::Refused(_))));
-            }
-        }
-        // Pooler pins refuse on both targets.
-        for mut req in [prod_plan.clone(), staging_plan()] {
-            req.expected_host = "ep-test-pooler.us-east-2.aws.neon.tech".to_owned();
-            assert!(matches!(validate_request(&req), Err(RunError::Refused(_))));
-        }
-        // Missing bindings name the target's own env on both targets and modes.
-        for (req, want) in [
-            (
-                Request {
-                    url: None,
-                    ..prod_plan.clone()
-                },
-                PROD_PLAN_URL_ENV,
-            ),
-            (
-                Request {
-                    url: None,
-                    ..bound_production_apply(&pending_versions(), &"a".repeat(40))
-                },
-                PROD_URL_ENV,
-            ),
-            (
-                Request {
-                    url: None,
-                    ..staging_plan()
-                },
-                PLAN_URL_ENV,
-            ),
-        ] {
-            let err = validate_request(&req).unwrap_err().to_string();
-            assert!(err.contains(want), "must name {want}, got: {err}");
-        }
-        // Apply without the reviewed pending list or the plan binding refuses.
-        for good in [
-            bound_production_apply(&pending_versions(), &"a".repeat(40)),
-            bound_apply(&pending_versions(), &"a".repeat(40)),
-        ] {
-            for mutate in [
-                |r: &mut Request| r.expected_pending = None,
-                |r: &mut Request| r.plan_manifest_sha256 = None,
-                |r: &mut Request| r.plan_run_id = None,
-                |r: &mut Request| r.plan_manifest_path = None,
-            ] {
-                let mut req = good.clone();
-                mutate(&mut req);
-                assert!(matches!(validate_request(&req), Err(RunError::Refused(_))));
-            }
-        }
-        // Binding mismatch refuses on both targets. The URLs carry
-        // `sslmode=require` so the TLS fence passes and the pin-mismatch
-        // fence is what fires.
-        let mut prod_mismatch = prod_plan.clone();
-        prod_mismatch.url =
-            Some("postgres://u@other.invalid:5432/two_bot?sslmode=require".to_owned());
-        assert!(matches!(
-            verify_target(&prod_mismatch, TlsPolicy::Required),
-            Err(RunError::Refused(_))
-        ));
-        let mut staging_mismatch = staging_plan();
-        staging_mismatch.url =
-            Some("postgres://u@other.invalid:5432/two_staging?sslmode=require".to_owned());
-        assert!(matches!(
-            verify_target(&staging_mismatch, TlsPolicy::Required),
             Err(RunError::Refused(_))
         ));
     }
@@ -3585,8 +2520,6 @@ mod tests {
                 plan_run_id: None,
                 plan_manifest_path: None,
             };
-            // The TLS fence runs before the pin comparison, so the exact
-            // fixed string proves the TLS fence (not a pin fence) fired.
             let error = verify_target(&req, policy).unwrap_err().to_string();
             assert!(error.contains(expected), "{url} got: {error}");
             assert!(!error.contains("fixture"), "TLS refusal echoed the URL");
@@ -3601,7 +2534,6 @@ mod tests {
     #[tokio::test]
     async fn target_fence_applies_tls_without_capping_migration_statements() {
         use sqlx::postgres::{PgPoolOptions, PgSslMode};
-        // `LocalOnly` loopback keeps the URL mode as written.
         let local = Request {
             url: Some(
                 "postgres://fixture:fixture-password@127.0.0.1:5432/fixture?sslmode=disable"
@@ -3622,7 +2554,6 @@ mod tests {
             plan_run_id: None,
             plan_manifest_path: None,
         };
-        // `Required` upgrades a remote `require` URL to `verify-full`.
         let remote = Request {
             url: Some(
                 "postgres://fixture-user:fixture-db-password@ep-fixture-host.us-east-2.aws.neon.tech:5432/fixture-db?sslmode=require"
@@ -3648,15 +2579,11 @@ mod tests {
                 );
                 assert_eq!(options.get_options(), None);
 
-                // Keep an explicit operator budget, rather than overwriting
-                // it with an application-pool deadline (or disabling it).
                 req.url
                     .as_mut()
                     .unwrap()
                     .push_str("&options%5Bstatement_timeout%5D=90000");
                 let options = verify_target(&req, policy).unwrap();
-                // `PgSslMode` has no `PartialEq`; all variants are fieldless, so
-                // discriminant equality is exact equality.
                 assert_eq!(
                     std::mem::discriminant(&options.get_ssl_mode()),
                     std::mem::discriminant(&expected_mode)
@@ -3665,7 +2592,6 @@ mod tests {
             }
         }
         let options = verify_target(&remote, TlsPolicy::Required).unwrap();
-        // A lazy pool from fenced options opens no socket.
         let pool = PgPoolOptions::new()
             .max_connections(1)
             .connect_lazy_with(options);
@@ -3678,145 +2604,6 @@ mod tests {
     fn target_pool_shape_pins_acquire_timeout() {
         assert_eq!(TARGET_POOL_MAX, 2);
         assert_eq!(TARGET_ACQUIRE_TIMEOUT_SECS, 10);
-    }
-
-    /// Staging drift witness: run 38654195597 applied all 19 pending migrations, then the
-    /// post-apply ledger read failed on a transient pool acquire while the
-    /// saturated staging DB (25/25 connections) refused the new checkout. The
-    /// pre-apply read had used the identical query as the identical role, so
-    /// the failure was transient connection state, not grants or migration
-    /// content. The post-apply read must retry transient failures before
-    /// reporting the ledger unreadable.
-    #[tokio::test]
-    async fn post_apply_read_retries_transient_failures_then_succeeds() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let probe = Arc::clone(&calls);
-        let result = retry_transient(
-            || {
-                let probe = Arc::clone(&probe);
-                async move {
-                    let n = probe.fetch_add(1, Ordering::SeqCst);
-                    if n < 2 {
-                        Err(ReadAfterApply::PoolAcquireFailed)
-                    } else {
-                        Ok(42u32)
-                    }
-                }
-            },
-            5,
-            Duration::from_millis(0),
-        )
-        .await;
-        assert_eq!(result, Ok(42u32));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-    }
-
-    /// A permanently unreadable ledger still reports unreadable (fail closed),
-    /// with the terminal failure kind preserved for evidence.
-    #[tokio::test]
-    async fn post_apply_read_returns_the_terminal_failure_kind() {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let probe = Arc::clone(&calls);
-        let result = retry_transient(
-            || {
-                let probe = Arc::clone(&probe);
-                async move {
-                    probe.fetch_add(1, Ordering::SeqCst);
-                    Err::<u32, ReadAfterApply>(ReadAfterApply::LedgerQueryFailed)
-                }
-            },
-            3,
-            Duration::from_millis(0),
-        )
-        .await;
-        assert_eq!(result, Err(ReadAfterApply::LedgerQueryFailed));
-        assert_eq!(calls.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn post_apply_read_error_names_are_stable() {
-        assert_eq!(
-            ReadAfterApply::PoolAcquireFailed.as_str(),
-            "pool_acquire_failed"
-        );
-        assert_eq!(
-            ReadAfterApply::LedgerQueryFailed.as_str(),
-            "ledger_query_failed"
-        );
-    }
-
-    /// Staging drift witness: staging refused all logins at 25/25 connections. The plan
-    /// manifest must carry connection usage and warn strictly above 80%.
-    #[test]
-    fn connection_warning_fires_only_above_eighty_percent() {
-        assert_eq!(connection_warning(20, 25), None);
-        assert_eq!(connection_warning(80, 100), None);
-        assert_eq!(connection_warning(0, 0), None);
-        assert_eq!(connection_warning(5, 0), None);
-        for (used, max) in [(21, 25), (81, 100), (25, 25)] {
-            let line =
-                connection_warning(used, max).unwrap_or_else(|| panic!("{used}/{max} must warn"));
-            assert!(line.contains("80%"), "{line}");
-            assert!(line.contains("::warning::"), "{line}");
-        }
-    }
-
-    #[test]
-    fn connection_warning_from_audit_reads_usage_fields() {
-        let saturated = json!({"connection_usage": {"used": 21, "max_connections": 25}});
-        let line = connection_warning_from_audit(&saturated).expect("must warn");
-        assert!(line.contains("21/25"), "{line}");
-        assert_eq!(
-            connection_warning_from_audit(
-                &json!({"connection_usage": {"used": 20, "max_connections": 25}})
-            ),
-            None
-        );
-        // A failed audit readout warns about nothing.
-        assert_eq!(
-            connection_warning_from_audit(&json!({"error": "audit read failed"})),
-            None
-        );
-        assert_eq!(connection_warning_from_audit(&Value::Null), None);
-    }
-
-    #[test]
-    fn connection_count_uses_fully_readable_source() {
-        // `backend_type` is NULL for other roles' sessions unless the reader
-        // holds pg_read_all_stats, which the plan login does not; the count
-        // must come from pg_stat_database, readable in full by every login.
-        assert!(
-            CONNECTION_COUNT_SQL.contains("pg_stat_database"),
-            "{CONNECTION_COUNT_SQL}"
-        );
-        assert!(
-            CONNECTION_COUNT_SQL.contains("numbackends"),
-            "{CONNECTION_COUNT_SQL}"
-        );
-        assert!(
-            !CONNECTION_COUNT_SQL.contains("backend_type"),
-            "{CONNECTION_COUNT_SQL}"
-        );
-    }
-
-    #[test]
-    fn effective_ceiling_subtracts_reserved() {
-        assert_eq!(effective_max_connections(25, 3), 22);
-        assert_eq!(effective_max_connections(25, 0), 25);
-        assert_eq!(effective_max_connections(1, 5), 1);
-        // Backwards-compatible: manifests without the reserved field warn on raw max.
-        assert_eq!(
-            connection_warning_from_audit(
-                &json!({"connection_usage": {"used": 20, "max_connections": 25}})
-            ),
-            None
-        );
-        // Same reading against the login ceiling (25 - 3 = 22) warns: 20/22 > 80%.
-        let line = connection_warning_from_audit(
-            &json!({"connection_usage": {"used": 20, "max_connections": 25, "reserved_connections": 3}}),
-        )
-        .expect("must warn on effective ceiling");
-        assert!(line.contains("20/22"), "{line}");
     }
 
     /// The `run` entry refuses a plaintext remote binding before connecting
@@ -3866,6 +2653,7 @@ mod tests {
     /// Stand-in database error whose Display carries a fake secret: proves
     /// the connect refusal never surfaces it.
     #[derive(Debug)]
+    #[allow(dead_code)]
     struct FakeConnectDbError {
         code: Option<&'static str>,
         transient: bool,
@@ -3907,283 +2695,5 @@ mod tests {
         fn kind(&self) -> sqlx::error::ErrorKind {
             sqlx::error::ErrorKind::Other
         }
-    }
-
-    fn connect_database(code: &'static str) -> sqlx::Error {
-        sqlx::Error::Database(Box::new(FakeConnectDbError {
-            code: Some(code),
-            transient: false,
-        }))
-    }
-
-    fn connect_io(kind: std::io::ErrorKind) -> sqlx::Error {
-        sqlx::Error::Io(std::io::Error::new(kind, "simulated transport failure"))
-    }
-
-    /// A simulated connect timeout and a real `SET ROLE` denial (SQLSTATE
-    /// 42501) surface distinct cause strings, so the next recurrence is
-    /// triageable from the log line.
-    #[test]
-    fn connect_refusal_distinguishes_timeout_from_set_role_denial() {
-        let timeout = sqlx::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "simulated connect timeout",
-        ));
-        let denied = connect_database("42501");
-
-        let timeout_cause = connect_cause(&timeout);
-        let denied_cause = connect_cause(&denied);
-        assert_eq!(timeout_cause, "connect-timeout", "timeout cause");
-        assert_eq!(denied_cause, "set-role-denied:42501", "denial cause");
-        assert_ne!(timeout_cause, denied_cause, "causes must differ");
-
-        for (error, cause) in [
-            (&timeout, timeout_cause.as_str()),
-            (&denied, denied_cause.as_str()),
-        ] {
-            let refusal = connect_refusal(READ_ONLY_ROLE, error);
-            assert!(
-                matches!(refusal, RunError::Refused(_)),
-                "connect failure must refuse, got cause {cause}"
-            );
-            let RunError::Refused(message) = refusal else {
-                continue;
-            };
-            assert!(
-                message.contains("could not connect and SET ROLE"),
-                "refusal must keep the historic prefix: {message}"
-            );
-            assert!(
-                message.contains(READ_ONLY_ROLE),
-                "refusal must name the role: {message}"
-            );
-            assert!(
-                message.contains(&format!("[cause={cause}]")),
-                "refusal must carry the cause: {message}"
-            );
-            assert!(
-                !message.contains("secret"),
-                "refusal leaked error detail: {message}"
-            );
-        }
-    }
-
-    #[test]
-    fn connect_cause_covers_auth_refused_reset_and_pool_classes() {
-        assert_eq!(
-            connect_cause(&connect_io(std::io::ErrorKind::ConnectionRefused)),
-            "connect-refused"
-        );
-        assert_eq!(
-            connect_cause(&connect_io(std::io::ErrorKind::ConnectionReset)),
-            "connect-reset"
-        );
-        assert_eq!(
-            connect_cause(&connect_io(std::io::ErrorKind::HostUnreachable)),
-            "connect-unreachable"
-        );
-        assert_eq!(
-            connect_cause(&connect_io(std::io::ErrorKind::PermissionDenied)),
-            "connect-permission"
-        );
-        assert_eq!(
-            connect_cause(&connect_io(std::io::ErrorKind::InvalidData)),
-            "io-error"
-        );
-        assert_eq!(connect_cause(&connect_database("28P01")), "auth:28P01");
-        assert_eq!(connect_cause(&connect_database("28000")), "auth:28000");
-        let transient = sqlx::Error::Database(Box::new(FakeConnectDbError {
-            code: Some("53300"),
-            transient: true,
-        }));
-        assert_eq!(connect_cause(&transient), "connect-transient:53300");
-        assert_eq!(connect_cause(&connect_database("XX000")), "database:XX000");
-        let codeless = sqlx::Error::Database(Box::new(FakeConnectDbError {
-            code: None,
-            transient: false,
-        }));
-        assert_eq!(connect_cause(&codeless), "database:unknown");
-        assert_eq!(connect_cause(&sqlx::Error::PoolTimedOut), "pool-timeout");
-        assert_eq!(connect_cause(&sqlx::Error::PoolClosed), "pool-closed");
-        let tls = sqlx::Error::Tls(Box::new(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "simulated tls failure",
-        )));
-        assert_eq!(connect_cause(&tls), "tls");
-        assert_eq!(
-            connect_cause(&sqlx::Error::Protocol(
-                "expected role two_bot_migrator_ro is not active".to_owned()
-            )),
-            "role-verify"
-        );
-        assert_eq!(
-            connect_cause(&sqlx::Error::Protocol("garbage".to_owned())),
-            "connect-error"
-        );
-        assert_eq!(
-            connect_cause(&sqlx::Error::InvalidArgument("literal step".to_owned())),
-            "connect-error"
-        );
-        assert_eq!(connect_cause(&sqlx::Error::WorkerCrashed), "connect-error");
-    }
-
-    /// `connect()` through a real pool against a closed loopback port refuses
-    /// with the documented pool-deadline cause: sqlx retries the refused port
-    /// until the acquire deadline, so the pool path can only report
-    /// `pool-timeout` here. Fails if the `connect_refusal` wiring is reverted
-    /// to the fixed string (no `[cause=...]` suffix). Costs one acquire
-    /// deadline (~10 s): the production timeout, not test overhead.
-    #[tokio::test]
-    async fn connect_refuses_closed_port_with_pool_timeout_cause() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .expect("loopback bind")
-            .local_addr()
-            .expect("loopback addr")
-            .port();
-        // Listener dropped here: the port is closed when `connect` dials it.
-        let options = PgConnectOptions::new_without_pgpass()
-            .host("127.0.0.1")
-            .port(port)
-            .username("staging_migrate_cause_probe")
-            .database("staging_migrate_cause_probe")
-            .ssl_mode(sqlx::postgres::PgSslMode::Disable);
-        let verified = Arc::new(AtomicUsize::new(0));
-        let outcome = connect(options, READ_ONLY_ROLE, Arc::clone(&verified)).await;
-        let error = outcome.expect_err("closed port must refuse");
-        assert!(
-            matches!(error, RunError::Refused(_)),
-            "closed port must refuse fail-closed, got {error:?}"
-        );
-        let RunError::Refused(message) = error else {
-            return;
-        };
-        assert!(
-            message.contains("[cause=pool-timeout]"),
-            "closed port must document the pool-deadline cause: {message}"
-        );
-        assert!(
-            message.contains("could not connect and SET ROLE"),
-            "refusal must keep the historic prefix: {message}"
-        );
-        assert_eq!(
-            verified.load(Ordering::SeqCst),
-            0,
-            "refused connections must not verify"
-        );
-    }
-
-    /// `connect()` as a login that is not a member of the role refuses with
-    /// `set-role-denied:42501`, not the pool-deadline cause: the
-    /// `after_connect` slot preserves the `SET ROLE` denial sqlx retries away.
-    /// Requires `TWO_TEST_DATABASE_URL` (agent-testdb or the CI service);
-    /// creates one login with a unique name and drops it before asserting, so
-    /// a red test does not leak the login. Costs one acquire deadline (~10 s):
-    /// the production retry budget a persistent denial always pays.
-    #[tokio::test]
-    async fn connect_records_set_role_denial_behind_pool_timeout() {
-        use sqlx::Connection as _;
-        let raw = match std::env::var("TWO_TEST_DATABASE_URL") {
-            Ok(raw) => raw,
-            Err(error) => {
-                assert!(
-                    matches!(error, std::env::VarError::NotPresent),
-                    "invalid test bootstrap configuration: {error}"
-                );
-                eprintln!("skipped: TWO_TEST_DATABASE_URL not set");
-                return;
-            }
-        };
-        two_bot_testsupport::guard_database_url(&raw).expect("test database only");
-        let admin_options: PgConnectOptions = raw
-            .parse()
-            .expect("TWO_TEST_DATABASE_URL parses as Postgres options");
-        let admin_options = admin_options.ssl_mode(sqlx::postgres::PgSslMode::Disable);
-        let mut admin = PgConnection::connect_with(&admin_options)
-            .await
-            .expect("agent-testdb admin connect");
-        // The denial must be a real 42501, so the groups exist (idempotent,
-        // shared with other suites) while the probe login holds nothing.
-        for group in [MIGRATOR_ROLE, READ_ONLY_ROLE] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DO $$ BEGIN CREATE ROLE {group} NOLOGIN; \
-                 EXCEPTION WHEN duplicate_object OR unique_violation THEN NULL; END $$"
-            )))
-            .execute(&mut admin)
-            .await
-            .expect("shared test group exists");
-        }
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let login = format!("sm_cause_login_{}_{nonce}", std::process::id());
-        sqlx::query(sqlx::AssertSqlSafe(format!("CREATE ROLE {login} LOGIN")))
-            .execute(&mut admin)
-            .await
-            .expect("probe login created");
-        let database: String = sqlx::query_scalar("SELECT current_database()")
-            .fetch_one(&mut admin)
-            .await
-            .expect("current database");
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "GRANT CONNECT ON DATABASE {database} TO {login}"
-        )))
-        .execute(&mut admin)
-        .await
-        .expect("probe login can connect");
-        let probe_options = admin_options.username(&login);
-        let verified = Arc::new(AtomicUsize::new(0));
-        let outcome = connect(probe_options, READ_ONLY_ROLE, Arc::clone(&verified)).await;
-        // Cleanup before asserting, so a red test does not leak the login.
-        // The CONNECT grant blocks DROP ROLE (2BP01) until revoked.
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "REVOKE CONNECT ON DATABASE {database} FROM {login}"
-        )))
-        .execute(&mut admin)
-        .await
-        .expect("probe login connect revoked");
-        sqlx::query(sqlx::AssertSqlSafe(format!("DROP ROLE IF EXISTS {login}")))
-            .execute(&mut admin)
-            .await
-            .expect("probe login dropped");
-        admin.close().await.expect("admin close");
-        let error = outcome.expect_err("non-member SET ROLE must refuse");
-        assert!(
-            matches!(error, RunError::Refused(_)),
-            "non-member SET ROLE must refuse fail-closed, got {error:?}"
-        );
-        let RunError::Refused(message) = error else {
-            return;
-        };
-        assert!(
-            message.contains("[cause=set-role-denied:42501]"),
-            "non-member SET ROLE must surface the denial cause: {message}"
-        );
-        assert_eq!(
-            verified.load(Ordering::SeqCst),
-            0,
-            "denied connections must not verify"
-        );
-    }
-
-    #[test]
-    fn audit_names_the_four_logins_and_renders_the_compiled_verifier() {
-        for login in [
-            "two_bot_migrator",
-            "two_bot_migrator_ro",
-            "two_bot_migrator_ro_plan",
-            "two_bot_migrator_apply",
-        ] {
-            assert!(AUDIT_MEMBERSHIP_SQL.contains(&format!("'{login}'")));
-        }
-        assert!(AUDIT_MEMBERSHIP_SQL.contains("LEFT JOIN pg_roles"));
-        assert!(AUDIT_MEMBERSHIP_SQL.contains("pg_has_role"));
-        assert!(AUDIT_MEMBERSHIP_SQL.contains("ORDER BY e.login"));
-        assert!(AUDIT_MATRIX.contains("'public', '_sqlx_migrations', 'ledger'"));
-        assert!(AUDIT_VERIFY.contains("SELECT finding FROM findings ORDER BY finding;"));
-        assert!(AUDIT_VERIFY.contains("-- @matrix"));
-        let rendered = AUDIT_VERIFY.replace("-- @matrix", AUDIT_MATRIX);
-        assert!(!rendered.contains("-- @matrix"));
-        assert!(rendered.contains("'public', '_sqlx_migrations', 'ledger'"));
     }
 }

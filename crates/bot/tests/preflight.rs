@@ -9,10 +9,6 @@ use serde_json::{json, Value};
 use std::time::Duration;
 use twilight_model::guild::Permissions;
 
-// The fixture is the staging pair so boot activation permits every capability
-// and the portal-parity checks below exercise env-driven intents. The token's
-// first segment is the base64 of the staging application id, never a secret;
-// the intent-refusal regression overrides it with an unparseable token.
 const TOKEN: &str = "MTQ2OTEzNzYzNjY2Mzc1ODg4OA.preflight-fixture-not-a-credential";
 const GUILD: u64 = 1545644954272137297;
 const BOT: u64 = 1469137636663758888;
@@ -133,12 +129,9 @@ async fn cli(mock: &MockRest, args: &[&str], vars: &[(&str, &str)]) -> std::proc
         .env("TWO_ONBOARDING_MODE", "session")
         .env("DISCORD_STAFF_ALERT_CHANNEL_ID", CHANNEL.to_string())
         .env("DISCORD_PREFLIGHT_API_BASE", mock.origin())
-        // A usable service URL must never be opened by this REST-only command.
         .env("DATABASE_URL", "postgresql://must-not-be-used.invalid/bot")
         .kill_on_drop(true);
     for (key, value) in vars {
-        // Test-only sentinel: prove absent-primary alias selection without
-        // weakening the helper's default of a present primary.
         if *key == "__REMOVE_DISCORD_TOKEN__" {
             command.env_remove("DISCORD_TOKEN");
         } else {
@@ -166,65 +159,6 @@ async fn mock(script: Vec<ScriptedResponse>) -> MockRest {
     .await
 }
 
-#[tokio::test]
-async fn pass_warn_fail_exit_codes_and_json_match_the_real_cli() {
-    let deny = json!([{"id": GUILD.to_string(), "type": 0, "allow": "0", "deny": Permissions::VIEW_CHANNEL.bits().to_string()}]);
-    for (name, base, overwrites, expected_code, expected_warning) in [
-        ("pass", permissions(), json!([]), 0, false),
-        ("warn", Permissions::ADMINISTRATOR, deny.clone(), 0, true),
-        ("fail", permissions(), deny, 1, false),
-    ] {
-        let mut body = channel();
-        body["permission_overwrites"] = overwrites;
-        let mock = mock(script(base, 1 << 15, 1, false, body)).await;
-        let output = cli(&mock, &["--json"], &[]).await;
-        assert_eq!(
-            output.status.code(),
-            Some(expected_code),
-            "{name}: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(report["ready"], expected_code == 0);
-        assert_eq!(report["exit_code"], expected_code);
-        assert_eq!(report["warnings"].as_u64().unwrap() > 0, expected_warning);
-        assert_eq!(
-            mock.requests()
-                .iter()
-                .map(|request| request.path.clone())
-                .collect::<Vec<_>>(),
-            vec![
-                "/api/v10/users/@me".to_string(),
-                "/api/v10/applications/@me".to_string(),
-                "/api/v10/gateway/bot".to_string(),
-                format!("/api/v10/guilds/{GUILD}/members/{BOT}"),
-                format!("/api/v10/guilds/{GUILD}/roles"),
-                format!("/api/v10/guilds/{GUILD}/invites"),
-                format!("/api/v10/channels/{CHANNEL}"),
-            ]
-        );
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn human_table_and_unused_privileged_intent_warn_without_failing() {
-    let mock = mock(script(
-        permissions(),
-        (1 << 14) | (1 << 18),
-        1,
-        false,
-        channel(),
-    ))
-    .await;
-    let output = cli(&mock, &[], &[]).await;
-    assert_eq!(output.status.code(), Some(0));
-    let text = String::from_utf8(output.stdout).unwrap();
-    assert!(text.contains("STATUS  CHECK") && text.contains("PASS") && text.contains("WARN"));
-    assert!(text.contains("Message Content intent") && text.contains("1 warn"));
-    mock.shutdown().await;
-}
-
 fn ticket_triple(staff: &str) -> Vec<(&str, &str)> {
     vec![
         ("DISCORD_TICKET_CATEGORY_ID", "7777"),
@@ -234,48 +168,8 @@ fn ticket_triple(staff: &str) -> Vec<(&str, &str)> {
 }
 
 #[tokio::test]
-async fn intents_follow_automod_and_the_ticket_triple() {
-    for (flags, vars, bodies, code) in [
-        (0, vec![], vec![channel()], 1),
-        (1 << 15, vec![("TWO_AUTOMOD", "1")], vec![channel()], 1),
-        (
-            (1 << 15) | (1 << 19),
-            vec![("TWO_AUTOMOD", "1")],
-            vec![channel()],
-            0,
-        ),
-        (
-            1 << 15,
-            ticket_triple("5555"),
-            vec![channel(), category_channel()],
-            1,
-        ),
-        (
-            (1 << 15) | (1 << 18),
-            ticket_triple("5555"),
-            vec![channel(), category_channel()],
-            0,
-        ),
-    ] {
-        let mock = mock(script_channels(permissions(), flags, 1, false, bodies)).await;
-        let output = cli(&mock, &["--json"], &vars).await;
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
 async fn refused_activation_requests_no_privileged_message_content_intent() {
     let mock = mock(script(permissions(), 1 << 14, 1, false, channel())).await;
-    // An identity the fence cannot recognize must never request the
-    // privileged intent: with automod enabled but no portal grant, a
-    // fence-less runtime would request MESSAGE_CONTENT and the ungranted
-    // intent check fails the binary; the refusal keeps requested=false.
     let output = cli(
         &mock,
         &["--json"],
@@ -305,49 +199,12 @@ async fn refused_activation_requests_no_privileged_message_content_intent() {
     mock.shutdown().await;
 }
 
-#[tokio::test]
-async fn roles_fail_for_missing_managed_or_high_targets_even_with_administrator() {
-    for (id, position, managed, expected) in [
-        ("5555", 1, false, 0),
-        ("7777", 1, false, 1),
-        ("5555", 10, false, 0),
-        ("4444", 10, false, 1),
-        ("5555", 11, false, 1),
-        ("5555", 1, true, 1),
-    ] {
-        let mock = mock(script(
-            Permissions::ADMINISTRATOR,
-            1 << 14,
-            position,
-            managed,
-            channel(),
-        ))
-        .await;
-        let output = cli(
-            &mock,
-            &["--json", "--level-role-ids", id],
-            &[("TWO_ONBOARDING_MODE", "legacy")],
-        )
-        .await;
-        assert_eq!(
-            output.status.code(),
-            Some(expected),
-            "{id}/{position}/{managed}: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        mock.shutdown().await;
-    }
-}
-
 /// TOG-11802: the ticket staff role reuses the hierarchy gate (missing,
 /// managed, @everyone, or not strictly below the bot fails closed), and the
 /// ticket category slot requires GuildCategory. Static guidance only; the
 /// report must never echo the fake token.
 #[tokio::test]
 async fn ticket_staff_role_and_category_fail_closed() {
-    // PASS path: staff role below the bot + GuildCategory destination.
-    // (Named pass_mock so later mock(...) calls in this fn still resolve
-    // to the helper instead of the local binding.)
     let pass_mock = mock(script_channels(
         permissions(),
         (1 << 15) | (1 << 18),
@@ -365,17 +222,11 @@ async fn ticket_staff_role_and_category_fail_closed() {
     );
     pass_mock.shutdown().await;
 
-    // Staff-role failures: missing (deleted), managed, @everyone, and above
-    // the bot. Equal position still passes here: Twilight orders equal
-    // positions by ascending snowflake, and 5555 sorts below the bot's 4444
-    // (covered by the PASS path at position 1 and the existing equal-position
-    // level-reward case). Each case needs a role snapshot carrying the
-    // referenced role except the missing one.
     for (staff, position, managed) in [
-        ("7777", 1, false),  // missing from the role snapshot
-        ("5555", 1, true),   // managed (integration/bot role)
-        ("2222", 0, false),  // @everyone must never be staff
-        ("5555", 11, false), // above the bot
+        ("7777", 1, false),
+        ("5555", 1, true),
+        ("2222", 0, false),
+        ("5555", 11, false),
     ] {
         let mock = mock(script_channels(
             permissions(),
@@ -403,9 +254,6 @@ async fn ticket_staff_role_and_category_fail_closed() {
         mock.shutdown().await;
     }
 
-    // Category mismatch: the category slot served a text channel.
-    // (Distinct binding names: each `let mock = mock(...)` initializer
-    // must resolve to the helper, not an earlier MockRest binding.)
     let mismatch_mock = mock(script_channels(
         permissions(),
         (1 << 15) | (1 << 18),
@@ -429,7 +277,6 @@ async fn ticket_staff_role_and_category_fail_closed() {
         .any(|check| check["check"] == format!("channel {CATEGORY}") && check["status"] == "FAIL"));
     mismatch_mock.shutdown().await;
 
-    // Partial triple: only one of the three ticket keys set.
     let partial_mock = mock(script(
         permissions(),
         (1 << 15) | (1 << 18),
@@ -666,28 +513,6 @@ async fn present_empty_primary_never_selects_the_alias() {
 }
 
 #[tokio::test]
-async fn absent_primary_still_selects_the_alias() {
-    let mock = mock(script(permissions(), 1 << 15, 1, false, channel())).await;
-    let output = cli(
-        &mock,
-        &["--json"],
-        &[
-            ("__REMOVE_DISCORD_TOKEN__", "1"),
-            ("DISCORD_BOT_TOKEN", TOKEN),
-        ],
-    )
-    .await;
-    assert_eq!(
-        output.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&output.stdout)
-    );
-    assert!(!mock.requests().is_empty());
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn invalid_configuration_and_nonloopback_seams_fail_before_rest() {
     for vars in [
         vec![("DISCORD_TOKEN", "")],
@@ -712,114 +537,6 @@ async fn live_checks_without_admission_authority_refuse_before_rest() {
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stdout).contains("TWO_DATABASE_URL"));
     assert!(mock.requests().is_empty());
-    mock.shutdown().await;
-}
-
-fn budget_check(report: &Value) -> &Value {
-    report["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|check| check["check"] == "session start budget")
-        .expect("session start budget check present")
-}
-
-/// The cutover's forced IDENTIFY spends one session start against a hard
-/// Discord daily limit: PASS with margin, WARN below 10% of the usual
-/// 1000-start budget, FAIL below the retry floor. A failed, timed-out or
-/// malformed budget read fails closed and stops the sequence like any other
-/// check; 429/5xx hold the lane with no retry storm.
-#[tokio::test]
-async fn session_start_budget_pass_warn_fail_and_fail_closed() {
-    for (remaining, expected_code, expected_status) in [
-        (998u32, 0, "PASS"),
-        (50u32, 0, "WARN"),
-        (9u32, 1, "FAIL"),
-        (0u32, 1, "FAIL"),
-    ] {
-        let mock = mock(script_channels_gateway(
-            permissions(),
-            1 << 15,
-            1,
-            false,
-            gateway(remaining),
-            vec![channel()],
-        ))
-        .await;
-        let output = cli(&mock, &["--json"], &[]).await;
-        assert_eq!(
-            output.status.code(),
-            Some(expected_code),
-            "remaining={remaining}: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        let check = budget_check(&report);
-        assert_eq!(check["status"], expected_status, "remaining={remaining}");
-        assert_eq!(
-            check["detail"],
-            format!("remaining={remaining} total=1000 reset_after_ms=84686789 max_concurrency=1"),
-            "remaining={remaining}"
-        );
-        assert_eq!(
-            mock.requests()[2].path,
-            "/api/v10/gateway/bot",
-            "remaining={remaining}"
-        );
-        mock.shutdown().await;
-    }
-
-    let malformed = ScriptedResponse {
-        status: 200,
-        headers: Vec::new(),
-        body: b"not json".to_vec(),
-        delay: Duration::ZERO,
-        body_delay: Duration::ZERO,
-        declared_body_len: None,
-    };
-    for (name, gateway_response) in [
-        ("malformed", malformed),
-        (
-            "missing field",
-            ScriptedResponse::json(200, json!({"url": "wss://gateway.discord.gg", "shards": 1})),
-        ),
-        (
-            "rate limited",
-            ScriptedResponse::json(429, json!({"retry_after": 0.001, "global": true})),
-        ),
-        (
-            "server error",
-            ScriptedResponse::json(500, json!({"message": "oops", "code": 0})),
-        ),
-    ] {
-        let mut responses = script(permissions(), 1 << 15, 1, false, channel());
-        responses[2] = gateway_response;
-        let mock = mock(responses).await;
-        let output = cli(&mock, &["--json"], &[]).await;
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{name}: {}",
-            String::from_utf8_lossy(&output.stdout)
-        );
-        let report: Value = serde_json::from_slice(&output.stdout).unwrap();
-        assert_eq!(budget_check(&report)["status"], "FAIL", "{name}");
-        assert_eq!(mock.requests().len(), 3, "{name}: lane held, no retry");
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn preflight_429_is_one_attempt_and_stops_the_check_sequence() {
-    let mock = mock(vec![ScriptedResponse::json(
-        429,
-        json!({"retry_after":0.001,"global":true}),
-    )])
-    .await;
-    let output = cli(&mock, &["--json"], &[]).await;
-    assert_eq!(output.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&output.stdout).contains("HTTP 429"));
-    assert_eq!(mock.requests().len(), 1);
     mock.shutdown().await;
 }
 

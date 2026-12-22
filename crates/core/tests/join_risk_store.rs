@@ -40,8 +40,6 @@ struct TestDb {
 
 impl TestDb {
     async fn new(setup: &[&'static str]) -> Result<Self, Box<dyn std::error::Error>> {
-        // Fixed approved services, empty test password. Auth/ownership failures
-        // propagate; no alternate credentials or fallback endpoints are tried.
         let host = if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             "127.0.0.1"
         } else {
@@ -107,7 +105,6 @@ impl TestDb {
 
     async fn finish(self) -> TestResult {
         self.pool.close().await;
-        // Only the generated, run-owned schema is removed.
         QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
             .push(&self.schema)
             .push(" CASCADE")
@@ -250,8 +247,6 @@ async fn guild_join_counts_are_serialized_with_burst_scoring() -> TestResult {
             return Err("distinct event IDs must all persist".into());
         };
         counts.insert(join_count);
-        // Fresh accounts score 3 alone; the fifth concurrent join adds the
-        // +2 burst bonus at threshold equality.
         assert_eq!(
             evidence.score,
             if join_count >= 5 { 5 } else { 3 },
@@ -261,10 +256,8 @@ async fn guild_join_counts_are_serialized_with_burst_scoring() -> TestResult {
         assert!(evidence.staff_message(true).is_some());
         assert!(evidence.staff_message(false).is_none());
     }
-    // Each claim sees every earlier same-guild claim exactly once.
     assert_eq!(counts, (1..=10).collect::<BTreeSet<u64>>());
 
-    // An old account needs the burst to flag: score 0 + 2 at the 11th join.
     let (count, evidence) = persisted(
         &db.store(),
         observation(&risk_policy, &guild, "member-old", NOW, 30 * 86_400_000),
@@ -276,7 +269,6 @@ async fn guild_join_counts_are_serialized_with_burst_scoring() -> TestResult {
     assert!(!evidence.flagged);
     assert!(evidence.staff_message(true).is_none());
 
-    // A different guild in the same schema is isolated (legacy parity).
     let other = db.guild("isolation");
     let other_policy = policy(&other, None);
     let (count, _) = persisted(
@@ -295,8 +287,6 @@ async fn stale_window_rows_and_bulk_suppression_behave() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let guild = db.guild("window");
     let risk_policy = policy(&guild, None);
-    // A row whose processing-time `created_at` fell out of the window must not
-    // count, even though its occurrence time is fresh (legacy WHERE clause).
     sqlx::query(
         "INSERT INTO join_risk_flags \
            (event_id, guild_id, member_id, account_created_at, joined_at, source, score, \
@@ -318,8 +308,6 @@ async fn stale_window_rows_and_bulk_suppression_behave() -> TestResult {
     .await?;
     assert_eq!(count, 1, "out-of-window created_at rows never count");
 
-    // Bulk suppression preserves the score but never flags; the row persists
-    // and still counts toward later joins (legacy parity).
     let bulk_policy = policy(&guild, Some(NOW));
     let observation = observation(&bulk_policy, &guild, "member-01", NOW, 3_600_000);
     assert!(observation.bulk_join_window);
@@ -342,7 +330,6 @@ async fn stale_window_rows_and_bulk_suppression_behave() -> TestResult {
         "created_at is the processing instant"
     );
 
-    // The duplicate replays nothing: no recount, no second row.
     assert_eq!(
         db.store().record(observation, NOW).await?,
         JoinRiskClaim::Duplicate
@@ -390,8 +377,6 @@ async fn shape(pool: &PgPool, schema: &str) -> Result<Vec<String>, sqlx::Error> 
 #[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
     let legacy = TestDb::new(&[LEGACY_0015]).await?;
-    // Legacy event IDs already use the portable `guild:member:joinedAt` shape,
-    // so a replay of the same join collides on the primary key.
     sqlx::query(
         "INSERT INTO join_risk_flags \
            (event_id, guild_id, member_id, account_created_at, joined_at, source, score, \
@@ -428,7 +413,6 @@ async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
     );
     fresh.finish().await?;
 
-    // The store reads legacy rows: the legacy event ID stays claimed.
     let store = legacy.store();
     let guild = "legacy-guild";
     let policy = policy(guild, None);

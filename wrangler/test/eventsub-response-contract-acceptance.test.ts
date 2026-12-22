@@ -1,23 +1,6 @@
 /**
- * Protected acceptance: EventSub receiver response admission and projection.
- *
- * Fixtures come from crates/bot/src/eventsub_http.rs: envelope/refuse/ack and
- * their status/code/retryable call sites, not the older abbreviated Worker
- * fixtures. Challenges follow twitch_eventsub::classify: 1..256 ASCII-graphic
- * bytes. Request ids follow the actual 26-character Crockford contract (not a
- * stricter generic ULID parser) and must join the request sent to the receiver.
- *
- * Breaks caught: raw JSON reflection, arbitrary receiver ids/error vocabulary,
- * invented success statuses, relaxed challenge validation, drain-before-cap,
- * renewed body deadlines, blocking cancellation and lost response hardening.
- * These are schema/outflow tests, NOT proof of upstream authenticity.
- *
  * Only containerFetch is replaced in the route tests, past SDK 0.3.7's proxy
- * pipe (whose early-cancel rejection is unhandled under Node). Ownership, DO
- * routing, ingress validation, correlation and the relay remain real. No live
- * Worker, TCP, Discord, Twitch, database service or credentials are used.
- * Run from repo root:
- * node --import ./wrangler/test/cloudflare-loader.mjs --test wrangler/test/eventsub-response-contract-acceptance.test.ts
+ * pipe (whose early-cancel rejection is unhandled under Node).
  */
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
@@ -37,9 +20,6 @@ const UNAVAILABLE = {
 };
 const encoder = new TextEncoder();
 
-// Exact combinations emitted by the receiver, including retryable 408 (not
-// just 4xx=false / 5xx=true). Bad-signature/stale-timestamp map to unauthorized
-// there; they are NOT receiver wire error codes.
 const REFUSALS = [
   { status: 400, code: "malformed", retryable: false },
   { status: 401, code: "unauthorized", retryable: false },
@@ -403,8 +383,6 @@ test("a stream error discards a valid-looking prefix and its private exception",
   }), REQUEST_ID), logs);
 });
 
-// Route-level proof: changing only an exported relay helper must not leave the
-// actual DO or public ingress on the old raw-byte path.
 async function routeHarness(t: TestContext) {
   const logs = captureLogs(t);
   resetEventsubIngressLimits();

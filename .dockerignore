@@ -7,22 +7,14 @@
 **/.env
 **/.env.*
 
-# The root release build excludes fuzz target code and seed data. Keep these
-# rules in sync with scripts/container-inputs.py and above the final SBOM block.
+# The root release build excludes fuzz target code and seed data.
 fuzz/fuzz_targets
 fuzz/corpus
 
-# Keep these final exclusions in sync with the draft SBOM allowlists in
-# scripts/job-inputs.py for both image build contexts. The Rust rules retain
-# nested helpers, fixtures, and the command reference generator input.
+# The Rust rules retain nested helpers, fixtures, and the command reference
+# generator input.
 crates/bot/tests/*.rs
 crates/core/tests/*.rs
 crates/discord/tests/*.rs
 crates/store/tests/*.rs
 !crates/core/tests/reference_docs.rs
-scripts/soak_evidence.py
-scripts/test_soak_evidence.py
-scripts/test_soak_evidence_fields_acceptance.py
-scripts/test_soak_evidence_intake_acceptance.py
-scripts/fixtures/soak_evidence_sample.jsonl
-scripts/fixtures/soak_evidence_sample.summary.json

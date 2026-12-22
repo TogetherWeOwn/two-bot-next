@@ -1,4 +1,3 @@
-// Run against a scratch clone, never the legacy runtime or a live guild.
 import { execFileSync } from 'node:child_process';
 import { writeFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -8,8 +7,6 @@ import { pathToFileURL } from 'node:url';
 const [clone, output] = process.argv.slice(2);
 if (!clone || !output) throw new Error('Usage: node scripts/export-legacy-registry.mjs <legacy-clone> <output>');
 const root = resolve(clone);
-// HEAD alone does not pin imported files. Refuse staged, unstaged and untracked
-// inputs; ignored npm dependencies are expected after the frozen-lockfile install.
 const dirty = execFileSync('git', [
   '-C', root, 'status', '--porcelain=v1', '--untracked-files=all',
 ], { encoding: 'utf8' }).trim();
@@ -26,9 +23,7 @@ const { COMMUNITY_COMMAND_DATA, AUTOMATION_COMMAND_DATA, ANNOUNCEMENT_COMMAND_DA
 const { ROTA_ACKNOWLEDGEMENT_COMMAND } = await load('src/discord/rotaAcknowledgement.ts');
 const { MODERATION_COMMAND_DATA } = await load('src/moderation/commands.ts');
 
-// src/index.ts:660–666, with every feature enabled and no DB-backed custom rows.
 // transformCommand is the same mapping guild.commands.set uses before REST.
-// Retain BOTH attendance definitions: do not hide the legacy name collision.
 const commands = mergedCommandData([], [
   ...COMMUNITY_COMMAND_DATA,
   ROTA_ACKNOWLEDGEMENT_COMMAND,

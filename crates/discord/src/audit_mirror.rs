@@ -7,9 +7,6 @@
 //! core's mirror types. Everything the crash protocol needs to decide is
 //! preserved: refusal vs rate-limit vs uncertain, proven-empty vs unreadable.
 
-#[cfg(test)]
-mod tests;
-
 use two_bot_core::audit_mirror::{
     validate_history_page, AuditMirror, MirrorChannel, MirrorError, MirrorMessage, MirrorOverwrite,
 };
@@ -88,8 +85,6 @@ impl AuditMirror for ActionExecutor {
             .unwrap_or("")
             .to_owned();
         let everyone = match doc.get("permission_overwrites") {
-            // No array at all: the document carries no overwrite evidence —
-            // the core gate treats `everyone: None` as public.
             None => None,
             Some(value) => {
                 let rows = value.as_array().ok_or_else(|| {

@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash, createHmac, randomBytes } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, LEASE_MS, type MusicEnv } from "../src/music/guild.ts";
+import { MusicBot } from "../src/music/bot.ts";
+import { SESSION_ROUTE } from "../src/music/control.ts";
+import { GuildMusic, LEASE_MS, RESUME_SETTLE_MS, RESUME_STALE_MS, type MusicEnv } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const [A, B, C] = ["200000000000000001", "200000000000000002", "200000000000000003"];
@@ -16,6 +20,7 @@ function guild(t: TestContext, pool: string, stop: Stop = async () => true, db =
       const rows = db.prepare(query).all(...args);
       return { toArray: () => rows, one: () => rows[0] };
     } },
+    transactionSync: <T>(run: () => T) => run(),
     getAlarm: async () => state.alarm,
     setAlarm: async (at: number) => { state.alarm = at; },
   };
@@ -91,15 +96,15 @@ test("an expired identity is reassigned only after confirmed exit, and renewals 
   time.now += 1000;
   assert.deepEqual(await music.lease(GUILD, B), { identity: 2, epoch: 1 });
   time.now += LEASE_MS - 1000;
-  assert.equal(await music.renew(1, 1), false); // missed heartbeats: the old container is stale
+  assert.equal(await music.renew(1, 1), false);
   assert.equal(await music.renew(2, 1), true);
-  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] }); // A's channel stays held until exit
+  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] });
   await fire();
-  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] }); // retries are paced for every caller
-  assert.equal(state.alarm, time.now + 60_000); // an unconfirmed stop retries each minute
+  assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] });
+  assert.equal(state.alarm, time.now + 60_000);
   time.now += 30_000;
   assert.equal(await music.renew(2, 1), true);
-  assert.equal(state.alarm, time.now + 30_000); // a healthy heartbeat keeps the earlier retry
+  assert.equal(state.alarm, time.now + 30_000);
   time.now += 30_000;
   confirm = true;
   assert.deepEqual(await music.lease(GUILD, C), { identity: 1, epoch: 2 });
@@ -125,7 +130,6 @@ test("concurrent leases share neither a pending identity nor split one channel",
   const [x, y] = await Promise.all([two.music.lease(GUILD, C), two.music.lease(GUILD, C)]);
   assert.deepEqual([x, y], [{ identity: 1, epoch: 2 }, { identity: 1, epoch: 2 }]);
 
-  // An expired channel reuses its own identity after exit, never a spare one.
   let exit = false;
   const spare = guild(t, "2", async () => exit);
   await spare.music.lease(GUILD, A);
@@ -143,14 +147,14 @@ test("a stop claim abandoned by a reset is retried", async (t) => {
   const lost = guild(t, "1", () => new Promise((resolve) => { answer = resolve; }), db);
   await lost.music.lease(GUILD, A);
   time.now += LEASE_MS;
-  const abandoned = lost.music.lease(GUILD, B); // the object resets while awaiting the stop
+  const abandoned = lost.music.lease(GUILD, B);
   const restarted = guild(t, "1", async () => true, db);
   await restarted.fire();
-  assert.deepEqual([restarted.stops, restarted.state.alarm], [[], time.now + 2 * 60_000]); // armed while pending
+  assert.deepEqual([restarted.stops, restarted.state.alarm], [[], time.now + 2 * 60_000]);
   time.now += 2 * 60_000;
   await restarted.fire();
   assert.deepEqual([restarted.stops, await restarted.music.lease(GUILD, B)], [[101], { identity: 1, epoch: 2 }]);
-  answer(false); // the lost call settles late and must not clear the newer state
+  answer(false);
   assert.deepEqual(await abandoned, { identity: 1, epoch: 2 });
 });
 
@@ -158,14 +162,14 @@ test("a failed stop tries the next expired identity", async (t) => {
   const time = clock(t);
   const stuck = new Set([1]);
   const { music, stops } = guild(t, "2", async (epoch) => !stuck.has(epoch));
-  await music.lease(GUILD, A); // identity 1, epoch 1
+  await music.lease(GUILD, A);
   await music.release(1, 1);
-  await music.lease(GUILD, A); // identity 1, epoch 2
-  await music.lease(GUILD, B); // identity 2, epoch 1
+  await music.lease(GUILD, A);
+  await music.lease(GUILD, B);
   time.now += LEASE_MS;
   stuck.add(2);
   stuck.delete(1);
-  assert.deepEqual(await music.lease(GUILD, C), { identity: 2, epoch: 2 }); // identity 1 stays held, identity 2 exits
+  assert.deepEqual(await music.lease(GUILD, C), { identity: 2, epoch: 2 });
   assert.deepEqual(stops, [102, 201]);
 });
 
@@ -176,21 +180,184 @@ test("a shrunk pool still holds its old channels, a failed lease stop arms its r
   await music.lease(GUILD, A);
   await music.lease(GUILD, B);
   internals.env.MUSIC_POOL_SIZE = "1";
-  assert.deepEqual(await music.lease(GUILD, B), { busy: [A, B] }); // identity 2 drains
+  assert.deepEqual(await music.lease(GUILD, B), { busy: [A, B] });
   assert.equal(await music.renew(2, 1), false);
   assert.deepEqual(await music.lease(GUILD, C), { busy: [A, B] });
   time.now += LEASE_MS;
-  assert.deepEqual(await music.lease(GUILD, B), { identity: 1, epoch: 2 }); // identity 2 is reaped, never reassigned
+  assert.deepEqual(await music.lease(GUILD, B), { identity: 1, epoch: 2 });
   assert.deepEqual(stops, [201, 101]);
 
   let exit = false;
   const failing = guild(t, "1", async () => exit);
   await failing.music.lease(GUILD, A);
   time.now += LEASE_MS;
-  failing.state.alarm = null; // the expiry alarm already fired
+  failing.state.alarm = null;
   assert.deepEqual(await failing.music.lease(GUILD, C), { busy: [A] });
   assert.equal(failing.state.alarm, time.now + 60_000);
 
-  internals.ctx.id = { equals: () => false }; // a second, differently named allocator
+  internals.ctx.id = { equals: () => false };
   await assert.rejects(music.lease(GUILD, C), /invalid guild/);
+});
+
+async function playing(t: TestContext) {
+  const time = clock(t);
+  const { music, fire, state } = guild(t, "1");
+  const room = { presence: "occupied" };
+  const started: number[] = [];
+  const commands: [string, unknown][] = [];
+  const values = new Map<string, unknown>();
+  const pending: Promise<unknown>[] = [];
+  const reply = { status: 204 };
+  const container = {
+    running: false,
+    getTcpPort: () => ({ fetch: async (url: string, init: RequestInit) => {
+      commands.push([url, JSON.parse(String(init.body))]);
+      return new Response(null, { status: reply.status });
+    } }),
+  };
+  const internals = music as unknown as { env: MusicEnv };
+  const player = Object.assign(Object.create(MusicBot.prototype), {
+    stopped: 0,
+    env: { MUSIC_BOT_TOKEN_1: "token-1", GUILD_MUSIC: { getByName: () => music } },
+    ctx: { container, waitUntil: (work: Promise<unknown>) => pending.push(work), storage: {
+      get: async (key: string) => values.get(key),
+      put: async (key: string | Record<string, unknown>, value?: unknown) => {
+        for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
+      },
+      delete: async (key: string) => values.delete(key),
+    } },
+    destroy: async () => { container.running = false; },
+    startAndWaitForPorts: async () => {
+      started.push((values.get("session") as { epoch: number }).epoch);
+      container.running = true;
+    },
+  }) as MusicBot;
+  Object.assign(internals.env, {
+    MUSIC_CONTROL_HMAC: "11".repeat(32),
+    TWO_BOT: { fetch: async () => Response.json({ presence: room.presence }) },
+    MUSIC_BOT: { getByName: () => player },
+  });
+  const grant = await music.lease(GUILD, A) as { identity: number; epoch: number };
+  await player.launch({ guild: GUILD, channel: A, ...grant });
+  const send = async (body: unknown) => {
+    const { epoch, key } = values.get("session") as { epoch: number; key: string };
+    const request = new Request("http://music.internal/resume", { method: "POST", body: JSON.stringify(body) });
+    const response = await player.checkpoint(epoch, key, request);
+    await Promise.all(pending.splice(0));
+    return response.status;
+  };
+  const later = async (ms = RESUME_SETTLE_MS) => { time.now += ms; await fire(); };
+  const stop = async () => {
+    const key = Buffer.from("11".repeat(32), "hex"), nonce = randomBytes(16), at = Math.floor(time.now / 1000);
+    const body = JSON.stringify({ guild_id: GUILD, channel_id: A, member_id: "500000000000000001", action: "stop",
+      expires_at_ms: time.now + 5_000 });
+    const number = (value: number) => {
+      const bytes = Buffer.alloc(8);
+      bytes.writeBigUInt64BE(BigInt(value));
+      return bytes;
+    };
+    const mac = createHmac("sha256", key).update("two-music-control-v1\x01");
+    for (const field of ["POST", SESSION_ROUTE]) mac.update(number(Buffer.byteLength(field))).update(field);
+    mac.update(createHash("sha256").update(body).digest()).update(number(at)).update(nonce);
+    return (await music.fetch(new Request(`https://two-music.internal${SESSION_ROUTE}`, { method: "POST", body,
+      headers: { "x-music-timestamp": String(at), "x-music-nonce": nonce.toString("hex"), "x-music-signature": mac.digest("hex") },
+    }))).status;
+  };
+  const exit = async (exitCode: number) => {
+    container.running = false;
+    await player.onStop({ exitCode });
+  };
+  return { music, internals, room, started, commands, send, exit, later, stop, state, time, reply };
+}
+
+const SAVE = { opened_ms: 1, paused: false, queue: { current: { recording_mbid: "first" }, position_ms: 42_000, upcoming: [] } };
+
+test("a replaced player's queue comes back in the same channel with no member command", async (t) => {
+  const { music, started, commands, send, exit, later, state, time } = await playing(t);
+  assert.equal(await send(SAVE), 204);
+  assert.equal(await send("replaced"), 204);
+  assert.equal(state.alarm, time.now + RESUME_SETTLE_MS);
+  const { sql } = music as unknown as { sql: { exec: (query: string, ...values: unknown[]) => { toArray: () => { restore: unknown }[] } } };
+  sql.exec("INSERT INTO cards (marker, identity, epoch, channel, started, state, ended, restore) VALUES ('m', 1, 1, ?, 0, 'sent', 0, '[]')", A);
+  await later();
+  assert.equal(sql.exec("SELECT restore FROM cards").toArray()[0].restore, null);
+  assert.deepEqual([started, commands], [[1, 2], [["http://music/restore", SAVE]]]);
+  assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 });
+  await later(10_000);
+  assert.equal(commands.length, 1, "a restored save is used once");
+  await send(SAVE);
+  await exit(137);
+  await later();
+  assert.equal(commands.length, 1, "a player that dies right after a restore is left alone");
+});
+
+test("a crashed player's queue comes back too", async (t) => {
+  const { commands, send, exit, later } = await playing(t);
+  await send(SAVE);
+  await exit(137);
+  await later();
+  assert.deepEqual(commands, [["http://music/restore", SAVE]]);
+});
+
+test("a replaced queue stays gone after an ended session, a drain or with nobody listening", async (t) => {
+  for (const reason of ["ended", "clean exit", "nothing queued", "empty channel", "drain", "stale"]) {
+    await t.test(reason, async (t) => {
+      const { internals, room, commands, send, exit, later } = await playing(t);
+      await send(SAVE);
+      if (reason === "ended") await send("ended");
+      if (reason === "nothing queued") await send(null);
+      if (reason === "empty channel") room.presence = "empty";
+      if (reason === "drain") internals.env.MUSIC_POOL_SIZE = "0";
+      if (reason === "stale") await later(RESUME_STALE_MS);
+      await exit(reason === "clean exit" ? 0 : 137);
+      await later();
+      room.presence = "occupied";
+      internals.env.MUSIC_POOL_SIZE = "1";
+      await later(10_000);
+      assert.deepEqual(commands, []);
+    });
+  }
+});
+
+test("a save the replacement player can read back is accepted, and a larger one is refused", async (t) => {
+  const session = readFileSync(new URL("../../crates/music-worker/src/session.rs", import.meta.url), "utf8");
+  const cap = Number(/const MAX_RESUME_BYTES: usize = (\d+) \* 1024;/.exec(session)?.[1]) * 1024;
+  assert.ok(cap > 0, "music-worker restore cap not found");
+  const { send } = await playing(t);
+  const padded = (bytes: number) => ({ pad: "x".repeat(bytes - JSON.stringify({ pad: "" }).length) });
+  assert.equal(await send(padded(cap)), 204);
+  assert.equal(await send(padded(cap + 1)), 400);
+});
+
+test("an older image after a rollback refuses the save once, and its player stays", async (t) => {
+  for (const status of [400, 404]) {
+    await t.test(String(status), async (t) => {
+      const { music, commands, send, later, reply } = await playing(t);
+      reply.status = status;
+      await send(SAVE);
+      await send("replaced");
+      await later();
+      assert.equal(commands.length, 1);
+      await later(10_000);
+      assert.equal(commands.length, 1, "a refused save is forgotten, never retried");
+      assert.deepEqual(await music.lease(GUILD, A), { identity: 1, epoch: 2 }, "the player a member may have queued on stays");
+    });
+  }
+});
+
+test("an unverifiable channel is asked again, and a stop in the meantime cancels the restore", async (t) => {
+  for (const stopped of [false, true]) {
+    await t.test(stopped ? "stopped" : "kept", async (t) => {
+      const { room, commands, send, later, stop } = await playing(t);
+      room.presence = "unverifiable";
+      await send(SAVE);
+      await send("replaced");
+      await later();
+      assert.deepEqual(commands, []);
+      room.presence = "occupied";
+      if (stopped) assert.equal(await stop(), 204);
+      await later(10_000);
+      assert.equal(commands.length, stopped ? 0 : 1);
+    });
+  }
 });

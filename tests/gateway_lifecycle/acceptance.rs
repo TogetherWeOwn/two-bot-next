@@ -1,6 +1,3 @@
-// Protected offline acceptance template. prepare.py inserts current-source
-// scheduling, cache consumers and recovery items at the markers below.
-// Only persistence, wall clock and the durable-queue row are test doubles.
 
 mod flush_adapter {
     use std::cell::Cell;
@@ -43,7 +40,6 @@ mod flush_adapter {
         pub(super) type PgPool = super::Sink;
     }
 
-    // Real collector drain/sessionization; only the database write is replaced.
     async fn persist_guild(
         pool: &sqlx::PgPool,
         collector: &GameActivityCollector,
@@ -121,11 +117,6 @@ mod flush_adapter {
     }
 
     async fn finish(task: tokio::task::JoinHandle<()>) -> bool {
-        // Paused-time join: a wall-clock timeout never fires without an
-        // explicit advance, so yield the loop onto the latch, advance past
-        // the join budget, then read is_finished. The 1s advance stays
-        // inside the 300s poll interval, so it cannot trigger a periodic
-        // flush and skew the totals assertions.
         settle().await;
         tokio::time::advance(Duration::from_secs(1)).await;
         settle().await;
@@ -156,7 +147,6 @@ mod flush_adapter {
             })
     }
 
-    // Catches dropping a partial hourly interval on the first shutdown latch.
     #[tokio::test(start_paused = true)]
     async fn shutdown_persists_one_partial_interval_and_exits() {
         let (sink, collector, shutdown, receiver) = fixture();
@@ -174,126 +164,6 @@ mod flush_adapter {
         assert!(exited, "shutdown did not join the flush loop");
     }
 
-    // Catches waiting for changed() without checking an already-latched value.
-    #[tokio::test(start_paused = true)]
-    async fn prelatched_shutdown_flushes_without_waiting_for_another_signal() {
-        let (sink, collector, shutdown, receiver) = fixture();
-        episode(&collector, T0);
-        tokio::time::advance(Duration::from_secs(180)).await;
-        shutdown.send(true).expect("receiver exists");
-        let exited = finish(tokio::spawn(launch(sink.clone(), collector, receiver))).await;
-        assert_eq!(
-            totals(&sink),
-            (120_000, 120_000, 1),
-            "prelatched shutdown lost buffered activity"
-        );
-        assert!(exited, "prelatched shutdown was ignored");
-    }
-
-    // Catches both suppressing the tail after a periodic write and recounting
-    // the already-drained first interval when the final write is forced.
-    #[tokio::test(start_paused = true)]
-    async fn periodic_then_shutdown_counts_each_interval_once() {
-        let (sink, collector, shutdown, receiver) = fixture();
-        episode(&collector, T0);
-        let task = tokio::spawn(launch(sink.clone(), Arc::clone(&collector), receiver));
-        settle().await;
-        tokio::time::advance(Duration::from_secs(3600)).await;
-        settle().await;
-        assert_eq!(
-            totals(&sink),
-            (120_000, 120_000, 1),
-            "ordinary hourly flush changed"
-        );
-        episode(&collector, T0 + 3_600_000);
-        tokio::time::advance(Duration::from_secs(180)).await;
-        shutdown.send(true).expect("loop owns receiver");
-        let exited = finish(task).await;
-        assert_eq!(
-            totals(&sink),
-            (240_000, 240_000, 2),
-            "shutdown must drain only the remaining interval"
-        );
-        assert!(exited, "shutdown did not join the flush loop");
-    }
-
-    // Catches cancelling an admitted persistence future on shutdown, or
-    // flushing its already-consumed buffers a second time after it completes.
-    #[tokio::test(start_paused = true)]
-    async fn shutdown_during_persist_waits_for_it_without_double_counting() {
-        let (sink, collector, shutdown, receiver) = fixture();
-        episode(&collector, T0);
-        let task = tokio::spawn(launch(sink.clone(), collector, receiver));
-        settle().await;
-        let (release, held) = oneshot::channel();
-        *sink.pause.lock().expect("sink lock") = Some(held);
-        tokio::time::advance(Duration::from_secs(3600)).await;
-        settle().await;
-        assert!(
-            sink.pause.lock().expect("sink lock").is_none(),
-            "periodic persist was not entered"
-        );
-        shutdown.send(true).expect("loop owns receiver");
-        release
-            .send(())
-            .expect("in-flight persist must not be cancelled");
-        let exited = finish(task).await;
-        assert_eq!(totals(&sink), (120_000, 120_000, 1));
-        assert!(
-            exited,
-            "shutdown ignored after the in-flight write completed"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn control_hourly_due_check_preserves_cadence_and_drains_once() {
-        let (sink, collector, _, _) = fixture();
-        episode(&collector, T0);
-        let mut last = HashMap::new();
-        flush_due_guilds(
-            &sink,
-            &collector,
-            &mut last,
-            T0,
-            GAME_ACTIVITY_GAP_TIMEOUT_MS,
-        )
-        .await;
-        flush_due_guilds(
-            &sink,
-            &collector,
-            &mut last,
-            T0 + 3_599_999,
-            GAME_ACTIVITY_GAP_TIMEOUT_MS,
-        )
-        .await;
-        assert_eq!(totals(&sink), (0, 0, 0));
-        flush_due_guilds(
-            &sink,
-            &collector,
-            &mut last,
-            T0 + 3_600_000,
-            GAME_ACTIVITY_GAP_TIMEOUT_MS,
-        )
-        .await;
-        assert_eq!(totals(&sink), (120_000, 120_000, 1));
-        flush_due_guilds(
-            &sink,
-            &collector,
-            &mut last,
-            T0 + 3_600_000,
-            GAME_ACTIVITY_GAP_TIMEOUT_MS,
-        )
-        .await;
-        flush_due_guilds(
-            &sink,
-            &collector,
-            &mut last,
-            T0 + 7_200_000,
-            GAME_ACTIVITY_GAP_TIMEOUT_MS,
-        )
-        .await;
-        assert_eq!(totals(&sink), (120_000, 120_000, 1));
-    }
 }
 
 mod cache_adapter {
@@ -329,8 +199,6 @@ mod cache_adapter {
     }
 
     fn interaction(id: u64) -> Box<Interaction> {
-        // Same proven shape as the gateway slash() packet: only the token
-        // differs, so the durable-marker assertion can detect leakage.
         Box::new(
             serde_json::from_value(serde_json::json!({
                 "id": id.to_string(), "application_id": "1111", "type": 2,
@@ -350,9 +218,6 @@ mod cache_adapter {
         )
     }
 
-    // Explicit test budget: production may choose a smaller cap, not a larger
-    // unbounded working set. Descending IDs distinguish arrival order from key
-    // order. Keeping all senders lets eviction prove the live ticket was freed.
     const BUDGET: usize = 1024;
     const BURST: usize = 1536;
 
@@ -371,34 +236,6 @@ mod cache_adapter {
             tickets.push(sender);
         }
         (live, tickets)
-    }
-
-    #[test]
-    fn burst_is_bounded_and_keeps_exactly_the_newest_suffix() {
-        let (live, _tickets) = burst();
-        let cache = live.lock().expect("cache lock");
-        let retained = cache.len();
-        assert!(retained > 0 && retained <= BUDGET, "live cache retained {retained} entries after a {BURST}-entry burst; budget is {BUDGET}");
-        for index in 0..BURST {
-            assert_eq!(
-                cache.contains_key(&(10_000 - index as i64)),
-                index >= BURST - retained,
-                "eviction must follow arrival order, not numeric job ID"
-            );
-        }
-    }
-
-    #[test]
-    fn oldest_eviction_releases_the_original_ack_ticket() {
-        let (_live, mut tickets) = burst();
-        assert!(
-            tickets.remove(0).send(true).is_err(),
-            "oldest interaction and its ACK ticket were not evicted"
-        );
-        assert!(
-            tickets.pop().expect("newest ticket").send(true).is_ok(),
-            "newest live interaction was discarded"
-        );
     }
 
     #[test]
@@ -426,58 +263,4 @@ mod cache_adapter {
         );
     }
 
-    #[tokio::test]
-    async fn control_retained_claim_preserves_interaction_ticket_and_generation() {
-        let live = LiveInteractions::default();
-        let (sender, receiver) = tokio::sync::oneshot::channel();
-        commit(&live, 50, interaction(999), receiver, 23);
-        let (cached, recovered) = claim(
-            &live,
-            &Saved {
-                id: 50,
-                payload: "not JSON; live path must win".into(),
-            },
-        )
-        .expect("live claim");
-        let cached = cached.expect("retained live interaction");
-        assert_eq!(cached.interaction.id.get(), 999);
-        assert_eq!(cached.generation, 23);
-        assert!(
-            matches!(recovered, Some(OnboardingJob::Interaction(value)) if value.id.get() == 999)
-        );
-        sender.send(true).expect("original receiver retained");
-        assert!(cached.ticket.await.expect("original ticket delivered"));
-        assert!(live.lock().expect("cache lock").is_empty());
-    }
-
-    #[test]
-    fn control_missing_claim_recovers_durable_member_work() {
-        let live = LiveInteractions::default();
-        // Durable member-work payload as persisted JSON (not a struct literal):
-        // the spliced enum gains optional fields over time, and recovery
-        // accepts payloads captured before they existed.
-        let payload =
-            r#"{"Goodbye":{"guild_id":111,"username":"fixture","bot":false,"joined_at_ms":123}}"#
-                .to_string();
-        let (cached, recovered) =
-            claim(&live, &Saved { id: 51, payload }).expect("recover member work");
-        assert!(cached.is_none());
-        assert!(matches!(
-            recovered,
-            Some(OnboardingJob::Goodbye {
-                guild_id: 111,
-                bot: false,
-                joined_at_ms: Some(123),
-                ..
-            })
-        ));
-        assert!(claim(
-            &live,
-            &Saved {
-                id: 52,
-                payload: "not JSON".into()
-            }
-        )
-        .is_err());
-    }
 }

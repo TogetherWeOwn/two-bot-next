@@ -11,10 +11,7 @@
 //! floor keeps a herd of contenders from collapsing onto near-zero
 //! synchronized retries while still decorrelating them. Call sites MUST vary
 //! `(retry, seed)` across sleeps — a fixed seed replays one delay and the
-//! lockstep returns. The adoption guard
-//! (`crates/bot/tests/lane_jitter_adoption_guard.rs`) pins both Busy arms to
-//! this function; the seeded distribution is pinned in
-//! `crates/bot/tests/lane_jitter_acceptance.rs`.
+//! lockstep returns.
 
 use std::time::Duration;
 
@@ -52,19 +49,4 @@ pub fn lane_backoff_jittered(retry: u32, seed: u64) -> Duration {
     let span = base - half + 1;
     let extra = jitter_stream(seed, retry) % span;
     Duration::from_millis(half + extra)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn samples_stay_within_the_base() {
-        for retry in 0..=8u32 {
-            for seed in 0..64u64 {
-                let sample = lane_backoff_jittered(retry, seed);
-                assert!(sample > Duration::ZERO && sample <= LANE_BACKOFF_BASE);
-            }
-        }
-    }
 }

@@ -42,8 +42,8 @@ AutoMod (`TWO_AUTOMOD=1`) admitting the configured staging guild, the moderation
 router gate (`TWO_MODERATION=1`),
 and a spare slot after the complete registry is assembled. The standalone CLI
 and env-only boot sync cannot see that activation; leave the gateway as the
-registry owner on staging. Follow the [preview spec](automod-preview-spec.md)
-for GET-only acceptance evidence and the removal rule.
+registry owner on staging. The removal rule is in the
+[automod operator guide](automod-operator-guide.md).
 
 ### Game prices
 
@@ -52,6 +52,14 @@ US price and recorded all-time low in USD. Each figure credits the store and
 links to its product page. The reply includes a game’s IGDB link when supplied.
 Each successful reply also links to the Game Data API quickstart with the same
 `utm_campaign=discord_game_price` tag for everyone.
+
+`offer:<store>:<product-id>` (for example `steam:620`) prices that one store
+offer instead of the lowest one. The title can then be shared by several games:
+the reply comes from the one that lists the offer. The edition and platform
+come from that offer in the Game Data API's price response. Where it has none,
+the reply says "edition not specified" and "platform not specified", except
+that a Steam offer reads "PC".
+
 The only outbound lookup inputs are the title, resolved catalog ID and US region.
 Successful and definitive no-match lookups are cached for 60 seconds. The
 Container handles at most one uncached lookup every three seconds.
@@ -273,4 +281,4 @@ python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot commands_cli
 
 If pool admission is unavailable, stop local compilation and use hosted CI;
 never bypass it with direct Cargo or an alternate target directory. See
-[the build-cache runbook](build-cache.md).
+[the Cargo pool](operations/00_development.md#verification-github-actions-first).

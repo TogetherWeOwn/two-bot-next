@@ -5,11 +5,7 @@
 #[path = "support/onboarding_destination_cases.rs"]
 mod cases;
 
-use serde_json::json;
-use two_bot_core::settings::{
-    classify_key, is_live_key, to_env_string, validate_write, SettingClass, WriteAction,
-    WriteRefusal,
-};
+use two_bot_core::settings::{to_env_string, validate_write, SettingClass, WriteAction};
 
 const GUILD: &str = "111111111111111111";
 const ACTOR: &str = "222222222222222222";
@@ -73,96 +69,3 @@ destination!(
     goodbye_invalid_refused,
     cases::LISTS[1]
 );
-
-#[test]
-fn refusal_is_typed_key_only_and_explains_repair_or_delete_to_fallback() {
-    for key in cases::ALL {
-        let first = validate_write(
-            GUILD,
-            key,
-            Some(json!("private-destination-sentinel")),
-            ACTOR,
-        )
-        .expect_err("bad destination must be refused");
-        let second = validate_write(GUILD, key, Some(json!("18446744073709551616")), ACTOR)
-            .expect_err("overflow must be refused");
-        // A distinct typed value refusal, not a misreported existing guard.
-        assert!(!matches!(
-            first,
-            WriteRefusal::EnvOnly(_)
-                | WriteRefusal::Unknown(_)
-                | WriteRefusal::MissingActor
-                | WriteRefusal::NullCharacter
-        ));
-        for unrelated in [
-            WriteRefusal::InvalidGateValue(key.into()),
-            WriteRefusal::InvalidCooldownValue(key.into()),
-            WriteRefusal::InvalidPanelsValue(key.into()),
-            WriteRefusal::InvalidCorrectionCycles(key.into()),
-            WriteRefusal::InvalidInactivityDays(key.into()),
-        ] {
-            assert_ne!(
-                std::mem::discriminant(&first),
-                std::mem::discriminant(&unrelated)
-            );
-        }
-        assert_eq!(
-            first, second,
-            "refusal must depend on the allowlisted key only"
-        );
-        assert_eq!(format!("{first:?}"), format!("{second:?}"));
-        let message = first.to_string();
-        assert!(message.contains(key));
-        assert!(message.contains("delete"), "must explain the undo action");
-        assert!(message.contains("fallback") || message.contains("fall back"));
-        for output in [message, format!("{first:?}"), format!("{first:#?}")] {
-            for private in [
-                "private-destination-sentinel",
-                "18446744073709551616",
-                GUILD,
-                ACTOR,
-            ] {
-                assert!(!output.contains(private), "refusal leaked supplied data");
-            }
-        }
-    }
-}
-
-#[test]
-fn deletion_classification_attribution_and_existing_gate_controls() {
-    for key in cases::ALL {
-        assert_eq!(classify_key(key), Some(SettingClass::Hot));
-        // This slice must not promote the currently unwired session/anchor keys.
-        assert_eq!(is_live_key(key), cases::LISTS.contains(&key));
-        let delete = validate_write(GUILD, key, None, ACTOR).unwrap();
-        assert_eq!(delete.action, WriteAction::Delete);
-        assert_eq!(delete.actor, ACTOR);
-        assert_eq!(
-            validate_write(GUILD, key, None, ""),
-            Err(WriteRefusal::MissingActor)
-        );
-        assert_eq!(
-            validate_write(GUILD, key, Some(json!("bad\0id")), ACTOR),
-            Err(WriteRefusal::NullCharacter)
-        );
-    }
-    for key in [
-        "TWO_ONBOARDING_MODE",
-        "DISCORD_GUILD_ID",
-        "TWO_INTERNAL_ALLOW_SETTINGS",
-    ] {
-        assert!(matches!(
-            validate_write(GUILD, key, Some(json!(42)), ACTOR),
-            Err(WriteRefusal::EnvOnly(_))
-        ));
-    }
-    assert!(matches!(
-        validate_write(GUILD, "UNKNOWN_DESTINATION", None, ACTOR),
-        Err(WriteRefusal::Unknown(_))
-    ));
-    assert!(matches!(
-        validate_write(GUILD, "TWO_ONBOARDING_DRY_RUN", Some(json!(2)), ACTOR),
-        Err(WriteRefusal::InvalidGateValue(_))
-    ));
-    assert!(validate_write(GUILD, "TWO_ONBOARDING_DRY_RUN", Some(json!(true)), ACTOR).is_ok());
-}

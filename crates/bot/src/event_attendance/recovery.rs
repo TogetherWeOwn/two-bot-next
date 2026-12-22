@@ -67,7 +67,6 @@ impl MemberLossFence {
 
     fn finish(&self, loss: KnownLoss) {
         let mut state = self.state();
-        // An older page cannot acknowledge a newer loss of the same member.
         if state.known.first() == Some(&loss) {
             state.known.remove(0);
         }
@@ -148,8 +147,6 @@ impl AttendanceRecovery {
             let exhausted = page.len() <= CLOSES_PER_TURN;
             for row in page.into_iter().take(CLOSES_PER_TURN) {
                 if row.channel_id.as_ref() == Some(&departure.channel) && row.joined_at.is_some() {
-                    // Both healthy and unsupported tags close in storage. This
-                    // continuation never uses a close to open a new session.
                     close_observed(pool, &self.guild, &member, row.id, departure.observed_at)
                         .await?;
                 } else {

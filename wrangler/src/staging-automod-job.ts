@@ -18,8 +18,6 @@ function admit(request: unknown, approved: ApprovedJob | undefined): ProtectedAu
     || target?.applicationId !== STAGING_AUTOMOD_TARGET.applicationId || target.guildId !== STAGING_AUTOMOD_TARGET.guildId
     || issued?.purpose !== AUTOMOD_STAGING_PURPOSE) return;
 
-  // Project the approved tuple explicitly. It is also the only scope that
-  // can appear in a job receipt.
   const { runId, runAttempt, deploymentId, sha, epoch, acquiredAt, expiresAt } = issued;
   const lease = Object.freeze({ environment: "staging", purpose: AUTOMOD_STAGING_PURPOSE, phase: "active",
     runId, runAttempt, deploymentId, sha, epoch, acquiredAt, expiresAt } as const);
@@ -32,10 +30,6 @@ function admit(request: unknown, approved: ApprovedJob | undefined): ProtectedAu
   return Object.freeze({ action, issuedLease: lease });
 }
 
-/** Dormant in-process adapter. The transport must supply bounded decoded JSON
- * and independently authenticated approval for the exact action and issued
- * lease. Invoke must bind the private Container caller to that deployment.
- */
 export async function runProtectedAutomodJob(request: unknown, approved: ApprovedJob | undefined,
   invoke: (call: ProtectedAutomodCall) => Promise<void>) {
   const receipt = () => ({ schema: "two-bot-staging-automod-job.v1", environment: "staging",
@@ -45,8 +39,6 @@ export async function runProtectedAutomodJob(request: unknown, approved: Approve
 
   const scope = { action: call.action, lease: call.issuedLease };
   try {
-    // Recovery may use the original expired lease. The caller requires its
-    // fresh cleanup grant or a durable completion for the same lease.
     await invoke(call);
     return { ...receipt(), ...scope, verdict: "passed" } as const;
   } catch {

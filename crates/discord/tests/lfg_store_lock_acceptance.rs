@@ -25,8 +25,6 @@ const RETAINED: &str = "3334";
 const NEW_MEMBER: &str = "3335";
 const OLD: &str = "2000-01-01T00:00:00.000Z";
 const START: &str = "2100-01-01T00:00:00.000Z";
-// Shorter than TestDatabase's five-second statement timeout: a blocking lock
-// must fail this test even though the holder is deliberately kept alive.
 const SWEEP_DEADLINE: Duration = Duration::from_secs(3);
 
 type Membership = (String, String, OffsetDateTime);
@@ -122,8 +120,6 @@ async fn snapshot(pool: &sqlx::PgPool, id: &str) -> Result<Value, sqlx::Error> {
 
 #[tokio::test]
 async fn direct_store_signup_joins_before_start_but_refuses_insert_and_move_at_or_after_start() {
-    // Catches a status-only SELECT which forgets the under-lock starts_at fence.
-    // Calling execute() would hide that bug behind the interaction's early check.
     let f = Fixture::new().await;
     let reader = f.db.independent_pool().await.expect("independent reader");
     let mut observations = Vec::new();
@@ -204,8 +200,6 @@ async fn direct_store_signup_joins_before_start_but_refuses_insert_and_move_at_o
 
 #[tokio::test]
 async fn sweep_skips_a_held_runtime_lock_continues_then_processes_it_after_release() {
-    // Catches blocking pg_advisory_xact_lock, the wrong lfg: namespace, and
-    // early abort when the first eligible row is busy. No sleep synchronizes it.
     let f = Fixture::new().await;
     let held = post("lfg-runtime-held-first", "5101", OLD);
     let unlocked = post(
@@ -222,8 +216,6 @@ async fn sweep_skips_a_held_runtime_lock_continues_then_processes_it_after_relea
             .await
             .expect("separate lock-holder pool");
     let mut holder = peer.begin().await.expect("separate holder transaction");
-    // Awaiting this query is the synchronization: the exact runtime key is held
-    // before the sweep begins on a different connection, not just scheduled.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(format!("lfg-runtime:{GUILD}:{}", held.id))
         .execute(&mut *holder)
@@ -239,9 +231,6 @@ async fn sweep_skips_a_held_runtime_lock_continues_then_processes_it_after_relea
     let unlocked_during = snapshot(f.db.pool(), &unlocked.id).await;
     let requests_during = f.rest.requests();
 
-    // Cleanup precedes every outcome assertion, including the timeout path.
-    // Drop the cancelled sweep future, release its peer lock, and close the
-    // independent pool before retrying; never strand a holder after a panic.
     let released = holder.rollback().await;
     peer.close().await;
     let second = tokio::time::timeout(

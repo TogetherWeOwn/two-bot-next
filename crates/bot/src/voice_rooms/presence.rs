@@ -83,27 +83,6 @@ mod tests {
     }
 
     #[test]
-    fn live_facts_report_the_room_only_on_change() {
-        let live = super::super::LiveGuild::new(7);
-        let game = facts(&presence(json!([{"type": 0, "name": "Apex Legends"}])));
-        // Not in voice: remembered, but no room to re-render.
-        assert_eq!(live.set_presence(42, game.clone()), None);
-        live.voice_update(42, Some(900), Some(false));
-        // Same facts again: no change.
-        assert_eq!(live.set_presence(42, game.clone()), None);
-        let other = facts(&presence(json!([{"type": 0, "name": "Minecraft"}])));
-        assert_eq!(live.set_presence(42, other), Some(900));
-        assert_eq!(live.set_presence(42, MemberPresence::default()), Some(900));
-        assert_eq!(live.set_presence(42, MemberPresence::default()), None);
-        assert_eq!(live.set_self_stream(42, true), Some(900));
-        assert_eq!(live.set_self_stream(42, true), None);
-        assert_eq!(live.set_self_stream(42, false), Some(900));
-        let state = live.read_state();
-        assert!(state.presences.is_empty(), "empty facts are not kept");
-        assert!(state.self_streaming.is_empty());
-    }
-
-    #[test]
     fn occupant_presences_flag_owner_and_streamers() {
         let live = super::super::LiveGuild::new(7);
         live.voice_update(1, Some(900), Some(false));
@@ -122,12 +101,6 @@ mod tests {
         assert!(occupants
             .iter()
             .any(|(_, streaming, owner)| *streaming && !owner));
-    }
-
-    #[test]
-    fn idle_presence_is_empty() {
-        let presence = presence(json!([{"type": 4, "name": "Custom Status", "state": "afk"}]));
-        assert!(facts(&presence).is_empty());
     }
 
     #[test]

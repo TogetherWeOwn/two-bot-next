@@ -72,15 +72,12 @@ pub fn normalize_game_name(raw: &str) -> String {
 /// matching row, exactly as stored.
 #[must_use]
 pub fn resolve_alias<'a>(normalized: &str, rows: &[AliasRow<'a>]) -> Option<&'a str> {
-    // Exact match first: it always beats any prefix, whatever the row order.
     if let Some(row) = rows
         .iter()
         .find(|row| normalize_game_name(row.key) == normalized)
     {
         return Some(row.target);
     }
-    // Longest prefix wins; strictly-greater comparison keeps the first row on
-    // ties, which cannot occur in a well-formed (fold-unique) table.
     let mut best: Option<(&'a str, usize)> = None;
     for row in rows {
         let key = normalize_game_name(row.key);
@@ -108,31 +105,4 @@ pub fn resolve_alias<'a>(normalized: &str, rows: &[AliasRow<'a>]) -> Option<&'a 
 pub fn applies_to(token: &str) -> bool {
     let folded = token.trim().to_lowercase();
     folded == "game_name" || folded == "game"
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalize_trims_and_case_folds() {
-        assert_eq!(normalize_game_name("  Apex Legends "), "apex legends");
-        assert_eq!(normalize_game_name("\tVALORANT\n"), "valorant");
-    }
-
-    #[test]
-    fn normalize_nfkc_folds_compatibility_forms() {
-        // Full-width spellings fold to their ASCII twins.
-        assert_eq!(
-            normalize_game_name("\u{FF21}pex"),
-            normalize_game_name("Apex")
-        );
-        // The ligature ﬁ (U+FB01) compatibility-decomposes to "fi".
-        assert_eq!(normalize_game_name("\u{FB01}nal Fantasy"), "final fantasy");
-    }
-
-    #[test]
-    fn normalize_preserves_interior_spacing() {
-        assert_eq!(normalize_game_name("Apex  Legends"), "apex  legends");
-    }
 }

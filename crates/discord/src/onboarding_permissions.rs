@@ -106,8 +106,6 @@ impl MemberAccess {
                 };
                 evidence.push(value);
             }
-            // Sequential reads can disagree after a role change. Unusable
-            // evidence is retryable, not proof that the member is absent.
             Self::from_json(guild_id, user_id, &evidence[0], &evidence[1], &evidence[2])
                 .map(Some)
                 .ok_or(AccessUnavailable)
@@ -230,8 +228,6 @@ impl MemberAccess {
         if post && !matches!(kind, 0 | 2 | 5 | 13) {
             return Ok(false);
         }
-        // A voice recommendation promises the member can join, not just see
-        // the lobby. Posting and text/forum visibility keep their own contract.
         let needed = VIEW_CHANNEL
             | if post {
                 SEND_MESSAGES
@@ -333,7 +329,6 @@ mod tests {
 
     #[test]
     fn stage_lobby_connect_deny_is_not_recommended() {
-        // Discord requires Connect to join a stage channel (type 13) too.
         let channel = json!({"id":"12","guild_id":"22","type":13,"permission_overwrites":[
             {"id":"44","type":1,"allow":"0","deny":CONNECT.to_string()}
         ]});

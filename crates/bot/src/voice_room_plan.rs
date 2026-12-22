@@ -214,8 +214,6 @@ pub(crate) fn placement_order(input: &RoomPlanInput<'_>) -> Option<(Vec<Category
         RoomPosition::Above => PlacementSide::Above,
         RoomPosition::Below => PlacementSide::Below,
     };
-    // Ungrouped, each creator keeps its own block (creator, then its rooms
-    // oldest first): a new room joins the end of that block.
     let creator_id = input.creator.id.get();
     let own_rooms: Vec<Snowflake> = input
         .rooms
@@ -300,9 +298,6 @@ pub(crate) fn plan_room_diagnosed(
     input: &RoomPlanInput<'_>,
 ) -> Result<RoomChannelAttributes, RoomPlanError> {
     let settings = input.settings;
-    // The companion text channel (`settings.text_channels`) is not part of the
-    // voice-channel attributes: the worker creates it through the same
-    // per-guild queue (V9c), so the toggle never blocks room planning.
     let base_limit = match settings.default_limit {
         Some(limit) => u16::try_from(limit).map_err(|_| RoomHttpError::InvalidRequest)?,
         None => u16::try_from(input.creator.user_limit.unwrap_or(0))
@@ -384,9 +379,6 @@ pub(crate) fn plan_room_diagnosed(
             evaluated
         }
         RoomPermissionPlan::SyncToCategory => {
-            // Without Manage Roles the bot cannot set overrides at all, so it
-            // cannot honour a private default or the owner's extra access. Do
-            // not fall back to a public room.
             if initial.private {
                 return Err(permission_error(
                     input,

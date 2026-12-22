@@ -1,11 +1,3 @@
-/**
- * Keepalive integration for staging-only persisted remediation guard receipts.
- *
- * Synthetic DO/storage/TCP only; no Discord, database, Worker or secret is
- * contacted. Proves the receipt reflects the actual stored guard (read-back),
- * never claims success on storage failure, carries exact correlation, stays
- * public-safe, emits at most one per tick, and stays dark in production.
- */
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
@@ -167,7 +159,6 @@ test("staging emits one baseline receipt per tick reflecting the stored guard", 
     assert.equal(receipt.release, RELEASE_SHA);
     assert.equal(receipt.worker_version, ID);
     assert.ok(Number.isSafeInteger(receipt.evaluated_at_seconds));
-    // The receipt guard is the read-back stored guard, not a fresh object.
     assert.deepEqual(receipt.guard, h.values.get("two-bot:remediation"));
   }
 });
@@ -184,7 +175,6 @@ test("staging firing receipt recommends R1 with trigger correlation", async (t) 
   assert.deepEqual(receipts[0].guard, h.values.get("two-bot:remediation"));
 });
 
-// A deaf voice actor: the live view's not-ready age past the 120 s bound.
 function deafMetrics(age: number | undefined): () => string {
   return () => metricsBody()
     .split("\n")
@@ -211,8 +201,6 @@ test("staging deaf voice actor: takeover, frozen across a missing age, resumed o
   assert.ok(h.logs.some((row) => row.includes("REMEDIATION voice-live: same-sha-takeover")));
   const guardAfterTakeover = structuredClone(h.values.get("two-bot:remediation"));
 
-  // Past the cooldown, the scrape omits the optional age gauge: the alert is
-  // held, but the guard must not move and the receipt names the evidence hold.
   scrape = deafMetrics(undefined);
   clock += 1_801_000;
   await h.tick();
@@ -222,7 +210,6 @@ test("staging deaf voice actor: takeover, frozen across a missing age, resumed o
   assert.equal(gap.decision, "held-evidence");
   assert.deepEqual(h.values.get("two-bot:remediation"), guardAfterTakeover);
 
-  // A fresh age sample resumes progression from the untouched guard.
   scrape = deafMetrics(121);
   clock += 60_000;
   await h.tick();
@@ -248,22 +235,18 @@ test("a rejected scrape gap is not recovery: the stopped deaf scope needs a fres
   });
   const live = () => (h.values.get("two-bot:remediation") as { scopes: Record<string, typeof stopped> }).scopes["voice-live"];
 
-  // One observed quiet sample starts the clear clock.
   await h.tick();
   assert.equal(live().clearSinceSeconds, t0);
-  // A full window of rejected scrapes (a malformed age fails the whole scrape).
   scrape = () => deafMetrics(0)().replace("two_bot_voice_live_not_ready_seconds 0", "two_bot_voice_live_not_ready_seconds NaN");
   clock += 1_860_000;
   await h.tick();
   assert.ok(h.logs.some((row) => row.includes("two-bot metrics scrape failed")));
   assert.deepEqual(live(), stopped);
-  // The next observed quiet sample starts a fresh window instead of resetting.
   scrape = deafMetrics(0);
   clock += 60_000;
   await h.tick();
   assert.equal(live().suppressed, true);
   assert.equal(live().clearSinceSeconds, Math.floor(clock / 1000));
-  // And a refire right after is still stopped: no fresh takeover.
   scrape = deafMetrics(121);
   clock += 60_000;
   await h.tick();

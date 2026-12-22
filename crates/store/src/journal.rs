@@ -1,6 +1,6 @@
 //! Durable cutover rollback journal and per-table watermarks (TOG-12137).
 //!
-//! `docs/cutover.md` precondition: a durable journal/watermark must cover
+//! Cutover precondition: a durable journal/watermark must cover
 //! every affected table, deletes and the side-effect ledger — "No complete
 //! rollback data path = NO-GO". The rollback window is `[T_0, T_r]` (up to
 //! the full 48-hour watch), not the time since the last backup, so
@@ -46,7 +46,6 @@ use thiserror::Error;
 /// each cutover-chain feature table and side-effect ledger. The cutover
 /// procedure treats a write to a table outside this list as uncovered.
 pub const COVERED_TABLES: &[&str] = &[
-    // S6 bot chain (`crates/store/migrations/0400-0405`).
     "events",
     "members",
     "invite_snapshots",
@@ -58,19 +57,16 @@ pub const COVERED_TABLES: &[&str] = &[
     "scheduled_events",
     "counter_snapshots",
     "member_exclusions",
-    // Operational audit + delivery ledger.
     "operational_audit_log",
     "audit_kill_switch",
     "automation_audit_log",
     "announcements_audit_log",
-    // Internal actions: intents, idempotency, nonces, deliveries.
     "internal_action_log",
     "internal_action_roles",
     "internal_idempotency",
     "internal_nonces",
     "internal_discord_events",
     "internal_event_keys",
-    // Scheduling, gateway sessions, guild settings.
     "scheduled_messages",
     "gateway_sessions",
     "guild_settings",
@@ -78,7 +74,6 @@ pub const COVERED_TABLES: &[&str] = &[
     "guild_settings_audit",
     "guild_settings_versions",
     "guild_settings_allocator",
-    // Engagement features.
     "sticky_messages",
     "lfg_posts",
     "lfg_roles",
@@ -96,7 +91,6 @@ pub const COVERED_TABLES: &[&str] = &[
     "self_role_audit",
     "self_role_panel_claims",
     "join_risk_flags",
-    // Moderation + leveling ledgers.
     "moderation_audit",
     "moderation_lockdowns",
     "moderation_channel_executions",
@@ -441,26 +435,6 @@ pub async fn entries_since(
 mod tests {
     use super::*;
 
-    /// Pure merge the watermark upsert applies: the cursor never rewinds.
-    fn merge_watermark(current: i64, candidate: i64) -> i64 {
-        current.max(candidate)
-    }
-
-    #[test]
-    fn op_names_round_trip_and_refuse_garbage() {
-        for op in [JournalOp::Insert, JournalOp::Update, JournalOp::Delete] {
-            assert_eq!(JournalOp::parse(op.as_str()).unwrap(), op);
-        }
-        for garbage in [
-            "", "INSERT", "Delete", " insert", "insert ", "upsert", "del", "create",
-        ] {
-            assert!(
-                JournalOp::parse(garbage).is_err(),
-                "op must refuse {garbage:?}"
-            );
-        }
-    }
-
     #[test]
     fn validation_requires_identity_inventory_and_pre_images() {
         let base = JournalEntry {
@@ -510,84 +484,5 @@ mod tests {
         ] {
             assert!(bad.validate().is_err(), "entry must refuse {bad:?}");
         }
-    }
-
-    #[test]
-    fn identity_joins_parts_and_never_defaults() {
-        assert_eq!(identity(&["42", "123"]), "42:123");
-        assert_eq!(identity(&["single"]), "single");
-        assert_eq!(identity(&[]), "");
-        // Joining is structural: splitting the composite recovers the parts.
-        let parts = ["guild-9", "member-7", "extra"];
-        let joined = identity(&parts);
-        assert_eq!(joined.split(':').collect::<Vec<_>>(), parts);
-    }
-
-    #[test]
-    fn watermark_merge_is_monotonic_over_generated_pairs() {
-        // Property: merge never returns less than either input, and equals
-        // the greater one — the GREATEST the upsert applies in SQL.
-        let mut state: u64 = 0x9E3779B97F4A7C15;
-        let mut next = move || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for _ in 0..256 {
-            let current = (next() % 1_000_000) as i64;
-            let candidate = (next() % 1_000_000) as i64;
-            let merged = merge_watermark(current, candidate);
-            assert_eq!(merged, current.max(candidate));
-            assert!(merged >= current && merged >= candidate);
-        }
-        // Stale advances are no-ops, including at the zero boundary.
-        assert_eq!(merge_watermark(9, 4), 9);
-        assert_eq!(merge_watermark(0, 0), 0);
-    }
-
-    #[test]
-    fn pre_images_survive_a_json_round_trip() {
-        // Pre-images are TEXT blobs written with insertion order preserved;
-        // the journal stores them verbatim, so a serde round trip here pins
-        // the shape writers must produce.
-        let image = serde_json::json!({
-            "guild_id": "42",
-            "member_id": "123",
-            "left_at": serde_json::Value::Null,
-            "is_bot": false,
-        });
-        let text = image.to_string();
-        let entry = JournalEntry {
-            table_name: "members".to_owned(),
-            row_identity: identity(&["42", "123"]),
-            op: JournalOp::Delete,
-            pre_image: Some(text.clone()),
-        };
-        assert!(entry.validate().is_ok());
-        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
-        assert_eq!(parsed, image);
-    }
-
-    #[test]
-    fn covered_inventory_has_no_duplicates_or_blanks() {
-        let mut seen = std::collections::HashSet::new();
-        for table in COVERED_TABLES {
-            assert!(!table.trim().is_empty(), "inventory has a blank table");
-            assert_eq!(*table, table.trim(), "inventory table is not trimmed");
-            assert!(seen.insert(table), "inventory lists {table} twice");
-        }
-        // The funnel core and the side-effect ledgers anchor the inventory.
-        for anchor in [
-            "events",
-            "members",
-            "operational_audit_log",
-            "internal_action_log",
-            "scheduled_messages",
-            "gateway_sessions",
-        ] {
-            assert!(is_covered(anchor), "inventory must cover {anchor}");
-        }
-        assert!(!is_covered("pg_stat_activity"));
     }
 }

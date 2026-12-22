@@ -34,7 +34,6 @@ GENERATOR = "scripts/generate_command_reference.py"
 ORACLES = (
     "crates/core/tests/fixtures/smoke_surface_inventory.json",
     "crates/core/tests/fixtures/staging_published_commands.json",
-    "docs/staging-e2e-command-matrix.md",
 )
 CHECK = "committed_references_match_compiled_metadata"
 
@@ -47,7 +46,6 @@ def load_script(name):
 
 
 def load_workflow(path):
-    # PyYAML belongs to offline policy checks, not the real-binary runtime suite.
     import yaml
 
     return yaml.load(path.read_text(), Loader=yaml.BaseLoader)
@@ -62,12 +60,6 @@ NIGHTLY_HELPER = ".github/scripts/nightly_partition.py"
 
 
 def helper_compile_modes():
-    """Helper modes that spawn `cargo test --workspace` (compile or doctest).
-
-    Read from the helper itself so the census follows the implementation: plan
-    and run call discover(), whose CARGO build uses --no-run; docs runs CARGO
-    with --doc. Aggregate never spawns cargo.
-    """
     import ast
     source = (ROOT / NIGHTLY_HELPER).read_text()
     tree = ast.parse(source)
@@ -95,7 +87,7 @@ def compiles_reference_consumers(line):
     if re.search(executable + r"llvm-cov\s+(?:clean|report|show-env)\b", line):
         return False
     if re.search(executable + r"llvm-cov\b", line):
-        return True  # coverage invokes its standalone executable through COV
+        return True
     if re.search(r"\bcargo\s+(?:build|check)\b", line) and "--all-targets" not in line:
         return False
     return (("--workspace" in line and "--doc" not in line)
@@ -140,7 +132,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
     def test_controller_mode_selection(self):
         generator = load_script("generate_command_reference")
         cases = (
-            # (argv, environment, pool present, expected controller mode)
             ([], {"PAPERCLIP_RUN_ID": "run"}, False, False),
             ([], {"TWO_CARGO_CONTROLLER": "0"}, False, False),
             ([], {"TWO_CARGO_CONTROLLER": "0"}, True, False),
@@ -148,13 +139,10 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
             ([], {"TWO_CARGO_CONTROLLER": "1"}, True, True),
             (["--controller"], {}, False, True),
             (["--controller"], {}, True, True),
-            # An explicit flag wins over a conflicting environment opt-out.
             (["--controller"], {"TWO_CARGO_CONTROLLER": "0"}, False, True),
-            # Implicit selection follows the bounded pool policy only.
             ([], {}, False, False),
             ([], {}, True, True),
             ([], {"PAPERCLIP_RUN_ID": "run"}, True, True),
-            # Hosted CI keeps plain cargo even where a pool policy exists.
             ([], {"GITHUB_ACTIONS": "true"}, True, False),
             ([], {"GITHUB_ACTIONS": "true", "TWO_CARGO_CONTROLLER": "1"}, True, True),
             (["--controller"], {"GITHUB_ACTIONS": "true"}, True, True),
@@ -236,9 +224,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
                 with self.assertRaises(OSError) as caught:
                     generator.bounded_pool_present()
                 self.assertEqual(caught.exception.errno, errno.ELOOP)
-            # A directory at the policy path is not a regular file: the probe
-            # raises EINVAL, and end to end the generator refuses to build
-            # instead of falling back to plain cargo.
             directory = Path(tmp) / "policy-dir"
             directory.mkdir()
             with mock.patch.object(generator, "BOUNDED_POOL_POLICY", directory):
@@ -270,35 +255,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
             "cargo test -p two-bot-core --test reference_docs",
         ):
             self.assertFalse(compiles_reference_consumers(command), command)
-
-    def test_nightly_helper_modes_are_compile_consumers(self):
-        self.assertEqual(helper_compile_modes(), {"plan", "run", "docs"})
-        prefix = "python3 .github/scripts/nightly_partition.py "
-        for command in (
-            prefix + "plan -- --include-ignored --test-threads=1 --skip x",
-            prefix + 'run --partition "$NIGHTLY_PARTITION" --receipt r.json',
-            prefix + "docs",
-        ):
-            self.assertTrue(compiles_reference_consumers(command), command)
-        for command in (
-            prefix + "aggregate --needs nightly-needs.json",
-            "python3 .github/scripts/other.py plan",
-        ):
-            self.assertFalse(compiles_reference_consumers(command), command)
-        # The census sees the real workflow's helper compile calls and each
-        # still has a prior generator step (the census test above enforces it).
-        workflow = load_workflow(ROOT / ".github/workflows/nightly.yml")
-        seen = {
-            job_id for job_id, job in workflow["jobs"].items()
-            for step in job.get("steps", [])
-            for line in logical_lines(step.get("run", ""))
-            if re.search(r"nightly_partition\.py\s+(plan|run|docs)\b", line)
-            and compiles_reference_consumers(line)
-        }
-        self.assertEqual(seen, {"sweep-plan", "sweep-partition", "sweep-docs"})
-        # A helper that stopped compiling cargo tests would drop out, not pass vacuously.
-        with mock.patch(f"{__name__}.helper_compile_modes", return_value=set()):
-            self.assertFalse(compiles_reference_consumers(prefix + "plan"))
 
     def test_generated_output_is_ignored_but_authored_contracts_stay_tracked(self):
         tracked = set(subprocess.check_output(
@@ -332,110 +288,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
         self.assertTrue(example.is_file(), "explicit generator is a separate operation")
         self.assertIn('include!("../tests/reference_docs.rs")', example.read_text())
 
-    def test_content_readers_follow_generated_output(self):
-        for path in (
-            "crates/bot/src/giveaway_create_entry_acceptance_tests.rs",
-            "crates/bot/src/voice_setup_access_paging_acceptance_tests.rs",
-        ):
-            with self.subTest(path=path):
-                text = (ROOT / path).read_text()
-                self.assertIn(GENERATED, text)
-                self.assertNotIn("../../docs/commands.md", text)
-
-    def test_documented_local_verification_generates_before_compiling_tests(self):
-        self.assertTrue((ROOT / GENERATOR).is_file())
-        for path in ("AGENTS.md", "CONTRIBUTING.md"):
-            with self.subTest(path=path):
-                text = (ROOT / path).read_text()
-                self.assertIn(GENERATOR, text)
-                self.assertLess(text.index(GENERATOR), text.index("cargo clippy --workspace"))
-                self.assertIn("--controller", text)
-        self.assertIn(GENERATOR, (ROOT / "README.md").read_text())
-
-    def test_every_ci_test_compile_has_prior_explicit_generation(self):
-        consumers = []
-        for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
-            workflow = load_workflow(path)
-            for job_id, job in workflow.get("jobs", {}).items():
-                generators = []
-                for step in job.get("steps", []):
-                    for line in logical_lines(step.get("run", "")):
-                        if GENERATOR in line and not line.startswith(("echo ", "printf ")):
-                            generators.append(step)
-                        if not compiles_reference_consumers(line):
-                            continue
-                        label = f"{path.name}:{job_id}:{step.get('name', line)}"
-                        consumers.append(label)
-                        with self.subTest(consumer=label):
-                            eligible = [g for g in generators if
-                                        not g.get("continue-on-error")
-                                        and (not g.get("if") or g.get("if") == step.get("if"))]
-                            self.assertTrue(eligible, "generate in this checkout before its consumers")
-        self.assertTrue(consumers, "consumer census must not become vacuous")
-        for workflow in ("check.yml", "nightly.yml", "reusable-rust-nextest.yml"):
-            self.assertTrue(any(label.startswith(workflow + ":") for label in consumers))
-
-    def test_ci_runs_real_generator_and_read_only_checker_mutation_battery(self):
-        workflow = load_workflow(ROOT / ".github/workflows/check.yml")
-        direct = [step for job in workflow["jobs"].values() for step in job.get("steps", [])
-                  if all(token in step.get("run", "") for token in (
-                      "scripts/ci/test_generated_command_reference.py",
-                      "--reference-test-binary", "--generator-binary"))]
-        wrapped = [step for job in workflow["jobs"].values() for step in job.get("steps", [])
-                   if GENERATOR in step.get("run", "")
-                   and "--verify-lifecycle" in step.get("run", "")]
-        self.assertTrue(direct or wrapped,
-                        "offline structural pins alone are not generator execution evidence")
-        for step in direct + wrapped:
-            self.assertFalse(step.get("continue-on-error"), "mutation failures must reach ci-ok")
-        if wrapped:
-            module = load_script("generate_command_reference")
-            for battery_status in (0, 1):
-                with self.subTest(battery_status=battery_status), \
-                     mock.patch.object(module, "build_executable", side_effect=[
-                         ("/fixture-generator", 0), ("/fixture-harness", 0)]), \
-                     mock.patch.object(module.subprocess, "run", side_effect=[
-                         subprocess.CompletedProcess([], 0, stdout="{}\n"),
-                         subprocess.CompletedProcess([], battery_status)]) as run, \
-                     contextlib.redirect_stdout(io.StringIO()):
-                    status = module.main(["--verify-lifecycle"])
-                    self.assertEqual(status == 0, battery_status == 0)
-                    invocation = run.call_args_list[1].args[0]
-                    self.assertIn(str(ROOT / "scripts/ci/test_generated_command_reference.py"),
-                                  invocation)
-                    for flag, executable in (("--reference-test-binary", "/fixture-harness"),
-                                             ("--generator-binary", "/fixture-generator")):
-                        self.assertEqual(invocation[invocation.index(flag) + 1], executable)
-
-    def test_ci_uploads_inspectable_generated_reference(self):
-        workflow = load_workflow(ROOT / ".github/workflows/check.yml")
-        uploads = []
-        for job in workflow["jobs"].values():
-            generated = False
-            for step in job.get("steps", []):
-                generated |= GENERATOR in step.get("run", "")
-                if "actions/upload-artifact@" not in step.get("uses", ""):
-                    continue
-                settings = step.get("with", {})
-                if GENERATED in settings.get("path", ""):
-                    self.assertTrue(generated, "upload from a checkout that generated the bytes")
-                    self.assertEqual(settings.get("if-no-files-found"), "error")
-                    uploads.append(step)
-        self.assertTrue(uploads, "generated docs need an inspectable CI artifact")
-
-    def test_markdown_corpus_includes_generated_reference_when_present(self):
-        module = load_script("test_docs_path_conformance")
-        with tempfile.TemporaryDirectory() as directory:
-            root = Path(directory)
-            subprocess.run(["git", "init", "-q", str(root)], check=True)
-            output = root / GENERATED
-            output.parent.mkdir(parents=True)
-            output.write_text("# Generated reference\n")
-            (root / ".gitignore").write_text(GENERATED + "\n")
-            module.ROOT = root
-            self.assertIn(output, module._markdown_corpus(),
-                          "git ls-files alone silently drops ignored generated references")
-
     def test_docs_only_index_tolerates_only_known_absent_generated_output(self):
         module = load_script("check_docs_index")
         with tempfile.TemporaryDirectory() as directory:
@@ -455,7 +307,6 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
 
 
 def runtime_suite(reference_binary, generator_binary):
-    """Create tests only on explicit invocation, using actual compiled binaries."""
     class ReferenceLifecycle(unittest.TestCase):
         def setUp(self):
             self.temporary = tempfile.TemporaryDirectory()

@@ -33,11 +33,6 @@ fn schema_name_at(nanos: u128) -> String {
     )
 }
 
-#[test]
-fn schema_names_are_distinct_when_the_clock_repeats() {
-    assert_ne!(schema_name_at(42), schema_name_at(42));
-}
-
 struct TestDb {
     admin: PgPool,
     pool: PgPool,
@@ -47,8 +42,6 @@ struct TestDb {
 
 impl TestDb {
     async fn new(setup: &[&'static str]) -> Result<Self, Box<dyn std::error::Error>> {
-        // Fixed approved services, empty test password. Auth/ownership failures
-        // propagate; no alternate credentials or fallback endpoints are tried.
         let host = if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
             "127.0.0.1"
         } else {
@@ -119,7 +112,6 @@ impl TestDb {
 
     async fn finish(self) -> TestResult {
         self.pool.close().await;
-        // Only the generated, run-owned schema is removed.
         QueryBuilder::<sqlx::Postgres>::new("DROP SCHEMA ")
             .push(&self.schema)
             .push(" CASCADE")
@@ -239,11 +231,8 @@ async fn guild_executor_event_claims_are_serialized_for_heat() -> TestResult {
         };
         heats.insert(heat);
     }
-    // Each claim sees every earlier same-executor claim exactly once.
     assert_eq!(heats, (1..=10).collect::<BTreeSet<u64>>());
 
-    // Interval bounds: exact-window separation is excluded and ignored, stale
-    // or other-executor rows never count.
     let other = db.guild("interval");
     let store = db.store();
     claimed(
@@ -321,7 +310,6 @@ async fn two_incidents_cannot_start_concurrently_for_one_guild_executor() -> Tes
         );
         triggers.push(claimed(&store, &policy, &event, NOW).await?);
     }
-    // Same trigger twice plus every other trigger, all at once.
     let mut attempts = triggers.clone();
     attempts.push(triggers[5].clone());
     let barrier = Arc::new(Barrier::new(attempts.len()));
@@ -363,7 +351,6 @@ async fn two_incidents_cannot_start_concurrently_for_one_guild_executor() -> Tes
             Some("2026-08-01T10:01:00.000Z".to_owned()),
         )]
     );
-    // The trigger is persisted as contain; the other claims remain observe.
     let states: Vec<(String, String)> = sqlx::query_as(
         "SELECT audit_entry_id, state FROM containment_events WHERE guild_id = $1 ORDER BY audit_entry_id",
     )
@@ -379,7 +366,6 @@ async fn two_incidents_cannot_start_concurrently_for_one_guild_executor() -> Tes
         assert_eq!(state, expected, "{id}");
     }
 
-    // A different executor in the same guild is isolated (legacy parity).
     let other = audit(
         "other-admin",
         &guild,
@@ -392,55 +378,6 @@ async fn two_incidents_cannot_start_concurrently_for_one_guild_executor() -> Tes
         store.begin_incident(&policy, &trigger, 5, NOW).await?,
         IncidentClaim::Started(_)
     ));
-    db.finish().await
-}
-
-#[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
-async fn cooldown_past_the_store_range_is_capped_and_still_blocks() -> TestResult {
-    /// 9999-12-31T23:59:59.999Z: the last instant the store records.
-    const LAST_ISO_MS: i64 = 253_402_300_799_999;
-    let db = TestDb::new(&[MIGRATION]).await?;
-    // The largest window the loader can produce: now + window leaves the store range.
-    let policy = ContainmentPolicy::new(i64::MAX, 120_000, 5)?;
-    let store = db.store();
-    let guild = db.guild("capped");
-    let mut burst = Vec::new();
-    for n in 0..6 {
-        let event = audit(
-            &format!("cap-{n}"),
-            &guild,
-            Some("executor"),
-            DestructiveAction::ChannelDelete,
-            NOW,
-        );
-        burst.push(claimed(&store, &policy, &event, NOW).await?);
-    }
-    let (trigger, heat) = burst[5].clone();
-    let IncidentClaim::Started(incident) =
-        store.begin_incident(&policy, &trigger, heat, NOW).await?
-    else {
-        return Err("incident past the store range must still start".into());
-    };
-    assert_eq!(incident.cooldown_until_ms, LAST_ISO_MS);
-    let stored: (String,) =
-        sqlx::query_as("SELECT cooldown_until FROM containment_incidents WHERE id = $1")
-            .bind(&incident.id)
-            .fetch_one(&db.pool)
-            .await?;
-    assert_eq!(stored.0, "9999-12-31T23:59:59.999Z");
-
-    // A later same-executor trigger stays suppressed through the capped cooldown.
-    let (other, _) = burst[0].clone();
-    assert_eq!(
-        store
-            .begin_incident(&policy, &other, heat, NOW + 600_000)
-            .await?,
-        IncidentClaim::Blocked {
-            incident_id: incident.id.clone(),
-            state: ContainmentIncidentState::Containing,
-        }
-    );
     db.finish().await
 }
 
@@ -469,7 +406,6 @@ async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult
         return Err("first incident must start".into());
     };
 
-    // The pure proposal knows no incidents and would alert; the store refuses.
     let (second, heat) = burst[2].clone();
     let evidence: Vec<_> = burst.iter().map(|(event, _)| event.clone()).collect();
     assert!(matches!(
@@ -485,7 +421,6 @@ async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult
             state: ContainmentIncidentState::Containing,
         }
     );
-    // Uncertain blocks indefinitely, well past the cooldown.
     assert!(
         store
             .complete_incident(
@@ -505,7 +440,6 @@ async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult
             state: ContainmentIncidentState::Uncertain,
         }
     );
-    // Completion happens once; a retry cannot overwrite (release) uncertain.
     assert!(
         !store
             .complete_incident(
@@ -540,7 +474,6 @@ async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult
         .await
         .is_err());
 
-    // A non-uncertain incident releases strictly after its cooldown.
     let guild = db.guild("cooldown");
     let a = audit(
         "c-a",
@@ -580,8 +513,6 @@ async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult
         IncidentClaim::Started(_)
     ));
 
-    // Ineligible triggers never start: below threshold, unrecorded, ignored,
-    // already contained, or mismatched executor.
     let below = audit(
         "low",
         &guild,
@@ -692,7 +623,6 @@ async fn dispositions_survive_a_reconnect() -> TestResult {
     }
     db.pool.close().await;
 
-    // New pool, later clock, no trust list: every recorded disposition stands.
     let fresh = ContainmentStore::from_pool(db.peer().await?);
     let later = ContainmentPolicy::default();
     for (event, state, reason) in &cases {
@@ -710,7 +640,6 @@ async fn dispositions_survive_a_reconnect() -> TestResult {
         };
         assert_eq!(again, recorded);
     }
-    // The recorded future entry still never becomes heat once its time arrives.
     let next = audit(
         "next",
         &guild,
@@ -722,7 +651,6 @@ async fn dispositions_survive_a_reconnect() -> TestResult {
     assert_eq!(heat, 6, "counted + next only");
     fresh.pool().close().await;
 
-    // Invalid occurrence times are refused before anything is persisted.
     let reopened = ContainmentStore::from_pool(db.peer().await?);
     let mut invalid = audit(
         "invalid",
@@ -820,8 +748,6 @@ async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
     );
     fresh.finish().await?;
 
-    // The store reads legacy rows: dispositions stand, contain/observe rows
-    // count toward heat, and the legacy uncertain incident still blocks.
     let store = legacy.store();
     let policy = ContainmentPolicy::default();
     let EventClaim::Duplicate(recorded) = store

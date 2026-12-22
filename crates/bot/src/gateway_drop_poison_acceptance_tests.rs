@@ -28,9 +28,6 @@ fn connection_guard_drop(poisoned: bool) {
         .with_live_source({
             let entered = Arc::clone(&holder_entered);
             move || {
-                // ensure_actor resolves settings while holding actors. This
-                // public seam poisons the actual library mutex, without a
-                // production test hook or an imitation VoiceEventSink.
                 entered.store(true, Ordering::Release);
                 std::panic::panic_any("poison the real actors holder");
             }
@@ -85,15 +82,11 @@ fn connection_guard_drop(poisoned: bool) {
     collector.observe_join(100, 300, joined_at);
     let sink: Arc<dyn VoiceEventSink> = runtime.clone();
     let guard = VoiceConnectionGuard(Some(sink));
-    // The poison counter series is process-global: hold the shared lock so
-    // this drop cannot land inside a counter test's delta window.
     let outcome = {
         let _serial = DROP_POISON_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| drop(guard)))
     };
     let after = two_bot_core::funnel::now_millis_for_test();
-    // End the play interval well after disconnect. An omitted/aborted
-    // close_all_opens would incorrectly credit the offline gap as voice time.
     let stopped_at = after + 60_000;
     collector.observe_presence(
         100,

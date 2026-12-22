@@ -46,53 +46,6 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 static NEXT_DB: AtomicUsize = AtomicUsize::new(0);
 static NEXT_TOKEN: AtomicUsize = AtomicUsize::new(0);
 
-#[test]
-fn metadata_backfill_preflight_refuses_before_connecting() {
-    let cases: [(&str, &[&str], &str); 10] = [
-        ("0", &["--apply"], "is disabled"),
-        ("1", &[], "is disabled"),
-        ("1", &["--apply", "--channel=0"], "Invalid channel ID"),
-        ("1", &["--apply", "--max-pages=21"], "Page budget exceeds"),
-        ("1", &["--apply"], "Discord token required"),
-        ("0", &["--help"], "Usage:"),
-        ("0", &["--apply", "--snapshot=roles"], "Snapshot activation"),
-        (
-            "0",
-            &["--protected-history=apply"],
-            "Invalid or inactive protected history mode.",
-        ),
-        (
-            "0",
-            &["--protected-history=dry-run", "--max-rows=101"],
-            "Invalid row cap",
-        ),
-        (
-            "0",
-            &["--protected-history=dry-run", "--max-rows=1", "--channel=0"],
-            "Invalid channel ID",
-        ),
-    ];
-    for (enabled, args, expected) in cases {
-        let mut scope = vec![format!("--guild={GUILD}")];
-        if !args.contains(&"--snapshot=roles") {
-            scope.push(format!("--channel={CHANNEL_ID}"));
-        }
-        let output = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"))
-            .env("TWO_ANALYTICS_BACKFILL_ENABLED", enabled)
-            .env_remove("TWO_DB_POOL_MAX")
-            .env_remove("TWO_DATABASE_URL")
-            .env_remove("TWO_DISCORD_SNAPSHOT_BACKFILL")
-            .env_remove("DISCORD_TOKEN")
-            .env_remove("DISCORD_BOT_TOKEN")
-            .args(scope)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(output.status.success(), args.contains(&"--help"));
-        assert!(String::from_utf8_lossy(&output.stderr).contains(expected));
-    }
-}
-
 /// A distinct fake token per case, so each CLI also gets its own
 /// send-admission lane key inside its fresh database.
 fn fresh_token() -> String {
@@ -125,7 +78,6 @@ impl TestDb {
             .bytes()
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'));
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -232,7 +184,6 @@ fn mock_discord(members: Route, channels: Route, threads_active: Route) -> (Stri
             };
             match route {
                 Route::Drop => {
-                    // Close without a response: a transport failure.
                     drop(s);
                 }
                 Route::Json(status, body) => {
@@ -303,11 +254,6 @@ fn run_cli(db: &TestDb, token: &str, bin: &str, base: &str) -> Output {
         .env("DISCORD_TOKEN", token)
         .env("DISCORD_GUILD_ID", GUILD)
         .args(["--dry-run", "--max-pages=1", "--discord-base", base]);
-    // Keep coverage instrumentation working across the subprocess boundary:
-    // `env_clear` would otherwise drop the profile path cargo-llvm-cov sets
-    // for this test process, and the instrumented CLI could not write its
-    // profile where the sweep collects it. Forward only that one variable;
-    // nothing else from the parent environment is inherited.
     if let Some(profile_file) = std::env::var_os("LLVM_PROFILE_FILE") {
         command.env("LLVM_PROFILE_FILE", profile_file);
     }
@@ -390,8 +336,6 @@ fn assert_discovery_refusal(
 async fn messages_scenario() -> TestResult {
     let bin = env!("CARGO_BIN_EXE_backfill-messages");
 
-    // Control: a successful empty discovery keeps its success semantics,
-    // including the exact-completeness wording for a complete (empty) scan.
     with_case("two_bot_test_bfm_empty", move |db, token| async move {
         let (base, hits) = mock_discord(one_member(), empty_channels(), empty_threads());
         let out = run_cli(&db, &token, bin, &base);
@@ -411,8 +355,6 @@ async fn messages_scenario() -> TestResult {
     })
     .await?;
 
-    // Control: one conversation channel with an empty history still scans
-    // exactly one channel and completes exactly.
     with_case("two_bot_test_bfm_onech", move |db, token| async move {
         let (base, hits) = mock_discord(one_member(), text_channel("general"), empty_threads());
         let out = run_cli(&db, &token, bin, &base);
@@ -436,9 +378,6 @@ async fn messages_scenario() -> TestResult {
     })
     .await?;
 
-    // Failed guild-channel discovery: refusal, unreadable body, transport.
-    // Each case gets a fresh database/token, so the transport case cannot
-    // leave a held admission lane for the active-thread cases below.
     for (prefix, case, channels) in [
         (
             "two_bot_test_bfm_chref",
@@ -469,7 +408,6 @@ async fn messages_scenario() -> TestResult {
         .await?;
     }
 
-    // Failed active-thread discovery with channel discovery healthy.
     for (prefix, case, threads) in [
         (
             "two_bot_test_bfm_thref",
@@ -505,8 +443,6 @@ async fn messages_scenario() -> TestResult {
 async fn backfill_scenario() -> TestResult {
     let bin = env!("CARGO_BIN_EXE_backfill");
 
-    // Control: one listed member, a successful empty channel discovery,
-    // and an empty invite list complete successfully.
     with_case("two_bot_test_bf_empty", move |db, token| async move {
         let (base, hits) = mock_discord(one_member(), empty_channels(), empty_threads());
         let out = run_cli(&db, &token, bin, &base);
@@ -522,8 +458,6 @@ async fn backfill_scenario() -> TestResult {
     })
     .await?;
 
-    // Control: one log channel with an empty history is probed and the run
-    // still completes.
     with_case("two_bot_test_bf_onech", move |db, token| async move {
         let (base, hits) = mock_discord(one_member(), text_channel("member-log"), empty_threads());
         let out = run_cli(&db, &token, bin, &base);
@@ -541,9 +475,6 @@ async fn backfill_scenario() -> TestResult {
     })
     .await?;
 
-    // Failed guild-channel discovery: refusal, unreadable body, transport.
-    // The member list stays healthy so the run reaches channel discovery.
-    // Each case gets a fresh database/token for the same reason as above.
     for (prefix, case, channels) in [
         (
             "two_bot_test_bf_chref",

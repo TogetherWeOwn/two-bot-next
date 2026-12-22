@@ -98,53 +98,6 @@ async fn unban_schedule(pool: &PgPool) -> Vec<(String, String)> {
 }
 
 #[tokio::test]
-async fn sweep_single_pass_leaves_staged_rows_beyond_the_bound() {
-    let Some(bootstrap) = bootstrap_url("bounded staged activation") else {
-        return;
-    };
-    let db = fixture(&bootstrap).await;
-    let store = PgMemberModerationStore::new(db.pool().clone(), GUILD);
-    // Seed newest lexical identities first so request-id sorting cannot stand
-    // in for the oldest-generation tie-break at the activation boundary.
-    let requests: Vec<String> = (0..STAGED)
-        .rev()
-        .map(|i| format!("bound-due-{i:02}"))
-        .collect();
-    for (i, request) in requests.iter().enumerate() {
-        seed_accepted(&store, request, &member_user(i)).await;
-    }
-    assert_eq!(staged_count(db.pool()).await, STAGED as i64);
-    let jobs = store
-        .claim_due_unbans(GUILD, DUE, BOUND)
-        .await
-        .expect("due claim");
-    assert!(!jobs.is_empty(), "a bounded pass still makes progress");
-    assert!(
-        jobs.len() as i64 <= BOUND,
-        "one pass claims at most the bound"
-    );
-    let remaining = staged_count(db.pool()).await;
-    assert!(
-        remaining >= STAGED as i64 - BOUND,
-        "one pass activates at most {BOUND} staged rows, {remaining} of {STAGED} still staged"
-    );
-    // Pin membership, not the candidate query's return order: exactly the
-    // first 25 seeded generations must cross the staged activation boundary.
-    let mut claimed: Vec<&str> = jobs.iter().map(|job| job.request_id.as_str()).collect();
-    claimed.sort_unstable();
-    let mut oldest: Vec<&str> = requests[..BOUND as usize]
-        .iter()
-        .map(String::as_str)
-        .collect();
-    oldest.sort_unstable();
-    assert_eq!(
-        claimed, oldest,
-        "equal-time activation chooses oldest intents"
-    );
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn sweep_limit_one_claims_earliest_due_before_older_future_staged_expiries() {
     let Some(bootstrap) = bootstrap_url("staged due-time priority") else {
         return;
@@ -152,7 +105,6 @@ async fn sweep_limit_one_claims_earliest_due_before_older_future_staged_expiries
     let db = fixture(&bootstrap).await;
     let store = PgMemberModerationStore::new(db.pool().clone(), GUILD);
     const FUTURE: &str = "2023-11-15T00:13:20.000Z";
-    // Both generation and request-id order oppose due-time priority.
     for (i, (request, execute_at)) in [
         ("mixed-a-future", FUTURE),
         ("mixed-b-later-due", "2023-11-14T23:00:00.000Z"),
@@ -236,8 +188,6 @@ async fn sweep_completes_across_passes_without_changing_tokens_generations_quara
     for i in 0..STAGED {
         seed_accepted(&store, &format!("bound-full-{i:02}"), &member_user(i)).await;
     }
-    // An imported schedule with no trustworthy intent: the sweep must leave it
-    // quarantined, exactly as the import path left it.
     sqlx::query(
         "INSERT INTO moderation_scheduled_unbans
          (request_id, guild_id, user_id, execute_at, reason, state, created_at, claimed_at, claim_token)

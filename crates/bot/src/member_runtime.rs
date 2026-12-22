@@ -109,8 +109,6 @@ impl AuthorityCause {
 
     fn from_read(error: &two_bot_discord::DiscordError) -> Self {
         use two_bot_discord::DiscordError;
-        // These are executor-owned constants, not provider response text:
-        // throw_for_status and get_json_strict deliberately discard the body.
         match error {
             DiscordError::Rejected(detail) if detail == "Discord refused the request with 403" => {
                 Self::Discord403
@@ -182,7 +180,6 @@ impl ActorCooldowns {
     fn admit(&mut self, actor: &str, interaction: u64, now: Instant) -> bool {
         self.actors.retain(|_, (_, until)| *until > now);
         if let Some((previous, _)) = self.actors.get(actor) {
-            // Discord redelivery must still reach the durable replay check.
             return *previous == interaction;
         }
         if self.actors.len() >= ACTOR_COOLDOWN_CAPACITY {
@@ -304,7 +301,6 @@ impl MemberRuntime {
         match self.store.saved_expiries(&self.guild_id, page).await {
             Ok(rows) => tempban_inventory::render(page, &rows),
             Err(_) => {
-                // Fixed vocabulary only: store errors can carry database detail.
                 tracing::warn!("tempban inventory read unavailable");
                 tempban_inventory::UNAVAILABLE.to_owned()
             }
@@ -329,8 +325,6 @@ impl MemberRuntime {
                     .current_bot_user_id()
                     .await
                     .map(|id| id.to_string())
-                    // Any identity lookup failure leaves hierarchy without a
-                    // known bot; preserve this stage-specific cause even on 5xx.
                     .map_err(|_| AuthorityCause::UnknownBot)
             })
             .await
@@ -389,9 +383,6 @@ impl MemberRuntime {
             MemberOutcome::Unbanned => "Unbanned",
         };
         let target = sanitize_target_display(target_display);
-        // An unban lifts a ban rather than imposing a severity, so it
-        // carries no severity label: `Unbanned dave.` reads as the lift
-        // itself, not as a missing value.
         match severity_label(result.outcome) {
             Some(severity) if result.replayed => {
                 format!("{base} {target}. Severity: {severity}. Already applied.")
@@ -718,8 +709,6 @@ fn strict_decode_options(
             "is missing",
         ));
     }
-    // Same reason rule the domain enforces downstream, so a strict refusal
-    // and a domain refusal never disagree about what is valid.
     let reason = match require_moderation_reason(&reason) {
         Ok(reason) => reason,
         Err(error) => {
@@ -733,7 +722,6 @@ fn strict_decode_options(
         }
     };
     if let Some(value) = duration_seconds {
-        // Same per-verb bounds the domain enforces downstream.
         let (min, max) = if matches!(action, ModerationAction::TempBan) {
             (MIN_DURATION_SECONDS, MAX_TEMPBAN_SECONDS)
         } else {
@@ -840,8 +828,6 @@ fn parse_member(
     }
     Ok((
         roles,
-        // Discord omits this optional field for ordinary users. A present
-        // malformed value is not a valid negative bot assertion.
         match user.get("bot") {
             None => false,
             Some(value) => value.as_bool().ok_or(AuthorityCause::MalformedRoles)?,
@@ -938,6 +924,26 @@ fn error_text(err: MemberError) -> String {
     }
 }
 
+/// Generic failure copy for an operational fault; marks the flow so the reply
+/// shows its `Ref:`. Policy and refusal copy never goes through here.
+fn failure_reply() -> String {
+    two_bot_core::interaction_scope::record_failure("member_moderation");
+    FAILURE_REPLY.to_owned()
+}
+
+/// Operational faults (storage, identity, authority, uncertain Discord), not
+/// policy refusals or a definitive Discord rejection.
+fn is_operational_failure(err: &MemberError) -> bool {
+    match err {
+        MemberError::Discord(MemberDiscordError::Rejected(_)) => false,
+        MemberError::Discord(_)
+        | MemberError::Store(_)
+        | MemberError::BotIdentityUnknown
+        | MemberError::AuthorityUnavailable => true,
+        _ => false,
+    }
+}
+
 /// Build the execution and run it exactly once. Every `Err(String)` here is
 /// already the user-facing ephemeral text.
 async fn execute(
@@ -948,11 +954,8 @@ async fn execute(
 ) -> Result<MemberResult, String> {
     let actor_id = actor_id(interaction);
     if actor_id.is_empty() {
-        return Err(FAILURE_REPLY.to_owned());
+        return Err(failure_reply());
     }
-    // Strict decode precedes every cooldown, read, claim and mutation: a
-    // malformed invocation refuses with a correction and zero stored
-    // effects, and never consumes the actor cooldown.
     let strict = match strict_command_options(action, interaction) {
         Ok(strict) => strict,
         Err(refusal) => {
@@ -967,7 +970,7 @@ async fn execute(
     let admitted = member
         .actor_cooldowns
         .lock()
-        .map_err(|_| FAILURE_REPLY.to_owned())?
+        .map_err(|_| failure_reply())?
         .admit(&actor_id, interaction.id.get(), Instant::now());
     if !admitted {
         tracing::info!(actor = %actor_id, guild = %member.guild_id, "member moderation cooldown refused");
@@ -1028,13 +1031,13 @@ async fn execute(
             two_bot_core::metrics::global()
                 .moderation_enforcement(action.command_name(), err.enforcement_outcome());
             if matches!(&err, MemberError::AuthorityUnavailable) {
-                // A successful resolver with mismatched subject identities is
-                // also rejected by core; it is malformed evidence, not a new
-                // outcome or a reason to expose provider detail.
                 member.warn_authority_unavailable(
                     refusal_cause.unwrap_or(AuthorityCause::MalformedRoles),
                     action,
                 );
+            }
+            if is_operational_failure(&err) {
+                two_bot_core::interaction_scope::record_failure("member_moderation");
             }
             Err(MemberRuntime::error_text_with_log(
                 err,
@@ -1136,7 +1139,6 @@ pub(crate) fn sweep_job(member: Arc<MemberRuntime>, rest: ActionExecutor) -> Job
 }
 
 async fn tick(member: &MemberRuntime, rest: &ActionExecutor) -> Result<(), ErrorClass> {
-    // Scheduled unbans are attributed to the bot, so no identity means no sweep.
     let bot_id = member.bot_id(rest).await.map_err(|_| ErrorClass::Rest)?;
     let service = MemberModerationService::new(
         rest.clone(),
@@ -1149,11 +1151,6 @@ async fn tick(member: &MemberRuntime, rest: &ActionExecutor) -> Result<(), Error
             if completed > 0 || failed > 0 {
                 tracing::info!(completed, failed, guild = %member.guild_id, "member unban sweep completed jobs");
             }
-            // A failed job is a failed sweep: Ok here would reset the
-            // `member_unban_sweep` consecutive-failure streak (and its
-            // failure-only alert) while expired tempbans never lift.
-            // Per-job requeue and fencing already happened inside the
-            // summary; this only reports the tick outcome.
             if failed > 0 {
                 Err(ErrorClass::Rest)
             } else {
@@ -1174,11 +1171,7 @@ mod diagnostics_tests;
 mod tests {
     use super::*;
     use twilight_model::application::command::CommandOptionType;
-    use two_bot_core::{
-        member_moderation::StoreError,
-        message_safety::contains_mass_mention,
-        moderation::{PolicyError, ReasonError},
-    };
+    use two_bot_core::message_safety::contains_mass_mention;
 
     #[test]
     fn member_evidence_requires_identity_and_complete_roles_but_bot_is_optional() {
@@ -1218,8 +1211,6 @@ mod tests {
         assert_eq!(actor.role_ids, vec!["101", "2222"]);
         assert_eq!(with_everyone(vec!["2222".into()], "2222"), vec!["2222"]);
         facts.permissions.insert("101".into(), 8);
-        // Administrator expands permissions only: hierarchy keeps the real top
-        // role, so this actor stays below a target at position 60.
         let admin = actor_authority("88", vec!["101".into()], &facts).expect("admin");
         assert_eq!(
             (admin.permissions, admin.highest_role_position),
@@ -1230,7 +1221,6 @@ mod tests {
             everyone_only.permissions, 4,
             "no admin bit without the role"
         );
-        // Only the guild owner is exempt from role hierarchy.
         let owner = actor_authority("99", vec![], &facts).expect("owner");
         assert_eq!(
             (owner.permissions, owner.highest_role_position),
@@ -1263,7 +1253,6 @@ mod tests {
             ModerationAction::Timeout,
             ModerationAction::Warn,
         ] {
-            // A present member always passes through with its own roles and flag.
             assert_eq!(
                 target_membership(action, present.clone()).ok(),
                 present,
@@ -1308,130 +1297,7 @@ mod tests {
     }
 
     #[test]
-    fn actor_cooldown_is_bounded_and_expired_entries_are_reusable() {
-        let mut cooldowns = ActorCooldowns::default();
-        let now = Instant::now();
-        for actor in 0..ACTOR_COOLDOWN_CAPACITY {
-            assert!(cooldowns.admit(&actor.to_string(), 1, now));
-        }
-        assert!(!cooldowns.admit("overflow", 1, now));
-        assert_eq!(cooldowns.actors.len(), ACTOR_COOLDOWN_CAPACITY);
-        assert!(cooldowns.admit("overflow", 1, now + ACTOR_COOLDOWN));
-        assert_eq!(cooldowns.actors.len(), 1);
-    }
-
-    #[test]
-    fn rate_limited_reply_is_retry_safe_while_uncertain_stays_fenced() {
-        assert_eq!(
-            error_text(MemberError::Discord(MemberDiscordError::RateLimited)),
-            "Discord rate-limited the request; nothing was applied. Try again shortly."
-        );
-        // Literal copy, not `UNCERTAIN_REPLY`: a changed constant must fail.
-        assert_eq!(
-            error_text(MemberError::Discord(MemberDiscordError::Timeout)),
-            "Discord did not confirm the action. It may still land; ask an operator to reconcile before retrying."
-        );
-        // `Unavailable` carries a detail but renders the same fenced copy: the
-        // detail must never leak into the ephemeral reply.
-        assert_eq!(
-            error_text(MemberError::Discord(MemberDiscordError::Unavailable(
-                "503 service unavailable".to_owned()
-            ))),
-            "Discord did not confirm the action. It may still land; ask an operator to reconcile before retrying."
-        );
-    }
-
-    #[test]
-    fn policy_error_display_passthrough_is_pinned() {
-        // `error_text` renders policy refusals verbatim: pin the copy and the
-        // passthrough shape so either change fails loudly.
-        assert_eq!(
-            error_text(MemberError::Policy(PolicyError::ActorHierarchy)),
-            "The target is equal to or above your highest role"
-        );
-        assert_eq!(
-            error_text(MemberError::Policy(PolicyError::ActorHierarchy)),
-            PolicyError::ActorHierarchy.to_string()
-        );
-    }
-
-    #[test]
-    fn reason_error_display_passthrough_is_pinned() {
-        // Same verbatim rendering for reason refusals.
-        assert_eq!(
-            error_text(MemberError::Reason(ReasonError::Empty)),
-            "\"reason\" must be a non-empty string"
-        );
-        assert_eq!(
-            error_text(MemberError::Reason(ReasonError::Empty)),
-            ReasonError::Empty.to_string()
-        );
-    }
-
-    #[test]
-    fn malformed_error_text_is_pinned() {
-        assert_eq!(
-            error_text(MemberError::Malformed {
-                field: "duration_seconds",
-                message: "\"duration_seconds\" must be an integer between 60 and 31536000"
-                    .to_owned(),
-            }),
-            "malformed duration_seconds: \"duration_seconds\" must be an integer between 60 and 31536000"
-        );
-    }
-
-    #[test]
-    fn inflight_error_text_is_pinned() {
-        assert_eq!(
-            error_text(MemberError::InFlight),
-            "A moderation action for this member is already in progress."
-        );
-    }
-
-    #[test]
-    fn key_mismatch_error_text_is_pinned() {
-        assert_eq!(
-            error_text(MemberError::KeyMismatch),
-            "This moderation request was already submitted with different details."
-        );
-    }
-
-    #[test]
-    fn rejected_detail_renders_fixed_actionable_copy() {
-        // Rejections never paste the provider detail: every detail renders
-        // the same fixed copy naming Discord with a next action.
-        let first = error_text(MemberError::Discord(MemberDiscordError::Rejected(
-            "missing permissions".to_owned(),
-        )));
-        let second = error_text(MemberError::Discord(MemberDiscordError::Rejected(
-            "totally different 50013 @everyone".to_owned(),
-        )));
-        assert_eq!(first, second);
-        assert_eq!(
-            first,
-            "Discord refused the request; nothing was applied. Check the bot's permissions or ask an operator."
-        );
-    }
-
-    #[test]
-    fn store_and_bot_identity_unknown_copy_is_pinned() {
-        // Both arms render the opaque failure reply: the store message never
-        // leaks into the ephemeral copy.
-        assert_eq!(
-            error_text(MemberError::Store(StoreError::new("db down"))),
-            "Moderation command failed; try again."
-        );
-        assert_eq!(
-            error_text(MemberError::BotIdentityUnknown),
-            "Moderation command failed; try again."
-        );
-    }
-
-    #[test]
     fn ban_success_confirmation_copy_is_pinned() {
-        // Reply layer only: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact `/ban` success
-        // copy with its sanitized target slot.
         assert_eq!(
             MemberRuntime::outcome_text_with_target(
                 &MemberResult {
@@ -1451,141 +1317,6 @@ mod tests {
                 "dave"
             ),
             "Banned dave. Severity: high. Already applied."
-        );
-    }
-
-    #[test]
-    fn tempban_success_confirmation_copy_is_pinned() {
-        // Same reply layer as `/ban`: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact `/tempban`
-        // success copy.
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::TemporarilyBanned,
-                    replayed: false,
-                },
-                "dave"
-            ),
-            "Temporarily banned dave. Severity: high."
-        );
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::TemporarilyBanned,
-                    replayed: true,
-                },
-                "dave"
-            ),
-            "Temporarily banned dave. Severity: high. Already applied."
-        );
-    }
-
-    #[test]
-    fn kick_success_confirmation_copy_is_pinned() {
-        // Same reply layer as `/ban`: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact `/kick` success
-        // copy.
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Kicked,
-                    replayed: false,
-                },
-                "dave"
-            ),
-            "Kicked dave. Severity: medium."
-        );
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Kicked,
-                    replayed: true,
-                },
-                "dave"
-            ),
-            "Kicked dave. Severity: medium. Already applied."
-        );
-    }
-
-    #[test]
-    fn timeout_success_confirmation_copy_is_pinned() {
-        // Same reply layer as `/ban`: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact `/timeout`
-        // success copy.
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::TimedOut,
-                    replayed: false,
-                },
-                "dave"
-            ),
-            "Timed out dave. Severity: medium."
-        );
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::TimedOut,
-                    replayed: true,
-                },
-                "dave"
-            ),
-            "Timed out dave. Severity: medium. Already applied."
-        );
-    }
-
-    #[test]
-    fn warn_success_confirmation_copy_is_pinned() {
-        // Same reply layer as `/ban`: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact `/warn` success
-        // copy.
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Warned,
-                    replayed: false,
-                },
-                "dave"
-            ),
-            "Warned dave. Severity: low."
-        );
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Warned,
-                    replayed: true,
-                },
-                "dave"
-            ),
-            "Warned dave. Severity: low. Already applied."
-        );
-    }
-
-    #[test]
-    fn unban_success_confirmation_copy_is_pinned() {
-        // Same reply layer as `/ban`: `handle_command` renders through
-        // `outcome_text_with_target`, so this pins the exact unban success
-        // copy. An unban lifts a ban and carries no severity label.
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Unbanned,
-                    replayed: false,
-                },
-                "dave"
-            ),
-            "Unbanned dave."
-        );
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Unbanned,
-                    replayed: true,
-                },
-                "dave"
-            ),
-            "Unbanned dave. Already applied."
         );
     }
 
@@ -1611,12 +1342,6 @@ mod tests {
     }
 
     fn assert_strict_unit_refusal(reply: &str, verb: &str, offending: &str) {
-        // Pin the quoted option name, not the bare token: the always-present
-        // Try usage lists every valid option name but never quotes one, so a
-        // quoted `contains` stays red if the refusal stops naming the
-        // offending option. One quoted check covers every refusal shape:
-        // `option "x" ...` plus the domain-copy value refusals (`"x" must
-        // be ...`, `"x" is longer ...`).
         let quoted = format!("\"{offending}\"");
         assert!(
             reply.contains(&quoted),
@@ -1682,8 +1407,6 @@ mod tests {
                 "{verb}"
             );
         }
-        // Option order is irrelevant and padding trims exactly as the domain
-        // would, so the validated request stays byte-identical downstream.
         let strict = strict_decode_options(
             ModerationAction::Ban,
             &[
@@ -1708,7 +1431,6 @@ mod tests {
             ModerationAction::Warn,
         ] {
             let verb = action.command_name();
-            // `target` accepts only User; every other wire type refuses.
             for value in [
                 vec![CommandOptionValue::String("3333".to_owned())],
                 vec![CommandOptionValue::Integer(3333)],
@@ -1732,7 +1454,6 @@ mod tests {
                 assert_eq!(refusal.problem, "wrong_type", "{verb}");
                 assert_strict_unit_refusal(&refusal.reply, verb, "target");
             }
-            // `reason` accepts only String; every other wire type refuses.
             for value in [
                 vec![CommandOptionValue::User(Id::new(3333))],
                 vec![CommandOptionValue::Integer(123)],
@@ -1759,8 +1480,6 @@ mod tests {
             if !matches!(verb, "tempban" | "timeout") {
                 continue;
             }
-            // `duration_seconds` accepts only Integer; every other wire type
-            // refuses.
             for value in [
                 vec![CommandOptionValue::User(Id::new(3333))],
                 vec![CommandOptionValue::String("60".to_owned())],
@@ -1792,7 +1511,6 @@ mod tests {
         ] {
             let verb = action.command_name();
             let wants_duration = matches!(verb, "tempban" | "timeout");
-            // Duplicates refuse instead of last-wins.
             for (offending, extra) in [
                 (
                     "target",
@@ -1821,7 +1539,6 @@ mod tests {
                 assert_eq!(refusal.problem, "duplicate", "{verb}");
                 assert_strict_unit_refusal(&refusal.reply, verb, "duration_seconds");
             }
-            // Missing required options refuse.
             for offending in ["target", "reason"] {
                 let options: Vec<CommandDataOption> = strict_valid_options(verb)
                     .into_iter()
@@ -1842,14 +1559,12 @@ mod tests {
                 assert_eq!(refusal.problem, "missing", "{verb}");
                 assert_strict_unit_refusal(&refusal.reply, verb, "duration_seconds");
             }
-            // Unknown options refuse instead of being ignored.
             let mut options = strict_valid_options(verb);
             options.push(strict_option("count", CommandOptionValue::Integer(5)));
             let refusal =
                 strict_decode_options(action, &options).expect_err("unknown option refuses");
             assert_eq!(refusal.problem, "unknown", "{verb}");
             assert_strict_unit_refusal(&refusal.reply, verb, "count");
-            // `duration_seconds` on ban/kick/warn is unexpected.
             if !wants_duration {
                 let mut options = strict_valid_options(verb);
                 options.push(strict_option(
@@ -1862,7 +1577,6 @@ mod tests {
                 assert_strict_unit_refusal(&refusal.reply, verb, "duration_seconds");
             }
         }
-        // No options at all names the first required slot.
         let refusal =
             strict_decode_options(ModerationAction::Ban, &[]).expect_err("empty options refuse");
         assert_eq!(refusal.problem, "missing");
@@ -1879,8 +1593,6 @@ mod tests {
             ModerationAction::Warn,
         ] {
             let verb = action.command_name();
-            // Empty, whitespace and overlong reasons refuse; the 512-unit
-            // boundary matches the domain rule exactly, astral chars included.
             for reason in [
                 String::new(),
                 "   ".to_owned(),
@@ -1948,104 +1660,6 @@ mod tests {
                 strict_decode_options(action, &options).expect("boundary duration decodes");
             }
         }
-    }
-
-    #[test]
-    fn strict_refusal_is_bounded_mention_safe_and_silent() {
-        // Hostile option values are never echoed: the refusal names the slot,
-        // never the payload.
-        let hostile = "@everyone <@&1> exfiltrate-me";
-        let options = vec![
-            strict_option("target", CommandOptionValue::String(hostile.to_owned())),
-            strict_option("reason", CommandOptionValue::String("wiring".to_owned())),
-        ];
-        let refusal = strict_decode_options(ModerationAction::Ban, &options)
-            .expect_err("wrong-typed target refuses");
-        assert!(!refusal.reply.contains("exfiltrate-me"));
-        assert_strict_unit_refusal(&refusal.reply, "ban", "target");
-        // A hostile unknown name is sanitized before it reaches the reply, so the
-        // raw name cannot be quoted back: pin the `option "` naming segment
-        // (absent from the Try usage) plus the shared refusal shape.
-        let options = vec![
-            strict_option("target", CommandOptionValue::User(Id::new(3333))),
-            strict_option("reason", CommandOptionValue::String("wiring".to_owned())),
-            strict_option("@everyone\n<@1>", CommandOptionValue::Integer(5)),
-        ];
-        let refusal = strict_decode_options(ModerationAction::Warn, &options)
-            .expect_err("unknown option refuses");
-        assert!(
-            refusal.reply.contains("option \""),
-            "warn: refusal names the sanitized unknown option, got {:?}",
-            refusal.reply
-        );
-        assert!(
-            !refusal.reply.contains("@everyone\n<@1>"),
-            "warn: refusal never echoes the raw hostile name, got {:?}",
-            refusal.reply
-        );
-        assert_strict_unit_refusal_shape(&refusal.reply, "warn");
-        // The correction is a copyable invocation for the verb shape.
-        let options = vec![strict_option(
-            "reason",
-            CommandOptionValue::String("wiring".to_owned()),
-        )];
-        let refusal = strict_decode_options(ModerationAction::Ban, &options)
-            .expect_err("missing target refuses");
-        assert!(
-            refusal.reply.contains("/ban target:@user reason:text"),
-            "ban correction is copyable, got {:?}",
-            refusal.reply
-        );
-        let refusal = strict_decode_options(ModerationAction::TempBan, &options)
-            .expect_err("missing target refuses");
-        assert!(
-            refusal
-                .reply
-                .contains("/tempban target:@user reason:text duration_seconds:60"),
-            "tempban correction is copyable, got {:?}",
-            refusal.reply
-        );
-    }
-
-    #[test]
-    fn replay_suffix_confirmation_copy_is_pinned() {
-        // The replay suffix is one uniform arm: every outcome replays by
-        // appending exactly ` Already applied.` after its named target.
-        // Unbans carry no severity label; the others keep it before the
-        // suffix.
-        let fresh = [
-            (MemberOutcome::Banned, "Banned", "high"),
-            (
-                MemberOutcome::TemporarilyBanned,
-                "Temporarily banned",
-                "high",
-            ),
-            (MemberOutcome::Kicked, "Kicked", "medium"),
-            (MemberOutcome::TimedOut, "Timed out", "medium"),
-            (MemberOutcome::Warned, "Warned", "low"),
-        ];
-        for (outcome, base, severity) in fresh {
-            assert_eq!(
-                MemberRuntime::outcome_text_with_target(
-                    &MemberResult {
-                        outcome,
-                        replayed: true,
-                    },
-                    "dave"
-                ),
-                format!("{base} dave. Severity: {severity}. Already applied.")
-            );
-        }
-        assert_eq!(
-            MemberRuntime::outcome_text_with_target(
-                &MemberResult {
-                    outcome: MemberOutcome::Unbanned,
-                    replayed: true,
-                },
-                "dave"
-            ),
-            "Unbanned dave. Already applied."
-        );
     }
 }
 

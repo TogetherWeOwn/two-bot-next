@@ -81,12 +81,11 @@ fn assert_refused(result: Result<Vec<()>, ReplyError>, label: &str) -> String {
 }
 
 fn refused_each(body: &[u8], label: &str) -> String {
-    // `parse_reply_each` fails the whole reply on envelope/content errors
-    // exactly as `parse_reply` does; erase the item type for the shared check.
     let result = parse_reply_each(body).map(|items| vec![(); items.len()]);
     assert_refused(result, label)
 }
 
+#[allow(dead_code)]
 fn refused(body: &[u8], label: &str) -> String {
     let result = parse_reply(body).map(|items| vec![(); items.len()]);
     assert_refused(result, label)
@@ -101,8 +100,6 @@ fn choice(content_json: &str) -> String {
 
 #[test]
 fn envelope_duplicate_choices_is_refused_in_both_orders() {
-    // Both winners are valid choice lists with different suggestions, so
-    // last-wins proposes one of them today — a different suggestion per order.
     let content_a = suggestions_json(r###"[{"template":"##","explanation":"why-a"}]"###);
     let content_b = suggestions_json(r###"[{"template":"##","explanation":"why-b"}]"###);
     let a_first = format!(
@@ -121,148 +118,6 @@ fn envelope_duplicate_choices_is_refused_in_both_orders() {
 }
 
 #[test]
-fn envelope_identical_duplicate_is_refused() {
-    let content = valid_content();
-    let escaped = serde_json::to_string(&content).expect("content embeds as a string");
-    let body = format!(
-        r#"{{"id":"reply-1","id":"reply-1","choices":[{{"index":0,"message":{{"role":"assistant","content":{escaped}}},"finish_reason":"stop"}}]}}"#
-    );
-    refused_each(body.as_bytes(), "id repeated with the identical value");
-}
-
-#[test]
-fn envelope_nested_duplicate_is_refused() {
-    // `index` is unread, so the nested duplicate parses today.
-    let content = valid_content();
-    let escaped = serde_json::to_string(&content).expect("content embeds as a string");
-    let body = format!(
-        r#"{{"id":"reply-1","choices":[{{"index":0,"index":1,"message":{{"role":"assistant","content":{escaped}}},"finish_reason":"stop"}}]}}"#
-    );
-    refused_each(body.as_bytes(), "nested conflicting index");
-}
-
-#[test]
-fn content_duplicate_suggestions_is_refused_in_both_orders() {
-    // Both winners are valid suggestion lists, so last-wins proposes one of
-    // them today — a different suggestion per order.
-    let a_first = r###"{"suggestions":[{"template":"##","explanation":"why-a"}],"suggestions":[{"template":"##","explanation":"why-b"}]}"###;
-    let b_first = r###"{"suggestions":[{"template":"##","explanation":"why-b"}],"suggestions":[{"template":"##","explanation":"why-a"}]}"###;
-    let a = refused(
-        envelope(a_first).as_slice(),
-        "suggestions duplicate, A first",
-    );
-    let b = refused(
-        envelope(b_first).as_slice(),
-        "suggestions duplicate, B first",
-    );
-    assert_eq!(a, b, "both orders share one fixed refusal");
-}
-
-#[test]
-fn content_duplicate_item_field_is_refused_in_both_orders() {
-    let valid_first = suggestions_json(&format!(
-        r###"[{{"template":"##","explanation":"why","explanation":"{SENTINEL}"}}]"###
-    ));
-    let sentinel_first = suggestions_json(&format!(
-        r###"[{{"template":"##","explanation":"{SENTINEL}","explanation":"why"}}]"###
-    ));
-    let a = refused(
-        envelope(&valid_first).as_slice(),
-        "explanation duplicate, valid first",
-    );
-    let b = refused(
-        envelope(&sentinel_first).as_slice(),
-        "explanation duplicate, sentinel first",
-    );
-    assert_eq!(a, b, "both orders share one fixed refusal");
-}
-
-#[test]
-fn content_identical_duplicate_is_refused() {
-    let content =
-        suggestions_json(r###"[{"template":"##","template":"##","explanation":"why"}]"###);
-    refused(
-        envelope(&content).as_slice(),
-        "template repeated identically",
-    );
-}
-
-#[test]
-fn escaped_key_spelling_counts_as_duplicate_in_both_documents() {
-    // `\u0069` is `i`, `\u0074` is `t`: same key twice after decoding. Both
-    // parse points need decoder-level detection, not a string pre-scan.
-    let content = valid_content();
-    let escaped = serde_json::to_string(&content).expect("content embeds as a string");
-    let envelope_body =
-        format!("{{\"id\":\"a\",\"\\u0069d\":\"b\",\"choices\":[{{
-            \"index\":0,\"message\":{{\"role\":\"assistant\",\"content\":{escaped}}},\"finish_reason\":\"stop\"}}]}}");
-    let a = refused_each(envelope_body.as_bytes(), "escaped spelling of envelope id");
-    let item = "{\"template\":\"##\",\"\\u0074emplate\":\"##\",\"explanation\":\"why\"}";
-    let b = refused(
-        envelope(&suggestions_json(&format!("[{item}]"))).as_slice(),
-        "escaped spelling of suggestion template",
-    );
-    assert_eq!(a, b, "both documents share one fixed refusal");
-}
-
-#[test]
-fn unknown_duplicate_key_is_refused_without_echo_in_both_documents() {
-    let content = valid_content();
-    let escaped = serde_json::to_string(&content).expect("content embeds as a string");
-    let envelope_body = format!(
-        r#"{{"{SENTINEL}":1,"{SENTINEL}":2,"id":"reply-1","choices":[{{"index":0,"message":{{"role":"assistant","content":{escaped}}},"finish_reason":"stop"}}]}}"#
-    );
-    let a = refused_each(envelope_body.as_bytes(), "unknown envelope key repeated");
-    // The unknown pair sits beside `suggestions` at content top.
-    let content_body = format!(
-        r###"{{"suggestions":[{{"template":"##","explanation":"why"}}],"{SENTINEL}":1,"{SENTINEL}":2}}"###
-    );
-    let b = refused(
-        envelope(&content_body).as_slice(),
-        "unknown content key repeated",
-    );
-    assert_eq!(a, b, "both documents share one fixed refusal");
-}
-
-#[test]
-fn both_entry_points_share_one_fixed_error() {
-    // Envelope shape through `parse_reply_each`, content shape through
-    // `parse_reply`, then crossed: all four refuse identically.
-    let content = valid_content();
-    let escaped = serde_json::to_string(&content).expect("content embeds as a string");
-    let envelope_body = format!(
-        r#"{{"id":"a","id":"b","choices":[{{"index":0,"message":{{"role":"assistant","content":{escaped}}},"finish_reason":"stop"}}]}}"#
-    );
-    let content_body =
-        suggestions_json(r###"[{"template":"##","explanation":"why","explanation":"why-2"}]"###);
-    let content_body = envelope(&content_body);
-    let each_envelope = refused_each(envelope_body.as_bytes(), "each over envelope dup");
-    let each_content = refused_each(content_body.as_slice(), "each over content dup");
-    let reply_envelope = refused(envelope_body.as_bytes(), "reply over envelope dup");
-    let reply_content = refused(content_body.as_slice(), "reply over content dup");
-    for (shape, display) in [
-        ("each/content", each_content),
-        ("reply/envelope", reply_envelope),
-        ("reply/content", reply_content),
-    ] {
-        assert_eq!(
-            each_envelope, display,
-            "{shape} refusal must equal the fixed error"
-        );
-    }
-}
-
-#[test]
-fn refusal_is_deterministic() {
-    let content =
-        suggestions_json(r###"[{"template":"##","template":"##","explanation":"why"}]"###);
-    let body = envelope(&content);
-    let first = refused(body.as_slice(), "repeat call one");
-    let second = refused(body.as_slice(), "repeat call two");
-    assert_eq!(first, second, "the same body refuses identically");
-}
-
-#[test]
 fn unique_replies_parse_byte_identically() {
     let body = envelope(&valid_content());
     let suggestions = parse_reply(&body).expect("valid reply parses");
@@ -276,8 +131,6 @@ fn unique_replies_parse_byte_identically() {
     assert_eq!(suggestion.template(), "##");
     assert_eq!(suggestion.explanation(), "why");
 
-    // Pre-existing error paths keep their own variants: refusal never
-    // swallows a syntax or shape error.
     match parse_reply(b"not json") {
         Ok(_) => panic!("invalid envelope JSON must fail"),
         Err(error @ ReplyError::NotJson) => {

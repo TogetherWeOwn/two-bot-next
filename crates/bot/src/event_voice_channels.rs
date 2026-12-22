@@ -359,8 +359,6 @@ pub async fn reconcile_stale_claims(
         match probe.get_event_channel(&event_id).await {
             Ok(EventProbeOutcome::FoundChannel(channel)) => {
                 let channel_id = channel.to_string();
-                // A probe answer can collide with another row's binding
-                // (UNIQUE (voice_channel_id)): skip the row, never the pass.
                 let bound = match bind_event_voice_channel(
                     pool,
                     &event_id,
@@ -401,8 +399,6 @@ pub async fn reconcile_stale_claims(
                     report.skipped += 1;
                     continue;
                 };
-                // Like the bind arm above: a failed clear skips the row,
-                // never the pass.
                 let cleared = match clear_event_voice_lease(
                     pool,
                     &event_id,
@@ -518,10 +514,6 @@ pub async fn reconcile_bound_channels(
                 );
                 match probe.retry_get_channel(channel).await {
                     Ok(ChannelProbeOutcome::Exists { .. }) => {
-                        // Like the orphan-mark arm above: a failed revive
-                        // skips the row, never the pass. The row stays
-                        // orphaned (and counted so); the stale pass
-                        // re-probes it once its lease age lapses.
                         if let Err(error) =
                             revive_event_voice_orphan(pool, &event_id, instance_starts_at).await
                         {

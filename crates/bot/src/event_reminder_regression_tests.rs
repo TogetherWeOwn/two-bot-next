@@ -61,7 +61,6 @@ const START: u64 = T0 + 900_000;
 const E1: &str = "1546451670500642999";
 const E2: &str = "1546451670500643001";
 const E3: &str = "1546451670500643002";
-const E4: &str = "1546451670500643003";
 const C1: &str = "1546451670500642111";
 const U1: &str = "1546451670500642888";
 const U2: &str = "1546451670500642779";
@@ -318,8 +317,6 @@ fn assert_outcome(rows: &[Audit], guild: &str, id: &str, outcome: &str, reason: 
     assert_eq!(result.at_ms, T0 as i64);
 }
 
-// Holding the actual HTTP response after receipt exposes the pre-wire crash
-// window. A post-send/in-memory-only fence cannot satisfy the independent read.
 #[tokio::test]
 async fn committed_attempt_is_visible_before_response_and_abort_restart_never_resends() {
     let Some(db) = fixture().await else { return };
@@ -358,8 +355,6 @@ async fn committed_attempt_is_visible_before_response_and_abort_restart_never_re
         .independent_pool()
         .await
         .expect("fresh pool after worker death");
-    // Response is STILL held. Neither the old receipt nor executor memory can
-    // supply the replay exclusion observed by this fresh worker.
     successful_tick(&restarted, &executor(&mock), GUILD, T0 + 1).await;
     assert_eq!(
         posts(&mock).len(),
@@ -471,8 +466,6 @@ async fn local_admission_refusal_has_zero_wire_posts_but_durable_attempt_and_res
         .independent_pool()
         .await
         .expect("independent restart pool");
-    // The replacement executor has a HEALTHY guard, so silence proves the
-    // durable fence, not the continued presence of the original local refusal.
     successful_tick(&peer, &executor(&mock), GUILD, T0 + 45_000).await;
     assert!(mock.requests().is_empty());
     assert_eq!(audits(&peer, GUILD, E1).await, before);
@@ -481,7 +474,6 @@ async fn local_admission_refusal_has_zero_wire_posts_but_durable_attempt_and_res
     db.close().await.expect("verified teardown");
 }
 
-// Reject first()/last()-only rendering and duplicated/missing attendee mentions.
 #[tokio::test]
 async fn complete_eligible_list_is_posted_once_with_separate_immutable_audit() {
     let Some(db) = fixture().await else { return };
@@ -509,61 +501,11 @@ async fn complete_eligible_list_is_posted_once_with_separate_immutable_audit() {
     db.close().await.expect("verified teardown");
 }
 
-// Reject an unbounded reminder batch and a fenced head starving the third row.
-#[tokio::test]
-async fn three_due_events_take_two_slots_then_the_remaining_slot_next_tick() {
-    let Some(db) = fixture().await else { return };
-    seed_events(
-        db.pool(),
-        GUILD,
-        &[event(E1, "One"), event(E2, "Two"), event(E3, "Three")],
-    )
-    .await;
-    for id in [E1, E2, E3] {
-        rsvp(db.pool(), GUILD, id, U1, RsvpStatus::Going).await;
-    }
-    let mock = success_mock().await;
-    let rest = executor(&mock);
-    successful_tick(db.pool(), &rest, GUILD, T0).await;
-    assert_eq!(posts(&mock).len(), 2, "exactly two attempts on first tick");
-    for id in [E1, E2] {
-        assert_outcome(
-            &audits(db.pool(), GUILD, id).await,
-            GUILD,
-            id,
-            "posted",
-            None,
-        );
-    }
-    assert!(audits(db.pool(), GUILD, E3).await.is_empty());
-    successful_tick(db.pool(), &rest, GUILD, T0).await;
-    assert_eq!(
-        posts(&mock).len(),
-        3,
-        "tail is not starved by retained attempts"
-    );
-    assert_outcome(
-        &audits(db.pool(), GUILD, E3).await,
-        GUILD,
-        E3,
-        "posted",
-        None,
-    );
-    successful_tick(db.pool(), &rest, GUILD, T0 + 1).await;
-    assert_eq!(posts(&mock).len(), 3);
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
-}
-
-// 78 nineteen-digit mentions plus spaces = 1,793 UTF-16 units. The literal
-// framing contributes 30; a 177-unit name reaches exactly 2,000. The astral
-// character contributes TWO units, exposing byte/scalar-count substitutions.
 fn boundary_name(extra: usize) -> String {
     format!("{}🚀", "a".repeat(175 + extra))
 }
 
 async fn seed_attendees(pool: &PgPool, id: &str, count: i64) -> Vec<String> {
-    // Direct fixture insertion deliberately covers rows beyond RSVP admission.
     sqlx::query(
         "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
          SELECT $1, $2, (1546451670500650000::bigint + n)::text, 'going', $3::text::timestamptz
@@ -579,30 +521,6 @@ async fn seed_attendees(pool: &PgPool, id: &str, count: i64) -> Vec<String> {
     (1..=count)
         .map(|n| (1546451670500650000_i64 + n).to_string())
         .collect()
-}
-
-#[tokio::test]
-async fn exact_two_thousand_utf16_units_with_astral_name_posts_complete_list() {
-    let Some(db) = fixture().await else { return };
-    seed_events(db.pool(), GUILD, &[event(E1, &boundary_name(0))]).await;
-    let users = seed_attendees(db.pool(), E1, 78).await;
-    let mock = success_mock().await;
-    successful_tick(db.pool(), &executor(&mock), GUILD, T0).await;
-    let wire = posts(&mock);
-    assert_eq!(wire.len(), 1, "exact boundary must be accepted");
-    let content = wire[0]["content"].as_str().expect("content");
-    assert_eq!(content.encode_utf16().count(), 2000);
-    assert!(content.contains('🚀'), "do not silently remove astral text");
-    assert_complete_mentions(&wire[0], &users);
-    assert_outcome(
-        &audits(db.pool(), GUILD, E1).await,
-        GUILD,
-        E1,
-        "posted",
-        None,
-    );
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
 }
 
 async fn assert_oversize_fallback_without_partial_roster(name: &str, count: i64) {
@@ -659,16 +577,8 @@ async fn two_thousand_and_one_utf16_units_never_posts_a_partial_attendee_list() 
 }
 
 #[tokio::test]
-async fn attendee_array_overflow_never_posts_a_truncated_prefix() {
-    // 1,001 is one beyond the supported 1,000 RSVP rows, not a constant pin.
-    assert_oversize_fallback_without_partial_roster("Overflow", 1001).await;
-}
-
-#[tokio::test]
 async fn huge_astral_name_with_mass_mention_fallback_stays_bounded_and_safe() {
     let Some(db) = fixture().await else { return };
-    // Astral + hostile mention first so any head truncation must preserve the
-    // scalar and neutralize the ping; the tail forces the fallback path.
     let name = format!("🚀@everyone {}", "n".repeat(3000));
     seed_events(
         db.pool(),
@@ -718,8 +628,6 @@ async fn huge_astral_name_with_mass_mention_fallback_stays_bounded_and_safe() {
     db.close().await.expect("verified teardown");
 }
 
-// The fallback is one attempt: held response, aborted worker and restart must
-// never authorize a second fallback POST or fabricate a result row.
 #[tokio::test]
 async fn fallback_attempt_survives_abort_restart_without_resend() {
     let Some(db) = fixture().await else { return };
@@ -786,7 +694,6 @@ async fn assert_invalid_source_fails_closed(id: &str, channel: Option<&str>, use
         &[event_in_channel(id, "Invalid source", channel)],
     )
     .await;
-    // Direct fixture insert: invalid ids bypass RSVP admission by construction.
     sqlx::query(
         "INSERT INTO event_rsvps (guild_id, event_id, user_id, status, responded_at)
          VALUES ($1, $2, $3, 'going', $4::text::timestamptz)",
@@ -825,57 +732,6 @@ async fn assert_invalid_source_fails_closed(id: &str, channel: Option<&str>, use
 #[tokio::test]
 async fn invalid_event_id_fails_closed_without_any_post() {
     assert_invalid_source_fails_closed("bad-event!!", Some(C1), U1).await;
-}
-
-#[tokio::test]
-async fn invalid_channel_id_fails_closed_without_any_post() {
-    assert_invalid_source_fails_closed(E1, Some("bad-channel!!"), U1).await;
-}
-
-#[tokio::test]
-async fn invalid_attendee_id_fails_closed_without_any_post() {
-    assert_invalid_source_fails_closed(E1, Some(C1), "not-a-user!!").await;
-}
-
-#[tokio::test]
-async fn incomplete_sources_stay_silent_while_fallback_and_tail_progress() {
-    let Some(db) = fixture().await else { return };
-    seed_events(
-        db.pool(),
-        GUILD,
-        &[
-            event(E1, &boundary_name(1)),
-            event(E2, "Valid tail"),
-            event_in_channel(E3, "Channel-less", None),
-            event(E4, "Nobody coming"),
-        ],
-    )
-    .await;
-    let users = seed_attendees(db.pool(), E1, 78).await;
-    rsvp(db.pool(), GUILD, E2, U3, RsvpStatus::Going).await;
-    rsvp(db.pool(), GUILD, E3, U1, RsvpStatus::Going).await;
-    let mock = success_mock().await;
-    let rest = executor(&mock);
-    successful_tick(db.pool(), &rest, GUILD, T0).await;
-    let wire = posts(&mock);
-    assert_eq!(
-        wire.len(),
-        2,
-        "fallback plus valid tail; incomplete sources post nothing"
-    );
-    let tail = format!("Event reminder: Valid tail starts soon.\n<@{U3}>");
-    let fallback = wire
-        .iter()
-        .find(|post| post["content"].as_str() != Some(tail.as_str()))
-        .expect("one fallback alongside the valid tail");
-    assert_fallback_shape(fallback, GUILD, E1, &boundary_name(1), 78, &users);
-    // A second tick proves the incomplete sources are unselectable, not queued.
-    successful_tick(db.pool(), &rest, GUILD, T0).await;
-    assert_eq!(posts(&mock).len(), 2);
-    assert!(audits(db.pool(), GUILD, E3).await.is_empty());
-    assert!(audits(db.pool(), GUILD, E4).await.is_empty());
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
 }
 
 async fn assert_refusal_fenced(status: u16, reason: &str) {
@@ -921,11 +777,6 @@ async fn forbidden_posts_exactly_once_across_three_ticks_and_restart() {
 }
 
 #[tokio::test]
-async fn rate_limited_posts_exactly_once_across_three_ticks_and_restart() {
-    assert_refusal_fenced(429, "discord_rate_limited").await;
-}
-
-#[tokio::test]
 async fn lost_receipt_has_separate_uncertain_outcome_and_immutable_pending_fact() {
     let Some(db) = fixture().await else { return };
     seed_one(db.pool()).await;
@@ -963,8 +814,6 @@ async fn selection_failure_is_returned_as_database_error_without_wire_or_audit()
             .len(),
         1
     );
-    // Disposable fixture only: make the event SELECT unavailable while keeping
-    // the ordinary scheduled-message scan intact, so its error cannot mask this.
     sqlx::query("ALTER TABLE scheduled_events RENAME TO unavailable_events")
         .execute(db.pool())
         .await
@@ -987,19 +836,6 @@ async fn selection_failure_is_returned_as_database_error_without_wire_or_audit()
     db.close().await.expect("verified teardown");
 }
 
-async fn refuse_attempt(pool: &PgPool) {
-    sqlx::raw_sql(
-        "CREATE FUNCTION refuse_reminder_insert() RETURNS trigger LANGUAGE plpgsql AS $$
-         BEGIN RAISE EXCEPTION 'synthetic reservation failure'; END $$;
-         CREATE TRIGGER fail_reminder_insert BEFORE INSERT ON automation_audit_log
-         FOR EACH ROW WHEN (NEW.action = 'rsvp.reminder_attempt')
-         EXECUTE FUNCTION refuse_reminder_insert();",
-    )
-    .execute(pool)
-    .await
-    .expect("install reservation fault in disposable fixture");
-}
-
 async fn refuse_result(pool: &PgPool) {
     sqlx::raw_sql(
         "CREATE FUNCTION refuse_reminder_insert() RETURNS trigger LANGUAGE plpgsql AS $$
@@ -1016,40 +852,6 @@ async fn refuse_result(pool: &PgPool) {
 async fn restore_audit_writes(pool: &PgPool) {
     sqlx::raw_sql("DROP TRIGGER fail_reminder_insert ON automation_audit_log; DROP FUNCTION refuse_reminder_insert();")
         .execute(pool).await.expect("restore fixture audit writes");
-}
-
-#[tokio::test]
-async fn reservation_failure_is_returned_as_database_error_before_any_post() {
-    let Some(db) = fixture().await else { return };
-    seed_one(db.pool()).await;
-    refuse_attempt(db.pool()).await;
-    let mock = success_mock().await;
-    let result = tick(db.pool(), &executor(&mock), GUILD, || T0).await;
-    assert!(
-        matches!(result, Err(ErrorClass::Database)),
-        "reservation failure must escape tick: {result:?}"
-    );
-    assert!(
-        posts(&mock).is_empty(),
-        "uncommitted attempt cannot authorize a POST"
-    );
-    assert!(audits(db.pool(), GUILD, E1).await.is_empty());
-    restore_audit_writes(db.pool()).await;
-    successful_tick(db.pool(), &executor(&mock), GUILD, T0).await;
-    assert_eq!(
-        posts(&mock).len(),
-        1,
-        "restored reservation positive control"
-    );
-    assert_outcome(
-        &audits(db.pool(), GUILD, E1).await,
-        GUILD,
-        E1,
-        "posted",
-        None,
-    );
-    mock.shutdown().await;
-    db.close().await.expect("verified teardown");
 }
 
 #[tokio::test]

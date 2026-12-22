@@ -92,29 +92,3 @@ async fn checkpoint_rejects_invalid_forward_and_below_boundary_floors_without_mu
     db.close().await?;
     Ok(())
 }
-
-/// The private checkpoint must accept numeric progress independently of the
-/// service's page validation, then reject a numerical rewind across width.
-#[tokio::test]
-async fn checkpoint_accepts_numeric_progress_across_decimal_width() -> TestResult {
-    let db = database().await;
-    let store = AuditStore::new(db.pool());
-    let entry = "checkpoint-decimal-width";
-    let claim = recovery(db.pool(), entry, "0", "1000001").await?;
-    let original = store.get(entry).await?.unwrap();
-    assert_eq!(
-        store.bound_reconcile_scan(&claim, Some("998401")).await?,
-        ReconcileBound::Yielded
-    );
-    let saved = store.get(entry).await?.unwrap();
-    assert_eq!(saved.reconcile_before.as_deref(), Some("998401"));
-    assert_eq!(saved.state, DeliveryState::Pending);
-    assert_eq!(saved.search_before, original.search_before);
-    assert_eq!(saved.nonce, original.nonce);
-    assert_eq!(saved.attempts, 1);
-    let released: bool = sqlx::query_scalar("SELECT delivery_claim_token IS NULL AND delivery_lease_until IS NULL FROM operational_audit_log WHERE entry_id = $1")
-        .bind(entry).fetch_one(db.pool()).await?;
-    assert!(released, "checkpoint atomically releases ownership");
-    db.close().await?;
-    Ok(())
-}

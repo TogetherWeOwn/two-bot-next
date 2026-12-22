@@ -19,7 +19,6 @@ fn message() -> Value {
 }
 
 fn update(sequence: u64, data: &Value, extra_fields: &str) -> String {
-    // Append raw fields, never round-trip the duplicates through Value.
     let data = data.to_string();
     let data = data.strip_suffix('}').expect("object fixture");
     format!(r#"{{"op":0,"s":{sequence},"t":"MESSAGE_UPDATE","d":{data},{extra_fields}}}}}"#)
@@ -83,9 +82,6 @@ impl RawGateway {
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn duplicate_updates_commit_without_dispatching_to_automod() {
-    // Mutant: make run_shard's duplicate_refused always false. Full unknown-key
-    // duplicates then reach REST/automod; known-field duplicates stop the runner
-    // before their checkpoint. The unique control proves automod is wired.
     let db = TestDb::new().await;
     let rest = MockRest::with_responder(|request| {
         if request.path.ends_with("/channels/4444/messages/5555") {
@@ -142,8 +138,6 @@ async fn duplicate_updates_commit_without_dispatching_to_automod() {
             "fixture must exercise its intended Twilight path"
         );
         mock.send(frame).await;
-        // This is the persisted cursor for the refused frame itself, not a
-        // later sentinel that could conceal a failed or dropped checkpoint.
         wait_sequence(&db.store, sequence).await;
         assert!(
             rest.requests().is_empty(),

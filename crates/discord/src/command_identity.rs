@@ -88,6 +88,18 @@ impl CommandIdentities {
         Some(Cow::Owned(resolved))
     }
 
+    /// The ID Discord gave this slash command in `guild_id`, for a `</name:id>` mention.
+    #[must_use]
+    pub fn slash_id(&self, guild_id: u64, name: &str) -> Option<u64> {
+        let guilds = self.guilds.read().ok()?;
+        guilds
+            .iter()
+            .filter(|((_, guild), _)| *guild == guild_id)
+            .flat_map(|(_, commands)| commands)
+            .find(|entry| entry.kind == CommandType::ChatInput && entry.name == name)?
+            .id
+    }
+
     /// The confirmed registered name of this exact guild command ID, for slash
     /// and autocomplete alike, with no fallback to the payload name.
     #[must_use]
@@ -127,8 +139,6 @@ impl CommandIdentities {
             return None;
         }
         let guilds = self.guilds.read().ok()?;
-        // Once publication pins an application, another application's payload
-        // must not regain name fallback through an uninitialized scope.
         if !guilds.is_empty() && !guilds.keys().any(|(app, _)| *app == application) {
             return None;
         }
@@ -140,8 +150,6 @@ impl CommandIdentities {
             {
                 return (entry.kind == command.kind).then(|| entry.name.clone());
             }
-            // Fallback only for a registration whose ID is genuinely unknown,
-            // not an unknown/obsolete ID claiming a known voice command name.
             return registered
                 .iter()
                 .find(|entry| {
@@ -149,7 +157,6 @@ impl CommandIdentities {
                 })
                 .map(|entry| entry.name.clone());
         }
-        // A known ID cannot be replayed under a different registration scope.
         if guilds.values().any(|entries| {
             entries
                 .iter()

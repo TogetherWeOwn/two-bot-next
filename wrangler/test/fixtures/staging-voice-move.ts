@@ -95,8 +95,6 @@ export function mockVoiceMoveWindow(elapsedMs = 1000, scope?: { acquiredAt?: num
       },
       async observe({ checkpoint, channelId, signal }) {
         signal.throwIfAborted();
-        // The fixture starts with the account already in the denied source.
-        // Only the test driver simulates its departure after the denial case.
         if (checkpoint === "before:not_connected") connectedChannelId = null;
         return {
           guildId: fixture.guildId, discordId: fixture.discordId,
@@ -109,7 +107,6 @@ export function mockVoiceMoveWindow(elapsedMs = 1000, scope?: { acquiredAt?: num
         async move({ channelId, signal }) {
           signal.throwIfAborted();
           if (released || !fixture.channelIds.includes(channelId)) throw new Error("mock caller refused");
-          // Model the Web signing boundary without credentials or transport.
           signed.push({ ...wire.request, discord_id: session.discordId, channel_id: channelId });
           const request_id = newRequestId(now(), new Uint8Array(16).fill(signed.length));
           let outcome;

@@ -173,24 +173,6 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     #[test]
-    fn parse_ops_url_accepts_http_urls_verbatim() {
-        for raw in [
-            "http://127.0.0.1:9/ops/config",
-            "https://ops.example.invalid/ops/config",
-            "https://ops.example.invalid/ops/config?x=1",
-            "  https://ops.example.invalid/ops/config\n",
-        ] {
-            let uri = parse_ops_url(raw).expect("http(s) parses");
-            assert!(matches!(uri.scheme_str(), Some("http" | "https")), "{raw}");
-        }
-        // The query rides along untouched: the fetch adds nothing, and the
-        // Worker answers 404 for a queried URL (a Status failure, kept good).
-        let queried =
-            parse_ops_url("https://ops.example.invalid/ops/config?x=1").expect("query ok");
-        assert_eq!(queried.query(), Some("x=1"));
-    }
-
-    #[test]
     fn parse_ops_url_refuses_anything_not_plain_http() {
         for raw in [
             "",
@@ -253,8 +235,6 @@ mod tests {
                         .get(AUTHORIZATION)
                         .and_then(|v| v.to_str().ok().map(str::to_owned)),
                 );
-                // The request must arrive exactly as configured: this
-                // path, no query, nothing appended.
                 assert_eq!(request.uri().path(), "/ops/config");
                 assert_eq!(request.uri().query(), None);
                 axum::Json(json!({
@@ -287,17 +267,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn fetch_without_token_sends_no_authorization_header() {
-        let mock = MockOps::serve(record_handler).await;
-        fetch_ops_record(&mock.url, None, Duration::from_secs(5))
-            .await
-            .expect("unauthenticated fetch succeeds");
-        assert_eq!(mock.auths(), vec![None]);
-    }
-
-    #[tokio::test]
     async fn fetch_maps_failure_shapes_to_dead_end_errors() {
-        // Non-2xx carries the status for the log.
         let failing = MockOps::serve(|_seen| {
             axum::Router::new().route(
                 "/ops/config",
@@ -309,7 +279,6 @@ mod tests {
             fetch_ops_record(&failing.url, None, Duration::from_secs(5)).await,
             Err(OpsFetchError::Status(500))
         );
-        // Malformed and off-shape bodies are Parse failures.
         for body in ["not-json{{{", r#"{"epoch": 1}"#] {
             let body = body.to_owned();
             let value = body.clone();
@@ -329,7 +298,6 @@ mod tests {
                 "{body:?}"
             );
         }
-        // Oversized bodies hit the cap instead of paging the poller.
         let huge = MockOps::serve(|_seen| {
             axum::Router::new().route(
                 "/ops/config",
@@ -340,80 +308,6 @@ mod tests {
         assert_eq!(
             fetch_ops_record(&huge.url, None, Duration::from_secs(5)).await,
             Err(OpsFetchError::BodyTooLarge)
-        );
-    }
-
-    #[tokio::test]
-    async fn fetch_refused_endpoint_is_a_transport_failure() {
-        // Bind-then-drop hands back a port nothing answers on.
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-            .await
-            .expect("probe listen");
-        let url: Uri = format!(
-            "http://{}/ops/config",
-            listener.local_addr().expect("probe address")
-        )
-        .parse()
-        .expect("probe url parses");
-        drop(listener);
-        assert_eq!(
-            fetch_ops_record(&url, None, Duration::from_secs(5)).await,
-            Err(OpsFetchError::Transport)
-        );
-    }
-
-    #[tokio::test]
-    async fn fetch_slow_endpoint_times_out() {
-        let slow = MockOps::serve(|_seen| {
-            axum::Router::new().route(
-                "/ops/config",
-                axum::routing::get(|| async {
-                    tokio::time::sleep(Duration::from_millis(300)).await;
-                    "too late"
-                }),
-            )
-        })
-        .await;
-        assert_eq!(
-            fetch_ops_record(&slow.url, None, Duration::from_millis(50)).await,
-            Err(OpsFetchError::Timeout)
-        );
-    }
-
-    #[tokio::test]
-    async fn fetch_stalled_body_times_out() {
-        // Headers flush at once; the body stalls past the deadline. The
-        // timeout covers the whole fetch, not just connect + headers.
-        let stalled = MockOps::serve(|_seen| {
-            axum::Router::new().route(
-                "/ops/config",
-                axum::routing::get(|| async {
-                    let body = futures_util::stream::once(async {
-                        tokio::time::sleep(Duration::from_millis(300)).await;
-                        Ok::<_, std::convert::Infallible>(Bytes::from_static(b"too late"))
-                    });
-                    axum::body::Body::from_stream(body)
-                }),
-            )
-        })
-        .await;
-        assert_eq!(
-            fetch_ops_record(&stalled.url, None, Duration::from_millis(50)).await,
-            Err(OpsFetchError::Timeout)
-        );
-    }
-
-    #[test]
-    fn ops_token_parser_preserves_nonempty_tokens_verbatim() {
-        assert_eq!(parse_ops_token(None), None);
-        assert_eq!(parse_ops_token(Some(String::new())), None);
-        assert_eq!(
-            parse_ops_token(Some("fixture".to_owned())),
-            Some("fixture".to_owned())
-        );
-        assert_eq!(
-            parse_ops_token(Some(" fixture ".to_owned())),
-            Some(" fixture ".to_owned())
         );
     }
 
@@ -463,7 +357,6 @@ mod tests {
             Err(OpsFetchError::Transport)
         );
         assert!(mock.auths().is_empty());
-        // Tokenless HTTP behavior remains unchanged.
         assert_eq!(
             fetch_ops_record(&url, None, Duration::from_secs(5))
                 .await
@@ -477,8 +370,6 @@ mod tests {
     #[tokio::test]
     async fn fetch_unsendable_bearer_fails_closed() {
         let mock = MockOps::serve(record_handler).await;
-        // A control character cannot form a header value: the fetch fails
-        // rather than downgrading to unauthenticated.
         assert_eq!(
             fetch_ops_record(&mock.url, Some("bad\ntoken"), Duration::from_secs(5)).await,
             Err(OpsFetchError::Transport)

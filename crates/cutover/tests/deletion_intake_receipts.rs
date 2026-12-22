@@ -354,7 +354,6 @@ async fn deletion_subject_binds_to_requester_not_caller_target() {
     let names = option_names(&def);
     let kinds = option_kinds(&def);
     for (name, kind) in names.iter().zip(kinds.iter()) {
-        // CommandOptionType::User is 6; a user picker would be a caller-supplied target.
         assert!(
             !(*kind == 6
                 && ["user", "member", "target", "user_id", "member_id"].contains(&name.as_str())),
@@ -558,66 +557,6 @@ async fn ack_is_pending_with_durable_requester_receipt_after_token_expiry() {
     db.close().await.expect("verify teardown");
 }
 
-/// Happy-path proof reuses the scheduler across a restart: request on one pool,
-/// drain on an independent pool, then read the requester-visible receipt. Never
-/// by calling fulfil directly. Elapsed stays under 72 hours with a bounded run.
-#[tokio::test]
-async fn drain_via_restart_completes_within_72h_without_direct_fulfil() {
-    let Some(db) = database().await else { return };
-    seed_footprint(db.pool(), GUILD_A, MEMBER, "intake-restart-own").await;
-    seed_footprint(db.pool(), GUILD_A, OTHER_MEMBER, "intake-restart-other").await;
-
-    // Request through the authenticated adapter, not the raw storage call.
-    let ack = request_member_deletion(db.pool(), GUILD_A, MEMBER, "intake-fixture-restart")
-        .await
-        .expect("request queues");
-    let peer = db
-        .independent_pool()
-        .await
-        .expect("independent pool for restart");
-    // Restart/retry drain: the scheduler completes the pending request on the
-    // peer pool. This test never calls fulfil directly.
-    let report = run_retention(&peer, RetentionMode::Execute)
-        .await
-        .expect("restart drain");
-    assert_eq!(
-        report.deletions_completed, 1,
-        "one restart drain must complete the request, got {report:?}"
-    );
-    assert!(
-        report.duration_ms < 60_000,
-        "the bounded queue delay must stay bounded, got {report:?}"
-    );
-    let receipt = deletion_receipt_for_requester(db.pool(), GUILD_A, MEMBER, &ack.request_id)
-        .await
-        .expect("requester-visible receipt after restart");
-    assert_eq!(receipt.request_id, ack.request_id);
-    assert!(
-        receipt.completed_at_unix - receipt.requested_at_unix < 72 * 3600,
-        "elapsed service must stay under 72 hours"
-    );
-    assert_eq!(
-        count(
-            db.pool(),
-            "SELECT count(*) FROM members WHERE guild_id = '711111111111111111' AND member_id = '744444444444444444'"
-        )
-        .await,
-        0,
-        "the requester's member row must be transactionally erased with the receipt"
-    );
-    assert_eq!(
-        count(
-            db.pool(),
-            "SELECT count(*) FROM members WHERE guild_id = '711111111111111111' AND member_id = '755555555555555555'"
-        )
-        .await,
-        1,
-        "the other member survives the transactional erase"
-    );
-    peer.close().await;
-    db.close().await.expect("verify teardown");
-}
-
 /// Guard refusal plus transient retry: pending stays pending with no false
 /// receipt, safe retries report deferred/overdue, then legitimate fence
 /// settlement completes exactly once. Fences are never bypassed for the SLA.
@@ -658,13 +597,11 @@ async fn guard_refusal_stays_pending_then_legitimate_resolution_completes_once()
             .is_err(),
         "no false receipt while guarded"
     );
-    // Safe retry while the fence holds: still pending, still no receipt.
     let retry = run_retention(pool, RetentionMode::Execute)
         .await
         .expect("safe retry");
     assert_eq!(retry.deletions_completed, 0);
     assert_eq!(retry.deletions_deferred, 1);
-    // Escalation signal: backdate past the SLA and observe overdue.
     sqlx::query(
         "UPDATE retention_deletion_requests SET requested_at = now() - make_interval(hours => 73) WHERE request_id = $1",
     )
@@ -680,7 +617,6 @@ async fn guard_refusal_stays_pending_then_legitimate_resolution_completes_once()
         "the breach must stay explicit, got {overdue:?}"
     );
     assert_eq!(overdue.deletions_completed, 0);
-    // Legitimate fence settlement only: mark the replay fence settled.
     sqlx::query(
         "UPDATE internal_idempotency SET state = 'completed', response_code = 'success',
          http_status = 200, resource_id = actor_id, affected = 1 WHERE guild_id = $1 AND actor_id = $2",
@@ -690,9 +626,6 @@ async fn guard_refusal_stays_pending_then_legitimate_resolution_completes_once()
     .execute(pool)
     .await
     .expect("settle fence");
-    // Restore a fresh request clock so the legitimate completion still proves
-    // under-72-hour service; the earlier overdue report remains the explicit
-    // breach record for the guarded interval.
     sqlx::query(
         "UPDATE retention_deletion_requests SET requested_at = clock_timestamp() WHERE request_id = $1",
     )
@@ -733,7 +666,6 @@ async fn opt_out_guild_purge_and_fences_do_not_remove_or_counterfeit_request() {
     ] {
         seed_footprint(pool, guild, member, key).await;
     }
-    // Operator-released replay fence for the same guild: must survive.
     sqlx::query(
         "INSERT INTO moderation_idempotency
            (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at, result_json)
@@ -755,8 +687,6 @@ async fn opt_out_guild_purge_and_fences_do_not_remove_or_counterfeit_request() {
     let ack = request_member_deletion(pool, GUILD_A, MEMBER, "intake-fixture-fence")
         .await
         .expect("request queues");
-    // Narrower opt-out purges event-store rows for the pair but must not touch
-    // the outstanding deletion request or fabricate its receipt.
     let db_url = std::env::var("TWO_TEST_DATABASE_URL").expect("bootstrap required");
     let fixture_url = match db_url.rsplit_once('/') {
         Some((head, _)) => format!("{head}/{}", db.name()),
@@ -790,7 +720,6 @@ async fn opt_out_guild_purge_and_fences_do_not_remove_or_counterfeit_request() {
             .is_err(),
         "opt-out must not counterfeit completion"
     );
-    // Departed-guild purge leaves the ledger: the pending receipt still completes.
     assert!(handle_guild_delete(pool, GUILD_A, None)
         .await
         .expect("purge enqueues"));

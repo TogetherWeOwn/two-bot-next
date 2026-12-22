@@ -27,10 +27,6 @@ use tokio::net::TcpListener;
 
 use two_bot_core::backup::{guild_config, guild_config_api::GuildConfigDiscordApi, s3};
 
-// ---------------------------------------------------------------------------
-// Fake S3: re-derives SigV4 from the received bytes, 403 on mismatch.
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Default)]
 struct S3State {
     secret: String,
@@ -65,7 +61,6 @@ fn verify_sigv4(secret: &str, method: &str, path: &str, body: &[u8], headers: &H
                 .unwrap_or("")
                 .to_owned()
         });
-    // Parse Credential=<id>/<date>/<region>/<service>/aws4_request etc.
     let credential = auth
         .split("Credential=")
         .nth(1)
@@ -96,7 +91,6 @@ fn verify_sigv4(secret: &str, method: &str, path: &str, body: &[u8], headers: &H
         return false;
     }
     // SigV4 requires alphabetic order, not merely a self-consistent HMAC.
-    // Refuse a sender that signs a noncanonical ordering, even if its hash matches.
     let names: Vec<&str> = signed.split(';').collect();
     if names.windows(2).any(|pair| pair[0] >= pair[1]) {
         return false;
@@ -220,7 +214,6 @@ async fn s3_put_round_trip_with_verified_signature() {
     let (amz_date, date_stamp) = s3::amz_stamps(1_787_735_020);
     let signed = s3::sign_put(&target, &key, &body, &amz_date, &date_stamp);
 
-    // The real transport path: hyper PUT with the signed headers.
     let res = two_bot_core::backup::http::put(
         signed.url.expose(),
         signed.headers.expose().clone(),
@@ -272,10 +265,6 @@ async fn s3_put_with_wrong_secret_is_403_not_success() {
     assert_eq!(res.status.as_u16(), 403, "bad signature must fail loudly");
 }
 
-// ---------------------------------------------------------------------------
-// Fake Discord: guild/roles/channels/emojis reads, identity, member, writes.
-// ---------------------------------------------------------------------------
-
 #[derive(Debug, Default)]
 struct DiscordState {
     guild: serde_json::Value,
@@ -291,7 +280,6 @@ async fn discord_get(
     State(state): State<Arc<Mutex<DiscordState>>>,
     uri: axum::http::Uri,
 ) -> Response {
-    // The fake serves the API under /api (mirroring /api/v10): strip it.
     let path = uri
         .path()
         .trim_start_matches('/')
@@ -367,7 +355,6 @@ async fn discord_write(
 }
 
 async fn cdn_emoji() -> Response {
-    // 1x1 PNG bytes; content-type is what the capture path checks.
     let png: &[u8] = &[
         0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, b'I', b'H', b'D',
         b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f,
@@ -436,7 +423,6 @@ async fn guild_config_capture_plan_apply_round_trip() {
         guild_config::verify_snapshot_integrity(&snapshot),
         Ok(guild_config::SealState::Sealed)
     );
-    // The CDN seam was honoured: the unmanaged emoji carries image bytes.
     let emojis = snapshot["emojis"].as_array().unwrap();
     assert!(
         emojis[0]["image"]
@@ -446,8 +432,6 @@ async fn guild_config_capture_plan_apply_round_trip() {
         "emoji image fetched via GUILD_CONFIG_CDN_BASE override"
     );
 
-    // Mutate the live guild (rename a channel), then plan + apply the restore.
-    // Note: the fake is stateful per test; use a second fake for "current".
     let mutated = Arc::new(Mutex::new(discord_fixture()));
     {
         let mut m = mutated.lock().unwrap();
@@ -475,7 +459,6 @@ async fn guild_config_capture_plan_apply_round_trip() {
         plan.operations.iter().map(|o| &o.label).collect::<Vec<_>>()
     );
 
-    // Apply through the fake; every op resolves and writes are counted.
     let mut ids = two_bot_core::backup::guild_config_restore::RestoreIdMaps {
         roles: plan.known_ids.roles.clone(),
         channels: plan.known_ids.channels.clone(),

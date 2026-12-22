@@ -288,9 +288,6 @@ fn drive_settings_catalogue(vars: &HashMap<String, String>) {
         let _ = check_setting_value_size(&Value::String(value.clone()));
         let _ = to_env_string(&Value::String(value.clone()));
     }
-    // Wrong JSON types through the same ceiling and renderer the website
-    // actions use: numbers, bools, null, arrays and objects must not panic,
-    // hang or allocate beyond the input.
     let _ = check_setting_value_size(&Value::Null);
     let _ = check_setting_value_size(&Value::Bool(true));
     let _ = check_setting_value_size(&Value::from(0_u64));
@@ -324,9 +321,6 @@ fuzz_target!(|data: &[u8]| {
     };
     drive_all(&vars);
 
-    // Unknown keys must be ignored: filtering to the known census must not
-    // change any outcome. A mismatch means a parser started reading a new
-    // key without classifying it (fail-closed tripwire).
     let filtered: HashMap<String, String> = vars
         .iter()
         .filter(|(key, _)| KNOWN_KEYS.contains(&key.as_str()))

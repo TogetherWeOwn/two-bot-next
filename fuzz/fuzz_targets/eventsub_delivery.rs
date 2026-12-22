@@ -182,7 +182,6 @@ fn check_fixed_matrix() {
     let fresh = format_iso_millis(NOW_MS);
     let id = "e76c6bd4-55c9-4987-8304-da1588d8988b";
 
-    // Challenge.
     let body = challenge_body();
     let sig = sign(id, &fresh, &body);
     let h = headers(id, &fresh, &sig, "webhook_callback_verification").unwrap();
@@ -194,7 +193,6 @@ fn check_fixed_matrix() {
         ))
     );
 
-    // Notification.
     let body = notification_body();
     let sig = sign(id, &fresh, &body);
     let h = headers(id, &fresh, &sig, "notification").unwrap();
@@ -204,7 +202,6 @@ fn check_fixed_matrix() {
         Ok(Delivery::Notification(ref s)) if s.broadcaster_user_id == "1337"
     ));
 
-    // Revocation.
     let body = revocation_body();
     let sig = sign(id, &fresh, &body);
     let h = headers(id, &fresh, &sig, "revocation").unwrap();
@@ -217,7 +214,6 @@ fn check_fixed_matrix() {
         })
     );
 
-    // Signed duplicate bodies pass authentication but never classify a delivery.
     for kind in [
         "webhook_callback_verification",
         "notification",
@@ -237,7 +233,6 @@ fn check_fixed_matrix() {
         }
     }
 
-    // Tampered signature: flip the final hex digit, keeping the shape valid.
     let body = notification_body();
     let mut sig = sign(id, &fresh, &body);
     let last = sig.pop().unwrap();
@@ -248,7 +243,6 @@ fn check_fixed_matrix() {
         Err(EventSubError::BadSignature)
     );
 
-    // Stale timestamp: sent is just outside the freshness window.
     let body = notification_body();
     let sent = parse_iso_millis(&fresh).expect("fresh timestamp parses");
     let stale_now = sent + MAX_TIMESTAMP_SKEW_MS + 1;
@@ -259,14 +253,12 @@ fn check_fixed_matrix() {
         Err(EventSubError::StaleTimestamp)
     );
 
-    // Unknown message type: signature still verifies, body classifies Ignored.
     let body = b"{}".to_vec();
     let sig = sign(id, &fresh, &body);
     let h = headers(id, &fresh, &sig, "something_new").unwrap();
     assert_eq!(verify_delivery(&secret, &h, &body, NOW_MS), Ok(()));
     assert_eq!(classify("something_new", &body), Ok(Delivery::Ignored));
 
-    // Oversize body is refused before hashing.
     let big = vec![b'x'; MAX_BODY_BYTES + 1];
     let sig = sign(id, &fresh, &big);
     let h = headers(id, &fresh, &sig, "notification").unwrap();
@@ -275,7 +267,6 @@ fn check_fixed_matrix() {
         Err(EventSubError::BodyTooLarge)
     );
 
-    // Header gate: an unsafe id never reaches verification.
     assert_eq!(
         DeliveryHeaders::from_lookup(|name| match name {
             HEADER_MESSAGE_ID => Some("has space"),
@@ -288,12 +279,6 @@ fn check_fixed_matrix() {
         EventSubError::InvalidHeader
     );
 
-    // Seed routing: each committed corpus seed must derive exactly the
-    // flags of its named shape. The seed bytes at b1/b2 would vote for a
-    // different shape (`challenge` b2='a' -> stale, `notification`
-    // b1='o' -> bad-prefix, `revocation` b1='e' -> tamper), so this pins
-    // the keyword-suppresses-bytes rule; an unguided input still takes its
-    // flags from the selector bytes.
     let clean = Flags::default();
     for (seed, expected) in [
         ("challenge", clean),
@@ -349,9 +334,6 @@ fuzz_target!(|data: &[u8]| {
     let b2 = data.get(2).copied().unwrap_or(0);
     let b3 = data.get(3).copied().unwrap_or(0);
 
-    // --- Body template + message type. Keywords win so the seed corpus
-    // deterministically covers each shape; otherwise the first selector byte
-    // explores. Raw JSON bodies (starting with `{`) fuzz the parser directly.
     let trimmed = text.trim_start();
     let raw_json = trimmed.starts_with('{');
     let want_unknown = lower.contains("unknown") || lower.contains("something_new");
@@ -398,8 +380,6 @@ fuzz_target!(|data: &[u8]| {
     }
     let message_type = sanitize_type(&message_type);
 
-    // --- Message id: usually valid with a fuzzer-varying suffix, invalid only
-    // on the explicit keyword so the header gate stays reachable but rare.
     let bad_id = lower.contains("bad-id");
     let message_id = if bad_id {
         "has space".to_owned()
@@ -407,9 +387,6 @@ fuzz_target!(|data: &[u8]| {
         format!("{ID_BASE}-{:02x}", b0)
     };
 
-    // Hostile flags: keywords win, selector bytes vote only when unguided
-    // (see `derive_flags`); tamper/bad-prefix are applied to the signature
-    // below after signing.
     let Flags {
         garbage_time,
         stale,
@@ -417,8 +394,6 @@ fuzz_target!(|data: &[u8]| {
         bad_prefix,
     } = derive_flags(&lower, b1, b2);
 
-    // --- Timestamp: fresh by default with a small fuzzer jitter, stale past
-    // the window on the stale flag, garbage on the garbage-time flag.
     let future = b2 % 2 == 0;
     let timestamp = if garbage_time {
         "not-a-time".to_owned()
@@ -431,8 +406,6 @@ fuzz_target!(|data: &[u8]| {
         format_iso_millis(NOW_MS + jitter)
     };
 
-    // --- Signature: correct, then tampered per the flags above. Bad-prefix
-    // is a separate refusal shape from a wrong-but-well-formed MAC.
     let mut signature = sign(&message_id, &timestamp, &body);
     if bad_prefix {
         signature = format!("md5={}", &signature["sha256=".len()..]);
@@ -441,9 +414,6 @@ fuzz_target!(|data: &[u8]| {
         signature.push(if last == '0' { '1' } else { '0' });
     }
 
-    // --- Verify through the real header gate, asserting the known ground
-    // truth. A signature-bypass mutant returns Ok on tampered inputs; a
-    // freshness-widening mutant returns Ok on stale inputs; either fails here.
     let parsed = headers(&message_id, &timestamp, &signature, &message_type);
     if bad_id {
         assert_eq!(parsed.unwrap_err(), EventSubError::InvalidHeader);
@@ -462,15 +432,11 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     if stale {
-        // Ground truth from the shared clock parser, not the code under test.
         let sent = parse_iso_millis(&timestamp).expect("stale timestamp parses");
         assert!(NOW_MS.saturating_sub(sent).abs() > MAX_TIMESTAMP_SKEW_MS);
         assert_eq!(first, Err(EventSubError::StaleTimestamp));
         return;
     }
-    // Fresh + correctly signed: allow for the jitter case where the derived
-    // timestamp is itself just outside the window (byte-derived jitter is
-    // bounded fresh, but assert from the clock rather than the flag).
     match parse_iso_millis(&timestamp) {
         None => assert_eq!(first, Err(EventSubError::InvalidTimestamp)),
         Some(sent) if NOW_MS.saturating_sub(sent).abs() > MAX_TIMESTAMP_SKEW_MS => {
@@ -482,9 +448,6 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
 
-    // --- Classify the verified delivery. Template shapes pin their exact
-    // variant; anything else must be deterministic and in the documented
-    // error set. A misrouting mutant (e.g. revocation -> Ignored) fails here.
     let first_class = classify(&message_type, &body);
     assert_eq!(first_class, classify(&message_type, &body));
     if message_type == "something_new" {
@@ -512,7 +475,6 @@ fuzz_target!(|data: &[u8]| {
             })
         );
     } else {
-        // Mismatched or raw bodies: no panic, deterministic, documented errors.
         if let Err(err) = &first_class {
             assert!(matches!(
                 err,
@@ -524,8 +486,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // --- Parser-only pass: arbitrary bytes through `classify` without needing
-    // a signature. Must never panic and must be deterministic.
     let mut raw: Vec<u8> = data.to_vec();
     if raw.len() > MAX_RAW_BODY {
         raw.truncate(MAX_RAW_BODY);

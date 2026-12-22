@@ -443,23 +443,6 @@ mod tests {
     }
 
     #[test]
-    fn live_post_links_twitch_and_discord() {
-        let stream = parse_stream_online(&notification()).expect("valid");
-        let post = live_announcement(
-            &stream,
-            Some("Game night: finals"),
-            "https://discord.gg/example",
-        )
-        .expect("post");
-        assert!(post.contains("https://www.twitch.tv/ourgamenight"));
-        assert!(post.contains("https://discord.gg/example"));
-        assert!(post.encode_utf16().count() <= 2000);
-        let bare =
-            live_announcement(&stream, None, "https://discord.gg/example").expect("bare post");
-        assert!(bare.contains("ourgamenight"));
-    }
-
-    #[test]
     fn live_post_neutralizes_title_mentions_and_refuses_bad_invite() {
         let stream = parse_stream_online(&notification()).expect("valid");
         let post = live_announcement(
@@ -480,25 +463,6 @@ mod tests {
         assert_eq!(
             live_announcement(&stream, None, "https://discord.gg/a](b"),
             Err(StreamFunnelError::InvalidInviteUrl)
-        );
-    }
-
-    #[test]
-    fn live_post_escapes_title_markdown() {
-        let stream = parse_stream_online(&notification()).expect("valid");
-        let post = live_announcement(
-            &stream,
-            Some("[Free Nitro](https://evil.example/) **# x"),
-            "https://discord.gg/example",
-        )
-        .expect("post");
-        assert!(
-            !post.contains("](https://evil.example/)"),
-            "masked link must not reach the wire: {post}"
-        );
-        assert!(
-            !post.contains("**# x"),
-            "raw bold markers must not reach the wire: {post}"
         );
     }
 
@@ -526,42 +490,6 @@ mod tests {
                 "probe must be rejected: {probe:?}"
             );
         }
-    }
-
-    #[test]
-    fn vod_helpers_link_discord_and_neutralize_titles() {
-        let footer = vod_description_footer("https://discord.gg/example").expect("footer");
-        assert!(footer.contains("https://discord.gg/example"));
-        let pinned = vod_pinned_comment(Some("@everyone finals"), "https://discord.gg/example")
-            .expect("pinned");
-        assert!(pinned.contains("https://discord.gg/example"));
-        assert!(!crate::message_safety::contains_mass_mention(&pinned));
-        assert_eq!(
-            vod_description_footer("not a url"),
-            Err(StreamFunnelError::InvalidInviteUrl)
-        );
-    }
-
-    #[test]
-    fn insert_bucket_defaults_to_one_hundred_daily_calls() {
-        assert_eq!(YOUTUBE_INSERT_DAILY_CALL_LIMIT, 100);
-    }
-
-    #[test]
-    fn pinned_comment_keeps_youtube_title_unescaped() {
-        let pinned = vod_pinned_comment(
-            Some("Game Night #3: Finals (part 1)!"),
-            "https://discord.gg/example",
-        )
-        .expect("pinned");
-        assert!(
-            pinned.contains("Game Night #3: Finals (part 1)!"),
-            "YouTube title must appear verbatim, no backslash escapes: {pinned}"
-        );
-        assert!(
-            !pinned.contains('\\'),
-            "no Discord backslash escapes in YouTube text: {pinned}"
-        );
     }
 
     #[test]

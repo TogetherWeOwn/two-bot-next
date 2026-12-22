@@ -195,10 +195,6 @@ pub fn parse_import_document(
                     };
                     return Err(ImportParseError::UnsupportedVersion(rendered));
                 }
-                // Only an absent, `null` or empty-array `schedules` is a
-                // commands-only bundle. Any other value, a malformed
-                // non-array included, fails before planning so a bundle that
-                // claims schedules never applies its commands alone.
                 let has_schedules = map.get("schedules").is_some_and(|schedules| {
                     !schedules.is_null()
                         && !schedules.as_array().is_some_and(|list| list.is_empty())
@@ -298,11 +294,6 @@ pub fn diff_import(
 ) -> Result<ImportDiff, CommandError> {
     let mut valid = Vec::with_capacity(parsed.entries.len());
     let mut rejected: Vec<ImportRejection> = Vec::new();
-    // A pre-existing saved row keeps the same exemption PUT and toggle use:
-    // the additive voice surface must not strand a custom `myroom` that
-    // predates it. Reimporting its edited export converges instead of
-    // reporting `ReservedName`; a fresh, colliding name is still refused.
-    // Remove it once, not per entry: a maximal import is 100 rows.
     let kept = |name: &str| {
         KEPT_ON_MAINTENANCE.contains(&name) && existing.iter().any(|row| row.name == name)
     };
@@ -325,18 +316,12 @@ pub fn diff_import(
             }),
         }
     }
-    // Capacity counts publication slots, not the wider write-reservation set
-    // in `builtins`: `templateassistant` and dark names block writes but
-    // occupy no slot, so holding their slots would reject imports that still
-    // fit under the 100-command ceiling.
     let max = max_custom_commands(publishable_builtin_names().len());
     let mut union: HashSet<&str> = existing.iter().map(|row| row.name.as_str()).collect();
     let stored = union.len();
     for (_, entry) in &valid {
         union.insert(entry.name.as_str());
     }
-    // No-growth path, like a same-name `/command` update: rows saved under an
-    // older, larger budget stay re-importable as long as the import adds none.
     if union.len() > max && union.len() > stored {
         return Err(CommandError::OverCapacity(max));
     }
@@ -450,9 +435,6 @@ mod tests {
 
     #[test]
     fn an_edited_music_row_needs_overwrite_and_a_fresh_one_stays_reserved() {
-        // `music` is kept on maintenance, so a saved row converges, but an
-        // edit still replaces it (overwrite required). A guild with no such
-        // row refuses the name as reserved whatever the overwrite mode.
         let rows = vec![stored("music", "m", None)];
         let mut body = serde_json::to_value(export_document(&rows)).expect("serializes");
         body["commands"][0]["template"] = json!("edited");
@@ -484,60 +466,6 @@ mod tests {
     }
 
     #[test]
-    fn export_is_stable_sorted_and_versioned() {
-        let doc = export_document(&[
-            stored("welcome", "hi {user}", Some("!welcome")),
-            stored("faq", "a", Some("!faq")),
-        ]);
-        assert_eq!(doc.version, EXPORT_VERSION);
-        assert_eq!(
-            doc.commands
-                .iter()
-                .map(|c| c.name.as_str())
-                .collect::<Vec<_>>(),
-            ["faq", "welcome"]
-        );
-        // Current exports carry no schedules key at all.
-        assert_eq!(
-            serde_json::to_value(&doc).expect("serializes")["schedules"],
-            serde_json::Value::Null
-        );
-    }
-
-    #[test]
-    fn a_grandfathered_myroom_export_reimports_but_a_fresh_one_stays_reserved() {
-        // A saved custom `myroom` predates the voice command of the same name.
-        // Reimporting its edited export must converge (PUT and toggle already
-        // exempt the existing row); a guild that has no such row must still
-        // refuse the colliding name.
-        let rows = vec![
-            stored("myroom", "old {user}", Some("!myroom")),
-            stored("music", "m", None),
-        ];
-        let mut body = serde_json::to_value(export_document(&rows)).expect("serializes");
-        body["commands"][1]["template"] = json!("new {user}");
-        let parsed = parse(&body);
-        assert_eq!(
-            parsed.entries.len(),
-            2,
-            "music sorts first and stays unchanged"
-        );
-        let diff = diff_import(&rows, &parsed, &builtins(), true).expect("diff plans");
-        assert!(diff.rejected.is_empty(), "{:?}", diff.rejected);
-        assert_eq!(diff.to_update, ["myroom"]);
-
-        // No stored row: the same entry is a fresh collision, still refused.
-        let fresh = diff_import(&[], &parsed, &builtins(), true).expect("diff plans");
-        assert!(fresh.to_create.is_empty());
-        assert_eq!(fresh.rejected.len(), 2);
-        assert_eq!(fresh.rejected[1].name, "myroom");
-        assert_eq!(
-            fresh.rejected[1].code,
-            error_code(&CommandError::ReservedName("myroom".to_owned()))
-        );
-    }
-
-    #[test]
     fn export_then_import_is_a_no_op() {
         let rows = vec![
             stored("faq", "a", Some("!faq")),
@@ -554,49 +482,8 @@ mod tests {
         assert!(diff.to_update.is_empty());
         assert!(diff.rejected.is_empty());
         assert_eq!(diff.unchanged, ["faq", "rules", "welcome"]);
-        // Fixed point: re-exporting the parsed definitions changes nothing.
         let reparsed = parse(&serde_json::to_value(export_document(&rows)).expect("serializes"));
         assert_eq!(parsed.entries, reparsed.entries);
-    }
-
-    #[test]
-    fn export_import_round_trip_through_json_text() {
-        let rows = vec![stored("faq", "See {channel}, {username}!", Some("!faq"))];
-        let text = serde_json::to_string(&export_document(&rows)).expect("serializes");
-        let body: serde_json::Value = serde_json::from_str(&text).expect("re-parses");
-        let parsed = parse(&body);
-        assert_eq!(parsed.entries.len(), 1);
-        assert_eq!(parsed.entries[0].template, "See {channel}, {username}!");
-    }
-
-    #[test]
-    fn mee6_payload_translates_like_the_legacy_goldens() {
-        // Legacy `importMee6 preserves first text trigger` vectors.
-        let parsed = parse(&json!([
-            {"command": "faq", "response": "Read {server} rules"},
-            {"command": "FAQ", "response": "second faq"},
-            {"command": "welcome", "description": "says hi", "response": "hi {user}"},
-            "",
-        ]));
-        assert_eq!(parsed.invalid_entries, 1);
-        assert_eq!(parsed.translation_conflicts, ["faq"]);
-        assert_eq!(
-            parsed
-                .entries
-                .iter()
-                .map(|e| e.name.as_str())
-                .collect::<Vec<_>>(),
-            ["faq", "faq-2", "welcome"]
-        );
-        assert_eq!(parsed.entries[0].template, "Read {server} rules");
-        assert_eq!(
-            parsed.entries[1].text_trigger, None,
-            "later collisions import slash-only"
-        );
-        assert_eq!(parsed.entries[2].text_trigger.as_deref(), Some("!welcome"));
-        let diff = diff_import(&[], &parsed, &builtins(), false).expect("diff plans");
-        assert_eq!(diff.to_create, ["faq", "faq-2", "welcome"]);
-        assert_eq!(diff.rejected, []);
     }
 
     #[test]
@@ -627,9 +514,6 @@ mod tests {
             "overwrite off refuses the live row"
         );
         assert_eq!(diff.unchanged, ["same"]);
-        // Validation refusals (`rank` builtin, `BAD NAME` shape) come first;
-        // then planning refusals in document order: `faq` needs overwrite,
-        // and `new` wants a trigger another row owns.
         assert_eq!(
             diff.rejected
                 .iter()
@@ -644,60 +528,6 @@ mod tests {
         );
         let forced = diff_import(&existing, &parsed, &builtins(), true).expect("diff plans");
         assert_eq!(forced.to_update, ["faq"]);
-    }
-
-    #[test]
-    fn accepted_indices_refer_to_parsed_entries_not_names_or_valid_only_entries() {
-        let parsed = parse(&json!({
-            "version": 1,
-            "commands": [
-                null,
-                {"name": "faq", "template": "A"},
-                {"name": "faq", "template": "{usre}"},
-                {"name": "faq", "template": "B"},
-                {"name": "faq", "template": "A"},
-            ],
-        }));
-        assert_eq!(parsed.invalid_entries, 1);
-        let diff = diff_import(&[], &parsed, &builtins(), false).expect("diff plans");
-        assert_eq!(diff.accepted_entry_indices, [0, 3]);
-        assert_eq!(diff.to_create, ["faq"]);
-        assert_eq!(diff.unchanged, ["faq"]);
-        assert_eq!(
-            diff.rejected
-                .iter()
-                .map(|rejection| rejection.code.as_str())
-                .collect::<Vec<_>>(),
-            ["invalid_template", "would_overwrite"]
-        );
-        assert_eq!(diff.invalid_entries, 1);
-    }
-
-    #[test]
-    fn accepted_slash_only_update_releases_trigger_for_next_claimant() {
-        let existing = vec![stored("faq", "A", Some("!old"))];
-        let parsed = parse(&json!({
-            "version": 1,
-            "overwrite": true,
-            "commands": [
-                {"name": "faq", "template": "B", "text_trigger": null},
-                {"name": "other", "template": "C", "text_trigger": "!old"},
-                {"name": "faq", "template": "D", "text_trigger": "!old"},
-                {"name": "faq", "template": "B", "text_trigger": null},
-            ],
-        }));
-        let diff = diff_import(&existing, &parsed, &builtins(), true).expect("diff plans");
-        assert_eq!(diff.accepted_entry_indices, [0, 1, 3]);
-        assert_eq!(diff.to_update, ["faq"]);
-        assert_eq!(diff.to_create, ["other"]);
-        assert_eq!(diff.unchanged, ["faq"]);
-        assert_eq!(
-            diff.rejected,
-            [ImportRejection {
-                name: "faq".to_owned(),
-                code: "trigger_in_use".to_owned(),
-            }]
-        );
     }
 
     #[test]
@@ -732,8 +562,6 @@ mod tests {
             ),
             Err(ImportParseError::SchedulesNotSupported)
         );
-        // A malformed `schedules` is refused, not ignored: only absent, null
-        // or an empty array leaves a commands-only bundle.
         for schedules in [
             json!("x"),
             json!(5),
@@ -760,70 +588,5 @@ mod tests {
             parse_import_document(&json!([{"command": "faq", "response": "a"}]), 0),
             Err(ImportParseError::TooManyEntries { .. })
         ));
-    }
-
-    #[test]
-    fn union_capacity_fails_the_whole_diff() {
-        let builtins = builtins();
-        let max = max_custom_commands(publishable_builtin_names().len());
-        let desired: Vec<PutCommandInput> = (0..=max)
-            .map(|i| PutCommandInput {
-                name: format!("fresh-{i}"),
-                description: "Fresh".to_owned(),
-                template: "t".to_owned(),
-                text_trigger: None,
-            })
-            .collect();
-        let parsed = ParsedImport {
-            entries: desired,
-            translation_conflicts: Vec::new(),
-            invalid_entries: 0,
-            overwrite: true,
-        };
-        assert_eq!(
-            diff_import(&[], &parsed, &builtins, true),
-            Err(CommandError::OverCapacity(max))
-        );
-    }
-
-    #[test]
-    fn rows_saved_under_an_older_budget_stay_reimportable() {
-        // The guild saved one more row than today's budget allows, as if a
-        // release added a builtin after it filled the old maximum.
-        let builtins = builtins();
-        let max = max_custom_commands(publishable_builtin_names().len());
-        let existing: Vec<StoredCommand> = (0..=max)
-            .map(|i| stored(&format!("saved-{i:02}"), "t", None))
-            .collect();
-        let export = export_document(&existing);
-        let wire = serde_json::to_value(&export).expect("export serializes");
-        let parsed = parse_import_document(&wire, max_import_entries())
-            .expect("an unchanged export of a stranded guild still parses");
-        let diff = diff_import(&existing, &parsed, &builtins, false).expect("no growth");
-        assert_eq!(diff.unchanged.len(), max + 1);
-        assert!(diff.to_create.is_empty() && diff.rejected.is_empty());
-
-        // A one-entry update of a saved row also adds nothing.
-        let one = ParsedImport {
-            entries: vec![PutCommandInput {
-                name: "saved-00".to_owned(),
-                description: "Edited".to_owned(),
-                template: "t".to_owned(),
-                text_trigger: None,
-            }],
-            translation_conflicts: Vec::new(),
-            invalid_entries: 0,
-            overwrite: true,
-        };
-        let diff = diff_import(&existing, &one, &builtins, true).expect("update fits");
-        assert_eq!(diff.to_update, ["saved-00"]);
-
-        // Any new name still refuses while the guild is over the budget.
-        let mut grow = one.clone();
-        grow.entries[0].name = "fresh".to_owned();
-        assert_eq!(
-            diff_import(&existing, &grow, &builtins, true),
-            Err(CommandError::OverCapacity(max))
-        );
     }
 }

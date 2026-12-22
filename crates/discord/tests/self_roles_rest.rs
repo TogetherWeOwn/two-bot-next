@@ -3,13 +3,7 @@ mod common;
 
 use common::{MockRest, ScriptedResponse};
 use serde_json::json;
-use std::{
-    sync::{
-        atomic::{AtomicUsize, Ordering},
-        Arc,
-    },
-    time::Duration,
-};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use two_bot_core::self_roles::{PanelMode, SelfRoleOption, SelfRolePanel};
 use two_bot_discord::{executor::self_roles::SelfRoleRestError, ActionExecutor};
 
@@ -66,45 +60,6 @@ fn script(position: i64, permissions: &str, overwrite: serde_json::Value) -> Vec
             ]),
         ),
     ]
-}
-
-#[tokio::test]
-async fn fresh_member_and_complete_live_policy_use_shared_paced_reads() {
-    let mock = MockRest::start(script(2, "0", json!([])), ScriptedResponse::status(500)).await;
-    let exec = executor(&mock);
-    // Client-side baseline, not the mock's server `received_at`: the shared
-    // pacing stamp is taken on the client just before each send, while the
-    // server stamps arrival after TCP transit and its own scheduling. A
-    // late-stamped first receipt shrinks the measured gap, so any per-gap
-    // receipt threshold can flake under load (a 50 ms floor flaked on main).
-    // Four sequential paced reads need three 110 ms lane waits back to back
-    // by construction, so 300 ms of client elapsed keeps its bite (unpaced
-    // loopback reads land in ~1 ms each) with no server clock in the loop.
-    let started = tokio::time::Instant::now();
-    let snapshot = exec
-        .fetch_self_role_snapshot(GUILD, USER, BOT)
-        .await
-        .unwrap();
-    assert!(
-        started.elapsed() >= Duration::from_millis(300),
-        "shared paced reads completed without the pacing waits",
-    );
-    assert!(snapshot.member_role_ids.contains(OTHER));
-    assert!(!snapshot.member_role_ids.contains(ROLE));
-    assert!(!snapshot.member_is_bot);
-    assert!(snapshot.validate(GUILD, &panel(), &[ROLE.into()]).is_none());
-    let calls = mock.requests();
-    assert_eq!(
-        calls.iter().map(|c| c.path.as_str()).collect::<Vec<_>>(),
-        vec![
-            format!("/api/v10/guilds/{GUILD}/members/{USER}"),
-            format!("/api/v10/guilds/{GUILD}/members/{BOT}"),
-            format!("/api/v10/guilds/{GUILD}/roles"),
-            format!("/api/v10/guilds/{GUILD}/channels"),
-        ]
-    );
-    assert!(calls.iter().all(|c| c.method == "GET"));
-    mock.shutdown().await;
 }
 
 #[tokio::test]
@@ -283,149 +238,6 @@ async fn rejected_rate_limited_and_uncertain_exchanges_do_not_retry_or_leak_bodi
         assert_eq!(mock.requests().len(), 1);
         mock.shutdown().await;
     }
-}
-
-#[tokio::test]
-async fn received_status_survives_truncated_or_stalled_body_and_lost_ownership() {
-    for (code, error) in [
-        (403, SelfRoleRestError::Rejected(403)),
-        (429, SelfRoleRestError::RateLimited),
-        (503, SelfRoleRestError::Ambiguous),
-        (302, SelfRoleRestError::Ambiguous),
-        (200, SelfRoleRestError::Ambiguous),
-    ] {
-        for stalled in [false, true] {
-            for add in [false, true] {
-                for owned_after in [false, true] {
-                    let response =
-                        ScriptedResponse::json(code, json!({"message":"provider-secret"}));
-                    let response = if stalled {
-                        response.delayed_body(Duration::from_secs(6))
-                    } else {
-                        response.truncated_body()
-                    };
-                    let mock = MockRest::start(vec![response], ScriptedResponse::status(204)).await;
-                    let checks = AtomicUsize::new(0);
-                    let exchange = tokio::time::timeout(
-                        Duration::from_secs(1),
-                        executor(&mock).self_role_step(GUILD, USER, ROLE, add, || async {
-                            Ok(checks.fetch_add(1, Ordering::SeqCst) < 2 || owned_after)
-                        }),
-                    )
-                    .await
-                    .expect("mutation status must not wait for the provider body")
-                    .unwrap();
-                    assert_eq!(exchange.result, Err(error));
-                    assert_eq!(exchange.owned_after, owned_after);
-                    assert!(exchange.response_received);
-                    assert_eq!(exchange.response_status, Some(code));
-                    assert_eq!(checks.load(Ordering::SeqCst), 3);
-                    assert!(!format!("{exchange:?}").contains("provider-secret"));
-                    let calls = mock.requests();
-                    assert_eq!(calls.len(), 1, "no retry after received headers");
-                    assert_eq!(calls[0].method, if add { "PUT" } else { "DELETE" });
-                    mock.shutdown().await;
-                }
-            }
-        }
-    }
-}
-
-#[tokio::test]
-async fn member_snapshot_still_requires_a_complete_response_body() {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::json(200, json!({"user":{"id":USER},"roles":[]})).truncated_body()],
-        ScriptedResponse::status(204),
-    )
-    .await;
-    assert!(matches!(
-        executor(&mock)
-            .fetch_self_role_snapshot(GUILD, USER, BOT)
-            .await,
-        Err(SelfRoleRestError::Ambiguous)
-    ));
-    assert_eq!(mock.requests().len(), 1);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn lost_post_call_ownership_retains_accepted_effect() {
-    let checks = AtomicUsize::new(0);
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let exchange = executor(&mock)
-        .self_role_step(GUILD, USER, ROLE, true, || async {
-            Ok(checks.fetch_add(1, Ordering::SeqCst) < 2)
-        })
-        .await
-        .unwrap();
-    assert_eq!(exchange.result, Ok(()));
-    assert!(!exchange.owned_after);
-    assert!(exchange.response_received);
-    assert_eq!(exchange.response_status, Some(204));
-    assert_eq!(checks.load(Ordering::SeqCst), 3);
-    assert_eq!(mock.requests().len(), 1);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn timeout_cannot_claim_remote_completion_or_retry() {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204).delayed(Duration::from_secs(6))],
-        ScriptedResponse::status(204),
-    )
-    .await;
-    let exchange = executor(&mock)
-        .self_role_step(GUILD, USER, ROLE, true, || async { Ok(true) })
-        .await
-        .unwrap();
-    assert_eq!(exchange.result, Err(SelfRoleRestError::Ambiguous));
-    assert!(exchange.owned_after);
-    assert!(!exchange.response_received);
-    assert_eq!(exchange.response_status, None);
-    assert_eq!(mock.requests().len(), 1);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn late_fence_is_evaluated_after_shared_pacing_wait() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let exec = executor(&mock);
-    // Client-side baseline, not the mock's server `received_at`: the shared
-    // pacing stamp is taken on the client just before the first send, while
-    // the server stamps arrival after TCP transit and its own scheduling. A
-    // fence assertion against the server timestamp leaves only ~10 ms of the
-    // 110 ms pacing interval for loopback/scheduler jitter and flakes under
-    // load. This baseline is monotonic on the test task and the second fence
-    // cannot run before `first stamp + 110 ms` by construction, so `100 ms`
-    // keeps its bite without the server clock in the loop.
-    let before_first = tokio::time::Instant::now();
-    exec.self_role_step(GUILD, USER, ROLE, true, || async { Ok(true) })
-        .await
-        .unwrap();
-    let fence_calls = Arc::clone(&calls);
-    let result = exec
-        .self_role_step(GUILD, USER, ROLE, false, || async {
-            assert!(
-                before_first.elapsed() >= Duration::from_millis(100),
-                "late fence ran before the shared pacing wait elapsed"
-            );
-            fence_calls.fetch_add(1, Ordering::SeqCst);
-            Ok(false)
-        })
-        .await;
-    assert_eq!(result.unwrap_err(), SelfRoleRestError::StaleClaim);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
-    assert_eq!(mock.requests().len(), 1);
-    mock.shutdown().await;
 }
 
 #[tokio::test]

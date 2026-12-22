@@ -182,18 +182,15 @@ mod tests {
         assert_eq!(inviter_in_metadata(Some("{}")), None);
         assert_eq!(inviter_in_metadata(None), None);
         assert_eq!(inviter_in_metadata(Some("not json")), None);
-        // A blob holding only the suppressed inviter becomes unattributed.
         assert_eq!(
             scrubbed_member_join_metadata(Some(r#"{"inviterId":"123"}"#), "123"),
             None
         );
-        // Other keys survive the scrub.
         let scrubbed =
             scrubbed_member_join_metadata(Some(r#"{"inviterId":"123","source":"x"}"#), "123")
                 .expect("kept keys");
         assert!(!scrubbed.contains("inviterId"), "{scrubbed}");
         assert!(scrubbed.contains("\"source\":\"x\""), "{scrubbed}");
-        // A different inviter leaves the blob byte-identical.
         let untouched = r#"{"inviterId":"999"}"#;
         assert_eq!(
             scrubbed_member_join_metadata(Some(untouched), "123"),

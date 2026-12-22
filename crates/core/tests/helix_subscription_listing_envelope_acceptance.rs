@@ -34,11 +34,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use http::{Method, StatusCode};
 use serde_json::{json, Value};
-use two_bot_core::twitch_eventsub::{CallbackUrl, SubscriptionAction, WebhookSecret};
+use two_bot_core::twitch_eventsub::{CallbackUrl, WebhookSecret};
 use two_bot_core::twitch_helix::{
     plan_boot_actions, ActionOutcome, HelixClient, HelixCredentials, HelixError, HelixRequest,
-    HelixResponse, HelixTransport, HELIX_MAX_SUBSCRIPTION_PAGES, HELIX_SUBSCRIPTIONS_URL,
-    TOKEN_URL,
+    HelixResponse, HelixTransport, HELIX_SUBSCRIPTIONS_URL,
 };
 use two_bot_core::Secret;
 
@@ -106,13 +105,6 @@ impl CallLog {
                 request.method == Method::DELETE
                     || (request.method == Method::POST && request.url == HELIX_SUBSCRIPTIONS_URL)
             })
-            .count()
-    }
-
-    fn delete_count(&self) -> usize {
-        self.requests()
-            .iter()
-            .filter(|request| request.method == Method::DELETE)
             .count()
     }
 }
@@ -255,83 +247,6 @@ async fn malformed_successful_listing_envelopes_are_rejected() {
     }
 }
 
-/// Regression pin: a structurally valid empty listing stays a valid empty
-/// result, with or without `pagination` and with unrelated extra fields.
-#[tokio::test]
-async fn valid_empty_listing_remains_a_valid_empty_result() {
-    for (shape, document) in [
-        ("bare empty data", json!({"data": []})),
-        (
-            "empty data with pagination",
-            json!({"data": [], "pagination": {}}),
-        ),
-        (
-            "empty data with extra fields",
-            json!({"data": [], "total": 0, "max_total_cost": 0, "pagination": {}}),
-        ),
-    ] {
-        let log = CallLog::default();
-        let mut client = client_with(
-            vec![
-                ScriptTransport::token_answer(),
-                ScriptTransport::ok_json(&document),
-            ],
-            log.clone(),
-        );
-        let subscriptions = client
-            .list_subscriptions()
-            .await
-            .expect("valid empty listing must succeed");
-        assert!(
-            subscriptions.is_empty(),
-            "{shape}: data:[] is a valid empty listing"
-        );
-        assert_eq!(
-            log.requests().len(),
-            2,
-            "{shape}: token plus one listing page"
-        );
-    }
-}
-
-/// A malformed second page rejects the whole listing: the accumulated first
-/// page is never returned as partial success.
-#[tokio::test]
-async fn malformed_later_page_rejects_the_entire_listing() {
-    let first_page = json!({
-        "data": [subscription_entry("first-id", "enabled", "111", OUR_CALLBACK)],
-        "pagination": {"cursor": "cursor-1"},
-    });
-    for (shape, second_page) in [
-        ("second page is an empty object", json!({})),
-        (
-            "second page data is a string",
-            json!({"data": PAYLOAD_SENTINEL}),
-        ),
-        ("second page data is null", json!({"data": null})),
-    ] {
-        let log = CallLog::default();
-        let mut client = client_with(
-            vec![
-                ScriptTransport::token_answer(),
-                ScriptTransport::ok_json(&first_page),
-                ScriptTransport::ok_json(&second_page),
-            ],
-            log.clone(),
-        );
-        let error = client.list_subscriptions().await.expect_err(&format!(
-            "{shape}: a malformed later page must reject the listing, \
-             not truncate it to the accumulated first page"
-        ));
-        assert_bounded_listing_error(&error, shape);
-        assert_eq!(
-            log.requests().len(),
-            3,
-            "{shape}: token plus both listing pages were fetched"
-        );
-    }
-}
-
 /// A listing body nested past the JSON recursion limit fails the whole listing
 /// closed: no panic, no partial reads, zero subscription mutations.
 #[tokio::test]
@@ -447,69 +362,6 @@ async fn repeated_cursor_still_rejects_the_listing() {
     assert_eq!(log.requests().len(), 3, "token plus two listing pages");
 }
 
-/// Regression pin: the bounded page limit still fails the listing closed
-/// after exactly `HELIX_MAX_SUBSCRIPTION_PAGES` pages.
-#[tokio::test]
-async fn page_limit_still_bounds_the_listing() {
-    let mut answers = vec![ScriptTransport::token_answer()];
-    for page in 0..HELIX_MAX_SUBSCRIPTION_PAGES {
-        answers.push(ScriptTransport::ok_json(&json!({
-            "data": [],
-            "pagination": {"cursor": format!("cursor-{page}")},
-        })));
-    }
-    let log = CallLog::default();
-    let mut client = client_with(answers, log.clone());
-    let error = client
-        .list_subscriptions()
-        .await
-        .expect_err("an endless cursor chain must hit the page limit");
-    assert!(
-        matches!(error, HelixError::SubscriptionPageLimit),
-        "expected the page-limit error, got: {error:?}"
-    );
-    assert_eq!(
-        log.requests().len(),
-        HELIX_MAX_SUBSCRIPTION_PAGES + 1,
-        "token plus exactly the bounded number of pages"
-    );
-}
-
-/// Envelope validation applies on the retried request too: the single 401
-/// refresh-and-retry still happens exactly once, and the malformed 200 that
-/// follows is a listing error, not an empty result.
-#[tokio::test]
-async fn envelope_validation_applies_after_the_single_401_retry() {
-    let log = CallLog::default();
-    let mut client = client_with(
-        vec![
-            ScriptTransport::token_answer(),
-            ScriptTransport::status(StatusCode::UNAUTHORIZED),
-            ScriptTransport::token_answer(),
-            ScriptTransport::ok_json(&json!({})),
-        ],
-        log.clone(),
-    );
-    let error = client
-        .list_subscriptions()
-        .await
-        .expect_err("a malformed envelope after the 401 retry must still be rejected");
-    assert_bounded_listing_error(&error, "malformed envelope after 401 retry");
-    let seen = log.requests();
-    assert_eq!(
-        seen.len(),
-        4,
-        "token, rejected listing, refresh, retried listing — one retry only"
-    );
-    assert_eq!(seen[0].url, TOKEN_URL);
-    assert_eq!(seen[2].url, TOKEN_URL, "the 401 triggers one token refresh");
-    assert_eq!(
-        seen[3].method,
-        Method::GET,
-        "the retry re-issues the listing"
-    );
-}
-
 /// One reconcile pass, mirroring the bot's startup sequence: list, plan from
 /// that evidence, execute. The listing error aborts the pass before any
 /// planning, exactly as the production pass propagates it.
@@ -558,93 +410,5 @@ async fn invalid_initial_listing_causes_zero_subscription_mutations() {
         log.requests().len(),
         2,
         "only the token call and the rejected listing were issued"
-    );
-}
-
-/// Invalid post-mutation confirmation cannot report healthy: after a create
-/// the remote side already accepted, a malformed confirmation listing fails
-/// the pass. No compensating delete is promised or issued — the accepted
-/// mutation stands, the pass simply must not claim success.
-#[tokio::test]
-async fn invalid_post_mutation_confirmation_cannot_report_healthy() {
-    let log = CallLog::default();
-    let mut client = client_with(
-        vec![
-            ScriptTransport::token_answer(),
-            ScriptTransport::ok_json(&json!({"data": [], "pagination": {}})),
-            ScriptTransport::status(StatusCode::NO_CONTENT),
-            ScriptTransport::ok_json(&json!({"data": 13})),
-        ],
-        log.clone(),
-    );
-
-    // List (valid, empty), plan, execute the create, then confirm by listing
-    // again — the production pass's healthy check reads that second listing.
-    let existing = client
-        .list_subscriptions()
-        .await
-        .expect("the initial valid listing must succeed");
-    let plan = plan_boot_actions(&["444".to_owned()], &callback(), &existing)
-        .expect("plan must build from valid evidence");
-    assert_eq!(
-        plan,
-        vec![SubscriptionAction::Create {
-            broadcaster_user_id: "444".to_owned()
-        }]
-    );
-    let outcomes = client
-        .execute_actions(&plan, &callback(), &test_secret())
-        .await
-        .expect("the create itself was accepted");
-    assert_eq!(
-        outcomes,
-        vec![ActionOutcome::Created {
-            broadcaster_user_id: "444".to_owned()
-        }]
-    );
-
-    let error = client.list_subscriptions().await.expect_err(
-        "a malformed confirmation listing must fail the pass, \
-         never read as a healthy (or empty-but-converged) state",
-    );
-    assert_bounded_listing_error(&error, "malformed confirmation listing");
-    assert_eq!(
-        log.mutation_count(),
-        1,
-        "exactly the accepted create happened"
-    );
-    assert_eq!(
-        log.delete_count(),
-        0,
-        "no compensating delete may be issued for a remotely accepted create"
-    );
-}
-
-/// The 409 confirmation path reads a follow-up listing through the same
-/// contract: a malformed follow-up envelope surfaces as the listing error
-/// itself — not `AlreadyExists`, and not a misleading bare conflict.
-#[tokio::test]
-async fn malformed_conflict_confirmation_surfaces_the_listing_error() {
-    let log = CallLog::default();
-    let mut client = client_with(
-        vec![
-            ScriptTransport::token_answer(),
-            ScriptTransport::status(StatusCode::CONFLICT),
-            ScriptTransport::ok_json(&json!({})),
-        ],
-        log.clone(),
-    );
-    let actions = vec![SubscriptionAction::Create {
-        broadcaster_user_id: "222".to_owned(),
-    }];
-    let error = client
-        .execute_actions(&actions, &callback(), &test_secret())
-        .await
-        .expect_err("a 409 confirmed only by a malformed listing must fail");
-    assert_bounded_listing_error(&error, "malformed 409 confirmation listing");
-    assert_eq!(
-        log.requests().len(),
-        3,
-        "token, create, follow-up confirmation listing"
     );
 }

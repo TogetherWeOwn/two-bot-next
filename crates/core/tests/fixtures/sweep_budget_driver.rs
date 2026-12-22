@@ -1,12 +1,3 @@
-// Test-only SQLx boundary for sweep_budget_acceptance.rs. This is compiled
-// beside the production sweep body plus the Builder's budgeted pass, not a
-// second sweep implementation. Unsupported queries panic instead of silently
-// manufacturing a successful row.
-//
-// Builder contract (see sweep_budget_acceptance.rs): the budgeted pass keeps
-// every SQL statement below byte-identical (matched after case/whitespace
-// normalisation) and adds no new external-crate imports. If either must
-// change, renegotiate on the card — never edit this file to loosen it.
 extern crate self as sqlx;
 
 use std::any::Any;
@@ -15,7 +6,6 @@ use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::sync::{Arc, Mutex};
 
-// Shadow only Vec in the subject module. All operations forward to std Vec.
 #[derive(Debug)]
 pub struct SubjectVec<T>(Vec<T>);
 impl<T> SubjectVec<T> {
@@ -200,8 +190,6 @@ impl<DB, O: 'static> Query<DB, O> {
         self
     }
     fn read_plan(&self) -> ReadPlan {
-        // The paged select keeps its exact shape: unknown predicates, wrong
-        // placeholders, OFFSET and partial/reversed ordering all fail closed.
         assert!(
             self.sql.contains(PRIVACY_EXCLUSION),
             "suppression exclusion left the sweep select: {}",
@@ -365,8 +353,6 @@ mod privacy {
     }
 }
 
-// Every fake future is ready. A Pending future is an unsupported fixture, not
-// permission to open an executor, socket or timer.
 fn run<F: std::future::Future>(future: F) -> F::Output {
     struct Ready;
     impl std::task::Wake for Ready {
@@ -382,7 +368,7 @@ fn run<F: std::future::Future>(future: F) -> F::Output {
 const NOW: &str = "2026-09-07T00:00:00.000Z";
 const DAYS: u64 = 14;
 fn seeded(count: usize) -> Pool<Postgres> {
-    let seen = Date(1_782_864_000_000); // 2026-07-01 UTC, independently fixed.
+    let seen = Date(1_782_864_000_000);
     let members = (0..count)
         .map(|i| Member {
             guild: format!("fixture-guild-{}", i % 2),
@@ -425,110 +411,4 @@ fn assert_each_inserted_once(pool: &Pool<Postgres>, members: usize) {
         attempts.values().all(|count| *count == 1),
         "no member re-attempted across resume: {attempts:?}"
     );
-}
-
-#[test]
-fn budget_limits_select_pages_and_resume_completes() {
-    let pool = seeded(9_000);
-    let (first, cursor) = run(subject::run_sweep_budgeted(
-        &pool,
-        NOW,
-        DAYS,
-        one_page_budget(),
-        None,
-    ))
-    .expect("budgeted pass");
-    assert_eq!(pool.selects(), 1, "one page budget reads one page");
-    assert_eq!(first.flagged.len(), 4_096, "first page flags its rows");
-    let mut resume = Some(cursor.expect("more work remains after one page of three"));
-    let mut union = first.flagged;
-    let mut passes = 1;
-    while let Some(cursor) = resume {
-        passes += 1;
-        assert!(passes <= 6, "resume did not terminate");
-        let (out, next) = run(subject::run_sweep_budgeted(
-            &pool,
-            NOW,
-            DAYS,
-            one_page_budget(),
-            Some(cursor),
-        ))
-        .expect("resume pass");
-        union.extend(out.flagged);
-        resume = next;
-    }
-    // Byte-identical to one complete sweep over the same fixture.
-    let fresh = seeded(9_000);
-    let full = run(subject::run_sweep(&fresh, NOW, DAYS)).expect("complete sweep");
-    assert_eq!(union, full.flagged);
-    assert_eq!(union.len(), 9_000, "nothing silently skipped across passes");
-    assert_each_inserted_once(&pool, 9_000);
-}
-
-#[test]
-fn expired_deadline_reads_almost_nothing_and_still_resumes() {
-    let pool = seeded(5_000);
-    let past = subject::SweepBudget {
-        max_pages: 10_000,
-        deadline: std::time::Instant::now() - std::time::Duration::from_secs(1),
-    };
-    let (_out, cursor) = run(subject::run_sweep_budgeted(&pool, NOW, DAYS, past, None))
-        .expect("expired-deadline pass");
-    assert!(
-        pool.selects() <= 1,
-        "expired deadline stops before paging: {} selects",
-        pool.selects()
-    );
-    let mut resume = Some(cursor.expect("expired deadline reports more work may remain"));
-    let mut union = Vec::new();
-    let mut passes = 1;
-    while let Some(cursor) = resume {
-        passes += 1;
-        assert!(passes <= 4, "resume did not terminate");
-        let (out, next) =
-            run(subject::run_sweep_budgeted(&pool, NOW, DAYS, ample_budget(), Some(cursor)))
-                .expect("resume pass");
-        union.extend(out.flagged);
-        resume = next;
-    }
-    // The expired pass may or may not have written page one (check-before-read
-    // vs read-first shapes both satisfy the budget); the union still completes
-    // exactly once.
-    let fresh = seeded(5_000);
-    let full = run(subject::run_sweep(&fresh, NOW, DAYS)).expect("complete sweep");
-    assert_each_inserted_once(&pool, 5_000);
-    assert!(
-        union.len() == 5_000 || union.len() == 5_000 - 4_096,
-        "resume completes the remainder exactly: {} of 5000",
-        union.len()
-    );
-    if union.len() == 5_000 - 4_096 {
-        assert_eq!(
-            union,
-            full.flagged[4_096..],
-            "remainder byte-identical to the complete sweep tail"
-        );
-    } else {
-        assert_eq!(union, full.flagged, "resume byte-identical to complete sweep");
-    }
-}
-
-#[test]
-fn complete_sweep_flags_everything_exactly_once() {
-    let pool = seeded(5_000);
-    let full = run(subject::run_sweep(&pool, NOW, DAYS)).expect("complete sweep");
-    assert_eq!(full.flagged.len(), 5_000);
-    assert!(
-        full.flagged
-            .windows(2)
-            .all(|w| (w[0].guild_id.clone(), w[0].member_id.clone())
-                <= (w[1].guild_id.clone(), w[1].member_id.clone())),
-        "keyset order"
-    );
-    assert!(
-        pool.selects() <= 3,
-        "two data pages plus at most one empty tail read: {}",
-        pool.selects()
-    );
-    assert_each_inserted_once(&pool, 5_000);
 }

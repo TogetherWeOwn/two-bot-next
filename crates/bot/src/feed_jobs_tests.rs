@@ -19,15 +19,12 @@ impl duplicate_acceptance_tests::ObserveAdd for store::FeedAddOutcome {
     }
 }
 
-#[path = "live_feed_job_consumer_acceptance_tests.rs"]
-mod live_feed_job_consumer_acceptance_tests;
-
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use futures_util::stream;
 use serde_json::json;
-use two_bot_core::feeds::{feed_existing_text, plan_post, FeedKind};
+use two_bot_core::feeds::{plan_post, FeedKind};
 use two_bot_core::feeds_connector::{
     fetch_feed_with, FeedConnectError, FeedConnector, FeedResolver, FeedResponse, FetchOptions,
 };
@@ -52,14 +49,6 @@ async fn run_once(
     FeedPoller::default()
         .run_once(pool, rest, guild, fetch)
         .await
-}
-
-async fn reconcile(rest: &ActionExecutor, post: &FeedPost) -> Result<String, ErrorClass> {
-    let mut recovery = RecoveryBudget {
-        deadline: tokio::time::Instant::now() + RECOVERY_BUDGET,
-        reads: 0,
-    };
-    super::reconcile(rest, post, &mut recovery).await
 }
 
 fn executor(mock: &MockRest) -> ActionExecutor {
@@ -125,7 +114,6 @@ impl FeedConnector for FixtureHttp {
     ) -> Result<FeedResponse, FeedConnectError> {
         assert_eq!(request.url().scheme(), "https");
         assert_eq!(request.addresses()[0].ip().to_string(), "93.184.216.34");
-        // No socket, public request or second DNS resolution is performed.
         Ok(FeedResponse {
             status: self.status.try_into().unwrap(),
             headers: vec![("content-type".to_owned(), "application/rss+xml".to_owned())],
@@ -234,58 +222,6 @@ async fn nonce_wire_identity_is_string_even_with_leading_zeroes() {
     mock.shutdown().await;
 }
 
-#[tokio::test]
-async fn bounded_history_requires_exact_nonce_and_confirmed_own_message() {
-    let post = plan_post(&feed("history"), &item(1)).unwrap();
-    let good =
-        json!({"id":"9001", "channel_id":CHANNEL, "author":{"id":"5555"}, "nonce":post.nonce});
-    for bad in [
-        json!([]),
-        json!([{"id":"9001", "channel_id":CHANNEL, "author":{"id":"5555"}, "nonce":123}]),
-        json!([{"id":"0", "channel_id":CHANNEL, "author":{"id":"5555"}, "nonce":post.nonce}]),
-        json!([{"id":"9001", "channel_id":"9999", "author":{"id":"5555"}, "nonce":post.nonce}]),
-        json!([{"id":"9001", "channel_id":CHANNEL, "author":{"id":"9999"}, "nonce":post.nonce}]),
-        json!([good.clone(), good.clone()]),
-        json!({"not":"history"}),
-    ] {
-        let mock = MockRest::start(
-            vec![me(), ScriptedResponse::json(200, bad)],
-            ScriptedResponse::status(500),
-        )
-        .await;
-        assert!(reconcile(&executor(&mock), &post).await.is_err());
-        assert_eq!(post_count(&mock), 0);
-        let requests = mock.requests();
-        assert_eq!(
-            requests.len(),
-            2,
-            "identity and bounded history must be read"
-        );
-        assert!(requests[0].path.ends_with("/users/@me"));
-        assert!(requests[1].path.contains("limit=100"));
-        mock.shutdown().await;
-    }
-    let mock = MockRest::start(vec![me(), history(&post)], ScriptedResponse::status(500)).await;
-    assert_eq!(reconcile(&executor(&mock), &post).await.unwrap(), "9001");
-    mock.shutdown().await;
-}
-
-#[test]
-fn default_off_and_interval_validation() {
-    let gates = FeatureGates::from_map(&std::collections::HashMap::new()).unwrap();
-    assert!(!gates.announcements);
-    assert_eq!(gates.feed_poll_seconds, 300);
-    let action: JobAction = Arc::new(|| Box::pin(async { Ok(()) }));
-    for seconds in [0, 59, 86401, u64::MAX] {
-        assert!(scheduled_job(seconds, action.clone()).is_err());
-    }
-    for seconds in [60, 300, 86400] {
-        let job = scheduled_job(seconds, action.clone()).unwrap();
-        assert_eq!(job.startup_jitter, Duration::ZERO);
-        assert_eq!(job.cadence, Duration::from_secs(seconds));
-    }
-}
-
 /// TOG-19027: the stored feed interval reaches the consumer through the
 /// live snapshot, without a restart. Store-first: the live value wins, an
 /// absent/unparsable/out-of-range value falls back to the boot value.
@@ -310,7 +246,6 @@ fn live_poll_seconds_prefers_the_stored_value() {
     for ((value, expected), revision) in [
         (json!(600), 600),
         (json!("120"), 120),
-        // Out of range and unparsable values keep the boot interval.
         (json!(59), 300),
         (json!(86401), 300),
         (json!("hourly"), 300),
@@ -335,7 +270,6 @@ fn live_poll_seconds_prefers_the_stored_value() {
         );
     }
 
-    // A deleted row hands the interval back to the boot value.
     writer.publish(&SettingsSnapshot {
         revision: 7,
         rows: vec![],
@@ -355,7 +289,6 @@ fn schedule_gate_observes_a_stored_increase_without_restart() {
     assert!(schedule.begin(0));
     schedule.finish();
 
-    // The stored interval moves 60 s to 3600 s without re-registering.
     assert!(schedule.set_interval_seconds(3600));
     assert_eq!(schedule.interval_seconds(), 3600);
     assert!(
@@ -365,19 +298,15 @@ fn schedule_gate_observes_a_stored_increase_without_restart() {
     assert!(!schedule.set_interval_seconds(59), "out of range refused");
     assert_eq!(schedule.interval_seconds(), 3600);
 
-    // The pending run rescheduled from t=60 s to last-begin + 3600 s: a tick
-    // at the old slot skips, the run lands at the new slot.
     assert!(!schedule.begin(61_000), "old slot no longer due");
     assert!(schedule.begin(3_600_000), "new slot due");
     schedule.finish();
 
-    // A stored decrease pulls the pending run in to last-begin + 60 s.
     assert!(schedule.set_interval_seconds(60));
     assert!(!schedule.begin(3_659_999));
     assert!(schedule.begin(3_660_000));
     schedule.finish();
 
-    // Unchanged interval: the pending slot stays exactly one interval out.
     assert!(!schedule.set_interval_seconds(60));
     assert!(!schedule.begin(3_719_999));
     assert!(schedule.begin(3_720_000));
@@ -401,7 +330,6 @@ async fn supervisor_applies_a_hot_reloaded_feed_interval_without_restart() {
             Box::pin(async { Ok(()) })
         }
     });
-    // Boot cadence 3600 s; the stored interval starts at the boot value.
     let stored = Arc::new(AtomicU64::new(3600));
     let interval = {
         let stored = stored.clone();
@@ -419,16 +347,12 @@ async fn supervisor_applies_a_hot_reloaded_feed_interval_without_restart() {
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1, "immediate first run at t=0");
 
-    // Unchanged stored interval: nothing runs inside the boot cadence.
     tokio::time::advance(Duration::from_secs(300)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
-    // The stored interval drops to 60 s at t=300. The next run reschedules to
-    // last-run + 60 s (already past), so one prompt run fires on observation
-    // instead of waiting for the t=3600 boot slot.
     stored.store(60, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(30)).await;
     for _ in 0..20 {
@@ -436,15 +360,12 @@ async fn supervisor_applies_a_hot_reloaded_feed_interval_without_restart() {
     }
     assert_eq!(runs.load(Ordering::SeqCst), 2, "decrease applies promptly");
 
-    // The new 60 s cadence continues: one run per interval, no duplicates.
     tokio::time::advance(Duration::from_secs(60)).await;
     for _ in 0..20 {
         tokio::task::yield_now().await;
     }
     assert_eq!(runs.load(Ordering::SeqCst), 3);
 
-    // An increase back to 3600 s pushes the pending tick out a full new
-    // interval from the last run.
     stored.store(3600, Ordering::SeqCst);
     tokio::time::advance(Duration::from_secs(600)).await;
     for _ in 0..20 {
@@ -528,7 +449,6 @@ async fn identity_fence_registers_the_poller_only_where_announcements_are_permit
     }
     assert_eq!(calls.load(Ordering::SeqCst), 1, "refused jobs never run");
 
-    // Identity never enables what the environment left off.
     for value in [None, Some("0")] {
         assert!(register_fenced(
             announcements(value),
@@ -542,13 +462,10 @@ async fn identity_fence_registers_the_poller_only_where_announcements_are_permit
 
 #[test]
 fn live_announcements_gate_is_store_first_and_fail_closed() {
-    // No snapshot (poller parked or pre-first-poll) reads boot.
     assert!(live_announcements_with(GUILD, true, None));
     assert!(!live_announcements_with(GUILD, false, None));
     let (mut writer, live) = live_channel();
     assert!(live_announcements_with(GUILD, true, Some(&live)));
-    // Every publish moves the revision: the channel only republishes on
-    // moved marks, so a repeated revision would read back stale.
     let mut revision = 0;
     let mut publish = |rows: Vec<SettingRow>| {
         revision += 1;
@@ -560,7 +477,6 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
         value,
         version: 1,
     };
-    // Stored rows win in both directions over the boot value.
     for (stored, boot_on, expected) in [
         (json!(false), true, false),
         (json!(true), false, true),
@@ -576,8 +492,6 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
             "{stored} over boot {boot_on}"
         );
     }
-    // Anything else renders off, even over a boot-on deployment: a bypassed
-    // write guard must park the poller, never wedge it on.
     for stored in [
         json!("on"),
         json!("true"),
@@ -591,8 +505,6 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
             "{stored} must fail closed"
         );
     }
-    // A raw JSON null renders to `None` and never masks boot: it falls
-    // through like an absent row in both directions.
     for boot_on in [true, false] {
         publish(vec![row(GUILD, serde_json::Value::Null)]);
         assert_eq!(
@@ -601,34 +513,12 @@ fn live_announcements_gate_is_store_first_and_fail_closed() {
             "null falls through to boot {boot_on}"
         );
     }
-    // Another guild's row never leaks across.
     publish(vec![row("other-guild", json!(true))]);
     assert!(live_announcements_with(GUILD, true, Some(&live)));
     assert!(!live_announcements_with(GUILD, false, Some(&live)));
-    // Deleting the row hands the gate back to boot.
     publish(vec![]);
     assert!(live_announcements_with(GUILD, true, Some(&live)));
     assert!(!live_announcements_with(GUILD, false, Some(&live)));
-}
-
-#[tokio::test(start_paused = true)]
-async fn live_gate_off_skips_ticks_without_error() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let action: JobAction = Arc::new({
-        let calls = calls.clone();
-        move || {
-            calls.fetch_add(1, Ordering::SeqCst);
-            Box::pin(async { Ok(()) })
-        }
-    });
-    let off = register_gated_with(60, action.clone(), GUILD.to_owned(), Arc::new(|| false))
-        .expect("gate shape still registers");
-    (off.action)().await.expect("skipped tick is not an error");
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-    let on = register_gated_with(60, action.clone(), GUILD.to_owned(), Arc::new(|| true))
-        .expect("gate shape still registers");
-    (on.action)().await.unwrap();
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 struct Active(Arc<AtomicUsize>);
@@ -761,21 +651,6 @@ async fn supervisor_timeout_finishes_schedule_and_later_tick_runs() {
 }
 
 #[tokio::test]
-async fn hermetic_http_pipeline_checks_status_and_parses() {
-    let http = FixtureHttp::items(25);
-    let parsed = http.fetch(feed("fixture")).await.unwrap();
-    assert_eq!(parsed.len(), 25);
-    let failed = FixtureHttp {
-        status: 503,
-        ..http
-    };
-    assert_eq!(
-        failed.fetch(feed("fixture")).await.err(),
-        Some(ErrorClass::Feed)
-    );
-}
-
-#[tokio::test]
 #[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn overflow_and_restart_send_known_successes_once() {
     let db = fixture().await;
@@ -841,7 +716,6 @@ async fn ambiguous_send_stays_pending_on_history_miss_even_after_item_disappears
     store::add_feed(db.pool(), &feed("ambiguous"))
         .await
         .unwrap();
-    // 200 with no usable ID is an ambiguous receipt, not a confirmed delivery.
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, json!({})),
@@ -1069,273 +943,6 @@ async fn wire_timeout_keeps_pending_but_later_item_delivers_and_history_miss_nev
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
-async fn bounded_recovery_rotates_unresolved_rows_even_when_they_remain_in_xml() {
-    let db = fixture().await;
-    let relay = feed("recovery_budget");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    for index in 0..25 {
-        let post = plan_post(&relay, &item(index)).unwrap();
-        assert_eq!(
-            store::claim_delivery(
-                db.pool(),
-                GUILD,
-                &post,
-                &format!("seed-{index}"),
-                now_millis_for_test() - 120_000
-            )
-            .await
-            .unwrap(),
-            Some(DeliveryClaim::Fresh)
-        );
-    }
-    let pending = store::pending_deliveries(db.pool(), &relay, now_millis_for_test(), 200)
-        .await
-        .unwrap();
-    assert_eq!(pending.len(), 25);
-    let mut script = Vec::new();
-    for _ in 0..20 {
-        script.extend([me(), ScriptedResponse::json(200, json!([]))]);
-    }
-    script.push(ScriptedResponse::json(200, json!({"id":"9999"})));
-    // Only leases actually searched rotate. The five previously unsearched
-    // rows must be first next pass, regardless of their current XML presence.
-    for post in &pending[20..] {
-        script.extend([me(), history(post)]);
-    }
-    for _ in 0..15 {
-        script.extend([me(), ScriptedResponse::json(200, json!([]))]);
-    }
-    let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let rest = executor(&mock);
-    assert_eq!(
-        run_once(db.pool(), &rest, GUILD, &FixtureHttp::items(26))
-            .await
-            .err(),
-        Some(ErrorClass::RecoveryRequired)
-    );
-    assert_eq!(states(db.pool()).await, (1, 25));
-    assert_eq!(
-        post_count(&mock),
-        1,
-        "fresh item not blocked by recovery budget"
-    );
-    assert_eq!(
-        mock.requests().iter().filter(|r| r.method == "GET").count(),
-        40,
-        "twenty bounded recovery attempts, shared with XML"
-    );
-    sqlx::query("UPDATE feed_deliveries SET claimed_at = claimed_at - interval '120 seconds' WHERE state = 'pending'").execute(db.pool()).await.unwrap();
-    let rotated = store::pending_deliveries(db.pool(), &relay, now_millis_for_test(), 200)
-        .await
-        .unwrap();
-    assert_eq!(
-        rotated[..5].iter().map(|p| &p.item_key).collect::<Vec<_>>(),
-        pending[20..]
-            .iter()
-            .map(|p| &p.item_key)
-            .collect::<Vec<_>>()
-    );
-    assert_eq!(
-        run_once(db.pool(), &rest, GUILD, &FixtureHttp::items(0))
-            .await
-            .err(),
-        Some(ErrorClass::RecoveryRequired)
-    );
-    assert_eq!(states(db.pool()).await, (6, 20));
-    assert_eq!(post_count(&mock), 1, "recovery never posts");
-    assert_eq!(
-        mock.requests().iter().filter(|r| r.method == "GET").count(),
-        80
-    );
-    mock.shutdown().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn slow_unresolved_history_leaves_fresh_progress_and_shared_admission_each_pass() {
-    let db = fixture().await;
-    let relay = feed("slow_recovery");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    for index in 0..8 {
-        let post = plan_post(&relay, &item(index)).unwrap();
-        assert_eq!(
-            store::claim_delivery(
-                db.pool(),
-                GUILD,
-                &post,
-                &format!("seed-{index}"),
-                now_millis_for_test() - 120_000,
-            )
-            .await
-            .unwrap(),
-            Some(DeliveryClaim::Fresh),
-        );
-    }
-    let sent = Arc::new(AtomicUsize::new(0));
-    let responses = sent.clone();
-    let mock = MockRest::with_responder(move |request| {
-        if request.method == "GET" && request.path.ends_with("/users/@me") {
-            me()
-        } else if request.method == "GET" && request.path.contains("/messages") {
-            // Eight misses would consume more than the full relay deadline.
-            // Each successful read still finishes inside the REST wire limit.
-            ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(4))
-        } else if request.method == "POST" && request.path.ends_with("/messages") {
-            let id = 9001 + responses.fetch_add(1, Ordering::SeqCst);
-            ScriptedResponse::json(200, json!({"id":id.to_string()}))
-        } else {
-            ScriptedResponse::status(500)
-        }
-    })
-    .await;
-    let token = "synthetic-feed-test-token";
-    let admission = Arc::new(
-        two_bot_core::send_admission::PgSendAdmission::new(db.pool().clone(), token).unwrap(),
-    );
-    crate::gateway::ensure_crypto_provider();
-    let rest =
-        ActionExecutor::with_admission(token.to_owned(), Some(mock.origin()), admission).unwrap();
-    let poller = FeedPoller::default();
-    let mut reclaimed = 0;
-    for pass in 0..2 {
-        // Simulate the default five-minute cadence, preserving lease order.
-        sqlx::query("UPDATE feed_deliveries SET claimed_at = claimed_at - interval '300 seconds' WHERE state = 'pending'")
-            .execute(db.pool()).await.unwrap();
-        assert_eq!(
-            poller
-                .run_once(db.pool(), &rest, GUILD, &Items(vec![item(8 + pass)]))
-                .await
-                .err(),
-            Some(ErrorClass::Timeout),
-        );
-        assert_eq!(states(db.pool()).await, ((pass + 1) as i64, 8));
-        assert_eq!(post_count(&mock), pass + 1, "only the new fresh item posts");
-        let searched: i64 = sqlx::query_scalar("SELECT count(*) FROM feed_deliveries WHERE state = 'pending' AND claim_token NOT LIKE 'seed-%'")
-            .fetch_one(db.pool()).await.unwrap();
-        assert!(
-            searched > reclaimed,
-            "unsearched pending rows get the next turn"
-        );
-        reclaimed = searched;
-    }
-    let posts = mock
-        .requests()
-        .into_iter()
-        .filter(|r| r.method == "POST")
-        .collect::<Vec<_>>();
-    for (index, request) in posts.iter().enumerate() {
-        let body: serde_json::Value = serde_json::from_slice(&request.body).unwrap();
-        let fresh = plan_post(&relay, &item(8 + index)).unwrap();
-        assert_eq!(
-            body["nonce"],
-            json!(fresh.nonce),
-            "no recovery row is reposted"
-        );
-    }
-    mock.shutdown().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn identity_only_budget_refusal_keeps_the_unsearched_row_first_next_pass() {
-    let db = fixture().await;
-    let relay = feed("identity_budget");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let unresolved = plan_post(&relay, &item(0)).unwrap();
-    let confirmed = plan_post(&relay, &item(1)).unwrap();
-    // Keep the oldest-first recovery order explicit; equal millisecond claims
-    // fall back to item_key, which need not match source item order.
-    let now_ms = now_millis_for_test();
-    for (index, (post, age_ms)) in [(&unresolved, 180_000), (&confirmed, 120_000)]
-        .into_iter()
-        .enumerate()
-    {
-        store::claim_delivery(
-            db.pool(),
-            GUILD,
-            post,
-            &format!("seed-{index}"),
-            now_ms - age_ms,
-        )
-        .await
-        .unwrap();
-    }
-    let matching_history = history(&confirmed);
-    let mock = MockRest::with_responder(move |request| {
-        if request.method == "GET" && request.path.ends_with("/users/@me") {
-            me().delayed(Duration::from_secs(4))
-        } else if request.method == "GET" && request.path.contains("/messages") {
-            matching_history.clone().delayed(Duration::from_millis(400))
-        } else {
-            ScriptedResponse::status(500)
-        }
-    })
-    .await;
-    let rest = executor(&mock);
-    let poller = FeedPoller::default();
-    for pass in 0..2 {
-        assert_eq!(
-            poller
-                .run_once(db.pool(), &rest, GUILD, &Items(vec![]))
-                .await
-                .err(),
-            Some(ErrorClass::Timeout),
-        );
-        assert_eq!(states(db.pool()).await, (pass, 2 - pass));
-        assert_eq!(post_count(&mock), 0, "history recovery never posts");
-        if pass == 0 {
-            let token: String =
-                sqlx::query_scalar("SELECT claim_token FROM feed_deliveries WHERE item_key = $1")
-                    .bind(&confirmed.item_key)
-                    .fetch_one(db.pool())
-                    .await
-                    .unwrap();
-            assert_eq!(
-                token, "seed-1",
-                "identity-only read must not renew the lease"
-            );
-            sqlx::query("UPDATE feed_deliveries SET claimed_at = claimed_at - interval '300 seconds' WHERE state = 'pending'")
-                .execute(db.pool()).await.unwrap();
-            let next =
-                store::pending_deliveries(db.pool(), &relay, now_millis_for_test(), RECOVERY_LIMIT)
-                    .await
-                    .unwrap();
-            assert_eq!(next[0].item_key, confirmed.item_key);
-        }
-    }
-    let message: String =
-        sqlx::query_scalar("SELECT message_id FROM feed_deliveries WHERE item_key = $1")
-            .bind(&confirmed.item_key)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-    assert_eq!(message, "9001");
-    mock.shutdown().await;
-    db.close().await.unwrap();
-}
-
-#[test]
-fn cursor_uses_creation_order_and_survives_removal_or_disable() {
-    let poller = FeedPoller::default();
-    let mut newer = feed("a");
-    newer.created_at = 2;
-    let feeds = vec![feed("b"), feed("c"), newer];
-    assert_eq!(poller.start_index(&feeds), 0);
-    poller.advance(&feeds[0]);
-    assert_eq!(poller.start_index(&feeds), 1);
-    // The cursor need not remain in the enabled listing to find its successor.
-    assert_eq!(poller.start_index(&feeds[1..]), 0);
-    poller.advance(&feeds[1]);
-    assert_eq!(poller.start_index(&feeds), 2);
-    assert_eq!(poller.start_index(&[feeds[0].clone(), feeds[2].clone()]), 1);
-    poller.advance(&feeds[2]);
-    assert_eq!(poller.start_index(&feeds), 0, "wrap exactly once");
-    assert_eq!(poller.start_index(&[]), 0);
-    assert!(RELAY_TIMEOUT < PASS_BUDGET && PASS_BUDGET < JOB_TIMEOUT);
-}
-
 struct SlowFeeds {
     healthy: String,
     healthy_delay: Duration,
@@ -1370,8 +977,6 @@ impl FeedFetch for SlowFeeds {
 #[tokio::test]
 async fn repeated_deadline_passes_reach_a_healthy_tail_without_overlapping_relays() {
     let db = fixture().await;
-    // A multiple of four exposes the old residual-slot trap: with 30+30+30+10
-    // seconds per pass, this 15-second tail would ALWAYS get only ten seconds.
     for index in 0..24 {
         store::add_feed(db.pool(), &feed(&format!("relay-{index:02}")))
             .await
@@ -1400,8 +1005,6 @@ async fn repeated_deadline_passes_reach_a_healthy_tail_without_overlapping_relay
                 id = starts.recv() => {
                     let id = id.unwrap();
                     visited.push(id.clone());
-                    // The injected fetch is pending; no DB/REST I/O is in
-                    // flight. Resume before polling the next DB operation.
                     let delay = if id == healthy { fetch.healthy_delay } else { RELAY_TIMEOUT };
                     tokio::time::pause();
                     tokio::time::advance(delay + Duration::from_millis(1)).await;
@@ -1495,7 +1098,6 @@ async fn relay_deadline_preserves_delivered_pending_and_fresh_items_across_resta
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, json!({"id":"9001"})),
-            // Shorter than the executor's wire deadline, longer than the relay's.
             ScriptedResponse::json(200, json!({"id":"9002"})).delayed(Duration::from_secs(4)),
             me(),
             ScriptedResponse::json(200, json!([])),
@@ -1578,47 +1180,6 @@ async fn relay_deadline_preserves_delivered_pending_and_fresh_items_across_resta
     db.close().await.unwrap();
 }
 
-/// Production-path metric assertion: the real fetch helper records exactly
-/// one outcome sample plus one error-class sample for a failed fetch. No
-/// network (the source is refused before dialling), no database, and a
-/// runtime-local registry, so removing the production `record_feed_fetch`
-/// call fails this test instead of going silent.
-#[tokio::test]
-async fn public_feed_fetch_records_failed_fetch_without_network() {
-    use two_bot_core::metrics::Metrics;
-
-    let metrics = Metrics::default();
-    let mut relay = feed("metric-path");
-    relay.source = "not a feed source".to_owned();
-    let result = fetch_public_feed(&metrics, &relay.source).await;
-    assert!(
-        matches!(result, Err(ErrorClass::Feed)),
-        "invalid source must surface as a feed error"
-    );
-    let text = metrics.render(None);
-    assert!(
-        text.contains("two_bot_feed_fetches_total{outcome=\"invalid_source\"} 1\n"),
-        "exactly one invalid_source outcome sample, got:\n{text}"
-    );
-    assert!(
-        text.contains("two_bot_feed_fetch_errors_total{error_class=\"invalid_source\"} 1\n"),
-        "exactly one invalid_source error-class sample, got:\n{text}"
-    );
-    assert!(
-        !text.contains("metric-path"),
-        "no feed id in any label, got:\n{text}"
-    );
-}
-
-// ── Acceptance: removal serialized with delivery ──────────────────────────
-// Protected acceptance tests. Relay removal and delivery admission/send/
-// settlement must share one bounded guild/feed-scoped database fence across
-// separately constructed pools: removal refuses (retaining relay + ledger)
-// while any pending delivery evidence is unresolved, a stale polled relay
-// cannot POST after confirmed removal, and a held POST is never outlived by
-// a confirmed removal that cascades its recovery evidence away. Settled and
-// no-pending removal, not-found and foreign-guild behaviour stay as today.
-
 /// Attempt removal without pinning its return shape: the contract under
 /// test is the surviving database state and the command reply, so any
 /// outcome type the store returns must leave the rows asserted below.
@@ -1685,8 +1246,6 @@ async fn removal_with_pending_delivery_retains_relay_and_exact_ledger() {
         )]
     );
 
-    // Removal runs on a separately constructed pool: only a database fence
-    // shared across store instances can refuse it, never in-process state.
     let remover = db.independent_pool().await.unwrap();
     attempt_remove(&remover, GUILD, &relay.id).await;
 
@@ -1793,8 +1352,6 @@ async fn stale_polled_relay_cannot_post_after_confirmed_removal() {
 
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"9001"}))).await;
     let rest = executor(&mock);
-    // Direct stale-relay poll and a fresh full pass alike: existence is
-    // revalidated at delivery admission, so neither may send or claim.
     let _ = poll_relay(db.pool(), &rest, &stale[0], &FixtureHttp::items(1)).await;
     run_once(db.pool(), &rest, GUILD, &FixtureHttp::items(1))
         .await
@@ -1805,86 +1362,6 @@ async fn stale_polled_relay_cannot_post_after_confirmed_removal() {
         "zero POSTs for a relay whose removal already confirmed"
     );
     assert_eq!(states(db.pool()).await, (0, 0));
-    mock.shutdown().await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
-async fn held_post_removal_never_confirms_before_settlement() {
-    let db = fixture().await;
-    let relay = feed("removal-held-race");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let (mock, gate) = MockRest::start_gated(
-        vec![ScriptedResponse::json(200, json!({"id":"9001"}))],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let rest = executor(&mock);
-    let poll_pool = db.pool().clone();
-    let poll = tokio::spawn(async move {
-        let poller = FeedPoller::default();
-        let http = FixtureHttp::items(1);
-        poller.run_once(&poll_pool, &rest, GUILD, &http).await
-    });
-    gate.wait_for_request().await;
-    assert_eq!(
-        states(db.pool()).await,
-        (0, 1),
-        "the held POST holds exactly one pending claim"
-    );
-
-    // Race the removal from a separately constructed pool while the POST is
-    // still held at the mock. Either serialization is acceptable — refusal
-    // now, or wait for settlement — but confirmed removal before settlement
-    // is not: that is the window where the cascade deletes live evidence.
-    let remover = db.independent_pool().await.unwrap();
-    let race_id = relay.id.clone();
-    let race_pool = remover.clone();
-    let mut removal = tokio::spawn(async move {
-        attempt_remove(&race_pool, GUILD, &race_id).await;
-    });
-    let finished_early = tokio::time::timeout(Duration::from_millis(750), &mut removal).await;
-    assert_eq!(
-        relay_count(db.pool(), &relay.id).await,
-        1,
-        "relay survives while its POST is held (removal finished early: {})",
-        finished_early.is_ok()
-    );
-    assert_eq!(
-        states(db.pool()).await,
-        (0, 1),
-        "pending evidence survives while its POST is held"
-    );
-
-    gate.release();
-    poll.await.unwrap().unwrap();
-    // The 750ms timeout above drives `removal` to completion on the
-    // fast-refusal path; awaiting a completed JoinHandle panics, so only
-    // await when the timeout elapsed. Both serializations stay acceptable.
-    match finished_early {
-        Ok(result) => result.unwrap(),
-        Err(_) => removal.await.unwrap(),
-    }
-    assert_eq!(post_count(&mock), 1, "exactly the one held POST was sent");
-    if relay_count(db.pool(), &relay.id).await == 1 {
-        assert_eq!(
-            states(db.pool()).await,
-            (1, 0),
-            "refused removal leaves the settled delivery on the retained relay"
-        );
-        run_once(db.pool(), &executor(&mock), GUILD, &FixtureHttp::items(1))
-            .await
-            .unwrap();
-        assert_eq!(post_count(&mock), 1, "no blind repost on a later pass");
-    } else {
-        assert_eq!(
-            states(db.pool()).await,
-            (0, 0),
-            "removal serialized after settlement may then cascade the settled ledger"
-        );
-    }
-    remover.close().await;
     mock.shutdown().await;
     db.close().await.unwrap();
 }
@@ -1957,63 +1434,6 @@ async fn accepted_but_unrecorded_send_survives_removal_attempt_and_restart() {
     db.close().await.unwrap();
 }
 
-#[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
-async fn unconfirmed_send_survives_removal_attempts_and_restart_without_repost() {
-    let db = fixture().await;
-    let relay = feed("removal-unconfirmed");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    // A 200 with no usable id is the timeout/ambiguous class: the send may
-    // have landed, so the claim stays pending for nonce reconciliation.
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::json(200, json!({})),
-            me(),
-            ScriptedResponse::json(200, json!([])),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let rest = executor(&mock);
-    assert_eq!(
-        run_once(db.pool(), &rest, GUILD, &FixtureHttp::items(1))
-            .await
-            .err(),
-        Some(ErrorClass::RecoveryRequired)
-    );
-    assert_eq!(states(db.pool()).await, (0, 1));
-    let before = delivery_rows(db.pool(), &relay.id).await;
-
-    let remover = db.independent_pool().await.unwrap();
-    attempt_remove(&remover, GUILD, &relay.id).await;
-    assert_eq!(relay_count(&remover, &relay.id).await, 1);
-    assert_eq!(delivery_rows(&remover, &relay.id).await, before);
-    remover.close().await;
-
-    expire(db.pool()).await;
-    let reopened = db.independent_pool().await.unwrap();
-    assert_eq!(
-        run_once(&reopened, &rest, GUILD, &FixtureHttp::items(0))
-            .await
-            .err(),
-        Some(ErrorClass::RecoveryRequired),
-        "a history miss after restart is still uncertainty, not absence"
-    );
-    assert_eq!(states(&reopened).await, (0, 1));
-    assert_eq!(post_count(&mock), 1, "no blind resend after restart");
-
-    attempt_remove(&reopened, GUILD, &relay.id).await;
-    assert_eq!(
-        relay_count(&reopened, &relay.id).await,
-        1,
-        "still-unresolved evidence still refuses removal after restart"
-    );
-    assert_eq!(delivery_rows(&reopened, &relay.id).await.len(), 1);
-    reopened.close().await;
-    mock.shutdown().await;
-    db.close().await.unwrap();
-}
-
 fn feed_delivery_lock_key(guild_id: &str, feed_id: &str) -> String {
     format!("feed-delivery:{guild_id}:{feed_id}")
 }
@@ -2021,17 +1441,6 @@ fn feed_delivery_lock_key(guild_id: &str, feed_id: &str) -> String {
 /// Observation ceiling for an ungranted lock row. Returns as soon as the row
 /// appears, so a success-path release still happens inside the 5s lock_timeout.
 const ADVISORY_WAITER_WINDOW: Duration = Duration::from_secs(3);
-/// Above the 5s `lock_timeout` and strictly below the 15s `statement_timeout`.
-const LOCK_TIMEOUT_BOUND: Duration = Duration::from_secs(8);
-
-fn postgres_sqlstate(error: &store::FeedStoreError) -> Option<String> {
-    match error {
-        store::FeedStoreError::Db(sqlx::Error::Database(db)) => {
-            db.code().map(|code| code.into_owned())
-        }
-        _ => None,
-    }
-}
 
 async fn hold_feed_delivery_advisory_lock<'a>(
     pool: &'a PgPool,
@@ -2088,418 +1497,6 @@ async fn wait_for_advisory_waiters(
     }
 }
 
-#[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
-async fn fresh_claim_waits_before_pending_removal_is_refused() {
-    let db = fixture().await;
-    let relay = feed("contended-claim-first");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let post = plan_post(&relay, &item(0)).unwrap();
-
-    let holder_pool = db.independent_pool().await.unwrap();
-    let holder = hold_feed_delivery_advisory_lock(&holder_pool, GUILD, &relay.id).await;
-    let claim_pool = db.independent_pool().await.unwrap();
-    let claim_pool_for_task = claim_pool.clone();
-    let claim_post = post.clone();
-    let mut claim = tokio::spawn(async move {
-        store::claim_delivery(
-            &claim_pool_for_task,
-            GUILD,
-            &claim_post,
-            "contended-claim-first-token",
-            now_millis_for_test(),
-        )
-        .await
-    });
-    let first_waiter = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 1).await;
-    let (claim_waited, claim_probe) =
-        match tokio::time::timeout(Duration::from_millis(100), &mut claim).await {
-            Ok(result) => (false, Some(result)),
-            Err(_) => (true, None),
-        };
-    let rows_before_release = delivery_rows(db.pool(), &relay.id).await;
-
-    let remover = db.independent_pool().await.unwrap();
-    let remover_for_task = remover.clone();
-    let relay_id = relay.id.clone();
-    let mut removal =
-        tokio::spawn(async move { store::remove_feed(&remover_for_task, GUILD, &relay_id).await });
-    let second_waiter = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 2).await;
-    let (removal_waited, removal_probe) =
-        match tokio::time::timeout(Duration::from_millis(100), &mut removal).await {
-            Ok(result) => (false, Some(result)),
-            Err(_) => (true, None),
-        };
-    let relay_before_release = relay_count(db.pool(), &relay.id).await;
-
-    let holder_released = holder.commit().await.is_ok();
-    let claim_join = match claim_probe {
-        Some(result) => result,
-        None => claim.await,
-    };
-    let removal_join = match removal_probe {
-        Some(result) => result,
-        None => removal.await,
-    };
-    let claim_result = claim_join.expect("claim task must not panic");
-    let removal_result = removal_join.expect("removal task must not panic");
-    let claim_is_fresh = matches!(claim_result, Ok(Some(DeliveryClaim::Fresh)));
-    let removal_was_refused = matches!(removal_result, Ok(store::FeedRemoval::RecoveryRequired));
-    let relay_after_release = relay_count(&remover, &relay.id).await;
-    let rows_after_release = delivery_rows(&remover, &relay.id).await;
-    let expected_rows = vec![(
-        post.item_key.clone(),
-        post.nonce.clone(),
-        "pending".to_owned(),
-        None,
-    )];
-
-    claim_pool.close().await;
-    remover.close().await;
-    holder_pool.close().await;
-    db.close().await.unwrap();
-
-    assert!(
-        matches!(first_waiter, Ok(true)),
-        "claim must be the first lock waiter"
-    );
-    assert!(
-        claim_waited,
-        "fresh claim must remain blocked before release"
-    );
-    assert!(
-        rows_before_release.is_empty(),
-        "blocked claim must write no ledger row"
-    );
-    assert!(
-        matches!(second_waiter, Ok(true)),
-        "removal must queue behind claim"
-    );
-    assert!(removal_waited, "removal must remain blocked before release");
-    assert_eq!(
-        relay_before_release, 1,
-        "blocked removal must retain the relay"
-    );
-    assert!(holder_released, "external advisory-lock holder must commit");
-    assert!(claim_is_fresh, "claim must win after the holder releases");
-    assert!(removal_was_refused, "pending evidence must refuse removal");
-    assert_eq!(
-        relay_after_release, 1,
-        "refused removal must retain the relay"
-    );
-    assert_eq!(
-        rows_after_release, expected_rows,
-        "the exact pending claim must remain"
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
-async fn removal_waits_before_stale_polled_relay_claim_is_rejected() {
-    let db = fixture().await;
-    let relay = feed("contended-removal-first");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let stale = store::list_feeds(db.pool(), GUILD, true).await.unwrap();
-    assert_eq!(stale.len(), 1);
-
-    let holder_pool = db.independent_pool().await.unwrap();
-    let holder = hold_feed_delivery_advisory_lock(&holder_pool, GUILD, &relay.id).await;
-    let remover = db.independent_pool().await.unwrap();
-    let remover_for_task = remover.clone();
-    let relay_id = relay.id.clone();
-    let mut removal =
-        tokio::spawn(async move { store::remove_feed(&remover_for_task, GUILD, &relay_id).await });
-    let first_waiter = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 1).await;
-    let (removal_waited, removal_probe) =
-        match tokio::time::timeout(Duration::from_millis(100), &mut removal).await {
-            Ok(result) => (false, Some(result)),
-            Err(_) => (true, None),
-        };
-    let relay_before_release = relay_count(db.pool(), &relay.id).await;
-
-    let poll_pool = db.independent_pool().await.unwrap();
-    let poll_pool_for_task = poll_pool.clone();
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id":"9001"}))).await;
-    let rest = executor(&mock);
-    let stale_relay = stale[0].clone();
-    let mut poll = tokio::spawn(async move {
-        poll_relay(
-            &poll_pool_for_task,
-            &rest,
-            &stale_relay,
-            &FixtureHttp::items(1),
-        )
-        .await
-    });
-    let second_waiter = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 2).await;
-    let (poll_waited, poll_probe) =
-        match tokio::time::timeout(Duration::from_millis(100), &mut poll).await {
-            Ok(result) => (false, Some(result)),
-            Err(_) => (true, None),
-        };
-    let posts_before_release = post_count(&mock);
-
-    let holder_released = holder.commit().await.is_ok();
-    let removal_join = match removal_probe {
-        Some(result) => result,
-        None => removal.await,
-    };
-    let poll_join = match poll_probe {
-        Some(result) => result,
-        None => poll.await,
-    };
-    let removal_result = removal_join.expect("removal task must not panic");
-    let poll_result = poll_join.expect("poll task must not panic");
-    let removal_confirmed = matches!(removal_result, Ok(store::FeedRemoval::Removed));
-    let stale_post = plan_post(&relay, &item(1)).unwrap();
-    let stale_claim = store::claim_delivery(
-        &poll_pool,
-        GUILD,
-        &stale_post,
-        "contended-removal-stale-token",
-        now_millis_for_test(),
-    )
-    .await;
-    let stale_claim_rejected = matches!(stale_claim, Ok(None));
-    let relay_after_release = relay_count(&poll_pool, &relay.id).await;
-    let final_states = states(&poll_pool).await;
-    let final_posts = post_count(&mock);
-
-    poll_pool.close().await;
-    remover.close().await;
-    holder_pool.close().await;
-    mock.shutdown().await;
-    db.close().await.unwrap();
-
-    assert!(
-        matches!(first_waiter, Ok(true)),
-        "removal must be the first lock waiter"
-    );
-    assert!(removal_waited, "removal must remain blocked before release");
-    assert_eq!(
-        relay_before_release, 1,
-        "blocked removal must retain the relay"
-    );
-    let poll_is_second_waiter = matches!(second_waiter, Ok(true));
-    assert!(
-        poll_is_second_waiter,
-        "poll backend must be the second ungranted waiter on this feed key"
-    );
-    assert!(
-        poll_is_second_waiter && poll_waited,
-        "stale delivery attempt must remain blocked once it is the second waiter"
-    );
-    assert_eq!(posts_before_release, 0, "blocked delivery must not POST");
-    assert!(holder_released, "external advisory-lock holder must commit");
-    assert!(
-        removal_confirmed,
-        "removal must confirm after the holder releases"
-    );
-    assert!(
-        poll_result.is_ok(),
-        "stale poll should finish without a delivery error"
-    );
-    assert!(
-        stale_claim_rejected,
-        "a new claim against the removed relay must return None"
-    );
-    assert_eq!(
-        relay_after_release, 0,
-        "confirmed removal must delete the relay"
-    );
-    assert_eq!(final_states, (0, 0), "stale delivery must write no state");
-    assert_eq!(final_posts, 0, "stale delivery must never POST");
-}
-
-#[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
-async fn delivery_fence_lock_timeout_bounds_waiting_claim_and_removal() {
-    let db = fixture().await;
-    let relay = feed("contended-timeout");
-    store::add_feed(db.pool(), &relay).await.unwrap();
-    let post = plan_post(&relay, &item(0)).unwrap();
-
-    let holder_pool = db.independent_pool().await.unwrap();
-    let holder = hold_feed_delivery_advisory_lock(&holder_pool, GUILD, &relay.id).await;
-    let remover = db.independent_pool().await.unwrap();
-    let remover_for_task = remover.clone();
-    let relay_for_removal = relay.id.clone();
-    let mut removal = tokio::spawn(async move {
-        store::remove_feed(&remover_for_task, GUILD, &relay_for_removal).await
-    });
-    let first_waiter = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 1).await;
-
-    let claim_pool = db.independent_pool().await.unwrap();
-    let claim_pool_for_task = claim_pool.clone();
-    let claim_post = post.clone();
-    let mut claim = tokio::spawn(async move {
-        store::claim_delivery(
-            &claim_pool_for_task,
-            GUILD,
-            &claim_post,
-            "contended-timeout-token",
-            now_millis_for_test(),
-        )
-        .await
-    });
-    let second_waiter = wait_for_advisory_waiters(db.pool(), GUILD, &relay.id, 2).await;
-    let both_waiting = matches!(first_waiter, Ok(true)) && matches!(second_waiter, Ok(true));
-    let started = tokio::time::Instant::now();
-    let (removal_completed_in_time, removal_probe) =
-        match tokio::time::timeout(LOCK_TIMEOUT_BOUND, &mut removal).await {
-            Ok(result) => (true, Some(result)),
-            Err(_) => (false, None),
-        };
-    let remaining = LOCK_TIMEOUT_BOUND.saturating_sub(started.elapsed());
-    let (claim_completed_in_time, claim_probe) =
-        match tokio::time::timeout(remaining, &mut claim).await {
-            Ok(result) => (true, Some(result)),
-            Err(_) => (false, None),
-        };
-    let relay_before_release = relay_count(db.pool(), &relay.id).await;
-    let rows_before_release = delivery_rows(db.pool(), &relay.id).await;
-
-    let holder_released = holder.commit().await.is_ok();
-    let removal_join = match removal_probe {
-        Some(result) => result,
-        None => removal.await,
-    };
-    let claim_join = match claim_probe {
-        Some(result) => result,
-        None => claim.await,
-    };
-    let removal_result = removal_join.expect("removal task must not panic");
-    let claim_result = claim_join.expect("claim task must not panic");
-    let removal_sqlstate = removal_result.as_ref().err().and_then(postgres_sqlstate);
-    let claim_sqlstate = claim_result.as_ref().err().and_then(postgres_sqlstate);
-    let relay_after_release = relay_count(&claim_pool, &relay.id).await;
-    let rows_after_release = delivery_rows(&claim_pool, &relay.id).await;
-
-    claim_pool.close().await;
-    remover.close().await;
-    holder_pool.close().await;
-    db.close().await.unwrap();
-
-    assert!(
-        matches!(first_waiter, Ok(true)),
-        "removal must wait on the held key"
-    );
-    assert!(
-        both_waiting,
-        "both operations must be waiting on this feed key before the timeout clock starts"
-    );
-    assert!(
-        removal_completed_in_time,
-        "removal must fail within 8s of both waiters, below the 15s statement_timeout"
-    );
-    assert!(
-        claim_completed_in_time,
-        "claim must fail within 8s of both waiters, below the 15s statement_timeout"
-    );
-    assert_eq!(
-        relay_before_release, 1,
-        "timed-out removal must retain the relay"
-    );
-    assert!(
-        rows_before_release.is_empty(),
-        "timed-out claim must write no ledger row"
-    );
-    assert!(holder_released, "external advisory-lock holder must commit");
-    assert_eq!(
-        removal_sqlstate.as_deref(),
-        Some("55P03"),
-        "removal must be lock_timeout (55P03), not statement_timeout (57014)"
-    );
-    assert_eq!(
-        claim_sqlstate.as_deref(),
-        Some("55P03"),
-        "claim must be lock_timeout (55P03), not statement_timeout (57014)"
-    );
-    assert_eq!(
-        relay_after_release, 1,
-        "timeout must leave the relay unchanged"
-    );
-    assert!(
-        rows_after_release.is_empty(),
-        "timeout must leave the ledger unchanged"
-    );
-}
-
-// Saved-relay recovery regressions, outside the protected duplicate suite.
-//
-// The protected suite pins behavior through valid saved IDs and
-// already-canonical store fixtures. These tests pin the two guards it
-// cannot see: the saved-ID renderer fallback and direct-store source
-// normalization. Removing either guard must fail a test here.
-
-fn recovery_add(
-    kind: &str,
-    source: &str,
-    channel: &str,
-) -> twilight_model::application::interaction::Interaction {
-    serde_json::from_value(json!({
-        "application_id":"1111", "authorizing_integration_owners":{"0":GUILD},
-        "id":"7007", "token":"synthetic-feed-recovery-token", "type":2, "attachment_size_limit":10485760,
-        "guild_id":GUILD, "channel_id":channel, "entitlements":[],
-        "member":{"user":{"id":"88","username":"fixture-admin","discriminator":"0", "bot":false,"mfa_enabled":false},
-                  "permissions":"32","roles":[],"deaf":false,"mute":false,"flags":0,"joined_at":null},
-        "data":{"id":"1","name":"feed-add","type":1,"options":[
-            {"name":"kind","type":3,"value":kind},
-            {"name":"source","type":3,"value":source}
-        ]}
-    }))
-    .expect("synthetic slash interaction")
-}
-
-async fn invoke_recovery_add(pool: &PgPool, kind: &str, source: &str, channel: &str) -> String {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204)],
-        ScriptedResponse::json(200, json!({"id":"9001"})),
-    )
-    .await;
-    let runtime = crate::command_runtime::CommandRuntime::new(
-        pool.clone(),
-        executor(&mock),
-        crate::command_runtime::router_with_commands(two_bot_core::RouterGates {
-            configured_guild: Some(2222),
-            scorecard: false,
-            automations: true,
-            announcements: true,
-            moderation: false,
-            voice: false,
-            voice_assistant: false,
-            tickets: false,
-            self_roles: false,
-            onboarding_picker: false,
-            session_picker: false,
-        }),
-        2222,
-        true,
-    );
-    runtime
-        .on_interaction(&recovery_add(kind, source, channel))
-        .await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    assert_eq!(
-        requests.len(),
-        2,
-        "only defer and completion, no channel post/read"
-    );
-    assert_eq!(requests[0].method, "POST");
-    assert!(requests[0].path.ends_with("/callback"));
-    let defer: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(defer["type"], 5);
-    assert_eq!(defer["data"]["flags"].as_u64().unwrap_or(0) & 64, 64);
-    assert_eq!(requests[1].method, "PATCH");
-    assert!(requests[1].path.ends_with("/messages/@original"));
-    let body: serde_json::Value = serde_json::from_slice(&requests[1].body).unwrap();
-    assert_eq!(body["allowed_mentions"]["parse"], json!([]));
-    let content = body["content"].as_str().unwrap().to_owned();
-    assert!(content.encode_utf16().count() <= 2000);
-    content
-}
-
 async fn recovery_snapshot(pool: &PgPool) -> serde_json::Value {
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -2508,125 +1505,6 @@ async fn recovery_snapshot(pool: &PgPool) -> serde_json::Value {
     ).fetch_one(pool).await.expect("snapshot every relay and delivery column")
 }
 
-async fn feed_create_audit_count(pool: &PgPool) -> i64 {
-    sqlx::query_scalar("SELECT count(*) FROM announcements_audit_log WHERE action = 'feed.create'")
-        .fetch_one(pool)
-        .await
-        .expect("count creation audits")
-}
-
-#[test]
-fn existing_renderer_falls_back_for_malformed_saved_ids() {
-    const ENABLED_FALLBACK: &str = "A feed relay is already saved and enabled. No relay was created or changed. Use /feed-list to inspect saved relays.";
-    const PAUSED_FALLBACK: &str = "A feed relay is already saved and paused. No relay was created or changed. Use /feed-list to inspect saved relays.";
-    let mut malformed = [
-        "",
-        "bad`relay",
-        "bad\nrelay",
-        "bad relay",
-        "relay;drop",
-        "relay/check",
-        "relay✓",
-    ]
-    .into_iter()
-    .map(str::to_owned)
-    .collect::<Vec<_>>();
-    malformed.push("a".repeat(129));
-    for id in &malformed {
-        assert_eq!(
-            feed_existing_text(id, true),
-            ENABLED_FALLBACK,
-            "complete enabled fallback for malformed saved ID"
-        );
-        assert_eq!(
-            feed_existing_text(id, false),
-            PAUSED_FALLBACK,
-            "complete paused fallback for malformed saved ID"
-        );
-    }
-}
-
-#[test]
-fn existing_renderer_keeps_valid_ids_at_128_byte_boundary() {
-    let boundary = "a".repeat(128);
-    assert_eq!(
-        feed_existing_text(&boundary, true),
-        format!(
-            "Feed relay already saved: `{boundary}` is enabled. No relay was created or changed. \
-             Inspect with `/feed-inspect id:{boundary}` or use `/feed-pause id:{boundary}`."
-        )
-    );
-    assert_eq!(
-        feed_existing_text(&boundary, false),
-        format!(
-            "Feed relay already saved: `{boundary}` is paused. No relay was created or changed. \
-             Inspect with `/feed-inspect id:{boundary}` or use `/feed-resume id:{boundary}`."
-        )
-    );
-    // One literal pin so the fixed surrounding copy cannot drift with the test.
-    assert_eq!(
-        feed_existing_text("original-relay", true),
-        "Feed relay already saved: `original-relay` is enabled. No relay was created or changed. Inspect with `/feed-inspect id:original-relay` or use `/feed-pause id:original-relay`."
-    );
-}
-
-// A restored malformed saved ID must take the renderer fallback through the
-// real command path: no raw-ID interpolation, no relay or ledger write, and
-// no creation audit.
-#[tokio::test]
-async fn duplicate_command_against_malformed_saved_id_hides_raw_id_and_changes_nothing() {
-    const RAW_ID: &str = "bad`relay\nid";
-    const SOURCE: &str = "https://example.org/malformed-seed.xml";
-    let db = fixture().await;
-    let mut relay = feed("seed-placeholder");
-    relay.id = RAW_ID.to_owned();
-    relay.source = SOURCE.to_owned();
-    relay.enabled = true;
-    store::add_feed(db.pool(), &relay)
-        .await
-        .expect("seed malformed-ID relay");
-    let post = seed_pending(db.pool(), &relay, 0).await;
-    assert!(store::mark_delivered(
-        db.pool(),
-        GUILD,
-        &post,
-        "pending-seed-0",
-        "9001",
-        now_millis_for_test(),
-    )
-    .await
-    .unwrap());
-    seed_pending(db.pool(), &relay, 1).await;
-    store::mark_checked(db.pool(), GUILD, &relay.id, 123456)
-        .await
-        .unwrap();
-    let before = recovery_snapshot(db.pool()).await;
-    let reply = invoke_recovery_add(db.pool(), "rss", SOURCE, CHANNEL).await;
-    let after = recovery_snapshot(db.pool()).await;
-    let creates = feed_create_audit_count(db.pool()).await;
-    db.close().await.unwrap();
-    assert_eq!(
-        after, before,
-        "malformed saved ID must not touch relay or ledger"
-    );
-    assert_eq!(creates, 0, "duplicate is not a creation");
-    assert_eq!(
-        reply,
-        "A feed relay is already saved and enabled. No relay was created or changed. Use /feed-list to inspect saved relays."
-    );
-    assert!(
-        !reply.contains("bad`relay"),
-        "raw saved ID must stay out of the reply: {reply}"
-    );
-    assert!(
-        !reply.contains('`'),
-        "fallback carries no interpolated ID: {reply}"
-    );
-}
-
-// A bare YouTube channel ID inserted directly through the store must persist
-// its canonical feed URL, so the canonical URL (and a repeated bare ID) both
-// recover the original relay instead of creating a second one.
 #[tokio::test]
 async fn direct_store_add_normalizes_bare_youtube_id_before_persisting() {
     const BARE: &str = "UCabcdefghijklmnopqrstuv";

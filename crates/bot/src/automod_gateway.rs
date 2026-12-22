@@ -143,22 +143,6 @@ pub(crate) fn layered_vars(
     vars
 }
 
-/// Resolve with the live snapshot layered over the deployment environment.
-/// `None` live (poller parked/pre-first-poll) resolves purely from `vars`.
-/// Unit-test helper; production refreshes through [`refresh_live`] so one bad
-/// stored value cannot take the whole policy down.
-#[cfg(test)]
-pub(crate) fn resolve_with_live(
-    vars: &HashMap<String, String>,
-    guild_id: u64,
-    live: Option<&two_bot_core::settings::LiveSettings>,
-) -> Result<Option<Resolved>, &'static str> {
-    match live {
-        Some(live) => resolve(&layered_vars(vars, &guild_id.to_string(), live), guild_id),
-        None => resolve(vars, guild_id),
-    }
-}
-
 /// The stored key behind a keyed gate error, if it names one. Sanctions-shape
 /// errors name no single key, so they keep the last good policy outright.
 fn live_key_of(error: &two_bot_core::AutomodGateError) -> Option<&'static str> {
@@ -297,8 +281,6 @@ pub(crate) fn partial_edit(text: &str, receipt_ms: u64) -> Option<MessageDeliver
         return None;
     }
     let packet: serde_json::Value = serde_json::from_str(text).ok()?;
-    // Bytes already parsed: a repeated key refuses the edit before any ID
-    // routes the verdict pipeline.
     two_bot_core::duplicate_keys::reject_duplicate_keys(text.as_bytes()).ok()?;
     let edit = PartialEdit::from_dispatch(packet.get("d")?)?;
     Some(partial_edit_delivery(&edit, receipt_ms))
@@ -402,8 +384,6 @@ pub(crate) fn expiry_job(slot: Slot) -> Job {
 #[path = "automod_gateway_tests.rs"]
 mod tests;
 
-// Duplicate-key refusal acceptance (paired Test Author file; test-only,
-// production unchanged). The builder must preserve this wiring.
 #[cfg(test)]
 #[path = "automod_gateway_duplicate_key_acceptance_tests.rs"]
 mod duplicate_key_acceptance_tests;

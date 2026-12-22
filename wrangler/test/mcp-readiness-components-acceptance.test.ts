@@ -1,33 +1,3 @@
-/**
- * Failing-first acceptance: refuse malformed readiness component rows.
- * Test files only — no src changes.
- *
- * Synthetic harness only, following wrangler/test/mcp.test.ts: the stub
- * TWO_BOT records what the Worker forwards; no endpoint, database or
- * secret is contacted.
- *
- * Contract under test (builder: implement exactly this for the /readyz
- * reports excerpted by get_gateway and get_backfill_progress):
- * - The real schema is Vec<(String, ComponentStatus)> serialized as
- *   [name, status] pairs, with status one of "ready", "starting", "down"
- *   (crates/core/src/health.rs). Before excerpting, every component entry
- *   must be an exact two-element pair with a string name and one of those
- *   exact string status values.
- * - Any malformed entry — null/non-array entry, wrong tuple length,
- *   non-string name or status, status outside the vocabulary, hostile
- *   object/array status — takes the existing bounded JSON-RPC error path
- *   (HTTP 200 JSON-RPC error) on both accepted upstream statuses (200 and
- *   JSON 503), for both tools, returning no result/structuredContent and
- *   echoing no upstream content. Every row is validated, not only the
- *   row a tool excerpts.
- * - Valid ready/starting/down values, arbitrary (including empty)
- *   component names, unrelated extra report fields and existing
- *   empty-list semantics are preserved. No gateway component is required
- *   and readiness itself is not redefined.
- * - Authentication, read-only tool scope, time/body bounds and
- *   ownership-fence behaviour are unchanged (pinned in mcp.test.ts).
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -48,7 +18,6 @@ function harness(respond: (req: Request) => Response | Promise<Response>) {
   const env = {
     REDIRECT_MAPPINGS_JSON: "[]",
     REDIRECT_FALLBACK_CODE: "fallbackCode",
-    // The ownership fence refuses forwards without a deployment id.
     CF_VERSION_METADATA: { id: "synthetic-mcp-deployment" },
     MCP_TOKEN,
     TWO_BOT: {
@@ -73,7 +42,6 @@ function harness(respond: (req: Request) => Response | Promise<Response>) {
 
 let rpcCallerSeq = 0;
 const rpc = (method: string, params: unknown) => {
-  // Same per-caller budget isolation as mcp.test.ts.
   rpcCallerSeq += 1;
   return new Request("https://probe.invalid/mcp", {
     method: "POST",
@@ -100,7 +68,6 @@ const JOBS_FIXTURE = {
 const TOOLS = ["get_gateway", "get_backfill_progress"] as const;
 type Tool = (typeof TOOLS)[number];
 
-/** One real tools/call against a stub /readyz report. Returns raw text. */
 async function callWithReport(
   tool: Tool,
   report: unknown,
@@ -116,12 +83,9 @@ async function callWithReport(
   return { resStatus: res.status, text, body: JSON.parse(text), forwarded: h.forwarded };
 }
 
-// ---------------------------------------------------------------- refusals
-
 interface MalformedCase {
   name: string;
   components: unknown;
-  /** Extra forbidden substrings specific to this case, besides SENTINEL. */
   forbidden?: string[];
 }
 
@@ -186,8 +150,6 @@ for (const c of MALFORMED) {
   for (const tool of TOOLS) {
     for (const status of [200, 503] as const) {
       test(`tools/call ${tool} refuses ${c.name} on /readyz ${status}`, async () => {
-        // jobs / gateway_failure carry the sentinel in fields each tool
-        // would excerpt on success: a refusal must echo none of it.
         const report = {
           components: c.components,
           jobs: { marker: SENTINEL },
@@ -221,8 +183,6 @@ for (const c of MALFORMED) {
     }
   }
 }
-
-// ----------------------------------------------------------------- controls
 
 for (const statusValue of ["ready", "starting", "down"] as const) {
   for (const status of [200, 503] as const) {

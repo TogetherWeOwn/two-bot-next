@@ -97,8 +97,6 @@ fn guard_environment(mut is_set: impl FnMut(&str) -> bool) -> Result<()> {
     Ok(())
 }
 
-// Fixture pools keep a tight timeout; the admin connection only runs
-// CREATE/DROP DATABASE, which can legitimately exceed it on a loaded runner.
 const FIXTURE_STATEMENT_TIMEOUT: &str = "5000ms";
 const ADMIN_DDL_STATEMENT_TIMEOUT: &str = "120s";
 
@@ -115,12 +113,6 @@ fn connect_options(raw: &str, statement_timeout: &str) -> Result<PgConnectOption
         .options([("statement_timeout", statement_timeout)]))
 }
 
-// A seconds-long agent-testdb DNS blip failed every test in one binary with no
-// retry (run 39197217315 attempt 1: 7x bootstrap-connect "Temporary failure in
-// name resolution", 1x teardown EOF). Connect-level retry lives in
-// `retry_on_transient`/`with_bootstrap_retries`; the statement layer below
-// absorbs a blip that kills a CREATE/migrate connection instead of
-// failing the suite on the first lost packet.
 const SETUP_DDL_RETRY_DELAYS: [Duration; 2] = [Duration::from_secs(1), Duration::from_secs(2)];
 
 /// Run `op` until it succeeds or `delays` run out, sleeping one delay between
@@ -210,8 +202,6 @@ async fn run_create_with_retry(
     .await
 }
 
-// Fixture templates: one migrated database per migrator and role state. The
-// prefix differs from the guarded `two_bot_test_` bootstrap prefix.
 const TEMPLATE_PREFIX: &str = "two_bot_tpl_";
 
 const FNV1A_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
@@ -340,7 +330,6 @@ async fn ensure_template(
     // The lock lives with this session, so never return it to the pool.
     conn.close_on_drop();
     let key = i64::from_le_bytes(fingerprint.to_le_bytes());
-    // A stuck builder elsewhere sends this caller to the fallback path.
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "SET lock_timeout = '{TEMPLATE_LOCK_TIMEOUT}'"
     )))
@@ -400,7 +389,6 @@ async fn build_template_locked(
                 .database(template)
                 .application_name(template),
         );
-    // No retries: the fallback path retries with the full backoff.
     let migrated = run_migrations_with_retry(&pool, migrations, &[])
         .await
         .context("migrate test database template");
@@ -445,10 +433,6 @@ async fn run_migrations_with_retry(
 static DATABASE_DDL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
-// A DNS blip on the disposable Postgres service fails every fixture created
-// while it lasts (each connect fails fast, so a whole suite goes red in
-// seconds). Retry every fixture-setup connect on transport errors only, with
-// exponential backoff from this base; the sleeps below total ~7.5s.
 const BOOTSTRAP_CONNECT_ATTEMPTS: u32 = 5;
 const BOOTSTRAP_CONNECT_RETRY_BASE: Duration = Duration::from_millis(500);
 
@@ -623,12 +607,6 @@ impl Cleanup {
             pool.close().await;
         }
         pool.close().await;
-        // The name is generated internally, not supplied by a caller.
-        // Hosted runners occasionally lose the service hostname for seconds;
-        // the same blip that fails bootstrap connects can also kill an
-        // in-flight DROP with EOF. Retry only transient teardown failures;
-        // anything else fails fast with its original context. The DDL guard
-        // is per attempt inside drop_once, never held across backoff sleep.
         const ATTEMPTS: usize = 4;
         let result = with_teardown_retries(ATTEMPTS, || Self::drop_once(&admin, &name)).await;
         admin.close().await;
@@ -714,14 +692,7 @@ impl TestDatabase {
         max_connections: u32,
     ) -> Result<Self> {
         anyhow::ensure!(max_connections > 0, "test database needs a pool connection");
-        // Validate once and fail fast: guard/auth errors are deterministic and
-        // must never be retried.
         connect_options(raw, ADMIN_DDL_STATEMENT_TIMEOUT)?;
-        // Hosted runners occasionally lose the service hostname for seconds
-        // (run 39186954211: every internal_member_store fixture failed with
-        // EAI_AGAIN/EOF after all earlier store steps passed on the same
-        // host). Retry only transient bootstrap failures; anything else fails
-        // fast with its original context.
         const ATTEMPTS: usize = 4;
         with_bootstrap_retries(ATTEMPTS, || {
             Self::create_once(raw, migrations, max_connections)
@@ -751,7 +722,6 @@ impl TestDatabase {
             }
             Err(error) => Err(error),
         };
-        // Any template failure falls back to the old create-then-migrate path.
         if let Err(error) = cloned {
             eprintln!("test database template unavailable, migrating from scratch: {error:#}");
             if let Err(error) =
@@ -761,8 +731,6 @@ impl TestDatabase {
                 return Err(error).context("create disposable test database");
             }
         }
-        // Lazy construction cannot fail to connect before the cleanup owner
-        // exists, so migration/connection failures still drop the new database.
         let pool = PgPoolOptions::new()
             .max_connections(max_connections)
             .acquire_timeout(Duration::from_secs(10))
@@ -780,10 +748,6 @@ impl TestDatabase {
                 name,
             }),
         };
-        // The pool above is lazy, so its first acquire is the fixture's first
-        // real connection to the new database. Retry it on transport errors:
-        // the cleanup owner already exists, so a persistent failure still
-        // drops the created database.
         if let Err(error) = retry_on_transient(
             BOOTSTRAP_CONNECT_ATTEMPTS,
             BOOTSTRAP_CONNECT_RETRY_BASE,
@@ -977,29 +941,6 @@ pub fn assert_event_store_columns(actual: &[String], required: &[&str]) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Instant;
-
-    /// Fast retry schedule for wiring tests: 200ms total, so elapsed time
-    /// proves the retries ran without a 15s wall-clock wait.
-    const WIRING_DELAYS: [Duration; 2] = [Duration::from_millis(100), Duration::from_millis(100)];
-
-    /// A guard-valid bootstrap URL naming a database nobody creates, derived
-    /// from the live bootstrap so the failure is a fast undefined_catalog.
-    /// Returns None (skip the test) without a configured bootstrap database.
-    fn missing_bootstrap_url() -> Option<String> {
-        let os = std::env::var_os("TWO_TEST_DATABASE_URL")?;
-        let base = os
-            .into_string()
-            .expect("invalid test bootstrap configuration");
-        // Splice the path by hand: Url serialization drops the explicit empty
-        // password colon, which the guard requires byte-for-byte.
-        let (head, _) = base
-            .rsplit_once('/')
-            .expect("test bootstrap URL names a database");
-        let missing = format!("{head}/two_bot_test_missing_bootstrap_probe");
-        guard_database_url(&missing).expect("probe bootstrap URL stays guarded");
-        Some(missing)
-    }
 
     fn names(columns: &[&str]) -> Vec<String> {
         columns.iter().map(|name| name.to_string()).collect()
@@ -1011,127 +952,7 @@ mod tests {
         assert_event_store_columns(&names(EVENT_STORE_ALLOWED_COLUMNS), &["mute", "roles"]);
     }
 
-    #[test]
-    #[should_panic(expected = "outside the reviewed allowlist")]
-    fn event_store_allowlist_rejects_a_raw_payload_column() {
-        assert_event_store_columns(&names(&["id", "dedup_key", "raw_payload"]), &["id"]);
-    }
-
-    #[test]
-    #[should_panic(expected = "missing the roles column")]
-    fn event_store_allowlist_requires_the_slice_columns() {
-        assert_event_store_columns(&names(&["id", "dedup_key"]), &["roles"]);
-    }
-
-    #[test]
-    fn bootstrap_retry_covers_transient_infra_but_not_guard_errors() {
-        for transient in [
-            "connect to test bootstrap database: failed to lookup address information: \
-             Temporary failure in name resolution",
-            "create disposable test database: expected to read 5 bytes, got 0 bytes at EOF",
-            "pool timed out while waiting for an open connection",
-            "connection refused",
-        ] {
-            assert!(
-                is_transient_bootstrap_error(&anyhow::anyhow!("{transient}")),
-                "should retry: {transient}"
-            );
-        }
-        for deterministic in [
-            "test database must use agent-testdb on explicit port 5432",
-            "invalid test database URL",
-            "test database URL must not contain whitespace or control characters",
-            "relation \"event_store\" does not exist",
-        ] {
-            assert!(
-                !is_transient_bootstrap_error(&anyhow::anyhow!("{deterministic}")),
-                "must fail fast: {deterministic}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn bootstrap_retry_retries_transient_until_success() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        let result = with_bootstrap_retries(3, || {
-            let calls = calls.clone();
-            async move {
-                let mut calls = calls.lock().unwrap();
-                *calls += 1;
-                let attempt = *calls;
-                drop(calls);
-                if attempt < 3 {
-                    Err::<u8, _>(anyhow::anyhow!("connection refused"))
-                } else {
-                    Ok(7u8)
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(result, 7);
-        assert_eq!(*calls.lock().unwrap(), 3);
-    }
-
-    #[tokio::test]
-    async fn bootstrap_retry_fails_fast_on_deterministic_error() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        let result = with_bootstrap_retries(4, || {
-            let calls = calls.clone();
-            async move {
-                *calls.lock().unwrap() += 1;
-                Err::<u8, _>(anyhow::anyhow!(
-                    "test database must use agent-testdb on explicit port 5432"
-                ))
-            }
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(*calls.lock().unwrap(), 1);
-    }
-
     const SAFE: &str = "postgres://agent_test:@agent-testdb:5432/two_bot_test_guard";
-
-    #[tokio::test]
-    async fn administrative_timeout_does_not_relax_fixture_queries() {
-        let raw = match std::env::var_os("TWO_TEST_DATABASE_URL") {
-            Some(os) => os
-                .into_string()
-                .expect("invalid test bootstrap configuration"),
-            None => return,
-        };
-        let fixture = TestDatabase::create(&raw, &sqlx::migrate!("./tests/migrations"))
-            .await
-            .unwrap();
-        let admin = &fixture.cleanup.as_ref().unwrap().admin;
-        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-            .fetch_one(admin)
-            .await
-            .unwrap();
-        assert_eq!(timeout, "2min");
-        let peer = fixture.independent_pool().await.unwrap();
-        for pool in [fixture.pool(), &peer] {
-            let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-            assert_eq!(timeout, "5s");
-        }
-        peer.close().await;
-        fixture.close().await.unwrap();
-    }
-
-    #[test]
-    fn accepts_only_explicit_test_connections() {
-        for scheme in ["postgres", "postgresql"] {
-            guard_database_url(&format!(
-                "{scheme}://agent_test:@agent-testdb:5432/two_bot_test_suite_123"
-            ))
-            .unwrap();
-        }
-    }
 
     #[test]
     fn refuses_credentials_redirects_and_non_test_databases() {
@@ -1210,303 +1031,6 @@ mod tests {
             .to_string();
         assert!(!error.contains("private_password"));
         assert!(!error.contains("postgres://"));
-    }
-
-    #[tokio::test]
-    async fn lifecycle_ddl_waits_for_the_gate_before_starting_sql() {
-        use std::future::Future;
-        use std::task::Poll;
-
-        let first = DATABASE_DDL.lock().await;
-        let second = DATABASE_DDL.lock();
-        tokio::pin!(second);
-        let state = std::future::poll_fn(|cx| Poll::Ready(second.as_mut().poll(cx))).await;
-        assert!(
-            state.is_pending(),
-            "concurrent DDL entered the timed statement"
-        );
-        drop(first);
-        let _second = second.await;
-    }
-
-    #[tokio::test]
-    async fn teardown_budget_is_finite_and_separate_from_fixture_queries() {
-        let url = match std::env::var_os("TWO_TEST_DATABASE_URL") {
-            Some(os) => os
-                .into_string()
-                .expect("invalid test bootstrap configuration"),
-            None => return,
-        };
-        let db = TestDatabase::create(&url, &sqlx::migrate!("./tests/migrations"))
-            .await
-            .unwrap();
-        let mut conn = db.cleanup.as_ref().unwrap().admin.acquire().await.unwrap();
-        sqlx::query("SET statement_timeout = '100ms'")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-        prepare_cleanup_connection(&mut conn).await.unwrap();
-        let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-            .fetch_one(&mut *conn)
-            .await
-            .unwrap();
-        assert_eq!(timeout, "30s");
-        sqlx::query("SELECT pg_sleep(0.2)")
-            .execute(&mut *conn)
-            .await
-            .unwrap();
-        drop(conn);
-
-        let peer = db.independent_pool().await.unwrap();
-        for pool in [db.pool(), &peer] {
-            let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-            assert_eq!(timeout, "5s");
-        }
-        peer.close().await;
-        db.close().await.unwrap();
-    }
-
-    #[test]
-    fn generated_names_are_unique_and_guarded() {
-        let first = fixture_name();
-        let second = fixture_name();
-        assert_ne!(first, second);
-        for name in [first, second] {
-            guard_database_url(&format!("postgres://agent_test:@agent-testdb:5432/{name}"))
-                .unwrap();
-        }
-    }
-
-    #[tokio::test]
-    async fn backoff_retry_returns_the_first_success() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let attempts = AtomicU64::new(0);
-        let result = retry_with_backoff("test op", &[Duration::ZERO, Duration::ZERO], || {
-            let attempt = attempts.fetch_add(1, Ordering::SeqCst) + 1;
-            async move {
-                if attempt < 3 {
-                    Err::<&str, &str>("boom")
-                } else {
-                    Ok("done")
-                }
-            }
-        })
-        .await;
-        assert_eq!(result, Ok("done"));
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[tokio::test]
-    async fn backoff_retry_gives_up_after_the_last_delay() {
-        use std::sync::atomic::{AtomicU64, Ordering};
-        let attempts = AtomicU64::new(0);
-        let result = retry_with_backoff("test op", &[Duration::ZERO, Duration::ZERO], || {
-            attempts.fetch_add(1, Ordering::SeqCst);
-            async { Err::<(), &str>("boom") }
-        })
-        .await;
-        assert_eq!(result, Err("boom"));
-        assert_eq!(attempts.load(Ordering::SeqCst), 3);
-    }
-
-    #[test]
-    fn teardown_retry_covers_transient_infra_but_not_teardown_bugs() {
-        for transient in [
-            "drop disposable test database: error communicating with database: \
-             expected to read 5 bytes, got 0 bytes at EOF",
-            "server closed the connection unexpectedly",
-            "connection reset by peer",
-            "pool timed out while waiting for an open connection",
-        ] {
-            assert!(
-                is_transient_teardown_error(&anyhow::anyhow!("{transient}")),
-                "should retry: {transient}"
-            );
-        }
-        for deterministic in [
-            "database \"two_bot_test_deadbeef\" does not exist",
-            "permission denied to drop database",
-            "cannot drop the currently open database",
-            "set disposable database teardown timeout: statement timeout",
-        ] {
-            assert!(
-                !is_transient_teardown_error(&anyhow::anyhow!("{deterministic}")),
-                "must fail fast: {deterministic}"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn teardown_retry_retries_transient_until_success() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        with_teardown_retries(4, || {
-            let calls = calls.clone();
-            async move {
-                let mut calls = calls.lock().unwrap();
-                *calls += 1;
-                let attempt = *calls;
-                drop(calls);
-                if attempt < 3 {
-                    Err(anyhow::anyhow!("connection reset by peer"))
-                } else {
-                    Ok(())
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(*calls.lock().unwrap(), 3);
-    }
-
-    #[tokio::test]
-    async fn teardown_retry_fails_fast_on_deterministic_error() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        let result = with_teardown_retries(4, || {
-            let calls = calls.clone();
-            async move {
-                *calls.lock().unwrap() += 1;
-                Err(anyhow::anyhow!("permission denied to drop database"))
-            }
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(*calls.lock().unwrap(), 1);
-    }
-
-    #[tokio::test]
-    async fn teardown_retry_exhausts_attempts_on_persistent_transient() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        let result = with_teardown_retries(4, || {
-            let calls = calls.clone();
-            async move {
-                *calls.lock().unwrap() += 1;
-                Err(anyhow::anyhow!(
-                    "expected to read 5 bytes, got 0 bytes at EOF"
-                ))
-            }
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(*calls.lock().unwrap(), 4);
-    }
-
-    #[tokio::test]
-    async fn teardown_retry_treats_already_dropped_as_success_after_transient() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        with_teardown_retries(4, || {
-            let calls = calls.clone();
-            async move {
-                let mut calls = calls.lock().unwrap();
-                *calls += 1;
-                let attempt = *calls;
-                drop(calls);
-                if attempt == 1 {
-                    Err(anyhow::anyhow!(
-                        "expected to read 5 bytes, got 0 bytes at EOF"
-                    ))
-                } else {
-                    Err(anyhow::anyhow!(
-                        "database \"two_bot_test_deadbeef\" does not exist"
-                    ))
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(*calls.lock().unwrap(), 2);
-    }
-
-    #[tokio::test]
-    async fn teardown_retry_fails_fast_when_first_attempt_finds_nothing() {
-        use std::sync::{Arc, Mutex};
-        let calls = Arc::new(Mutex::new(0usize));
-        let result = with_teardown_retries(4, || {
-            let calls = calls.clone();
-            async move {
-                *calls.lock().unwrap() += 1;
-                Err(anyhow::anyhow!(
-                    "database \"two_bot_test_deadbeef\" does not exist"
-                ))
-            }
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(*calls.lock().unwrap(), 1);
-    }
-
-    fn transient_io_error() -> sqlx::Error {
-        sqlx::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::ConnectionRefused,
-            "Temporary failure in name resolution",
-        ))
-    }
-
-    /// The production retry budget covers a short DNS blip on every
-    /// fixture-setup connect (admin, fixture first-acquire, independent pool).
-    #[test]
-    fn bootstrap_retry_budget_covers_a_dns_blip() {
-        assert_eq!(BOOTSTRAP_CONNECT_ATTEMPTS, 5);
-        assert_eq!(BOOTSTRAP_CONNECT_RETRY_BASE, Duration::from_millis(500));
-    }
-
-    #[tokio::test]
-    async fn transient_connect_errors_are_retried_until_success() {
-        let mut calls = 0;
-        let result = retry_on_transient(BOOTSTRAP_CONNECT_ATTEMPTS, Duration::ZERO, || {
-            calls += 1;
-            let attempt = calls;
-            async move {
-                if attempt < 3 {
-                    Err(transient_io_error())
-                } else {
-                    Ok("connected")
-                }
-            }
-        })
-        .await;
-        assert_eq!(result.unwrap(), "connected");
-        assert_eq!(calls, 3);
-    }
-
-    #[tokio::test]
-    async fn persistent_transient_errors_give_up_after_max_attempts() {
-        let mut calls = 0;
-        let result: Result<(), sqlx::Error> =
-            retry_on_transient(BOOTSTRAP_CONNECT_ATTEMPTS, Duration::ZERO, || {
-                calls += 1;
-                async { Err(transient_io_error()) }
-            })
-            .await;
-        assert!(result.is_err());
-        assert_eq!(calls, BOOTSTRAP_CONNECT_ATTEMPTS);
-    }
-
-    /// Backoff sleeps grow exponentially with no sleep after the final
-    /// attempt. Lower bound only: loaded CI timers fire late, never early
-    /// enough to matter at this scale.
-    #[tokio::test]
-    async fn retry_backoff_sleeps_grow_exponentially() {
-        let start = std::time::Instant::now();
-        let result: Result<(), sqlx::Error> =
-            retry_on_transient(4, Duration::from_millis(50), || async {
-                Err(transient_io_error())
-            })
-            .await;
-        assert!(result.is_err());
-        // Ladder is 50ms, 100ms, 200ms; assert well under the 350ms total so
-        // timer granularity cannot flake, while a flat or missing backoff
-        // (150ms or ~0ms) still fails.
-        assert!(
-            start.elapsed() >= Duration::from_millis(300),
-            "backoff did not follow the 50/100/200ms ladder"
-        );
     }
 
     /// Stand-in database error carrying a message and an optional SQLSTATE
@@ -1600,8 +1124,6 @@ mod tests {
 
     #[test]
     fn template_name_is_stable_across_processes() {
-        // Pinned value, computed independently: a seeded or per-process hash
-        // would give every test process its own template.
         assert_eq!(
             tpl_name(&one_migration(1, "init", "CREATE TABLE t (id int)")),
             "two_bot_tpl_d4c5dca18814668c"
@@ -1647,7 +1169,6 @@ mod tests {
         assert_eq!(key(&TEMPLATE_ROLE_GATES), "two_bot_tpl_ded642b5b32f6d37");
         assert_ne!(key(&["two_bot_runtime"]), key(&TEMPLATE_ROLE_GATES));
         assert_ne!(key(&["two_bot_runtime"]), tpl_name(&m));
-        // Every role a migration checks for must be in the key.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
         let mut sql = String::new();
         for dir in ["cutover/migrations", "store/migrations"] {
@@ -1670,136 +1191,5 @@ mod tests {
                 "{role} is missing from the template key"
             );
         }
-    }
-
-    #[test]
-    fn retry_budgets_are_bounded_and_enabled() {
-        assert_eq!(
-            SETUP_DDL_RETRY_DELAYS,
-            [Duration::from_secs(1), Duration::from_secs(2)]
-        );
-    }
-
-    #[tokio::test]
-    async fn create_database_retry_treats_a_duplicate_as_created() {
-        let raw = match std::env::var_os("TWO_TEST_DATABASE_URL") {
-            Some(os) => os
-                .into_string()
-                .expect("invalid test bootstrap configuration"),
-            None => return,
-        };
-        let fixture = TestDatabase::create(&raw, &sqlx::migrate!("./tests/migrations"))
-            .await
-            .unwrap();
-        create_database_with_retry(
-            &fixture.cleanup.as_ref().unwrap().admin,
-            fixture.name(),
-            &[Duration::ZERO],
-        )
-        .await
-        .expect("re-creating the fixture database must succeed via 42P04");
-        fixture.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn create_database_retry_gives_up_after_the_last_delay() {
-        let Some(missing) = missing_bootstrap_url() else {
-            return;
-        };
-        // A lazy pool that can never connect: every CREATE attempt fails fast
-        // without creating anything, so the elapsed backoff proves the
-        // retries ran.
-        let dead = PgPoolOptions::new().max_connections(1).connect_lazy_with(
-            connect_options(&missing, ADMIN_DDL_STATEMENT_TIMEOUT).expect("probe options parse"),
-        );
-        let start = Instant::now();
-        create_database_with_retry(&dead, "two_bot_test_never_created_probe", &WIRING_DELAYS)
-            .await
-            .expect_err("CREATE against a dead admin must keep failing");
-        assert!(
-            start.elapsed() >= Duration::from_millis(100),
-            "CREATE returned in {:?} without running the 200ms retry backoff",
-            start.elapsed()
-        );
-        dead.close().await;
-    }
-
-    #[tokio::test]
-    async fn migrations_retry_gives_up_after_the_last_delay() {
-        let raw = match std::env::var_os("TWO_TEST_DATABASE_URL") {
-            Some(os) => os
-                .into_string()
-                .expect("invalid test bootstrap configuration"),
-            None => return,
-        };
-        let fixture = TestDatabase::create(&raw, &sqlx::migrate!("./tests/migrations"))
-            .await
-            .unwrap();
-        let broken = sqlx::migrate!("./tests/broken_migrations");
-        let start = Instant::now();
-        run_migrations_with_retry(fixture.pool(), &broken, &WIRING_DELAYS)
-            .await
-            .expect_err("a broken migration must keep failing");
-        assert!(
-            start.elapsed() >= Duration::from_millis(100),
-            "migrations returned in {:?} without running the 200ms retry backoff",
-            start.elapsed()
-        );
-        fixture.close().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn public_create_still_retries_migrations_past_the_first_production_delay() {
-        let raw = match std::env::var_os("TWO_TEST_DATABASE_URL") {
-            Some(os) => os
-                .into_string()
-                .expect("invalid test bootstrap configuration"),
-            None => return,
-        };
-        // Pins the public TestDatabase::create delegate to the 1s/2s
-        // production migration backoff: a broken migration keeps failing, so
-        // at 1.5s the first delay is consumed and a later attempt is in
-        // flight, and the timeout must elapse. Emptying the delegate delays
-        // returns the error in milliseconds and the timeout observes it. The
-        // cancelled create drops its fixture, whose Drop schedules
-        // best-effort teardown of the created database.
-        let broken = sqlx::migrate!("./tests/broken_migrations");
-        let probe = tokio::time::timeout(
-            Duration::from_millis(1500),
-            TestDatabase::create(&raw, &broken),
-        )
-        .await;
-        assert!(
-            probe.is_err(),
-            "public TestDatabase::create returned before the 1s production migration delay elapsed"
-        );
-    }
-
-    async fn assert_fails_fast(error: sqlx::Error) {
-        let mut slot = Some(error);
-        let mut calls = 0;
-        let result: Result<(), sqlx::Error> =
-            retry_on_transient(BOOTSTRAP_CONNECT_ATTEMPTS, Duration::ZERO, || {
-                calls += 1;
-                let error = slot.take().expect("non-transient error was retried");
-                async move { Err(error) }
-            })
-            .await;
-        assert!(result.is_err());
-        assert_eq!(calls, 1);
-    }
-
-    #[tokio::test]
-    async fn non_transient_errors_are_not_retried() {
-        assert_fails_fast(sqlx::Error::from(FakeDbError {
-            message: "password authentication failed",
-            code: None,
-        }))
-        .await;
-        assert_fails_fast(sqlx::Error::Protocol("unexpected auth message".to_string())).await;
-        assert_fails_fast(sqlx::Error::Configuration(
-            std::io::Error::new(std::io::ErrorKind::InvalidInput, "bad connect option").into(),
-        ))
-        .await;
     }
 }

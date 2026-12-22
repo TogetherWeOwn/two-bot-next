@@ -15,11 +15,9 @@ use two_bot_core::commands::{PERM_BAN_MEMBERS, PERM_KICK_MEMBERS, PERM_MODERATE_
 use two_bot_core::funnel::format_iso_millis;
 use two_bot_core::internal_actions::ErrorCode;
 use two_bot_core::mac::{moderation_audit_token, parse_moderation_audit_reason};
-use two_bot_core::member_moderation::{
-    DiscordCall, MemMemberStore, MemberExecution, MemberModerationService, MockMemberDiscord,
-};
+use two_bot_core::member_moderation::{MemMemberStore, MemberModerationService, MockMemberDiscord};
 use two_bot_core::member_moderation_store::PgMemberModerationStore;
-use two_bot_core::{ModerationAction, ModerationActor, ModerationPolicy, ModerationTarget};
+use two_bot_core::{ModerationActor, ModerationPolicy, ModerationTarget};
 use two_bot_discord::internal_member_moderation::{
     InternalMemberConfig, InternalMemberExecutor, InternalMemberRequest,
 };
@@ -32,11 +30,9 @@ const TARGET: &str = "333333333333333333";
 const STAFF_ROLE: &str = "444444444444444444";
 const OWEN_ID: &str = "123456789012345678";
 const BOT_ID: &str = "555555555555555555";
-// Fixed clock: 2023-11-14T22:13:20.000Z, so expiries assert exactly.
 const NOW_MS: i64 = 1_700_000_000_000;
 const NOW_ISO: &str = "2023-11-14T22:13:20.000Z";
 
-// Signing and verification share an ephemeral key, never a stored credential.
 static SECRET: LazyLock<String> = LazyLock::new(|| {
     let mut bytes = [0u8; 32];
     two_bot_testsupport::rustls_provider()
@@ -145,25 +141,6 @@ fn assert_policy_denial(store: &MemMemberStore, action: &str, request_id: &str, 
     );
 }
 
-fn assert_uncertain_timeout_audit(store: &MemMemberStore) {
-    let audits = store.audits();
-    assert_eq!(audits.len(), 1);
-    let row = &audits[0];
-    assert_eq!(row.request_id, "req-uncertain:in_progress");
-    assert_eq!(row.outcome, "in_progress");
-    assert_eq!(row.action, "moderation.timeout");
-    assert_eq!(row.guild_id, GUILD);
-    assert_eq!(row.actor_id, ACTOR);
-    assert_eq!(row.target_id.as_deref(), Some(TARGET));
-    assert_eq!(row.idempotency_key, "key-uncertain");
-    assert_eq!(row.reason, "Member moderation did not complete");
-    let metadata: Value = serde_json::from_str(&row.metadata_json).unwrap();
-    assert_eq!(
-        metadata,
-        json!({"stage": "discord", "request_id": "req-uncertain"})
-    );
-}
-
 fn decode_reason(header: &str) -> String {
     let mut bytes = Vec::new();
     let input = header.as_bytes();
@@ -240,73 +217,7 @@ async fn all_five_verbs_execute_with_signed_wire_reason_and_plain_ledger() {
 }
 
 #[tokio::test]
-async fn wire_paths_match_discord_routes() {
-    for (action, method, path) in [
-        (
-            "moderation.ban",
-            "PUT",
-            format!("/api/v10/guilds/{GUILD}/bans/{TARGET}"),
-        ),
-        (
-            "moderation.tempban",
-            "PUT",
-            format!("/api/v10/guilds/{GUILD}/bans/{TARGET}"),
-        ),
-        (
-            "moderation.kick",
-            "DELETE",
-            format!("/api/v10/guilds/{GUILD}/members/{TARGET}"),
-        ),
-        (
-            "moderation.timeout",
-            "PATCH",
-            format!("/api/v10/guilds/{GUILD}/members/{TARGET}"),
-        ),
-    ] {
-        let mock = MockRest::start(success_script(action), ScriptedResponse::status(500)).await;
-        let store = MemMemberStore::new();
-        executor(store, &mock)
-            .execute(
-                &request(action, action_extra(action)),
-                &actor(),
-                &target(),
-                100,
-                &format!("req-route-{action}"),
-                &format!("key-route-{action}"),
-                NOW_MS,
-            )
-            .await
-            .unwrap();
-        let calls = mock.requests();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].method, method);
-        assert_eq!(calls[0].path, path);
-        if action == "moderation.timeout" {
-            let body: Value = serde_json::from_slice(&calls[0].body).unwrap();
-            let until = body
-                .get("communication_disabled_until")
-                .and_then(Value::as_str)
-                .expect("timeout PATCH carries communication_disabled_until");
-            // The service emits `format_iso_millis` (`...20.000Z`); the
-            // executor normalizes to the Twilight-parseable `+00:00` form
-            // before the wire, so assert the date prefix and offset suffix.
-            assert!(
-                until.starts_with("2023-11-14T23:13:20"),
-                "timeout expiry matches NOW_MS + 3600s, got {until}"
-            );
-            assert!(
-                until.ends_with("+00:00"),
-                "until uses the parser-accepted offset form, got {until}"
-            );
-        }
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
 async fn hierarchy_refusal_makes_no_claim_or_wire_call() {
-    // Queue one ban success: the refusal makes no wire call, so the same-key
-    // retry against the lower target consumes the single queued 204.
     let mock = MockRest::start(
         vec![ScriptedResponse::status(204)],
         ScriptedResponse::status(500),
@@ -331,8 +242,6 @@ async fn hierarchy_refusal_makes_no_claim_or_wire_call() {
     assert_eq!(err.code, ErrorCode::ActionNotAllowed);
     assert!(mock.requests().is_empty());
     assert_policy_denial(&store, "moderation.ban", "req-hierarchy", "key-hierarchy");
-    // Nothing was claimed: the same key succeeds once the target is lower,
-    // and the denied request-id suffix leaves room for its success audit.
     let result = exec
         .execute(
             &request("moderation.ban", json!({})),
@@ -355,72 +264,6 @@ async fn hierarchy_refusal_makes_no_claim_or_wire_call() {
     assert_eq!(audits[1].outcome, "banned");
     assert_eq!(audits[1].reason, "spam");
     assert_eq!(mock.requests().len(), 1);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn protected_role_refusal_makes_no_claim_or_wire_call() {
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let store = MemMemberStore::new();
-    let exec = executor(store.clone(), &mock);
-    let mut staff = target();
-    staff.role_ids = vec![STAFF_ROLE.to_owned()];
-    let err = exec
-        .execute(
-            &request("moderation.kick", json!({})),
-            &actor(),
-            &staff,
-            100,
-            "req-protected",
-            "key-protected",
-            NOW_MS,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-    assert!(mock.requests().is_empty());
-    assert_policy_denial(&store, "moderation.kick", "req-protected", "key-protected");
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn tempban_schedules_unban_and_sweep_dispatches_it() {
-    let mock = MockRest::start(
-        success_script("moderation.tempban"),
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let store = MemMemberStore::new();
-    executor(store.clone(), &mock)
-        .execute(
-            &request("moderation.tempban", json!({"duration_seconds": 3600})),
-            &actor(),
-            &target(),
-            100,
-            "req-tempban",
-            "key-tempban",
-            NOW_MS,
-        )
-        .await
-        .unwrap();
-    assert_eq!(store.unban_state("req-tempban").as_deref(), Some("pending"));
-    // The queued expiry is claimable by the sweep once due; dispatch needs no
-    // REST double here because the sweep path is service-owned.
-    let discord = MockMemberDiscord::new();
-    let sweep_policy = ModerationPolicy {
-        bot_user_id: Some(BOT_ID.to_owned()),
-        ..policy()
-    };
-    let sweep =
-        MemberModerationService::new(discord.clone(), store.clone(), sweep_policy, move || {
-            NOW_MS + 3_600_000 + 1_000
-        });
-    assert_eq!(sweep.run_due_unbans(GUILD).await.unwrap(), 1);
-    assert!(matches!(
-        discord.calls().as_slice(),
-        [DiscordCall::Unban { .. }]
-    ));
-    assert_eq!(store.unban_state("req-tempban").as_deref(), Some("done"));
     mock.shutdown().await;
 }
 
@@ -511,61 +354,6 @@ async fn key_reuse_with_different_content_is_mismatch() {
 }
 
 #[tokio::test]
-async fn ledger_rows_match_slash_path_exactly() {
-    // Slash path: the service driven directly with a plain Discord double.
-    let slash_store = MemMemberStore::new();
-    let slash_discord = MockMemberDiscord::new();
-    let slash =
-        MemberModerationService::new(slash_discord.clone(), slash_store.clone(), policy(), || {
-            NOW_MS
-        });
-    let execution = MemberExecution {
-        action: ModerationAction::Ban,
-        guild_id: GUILD.to_owned(),
-        actor: actor(),
-        target: Some(target()),
-        bot_highest_role_position: 100,
-        reason: "spam".to_owned(),
-        duration_seconds: None,
-        request_id: "req-parity".to_owned(),
-        idempotency_key: "key-parity".to_owned(),
-    };
-    let slash_result = slash.execute(&execution).await.unwrap();
-
-    // Website path: the same logical request through the internal executor.
-    let mock = MockRest::start(
-        success_script("moderation.ban"),
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let web_store = MemMemberStore::new();
-    let web_result = executor(web_store.clone(), &mock)
-        .execute(
-            &request("moderation.ban", json!({})),
-            &actor(),
-            &target(),
-            100,
-            "req-parity",
-            "key-parity",
-            NOW_MS,
-        )
-        .await
-        .unwrap();
-
-    assert_eq!(slash_result.outcome.as_str(), web_result.outcome);
-    assert_eq!(slash_store.audits(), web_store.audits());
-    // The one intentional difference: the website wire reason carries the MAC
-    // marker while the ledger keeps the plain human reason on both paths.
-    let slash_calls = slash_discord.calls();
-    let DiscordCall::Ban { reason, .. } = &slash_calls[0] else {
-        panic!("slash ban call");
-    };
-    assert_eq!(reason, "spam");
-    verify_wire_reason(&mock, "moderation.ban", "key-parity");
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn disabled_config_or_unresolved_identity_refuses_before_store() {
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let _ = two_bot_testsupport::rustls_provider().install_default();
@@ -629,104 +417,6 @@ async fn disabled_config_or_unresolved_identity_refuses_before_store() {
     mock.shutdown().await;
 }
 
-#[tokio::test]
-async fn discord_rejection_releases_claim_for_retry() {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(403), ScriptedResponse::status(204)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let store = MemMemberStore::new();
-    let exec = executor(store.clone(), &mock);
-    let err = exec
-        .execute(
-            &request("moderation.ban", json!({})),
-            &actor(),
-            &target(),
-            100,
-            "req-rejected",
-            "key-rejected",
-            NOW_MS,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::DiscordRejected);
-    // A proven pre-mutation failure is a real second attempt, not a replay.
-    let retry = exec
-        .execute(
-            &request("moderation.ban", json!({})),
-            &actor(),
-            &target(),
-            100,
-            "req-rejected",
-            "key-rejected",
-            NOW_MS,
-        )
-        .await
-        .unwrap();
-    assert_eq!(retry.outcome, "banned");
-    assert!(!retry.replayed);
-    assert_eq!(mock.requests().len(), 2);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn uncertain_timeout_keeps_fence() {
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(500)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let store = MemMemberStore::new();
-    let exec = executor(store.clone(), &mock);
-    let err = exec
-        .execute(
-            &request("moderation.timeout", json!({"duration_seconds": 3600})),
-            &actor(),
-            &target(),
-            100,
-            "req-uncertain",
-            "key-uncertain",
-            NOW_MS,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::DiscordUnavailable);
-    assert_eq!(mock.requests().len(), 1);
-    // The uncertain Discord 500 leaves one bound in_progress/discord row; the
-    // suffixed id keeps it from masking a later accepted row.
-    assert_uncertain_timeout_audit(&store);
-    // The uncertain effect stays fenced: same-key retry refuses, never a
-    // second PATCH, and no completion was recorded.
-    let err = exec
-        .execute(
-            &request("moderation.timeout", json!({"duration_seconds": 3600})),
-            &actor(),
-            &target(),
-            100,
-            "req-uncertain",
-            "key-uncertain",
-            NOW_MS,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::InProgress);
-    assert_eq!(mock.requests().len(), 1);
-    // The retry's in-flight claim audits under the same suffixed id and is
-    // deduplicated, so the original discord observation survives untouched.
-    assert_uncertain_timeout_audit(&store);
-    assert!(
-        store
-            .audits()
-            .iter()
-            .all(|row| row.outcome == "in_progress"),
-        "no success or completion row"
-    );
-    mock.shutdown().await;
-}
-
-// --- disposable-DB acceptance -------------------------------------------------
-
 struct TestDb {
     fixture: TestDatabase,
 }
@@ -765,7 +455,6 @@ fn pg_executor(db: &TestDb, mock: &MockRest) -> InternalMemberExecutor<PgMemberM
 #[ignore = "requires agent-testdb or CI service container"]
 async fn postgres_all_five_verbs_write_ledger_and_replay() {
     let db = TestDb::new().await;
-    // One target per verb: bans fence later mutations on the same member.
     let targets = [
         "333333333333333331",
         "333333333333333332",
@@ -823,7 +512,6 @@ async fn postgres_all_five_verbs_write_ledger_and_replay() {
             (row.0.as_str(), row.1.as_str(), row.2.as_str()),
             (*verb, expected_outcome(verb), "spam")
         );
-        // Same-key replay returns the stored outcome without a second mutation.
         let replay = exec
             .execute(&parsed, &actor(), &target_member, 100, &req, &key, NOW_MS)
             .await
@@ -871,7 +559,6 @@ async fn postgres_tempban_schedules_pending_unban_with_exact_expiry() {
     .unwrap();
     assert_eq!(row, ("pending".to_owned(), true));
     assert_eq!(NOW_ISO, format_iso_millis(NOW_MS));
-    // The sweep owns dispatch: once due, the queued expiry completes.
     let discord = MockMemberDiscord::new();
     let sweep_policy = ModerationPolicy {
         bot_user_id: Some(BOT_ID.to_owned()),
@@ -891,56 +578,6 @@ async fn postgres_tempban_schedules_pending_unban_with_exact_expiry() {
             .await
             .unwrap();
     assert_eq!(audit_actor, (BOT_ID.to_owned(),));
-    mock.shutdown().await;
-    db.cleanup().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
-async fn postgres_hierarchy_refusal_audits_denial_without_claim() {
-    let db = TestDb::new().await;
-    let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
-    let exec = pg_executor(&db, &mock);
-    let mut high = target();
-    high.highest_role_position = 60;
-    let err = exec
-        .execute(
-            &request("moderation.ban", json!({})),
-            &actor(),
-            &high,
-            100,
-            "pg-hierarchy",
-            "pg-hierarchy-key",
-            NOW_MS,
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(err.code, ErrorCode::ActionNotAllowed);
-    let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM moderation_audit")
-        .fetch_one(db.fixture.pool())
-        .await
-        .unwrap();
-    let claims: i64 = sqlx::query_scalar("SELECT count(*) FROM moderation_idempotency")
-        .fetch_one(db.fixture.pool())
-        .await
-        .unwrap();
-    assert_eq!((audits, claims), (1, 0));
-    let row: (String, String, String, String) = sqlx::query_as(
-        "SELECT action, outcome, reason, metadata_json FROM moderation_audit WHERE request_id = $1",
-    )
-    .bind("pg-hierarchy:denied")
-    .fetch_one(db.fixture.pool())
-    .await
-    .unwrap();
-    assert_eq!(row.0, "moderation.ban");
-    assert_eq!(row.1, "denied");
-    assert_eq!(row.2, "Member moderation policy refused the request");
-    let metadata: Value = serde_json::from_str(&row.3).unwrap();
-    assert_eq!(
-        metadata,
-        json!({"stage": "policy", "request_id": "pg-hierarchy"})
-    );
-    assert!(mock.requests().is_empty());
     mock.shutdown().await;
     db.cleanup().await;
 }

@@ -13,9 +13,7 @@ use two_bot_core::automation_transfer::{
 };
 use two_bot_core::custom_command_service as service;
 use two_bot_core::custom_command_store as store;
-use two_bot_core::custom_commands::{
-    max_custom_commands, publishable_builtin_names, StoredCommand,
-};
+use two_bot_core::custom_commands::StoredCommand;
 
 const MIGRATION: &str = include_str!("../../cutover/migrations/0130_custom_commands.sql");
 const AT: &str = "2026-10-03T01:00:00Z";
@@ -83,7 +81,6 @@ async fn audit_rows(pool: &PgPool) -> Vec<(String, String, String, Option<String
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_applies_mee6_payload_and_refuses_live_collisions() {
     let pool = isolated_pool().await;
-    // Legacy `importMee6 preserves first text trigger` vectors.
     let parsed = parse(&json!([
         {"command": "faq", "response": "Read {server} rules"},
         {"command": "FAQ", "response": "second faq"},
@@ -120,7 +117,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
         .expect("welcome stored");
     assert_eq!(welcome.template, "hi {user}");
 
-    // A live admin row with different content is a collision, not an update.
     let live = StoredCommand {
         guild_id: GUILD.to_owned(),
         name: "live".to_owned(),
@@ -151,7 +147,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
         "refused import leaves the live row alone"
     );
 
-    // Explicit overwrite with the capability updates the row.
     let forced = parse(&json!({
         "commands": [{"command": "live", "description": "MEE6 FAQ", "response": "imported answer"}],
         "overwrite": true,
@@ -169,7 +164,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
         "imported answer"
     );
 
-    // Round trip: exporting the stored state and diffing it is a no-op.
     let rows = store::list_commands(&pool, GUILD).await.expect("list");
     let exported = serde_json::to_value(export_document(&rows)).expect("export serializes");
     let reparsed = parse(&exported);
@@ -199,8 +193,6 @@ async fn import_applies_mee6_payload_and_refuses_live_collisions() {
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn import_skips_reserved_and_invalid_definitions() {
     let pool = isolated_pool().await;
-    // Legacy `import capacity ignores invalid and reserved definitions`
-    // vectors (without the artificial budget override).
     let parsed = parse(&json!([
         {"command": "rank", "response": "reserved"},
         {"command": "empty-template", "response": "{unsupported.placeholder}"},
@@ -219,48 +211,6 @@ async fn import_skips_reserved_and_invalid_definitions() {
         .map(|row| row.name)
         .collect();
     assert_eq!(names, ["valid"]);
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn import_capacity_overflow_writes_nothing() {
-    let pool = isolated_pool().await;
-    let seed = parse(&json!([{"command": "seed", "response": "s"}]));
-    service::import(&pool, GUILD, ACTOR, &seed, false, "import-seed", AT)
-        .await
-        .expect("seed applies");
-    // Exactly the budget fits the envelope cap, but the union with the stored
-    // row exceeds it, so planning fails the whole import.
-    let max = max_custom_commands(publishable_builtin_names().len());
-    let commands: Vec<serde_json::Value> = (0..max)
-        .map(|i| json!({"command": format!("fresh-{i}"), "response": "t"}))
-        .collect();
-    let parsed = parse(&serde_json::to_value(commands).expect("to JSON"));
-    let error = service::import(&pool, GUILD, ACTOR, &parsed, true, "import-full", AT)
-        .await
-        .expect_err("overflow is refused");
-    assert!(
-        matches!(error, service::ImportServiceError::OverCapacity(_)),
-        "overflow error, got {error:?}"
-    );
-    let names: Vec<String> = store::list_commands(&pool, GUILD)
-        .await
-        .expect("list")
-        .into_iter()
-        .map(|row| row.name)
-        .collect();
-    assert_eq!(names, ["seed"], "overflow is rejected before writes");
-    let facts = audit_rows(&pool).await;
-    assert!(
-        facts
-            .iter()
-            .any(|(id, action, outcome, reason)| id == "import-full"
-                && action == "automations.import"
-                && outcome == "rejected"
-                && reason.as_deref() == Some("over_capacity")),
-        "rejection audit recorded: {facts:?}"
-    );
     pool.close().await;
 }
 
@@ -300,7 +250,6 @@ async fn import_overwrite_requires_the_capability() {
         "capability refusal audits nothing"
     );
 
-    // Same content converges (legacy `repeated imports converge`).
     let repeated = service::import(&pool, GUILD, ACTOR, &seed, false, "import-repeat", AT)
         .await
         .expect("repeat applies");

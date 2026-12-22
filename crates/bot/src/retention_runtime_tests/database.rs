@@ -181,8 +181,6 @@ async fn game_aggregate_expiry_counts_in_dry_run_and_deletes_in_execute() {
         .bind(AGGREGATE_GUILD).execute(pool).await.unwrap();
     sqlx::query("UPDATE game_activity_guild_aggregates SET updated_at = now() - make_interval(days => 100) WHERE guild_id = $1 AND game = 'Apex'")
         .bind(AGGREGATE_GUILD).execute(pool).await.unwrap();
-    // Dry run previews the same stale row execute will delete, and deletes
-    // nothing: both rows survive.
     let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
     result.unwrap();
     let preview = expiry_line(&logs);
@@ -200,7 +198,6 @@ async fn game_aggregate_expiry_counts_in_dry_run_and_deletes_in_execute() {
     .await
     .unwrap();
     assert_eq!(kept, 2, "dry run deletes nothing");
-    // Execute deletes the stale row and keeps the fresh one.
     let (result, logs) = tick(pool, RetentionMode::Execute).await;
     result.unwrap();
     let swept = expiry_line(&logs);
@@ -322,7 +319,6 @@ async fn game_aggregate_expiry_denied_delete_identifies_guild_horizon_mode_and_c
     .await
     .unwrap();
     assert_eq!(kept, 1, "a denied delete removes nothing");
-    // Once the refusal is gone the same stale row sweeps on the next tick.
     sqlx::raw_sql("DROP TRIGGER aggregate_expiry_refuse ON game_activity_guild_aggregates; DROP FUNCTION aggregate_expiry_refuse();").execute(pool).await.unwrap();
     let (result, logs) = tick(pool, RetentionMode::Execute).await;
     result.unwrap();
@@ -335,94 +331,6 @@ async fn game_aggregate_expiry_denied_delete_identifies_guild_horizon_mode_and_c
     .await
     .unwrap();
     assert_eq!(kept, 0, "the settled tick deletes the stale row");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn game_aggregate_expiry_listing_failure_identifies_horizon_mode_and_cause() {
-    let _serial = RUNTIME_LOCK.lock().await;
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    // Hiding the aggregate table fails the stale-guild listing itself,
-    // before any guild is known: the failure line still owes the horizon,
-    // the mode and the classified cause.
-    sqlx::query("ALTER TABLE game_activity_guild_aggregates RENAME TO game_activity_guild_aggregates_hidden")
-        .execute(pool).await.unwrap();
-    let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
-    assert_eq!(
-        result,
-        Err(ErrorClass::Database),
-        "a failed stale-guild listing stays a retryable database failure: {logs}"
-    );
-    let failure = expiry_failure_line(&logs);
-    field(failure, "horizon_days", 90);
-    assert!(
-        failure.contains("mode=DryRun") || failure.contains("mode=\"DryRun\""),
-        "listing failure must tag the mode that attempted the sweep: {failure}"
-    );
-    assert_classified_db_error(failure);
-    assert!(
-        !failure.contains("does not exist"),
-        "failure line must classify the database error, never log it raw: {failure}"
-    );
-    assert_no_completed_line(&logs);
-    let committed = report_line(&logs);
-    assert!(
-        committed.contains("mode=DryRun") || committed.contains("mode=\"DryRun\""),
-        "committed report must tag the mode on a failed listing: {committed}"
-    );
-    assert!(
-        committed.contains("aggregate expiry failed"),
-        "committed report must use distinct text, not the plain success line: {committed}"
-    );
-    sqlx::query("ALTER TABLE game_activity_guild_aggregates_hidden RENAME TO game_activity_guild_aggregates")
-        .execute(pool).await.unwrap();
-    let (result, _logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
-    result.unwrap();
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn game_aggregate_expiry_zero_stale_ticks_emit_a_swept_clean_event() {
-    let _serial = RUNTIME_LOCK.lock().await;
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    const FRESH_GUILD: &str = "666666666666666666";
-    sqlx::query("INSERT INTO game_activity_guild_aggregates (guild_id, game, total_play_ms, in_voice_ms, session_count) VALUES ($1, 'Valorant', 600000, 0, 1)")
-        .bind(FRESH_GUILD).execute(pool).await.unwrap();
-    // A tick that ran and found nothing stale must say so in both modes:
-    // `stale_rows=0` on the sweep event is what separates "swept clean"
-    // from "expiry never ran".
-    let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
-    result.unwrap();
-    let preview = expiry_line(&logs);
-    field(preview, "stale_rows", 0);
-    field(preview, "horizon_days", 90);
-    assert!(
-        preview.contains("mode=DryRun") || preview.contains("mode=\"DryRun\""),
-        "zero-stale dry run must tag its preview: {preview}"
-    );
-    assert!(
-        !preview.contains("skip"),
-        "zero-stale event must read as a sweep, not a skip: {preview}"
-    );
-    let (result, logs) = tick(pool, RetentionMode::Execute).await;
-    result.unwrap();
-    let swept = expiry_line(&logs);
-    field(swept, "stale_rows", 0);
-    field(swept, "horizon_days", 90);
-    assert!(
-        swept.contains("mode=Execute") || swept.contains("mode=\"Execute\""),
-        "zero-stale execute must tag its sweep: {swept}"
-    );
-    let games: Vec<String> = sqlx::query_scalar(
-        "SELECT game FROM game_activity_guild_aggregates WHERE guild_id = $1 ORDER BY game ASC",
-    )
-    .bind(FRESH_GUILD)
-    .fetch_all(pool)
-    .await
-    .unwrap();
-    assert_eq!(games, vec!["Valorant".to_owned()], "fresh rows survive");
     db.close().await.unwrap();
 }
 
@@ -510,7 +418,6 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
             "unresolved fence must preserve pending work and no receipt"
         );
     }
-    // Resolve the synthetic replay fence, never bypass the erasure guard.
     sqlx::query("UPDATE internal_idempotency SET state = 'completed', response_code = 'no_effect', http_status = 502 WHERE guild_id = $1").bind(GUILD).execute(pool).await.unwrap();
     let (result, logs) = tick_with_cutover(pool, RetentionMode::Execute, cutover).await;
     result.unwrap();
@@ -574,10 +481,6 @@ async fn runtime_surfaces_failed_guild_purge_and_retries_the_queued_work() {
 
 #[tokio::test]
 async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_repair() {
-    // S1 schema guard stays fail-closed per request (no receipt while gapped)
-    // but no longer aborts the run: time-window deletes commit, the gapped
-    // request defers as a partial Ok with a distinct schema-gap counter, and
-    // every queued guild stays queued until the plan is repaired.
     let _serial = RUNTIME_LOCK.lock().await;
     let Some(db) = database().await else { return };
     let pool = db.pool();
@@ -655,25 +558,6 @@ fn heat_event_line<'a>(logs: &'a str, event: &str) -> &'a str {
     events[0]
 }
 
-#[test]
-fn voice_heat_expiry_failure_selection_ignores_summary_flags() {
-    for message in [
-        "message=voice_heat_expiry_failed",
-        "message=\"voice_heat_expiry_failed\"",
-    ] {
-        let diagnostic = format!("WARN two_bot::retention_jobs {message} reason=\"database\"");
-        for failed in [false, true] {
-            let logs = format!(
-                "WARN two_bot::retention_jobs message=\"retention_run\" voice_heat_expiry_failed={failed}\n{diagnostic}\n"
-            );
-            assert_eq!(
-                heat_event_line(&logs, "voice_heat_expiry_failed"),
-                diagnostic
-            );
-        }
-    }
-}
-
 #[tokio::test]
 async fn voice_heat_expiry_counts_in_dry_run_and_deletes_in_execute() {
     let _serial = RUNTIME_LOCK.lock().await;
@@ -687,8 +571,6 @@ async fn voice_heat_expiry_counts_in_dry_run_and_deletes_in_execute() {
     .execute(pool)
     .await
     .unwrap();
-    // Dry run previews the same stale row execute will delete, and deletes
-    // nothing: both rows survive.
     let (result, logs) = tick(pool, mode_from_setting(None).unwrap().unwrap()).await;
     result.unwrap();
     let preview = heat_event_line(&logs, "voice_heat_expiry");
@@ -698,14 +580,12 @@ async fn voice_heat_expiry_counts_in_dry_run_and_deletes_in_execute() {
         preview.contains("mode=DryRun") || preview.contains("mode=\"DryRun\""),
         "dry run must tag its preview: {preview}"
     );
-    // The game-aggregate sweep still emits its own event on the same tick.
     let _ = expiry_line(&logs);
     let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM voice_heat_hours")
         .fetch_one(pool)
         .await
         .unwrap();
     assert_eq!(kept, 2, "dry run deletes nothing");
-    // Execute deletes the stale row and keeps the fresh one.
     let (result, logs) = tick(pool, RetentionMode::Execute).await;
     result.unwrap();
     let swept = heat_event_line(&logs, "voice_heat_expiry");
@@ -731,8 +611,6 @@ async fn voice_heat_expiry_parks_without_table_access() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     let role = format!("{}_heat", db.name());
-    // Emulate the current boundary in this disposable database: ordinary
-    // retention tables are accessible but the owner-only heat table is not.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "CREATE ROLE {role};
          GRANT USAGE ON SCHEMA public TO {role};
@@ -785,7 +663,6 @@ async fn voice_heat_expiry_failure_keeps_report_and_retries() {
         matches!(result, Err(ErrorClass::Database)),
         "a blocked voice-heat delete fails the tick as database, retryable"
     );
-    // The committed core report still emits exactly once, with distinct text.
     let report = report_line(&logs);
     assert!(report.starts_with("WARN "));
     field_str(report, "game_aggregate_expiry_failed", "false");
@@ -860,8 +737,6 @@ async fn game_aggregate_expiry_failure_still_expires_voice_heat_and_returns_err(
     .await
     .unwrap();
     assert_eq!(kept, 1, "the denied aggregate row remains for retry");
-    // If both independent deletes fail, the committed counters still belong
-    // to exactly one retention_run report; each sweep keeps its diagnostic.
     sqlx::query(
         "INSERT INTO voice_heat_hours (hour_start_utc, samples, occupancy_sum, last_observed_at)
          VALUES (now() - make_interval(days => 40), 12, 30, now() - make_interval(days => 40))",

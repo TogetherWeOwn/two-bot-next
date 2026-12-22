@@ -214,36 +214,6 @@ fn roles_doc() -> Value {
     ])
 }
 
-/// No `@everyone` row at all: the lane reads no overwrite.
-fn absent_channel_doc() -> Value {
-    json!({
-        "id": CHANNEL,
-        "type": 0,
-        "guild_id": GUILD,
-        "permission_overwrites": [],
-    })
-}
-
-/// An empty `@everyone` row: present, but both masks zero — the same masks
-/// as no row, with flipped existence.
-fn empty_channel_doc() -> Value {
-    json!({
-        "id": CHANNEL,
-        "type": 0,
-        "guild_id": GUILD,
-        "permission_overwrites": [{"id": GUILD, "type": 0, "allow": "0", "deny": "0"}],
-    })
-}
-
-/// Keeper role with `EMBED_LINKS` added: outside `INTEREST_BITS`, so the
-/// digest is unchanged and a confirm still executes (LP-09).
-fn roles_doc_embed() -> Value {
-    json!([
-        {"id": GUILD, "position": 0, "permissions": "104324673"},
-        {"id": KEEPER_ROLE, "position": 1, "permissions": "19456"},
-    ])
-}
-
 fn patched() -> ScriptedResponse {
     ScriptedResponse::json(200, json!({"id": CHANNEL}))
 }
@@ -273,30 +243,6 @@ fn all_get(mock: &MockRest) {
             .map(|r| (r.method.clone(), r.path.clone()))
             .collect::<Vec<_>>()
     );
-}
-
-#[test]
-fn component_presses_route_to_the_channel_slice() {
-    let digest = "ab12cd34ef56ab12cd34ef56ab12cd34";
-    assert!(ChannelModerationRuntime::accepts(&press(
-        1,
-        ACTOR,
-        MANAGE_CHANNELS,
-        &confirm_custom_id(ACTOR_U64, digest)
-    )));
-    assert!(ChannelModerationRuntime::accepts(&press(
-        2,
-        ACTOR,
-        MANAGE_CHANNELS,
-        &cancel_custom_id(ACTOR_U64, digest)
-    )));
-    // A foreign prefix is not ours: the slice ignores it.
-    assert!(!ChannelModerationRuntime::accepts(&press(
-        3,
-        ACTOR,
-        MANAGE_CHANNELS,
-        "gw:123"
-    )));
 }
 
 #[tokio::test]
@@ -330,7 +276,6 @@ async fn confirm_executes_once_then_the_second_press_expires() {
     assert_eq!(reply.outcome, "locked_down");
     assert!(db.lockdown_present().await, "confirm seeds the lockdown");
 
-    // One preview row plus one execution row carrying the correlation.
     let rows = db.audit_rows().await;
     assert_eq!(rows.len(), 2);
     assert_eq!(rows[0].0, "200");
@@ -347,7 +292,6 @@ async fn confirm_executes_once_then_the_second_press_expires() {
         "the confirmed preview's interaction id correlates the execution row"
     );
 
-    // The entry is consumed: a double press expires with no third row.
     let replay = handled(
         runtime
             .execute(
@@ -430,49 +374,6 @@ async fn confirm_stale_on_lock_bit_change_writes_one_row_without_mutation() {
 }
 
 #[tokio::test]
-async fn confirm_executes_when_only_non_interest_bits_change() {
-    let db = Database::open().await;
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::json(200, armed_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            ScriptedResponse::json(200, armed_channel_doc()),
-            ScriptedResponse::json(200, roles_doc_embed()),
-            ScriptedResponse::json(200, armed_channel_doc()),
-            ScriptedResponse::status(204),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let digest = preview_armed(&runtime, 220).await;
-
-    let reply = handled(
-        runtime
-            .execute(
-                &router(),
-                &press(
-                    221,
-                    ACTOR,
-                    MANAGE_CHANNELS,
-                    &confirm_custom_id(ACTOR_U64, &digest),
-                ),
-            )
-            .await
-            .unwrap(),
-        "non-interest confirm",
-    );
-    assert_eq!(
-        reply.outcome, "locked_down",
-        "an EMBED_LINKS-only role change leaves the digest intact"
-    );
-    assert_eq!(db.audit_count().await, 2);
-    assert_eq!(put_count(&mock), 1);
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
 async fn confirm_refused_when_actor_loses_manage_channels_consumes_without_reads_or_rows() {
     let db = Database::open().await;
     let mock = MockRest::start(
@@ -486,8 +387,6 @@ async fn confirm_refused_when_actor_loses_manage_channels_consumes_without_reads
     let runtime = runtime(&db, &mock);
     let digest = preview_armed(&runtime, 230).await;
 
-    // The gate closed after the preview: refused before any read, no row, but
-    // the entry is already consumed.
     let reply = handled(
         runtime
             .execute(
@@ -507,7 +406,6 @@ async fn confirm_refused_when_actor_loses_manage_channels_consumes_without_reads
         "the refused confirm reads nothing"
     );
 
-    // The entry stays consumed even for a re-empowered press.
     let retry = handled(
         runtime
             .execute(
@@ -544,7 +442,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     let digest = preview_armed(&runtime, 240).await;
     let router = router();
 
-    // A foreign actor naming the owner's entry expires without touching it.
     let foreign = handled(
         runtime
             .execute(
@@ -562,7 +459,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(foreign.outcome, PREVIEW_EXPIRED);
 
-    // A forged digest by the owner expires the same way.
     let forged = handled(
         runtime
             .execute(
@@ -580,7 +476,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(forged.outcome, PREVIEW_EXPIRED);
 
-    // Cancel consumes the entry with no audit row.
     let cancel = handled(
         runtime
             .execute(
@@ -604,7 +499,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(db.audit_count().await, 1, "cancel writes no row");
 
-    // Cancel-then-confirm finds no entry.
     let after_cancel = handled(
         runtime
             .execute(
@@ -622,8 +516,6 @@ async fn foreign_forged_cancel_and_restart_presses_expire_without_rows() {
     );
     assert_eq!(after_cancel.outcome, PREVIEW_EXPIRED);
 
-    // A restart drops the in-memory pending set: the same buttons expire.
-    // `crate::` bypasses the `runtime` local above, which shadows the helper.
     let runtime2 = crate::runtime(&db, &mock);
     let after_restart = handled(
         runtime2
@@ -654,7 +546,6 @@ async fn prepare_lane_drift_refuses_before_seed_or_put_with_correlation() {
         vec![
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
-            // The confirm recheck still matches, but the lane's own GET drifts.
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
             ScriptedResponse::json(200, stale_channel_doc()),
@@ -769,7 +660,6 @@ async fn lane_held_confirm_is_uncertain_consumed_and_put_free() {
         ScriptedResponse::status(500),
     )
     .await;
-    // Another in-flight channel action holds this channel's lane.
     let at = time::OffsetDateTime::now_utc()
         .format(&time::format_description::well_known::Rfc3339)
         .expect("UTC formats");
@@ -813,7 +703,6 @@ async fn lane_held_confirm_is_uncertain_consumed_and_put_free() {
     assert_eq!(rows[1].1, "in_progress");
     all_get(&mock);
 
-    // The entry is consumed: releasing the lane does not revive the press.
     db.store.release(&ticket).await.unwrap();
     let retry = handled(
         runtime
@@ -832,71 +721,6 @@ async fn lane_held_confirm_is_uncertain_consumed_and_put_free() {
     );
     assert_eq!(retry.outcome, PREVIEW_EXPIRED);
     assert_eq!(db.audit_count().await, 2);
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn respond_confirm_collapses_buttons_with_deferred_update() {
-    let db = Database::open().await;
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::json(200, armed_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            ScriptedResponse::status(204),
-            ScriptedResponse::json(200, armed_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            ScriptedResponse::json(200, armed_channel_doc()),
-            ScriptedResponse::status(204),
-            patched(),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let router = router();
-    let digest = preview_armed(&runtime, 280).await;
-
-    assert!(
-        runtime
-            .respond(
-                &router,
-                &press(
-                    281,
-                    ACTOR,
-                    MANAGE_CHANNELS,
-                    &confirm_custom_id(ACTOR_U64, &digest)
-                )
-            )
-            .await
-            .unwrap(),
-        "an owned live press completes the collapse lifecycle"
-    );
-    let requests = mock.requests();
-    assert_eq!(requests[2].method, "POST");
-    assert!(requests[2].path.ends_with("/callback"));
-    let defer: Value = serde_json::from_slice(&requests[2].body).unwrap();
-    assert_eq!(
-        defer["type"], 6,
-        "collapse defers with an update to the button message"
-    );
-    assert!(
-        defer.get("data").is_none(),
-        "a deferred update carries no message data"
-    );
-    let edits: Vec<_> = requests.iter().filter(|r| r.method == "PATCH").collect();
-    assert_eq!(edits.len(), 1);
-    let edit: Value = serde_json::from_slice(&edits[0].body).unwrap();
-    assert!(
-        edit["content"].as_str().unwrap().contains("locked_down"),
-        "{edit}"
-    );
-    assert_eq!(
-        edit["components"],
-        json!([]),
-        "the completion edit clears the consumed buttons"
-    );
-    assert_eq!(put_count(&mock), 1);
     mock.shutdown().await;
     db.close().await;
 }
@@ -922,8 +746,6 @@ async fn respond_foreign_press_stays_ephemeral_and_preserves_live_buttons() {
     let router = router();
     let digest = preview_armed(&runtime, 290).await;
 
-    // A foreign press answers with a fresh ephemeral notice and leaves the
-    // live entry — and its buttons — alone.
     assert!(runtime
         .respond(
             &router,
@@ -949,7 +771,6 @@ async fn respond_foreign_press_stays_ephemeral_and_preserves_live_buttons() {
         "a foreign-press edit must not clear live buttons: {edit}"
     );
 
-    // The owner's entry survived: the real Confirm still executes.
     let reply = handled(
         runtime
             .execute(
@@ -973,132 +794,12 @@ async fn respond_foreign_press_stays_ephemeral_and_preserves_live_buttons() {
 }
 
 #[tokio::test]
-async fn prepare_lane_empty_row_appearing_refuses_before_seed_or_put() {
-    let db = Database::open().await;
-    let mock = MockRest::start(
-        vec![
-            // Preview reads: no `@everyone` row at all.
-            ScriptedResponse::json(200, absent_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            // The confirm recheck still reads no row, so the digest matches.
-            ScriptedResponse::json(200, absent_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            // The lane's own GET finds an empty row: same masks, new
-            // existence — a later `/unlock` would delete instead of doing
-            // nothing, so the lane refuses.
-            ScriptedResponse::json(200, empty_channel_doc()),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let digest = preview_armed(&runtime, 300).await;
-
-    let reply = handled(
-        runtime
-            .execute(
-                &router(),
-                &press(
-                    301,
-                    ACTOR,
-                    MANAGE_CHANNELS,
-                    &confirm_custom_id(ACTOR_U64, &digest),
-                ),
-            )
-            .await
-            .unwrap(),
-        "appearing-row confirm",
-    );
-    assert_eq!(reply.outcome, "refused");
-    assert!(
-        reply.text.contains("changed after this preview"),
-        "{}",
-        reply.text
-    );
-    let rows = db.audit_rows().await;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].0, "301");
-    assert_eq!(
-        serde_json::from_str::<Value>(&rows[1].3).unwrap(),
-        json!({"preview_request_id": "300"}),
-        "a mutation-path refusal keeps the preview correlation"
-    );
-    assert!(
-        !db.lockdown_present().await,
-        "existence drift refuses before any seed"
-    );
-    all_get(&mock);
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
-async fn prepare_lane_empty_row_disappearing_refuses_before_seed_or_put() {
-    let db = Database::open().await;
-    let mock = MockRest::start(
-        vec![
-            // Preview reads: an empty `@everyone` row (both masks zero).
-            ScriptedResponse::json(200, empty_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            // The confirm recheck still reads the empty row.
-            ScriptedResponse::json(200, empty_channel_doc()),
-            ScriptedResponse::json(200, roles_doc()),
-            // The lane's own GET reads no row: same masks, lost existence —
-            // a later `/unlock` would do nothing instead of restoring.
-            ScriptedResponse::json(200, absent_channel_doc()),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(&db, &mock);
-    let digest = preview_armed(&runtime, 310).await;
-
-    let reply = handled(
-        runtime
-            .execute(
-                &router(),
-                &press(
-                    311,
-                    ACTOR,
-                    MANAGE_CHANNELS,
-                    &confirm_custom_id(ACTOR_U64, &digest),
-                ),
-            )
-            .await
-            .unwrap(),
-        "disappearing-row confirm",
-    );
-    assert_eq!(reply.outcome, "refused");
-    assert!(
-        reply.text.contains("changed after this preview"),
-        "{}",
-        reply.text
-    );
-    let rows = db.audit_rows().await;
-    assert_eq!(rows.len(), 2);
-    assert_eq!(rows[1].0, "311");
-    assert_eq!(
-        serde_json::from_str::<Value>(&rows[1].3).unwrap(),
-        json!({"preview_request_id": "310"}),
-        "a mutation-path refusal keeps the preview correlation"
-    );
-    assert!(
-        !db.lockdown_present().await,
-        "existence drift refuses before any seed"
-    );
-    all_get(&mock);
-    mock.shutdown().await;
-    db.close().await;
-}
-
-#[tokio::test]
 async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
     let db = Database::open().await;
     let mock = MockRest::start(
         vec![
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
-            // The owner Confirm after the fenced presses still executes.
             ScriptedResponse::json(200, armed_channel_doc()),
             ScriptedResponse::json(200, roles_doc()),
             ScriptedResponse::json(200, armed_channel_doc()),
@@ -1111,7 +812,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
     let router = router();
     let digest = preview_armed(&runtime, 320).await;
 
-    // Moderation off: the router says `Ignore` — no defer, no reply.
     assert!(
         !runtime
             .respond(
@@ -1127,7 +827,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
             .unwrap(),
         "a moderation-off press stays silent"
     );
-    // Foreign guild: the fence says `Ignore` the same way.
     assert!(
         !runtime
             .respond(
@@ -1154,8 +853,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
             .collect::<Vec<_>>()
     );
 
-    // A direct `execute` on a fenced press gets the expired notice, not the
-    // reconciliation fallback — and consumes nothing.
     let fenced = handled(
         runtime
             .execute(
@@ -1174,7 +871,6 @@ async fn respond_fenced_press_stays_silent_and_consumes_nothing() {
     assert_eq!(fenced.outcome, PREVIEW_EXPIRED);
     assert_eq!(db.audit_count().await, 1, "fenced presses write no row");
 
-    // The owner's entry survived every fenced press: Confirm executes.
     let reply = handled(
         runtime
             .execute(

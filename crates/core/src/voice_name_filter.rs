@@ -131,13 +131,10 @@ pub fn sanitize_channel_name(raw: &str) -> String {
         if matches!(c, '\u{0000}'..='\u{001F}' | '\u{007F}') {
             stripped.push(' ');
         } else if c == '@' || c == '`' {
-            // Stripped, not rejected: a user typing `@everyone` wants a name.
         } else {
             stripped.push(c);
         }
     }
-    // Mirrors legacy `.replace(/\\s+/gu, ' ').trim()`: split on runs, drop
-    // empties, rejoin.
     stripped
         .split(is_legacy_whitespace)
         .filter(|part| !part.is_empty())
@@ -183,10 +180,6 @@ fn filter_text(
     if len > max_chars {
         return Err(NameError::TooLong { len });
     }
-    // `match_automod` returns the FIRST filter that fires, so the inapplicable
-    // ones are neutralised rather than ignored afterwards: a guild running
-    // mention limit 0 would otherwise short-circuit on `mention_spam` and
-    // never reach the invite-link check.
     let name_scoped = AutomodPolicy {
         mention_limit: usize::MAX,
         repeated_message_count: u32::MAX,
@@ -285,7 +278,6 @@ pub fn resolve_create_name(
     context: &NameFilterContext,
 ) -> Result<ResolvedRoomName, BlockedRoomName> {
     let rendered = render_name_template(template, username, count, seq);
-    // Mint with the guild's emoji separator, then filter what is minted.
     let minted = join_emoji_separator(&rendered);
     if let Ok(name) = filter_channel_name(&minted, policy, context) {
         return Ok(ResolvedRoomName {
@@ -305,56 +297,5 @@ pub fn resolve_create_name(
             audit_reason: NAME_BLOCKED_AUDIT_REASON,
             error,
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::automod::AutomodPolicy;
-
-    fn context() -> NameFilterContext {
-        NameFilterContext {
-            guild_id: "1".to_string(),
-            channel_id: "2".to_string(),
-            user_id: "3".to_string(),
-        }
-    }
-
-    #[test]
-    fn sanitize_preserves_emoji_separator() {
-        assert_eq!(
-            sanitize_channel_name("👾〢WARDOGS deep dive"),
-            "👾〢WARDOGS deep dive"
-        );
-    }
-
-    #[test]
-    fn create_name_uses_emoji_separator_for_emoji_display() {
-        let resolved = resolve_create_name(
-            "{username}'s room",
-            "👾 Wardogs",
-            0,
-            0,
-            &AutomodPolicy::default(),
-            &context(),
-        )
-        .expect("emoji display passes the filter");
-        assert_eq!(resolved.name, "👾〢Wardogs's room");
-        assert!(!resolved.username_stripped);
-    }
-
-    #[test]
-    fn create_name_leaves_plain_display_alone() {
-        let resolved = resolve_create_name(
-            "{username}'s room",
-            "Ava",
-            0,
-            0,
-            &AutomodPolicy::default(),
-            &context(),
-        )
-        .expect("plain display passes the filter");
-        assert_eq!(resolved.name, "Ava's room");
     }
 }

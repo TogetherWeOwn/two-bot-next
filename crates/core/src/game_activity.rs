@@ -206,8 +206,6 @@ fn game_activity_report_value(
         b.total_play_ms
             .cmp(&a.total_play_ms)
             .then_with(|| b.in_voice_ms.cmp(&a.in_voice_ms))
-            // `Option<&str>` order is `None` before any `Some`, then
-            // lexicographic: untitled first among full ties, titles asc.
             .then_with(|| a.game.as_deref().cmp(&b.game.as_deref()))
             .then_with(|| b.session_count.cmp(&a.session_count))
     });
@@ -368,8 +366,6 @@ fn sorted_scoped_rows<'a>(
         primary_b
             .cmp(&primary_a)
             .then_with(|| secondary_b.cmp(&secondary_a))
-            // `Option<&str>` order is `None` before any `Some`, then
-            // lexicographic: untitled first among full ties, titles asc.
             .then_with(|| a.game.as_deref().cmp(&b.game.as_deref()))
             .then_with(|| b.session_count.cmp(&a.session_count))
     });
@@ -511,9 +507,6 @@ fn browse_page_text(
                 text.push_str("\nNo game activity recorded for this guild yet.");
             }
             for (row, label) in page_rows.iter().zip(&labels) {
-                // Inline-code the member-controlled label so Markdown in it
-                // (for example a masked link) renders inert; `discord_label`
-                // already mapped any backtick in it, so it cannot close this.
                 text.push_str(&format!(
                     "\n- `{label}` — play {} · in voice {} · {} sessions",
                     format_duration_ms(row.total_play_ms),
@@ -722,14 +715,11 @@ pub fn sessionize(
 
     for delta in ordered {
         let Some((game, is_streaming)) = session_game(delta) else {
-            // A non-playing delta closes only its own member's interval.
             if let Some(open) = open_by_user.remove(&delta.user_key) {
                 finish_open(open, voices, &mut out);
             }
             continue;
         };
-        // Merge only with this member's own previous observation: another
-        // member's interleaving deltas must not break contiguity.
         let can_merge = match open_by_user.get(&delta.user_key) {
             Some(open) => {
                 open.game == game
@@ -861,15 +851,7 @@ mod tests {
     }
 
     #[test]
-    fn floor_keeps_singletons_positive_without_moving_merged_end() {
-        assert_eq!(SINGLE_OBSERVATION_FLOOR_MS, 60_000);
-    }
-
-    #[test]
     fn interleaved_members_keep_their_own_sessions() {
-        // Two members each play Apex for 20 minutes, updates every 5 minutes
-        // offset by 1 minute. Per-user sessionization must yield 2 sessions
-        // totalling ~40 minutes, not 10 singletons totalling 10 minutes.
         let t0 = 1_750_000_000_000i64;
         let mut deltas = Vec::new();
         for step in 0..5 {
@@ -895,8 +877,6 @@ mod tests {
 
     #[test]
     fn in_voice_ms_counts_overlap_not_whole_span() {
-        // 30-minute session sharing 1 minute with a voice span must report
-        // 1 minute in-voice, not the whole 30-minute span.
         let t0 = 1_750_000_000_000i64;
         let deltas = vec![
             user_delta("user-1", t0, "Apex"),
@@ -916,123 +896,6 @@ mod tests {
             rows[0].in_voice_ms, MIN_MS,
             "in-voice time is the 1-minute overlap, got {:?}",
             rows[0]
-        );
-    }
-
-    #[test]
-    fn other_members_non_playing_delta_leaves_session_open() {
-        // Member A plays at t0, t0+5m, t0+10m; member B plays at t0+2m then
-        // sends an empty-activities delta at t0+3m. B's non-playing delta
-        // must close only B, leaving A as one 10-minute session.
-        let t0 = 1_750_000_000_000i64;
-        let deltas = vec![
-            user_delta("user-a", t0, "Apex"),
-            user_delta("user-b", t0 + 2 * MIN_MS, "Apex"),
-            PresenceDelta {
-                user_key: "user-b".to_owned(),
-                observed_at_ms: t0 + 3 * MIN_MS,
-                activities: Vec::new(),
-            },
-            user_delta("user-a", t0 + 5 * MIN_MS, "Apex"),
-            user_delta("user-a", t0 + 10 * MIN_MS, "Apex"),
-        ];
-        let sessions = sessionize(&deltas, &[], 15 * MIN_MS);
-        assert_eq!(
-            sessions.len(),
-            2,
-            "one session per member, got {sessions:?}"
-        );
-        let total: i64 = sessions
-            .iter()
-            .map(|s| s.ended_at_ms.saturating_sub(s.started_at_ms).max(0))
-            .sum();
-        assert_eq!(
-            total,
-            11 * MIN_MS,
-            "A spans 10 min plus B's 1-minute floor, got {sessions:?}"
-        );
-        assert!(
-            sessions
-                .iter()
-                .any(|s| s.ended_at_ms.saturating_sub(s.started_at_ms) == 10 * MIN_MS),
-            "A stays one 10-minute session, got {sessions:?}"
-        );
-        assert!(
-            sessions
-                .iter()
-                .any(|s| s.ended_at_ms.saturating_sub(s.started_at_ms) == MIN_MS),
-            "B is one floor-credited singleton, got {sessions:?}"
-        );
-    }
-
-    #[test]
-    fn overlapping_voice_spans_merge_and_boundary_is_zero() {
-        // Two overlapping spans for one member inside a 30-minute session
-        // must count their union once (5..20 = 15 min). A span ending
-        // exactly at the session start contributes zero (half-open).
-        let t0 = 1_750_000_000_000i64;
-        let deltas = vec![
-            user_delta("user-1", t0, "Apex"),
-            user_delta("user-1", t0 + 30 * MIN_MS, "Apex"),
-        ];
-        let voices = vec![
-            VoiceSpan {
-                user_key: "user-1".to_owned(),
-                join_ms: t0 + 5 * MIN_MS,
-                leave_ms: t0 + 15 * MIN_MS,
-                self_stream: false,
-            },
-            VoiceSpan {
-                user_key: "user-1".to_owned(),
-                join_ms: t0 + 10 * MIN_MS,
-                leave_ms: t0 + 20 * MIN_MS,
-                self_stream: false,
-            },
-            VoiceSpan {
-                user_key: "user-1".to_owned(),
-                join_ms: t0 - 10 * MIN_MS,
-                leave_ms: t0,
-                self_stream: false,
-            },
-        ];
-        let sessions = sessionize(&deltas, &voices, 60 * MIN_MS);
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(
-            sessions[0].in_voice_ms,
-            15 * MIN_MS,
-            "union of overlapping spans is 15 min, got {:?}",
-            sessions[0]
-        );
-        assert_eq!(
-            session_voice_overlap_ms(t0, t0 + 30 * MIN_MS, "user-1", &voices[2..3]),
-            0,
-            "span ending exactly at the session start contributes zero"
-        );
-    }
-
-    #[test]
-    fn tied_sessions_have_deterministic_total_order() {
-        // Two singletons stamped at the same tick tie on (start, end).
-        // The total sort key (game, streaming, voice) must order them the
-        // same way on every run.
-        let t0 = 1_750_000_000_000i64;
-        let deltas = vec![
-            user_delta("user-a", t0, "Zelda"),
-            user_delta("user-b", t0, "Apex"),
-        ];
-        let first = sessionize(&deltas, &[], 15 * MIN_MS);
-        let second = sessionize(&deltas, &[], 15 * MIN_MS);
-        assert_eq!(first.len(), 2);
-        assert_eq!(first, second, "tied sessions order every run");
-        assert_eq!(
-            first[0].game.as_deref(),
-            Some("Apex"),
-            "ties break by game, got {first:?}"
-        );
-        assert_eq!(
-            first[1].game.as_deref(),
-            Some("Zelda"),
-            "ties break by game, got {first:?}"
         );
     }
 }

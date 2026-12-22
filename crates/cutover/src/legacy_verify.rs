@@ -115,7 +115,6 @@ pub async fn verify(
         let right = inventory(&mut target_tx, table, false).await?;
         reports.push(compare(table, left, right, sample_limit));
     }
-    // Explicit rollback even on success. An error drops/rolls back both txs.
     source_tx.rollback().await?;
     target_tx.rollback().await?;
     Ok(VerificationReport {
@@ -199,9 +198,7 @@ async fn inventory(
     // count (e.g. 9-column events metadata reused for 12-column members
     // fails as ColumnIndexOutOfBounds { index: 9, len: 9 } at the ordinal
     // decode below). Qualify the text per table so each shape prepares and
-    // caches its own descriptor. The fragment is a comment carrying only the
-    // validated mapping name and a count, never SQL. Same-table reuse on a
-    // later verify call keeps the correct cached shape.
+    // caches its own descriptor.
     let fetch_sql = format!(
         "FETCH FORWARD 1024 FROM legacy_verify_rows /* {}.{} */",
         table.source,
@@ -247,7 +244,6 @@ async fn inventory(
             let key_bytes = serde_json::to_vec(&key)?;
             for (hash, cell) in hashes.iter_mut().zip(cells) {
                 frame(hash, &key_bytes);
-                // JSON framing distinguishes SQL NULL, empty string and "null".
                 frame(hash, &serde_json::to_vec(&cell)?);
             }
             rows += 1;
@@ -320,8 +316,6 @@ fn canonical_json(text: &str) -> Result<String, VerifyError> {
 }
 
 fn canonical_json_raw(value: &RawValue, depth: usize) -> Result<String, VerifyError> {
-    // RawValue validates syntax without converting numbers or interpreting
-    // private marker properties. Its scanner is iterative, so bound our recursion.
     if depth > 128 {
         return Err(VerifyError::JsonDepth);
     }
@@ -407,22 +401,30 @@ mod tests {
     #[test]
     fn json_marker_properties_remain_literal_objects() {
         let normalize = |s: &str| canonical_json(s).unwrap();
-        for key in [
-            "$serde_json::private::Number",
-            "$serde_json::private::RawValue",
+        let key = "$serde_json::private::Number";
+        let numeric = format!(r#"{{"{key}":"123"}}"#);
+        let nonnumeric = format!(r#"{{"{key}":"not a number"}}"#);
+        assert_eq!(normalize(&numeric), numeric);
+        assert_eq!(normalize(&nonnumeric), nonnumeric);
+        assert_ne!(normalize(&numeric), normalize("123"));
+        assert_ne!(normalize(&numeric), normalize(r#""123""#));
+        assert_ne!(normalize(&numeric), normalize(&nonnumeric));
+        assert_eq!(
+            normalize(&format!(r#"{{"z":[{numeric},{nonnumeric}],"a":1.00}}"#)),
+            normalize(&format!(r#"{{"a":1,"z":[{numeric},{nonnumeric}]}}"#))
+        );
+        assert_ne!(normalize(&format!(r#"[{numeric}]"#)), normalize("[123]"));
+    }
+
+    #[test]
+    fn raw_value_marker_property_is_refused() {
+        // serde_json 1.0.157 (RUSTSEC-2026-0649) refuses to read an object with this
+        // key into a RawValue, so the verifier fails closed instead of misparsing it.
+        for text in [
+            r#"{"$serde_json::private::RawValue":"123"}"#,
+            r#"[{"$serde_json::private::RawValue":"123"}]"#,
         ] {
-            let numeric = format!(r#"{{"{key}":"123"}}"#);
-            let nonnumeric = format!(r#"{{"{key}":"not a number"}}"#);
-            assert_eq!(normalize(&numeric), numeric);
-            assert_eq!(normalize(&nonnumeric), nonnumeric);
-            assert_ne!(normalize(&numeric), normalize("123"));
-            assert_ne!(normalize(&numeric), normalize(r#""123""#));
-            assert_ne!(normalize(&numeric), normalize(&nonnumeric));
-            assert_eq!(
-                normalize(&format!(r#"{{"z":[{numeric},{nonnumeric}],"a":1.00}}"#)),
-                normalize(&format!(r#"{{"a":1,"z":[{numeric},{nonnumeric}]}}"#))
-            );
-            assert_ne!(normalize(&format!(r#"[{numeric}]"#)), normalize("[123]"));
+            assert!(matches!(canonical_json(text), Err(VerifyError::Json(_))));
         }
     }
 

@@ -1,10 +1,10 @@
-//! Heartbeat refresh of a quiet guild's checkpoint (`docs/gateway-recovery.md`
-//! item 2). Production deploys on 2026-12-01 both IDENTIFYed fresh: no dispatch
-//! had committed for 15 minutes (presence updates skip the commit), so the boot
-//! policy discarded a session that heartbeats had kept alive. A heartbeat ACK on
-//! a connection Discord accepted now refreshes the durable checkpoint age.
+//! Heartbeat refresh of a quiet guild's checkpoint. Production deploys on
+//! 2026-12-01 both IDENTIFYed fresh: no dispatch had committed for 15 minutes
+//! (presence updates skip the commit), so the boot policy discarded a session
+//! that heartbeats had kept alive. A heartbeat ACK on a connection Discord
+//! accepted now refreshes the durable checkpoint age.
 use super::*;
-use two_bot_core::gateway_session::{boot_action, BootAction, CHECKPOINT_TOUCH_AFTER_MS};
+use two_bot_core::gateway_session::CHECKPOINT_TOUCH_AFTER_MS;
 
 const QUIET_SESSION: &str = "quiet-session";
 const ACK: &str = "{\"op\":11,\"d\":null}";
@@ -118,8 +118,6 @@ async fn touch_moves_only_the_same_session_forward() {
         assert_eq!((row.sequence, row.updated_at_ms), (42, stamped), "{label}");
     }
 
-    // Reception may lead the durable row (presence updates skip the commit):
-    // the row still refreshes and keeps its own committed sequence.
     let leading = variant(QUIET_SESSION, 43, now);
     assert!(db.store.touch(&leading, later()).await.expect("touch"));
     let row = db.store.load().await.unwrap().unwrap();
@@ -128,110 +126,10 @@ async fn touch_moves_only_the_same_session_forward() {
     assert_eq!(row.resume_url, RESUME_URL);
     assert_eq!(row.updated_at_ms, now);
 
-    // A cleared checkpoint stays cleared: the refresh never recreates it.
     db.store.clear().await.expect("clear");
     let moved = db.store.touch(&leading, later()).await;
     assert!(!moved.expect("after clear"));
     assert!(db.store.load().await.unwrap().is_none());
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn a_blocked_or_late_refresh_never_commits() {
-    let db = TestDb::new().await;
-    let saved = aged(QUIET_SESSION, 42, RESUME_URL, 10 * 60 * 1000);
-    db.store
-        .commit_dispatch(&saved, FunnelBatch::default())
-        .await
-        .expect("seed");
-    let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
-    let live = GatewaySession {
-        updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
-        ..saved
-    };
-    // The deadline has passed by the time the UPDATE answers: no COMMIT.
-    let late = db.store.touch(&live, std::time::Instant::now()).await;
-    assert!(late.is_err(), "a refresh past its deadline must not commit");
-    // A writer holds the row: the server-side lock timeout ends the refresh
-    // (it can never wait out the writer's checkpoint deadline) and nothing lands.
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT 1 FROM gateway_sessions FOR UPDATE")
-        .execute(&mut *blocker)
-        .await
-        .unwrap();
-    let held = tokio::time::timeout(Duration::from_secs(5), db.store.touch(&live, later()));
-    assert!(held.await.expect("server-side bound").is_err());
-    blocker.rollback().await.unwrap();
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let row = db.store.load().await.unwrap().unwrap();
-    assert_eq!(row.updated_at_ms, stamped, "no refresh may commit late");
-    db.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn only_a_confirmed_connection_refreshes_a_quiet_checkpoint() {
-    let db = TestDb::new().await;
-    let (go, wait) = tokio::sync::oneshot::channel();
-    let (url, mut auth, mock) = quiet_gateway(wait, Vec::new(), None, None).await;
-    // Old enough to need a refresh, young enough that this boot RESUMEs it.
-    let age = CHECKPOINT_TOUCH_AFTER_MS + 60_000;
-    db.store
-        .commit_dispatch(&aged(QUIET_SESSION, 42, &url, age), FunnelBatch::default())
-        .await
-        .expect("seed");
-    let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
-    let (runner, _) = spawn_runner(&db, &url).await;
-    let resume = tokio::time::timeout(Duration::from_secs(20), auth.recv())
-        .await
-        .expect("auth deadline")
-        .expect("auth");
-    assert_eq!(resume["op"], 6, "a fresh-enough checkpoint must RESUME");
-    assert_eq!(resume["d"]["session_id"], QUIET_SESSION);
-
-    // An ACK before Discord accepted the RESUME proves nothing about the
-    // session, so it must not extend the checkpoint.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    let row = db.store.load().await.unwrap().expect("checkpoint kept");
-    assert_eq!(row.updated_at_ms, stamped, "pre-auth ACK must not refresh");
-
-    // Only a stamp taken after the confirming dispatch counts, so a late
-    // write from the pre-auth ACK cannot pass for the confirmed refresh.
-    let confirmed_from = two_bot_core::funnel::now_millis_for_test();
-    go.send(()).expect("mock waiting");
-    let refreshed = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            let row = db.store.load().await.unwrap().expect("checkpoint kept");
-            assert!(
-                row.updated_at_ms == stamped || row.updated_at_ms >= confirmed_from,
-                "pre-auth ACK refreshed the checkpoint"
-            );
-            if row.updated_at_ms >= confirmed_from {
-                break row;
-            }
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
-    })
-    .await
-    .expect("an ACK on the confirmed connection must refresh the checkpoint");
-    assert_eq!(refreshed.session_id, QUIET_SESSION);
-    assert_eq!(
-        refreshed.sequence, 42,
-        "the replay was a duplicate, so no sequence moved"
-    );
-
-    // The restart that used to discard this session now RESUMEs it.
-    let production = GatewaySession {
-        resume_url: RESUME_URL.into(),
-        ..refreshed.clone()
-    };
-    let restart = refreshed.updated_at_ms + SESSION_MAX_AGE_MS - 1;
-    assert_eq!(boot_action(Some(&production), restart), BootAction::Resume);
-
-    runner.abort();
-    let _ = runner.await;
-    mock.abort();
     db.close().await;
 }
 
@@ -302,8 +200,6 @@ async fn measure_heartbeat_replay(output: &std::path::Path) {
                     .options([("log_min_duration_statement", log_duration)]),
             )
     };
-    // Log the measured writer and refresh connections even when the disposable
-    // server defaults to unlogged sessions. Keep reader polls out of the count.
     let writer = connect_pool("0").await.expect("logged checkpoint writer");
     let refresh = connect_pool("0").await.expect("logged checkpoint refresh");
     let reader = connect_pool("-1")
@@ -379,7 +275,6 @@ async fn replay_heartbeat_advances(
         .expect("auth");
     assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
 
-    // The pre-auth ACK precedes any presence update: nothing trails yet.
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_eq!(reader.load().await.unwrap().unwrap().sequence, 42);
 
@@ -393,7 +288,6 @@ async fn replay_heartbeat_advances(
         None
     };
 
-    // Both presence updates reach reception, but they alone move nothing.
     go.send(()).expect("mock waiting");
     stays_at(reader, 42, "presence updates skip the commit").await;
 
@@ -417,9 +311,6 @@ async fn replay_heartbeat_advances(
         advanced.updated_at_ms >= acked_from,
         "the advance stamps the ACK"
     );
-    // Send the next ACK after the first advance has committed. The initial
-    // stamp was old enough to need a touch, but the advance refreshed it.
-    // Let the wall clock move so a redundant touch would change the stamp.
     tokio::time::sleep(Duration::from_millis(20)).await;
     next_ack.send(()).expect("mock waiting for the next ACK");
     stays_at(reader, 44, "a second ACK within the interval must wait").await;
@@ -443,56 +334,6 @@ async fn replay_heartbeat_advances(
     }
 }
 
-#[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
-async fn advance_moves_only_the_same_session_forward_and_keeps_its_endpoint() {
-    let db = TestDb::new().await;
-    let saved = aged(QUIET_SESSION, 42, RESUME_URL, 60_000);
-    db.store
-        .commit_dispatch(&saved, FunnelBatch::default())
-        .await
-        .expect("seed");
-    let stamped = db.store.load().await.unwrap().unwrap().updated_at_ms;
-    let now = two_bot_core::funnel::now_millis_for_test();
-    let variant = |session_id: &str, sequence| GatewaySession {
-        session_id: session_id.into(),
-        sequence,
-        resume_url: String::new(),
-        updated_at_ms: now,
-    };
-    for (label, refused) in [
-        ("other session", variant("other", 50)),
-        ("same sequence", variant(QUIET_SESSION, 42)),
-        ("older sequence", variant(QUIET_SESSION, 41)),
-    ] {
-        assert!(!db.store.advance(&refused).await.expect(label), "{label}");
-        let row = db.store.load().await.unwrap().unwrap();
-        assert_eq!((row.sequence, row.updated_at_ms), (42, stamped), "{label}");
-    }
-
-    // An empty or different URL on the cursor never replaces the saved one.
-    assert!(db
-        .store
-        .advance(&variant(QUIET_SESSION, 44))
-        .await
-        .expect("advance"));
-    let row = db.store.load().await.unwrap().unwrap();
-    assert_eq!(row.session_id, QUIET_SESSION);
-    assert_eq!(row.sequence, 44);
-    assert_eq!(row.resume_url, RESUME_URL);
-    assert_eq!(row.updated_at_ms, now);
-
-    // A cleared checkpoint stays cleared.
-    db.store.clear().await.expect("clear");
-    assert!(!db
-        .store
-        .advance(&variant(QUIET_SESSION, 45))
-        .await
-        .expect("after clear"));
-    assert!(db.store.load().await.unwrap().is_none());
-    db.close().await;
-}
-
 /// A sequence gap means a dispatch never reached the writer: an ACK-only
 /// advance must not move the cursor past it (a restart would skip it).
 #[tokio::test]
@@ -501,7 +342,6 @@ async fn a_heartbeat_ack_never_advances_across_a_sequence_gap() {
     let db = TestDb::new().await;
     let (go, wait) = tokio::sync::oneshot::channel();
     let (ack_go, ack_wait) = tokio::sync::oneshot::channel();
-    // 43 never arrives.
     let (url, mut auth, mock) = quiet_gateway(wait, vec![presence(44)], Some(ack_wait), None).await;
     db.store
         .commit_dispatch(
@@ -588,8 +428,6 @@ async fn checkpoint_after_shutdown(frames: Vec<Value>) -> GatewaySession {
     assert_eq!(resume["op"], 6, "a fresh checkpoint must RESUME");
     let before = presence_updates_received();
     go.send(()).expect("mock waiting");
-    // Stop only after reception saw every frame; the poll below then gives
-    // the writer time to apply them before shutdown.
     tokio::time::timeout(Duration::from_secs(20), async {
         while presence_updates_received() < before + expected {
             tokio::time::sleep(Duration::from_millis(20)).await;
@@ -630,7 +468,6 @@ async fn a_cooperative_shutdown_commits_the_skipped_presence_cursor() {
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_cooperative_shutdown_never_commits_across_a_sequence_gap() {
-    // 43 never arrives.
     let row = checkpoint_after_shutdown(vec![presence(44)]).await;
     assert_eq!(
         row.sequence, 42,

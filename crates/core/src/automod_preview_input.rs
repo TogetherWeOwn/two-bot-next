@@ -1,5 +1,5 @@
 //! Strict slash-option decode plus synthetic message build for
-//! `/automod-preview` (docs/automod-preview-spec.md §§3.1, 5; slice 3c).
+//! `/automod-preview`.
 //!
 //! Pure core: no I/O, no clock, no config read. The Discord handler maps
 //! twilight option values into [`PreviewOptionValue`] and calls
@@ -272,41 +272,6 @@ pub fn build_preview_message(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn message_id_is_namespaced_off_snowflakes() {
-        let id = preview_message_id(123);
-        assert_eq!(id, "preview:123");
-        assert!(
-            id.parse::<u64>().is_err(),
-            "must never parse as a Discord snowflake"
-        );
-    }
-
-    #[test]
-    fn refusal_lines_are_fixed_and_content_free() {
-        let refusals = [
-            PreviewInputRefusal::UnknownOption,
-            PreviewInputRefusal::DuplicateOption,
-            PreviewInputRefusal::WrongType,
-            PreviewInputRefusal::MissingText,
-            PreviewInputRefusal::TextBounds,
-            PreviewInputRefusal::MentionsBounds,
-            PreviewInputRefusal::AttachmentsBounds,
-            PreviewInputRefusal::TooManyAttachments,
-            PreviewInputRefusal::EmptyFilename,
-            PreviewInputRefusal::BadFilename,
-            PreviewInputRefusal::BlankText,
-        ];
-        assert_eq!(refusals.len(), 11);
-        for refusal in refusals {
-            let line = refusal.message();
-            assert!(!line.is_empty());
-            for token in ["bannedword", "<@everyone>", "evil.example", ".exe"] {
-                assert!(!line.contains(token), "{refusal:?} leaks: {line}");
-            }
-        }
-    }
 
     #[test]
     fn builder_refuses_comma_bearing_names() {

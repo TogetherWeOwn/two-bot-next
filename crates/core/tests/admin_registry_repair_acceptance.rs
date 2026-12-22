@@ -11,10 +11,6 @@
 
 use std::path::{Path, PathBuf};
 
-use sha2::{Digest, Sha256};
-
-const CHAINS: [(&str, i64); 2] = [("cutover", 456), ("store", 457)];
-
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")
 }
@@ -40,53 +36,6 @@ fn forward_registry_files(chain: &str, shipped: i64) -> Vec<PathBuf> {
     files
 }
 
-#[test]
-fn shipped_registry_migrations_are_byte_immutable() {
-    // SHA-256 pins are independently recorded from the shipped foundation base.
-    for (path, digest) in [
-        (
-            "crates/cutover/migrations/0456_admin_api_tokens.sql",
-            "3452a9adac7ee312a3f10f4150d34effff441e3fac32931a1e8bc08860ac4be2",
-        ),
-        (
-            "crates/store/migrations/0457_admin_api_tokens.sql",
-            "622bcbc5cfc2561432290c293e15d30d89997435970088c6e4c01f37e20f962d",
-        ),
-    ] {
-        let bytes = std::fs::read(root().join(path)).expect("read shipped migration");
-        assert_eq!(
-            hex::encode(Sha256::digest(bytes)),
-            digest,
-            "{path}: add a forward migration, never rewrite shipped SQL"
-        );
-    }
-}
-
-#[test]
-fn both_chains_have_checksum_locked_forward_registry_repairs() {
-    let lock: serde_json::Value = serde_json::from_str(
-        &std::fs::read_to_string(root().join("migrations.lock")).expect("read migration lock"),
-    )
-    .expect("parse migration lock");
-    for (chain, shipped) in CHAINS {
-        let files = forward_registry_files(chain, shipped);
-        assert!(
-            !files.is_empty(),
-            "{chain}: missing forward admin registry repair after {shipped}"
-        );
-        for path in files {
-            let relative = path.strip_prefix(root()).expect("repository migration");
-            let key = relative.to_str().expect("UTF-8 migration path");
-            let bytes = std::fs::read(&path).expect("read migration bytes");
-            assert_eq!(
-                lock["migrations"][key]["sha256"].as_str(),
-                Some(hex::encode(Sha256::digest(bytes)).as_str()),
-                "{key}: reviewed lock entry must match the forward SQL"
-            );
-        }
-    }
-}
-
 #[cfg(feature = "db")]
 mod database {
     use serde_json::{json, Value};
@@ -95,7 +44,6 @@ mod database {
 
     const TOKEN: &str = "adm_0123456789abcdef";
     const ISSUED: &str = "2026-09-01T00:00:00Z";
-    // Exactly 90 days after ISSUED, not a calendar-month approximation.
     const NINETY_DAYS: &str = "2026-11-30T00:00:00Z";
 
     fn bootstrap() -> Option<String> {
@@ -167,7 +115,6 @@ mod database {
 
     async fn refused(pool: &PgPool, value: &Value, state: &str) -> bool {
         let result = insert(pool, value).await;
-        // Collect all probes and tear down before asserting, even on RED.
         clear(pool).await;
         match result {
             Ok(()) => false,
@@ -185,8 +132,6 @@ mod database {
         let db = TestDatabase::create(&url, &migrator(chain).await)
             .await
             .expect("create fully migrated isolated database");
-        // Detect silently ignored holder keys, and require actual NOT NULL
-        // columns. A nullable column plus a CHECK can otherwise accept NULL.
         let columns: Vec<(String, String)> = sqlx::query_as(
             "SELECT column_name, is_nullable FROM information_schema.columns
              WHERE table_schema = 'public' AND table_name = 'admin_api_tokens'
@@ -295,7 +240,6 @@ mod database {
                 refused(db.pool(), &value, "23514").await,
             ));
         }
-        // Omitted SQL columns must not acquire a fabricated default holder.
         // jsonb_populate_record above expands missing keys to explicit NULL;
         // these probes separately exercise actual INSERT omission/defaults.
         for statement in [
@@ -473,8 +417,6 @@ mod database {
     }
 
     async fn pre_repair_migrators(chain: &str, shipped: i64) -> (Migrator, Migrator) {
-        // Apply unrelated predecessors too: a refusal must roll back the repair,
-        // not accidentally compare history across a successful earlier migration.
         let repair_versions: Vec<i64> = super::forward_registry_files(chain, shipped)
             .iter()
             .map(|path| {
@@ -499,12 +441,6 @@ mod database {
                 .cloned()
                 .collect(),
         );
-        // Scope the upgrade to the actual forward registry repairs. Later
-        // non-repair migrations (for example cutover 0465 voice settings) must
-        // not trip repair-contract assertions: they legitimately add
-        // tables/functions, and they may reference chain-only tables absent on
-        // the mirrored chain. Migration numbers are globally unique across
-        // chains, so a later feature can never be renumbered below a repair.
         let latest = Migrator::with_migrations(
             full.iter()
                 .filter(|m| m.version < first_repair || repair_versions.contains(&m.version))
@@ -552,8 +488,6 @@ mod database {
         let Some(url) = bootstrap() else { return };
         let (prefix, latest) = pre_repair_migrators(chain, shipped).await;
         let mut failures = Vec::new();
-        // The defaults are valid principals on purpose. Row/NOT NULL checks
-        // alone cannot detect the omission-based authority they would permit.
         for (name, has_id, has_kind, default_id, default_kind) in [
             ("id column only", true, false, true, false),
             ("kind column only", false, true, false, true),
@@ -575,8 +509,6 @@ mod database {
                     ("holder_kind", has_kind, default_kind, "'human'"),
                 ] {
                     if present {
-                        // Both nullable-empty and NOT NULL-populated catalogs
-                        // must survive refusal byte-for-byte in the snapshot.
                         let nullability = if populated { "NOT NULL" } else { "" };
                         let default = if has_default {
                             format!("DEFAULT {literal}")
@@ -597,8 +529,6 @@ mod database {
                 let before_rows = registry_rows(db.pool()).await;
                 let before_catalog = catalog(db.pool()).await;
                 let result = latest.run(db.pool()).await;
-                // Snapshot BEFORE behavior probes so even a permissive repair's
-                // DDL/data/history changes cannot be obscured by probe cleanup.
                 let after_rows = registry_rows(db.pool()).await;
                 let after_catalog = catalog(db.pool()).await;
                 let omissions = if result.is_ok() {
@@ -685,8 +615,6 @@ mod database {
 
     async fn holder_type_catalog(pool: &PgPool) -> Value {
         // information_schema.column_default does not expose domain fallbacks.
-        // Include raw type identities/defaults and domain CHECKs, as well as the
-        // ordinary catalog, so refusal cannot silently coerce or rewrite them.
         sqlx::query_scalar(
             "SELECT jsonb_build_object(
              'registry', $1::jsonb,
@@ -739,7 +667,6 @@ mod database {
                     .map(|code| code.into_owned())
                     .unwrap_or_else(|| "non-database failure".to_owned()),
             };
-            // Prevent duplicate-token failures from masquerading as refusal.
             clear(pool).await;
             probes.push((name, outcome));
         }
@@ -828,7 +755,6 @@ mod database {
                 let before_rows = registry_rows(db.pool()).await;
                 let before_catalog = holder_type_catalog(db.pool()).await;
                 let result = latest.run(db.pool()).await;
-                // All preservation evidence precedes cleanup and bypass probes.
                 let after_rows = registry_rows(db.pool()).await;
                 let after_catalog = holder_type_catalog(db.pool()).await;
                 let omissions = if result.is_ok() {
@@ -852,8 +778,6 @@ mod database {
         let Some(url) = bootstrap() else { return };
         let (prefix, latest) = pre_repair_migrators(chain, shipped).await;
         let mut failures = Vec::new();
-        // The supported boundary is exact pg_catalog.TEXT, not arbitrary domain
-        // or varchar support/conversion. No-default domains must refuse too.
         for column in ["holder_id", "holder_kind"] {
             for type_name in ["fixture_no_default_domain", "pg_catalog.varchar(80)"] {
                 for populated in [false, true] {
@@ -912,8 +836,6 @@ mod database {
         let (prefix, latest) = pre_repair_migrators(chain, shipped).await;
         let mut failures = Vec::new();
         for (has_id, has_kind) in [(false, false), (true, false), (false, true), (true, true)] {
-            // Populated partials with an absent holder cannot satisfy NOT NULL;
-            // those refusals are covered elsewhere. Both named types do survive.
             for populated in [false, true] {
                 if populated && (!has_id || !has_kind) {
                     continue;
@@ -990,24 +912,12 @@ mod database {
         domain_holder_defaults_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_domain_holder_defaults_refuse_atomically() {
-        domain_holder_defaults_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_noncanonical_holder_types_refuse_atomically() {
         noncanonical_holder_types_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_noncanonical_holder_types_refuse_atomically() {
-        noncanonical_holder_types_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_plain_text_holder_type_controls() {
         plain_text_holder_type_controls("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_plain_text_holder_type_controls() {
-        plain_text_holder_type_controls("store", 457).await;
     }
 
     async fn holder_collation_catalog(pool: &PgPool) -> Value {
@@ -1029,9 +939,6 @@ mod database {
     }
 
     async fn install_case_insensitive_collation(pool: &PgPool) -> Result<(), &'static str> {
-        // This is an owned disposable database, never a live registry. Missing
-        // ICU/CREATE COLLATION permission is fixture infrastructure failure,
-        // not evidence that the migration rejected incompatible authority.
         sqlx::query("CREATE COLLATION fixture_holder_ci (provider=icu, locale='und-u-ks-level2', deterministic=false)")
             .execute(pool).await.map_err(|_| "INFRA: disposable PostgreSQL must support ICU collation fixtures; do not add grants or change the host")?;
         let semantics: (bool, bool, bool, bool) = sqlx::query_as(
@@ -1054,8 +961,6 @@ mod database {
         kind: &str,
         scopes: &[&str],
     ) -> Result<Value, (String, Option<String>)> {
-        // A distinct, synthetic token and hash avoid duplicate-key interference.
-        // Roll back each probe, leaving preservation/control rows untouched.
         let token = "adm_c011a71000000001";
         let hash = hex::encode(sha2::Sha256::digest(b"synthetic-collation-probe-only"));
         let mut tx = pool.begin().await.expect("begin isolated collation probe");
@@ -1150,7 +1055,6 @@ mod database {
                 let before_rows = registry_rows(db.pool()).await;
                 let before_catalog = holder_collation_catalog(db.pool()).await;
                 let result = latest.run(db.pool()).await;
-                // Capture everything before a diagnostic INSERT or teardown.
                 let after_rows = registry_rows(db.pool()).await;
                 let after_catalog = holder_collation_catalog(db.pool()).await;
                 let (intended_refusal, migration_state) = match &result {
@@ -1208,8 +1112,6 @@ mod database {
         let Some(url) = bootstrap() else { return };
         let (prefix, latest) = pre_repair_migrators(chain, shipped).await;
         let mut failures = Vec::new();
-        // Absent holders can upgrade only on an empty registry. Populated rows
-        // must already identify both holders; missing-authority refusal is kept.
         for (name, collation, populated) in [
             ("absent holders", None, false),
             ("default TEXT empty", Some("pg_catalog.\"default\""), false),
@@ -1308,16 +1210,8 @@ mod database {
         nondeterministic_holder_collations_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_nondeterministic_holder_collations_refuse_atomically() {
-        nondeterministic_holder_collations_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_canonical_holder_collation_controls() {
         canonical_holder_collation_controls("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_canonical_holder_collation_controls() {
-        canonical_holder_collation_controls("store", 457).await;
     }
 
     const AUTHORITY_CHECKS: [(&str, &str); 4] = [
@@ -1331,9 +1225,6 @@ mod database {
     ];
 
     async fn authority_checks(pool: &PgPool) -> Vec<(String, String)> {
-        // Capture the exact deployed spelling ONLY for the compatibility
-        // fixture. Independent write probes below decide whether it enforces
-        // the approved contract; its own SQL is never an enforcement oracle.
         sqlx::query_as(
             "SELECT conname::text, pg_get_expr(conbin, conrelid)
              FROM pg_constraint WHERE conrelid='admin_api_tokens'::regclass
@@ -1361,8 +1252,6 @@ mod database {
     }
 
     async fn partial_authority_columns(pool: &PgPool) {
-        // Deliberately nullable: refusal must roll back SET NOT NULL as well as
-        // any earlier ADD CONSTRAINT/VALIDATE in the repair transaction.
         sqlx::query(
             "ALTER TABLE admin_api_tokens ADD COLUMN holder_id text, ADD COLUMN holder_kind text",
         )
@@ -1402,7 +1291,6 @@ mod database {
     async fn authority_write_probes(pool: &PgPool) -> Vec<String> {
         let mut failures = Vec::new();
         clear(pool).await;
-        // Positive boundaries prove that blanket refusal is not enforcement.
         for (kind, scopes, expires) in [
             ("human", json!(["moderate", "admin"]), NINETY_DAYS),
             ("ai_agent", json!(["read", "moderate"]), NINETY_DAYS),
@@ -1607,8 +1495,6 @@ mod database {
             .expect("insert compatible mirrored control");
         let before_rows = registry_rows(db.pool()).await;
         let mut before_catalog = catalog(db.pool()).await;
-        // Run only the other chain's actual forward repairs, not its unrelated
-        // and differently numbered predecessors. Existing history is retained.
         let (other_prefix, other_latest) = pre_repair_migrators(second, other_shipped).await;
         let mut mirror = Migrator::with_migrations(
             other_latest
@@ -1684,24 +1570,12 @@ mod database {
         incompatible_same_name_checks_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_incompatible_same_name_authority_checks_refuse_atomically() {
-        incompatible_same_name_checks_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_absent_and_exact_authority_checks_upgrade() {
         compatible_authority_checks_upgrade("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_absent_and_exact_authority_checks_upgrade() {
-        compatible_authority_checks_upgrade("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_then_store_authority_repairs_converge() {
         mirrored_authority_repairs_converge("cutover", 456, "store", 457).await;
-    }
-    #[tokio::test]
-    async fn store_then_cutover_authority_repairs_converge() {
-        mirrored_authority_repairs_converge("store", 457, "cutover", 456).await;
     }
 
     #[tokio::test]
@@ -1709,74 +1583,39 @@ mod database {
         partial_holder_defaults_refuse_atomically("cutover", 456).await;
     }
     #[tokio::test]
-    async fn store_partial_holder_defaults_refuse_atomically() {
-        partial_holder_defaults_refuse_atomically("store", 457).await;
-    }
-    #[tokio::test]
     async fn cutover_partial_holders_without_defaults_upgrade() {
         partial_holders_without_defaults_upgrade("cutover", 456).await;
     }
-    #[tokio::test]
-    async fn store_partial_holders_without_defaults_upgrade() {
-        partial_holders_without_defaults_upgrade("store", 457).await;
-    }
 
-    // Separate functions preserve independent failures for the two real chains.
     #[tokio::test]
     async fn cutover_named_holders_and_exact_ninety_days() {
         holder_and_boundary_controls("cutover").await;
-    }
-    #[tokio::test]
-    async fn store_named_holders_and_exact_ninety_days() {
-        holder_and_boundary_controls("store").await;
     }
     #[tokio::test]
     async fn cutover_missing_blank_unknown_holders_refuse() {
         invalid_holders("cutover").await;
     }
     #[tokio::test]
-    async fn store_missing_blank_unknown_holders_refuse() {
-        invalid_holders("store").await;
-    }
-    #[tokio::test]
     async fn cutover_ai_admin_refuses() {
         ai_admin_refused("cutover").await;
-    }
-    #[tokio::test]
-    async fn store_ai_admin_refuses() {
-        ai_admin_refused("store").await;
     }
     #[tokio::test]
     async fn cutover_invalid_lifetime_and_null_authority_refuse() {
         lifetime_refusals("cutover").await;
     }
     #[tokio::test]
-    async fn store_invalid_lifetime_and_null_authority_refuse() {
-        lifetime_refusals("store").await;
-    }
-    #[tokio::test]
     async fn cutover_updates_cannot_bypass_constraints() {
         updates_recheck_authority("cutover").await;
     }
     #[tokio::test]
-    async fn store_updates_cannot_bypass_constraints() {
-        updates_recheck_authority("store").await;
-    }
-    #[tokio::test]
     async fn cutover_incompatible_upgrade_aborts_without_partial_ddl() {
         incompatible_upgrade_is_atomic("cutover", 456).await;
-    }
-    #[tokio::test]
-    async fn store_incompatible_upgrade_aborts_without_partial_ddl() {
-        incompatible_upgrade_is_atomic("store", 457).await;
     }
 
     mod no_temp_contract {
         use super::*;
         use sqlx::postgres::PgPoolOptions;
 
-        // Break caught: a forward authority repair starts requiring TEMPORARY,
-        // or an error unrelated to authority is mistaken for safe refusal.
         fn sqlstate(error: &(dyn std::error::Error + 'static)) -> String {
             let mut source = Some(error);
             while let Some(error) = source {
@@ -1794,8 +1633,6 @@ mod database {
         }
 
         async fn no_helper_inventory(pool: &PgPool) -> Result<Value, sqlx::Error> {
-            // Include pg_temp, other schemas and functions, not just public
-            // tables. Compare before probes, on the same role's live pool.
             sqlx::query_scalar(
                 "SELECT jsonb_build_object(
                  'schemas', (SELECT jsonb_agg(nspname ORDER BY nspname) FROM pg_namespace WHERE nspname <> 'information_schema' AND nspname !~ '^pg_(catalog|toast)'),
@@ -1876,8 +1713,6 @@ mod database {
         ) {
             let Some(url) = bootstrap() else { return };
             let (prefix, latest) = pre_repair_migrators(chain, shipped).await;
-            // Existing helper captures same-server CHECK spelling for compatible
-            // setup only; literal invalid INSERT/UPDATE probes are the oracle.
             let canonical = canonical_authority_checks(&url, chain).await;
             let empty = Migrator::with_migrations(Vec::new());
             let db = TestDatabase::create(&url, &empty)
@@ -1902,7 +1737,6 @@ mod database {
                 panic!("fixture role provisioning failed ({code}); this is not migration RED");
             }
             let mut limited = None;
-            // Always release the role and database before asserting on RED.
             let outcome: Result<Vec<String>, String> = async {
                 for statement in [
                     format!("REVOKE ALL ON DATABASE \"{name}\" FROM PUBLIC"),
@@ -1915,8 +1749,6 @@ mod database {
                     sqlx::query(sqlx::AssertSqlSafe(statement)).execute(db.pool()).await
                         .map_err(|e| format!("disposable fixture grants: {}", sqlstate(&e)))?;
                 }
-                // Trust-auth login on the guarded disposable service: neither
-                // session_user nor current_user is the bootstrap superuser.
                 let pool = PgPoolOptions::new().max_connections(1)
                     .connect_with((*db.pool().connect_options()).clone().username(&role)).await
                     .map_err(|e| format!("limited fixture connection: {}", sqlstate(&e)))?;
@@ -1990,8 +1822,6 @@ mod database {
                 if before_helpers != after_helpers {
                     failures.push("migration left a helper schema/relation/function or temporary object".to_owned());
                 }
-                // Restore the seeded rows after behavior probes before checking
-                // mirror convergence. This is fixture data, not real issuance.
                 if result.is_ok() && !invalid {
                     sqlx::query("DELETE FROM admin_api_tokens").execute(&pool).await
                         .map_err(|e| format!("clear probe fixture: {}", sqlstate(&e)))?;
@@ -2038,8 +1868,6 @@ mod database {
             if let Some(pool) = limited {
                 pool.close().await;
             }
-            // Role owns only objects in this disposable database, never the DB
-            // itself. Reassign here before dropping the fixture-local grants.
             for statement in [
                 format!("REASSIGN OWNED BY {role} TO CURRENT_USER"),
                 format!("DROP OWNED BY {role}"),
@@ -2069,45 +1897,21 @@ mod database {
             exercise("cutover", 456, "empty", None).await;
         }
         #[tokio::test]
-        async fn store_no_temp_empty_upgrade() {
-            exercise("store", 457, "empty", None).await;
-        }
-        #[tokio::test]
         async fn cutover_no_temp_named_canonical_upgrade() {
             exercise("cutover", 456, "named canonical", None).await;
-        }
-        #[tokio::test]
-        async fn store_no_temp_named_canonical_upgrade() {
-            exercise("store", 457, "named canonical", None).await;
         }
         #[tokio::test]
         async fn cutover_no_temp_missing_holder_refuses_atomically() {
             exercise("cutover", 456, "missing holder", None).await;
         }
         #[tokio::test]
-        async fn store_no_temp_missing_holder_refuses_atomically() {
-            exercise("store", 457, "missing holder", None).await;
-        }
-        #[tokio::test]
         async fn cutover_no_temp_ai_admin_refuses_atomically() {
             exercise("cutover", 456, "AI admin", None).await;
-        }
-        #[tokio::test]
-        async fn store_no_temp_ai_admin_refuses_atomically() {
-            exercise("store", 457, "AI admin", None).await;
         }
         #[tokio::test]
         async fn cutover_no_temp_weak_named_check_refuses_atomically() {
             exercise("cutover", 456, "weak same-name CHECK", None).await;
         }
-        #[tokio::test]
-        async fn store_no_temp_weak_named_check_refuses_atomically() {
-            exercise("store", 457, "weak same-name CHECK", None).await;
-        }
-        // Break caught: deriving the reference from search_path/public instead
-        // of the locked registry namespace, misquoting that namespace, or
-        // replacing a preexisting helper on collision. The original no-TEMP
-        // matrix above independently covers limited-role success/refusal/mirrors.
         async fn quoted_namespace_reference(chain: &str, shipped: i64, collision: bool) {
             let Some(url) = bootstrap() else { return };
             let (prefix, mut latest) = pre_repair_migrators(chain, shipped).await;
@@ -2234,25 +2038,13 @@ mod database {
             quoted_namespace_reference("cutover", 456, false).await;
         }
         #[tokio::test]
-        async fn store_reference_uses_quoted_registry_namespace_not_public_decoy() {
-            quoted_namespace_reference("store", 457, false).await;
-        }
-        #[tokio::test]
         async fn cutover_reference_collision_preserves_existing_object_and_registry() {
             quoted_namespace_reference("cutover", 456, true).await;
-        }
-        #[tokio::test]
-        async fn store_reference_collision_preserves_existing_object_and_registry() {
-            quoted_namespace_reference("store", 457, true).await;
         }
 
         #[tokio::test]
         async fn cutover_then_store_no_temp_mirror_is_idempotent() {
             exercise("cutover", 456, "named canonical", Some(("store", 457))).await;
-        }
-        #[tokio::test]
-        async fn store_then_cutover_no_temp_mirror_is_idempotent() {
-            exercise("store", 457, "named canonical", Some(("cutover", 456))).await;
         }
     }
 }

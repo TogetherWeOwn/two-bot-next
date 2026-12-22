@@ -33,11 +33,6 @@ const WORKFLOW_REF = `TogetherWeOwn/two-bot-next/${WORKFLOW}@refs/heads/main`;
 const MAIN_PATHS = [WORKFLOW, `${WORKFLOW}@main`, `${WORKFLOW}@refs/heads/main`];
 const UNCONFIRMED = Object.freeze({ verdict: "failed", code: "context_unconfirmed" } as const);
 
-/** Bind the dormant caller to this protected staging job. The host supplies
- * GitHub-owned runner metadata and an authenticated read of its Actions run.
- * The selected serving identity comes from the approved rehearsal plan.
- * Authority, inventory and invocation still come from the protected providers.
- */
 export async function runStagingAutomodOperatorEntry(
   options: Readonly<{ enabled?: boolean; runner?: Runner; serving?: ServingSelection }>,
   readRun: (runId: string, signal: AbortSignal) => Promise<unknown>,

@@ -79,16 +79,12 @@ impl TicketStore {
             return Err(TicketError::InvalidTransition.into());
         }
         let mut tx = self.pool.begin().await?;
-        // JSON avoids ambiguous concatenation of guild/opener IDs. A hash
-        // collision only over-serializes; the partial index remains authoritative.
         let key = serde_json::to_string(&[self.guild_id.as_str(), opener_id])
             .expect("string array serializes");
         sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
             .bind(key)
             .execute(&mut *tx)
             .await?;
-        // ORDER BY instant, not TEXT: legacy rows may carry UTC offsets
-        // (e.g. +02:00) that sort incorrectly as strings.
         let active = sqlx::query(
             "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND status <> 'closed' ORDER BY created_at::timestamptz DESC LIMIT 1"
         ).bind(&self.guild_id).bind(opener_id).fetch_optional(&mut *tx).await?
@@ -140,7 +136,6 @@ impl TicketStore {
     /// Ready loads open tickets as well as interrupted workflows; no runtime
     /// map is authoritative. The pure recovery_action determines the next call.
     pub async fn recoverable(&self) -> Result<Vec<Ticket>, StoreError> {
-        // ORDER BY instant, not TEXT: see reserve().
         sqlx::query("SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at FROM tickets WHERE guild_id = $1 AND status <> 'closed' ORDER BY created_at::timestamptz, id")
             .bind(&self.guild_id).fetch_all(&self.pool).await?
             .into_iter().map(decode_ticket).collect()
@@ -260,8 +255,6 @@ impl TicketStore {
         .await?
         {
             Some((created_at,)) => timestamp(&created_at, "created_at")?,
-            // Purged bodies keep their captured-close rows: fall back to the
-            // persisted cleanup timestamp, which the atomic body-purge sets.
             None => ticket
                 .closed_at
                 .filter(|_| ticket.status == TicketStatus::CleanupPending)
@@ -271,9 +264,6 @@ impl TicketStore {
             Ok(()) => {
                 Self::persist(&mut tx, &ticket).await?;
             }
-            // `purge_expired` already reconciled this close to cleanup in the
-            // same commit that deleted the body: confirm the durable state
-            // instead of failing, so a purged body can never reopen the close.
             Err(TicketError::StaleClose) => ticket.confirm_reconciled_close(expected_started_at)?,
             Err(other) => return Err(other.into()),
         }
@@ -372,13 +362,6 @@ impl TicketStore {
         let expiry = "CASE WHEN $3::timestamptz IS NULL THEN tt.purge_after::timestamptz <= $2::timestamptz
             ELSE tt.created_at::timestamptz < (($2::timestamptz AT TIME ZONE 'UTC' - interval '2 years') AT TIME ZONE 'UTC')
                 OR (tt.created_at::timestamptz < $3 AND tt.purge_after::timestamptz < $2::timestamptz) END";
-        // Native comparisons handle legacy timestamps with different UTC offsets.
-        // Retention is a privacy ceiling, even when channel cleanup is pending.
-        // Reconcile first, atomically with the body delete: a closing row whose
-        // only capture evidence is an expiring transcript (legacy crash between
-        // INSERT and state UPDATE) must reach cleanup_pending in the same
-        // commit, or a later reopen_interrupted would resurrect a captured
-        // close. The ticket row itself is then the capture marker.
         let mut tx = self.pool.begin().await?;
         let now = format_iso_millis(now);
         sqlx::query(sqlx::AssertSqlSafe(format!(

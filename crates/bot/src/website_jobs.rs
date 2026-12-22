@@ -27,6 +27,7 @@ use crate::{
     audit_runtime, community_jobs, feed_jobs,
     jobs::{self, ErrorClass, Job},
     member_runtime::{self, MemberRuntime},
+    roster_watch::RosterWatch,
     scheduled_jobs,
     self_role_handlers::{SelfRoleService, RECOVERY_JOB_NAME},
     server,
@@ -56,6 +57,10 @@ mod snapshot_tests;
 mod rank_repair_acceptance_tests;
 
 #[cfg(test)]
+#[path = "website_idle_scan_tests.rs"]
+mod idle_scan_tests;
+
+#[cfg(test)]
 #[path = "website_event_identity_acceptance_tests.rs"]
 mod event_identity_acceptance_tests;
 
@@ -66,6 +71,10 @@ mod jobgate_acceptance_tests;
 #[cfg(test)]
 #[path = "website_events_dispatch_tests.rs"]
 mod events_dispatch_tests;
+
+#[cfg(test)]
+#[path = "website_cadence_sim_tests.rs"]
+mod cadence_sim_tests;
 
 #[derive(Clone, Copy)]
 pub enum Kind {
@@ -131,10 +140,15 @@ fn cadence(kind: Kind) -> Duration {
 /// Share one startup phase so each rank deadline follows a counter deadline.
 /// The short lead lets the counter enter the publication lane first even when
 /// the supervisors are scheduled separately.
-fn website_tick_schedules(
-    roster_sample: u64,
-    events_sample: u64,
-) -> [(Kind, Duration, Duration); 3] {
+///
+/// Events run half a counter period after the counter. Every job used to draw
+/// its own start in the same 5 s window, so the 10-minute events GET landed
+/// beside the counter/rank requests at every tick; a draw that overlapped did
+/// so for the whole process (production measured 31 of 417 token-wide
+/// admissions blocked). Because the events cadence is a whole multiple of the
+/// counter cadence, the half-period offset keeps the three jobs on separate
+/// lane windows at every deadline.
+fn website_tick_schedules(roster_sample: u64) -> [(Kind, Duration, Duration); 3] {
     let counter = cadence(Kind::Counter);
     let rank = cadence(Kind::Rank);
     let events = cadence(Kind::Events);
@@ -144,25 +158,90 @@ fn website_tick_schedules(
     [
         (Kind::Counter, counter, phase),
         (Kind::Rank, rank, phase + counter_lead),
-        (
-            Kind::Events,
-            events,
-            jobs::startup_jitter(events, events_sample),
-        ),
+        (Kind::Events, events, phase + counter / 2),
     ]
 }
 
-/// Maximum time from the first page request to rank's use of the roster. A
-/// delayed or missed tick falls back to its own scan.
+/// A rank tick that must decide to grant roles needs a roster at most this old.
 const MAX_SHARED_ROSTER_AGE: Duration = Duration::from_secs(10);
 
+/// While no member change is signalled, a scanned roster is reused for this
+/// long, then the counter reconciles with one scan: at most 96 scans a day.
+pub(crate) const ROSTER_RECONCILE_INTERVAL: Duration = Duration::from_secs(15 * 60);
+
+/// The roster one tick read; `generation` was read before its first request.
 pub(crate) struct CounterRoster {
-    guild: String,
-    started_at: Instant,
-    members: Vec<RosterMember>,
+    pub(crate) guild: String,
+    pub(crate) started_at: Instant,
+    pub(crate) generation: u64,
+    pub(crate) members: Vec<RosterMember>,
 }
 
-pub(crate) type ObservationLane = Mutex<Option<CounterRoster>>;
+impl CounterRoster {
+    fn is_current(&self, guild: &str, now: Instant, generation: u64) -> bool {
+        self.guild == guild
+            && self.generation == generation
+            && now.saturating_duration_since(self.started_at) < ROSTER_RECONCILE_INTERVAL
+    }
+}
+
+/// The shared counter/rank lane and the watch that says if its roster is current.
+pub(crate) struct ObservationLane {
+    roster: Mutex<Option<CounterRoster>>,
+    watch: &'static RosterWatch,
+}
+
+impl ObservationLane {
+    pub(crate) fn with_watch(initial: Option<CounterRoster>, watch: &'static RosterWatch) -> Self {
+        Self {
+            roster: Mutex::new(initial),
+            watch,
+        }
+    }
+
+    pub(crate) async fn lock(&self) -> tokio::sync::MutexGuard<'_, Option<CounterRoster>> {
+        self.roster.lock().await
+    }
+}
+
+#[cfg(test)]
+impl Default for ObservationLane {
+    fn default() -> Self {
+        Self::with_watch(None, Box::leak(Box::new(RosterWatch::default())))
+    }
+}
+
+/// Page the roster, stamping the watch generation first so a member change
+/// during the scan leaves the result stale. `None`: truncated at the budget.
+async fn scan_roster(
+    kind: Kind,
+    rest: &ActionExecutor,
+    guild: &str,
+    lane: &ObservationLane,
+) -> Result<Option<CounterRoster>, ErrorClass> {
+    let generation = lane.watch.generation();
+    let started_at = Instant::now();
+    match roster(rest, guild, BOT_FLOOR_MAX_PAGES).await? {
+        RosterScan::Complete(members) => Ok(Some(CounterRoster {
+            guild: guild.to_owned(),
+            started_at,
+            generation,
+            members,
+        })),
+        RosterScan::Truncated => {
+            let job = if matches!(kind, Kind::Counter) {
+                "counter"
+            } else {
+                "rank"
+            };
+            tracing::warn!(
+                job,
+                "roster truncated at the page budget; publication skipped"
+            );
+            Ok(None)
+        }
+    }
+}
 
 /// Shared REST/DB context: website jobs also read `observation`; the community
 /// jobs in [`crate::community_jobs`] reuse the pool, executor and guild but
@@ -285,7 +364,6 @@ pub(crate) const ADMISSION_ACQUIRE_TIMEOUT_SECS: u64 = two_bot_store::pool::ACQU
 /// Read the one TLS policy setting; an unset value is `Required`.
 pub(crate) fn admission_tls_policy_from_env() -> Result<TlsPolicy, &'static str> {
     let value = std::env::var_os(database_tls::POLICY_SETTING);
-    // A non-UTF-8 value parses as "" and is refused like any unknown value.
     TlsPolicy::from_setting(value.as_ref().map(|v| v.to_str().unwrap_or("")))
 }
 
@@ -336,15 +414,9 @@ pub async fn serve(
 ) -> std::io::Result<()> {
     let mut registered = Vec::new();
     let mut parked = Vec::new();
-    // The same token-derived identity the router and gateway fence use, so a
-    // job that posts under the bot identity cannot outrun a refused capability.
     let activation = BootActivation::from_config(config);
     if let Ok((token, url, guild)) = crate::gateway_prerequisites(config) {
-        // The settings poll is DB-only: register it before REST construction
-        // so a bad DISCORD_API_BASE cannot park hot reload.
         registered.push(crate::settings_jobs::job(url));
-        // Lazy connection preserves parked/startup behavior; every wire attempt
-        // still fails closed on this same runtime database authority.
         let rest = admission_pool(url).and_then(|pool| {
             governed_executor(token, std::env::var("DISCORD_API_BASE").ok(), pool)
         });
@@ -355,19 +427,13 @@ pub async fn serve(
                     pool: OnceCell::new(),
                     rest,
                     guild: guild.to_string(),
-                    observation: ObservationLane::default(),
+                    observation: ObservationLane::with_watch(None, RosterWatch::global()),
                     events_gate: JobGate::default(),
                 });
-                // The rank tick is the only website job with a Discord write
-                // path: the ladder self-heal grants roles under the bot
-                // identity. It obeys the same live-identity fence as the other
-                // posting jobs, resolved once at boot (the token never changes
-                // at runtime). A refused identity keeps the old non-nested
-                // refusal and never grants.
                 let rank_heal = activation.rank_heal_permitted();
                 for (name, (kind, cadence, startup_jitter)) in NAMES
                     .into_iter()
-                    .zip(website_tick_schedules(rand::random(), rand::random()))
+                    .zip(website_tick_schedules(rand::random()))
                 {
                     let context = context.clone();
                     let shutdown = shutdown.subscribe();
@@ -412,9 +478,6 @@ pub async fn serve(
                 } else {
                     parked.push(crate::giveaway_runtime::DRAW_JOB);
                 }
-                // The unban sweep shares the boot-composed member consumer:
-                // one guild store across commands and sweep, never a second
-                // same-guild consumer with its own local queues.
                 if let Some(member) = member {
                     registered.push(member_runtime::sweep_job(member, context.rest.clone()));
                 }
@@ -434,7 +497,6 @@ pub async fn serve(
                 } else {
                     parked.push(crate::lfg_jobs::NAME);
                 }
-                // Repeat-history expiry rides the shared supervisor.
                 if crate::automod_gateway::enabled() {
                     registered.push(crate::automod_gateway::expiry_job(automod));
                 }
@@ -449,10 +511,6 @@ pub async fn serve(
         tracing::info!("website jobs parked: gateway prerequisites missing");
     }
 
-    // Retention scheduler: DB-only supervised job, registered even when the
-    // Discord gateway is unconfigured. Missing/invalid/`off` mode or a
-    // missing/unusable database parks the job without attempting destructive
-    // work; the `/readyz` status entry exists either way.
     if let RetentionRegistration::Active(job, heat) = retention_registration(config) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
@@ -472,9 +530,6 @@ pub async fn serve(
     let http = async {
         match (receiver, eventsub_receiver) {
             (Some(receiver), Some(eventsub)) => {
-                // Three listeners: combine the two private receivers first,
-                // then supervise the pair against the public listener. First
-                // termination still stops admission everywhere.
                 let private = serve_listeners(
                     receiver.serve(shutdown.subscribe()),
                     eventsub.serve(shutdown.subscribe()),
@@ -563,8 +618,6 @@ async fn prepare_job_statuses(
     registered_statuses(registered, parked)
         .await
         .map_err(|error| {
-            // The boot owner joins reconcile after serve returns, even when
-            // registration fails before serve_jobs installs its shutdown guard.
             shutdown.send_replace(true);
             std::io::Error::other(error)
         })
@@ -574,8 +627,6 @@ async fn registered_statuses(
     registered: &[Job],
     parked: &[&str],
 ) -> Result<jobs::SharedStatus, jobs::UnregisteredJob> {
-    // NAMES already carries the DB-only settings poll alongside the
-    // REST-backed domains; maintenance jobs have their own entries.
     let mut names: Vec<&'static str> = NAMES
         .into_iter()
         .chain(community_jobs::NAMES)
@@ -604,17 +655,11 @@ async fn registered_statuses(
     if crate::automod_gateway::enabled() {
         names.push(crate::automod_gateway::JOB_NAME);
     }
-    // Start everything parked; the loop below unparks exactly the registered
-    // jobs. Recovery alone must not make unavailable website/community jobs
-    // look active, and an absent recovery job must not report live.
     let status = jobs::statuses(&names, true);
     {
         let mut entries = status.write().await;
-        // Fail fast before unparking anything: an unknown name is a
-        // registration bug, not a status to invent.
         jobs::check_registered(registered, &entries)?;
         for job in registered {
-            // Proven by the check above: every registered name resolves.
             let Some(entry) = entries.get_mut(job.name) else {
                 unreachable!("registered_statuses validated every job name: {}", job.name);
             };
@@ -665,13 +710,7 @@ pub(crate) async fn serve_jobs(
     shutdown: watch::Sender<bool>,
     http: impl std::future::Future<Output = std::io::Result<()>>,
 ) -> std::io::Result<()> {
-    // Registration failures must also cancel sibling tasks owned by boot.
     let shutdown = Shutdown(shutdown);
-    // Fail fast before spawning the supervisor task or draining HTTP: its
-    // completion is joined with `let _`, so a registration error returned from
-    // inside the task would read as a silent idle instead of a boot failure.
-    // The guard is scoped: the read lock must be released before the
-    // supervisor spawns, or the jobs' first status write would block on it.
     {
         let statuses = status.read().await;
         jobs::check_registered(&registered, &statuses).map_err(std::io::Error::other)?;
@@ -805,7 +844,6 @@ pub(crate) async fn roster(
     let mut after = 0;
     let mut members = Vec::new();
     for _ in 0..max_pages {
-        // No hidden retries: the page ceiling also bounds wire requests.
         let page = rest
             .get_json_once(&format!("/guilds/{guild}/members?limit=1000&after={after}"))
             .await
@@ -839,7 +877,6 @@ pub(crate) async fn bot_floor_scan(
     let mut after = 0;
     let mut bots = 0;
     for _ in 0..BOT_FLOOR_MAX_PAGES {
-        // No hidden retries: the page ceiling also bounds wire requests.
         let page = rest
             .get_json_once(&format!("/guilds/{guild}/members?limit=1000&after={after}"))
             .await
@@ -998,7 +1035,6 @@ fn resolve_named_rank_roles(roles: &[Value]) -> Result<Vec<RankRole>, ErrorClass
     if let Some(ladder) = match_rank_roles(&roles) {
         return Ok(ladder);
     }
-    // Report only fixed labels and bounded match counts, never wire values.
     let detail = diagnose_rank_roles(&roles)
         .iter()
         .map(|failure| {
@@ -1065,9 +1101,6 @@ async fn heal_rank_ladder(
     if publication_stopped(shutdown) {
         return Ok(false);
     }
-    // Hierarchy inputs come from the already-fetched guild object, so a
-    // nested ladder never pays for them. A role without a numeric id or
-    // position cannot be proven below the bot: fail closed.
     let Some(roles_array) = guild_roles.as_array() else {
         tracing::warn!(
             job = "rank",
@@ -1139,9 +1172,6 @@ async fn heal_rank_ladder(
         let Some(member) = observed else {
             continue;
         };
-        // Targets were already filtered against the tick's fixed raid windows.
-        // Recompute this member's current missing rungs, never trusting the old
-        // higher rank or a previously successful PUT as eligibility evidence.
         if !plan_rank_heal(std::slice::from_ref(&member), &ladder, &[]).contains(grant) {
             continue;
         }
@@ -1247,11 +1277,6 @@ pub(crate) async fn snapshot_events_once(
         &format!("/guilds/{guild}/scheduled-events?with_user_count=true"),
     )
     .await?;
-    // Measure the wire bytes, not the parsed value: an unknown-field pad must
-    // count toward the cap exactly like a long description does, and
-    // JSON-insignificant bytes (whitespace, duplicate keys, \uXXXX escapes)
-    // count as Discord sent them. A re-serialized measure would compact those
-    // away and admit an over-cap body.
     if body_len > MAX_SCHEDULED_EVENTS_BODY_BYTES {
         return Err(ErrorClass::Rest);
     }
@@ -1276,16 +1301,9 @@ pub(crate) async fn snapshot_events_once(
         );
         return Ok(());
     }
-    // Epoch-claim gate (main #1472): a strictly older fetch rolls the whole
-    // swap back and reports StaleSnapshot; the tick logs the skip and keeps
-    // the newer snapshot.
     match replace_events(pool, guild, observed_at, &events).await {
         Ok(None) => Ok(()),
         Ok(Some(skip)) => {
-            // Warn, not info: the runner never overlaps ticks
-            // (`jobs.rs` skips while one is active), so a lost claim
-            // means wall-clock skew froze the whole events mirror until
-            // real time passes the stored epoch.
             tracing::warn!(
                 job = "events",
                 skip = ?skip,
@@ -1307,23 +1325,14 @@ async fn snapshot_once(
     rank_config: RankLadderConfig<'_>,
 ) -> Result<(), ErrorClass> {
     if matches!(kind, Kind::Events) {
-        // Stamp the snapshot before the GET, not after: the mirror's
-        // last-observed-wins `updated_at` must describe when the observation
-        // began, so a mutation that lands while the GET is in flight keeps
-        // its newer row instead of being overwritten by this older fetch.
         let fetched_at = now_iso();
         return snapshot_events_once(pool, rest, guild, shutdown, &fetched_at).await;
     }
-    // Both kinds publish the denominator. Hold one shared lane from the first
-    // observation through commit so a slow rank tick cannot overwrite a newer
-    // counter roster. Events use independent tables and do not take this lock.
-    let mut observation = observation.lock().await;
+    let mut lane = observation.lock().await;
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    // Either tick removes the previous handoff. A failed, cancelled or
-    // truncated counter tick cannot leave an older roster for rank to use.
-    let previous = observation.take();
+    let previous = lane.take();
     let Some(windows) = read_raid_windows(pool, guild)
         .await
         .map_err(|_| ErrorClass::Database)?
@@ -1341,36 +1350,21 @@ async fn snapshot_once(
     if publication_stopped(shutdown) {
         return Ok(());
     }
-    let started_at = Instant::now();
-    let scan = match previous {
-        Some(previous)
-            if matches!(kind, Kind::Rank)
-                && previous.guild == guild
-                && started_at - previous.started_at <= MAX_SHARED_ROSTER_AGE =>
-        {
-            RosterScan::Complete(previous.members)
+    let current_generation = observation.watch.generation();
+    let mut observed = match previous {
+        Some(previous) if previous.is_current(guild, Instant::now(), current_generation) => {
+            previous
         }
-        _ => roster(rest, guild, BOT_FLOOR_MAX_PAGES).await?,
-    };
-    let members = match scan {
-        RosterScan::Complete(members) => members,
-        RosterScan::Truncated => {
-            tracing::warn!(
-                job = if matches!(kind, Kind::Counter) {
-                    "counter"
-                } else {
-                    "rank"
-                },
-                "roster truncated at the page budget; publication skipped"
-            );
-            return Ok(());
-        }
+        _ => match scan_roster(kind, rest, guild, observation).await? {
+            Some(scanned) => scanned,
+            None => return Ok(()),
+        },
     };
     if publication_stopped(shutdown) {
         return Ok(());
     }
     if matches!(kind, Kind::Counter) {
-        let reading = build_counter_reading(&members, &windows).ok_or(ErrorClass::Rest)?;
+        let reading = build_counter_reading(&observed.members, &windows).ok_or(ErrorClass::Rest)?;
         let count =
             i32::try_from(reading.human_member_count).map_err(|_| ErrorClass::Configuration)?;
         if publication_stopped(shutdown) {
@@ -1379,24 +1373,26 @@ async fn snapshot_once(
         write_counter(pool, guild, &now_iso(), count)
             .await
             .map_err(|_| ErrorClass::Database)?;
-        *observation = Some(CounterRoster {
-            guild: guild.to_owned(),
-            started_at,
-            members,
-        });
+        *lane = Some(observed);
         return Ok(());
     }
     let guild_object = get(rest, &format!("/guilds/{guild}")).await?;
     let ladder = rank_config.resolve(guild, &guild_object)?;
-    let mut members = members;
     let mut snapshot =
-        build_community_snapshot(&members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
+        build_community_snapshot(&observed.members, &ladder, &windows).ok_or(ErrorClass::Rest)?;
+    if !snapshot.nested && observed.started_at.elapsed() > MAX_SHARED_ROSTER_AGE {
+        observed = match scan_roster(kind, rest, guild, observation).await? {
+            Some(scanned) => scanned,
+            None => return Ok(()),
+        };
+        if publication_stopped(shutdown) {
+            return Ok(());
+        }
+        snapshot = build_community_snapshot(&observed.members, &ladder, &windows)
+            .ok_or(ErrorClass::Rest)?;
+    }
+    let mut healed = false;
     if !snapshot.nested {
-        // Non-cumulative members (hand-granted higher rank without the lower
-        // rungs) self-heal: grant the missing rungs with an audit reason,
-        // bounded and hierarchy-fenced, then rebuild and re-verify. The heal
-        // grants roles under the bot identity, so a refused identity keeps
-        // the old refusal and never touches the wire.
         if !rank_config.may_heal() {
             tracing::warn!(
                 job = "rank",
@@ -1404,13 +1400,12 @@ async fn snapshot_once(
             );
             return Err(ErrorClass::Configuration);
         }
+        let mut members = std::mem::take(&mut observed.members);
+        healed = true;
         let plan = plan_rank_heal(&members, &ladder, &windows);
         if !heal_rank_ladder(rest, guild, &guild_object["roles"], &plan, shutdown).await? {
             return Ok(());
         }
-        // Refresh every affected member, including skipped candidates. The
-        // initial plan bounds this set at 25. Only observed roles may enter the
-        // snapshot; a successful PUT is not proof the role stuck or stayed.
         let mut affected: Vec<&str> = plan.iter().map(|grant| grant.member_id.as_str()).collect();
         affected.sort_unstable();
         affected.dedup();
@@ -1457,5 +1452,9 @@ async fn snapshot_once(
         .map_err(|error| match error {
             WebsiteStoreError::Invariant { .. } => ErrorClass::Configuration,
             _ => ErrorClass::Database,
-        })
+        })?;
+    if !healed {
+        *lane = Some(observed);
+    }
+    Ok(())
 }

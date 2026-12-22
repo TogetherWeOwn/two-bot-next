@@ -81,21 +81,12 @@ pub async fn award(
     channel_id: Option<&str>,
 ) -> Result<XpAward, LevelingStoreError> {
     let at_ms = validate_at(at_iso)?;
-    // Legacy `service.ts` normalizes both timestamps through
-    // `new Date(ms).toISOString()` before comparing or persisting. Bind that
-    // same millisecond-normalized form everywhere: persisting the raw input
-    // would store sub-millisecond instants the cutoff arithmetic (which
-    // truncates to millis) cannot see, rejecting awards exactly 60 s apart.
     let at_norm = format_iso_millis(at_ms);
     if amount == 0 || amount > MAX_STORED_XP {
         return current_award(pool, guild_id, member_id).await;
     }
     let mut tx = pool.begin().await?;
 
-    // Atomic cooldown claim: the INSERT wins only when no row exists or the
-    // stored timestamp is at least a full cooldown old (legacy `<=`
-    // boundary — exactly 60s fires again). Concurrent first awards for one
-    // member serialize on the row; the loser sees no RETURNING row.
     let cutoff_iso = format_iso_millis(at_ms - AWARD_COOLDOWN_SECONDS as i64 * 1000);
     let claimed: Option<(String,)> = sqlx::query_as(
         "INSERT INTO xp_cooldowns (guild_id, member_id, source, last_awarded_at)
@@ -145,7 +136,6 @@ pub async fn award(
     .fetch_optional(&mut *tx)
     .await?;
     let Some((total,)) = row else {
-        // Ceiling rejection: roll back so the cooldown claim is not consumed.
         tx.rollback().await?;
         return current_award(pool, guild_id, member_id).await;
     };
@@ -164,9 +154,6 @@ pub async fn award(
     tx.commit().await?;
 
     let total_xp = total as u64;
-    // The upsert serializes message/voice awards on member_levels. Derive
-    // the previous level from its RETURNING row, not an earlier SELECT that
-    // could predate a concurrent award and duplicate a level-up effect.
     let previous_level = level_for_xp(total_xp - amount);
     let level = level_for_xp(total_xp);
     Ok(XpAward {
@@ -457,9 +444,6 @@ async fn record_short_attempt(
     at_norm: &str,
     channel_id: Option<&str>,
 ) -> Result<bool, LevelingStoreError> {
-    // Same atomic claim as the granted path: wins only when no row exists or
-    // the stored timestamp is at least a full cooldown old. The loser sees no
-    // RETURNING row and stays silent without a second audit row.
     let cutoff_iso = format_iso_millis(at_ms - AWARD_COOLDOWN_SECONDS as i64 * 1000);
     let claimed: Option<(String,)> = sqlx::query_as(
         "INSERT INTO xp_cooldowns (guild_id, member_id, source, last_awarded_at)
@@ -515,9 +499,6 @@ pub async fn award_message(
 ) -> Result<XpAward, LevelingStoreError> {
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    // One transaction holds eligibility serialization, the lifetime award
-    // (cooldown claim, XP upsert, audit) and the seasonal projection: a
-    // seasonal failure or ceiling rejection rolls everything back.
     let mut tx = pool.begin().await?;
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let previous_xp = total_in_tx(&mut tx, guild_id, member_id).await?;
@@ -541,10 +522,6 @@ pub async fn award_message(
         &format_iso_millis(at_ms - 600_000),
     )
     .await?;
-    // Unknown shape (MESSAGE_CONTENT absent) preserves the existing award:
-    // feed the floor length so the short rule cannot fire without new intents.
-    // `Some(n)` is the gateway-measured trimmed scalar count, including zero
-    // for a known empty message.
     let is_short =
         content_length.is_some_and(|n| n < MESSAGE_SHORT_MIN_LEN) && !has_embed_or_attachment;
     let policy = adjudicate_message_award(MessageAwardInput {
@@ -621,8 +598,6 @@ pub async fn award_message(
         match upsert_seasonal(&mut tx, guild_id, &season_id, member_id, amount, &at_norm).await {
             Ok(affected) => {
                 if affected == 0 {
-                    // Seasonal ceiling rejection: defined non-partial outcome,
-                    // never silent success with diverged projection.
                     tx.rollback().await?;
                     return current_award(pool, guild_id, member_id).await;
                 }
@@ -644,9 +619,6 @@ pub async fn award_message(
             leveled_up: level > previous_level,
         });
     }
-    // Policy zero: cooldown and ceiling rejections stay silent like legacy
-    // (no row, no state); short, cap and ladder exhaustion leave a
-    // decision-marked 0-XP audit row (short also consumes the cooldown once).
     let cooldown_blocked = since.is_some_and(|s| s < AWARD_COOLDOWN_SECONDS);
     let ladder: u64 = if day_count < 5 {
         MESSAGE_XP
@@ -665,9 +637,6 @@ pub async fn award_message(
         tx.rollback().await?;
         return current_award(pool, guild_id, member_id).await;
     }
-    // Short-message wins over cap/ladder (pure policy order): a known short
-    // body earns zero while consuming the cooldown once, in the same
-    // serialized transaction as the eligibility reads above.
     if is_short {
         let claimed =
             record_short_attempt(&mut tx, guild_id, member_id, at_ms, &at_norm, channel_id).await?;
@@ -678,8 +647,6 @@ pub async fn award_message(
         }
         return current_award(pool, guild_id, member_id).await;
     }
-    // The only other reachable zeros are the day cap and ladder exhaustion
-    // (halving never zeroes a nonzero ladder rung).
     let decision = if day_total >= MESSAGE_DAILY_CAP_XP {
         "daily_cap"
     } else {
@@ -714,14 +681,11 @@ pub async fn award_voice(
 ) -> Result<XpAward, LevelingStoreError> {
     let base = voice_xp_for_duration(duration_seconds);
     if base == 0 {
-        // Sub-minute sessions award nothing and touch no state (legacy).
         validate_at(at_iso)?;
         return current_award(pool, guild_id, member_id).await;
     }
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    // Same atomic shape as messages: eligibility, lifetime award and
-    // seasonal projection commit as one unit.
     let mut tx = pool.begin().await?;
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let since =
@@ -758,7 +722,6 @@ pub async fn award_voice(
     let amount = base.min(remaining);
     let previous_xp = total_in_tx(&mut tx, guild_id, member_id).await?;
     if amount > MAX_STORED_XP - previous_xp {
-        // Ceiling rejection stays silent like legacy (no row, no state).
         tx.rollback().await?;
         return current_award(pool, guild_id, member_id).await;
     }
@@ -865,11 +828,6 @@ pub async fn apply_seasonal_decay(
     let mut tx = pool.begin().await?;
     let mut decayed = 0u64;
     let mut after = None::<String>;
-    // Fixed TOP-25 keyset pages, separately capped at 25 actual decays.
-    // Filter before locking: positive XP owes another week only once the
-    // floored update millisecond is at least 28 + 7*(watermark+1) days old.
-    // PostgreSQL rechecks this predicate after a contended row lock; keep
-    // the Rust recheck too, so an award cannot be overwritten by stale math.
     while decayed < 25 {
         let rows: Vec<(String, i64, i32, i64)> = sqlx::query_as(
             "SELECT member_id, seasonal_xp, decayed_weeks,
@@ -1177,7 +1135,6 @@ pub async fn role_rewards(
     pool: &PgPool,
     guild_id: &str,
 ) -> Result<Vec<LevelRoleReward>, LevelingStoreError> {
-    // `level` is INTEGER (INT4) per the legacy DDL; decode as i32.
     let rows: Vec<(i32, String)> = sqlx::query_as(
         "SELECT level, role_id FROM level_role_rewards WHERE guild_id = $1 ORDER BY level ASC",
     )
@@ -1212,8 +1169,6 @@ pub async fn replace_role_rewards(
 ) -> Result<(), LevelingStoreError> {
     let normalized = normalize_role_rewards(rewards)?;
     let mut tx = pool.begin().await?;
-    // Same namespaced-key convention as `onboarding_store`: a hash collision
-    // only serializes unrelated guilds, never merges ladders.
     let lock_key = format!("{guild_id}:level_role_rewards");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
         .bind(lock_key)

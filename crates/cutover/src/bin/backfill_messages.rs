@@ -7,7 +7,6 @@
 //!
 //! `backfill-messages --dry-run` reports and writes nothing.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use std::collections::HashMap;
@@ -123,7 +122,6 @@ async fn main() {
         .collect();
     let channels_considered = conversation.len();
 
-    // Forum posts live in threads, and threads are separate channels.
     let mut thread_ids: Vec<String> = Vec::new();
     let active = match rest.active_threads(guild).await {
         Ok(Some(active)) => active,
@@ -154,10 +152,7 @@ async fn main() {
                     thread_ids.push(t.id.get().to_string());
                 }
             }
-            Ok(None) => {
-                // Unreadable forum: same as the legacy one-page consumer —
-                // nothing discovered, nothing scanned.
-            }
+            Ok(None) => {}
             Err(e) => {
                 eprintln!(
                     "archived-thread discovery for forum {} failed: {e}",
@@ -176,7 +171,6 @@ async fn main() {
     let mut scan_report = ScanReport::default();
     let mut scanned_back_to: Option<String> = None;
 
-    // Text channels first, then threads (forum posts are threads only).
     let mut targets: Vec<(Id<twilight_model::id::marker::ChannelMarker>, bool)> = conversation
         .iter()
         .filter(|c| channel_type_code(&c.kind) != FORUM_CHANNEL_TYPES[0])

@@ -25,8 +25,6 @@ class Use(NamedTuple):
 
 
 def aliases(nodes):
-    # Keep each import binding seen in the file. A local alias cannot hide
-    # a raw stdlib binding used in another scope.
     bindings = defaultdict(set)
     for node in nodes:
         if isinstance(node, ast.Import):
@@ -85,8 +83,6 @@ def uses(source, path):
 def additions(before, after, path):
     exact = Counter((use.api, use.kind, use.shape) for use in uses(before, path))
     changed = []
-    # Spend identical occurrences first so excess uses normally point at the
-    # added line. The verdict depends only on counts per API and kind.
     for use in sorted(uses(after, path), key=lambda use: use.line):
         key = (use.api, use.kind, use.shape)
         if exact[key]:

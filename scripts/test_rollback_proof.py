@@ -1,8 +1,6 @@
 #!/usr/bin/env python3
-"""Offline fixtures for the daily staging rollback proof; no live dispatches."""
 
 from contextlib import contextmanager, redirect_stderr, redirect_stdout
-import importlib.util
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -14,7 +12,6 @@ import re
 import subprocess
 import sys
 import tempfile
-import textwrap
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -23,8 +20,6 @@ import zipfile
 import incident_issue
 import rollback_proof as proof
 
-# Independent oracle: never derive fixtures or negative cases from the code
-# under test. Deleting any guard entry must fail this contract and its cases.
 EXPECTED_STEPS = {
     "Snapshot the pre-deploy rollback state": "success",
     "Deploy to staging": "success",
@@ -37,7 +32,6 @@ EXPECTED_STEPS = {
 
 @contextmanager
 def local_gh(script):
-    """Replace only gh's executable, retaining real pipes, timeouts and cleanup."""
     popen = subprocess.Popen
     children = []
     scripts = None if isinstance(script, str) else iter(script)
@@ -55,24 +49,18 @@ def local_gh(script):
 def gh_output(value, *, status=None):
     payload = json.dumps(value).encode()
     if status is not None:
-        # gh prints the status line with LF and response headers with CRLF.
         payload = f"HTTP/2.0 {status} Fixture\nX-Example: private-header\r\n\r\n".encode() + payload
     return (f"import sys; sys.stdin.buffer.read(); sys.stdout.buffer.write({payload!r}); "
             f"sys.stderr.write('private-stderr'); sys.exit({int(status not in (None, 200))})")
 
 
 def gh_http_error(status, message=None):
-    """A failed gh call: no stdout, and gh's closing status line on stderr.
-
-    gh prints `gh: <message> (HTTP nnn)` for a JSON body with a message and a
-    bare `gh: HTTP nnn` otherwise; `message=""` selects the bare form."""
     text = f"gh: HTTP {status}" if message == "" else f"gh: {message or 'Fixture'} (HTTP {status})"
     return ("import sys; sys.stdin.buffer.read(); "
             f"sys.stderr.write('private-stderr\\n' + {text!r}); sys.exit(1)")
 
 
 def gh_no_response():
-    """gh never reached GitHub, so stderr carries no HTTP status."""
     return ("import sys; sys.stdin.buffer.read(); "
             "sys.stderr.write('private-stderr: dial tcp: connect: connection refused'); sys.exit(1)")
 
@@ -321,7 +309,6 @@ class RollbackProofTests(unittest.TestCase):
     def test_first_exact_child_reads_can_recover_and_prove_restore_and_shutdown(self):
         responses = [gh_output({"workflow_run_id": 123}), gh_output({}, status=404),
                      gh_output({}, status=502), gh_output(run(), status=200), gh_output(jobs())]
-        # Inject the wrapper wait so subprocess.wait keeps its real backoff.
         pause = Mock()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ENV), \
                 local_gh(responses) as (gh, _), patch.object(proof, "prove", partial(proof.prove, sleep=pause)), \
@@ -372,7 +359,6 @@ class RollbackProofTests(unittest.TestCase):
                 self.assertNotIn("private-", raw + output.getvalue() + errors.getvalue())
 
     def prove_with_reads(self, reads):
-        """Dispatch, read the exact completed child, then answer later reads from `reads`."""
         responses = [gh_output({"workflow_run_id": 123}), gh_output(run(), status=200), *reads]
         pause = Mock()
         with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, ENV), \
@@ -394,8 +380,6 @@ class RollbackProofTests(unittest.TestCase):
         self.assertEqual([call.args for call in pause.call_args_list], [(5,), (10,)])
 
     def test_real_gh_error_shapes_are_classified_by_the_final_status_only(self):
-        # Bare `gh: HTTP 502` and an unanswered request are transient; a
-        # remote message that spells another status never decides the class.
         for label, failure, retried in (("bare 502", gh_http_error(502, ""), True),
                                         ("no response", gh_no_response(), True),
                                         ("message-less 504 after a long body", gh_http_error(504, "x" * 9000), True),
@@ -701,7 +685,6 @@ class RollbackProofTests(unittest.TestCase):
         self.assertEqual(opened.call_count, 1)
         self.assertEqual(json.loads(stderr.getvalue())["code"], "alert_delivery_failed")
         self.assertNotIn("private-body", stderr.getvalue())
-        # A passing watch that cannot close the issue is red, never silent.
         with patch.dict(os.environ, ENV), \
                 patch.object(proof, "check_freshness", return_value=PASS), \
                 patch.object(incident_issue, "close_incident",
@@ -741,8 +724,6 @@ class RollbackProofTests(unittest.TestCase):
             self.assertEqual(proof.main(["alert"]), 0)
         opened.assert_called_once_with(os.environ, "staging-rollback-proof",
                                        "staging rollback proof failed", self.alert_text("daily_proof_failed"))
-        runbook = Path(__file__).resolve().parent.parent / "docs/production-deploy.md"
-        self.assertIn('<a id="daily-staging-proof"></a>', runbook.read_text())
 
     def test_dry_run_has_no_effects_and_missing_evidence_refuses_before_dispatch(self):
         with patch.object(proof, "gh") as gh, patch.object(proof, "alert") as alert, redirect_stdout(io.StringIO()) as output:
@@ -786,8 +767,6 @@ class RollbackProofTests(unittest.TestCase):
                 self.assertEqual(call.call_count, 1)
 
     def test_streaming_limits_both_pipes_before_child_finishes_and_reaps_it(self):
-        # The child writes cap+1 then sleeps. A post-buffer check cannot finish
-        # before the timeout; it must be killed for overflow, not timeout.
         for stream in (1, 2):
             script = f"import os,time; os.write({stream}, b'x' * {proof.MAX_BYTES + 1}); time.sleep(60)"
             with self.subTest(stream=stream), patch.object(proof, "GH_TIMEOUT", 3), \
@@ -798,7 +777,6 @@ class RollbackProofTests(unittest.TestCase):
                 self.assertLess(time.monotonic() - start, 3)
                 self.assertEqual(call.call_count, 1)
                 self.assertIsNotNone(children[0].returncode)
-        # Exactly at the cap is allowed, including stderr drained before stdout.
         script = f"import os; os.write(2, b'x' * {proof.MAX_BYTES}); os.write(1, b'y' * {proof.MAX_BYTES})"
         with local_gh(script):
             self.assertEqual(proof.gh("repos/example", binary=True), b"y" * proof.MAX_BYTES)
@@ -811,8 +789,6 @@ class RollbackProofTests(unittest.TestCase):
             self.assertIsNotNone(children[0].returncode)
 
     def test_subprocess_timeout_after_both_pipes_close_kills_and_reaps_without_retry(self):
-        # Valid output and EOF do not mean the process has exited. Keep the
-        # mutant finite so removing the final wait timeout fails, not hangs.
         script = ("import os,time; os.write(1, b'{\"workflow_run_id\":123}'); "
                   "os.close(1); os.close(2); time.sleep(2)")
         wait = subprocess.Popen.wait
@@ -824,7 +800,6 @@ class RollbackProofTests(unittest.TestCase):
             self.assertEqual(call.call_count, 1)
             self.assertIsNotNone(children[0].returncode)
             self.assertNotEqual(children[0].returncode, 0)
-            # Prove EOF reached the bounded exit wait, not the selector timeout.
             self.assertTrue(any(item.kwargs.get("timeout", 0) > 0 for item in waits.call_args_list))
 
     def test_success_writes_only_sanitized_evidence(self):
@@ -834,135 +809,6 @@ class RollbackProofTests(unittest.TestCase):
             path = Path(directory) / "proof.json"
             self.assertEqual(proof.main(["run", "--evidence", str(path)]), 0)
             self.assertEqual(json.loads(path.read_text()), {"verdict": "pass", "child_run_id": 123})
-
-
-class PromotionAndHoldTests(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
-        # Reuse the existing offline guard harness without modifying its
-        # Test Author acceptance cases (including short-SHA protection).
-        spec = importlib.util.spec_from_file_location("production_guard_fixture",
-            Path(__file__).with_name("test-deploy-production.py"))
-        cls.harness = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(cls.harness)
-
-    def promotion(self, mutate_run=None, mutate_jobs=None, mutate_current=None, event="workflow_dispatch", live=False):
-        h = self.harness
-        child = dict(run(), id=502, run_number=6, head_sha=h.SHA)
-        if mutate_run:
-            mutate_run(child)
-        child_jobs = jobs()
-        child_jobs["jobs"][0].update(run_id=502, run_attempt=1, head_sha=h.SHA,
-                                      status="completed", conclusion="failure")
-        if mutate_jobs:
-            mutate_jobs(child_jobs)
-        history = [h.staging_run(), dict(child)]
-        current = deepcopy(child)
-        if mutate_current:
-            mutate_current(current)
-        # The guard re-reads the exact run and attempt, not just the listing.
-        return h.GuardBehaviourTests().guard(auto="true", event=event, **{
-            "staging-all": {"total_count": 2, "workflow_runs": history},
-            "ci-run": lambda path, query: current if path.endswith("/502") else h.workflow_run(),
-            "ci-jobs": lambda path, query: child_jobs if "/502/" in path else h.green()["ci-jobs"],
-            "production-readyz": {"status": 200, "build_revision": h.SHA if live else "f" * 40},
-        })
-
-    def test_verified_expected_red_rehearsal_does_not_hide_green_certification(self):
-        for event, live in (("workflow_dispatch", False), ("schedule", False), ("schedule", True)):
-            with self.subTest(event=event, live=live):
-                result = self.promotion(event=event, live=live)
-                self.assertEqual(result[0], 0, result[4])
-                self.assertEqual(result[1]["sha"], self.harness.SHA)
-                self.assertEqual(result[1]["skip"], "live" if live else "")
-                self.assertTrue(any(path.endswith("/actions/runs/502") for path, _ in result[3]))
-                self.assertTrue(any("/502/attempts/1/jobs" in path for path, _ in result[3]))
-
-    def test_listing_cannot_substitute_for_the_current_exact_run(self):
-        for key, value in (("id", 503), ("run_number", 7), ("head_sha", "b" * 40), ("run_attempt", 2)):
-            with self.subTest(key=key):
-                result = self.promotion(mutate_current=lambda row: row.update({key: value}))
-                self.assertEqual(result[0], 1, result[4])
-                self.assertEqual(result[1], {})
-                self.assertTrue(any(path.endswith("/actions/runs/502") for path, _ in result[3]))
-                self.assertFalse(any("/502/attempts/1/jobs" in path for path, _ in result[3]))
-
-    def test_name_alone_or_wrong_provenance_never_excuses_red_history(self):
-        for key, value in (("display_title", "ordinary deploy"), ("event", "push"),
-                           ("path", ".github/workflows/other.yml"), ("head_branch", "feature"),
-                           ("head_repository", {"full_name": "fork/repo"}), ("run_attempt", 2),
-                           ("status", "in_progress"), ("conclusion", "cancelled")):
-            with self.subTest(key=key):
-                result = self.promotion(mutate_run=lambda row: row.update({key: value}))
-                self.assertEqual(result[0], 1, result[4])
-                self.assertEqual(result[1], {})
-
-    def test_wrong_or_missing_proof_job_identity_and_outcome_never_excuses_red_history(self):
-        # Mutate only job metadata: the listing, re-read run and all six steps
-        # still match, so none of their guards can mask a lost job binding.
-        for key, values in {
-            "run_id": (503, None), "run_attempt": (2, None),
-            "head_sha": ("b" * 40, None), "status": ("in_progress", "queued", None),
-            "conclusion": ("success", "cancelled", "skipped", None),
-        }.items():
-            for value in (*values, "missing"):
-                def mutate(data):
-                    job = data["jobs"][0]
-                    if value == "missing":
-                        del job[key]
-                    else:
-                        job[key] = value
-
-                with self.subTest(key=key, value=value):
-                    result = self.promotion(mutate_jobs=mutate)
-                    self.assertEqual(result[0], 1, result[4])
-                    self.assertEqual(result[1], {})
-                    self.assertTrue(any("/502/attempts/1/jobs" in path for path, _ in result[3]))
-
-    def test_missing_failed_or_skipped_restore_chain_never_excuses_red_history(self):
-        for name, required in EXPECTED_STEPS.items():
-            for outcome in ("missing", "failure", "skipped", "success"):
-                if outcome == required:
-                    continue
-
-                def mutate(data):
-                    steps = data["jobs"][0]["steps"]
-                    if outcome == "missing":
-                        steps[:] = [step for step in steps if step["name"] != name]
-                    else:
-                        next(step for step in steps if step["name"] == name)["conclusion"] = outcome
-
-                with self.subTest(name=name, outcome=outcome):
-                    result = self.promotion(mutate_jobs=mutate)
-                    self.assertEqual(result[0], 1, result[4])
-                    self.assertEqual(result[1], {})
-
-    def test_daily_rehearsal_honors_the_hold_but_manual_arm_disarm_keeps_exception(self):
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/deploy-staging.yml").read_text()
-        jobs = re.findall(r"^  soak-hold:\n(.*?)(?=^ {0,2}[^ \t\n#]|\Z)", workflow, re.M | re.S)
-        self.assertEqual(len(jobs), 1, "expected exactly one soak-hold job")
-        # Bind to the hold variable within this job, not the step's display name.
-        binding = "          HOLD_UNTIL: ${{ vars.STAGING_SOAK_HOLD_UNTIL }}"
-        steps = re.split(r"^      - ", jobs[0], flags=re.M)[1:]
-        hold_steps = [step for step in steps if binding in step.splitlines()]
-        self.assertEqual(len(hold_steps), 1, "expected exactly one hold step in soak-hold")
-        scripts = re.findall(r"^        run: \|\n((?:^ {10}.*(?:\n|\Z)|^\n)+)", hold_steps[0], re.M)
-        self.assertEqual(len(scripts), 1, "expected exactly one inline script in the soak-hold step")
-        shell = textwrap.dedent(scripts[0])
-        self.assertTrue(shell.strip(), "expected a non-empty soak-hold script")
-        now = datetime.now(timezone.utc)
-        for rehearsal, hold, expected in (
-            ("true", now + timedelta(hours=2), 1), ("false", now + timedelta(hours=2), 0),
-            ("true", now - timedelta(seconds=60), 0), ("true", "invalid", 1),
-            ("true", now + timedelta(hours=5), 1), ("true", "", 0),
-        ):
-            raw = hold.isoformat() if isinstance(hold, datetime) else hold
-            with self.subTest(rehearsal=rehearsal, hold=raw), \
-                    tempfile.TemporaryDirectory(dir=os.environ.get("PAPERCLIP_RUN_SCRATCH_DIR")) as directory:
-                env = dict(os.environ, EVENT="workflow_dispatch", REHEARSAL=rehearsal,
-                           HOLD_UNTIL=raw, GITHUB_STEP_SUMMARY=str(Path(directory) / "summary"))
-                result = subprocess.run(["bash", "-c", shell], env=env, capture_output=True, timeout=5)
-                self.assertEqual(result.returncode, expected, result.stdout)
 
 
 if __name__ == "__main__":

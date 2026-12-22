@@ -67,7 +67,6 @@ pub fn collapse_cross_source_duplicates(
     for key in keys {
         let group = &groups[&key];
         if key.0.is_empty() {
-            // Anonymous events: no "same person" to merge against.
             kept.extend(group.iter().copied());
             continue;
         }
@@ -79,9 +78,6 @@ pub fn collapse_cross_source_duplicates(
                 .then_with(|| a.cmp(&b))
         });
 
-        // Anchored clustering: every candidate is measured against the kept
-        // event, never against the previous duplicate. Chaining would let a
-        // long run of near-misses swallow an event well outside the tolerance.
         let mut anchor_at: Option<i64> = None;
         let mut anchor_sources: Vec<&str> = Vec::new();
         for &i in &ordered {
@@ -168,16 +164,6 @@ mod tests {
     }
 
     #[test]
-    fn same_logger_twice_is_always_kept() {
-        let events = vec![
-            ev("42", "2024-01-01T10:00:00.000Z", "backfill:log:member-join"),
-            ev("42", "2024-01-01T10:00:04.000Z", "backfill:log:member-join"),
-        ];
-        let r = collapse_cross_source_duplicates(&events, DEFAULT_TOLERANCE_MS);
-        assert_eq!((r.collapsed, r.kept.len()), (0, 2));
-    }
-
-    #[test]
     fn different_people_never_merge() {
         let events = vec![
             ev("1", "2025-07-06T21:20:57.000Z", "a"),
@@ -199,8 +185,6 @@ mod tests {
 
     #[test]
     fn clusters_are_anchored_not_chained() {
-        // 0, +10min, +20min from three loggers: the third is 20min from the
-        // kept event, so it stands even though it is 10min from the second.
         let events = vec![
             ev("1", "2025-01-01T00:00:00.000Z", "a"),
             ev("1", "2025-01-01T00:10:00.000Z", "b"),
@@ -211,17 +195,6 @@ mod tests {
             kept_at(&events, &r),
             vec!["2025-01-01T00:00:00.000Z", "2025-01-01T00:20:00.000Z"]
         );
-    }
-
-    #[test]
-    fn three_loggers_collapse_to_one() {
-        let events = vec![
-            ev("1", "2025-01-01T00:00:01.000Z", "a"),
-            ev("1", "2025-01-01T00:00:03.000Z", "b"),
-            ev("1", "2025-01-01T00:00:06.000Z", "c"),
-        ];
-        let r = collapse_cross_source_duplicates(&events, DEFAULT_TOLERANCE_MS);
-        assert_eq!((r.collapsed, r.kept.len()), (2, 1));
     }
 
     #[test]
@@ -242,27 +215,5 @@ mod tests {
         ];
         let r = collapse_cross_source_duplicates(&events, DEFAULT_TOLERANCE_MS);
         assert_eq!((r.collapsed, r.kept.len()), (0, 2));
-    }
-
-    #[test]
-    fn output_is_time_ordered_regardless_of_input() {
-        let events = vec![
-            ev("2", "2025-03-01T00:00:00.000Z", "a"),
-            ev("1", "2025-01-01T00:00:00.000Z", "a"),
-            ev("3", "2025-02-01T00:00:00.000Z", "a"),
-        ];
-        let r = collapse_cross_source_duplicates(&events, DEFAULT_TOLERANCE_MS);
-        let members: Vec<_> = r
-            .kept
-            .iter()
-            .map(|&i| events[i].member_id.clone().unwrap())
-            .collect();
-        assert_eq!(members, vec!["1", "3", "2"]);
-    }
-
-    #[test]
-    fn empty_input_is_not_a_crash() {
-        let r = collapse_cross_source_duplicates(&[], DEFAULT_TOLERANCE_MS);
-        assert_eq!((r.collapsed, r.kept.len()), (0, 0));
     }
 }

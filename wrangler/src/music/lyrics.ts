@@ -2,56 +2,53 @@ import { boundedBody } from "./control.ts";
 import { nntuneApi, type NntuneEnv } from "./nntune.ts";
 
 const TRACK_ID = /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i;
-const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/i;
 const MAX_BODY_BYTES = 64 * 1024;
 const REVALIDATE_MS = 60_000;
-// Leave space for mention neutralization within the deferred transport's 2,000-unit cap.
 const MAX_PAGE_UNITS = 1_600;
-export const MAX_LYRICS_PAGES = 83; // Escaping can at most double the bounded response.
+export const MAX_LYRICS_PAGES = 83;
 export const LYRICS_UNAVAILABLE = "Lyrics unavailable right now";
 export const NO_LYRICS = "No lyrics for this song";
 
-type Cue = { t_ms: number; text: string };
-type Found = { kind: "found"; synced: Cue[]; plain: string };
+type Cue = { tMs: number; text: string };
+type Found = { kind: "found"; lines: Cue[]; plain: string };
 export type Lyrics = Found | { kind: "none" } | { kind: "unavailable" };
 type DisplayLyrics = { lyrics: Lyrics; refresh?: { after: number; read: () => Promise<DisplayLyrics> } };
 type ValidatedLyrics = { lyrics: Found; tag: string };
 export type LyricsEnv = NntuneEnv & { TWO_MUSIC_LYRICS_ENABLED?: string };
-export type PlaybackPosition = { track: string; positionMs: number };
+export type PlaybackPosition = { track: string; positionMs: number; durationMs: number | null };
 const NONE = { kind: "none" } as const;
 const UNAVAILABLE = { kind: "unavailable" } as const;
-// Retry-After is shared by displays on this binding within the current isolate.
 const retryUntil = new WeakMap<LyricsEnv, number>();
 
 export function lyricsEnabled(env: Pick<LyricsEnv, "TWO_MUSIC_LYRICS_ENABLED">): boolean {
   return env.TWO_MUSIC_LYRICS_ENABLED === "1";
 }
 
-/** Reuses /control status, which reads the same queue position as the card clock. */
 export function playbackPosition(status: unknown): PlaybackPosition | null {
-  const { current, position_ms: positionMs } = (status ?? {}) as Record<string, unknown>;
+  const { current, position_ms: positionMs, duration_ms: durationMs = null } = (status ?? {}) as Record<string, unknown>;
   if (current === null && positionMs === null) return null;
   if (typeof current !== "string" || !TRACK_ID.test(current) || typeof positionMs !== "number"
-    || !Number.isSafeInteger(positionMs) || positionMs < 0) throw Error("invalid playback position");
-  return { track: current.toLowerCase(), positionMs };
+    || !Number.isSafeInteger(positionMs) || positionMs < 0
+    || !(durationMs === null || (typeof durationMs === "number" && Number.isSafeInteger(durationMs) && durationMs > 0))) throw Error("invalid playback position");
+  return { track: current.toLowerCase(), positionMs, durationMs };
 }
 
+// The 200 body of NNTune's getTrackLyrics (nntunev2 workers/api/openapi.yaml).
+// Its boolean `synced` only says whether `lines` is non-empty.
 function decode(data: unknown, track: string): Lyrics {
-  const { track_id, synced, plain, instrumental, source, fetched_at } = (data ?? {}) as Record<string, unknown>;
-  if (track_id !== track || source !== "LRCLIB" || typeof instrumental !== "boolean"
-    || typeof fetched_at !== "string" || !RFC3339.test(fetched_at) || !Number.isFinite(Date.parse(fetched_at))
-    || !(plain === null || typeof plain === "string")
-    || !(synced === null || Array.isArray(synced))) throw Error("invalid lyrics response");
+  const { trackId, source, instrumental, lines, plain } = (data ?? {}) as Record<string, unknown>;
+  if (trackId !== track || source !== "lrclib" || typeof instrumental !== "boolean"
+    || !(plain === null || typeof plain === "string") || !Array.isArray(lines)) throw Error("invalid lyrics response");
   const cues: Cue[] = [];
-  for (const cue of synced ?? []) {
-    if (!cue || !Number.isSafeInteger(cue.t_ms) || cue.t_ms < 0 || typeof cue.text !== "string") {
+  for (const cue of lines) {
+    if (!cue || !Number.isSafeInteger(cue.tMs) || cue.tMs < 0 || typeof cue.text !== "string") {
       throw Error("invalid lyrics cue");
     }
-    if (cue.text.trim()) cues.push({ t_ms: cue.t_ms, text: cue.text });
+    if (cue.text.trim()) cues.push({ tMs: cue.tMs, text: cue.text });
   }
-  cues.sort((a, b) => a.t_ms - b.t_ms);
+  cues.sort((a, b) => a.tMs - b.tMs);
   const text = plain?.trim() ?? "";
-  return !instrumental && (text || cues.length) ? { kind: "found", synced: cues, plain: text } : NONE;
+  return !instrumental && (text || cues.length) ? { kind: "found", lines: cues, plain: text } : NONE;
 }
 
 function cooldown(env: LyricsEnv, header: string | null) {
@@ -69,7 +66,6 @@ function reusableTag(headers: Headers, previousTag?: string): string | undefined
   return tag;
 }
 
-/** Revalidate only within the display that owns the response. */
 export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<DisplayLyrics> {
   const id = track.toLowerCase();
   const read = async (previous?: ValidatedLyrics): Promise<DisplayLyrics> => {
@@ -99,12 +95,16 @@ export function fetchLyricsForDisplay(env: LyricsEnv, track: string): Promise<Di
         const data = JSON.parse(new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(bytes));
         if (response.status === 404) {
           if (data?.error === "lyrics_not_found" || data?.error === "lyrics_removed") return { lyrics: NONE };
+          // NNTune's admin switch is off: no lookup ran, so the song may still have lyrics.
+          if (data?.error === "lyrics_disabled") {
+            console.warn("music_lyrics_disabled");
+            return { lyrics: UNAVAILABLE };
+          }
           throw Error("invalid lyrics error response");
         }
         lyrics = decode(data, id);
       }
-      if (lyrics.kind !== "found" || !lyrics.synced.length) return { lyrics };
-      // Recheck the takedown decision on the same schedule regardless of HTTP freshness.
+      if (lyrics.kind !== "found" || !lyrics.lines.length) return { lyrics };
       const tag = reusableTag(response.headers, validated?.tag);
       return { lyrics, refresh: { after, read: () => read(tag ? { lyrics, tag } : undefined) } };
     } catch {
@@ -119,7 +119,6 @@ export async function fetchLyrics(env: LyricsEnv, track: string): Promise<Lyrics
   return (await fetchLyricsForDisplay(env, track)).lyrics;
 }
 
-// Keep lyric text literal in Discord and count escaped UTF-16 units.
 const escape = (char: string) => /[\\`*_~|\[\]<>#]/.test(char) ? `\\${char}` : char;
 
 function clip(text: string, limit: number): string {
@@ -132,20 +131,23 @@ function clip(text: string, limit: number): string {
   return result;
 }
 
-export function lyricPreview(lyrics: Lyrics, positionMs: number): string {
+export type Shown = { parts: string[]; seek: boolean };
+
+export function lyricText(lyrics: Lyrics, limit: number): string {
   if (lyrics.kind !== "found") return lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE;
-  if (!lyrics.synced.length) {
-    return clip(lyrics.plain.split(/\r?\n/).filter((line) => line.trim()).slice(0, 3).join("\n"), 1_800);
-  }
-  const next = lyrics.synced.findIndex((cue) => cue.t_ms > positionMs);
-  const current = lyrics.synced[(next === -1 ? lyrics.synced.length : next) - 1];
-  return [current && `**Now** ${clip(current.text, 880)}`,
-    next >= 0 && `**Next** ${clip(lyrics.synced[next]!.text, 880)}`].filter(Boolean).join("\n");
+  return clip(lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n"), limit);
+}
+
+export async function showLyrics(
+  initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, edit: (shown: Shown, initial: boolean) => Promise<boolean>, limit: number,
+): Promise<void> {
+  const text = initial ? lyricText((await load(initial.track)).lyrics, limit) : NO_LYRICS;
+  await edit({ parts: ["-# Lyrics:", text], seek: true }, true);
 }
 
 export function lyricPages(lyrics: Lyrics): string[] {
   if (lyrics.kind !== "found") return [lyrics.kind === "none" ? NO_LYRICS : LYRICS_UNAVAILABLE];
-  const text = lyrics.plain || lyrics.synced.map((cue) => cue.text).join("\n");
+  const text = lyrics.plain || lyrics.lines.map((cue) => cue.text).join("\n");
   const pages: string[] = [];
   let page = "";
   for (const char of text) {
@@ -166,6 +168,31 @@ export function lyricPage(lyrics: Lyrics, requested: number) {
   return { kind: "lyrics", description: pages[page - 1]!, page, pages: pages.length };
 }
 
+const SYNCED = "-# Synced lyrics";
+const MOVED_ON = "Playback moved on. Open Synced lyrics again for the current song.";
+const LINE_UNITS = 300;
+const BAR_CELLS = 34;
+// The elapsed time and bar are edited only this often, which keeps a long
+// song well under Discord's message edit limits.
+const CLOCK_EDIT_MS = 5_000;
+
+function clock(ms: number): string {
+  const seconds = Math.floor(ms / 1_000), pad = (n: number) => String(n).padStart(2, "0");
+  return seconds >= 3_600 ? `${Math.floor(seconds / 3_600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}` : `${Math.floor(seconds / 60)}:${pad(seconds % 60)}`;
+}
+
+export function syncedView(lyrics: Lyrics, positionMs: number, durationMs: number | null, limit: number): Shown {
+  if (lyrics.kind !== "found") return { parts: [SYNCED, lyricText(lyrics, limit)], seek: false };
+  if (!lyrics.lines.length) return { parts: ["-# Lyrics:", lyricText(lyrics, limit)], seek: true };
+  const next = lyrics.lines.findIndex((cue) => cue.tMs > positionMs);
+  const now = (next === -1 ? lyrics.lines.length : next) - 1;
+  const at = (index: number, prefix = "") => lyrics.lines[index] ? prefix + clip(lyrics.lines[index]!.text, LINE_UNITS) : "";
+  const window = [SYNCED, at(now - 1, "-# "), at(now, "## "), at(now + 1, "### "), at(now + 2), at(now + 3)].filter(Boolean).join("\n");
+  if (durationMs === null) return { parts: [window], seek: false };
+  const elapsed = Math.min(positionMs, durationMs), filled = Math.round(elapsed / durationMs * BAR_CELLS);
+  return { parts: [window, `-# ${clock(elapsed)} ${"=".repeat(filled)}${"-".repeat(BAR_CELLS - filled)} ${clock(durationMs)}`], seek: false };
+}
+
 const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function readPosition(response: Response): Promise<PlaybackPosition | null> {
@@ -179,14 +206,13 @@ export async function readPosition(response: Response): Promise<PlaybackPosition
   return playbackPosition(JSON.parse(new TextDecoder().decode(bytes)));
 }
 
-/** Follow this song on the actual playback clock for the interaction token's lifetime. */
 export async function followLyrics(
   initial: PlaybackPosition | null, load: (track: string) => Promise<DisplayLyrics>, read: () => Promise<PlaybackPosition | null>,
-  edit: (text: string, initial: boolean) => Promise<boolean>, until: number, wait = delay,
+  edit: (shown: Shown, initial: boolean) => Promise<boolean>, until: number, limit: number, wait = delay,
 ): Promise<void> {
-  if (!initial) return void await edit(NO_LYRICS, true);
+  if (!initial) return void await edit({ parts: [SYNCED, NO_LYRICS], seek: false }, true);
   let display = await load(initial.track);
-  let shown: string | undefined;
+  let shown: string | undefined, lastBar: string | undefined, editedAt = 0;
   while (Date.now() < until) {
     let current = await read();
     if (Date.now() >= until) return;
@@ -195,12 +221,12 @@ export async function followLyrics(
       if (display.lyrics.kind === "found") current = await read();
     }
     if (Date.now() >= until) return;
-    const positionMs = current?.track === initial.track ? current.positionMs : undefined;
-    const text = positionMs === undefined ? "Playback moved on. Press Lyrics on the card for the current song."
-      : lyricPreview(display.lyrics, positionMs);
-    if (text !== shown && !await edit(text, shown === undefined)) return;
-    if (positionMs === undefined || display.lyrics.kind !== "found" || !display.lyrics.synced.length) return;
-    shown = text;
+    const live = current?.track === initial.track ? current : undefined;
+    const view = live ? syncedView(display.lyrics, live.positionMs, live.durationMs ?? initial.durationMs, limit) : { parts: [SYNCED, MOVED_ON], seek: false };
+    const changed = view.parts[0] !== shown || (view.parts.length > 1 && Date.now() - editedAt >= CLOCK_EDIT_MS && view.parts[1] !== lastBar);
+    if (changed && !await edit(view, shown === undefined)) return;
+    if (!live || display.lyrics.kind !== "found" || !display.lyrics.lines.length) return;
+    if (changed) [shown, lastBar, editedAt] = [view.parts[0], view.parts[1], Date.now()];
     await wait(1_500);
   }
 }

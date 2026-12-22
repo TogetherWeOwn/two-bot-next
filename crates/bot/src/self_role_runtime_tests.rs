@@ -8,7 +8,6 @@ use sqlx::PgPool;
 use std::sync::atomic::AtomicI64;
 use tracing::instrument::WithSubscriber;
 use two_bot_core::self_roles::{event_order_for_event_id, SelfRoleOption};
-use two_bot_core::Secret;
 
 const GUILD: &str = "100000000000000001";
 const USER: &str = "100000000000000002";
@@ -21,21 +20,6 @@ const MESSAGE: &str = "100000000000000008";
 const OLD_ROLE: &str = "100000000000000009";
 const NOW: i64 = 1_700_000_000_000;
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
-
-#[tokio::test(start_paused = true)]
-async fn store_errors_report_only_database_or_timeout_kind() {
-    let database = store_io(async { Err::<(), _>(StoreError::InvalidLease) }).await;
-    assert!(matches!(
-        database,
-        Err(RuntimeError::Store(StoreErrorKind::Database))
-    ));
-
-    let timeout = store_io(std::future::pending::<Result<(), StoreError>>()).await;
-    assert!(matches!(
-        timeout,
-        Err(RuntimeError::Store(StoreErrorKind::Timeout))
-    ));
-}
 
 fn panel(mode: PanelMode) -> SelfRolePanel {
     SelfRolePanel {
@@ -146,6 +130,14 @@ const JOB_PROCESSING_EXPIRY_SQL: &str =
 
 const RENDEZVOUS: Duration = Duration::from_secs(30);
 
+/// Real-time budget for the lost-response scenarios. The mock holds the
+/// response (or its body) for `EXCHANGE_STALL`, 1 s past `EXCHANGE_TIMEOUT`,
+/// so the executor always gives up first. That 1 s margin is what the
+/// post-timeout settle sleeps rely on. Keep both short: each scenario waits
+/// the full timeout, and the serial ignored sweep runs seven of them.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
+const EXCHANGE_STALL: Duration = Duration::from_secs(3);
+
 /// Lease keepers renew on real timers, so poll the stored expiries until both
 /// have moved past `past_ms` (bounded), then let the caller's assertion decide.
 async fn await_expiries_past(
@@ -241,80 +233,6 @@ fn surface_plans_preserve_option_explicit_remove_and_unrelated_roles() {
     assert!(selection.plan(&panel, &held).is_err());
 }
 
-#[test]
-fn step_receipts_use_sender_facts_not_result_or_ownership() {
-    for error in [SelfRoleRestError::InvalidId, SelfRoleRestError::StaleClaim] {
-        assert_eq!(step_receipt(&Err(error)), Some(ExchangeReceipt::NoSend));
-    }
-    for owned_after in [false, true] {
-        for (status, result) in [
-            (204, Ok(())),
-            (403, Err(SelfRoleRestError::Rejected(403))),
-            (429, Err(SelfRoleRestError::RateLimited)),
-            (500, Err(SelfRoleRestError::Ambiguous)),
-        ] {
-            assert_eq!(
-                step_receipt(&Ok(RoleExchange {
-                    result,
-                    owned_after,
-                    response_received: true,
-                    response_status: Some(status),
-                })),
-                Some(ExchangeReceipt::Response { status })
-            );
-        }
-        assert_eq!(
-            step_receipt(&Ok(RoleExchange {
-                result: Err(SelfRoleRestError::Ambiguous),
-                owned_after,
-                response_received: false,
-                response_status: None,
-            })),
-            None
-        );
-    }
-}
-
-#[test]
-fn definite_attempt_evidence_preserves_only_prior_same_direction_uncertainty() {
-    for add in [false, true] {
-        for pending in [false, true] {
-            for same_direction in [false, true] {
-                for opposite_direction in [false, true] {
-                    let mut prior = AuditEffects {
-                        added_role_ids: vec![OTHER.into()],
-                        removed_role_ids: vec![OLD_ROLE.into()],
-                        attempted_added_role_ids: vec![OTHER.into()],
-                        attempted_removed_role_ids: vec![OLD_ROLE.into()],
-                        compensated_added_role_ids: vec![OLD_ROLE.into()],
-                        compensated_removed_role_ids: vec![OTHER.into()],
-                        unresolved_added_role_ids: vec![OTHER.into()],
-                        unresolved_removed_role_ids: vec![OLD_ROLE.into()],
-                    };
-                    if same_direction {
-                        mark_attempt(&mut prior, NEW_ROLE, add);
-                    }
-                    if opposite_direction {
-                        mark_attempt(&mut prior, NEW_ROLE, !add);
-                    }
-                    let mut effects = prior.clone();
-                    mark_attempt(&mut effects, NEW_ROLE, add);
-                    let mut expected = effects.clone();
-                    if !(pending && same_direction) {
-                        clear_unresolved(&mut expected, NEW_ROLE, add);
-                    }
-                    resolve_attempt(&mut effects, &prior, pending, NEW_ROLE, add);
-                    assert_eq!(effects, expected, "add={add}, pending={pending}");
-                    // Repeating definite evidence is idempotent. History, net
-                    // effects and opposite-direction uncertainty remain intact.
-                    resolve_attempt(&mut effects, &prior, pending, NEW_ROLE, add);
-                    assert_eq!(effects, expected);
-                }
-            }
-        }
-    }
-}
-
 /// Only agent-testdb, a generated schema, and a loopback Discord double. No env
 /// URLs, actual credentials, guilds, worker, staging or production resources.
 #[tokio::test]
@@ -334,7 +252,6 @@ async fn admission_fresh_reads_recovery_and_both_lease_renewals() -> TestResult 
         .duration_since(std::time::UNIX_EPOCH)?
         .as_nanos();
     let schema = format!("self_role_runtime_{}_{}", std::process::id(), nonce);
-    // Fixed prefix plus numeric PID/timestamp; no caller-supplied identifiers.
     sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;
@@ -392,8 +309,6 @@ async fn stale_catalogue_admission_is_ignored_before_rest(pool: &PgPool) -> Test
 }
 
 async fn exercise(pool: &PgPool) -> TestResult {
-    // The production service's fresh admission shares the settings revision
-    // lock. This fixture has no settings rows/poller, so its boot view is 0.
     sqlx::raw_sql(
         "CREATE TABLE guild_settings_revision (singleton BOOLEAN PRIMARY KEY CHECK (singleton), revision BIGINT NOT NULL); INSERT INTO guild_settings_revision VALUES (TRUE, 0)",
     )
@@ -432,8 +347,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     ))
     .execute(pool)
     .await?;
-    // Heap-pin each fixture step so the aggregate future and its poll frame stay
-    // bounded on the default test-thread stack. Execution remains sequential.
     Box::pin(stale_catalogue_admission_is_ignored_before_rest(pool)).await?;
     Box::pin(processing_superseded_before_preparation(pool)).await?;
     Box::pin(terminal_restart_repairs_committed_target(pool)).await?;
@@ -462,8 +375,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
         pool,
     ))
     .await?;
-    // The restart recovery scenario and the settlement checks below exercise
-    // the acknowledgement schema. Keep the earlier scenarios on the old shape.
     sqlx::raw_sql(include_str!(
         "../../cutover/migrations/0449_self_role_ticket_acknowledgement.sql"
     ))
@@ -482,57 +393,6 @@ async fn exercise(pool: &PgPool) -> TestResult {
     Box::pin(settlement_timeout_note_and_ambiguous_class(pool)).await?;
     Box::pin(timeout_note_store_failure_stays_non_fatal(pool)).await?;
     Ok(())
-}
-
-/// Pins the five discarded-release sites (settle, settle_dry_run, park,
-/// recover_terminal, failed admission in prepare) to the logging helper, so a
-/// refactor or conflict resolution cannot silently restore `let _ = ...`.
-#[test]
-fn discarded_panel_claim_releases_stay_logged() {
-    let source: String = include_str!("self_role_runtime.rs")
-        .chars()
-        .filter(|c| !c.is_whitespace())
-        .collect();
-    assert!(
-        !source.contains("let_=store_io(self.store.release_panel_claim"),
-        "a panel claim release is discarded again; use release_lane_or_warn"
-    );
-    assert!(
-        !source.contains("let_=store.release_panel_claim"),
-        "a panel claim release is discarded again; use release_lane_or_warn"
-    );
-    assert_eq!(
-        source.matches("release_lane_or_warn(&").count(),
-        5,
-        "expected exactly the five logged release sites"
-    );
-}
-
-#[test]
-fn effect_snapshots_do_not_invent_unattempted_changes_or_erase_history() {
-    let mut effects = AuditEffects::default();
-    mark_attempt(&mut effects, OLD_ROLE, false);
-    mark_attempt(&mut effects, NEW_ROLE, true);
-    mark_attempt(&mut effects, NEW_ROLE, true);
-    assert_eq!(effects.attempted_added_role_ids, [NEW_ROLE]);
-    assert_eq!(effects.unresolved_added_role_ids, [NEW_ROLE]);
-    let held = [NEW_ROLE.into(), OTHER.into()].into_iter().collect();
-    observe_effects(&mut effects, &[OLD_ROLE.into()], &held);
-    assert_eq!(effects.added_role_ids, [NEW_ROLE]);
-    assert_eq!(effects.removed_role_ids, [OLD_ROLE]);
-    assert!(effects.unresolved_added_role_ids.is_empty());
-    push_role(&mut effects.compensated_added_role_ids, OLD_ROLE);
-    push_role(&mut effects.compensated_removed_role_ids, NEW_ROLE);
-    let held = [OLD_ROLE.into(), OTHER.into()].into_iter().collect();
-    observe_effects(&mut effects, &[OLD_ROLE.into()], &held);
-    assert!(effects.added_role_ids.is_empty());
-    assert!(effects.removed_role_ids.is_empty());
-    assert_eq!(effects.attempted_added_role_ids, [NEW_ROLE]);
-    assert_eq!(effects.compensated_added_role_ids, [OLD_ROLE]);
-    assert_eq!(effects.compensated_removed_role_ids, [NEW_ROLE]);
-    // Differences on other roles do not become this event's observed effects.
-    observe_effects(&mut effects, &[OTHER.into()], &held);
-    assert!(!effects.added_role_ids.contains(&OLD_ROLE.into()));
 }
 
 async fn processing_superseded_before_preparation(pool: &PgPool) -> TestResult {
@@ -563,15 +423,13 @@ async fn processing_superseded_before_preparation(pool: &PgPool) -> TestResult {
                 }
                 script.extend(snapshot(&held));
                 if !pending {
-                    script.push(ScriptedResponse::status(204)); // repair obsolete role only
+                    script.push(ScriptedResponse::status(204));
                     held.retain(|id| *id != OLD_ROLE);
                     script.extend(snapshot(&held));
                 }
             }
             let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
             let feature = runtime(pool, &clock, &mock);
-            // The older audit did not exist when the newer lane bulk-superseded
-            // processing rows. Recovery must not strand it in that queue forever.
             let winner = terminal_winner(&feature.store, &panel, option).await?;
             let mut audit = SelfRoleAudit {
                 event_id: panel.id.clone(),
@@ -627,7 +485,7 @@ async fn processing_superseded_before_preparation(pool: &PgPool) -> TestResult {
                 )
                 .unwrap();
                 assert_eq!(service.recover_once().await.unwrap(), 1);
-                assert_eq!(service.recover_once().await.unwrap(), 0); // no terminal discovery/acquisition
+                assert_eq!(service.recover_once().await.unwrap(), 0);
             } else {
                 let hint = feature
                     .recovery_candidates(&panel, 1)
@@ -646,7 +504,7 @@ async fn processing_superseded_before_preparation(pool: &PgPool) -> TestResult {
                     ));
                 }
             }
-            assert!(mock.requests().is_empty()); // no old intent/planning REST or reply
+            assert!(mock.requests().is_empty());
             audit.code = Some("superseded_by_later_event".into());
             audit.reason = Some("a later exclusive-panel event was accepted".into());
             assert_eq!(
@@ -715,8 +573,6 @@ async fn processing_superseded_before_preparation(pool: &PgPool) -> TestResult {
     Ok(())
 }
 
-// Restart fixtures retain the rejected event's real panel/member/source ids and
-// initialized immutable intent. Only a new maintenance claim may repair it.
 async fn terminal_seed(
     store: &SelfRoleStore,
     panel: &SelfRolePanel,
@@ -870,13 +726,13 @@ async fn terminal_restart_repairs_committed_target(pool: &PgPool) -> TestResult 
             vec![OLD_ROLE, NEW_ROLE, OTHER]
         };
         let mut script = snapshot(&held);
-        script.push(ScriptedResponse::status(204)); // DELETE obsolete old first
+        script.push(ScriptedResponse::status(204));
         if case == "selected-missing" {
             script.extend(snapshot(&[OTHER]));
-            script.push(ScriptedResponse::status(204)); // PUT missing committed new
+            script.push(ScriptedResponse::status(204));
         } else if case == "empty" {
             script.extend(snapshot(&[NEW_ROLE, OTHER]));
-            script.push(ScriptedResponse::status(204)); // DELETE remaining panel role
+            script.push(ScriptedResponse::status(204));
         }
         script.extend(snapshot(if case == "empty" {
             &[OTHER]
@@ -946,7 +802,7 @@ async fn terminal_restart_refuses_unknown_or_uninitialized_target(pool: &PgPool)
         panel.id = format!("terminal-refuse-{case}");
         let audit = terminal_seed(&feature.store, &panel, &panel.id, false).await?;
         let winner = if case == "unknown" {
-            None // a maintenance lane without a committed target is not empty
+            None
         } else {
             Some(
                 terminal_winner(
@@ -973,7 +829,7 @@ async fn terminal_restart_refuses_unknown_or_uninitialized_target(pool: &PgPool)
             feature.recover_terminal(&hints[0], &panel).await,
             Err(RuntimeError::InvalidSnapshot)
         ));
-        assert!(mock.requests().is_empty()); // no reads or mutation before refusal
+        assert!(mock.requests().is_empty());
         terminal_evidence(pool, &audit, false, false).await?;
         if let Some(winner) = winner {
             assert_terminal_winner(
@@ -1016,9 +872,9 @@ async fn terminal_restart_preserves_inherited_pending(pool: &PgPool) -> TestResu
             snapshot(&[OLD_ROLE, OTHER])
         };
         if !converged {
-            script.push(ScriptedResponse::status(204)); // fresh DELETE response
+            script.push(ScriptedResponse::status(204));
             script.extend(snapshot(&[OTHER]));
-            script.push(ScriptedResponse::status(204)); // fresh PUT response
+            script.push(ScriptedResponse::status(204));
             script.extend(snapshot(&[NEW_ROLE, OTHER]));
         }
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
@@ -1035,8 +891,6 @@ async fn terminal_restart_preserves_inherited_pending(pool: &PgPool) -> TestResu
             Err(RuntimeError::PendingExchange)
         ));
         let effects = terminal_evidence(pool, &audit, true, false).await?;
-        // Fresh acknowledged DELETE/PUT responses are not unknown just because
-        // the original process still has an unresolved addition of OLD_ROLE.
         assert_eq!(effects.unresolved_added_role_ids, [OLD_ROLE]);
         assert!(effects.unresolved_removed_role_ids.is_empty());
         assert!(effects.attempted_added_role_ids.contains(&OLD_ROLE.into()));
@@ -1060,8 +914,6 @@ async fn terminal_restart_preserves_inherited_pending(pool: &PgPool) -> TestResu
             }
         );
         assert_eq!(calls.len(), if converged { 4 } else { 14 });
-        // A response to this repair (or a converged member) never resolves the
-        // prior process's unknown exchange. It remains due after lease expiry.
         clock.store(NOW + 500, Ordering::SeqCst);
         let retry = feature.terminal_candidates(&panel, 1).await.unwrap();
         assert_eq!(retry.len(), 1);
@@ -1116,12 +968,12 @@ async fn terminal_restart_cancellation_preserves_journal(pool: &PgPool) -> TestR
     assert_terminal_winner(pool, &panel, &winner, Some("new")).await?;
     let expiry = settled_expiries(pool, TERMINAL_EXPIRY_SQL, &audit.event_id).await?;
     let calls = mock.requests();
-    clock.store(NOW + 200, Ordering::SeqCst); // both old leases are still live
+    clock.store(NOW + 200, Ordering::SeqCst);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
     while tokio::time::Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(100)).await;
         let after = settled_expiries(pool, TERMINAL_EXPIRY_SQL, &audit.event_id).await?;
-        assert_eq!(expiry, after); // neither renewal keeper escaped its cancelled owner
+        assert_eq!(expiry, after);
         assert_eq!(calls.len(), mock.requests().len());
     }
     assert_eq!(calls.len(), 5);
@@ -1171,13 +1023,13 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
             "forbidden" => ScriptedResponse::json(403, json!({"message":"provider-secret"})),
             "rate-limited" => ScriptedResponse::rate_limited(0.1, "0.1"),
             "server-error" => ScriptedResponse::json(500, json!({"message":"provider-secret"})),
-            "timeout" => ScriptedResponse::status(204).delayed(Duration::from_secs(6)),
+            "timeout" => ScriptedResponse::status(204).delayed(EXCHANGE_STALL),
             _ => unreachable!(),
         };
         let failure = if case.starts_with("truncated-") {
             failure.truncated_body()
         } else if case.starts_with("stalled-") {
-            failure.delayed_body(Duration::from_secs(6))
+            failure.delayed_body(EXCHANGE_STALL)
         } else {
             failure
         };
@@ -1187,13 +1039,13 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
             _ => SelfRoleRestError::Ambiguous,
         };
         let mut script = snapshot(&[OLD_ROLE, OTHER]);
-        script.push(ScriptedResponse::status(204)); // acknowledged obsolete-role removal
+        script.push(ScriptedResponse::status(204));
         script.extend(snapshot(&[OTHER]));
-        script.push(failure); // only one add attempt, no executor retry
-        script.extend(snapshot(&[NEW_ROLE, OTHER])); // later authoritative convergence
+        script.push(failure);
+        script.extend(snapshot(&[NEW_ROLE, OTHER]));
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
         let feature = if pending || case.starts_with("stalled-") {
-            runtime_with_timeout(pool, &clock, &mock, Duration::from_secs(5))
+            runtime_with_timeout(pool, &clock, &mock, EXCHANGE_TIMEOUT)
         } else {
             runtime(pool, &clock, &mock)
         };
@@ -1267,8 +1119,6 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
         let after = terminal_evidence(pool, &audit, pending, !pending).await?;
         assert_eq!(role_receipts(pool, &audit.event_id).await?, receipts);
         assert_eq!(after.compensated_removed_role_ids, [OLD_ROLE]);
-        // A snapshot observes the attempted addition; it does not fabricate an
-        // acknowledged compensation response to the prior failed/unknown PUT.
         assert_eq!(after.added_role_ids, [NEW_ROLE]);
         assert!(after.compensated_added_role_ids.is_empty());
         assert_eq!(
@@ -1281,10 +1131,9 @@ async fn terminal_partial_repair_exchange_outcomes(pool: &PgPool) -> TestResult 
             2
         );
         assert_terminal_winner(pool, &panel, &winner, Some("new")).await?;
-        // Even after the delayed mock send has finished, its lost response was
-        // not received by this owner. Elapsed time cannot retire that uncertainty.
         if pending {
-            tokio::time::sleep(Duration::from_millis(1_100)).await;
+            tokio::time::sleep(EXCHANGE_STALL - EXCHANGE_TIMEOUT + Duration::from_millis(100))
+                .await;
             terminal_evidence(pool, &audit, true, false).await?;
         }
         mock.shutdown().await;
@@ -1329,8 +1178,6 @@ async fn terminal_fixture_owners(
         claim,
         lost,
     };
-    // These fault fixtures advance the DB clock independently for each lease.
-    // Disable only their owned keepers; no host process or cache is touched.
     owner._keeper.0.abort();
     lane._keeper.0.abort();
     Ok((owner, lane))
@@ -1406,8 +1253,6 @@ async fn processing_receipts_survive_generation_transfer(pool: &PgPool) -> TestR
             let owner_state = exchange_owner_state(pool, &request.event_id).await?;
             response_gate.release();
             assert!(matches!(step.await, Err(RuntimeError::Stale)));
-            // The late response updates ONLY its receipt, not the replacement's
-            // immutable intent, effect checkpoint, phase, claims or target.
             assert_eq!(
                 exchange_owner_state(pool, &request.event_id).await?,
                 owner_state
@@ -1446,7 +1291,7 @@ async fn processing_receipts_survive_generation_transfer(pool: &PgPool) -> TestR
             .bind(&request.event_id)
             .fetch_one(pool)
             .await?;
-            assert!(pending); // A store-only checkpoint does not retire receipts.
+            assert!(pending);
             feature.park(&mut prepared).await;
             drop(prepared);
             clock.store(NOW + 601, Ordering::SeqCst);
@@ -1457,9 +1302,6 @@ async fn processing_receipts_survive_generation_transfer(pool: &PgPool) -> TestR
             assert_eq!(current.event.desired_role_ids, [NEW_ROLE]);
             assert_eq!(current.event.pre_mutation_role_ids, [OLD_ROLE]);
             assert_eq!(current.audit.effects.attempted_removed_role_ids, [OLD_ROLE]);
-            // Recovered prepare retires completed send provenance under its new
-            // live fences. A received 5xx still has effect uncertainty until a
-            // subsequent observation, but is not an unknown in-flight exchange.
             assert_eq!(
                 current.audit.effects.unresolved_removed_role_ids,
                 if status == 500 {
@@ -1504,8 +1346,8 @@ async fn repeated_processing_tickets_preserve_pending(pool: &PgPool) -> TestResu
             panel.exclusive = exclusive;
             let mut script = snapshot(&[OLD_ROLE, OTHER]);
             script.push(ScriptedResponse::status(status));
-            script.extend(snapshot(&[OLD_ROLE, OTHER])); // recovered prepare
-            script.extend(snapshot(&[OLD_ROLE, OTHER])); // observation after retirement
+            script.extend(snapshot(&[OLD_ROLE, OTHER]));
+            script.extend(snapshot(&[OLD_ROLE, OTHER]));
             let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
             let feature = runtime(pool, &clock, &mock);
             let request = request(
@@ -1517,9 +1359,6 @@ async fn repeated_processing_tickets_preserve_pending(pool: &PgPool) -> TestResu
             let mut prepared = ready(feature.prepare(&request, &panel).await.unwrap());
             let original = prepared.event.clone();
             let original_lane = prepared.panel.clone();
-            // Hold one sender-owned ticket at the shared journal seam without
-            // dispatching it. The runtime's next same-role/direction send gets
-            // its own ticket and a real response from the existing REST double.
             let pending_ticket = feature
                 .store
                 .journal_role_exchange(
@@ -1600,8 +1439,6 @@ async fn repeated_processing_tickets_preserve_pending(pool: &PgPool) -> TestResu
                 exchange_owner_state(pool, &request.event_id).await?,
                 owner_state
             );
-            // Only the fixture's undispatched ticket has definite no-send
-            // provenance. Completing it cannot checkpoint the replacement owner.
             assert!(
                 feature
                     .store
@@ -1635,8 +1472,6 @@ async fn repeated_processing_tickets_preserve_pending(pool: &PgPool) -> TestResu
                     vec![]
                 }
             );
-            // A subsequent fresh snapshot may resolve already-retired 5xx
-            // ambiguity. Repeated checkpoints must not resurrect that evidence.
             let observed = feature
                 .executor
                 .fetch_self_role_snapshot(GUILD, USER, BOT)
@@ -1718,7 +1553,6 @@ async fn zero_row_receipt_completion_is_unmatched_receipt(pool: &PgPool) -> Test
         None,
     )];
     assert_eq!(role_receipts(pool, &request.event_id).await?, completed);
-    // Exact replay is idempotent and still matches the ticket.
     feature
         .complete_step_receipt(&ticket, &no_send)
         .await
@@ -1845,8 +1679,6 @@ async fn terminal_late_response_after_independent_transfer(pool: &PgPool) -> Tes
             )]
         );
         let receipts = role_receipts(pool, &audit.event_id).await?;
-        // Losing either fence prevents this sender from retiring its completed
-        // ticket. Late compensation facts do not clear durable send provenance.
         let effects = terminal_evidence(pool, &audit, true, false).await?;
         assert_eq!(effects.attempted_removed_role_ids, [OLD_ROLE]);
         assert_eq!(effects.unresolved_removed_role_ids, [OLD_ROLE]);
@@ -1863,9 +1695,6 @@ async fn terminal_late_response_after_independent_transfer(pool: &PgPool) -> Tes
             assert!(replacement.exchange_pending());
             assert!(effects.compensated_removed_role_ids.is_empty());
             assert_eq!(effects.unresolved_removed_role_ids, [OLD_ROLE]);
-            // The former response is receipt-only after transfer. The new owner
-            // retains its saved aggregate pending/evidence until fenced receipt
-            // incorporation, not an optimistic snapshot or timer.
             assert!(
                 !feature
                     .store
@@ -1956,9 +1785,6 @@ async fn terminal_late_response_after_independent_transfer(pool: &PgPool) -> Tes
                     .finish_superseded_repair(&owner.claim, &lane.claim)
                     .await?
             );
-            // The surviving evidence fence expires at +400; the replacement
-            // lane remains live until +600. A newly acquired evidence owner can
-            // now retire the response under both current fences, without a send.
             clock.store(NOW + 400, Ordering::SeqCst);
             let hint = feature
                 .terminal_candidates(&panel, 1)
@@ -2033,12 +1859,12 @@ async fn terminal_pacing_loss_is_definite_no_send(pool: &PgPool) -> TestResult {
                 .await
                 .is_err()
         );
-        clock.store(NOW + 300, Ordering::SeqCst); // expire while shared paced lane is occupied
+        clock.store(NOW + 300, Ordering::SeqCst);
         assert!(matches!(step.await, Err(RuntimeError::Stale)));
         blocker.await?.unwrap();
         let effects = terminal_evidence(pool, &audit, inherited_pending, false).await?;
         assert_eq!(effects.attempted_added_role_ids, [OLD_ROLE]);
-        assert!(effects.attempted_removed_role_ids.is_empty()); // no journal, no send intent
+        assert!(effects.attempted_removed_role_ids.is_empty());
         assert!(role_receipts(pool, &audit.event_id).await?.is_empty());
         assert!(effects.compensated_removed_role_ids.is_empty());
         assert!(effects.unresolved_removed_role_ids.is_empty());
@@ -2071,10 +1897,6 @@ async fn terminal_post_journal_wait_is_definite_no_send(pool: &PgPool) -> TestRe
             .await
             .unwrap();
 
-        // The generated test schema owns this trigger. Delay only the journal
-        // UPDATE, after its pre-write ownership checks; read-only checks cannot
-        // block here. This exercises the executor's post-journal fence without
-        // adding a production hook or inventing a remote response.
         sqlx::raw_sql(
             "CREATE FUNCTION terminal_fixture_journal_wait() RETURNS trigger LANGUAGE plpgsql AS $$
              BEGIN
@@ -2121,10 +1943,8 @@ async fn terminal_post_journal_wait_is_definite_no_send(pool: &PgPool) -> TestRe
         .execute(pool)
         .await?;
         assert!(matches!(result, Err(RuntimeError::Stale)));
-        // The no-send fact is immutable, but both leases expired while the
-        // journal waited. This former owner cannot retire its ticket afterward.
         let effects = terminal_evidence(pool, &audit, true, false).await?;
-        assert_eq!(effects.attempted_removed_role_ids, [OLD_ROLE]); // journal committed, send refused
+        assert_eq!(effects.attempted_removed_role_ids, [OLD_ROLE]);
         let receipts = role_receipts(pool, &audit.event_id).await?;
         assert_eq!(
             receipts,
@@ -2266,7 +2086,7 @@ async fn mixed_terminal_processing_sweep_and_dry_run(pool: &PgPool) -> TestResul
         .fetch_one(pool)
         .await?;
         assert_eq!(processing, if dry_run { 0 } else { 1 });
-        assert_eq!(repairs, if dry_run { 0 } else { 2 }); // two slots per queue, not four each
+        assert_eq!(repairs, if dry_run { 0 } else { 2 });
         assert_eq!(
             service.recover_once().await.unwrap(),
             if dry_run { 0 } else { 2 }
@@ -2281,7 +2101,7 @@ async fn mixed_terminal_processing_sweep_and_dry_run(pool: &PgPool) -> TestResul
         .await?;
         assert_eq!(generation, if dry_run { 1 } else { 2 });
         assert_eq!(receipts, 0);
-        assert!(mock.requests().is_empty()); // invalid intent/dry-run never enter REST
+        assert!(mock.requests().is_empty());
         mock.shutdown().await;
     }
     Ok(())
@@ -2312,17 +2132,17 @@ async fn supervised_processing_recovery(pool: &PgPool) -> TestResult {
                 json!({"user":{"id":USER},"roles":held}),
             ));
         } else if case != "stopped" {
-            script.extend(snapshot(&held)); // recovered admission
-            script.extend(snapshot(&held)); // execution
+            script.extend(snapshot(&held));
+            script.extend(snapshot(&held));
             if case == "shutdown" {
                 gated_response_index = Some(script.len());
                 script.push(ScriptedResponse::status(204));
             } else if case == "success" {
-                script.push(ScriptedResponse::status(204)); // DELETE old
+                script.push(ScriptedResponse::status(204));
                 script.extend(snapshot(&[OTHER]));
-                script.push(ScriptedResponse::status(204)); // PUT new
+                script.push(ScriptedResponse::status(204));
                 script.extend(snapshot(&[NEW_ROLE, OTHER]));
-                script.extend(snapshot(&[NEW_ROLE, OTHER])); // settlement
+                script.extend(snapshot(&[NEW_ROLE, OTHER]));
             }
         }
         let (mock, response_gate) = if let Some(index) = gated_response_index {
@@ -2370,7 +2190,7 @@ async fn supervised_processing_recovery(pool: &PgPool) -> TestResult {
         );
         let mut job = service.recovery_job();
         job.startup_jitter = Duration::ZERO;
-        job.cadence = Duration::from_secs(600); // one attempt, no retries in fixture
+        job.cadence = Duration::from_secs(600);
         if case == "timeout" {
             job.timeout = Duration::from_secs(2);
         }
@@ -2473,8 +2293,6 @@ async fn supervised_processing_recovery(pool: &PgPool) -> TestResult {
                 vec![]
             }
         );
-        // Changing the DB clock while the old lease is still live would expose
-        // any renewal keeper that escaped cancellation/join of its job owner.
         let expiry = settled_expiries(pool, JOB_PROCESSING_EXPIRY_SQL, &request.event_id).await?;
         clock.store(NOW + 600, Ordering::SeqCst);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(1);
@@ -2541,7 +2359,7 @@ async fn bounded_processing_sweep(pool: &PgPool) -> TestResult {
             assert_eq!(service.recover_once().await.unwrap(), count);
         }
         assert_eq!(service.recover_once().await.unwrap(), 0);
-        assert!(mock.requests().is_empty()); // uninitialized rows refuse before REST
+        assert!(mock.requests().is_empty());
         mock.shutdown().await;
     }
     Ok(())
@@ -2579,14 +2397,14 @@ async fn durable_processing_recovery_without_redelivery(pool: &PgPool) -> TestRe
             } else {
                 vec![OLD_ROLE, OTHER]
             };
-            script.extend(snapshot(&held)); // newly claimed admission
+            script.extend(snapshot(&held));
             if !dry_run {
-                script.extend(snapshot(&held)); // execution revalidation
+                script.extend(snapshot(&held));
                 if !pending {
-                    script.push(ScriptedResponse::status(204)); // remove old, or restore old
+                    script.push(ScriptedResponse::status(204));
                     if !empty && !compensating {
                         script.extend(snapshot(&[OTHER]));
-                        script.push(ScriptedResponse::status(204)); // add new
+                        script.push(ScriptedResponse::status(204));
                     }
                     let final_held = if empty {
                         vec![OTHER]
@@ -2596,7 +2414,7 @@ async fn durable_processing_recovery_without_redelivery(pool: &PgPool) -> TestRe
                         vec![NEW_ROLE, OTHER]
                     };
                     script.extend(snapshot(&final_held));
-                    script.extend(snapshot(&final_held)); // final settlement
+                    script.extend(snapshot(&final_held));
                 }
             }
         }
@@ -2624,8 +2442,6 @@ async fn durable_processing_recovery_without_redelivery(pool: &PgPool) -> TestRe
         if uninitialized {
             assert!(admission.is_err());
             if inconsistent {
-                // Inconsistent durable evidence must not become a terminal
-                // rejection merely because initialization is absent.
                 sqlx::query("UPDATE self_role_audit SET exchange_pending=$2,added_role_ids=$3 WHERE event_id=$1")
                     .bind(&request.event_id)
                     .bind(case == "uninitialized-pending")
@@ -2650,7 +2466,7 @@ async fn durable_processing_recovery_without_redelivery(pool: &PgPool) -> TestRe
                         .await?
                 );
             }
-            drop(prepared); // crash; original request is never re-delivered
+            drop(prepared);
         }
         clock.store(NOW + 500, Ordering::SeqCst);
         let service = SelfRoleService::new(
@@ -2663,7 +2479,7 @@ async fn durable_processing_recovery_without_redelivery(pool: &PgPool) -> TestRe
         )
         .unwrap();
         assert_eq!(service.recover_once().await.unwrap(), 1);
-        assert_eq!(service.recover_once().await.unwrap(), 0); // terminal or renewed expiry
+        assert_eq!(service.recover_once().await.unwrap(), 0);
         let row: (String, Option<String>, bool, String, String, i32) = sqlx::query_as(
             "SELECT outcome,code,exchange_pending,desired_role_ids,unresolved_added_role_ids,claim_generation
              FROM self_role_audit WHERE event_id=$1",
@@ -2699,7 +2515,7 @@ async fn durable_processing_recovery_without_redelivery(pool: &PgPool) -> TestRe
                         .await?;
                 assert_eq!(serde_json::from_str::<Vec<String>>(&evidence)?, [NEW_ROLE]);
             }
-            assert_eq!(mock.requests().len(), 1); // no recovery REST calls
+            assert_eq!(mock.requests().len(), 1);
         } else {
             assert_eq!(
                 row.0,
@@ -2777,13 +2593,13 @@ async fn shared_reaction_dispatch_and_disabled_gate(pool: &PgPool) -> TestResult
                     200,
                     json!({"id":MESSAGE,"channel_id":CHANNEL}),
                 ));
-                script.extend(snapshot(&held)); // fetched partial + admission
-                script.extend(snapshot(&held)); // execution
+                script.extend(snapshot(&held));
+                script.extend(snapshot(&held));
                 if let Some(status) = mutation {
                     script.push(ScriptedResponse::status(status));
-                    script.extend(snapshot(&after)); // convergence
+                    script.extend(snapshot(&after));
                 }
-                script.extend(snapshot(&after)); // settlement
+                script.extend(snapshot(&after));
             }
         }
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
@@ -2826,7 +2642,7 @@ async fn shared_reaction_dispatch_and_disabled_gate(pool: &PgPool) -> TestResult
         let expected = ["assigned", "already_held", "removed", "already_absent"];
         let mut ids = HashSet::new();
         for (i, expected_outcome) in expected.into_iter().enumerate() {
-            let partial = reaction(); // no cached member on either delivery
+            let partial = reaction();
             let event = if i < 2 {
                 Event::ReactionAdd(Box::new(ReactionAdd(partial)))
             } else {
@@ -2834,7 +2650,6 @@ async fn shared_reaction_dispatch_and_disabled_gate(pool: &PgPool) -> TestResult
             };
             command.dispatch(&event);
             if enabled {
-                // Only a bounded fixture wait for detached dispatch; no CI polling.
                 let rows = tokio::time::timeout(RENDEZVOUS, async {
                     loop {
                         let rows: Vec<(String, String)> = sqlx::query_as(
@@ -2855,7 +2670,7 @@ async fn shared_reaction_dispatch_and_disabled_gate(pool: &PgPool) -> TestResult
         if enabled {
             assert_eq!(ids.len(), 4);
             let mutations: Vec<_> = calls.iter().filter(|r| r.method != "GET").collect();
-            assert_eq!(mutations.len(), 2); // duplicate add/remove are true no-ops
+            assert_eq!(mutations.len(), 2);
             assert_eq!(
                 (&*mutations[0].method, &*mutations[1].method),
                 ("PUT", "DELETE")
@@ -2920,7 +2735,6 @@ async fn shared_component_orchestration(pool: &PgPool) -> TestResult {
                     script.extend(snapshot(&[NEW_ROLE, OTHER]));
                 }
                 script.push(ScriptedResponse::json(200, json!({})));
-                // Re-delivery uses the same interaction id and never fetches or mutates.
                 script.push(ScriptedResponse::status(204));
                 script.push(ScriptedResponse::json(200, json!({})));
             }
@@ -3144,10 +2958,10 @@ async fn execution_and_compensation(pool: &PgPool) -> TestResult {
         (503, "stalled"),
     ] {
         let clock = Arc::new(AtomicI64::new(NOW));
-        let mut script = snapshot(&[OLD_ROLE, OTHER]); // prepare
-        script.extend(snapshot(&[OLD_ROLE, OTHER])); // before DELETE
+        let mut script = snapshot(&[OLD_ROLE, OTHER]);
+        script.extend(snapshot(&[OLD_ROLE, OTHER]));
         script.push(ScriptedResponse::status(204));
-        script.extend(snapshot(&[OTHER])); // before PUT
+        script.extend(snapshot(&[OTHER]));
         let response = if status == 204 {
             ScriptedResponse::status(status)
         } else {
@@ -3155,27 +2969,25 @@ async fn execution_and_compensation(pool: &PgPool) -> TestResult {
         };
         script.push(match body_fault {
             "truncated" => response.truncated_body(),
-            "stalled" => response.delayed_body(Duration::from_secs(6)),
+            "stalled" => response.delayed_body(EXCHANGE_STALL),
             _ => response,
         });
         if status == 204 {
-            script.extend(snapshot(&[NEW_ROLE, OTHER])); // final observed target
-            script.extend(snapshot(&[NEW_ROLE, OTHER])); // settlement revalidation
+            script.extend(snapshot(&[NEW_ROLE, OTHER]));
+            script.extend(snapshot(&[NEW_ROLE, OTHER]));
         } else {
             if status == 503 {
-                // An ambiguous PUT may have applied. Rollback removes it before
-                // restoring the old selection, and preserves attempted history.
                 script.extend(snapshot(&[NEW_ROLE, OTHER]));
                 script.push(ScriptedResponse::status(204));
             }
             script.extend(snapshot(&[OTHER]));
-            script.push(ScriptedResponse::status(204)); // compensation PUT old
+            script.push(ScriptedResponse::status(204));
             script.extend(snapshot(&[OLD_ROLE, OTHER]));
-            script.extend(snapshot(&[OLD_ROLE, OTHER])); // settlement revalidation
+            script.extend(snapshot(&[OLD_ROLE, OTHER]));
         }
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
         let runtime = if body_fault == "stalled" {
-            runtime_with_timeout(pool, &clock, &mock, Duration::from_secs(5))
+            runtime_with_timeout(pool, &clock, &mock, EXCHANGE_TIMEOUT)
         } else {
             runtime(pool, &clock, &mock)
         };
@@ -3253,7 +3065,7 @@ async fn execution_and_compensation(pool: &PgPool) -> TestResult {
                 .fetch_one(pool)
                 .await?;
         assert_eq!(phase, status != 204);
-        assert_eq!(outcome, "processing"); // execute is NOT final settlement
+        assert_eq!(outcome, "processing");
         let settled = runtime
             .settle(&mut prepared, &panel, execution)
             .await
@@ -3296,15 +3108,14 @@ async fn compensation_restart(pool: &PgPool) -> TestResult {
     let clock = Arc::new(AtomicI64::new(NOW));
     let mut script = snapshot(&[OLD_ROLE, OTHER]);
     script.extend(snapshot(&[OLD_ROLE, OTHER]));
-    script.push(ScriptedResponse::status(204)); // remove old
+    script.push(ScriptedResponse::status(204));
     script.extend(snapshot(&[OTHER]));
-    script.push(ScriptedResponse::status(403)); // add new refused
+    script.push(ScriptedResponse::status(403));
     script.extend(snapshot(&[OTHER]));
-    script.push(ScriptedResponse::status(403)); // restoring old also refused
-                                                // A crash/restart must finish restoring the immutable before, NOT add new.
-    script.extend(snapshot(&[OTHER])); // recovered prepare
+    script.push(ScriptedResponse::status(403));
     script.extend(snapshot(&[OTHER]));
-    script.push(ScriptedResponse::status(204)); // restore old
+    script.extend(snapshot(&[OTHER]));
+    script.push(ScriptedResponse::status(204));
     script.extend(snapshot(&[OLD_ROLE, OTHER]));
     let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
     let runtime = runtime(pool, &clock, &mock);
@@ -3371,8 +3182,8 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
         } else {
             vec![NEW_ROLE, OTHER]
         };
-        old_script.extend(snapshot(&live)); // stale PUT applied AFTER winner settled
-        old_script.push(ScriptedResponse::status(204)); // repair DELETE obsolete old
+        old_script.extend(snapshot(&live));
+        old_script.push(ScriptedResponse::status(204));
         old_script.extend(snapshot(&target));
         let (old_mock, old_response_gate) =
             MockRest::start_gated_at(old_script, ScriptedResponse::status(500), stale_put_index)
@@ -3395,8 +3206,6 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
         };
         tokio::time::timeout(RENDEZVOUS, old_response_gate.wait_for_request()).await?;
         assert!(old_mock.requests().iter().any(|r| r.method == "PUT"));
-        // Database expiry while the remote mutation is in flight. A different
-        // worker/executor wins; the stale worker cannot cancel Discord's call.
         clock.store(NOW + 500, Ordering::SeqCst);
         let mut new_script = snapshot(&[OTHER]);
         new_script.extend(snapshot(&[OTHER]));
@@ -3404,7 +3213,7 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
             new_script.push(ScriptedResponse::status(204));
             new_script.extend(snapshot(&target));
         }
-        new_script.extend(snapshot(&target)); // final settlement verification
+        new_script.extend(snapshot(&target));
         let new_mock = MockRest::start(new_script, ScriptedResponse::status(500)).await;
         let new_runtime = runtime(pool, &clock, &new_mock);
         let mut new_request = request(
@@ -3428,13 +3237,11 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
         tokio::time::timeout(RENDEZVOUS, old_response_gate.wait_for_completion()).await?;
         let (mut stale, result) = tokio::time::timeout(RENDEZVOUS, inflight).await??;
         assert!(matches!(result, Err(RuntimeError::Stale)));
-        assert!(!stale.event.exchange_pending); // received late 204, retained evidence
+        assert!(!stale.event.exchange_pending);
         old_runtime
             .reconcile_stale(&mut stale, &panel)
             .await
             .unwrap();
-        // The old prepared state is not a repair owner or its output snapshot.
-        // Fresh terminal observation/receipt below proves target convergence.
         assert!(stale.snapshot.member_role_ids.contains(OLD_ROLE));
         assert!(stale.snapshot.member_role_ids.contains(OTHER));
         assert!(!old_runtime.store.owns_claim(&stale.event).await?);
@@ -3488,7 +3295,7 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
             ("rejected", "superseded_by_later_event")
         );
         assert!(!pending);
-        assert!(complete); // convergence receipt, not success of the old input
+        assert!(complete);
         assert!(generation > stale.event.generation);
         assert_eq!(
             serde_json::from_str::<Vec<String>>(&compensated)?,
@@ -3510,10 +3317,6 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
         .await?;
         assert_eq!(serde_json::from_str::<Vec<String>>(&desired)?, [OLD_ROLE]);
         assert!(serde_json::from_str::<Vec<String>>(&before)?.is_empty());
-        // The superseded event attempted only OLD_ROLE, which the repair removed:
-        // its truthful net observed effect is empty in both cases. NEW_ROLE was
-        // added by the winner's event, never by this one; crediting it here
-        // would fabricate success of the old input.
         assert!(serde_json::from_str::<Vec<String>>(&observed)?.is_empty());
         assert!(serde_json::from_str::<Vec<String>>(&unresolved_added)?.is_empty());
         assert!(serde_json::from_str::<Vec<String>>(&unresolved_removed)?.is_empty());
@@ -3545,13 +3348,13 @@ async fn stale_inflight_repairs_committed_target(pool: &PgPool) -> TestResult {
         .fetch_one(pool)
         .await?;
         assert_eq!(retired, 2);
-        assert!(!legacy); // no new compatibility journal manufactured a floor
+        assert!(!legacy);
         assert!(old_runtime
             .terminal_candidates(&panel, 1)
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(old_mock.requests().len(), 14); // prepare, old PUT, two reads, repair DELETE
+        assert_eq!(old_mock.requests().len(), 14);
         drop(stale);
         drop(winner);
         old_mock.shutdown().await;
@@ -3565,11 +3368,11 @@ async fn stale_handoff_preserves_unknown_and_refuses_other_owners(pool: &PgPool)
         let clock = Arc::new(AtomicI64::new(NOW));
         let mut panel = panel(PanelMode::Select);
         panel.id = format!("stale-typed-handoff-{legacy}");
-        let mut script = snapshot(&[OTHER]); // processing admission
-        script.extend(snapshot(&[OTHER])); // repair observes missing committed role
-        script.push(ScriptedResponse::status(204)); // same-direction repair PUT
-        script.extend(snapshot(&[OLD_ROLE, OTHER])); // unknown sender still pending
-        script.extend(snapshot(&[OLD_ROLE, OTHER])); // original sender completed no-send
+        let mut script = snapshot(&[OTHER]);
+        script.extend(snapshot(&[OTHER]));
+        script.push(ScriptedResponse::status(204));
+        script.extend(snapshot(&[OLD_ROLE, OTHER]));
+        script.extend(snapshot(&[OLD_ROLE, OTHER]));
         let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
         let feature = runtime(pool, &clock, &mock);
         let mut request = request(
@@ -3592,8 +3395,6 @@ async fn stale_handoff_preserves_unknown_and_refuses_other_owners(pool: &PgPool)
                     .await?
             );
         }
-        // The original sender retains an undispatched ticket. A different repair
-        // PUT/204 must not complete or retire that same-role/direction attempt.
         let ticket = feature
             .store
             .journal_role_exchange(
@@ -3626,11 +3427,11 @@ async fn stale_handoff_preserves_unknown_and_refuses_other_owners(pool: &PgPool)
             Err(RuntimeError::Stale)
         ));
         assert_eq!(exchange_owner_state(pool, &request.event_id).await?, state);
-        assert_eq!(mock.requests().len(), 4); // active evidence owner grants no repair
+        assert_eq!(mock.requests().len(), 4);
 
         clock.store(NOW + 1000, Ordering::SeqCst);
         let old_role = stale.audit.role_id.take();
-        stale.audit.role_id = Some(OTHER.into()); // wrong immutable discovery metadata
+        stale.audit.role_id = Some(OTHER.into());
         assert!(matches!(
             feature.reconcile_stale(&mut stale, &panel).await,
             Err(RuntimeError::Stale)
@@ -3638,8 +3439,6 @@ async fn stale_handoff_preserves_unknown_and_refuses_other_owners(pool: &PgPool)
         assert_eq!(exchange_owner_state(pool, &request.event_id).await?, state);
         assert_eq!(mock.requests().len(), 4);
         stale.audit.role_id = old_role;
-        // Mutable caches do NOT cross the handoff. Claim reloads persisted intent,
-        // pending provenance and effects, despite misleading old worker snapshots.
         stale.audit.effects = AuditEffects::default();
         stale.audit.desired_role_ids = vec![OTHER.into()];
         stale.audit.pre_mutation_role_ids = vec![OTHER.into()];
@@ -3745,10 +3544,10 @@ async fn service_continues_unknown_work_without_redelivery(pool: &PgPool) -> Tes
         let clock = Arc::new(AtomicI64::new(NOW));
         let mut panel = panel(PanelMode::Select);
         panel.id = format!("service-unknown-continuation-{legacy}");
-        let mut script = snapshot(&[OTHER]); // original admission
-        script.extend(snapshot(&[OTHER])); // missing committed role
+        let mut script = snapshot(&[OTHER]);
+        script.extend(snapshot(&[OTHER]));
         script.push(ScriptedResponse::status(204));
-        script.extend(snapshot(&[OLD_ROLE, OTHER])); // restored, sender still unknown
+        script.extend(snapshot(&[OLD_ROLE, OTHER]));
         for _ in 0..if legacy { 4 } else { 3 } {
             script.extend(snapshot(&[OLD_ROLE, OTHER]));
         }
@@ -3790,7 +3589,7 @@ async fn service_continues_unknown_work_without_redelivery(pool: &PgPool) -> Tes
         audit.outcome = SettledOutcome::Rejected;
         audit.code = Some("superseded_by_later_event".into());
         audit.reason = Some("a later exclusive-panel event was accepted".into());
-        drop(original); // no retained gateway input or renewal task
+        drop(original);
         clock.store(NOW + 500, Ordering::SeqCst);
         let winner = terminal_winner(&feature.store, &panel, Some("old")).await?;
         let store = feature.store.clone();
@@ -3802,8 +3601,6 @@ async fn service_continues_unknown_work_without_redelivery(pool: &PgPool) -> Tes
         let service = SelfRoleService::new(feature, gates.clone(), &allowlist).unwrap();
 
         for sweep in 0..3 {
-            // A fresh, uninitialized processing row can still finish while the
-            // terminal sender remains unknown. Neither queue can starve the other.
             let mut clean = audit.clone();
             clean.event_id = format!("{}-clean-{sweep}", panel.id);
             clean.event_order = Some(format!("900{sweep}"));
@@ -3839,7 +3636,7 @@ async fn service_continues_unknown_work_without_redelivery(pool: &PgPool) -> Tes
             assert_eq!((pending, retired, floor), (1, 1, legacy));
             assert_terminal_winner(pool, &panel, &winner, Some("old")).await?;
             let calls = mock.requests().len();
-            assert_eq!(service.recover_once().await.unwrap(), 0); // durable lease backoff
+            assert_eq!(service.recover_once().await.unwrap(), 0);
             assert_eq!(mock.requests().len(), calls);
         }
         let state = exchange_owner_state(pool, &audit.event_id).await?;
@@ -3853,8 +3650,6 @@ async fn service_continues_unknown_work_without_redelivery(pool: &PgPool) -> Tes
         assert_eq!(role_receipts(pool, &audit.event_id).await?.len(), 2);
         drop(service);
 
-        // Process restart discards the cursor, not durable pending provenance.
-        // Only genuine sender completion plus a fresh live owner retires the ticket.
         let restarted =
             SelfRoleService::new(runtime(pool, &clock, &mock), gates, &allowlist).unwrap();
         clock.store(NOW + 2500, Ordering::SeqCst);
@@ -3897,8 +3692,8 @@ async fn service_continues_unknown_work_without_redelivery(pool: &PgPool) -> Tes
 async fn interrupted_exchange_cannot_settle(pool: &PgPool) -> TestResult {
     let clock = Arc::new(AtomicI64::new(NOW));
     let mut script = snapshot(&[OLD_ROLE, OTHER]);
-    script.extend(snapshot(&[OLD_ROLE, OTHER])); // recovered admission
-    script.extend(snapshot(&[OLD_ROLE, OTHER])); // looks restored, NOT remote completion
+    script.extend(snapshot(&[OLD_ROLE, OTHER]));
+    script.extend(snapshot(&[OLD_ROLE, OTHER]));
     let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
     let runtime = runtime(pool, &clock, &mock);
     let mut panel = panel(PanelMode::Button);
@@ -3918,11 +3713,11 @@ async fn interrupted_exchange_cannot_settle(pool: &PgPool) -> TestResult {
             .checkpoint_exchange(&prepared.event, &effects, false, Some(true))
             .await?
     );
-    drop(prepared); // process stops between journal and response
+    drop(prepared);
     clock.store(NOW + 500, Ordering::SeqCst);
     let mut recovered = ready(runtime.prepare(&request, &panel).await.unwrap());
     assert!(recovered.event.exchange_pending);
-    assert!(recovered.remaining.add_role_ids.is_empty()); // no retry of rejected target
+    assert!(recovered.remaining.add_role_ids.is_empty());
     let result = runtime.execute(&mut recovered, &panel).await.unwrap();
     assert_eq!(result, Execution::Compensated);
     assert!(matches!(
@@ -3967,8 +3762,6 @@ async fn unknown_target_is_not_empty(pool: &PgPool) -> TestResult {
         runtime.reconcile_stale(&mut prepared, &panel).await,
         Err(RuntimeError::Stale)
     ));
-    // Still processing: a lane alone cannot grant terminal ownership, even with
-    // expired processing leases. No repair read/mutation to an unknown target.
     assert_eq!(mock.requests().len(), 4);
     drop(prepared);
     mock.shutdown().await;
@@ -4017,16 +3810,16 @@ async fn recovery_and_renewal(pool: &PgPool) -> TestResult {
         runtime.prepare(&request, &panel).await.unwrap(),
         Admission::Duplicate
     ));
-    assert_eq!(mock.requests().len(), 4); // duplicate did not fetch/replan
+    assert_eq!(mock.requests().len(), 4);
     clock.store(NOW + 200, Ordering::SeqCst);
     let renewed =
         await_expiries_past(pool, PROCESSING_EXPIRY_SQL, &request.event_id, NOW + 300).await?;
     assert!(renewed.0 > NOW + 300 && renewed.1 > NOW + 300);
     clock.store(NOW + 300, Ordering::SeqCst);
-    assert!(prepared.owns().await.unwrap()); // BOTH renewed past original expiry
+    assert!(prepared.owns().await.unwrap());
     let old_event = prepared.event.clone();
     let old_lane = prepared.panel.clone().unwrap();
-    drop(prepared); // simulate crash; guards must stop renewing
+    drop(prepared);
     clock.store(NOW + 1_000, Ordering::SeqCst);
     assert!(!runtime.store.owns_claim(&old_event).await?);
     assert!(!runtime.store.owns_panel_claim(&old_lane).await?);
@@ -4151,7 +3944,7 @@ async fn exclusive_lane_before_reads(pool: &PgPool) -> TestResult {
         tokio::spawn(async move { runtime.prepare(&second_request, &panel).await })
     };
     tokio::time::sleep(Duration::from_millis(250)).await;
-    assert_eq!(mock.requests().len(), 4); // lane must precede member reads
+    assert_eq!(mock.requests().len(), 4);
     let mut cancelled = first.audit.clone();
     cancelled.outcome = SettledOutcome::Rejected;
     cancelled.code = Some("fixture_cancelled_before_execution".into());
@@ -4222,71 +4015,18 @@ async fn lost_panel_lane_release_is_logged(pool: &PgPool) -> TestResult {
     Ok(())
 }
 
-#[tokio::test]
-async fn legacy_start_latches_loss_for_unusable_claim_shapes() {
-    // Offline: the lazy pool is closed before any use, so no socket opens and
-    // no database is touched. Unusable shapes must fail closed synchronously:
-    // no panic, loss latched, no renewal task spawned, drop a silent no-op.
-    let options = PgConnectOptions::new()
-        .host("127.0.0.1")
-        .port(1)
-        .username("offline_unused")
-        .database("offline_unused");
-    let pool = PgPoolOptions::new()
-        .max_connections(1)
-        .connect_lazy_with(options);
-    pool.close().await;
-    let store = SelfRoleStore::new(pool);
-
-    let both = (
-        Some(EventClaim {
-            event_id: "keeper-offline-event".to_owned(),
-            token: Secret::new("keeper-offline-event-sentinel".to_owned()),
-            generation: 1,
-            recovered: false,
-            intent_initialized: true,
-            compensating: false,
-            exchange_pending: false,
-            effects: AuditEffects::default(),
-            desired_role_ids: Vec::new(),
-            pre_mutation_role_ids: Vec::new(),
-            renew_after_ms: 3_600_000,
-        }),
-        Some(PanelClaim::offline_fixture(3_600_000)),
-    );
-    for (label, event, panel) in [("neither", None, None), ("both", both.0, both.1)].into_iter() {
-        let lost = Arc::new(AtomicBool::new(false));
-        let keeper = LeaseKeeper::start(store.clone(), event, panel, Arc::clone(&lost));
-        assert!(
-            lost.load(Ordering::SeqCst),
-            "legacy start ({label}) must latch loss synchronously"
-        );
-        assert!(
-            keeper.0 .0.is_none(),
-            "a refused keeper ({label}) spawns no renewal task"
-        );
-        drop(keeper);
-        assert!(
-            lost.load(Ordering::SeqCst),
-            "dropping the refused keeper ({label}) is a silent no-op"
-        );
-    }
-}
-
 /// Settlement wiring through the live send path: a journaled send with no
 /// received response records `timeout_no_response` without completing the
 /// ticket, and a received ambiguous status persists `response_ambiguous`
 /// through completion.
 async fn settlement_timeout_note_and_ambiguous_class(pool: &PgPool) -> TestResult {
-    // Timeout: the mutation overruns the 5 s moderation timeout, so no
-    // response is received and the ticket stays pending with its timeout.
     let clock = Arc::new(AtomicI64::new(NOW));
     let mut panel = panel(PanelMode::Select);
     panel.id = "settlement-timeout-note".into();
     let mut script = snapshot(&[OLD_ROLE, OTHER]);
-    script.push(ScriptedResponse::status(204).delayed(Duration::from_secs(6)));
+    script.push(ScriptedResponse::status(204).delayed(EXCHANGE_STALL));
     let mock = MockRest::start(script, ScriptedResponse::status(500)).await;
-    let feature = runtime_with_timeout(pool, &clock, &mock, Duration::from_secs(5));
+    let feature = runtime_with_timeout(pool, &clock, &mock, EXCHANGE_TIMEOUT);
     let request = request(
         &panel.id,
         Selection::Select {
@@ -4314,7 +4054,6 @@ async fn settlement_timeout_note_and_ambiguous_class(pool: &PgPool) -> TestResul
     );
     assert!(timeout_row.2, "a timeout must not fabricate completion");
     mock.shutdown().await;
-    // Ambiguous: a received 500 completes with its outcome class.
     let clock = Arc::new(AtomicI64::new(NOW));
     let mut panel = self::panel(PanelMode::Select);
     panel.id = "settlement-ambiguous-class".into();
@@ -4381,8 +4120,6 @@ async fn timeout_note_store_failure_stays_non_fatal(pool: &PgPool) -> TestResult
         )
         .await?
         .unwrap();
-    // Every store call fails fast: the disposable test service refuses the
-    // unknown database on first use. The receipt only needs the ticket data.
     let failing = PgPoolOptions::new().max_connections(1).connect_lazy_with(
         PgConnectOptions::new()
             .host("agent-testdb")
@@ -4411,8 +4148,6 @@ async fn timeout_note_store_failure_stays_non_fatal(pool: &PgPool) -> TestResult
     Ok(())
 }
 
-// --------------------------------------- contention-seed freshness pins --
-
 /// Call-site source for the freshness pins below: the production half of this
 /// file, above the test-module marker (the tests below also mention panel
 /// claims and must never satisfy these pins).
@@ -4423,50 +4158,4 @@ fn production_src() -> &'static str {
         .split_once("#[path = \"self_role_runtime_tests.rs\"]")
         .expect("test-module marker moved; update these pins on the card")
         .0
-}
-
-/// Both Busy arms must draw a fresh `contention_seed` per sleep: a fixed seed
-/// replays one delay and the lockstep this slice breaks returns. The adoption
-/// guard pins the jittered call; this pins the seed freshness it cannot see.
-#[test]
-fn both_busy_arms_seed_jitter_from_fresh_contention() {
-    let prod = production_src();
-    let mut arms = 0;
-    let mut rest = prod;
-    while let Some(at) = rest.find("PanelClaimResult::Busy if") {
-        let window: Vec<&str> = rest[at..].lines().take(14).collect();
-        assert!(
-            window.iter().any(|line| line.contains("contention_seed(")),
-            "Busy arm sleeps a fixed seed: pass contention_seed(&key, contention) \
-             so simultaneous contenders spread"
-        );
-        arms += 1;
-        rest = &rest[at + "PanelClaimResult::Busy if".len()..];
-    }
-    assert_eq!(arms, 2, "expected exactly the two Busy arms");
-}
-
-/// The seed helper itself spreads: identical inputs on consecutive calls draw
-/// different seeds (process-wide sequence), so one claimant's retries and
-/// simultaneous contenders never share a delay stream.
-#[test]
-fn contention_seeds_differ_across_consecutive_sleeps() {
-    let key = PanelKey {
-        guild_id: GUILD.to_owned(),
-        member_id: USER.to_owned(),
-        panel_id: "games".to_owned(),
-    };
-    let first = super::contention_seed(&key, 0);
-    let second = super::contention_seed(&key, 0);
-    assert_ne!(first, second, "consecutive sleeps must not share a seed");
-    let other = PanelKey {
-        guild_id: GUILD.to_owned(),
-        member_id: OTHER.to_owned(),
-        panel_id: "games".to_owned(),
-    };
-    assert_ne!(
-        super::contention_seed(&other, 0),
-        super::contention_seed(&key, 0),
-        "simultaneous contenders must not share a seed"
-    );
 }

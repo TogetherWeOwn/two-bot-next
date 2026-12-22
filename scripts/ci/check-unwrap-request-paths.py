@@ -39,8 +39,6 @@ ENFORCED_RULE_IDS = UNWRAP_RULE_IDS | SCHEMA_RULE_IDS
 BACKLOG_NAME = "docs/unwrap-backlog.md"
 MAX_ANNOTATIONS = 10
 
-# The schema ast-grep rules report the full literal. Match their SQL token
-# pattern here to find the actual DDL lines within a multiline literal.
 SQL_TRIVIA = (
     r'(?:\s|\\[nrt]|\\\r?\n'
     r'|--(?:[^\r\n\\]|\\[^\r\nn])*(?:\r?\n|\\n)'
@@ -61,11 +59,6 @@ def schema_ddl_lines(literal, first_line):
 
 
 def run_scan(ast_grep, all_rules=False):
-    """Return enforced hits as (path, line) or (rule_id, path, line) tuples.
-
-    Duplicates are kept: several findings can share one line (chained calls).
-    Callers build a set for diff intersection.
-    """
     try:
         proc = subprocess.run(
             [ast_grep, "scan", "--json", "--warning"],
@@ -129,7 +122,6 @@ def run_scan(ast_grep, all_rules=False):
 
 
 def added_lines(base_ref, head_ref):
-    """Added (file, new-line) pairs from a zero-context diff of Rust files."""
     try:
         proc = subprocess.run(
             ["git", "-C", str(ROOT), "-c", "core.quotepath=false", "diff",

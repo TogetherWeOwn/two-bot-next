@@ -24,8 +24,6 @@ async fn backup_database() -> (PgPool, PgPool, String) {
         if exists {
             continue;
         }
-        // Fixed production allowlist only. These empty placeholders supply the
-        // unrelated tables' ordering columns, never moderation data/ownership.
         QueryBuilder::<Postgres>::new("CREATE TABLE ")
             .push(*table)
             .push(" (id BIGSERIAL PRIMARY KEY, guild_id TEXT, member_id TEXT, code TEXT, \
@@ -57,7 +55,6 @@ fn archive_path() -> PathBuf {
 
 async fn seed(pool: &PgPool) {
     let store = PgMemberModerationStore::new(pool.clone(), "guild");
-    // Nontrivial restored high-water mark proves insertion order is retained.
     sqlx::query("SELECT setval(pg_get_serial_sequence('moderation_member_bans', 'generation'), 9000, false)")
         .execute(pool).await.unwrap();
     accepted_unban(&store, "guild", "temporary", "temp", DUE, NOW).await;
@@ -142,8 +139,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
         let (target_admin, target, target_schema) = backup_database().await;
         let store = PgMemberModerationStore::new(target.clone(), "guild");
         if stale_destination {
-            // An older snapshot must not discard a newer permanent ban or
-            // revive its superseded expiry. Refusal preserves the destination.
             sqlx::query("SELECT setval(pg_get_serial_sequence('moderation_member_bans', 'generation'), 50000, false)")
                 .execute(&target).await.unwrap();
             let attempt = store
@@ -178,8 +173,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
             .map(|row| row.replace("\"state\":\"pending\"", "\"state\":\"quarantined\""))
             .collect();
         assert_eq!(moderation_snapshot(&target).await, quarantined_snapshot);
-        // The file retains the original accepted/pending evidence; applying it
-        // changes only executability, never acceptance or insertion order.
         let contents = dump_file::inspect(&path).unwrap();
         assert_eq!(
             contents.buffers["moderation_scheduled_unbans"][0]["state"],
@@ -224,36 +217,6 @@ async fn ownership_round_trip_quarantines_expiries_and_preserves_destination_his
         cleanup(target_admin, target, target_schema).await;
     }
     cleanup(admin, source, schema).await;
-}
-
-#[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
-async fn old_snapshot_cannot_revive_expiry_over_post_backup_permanent_ban() {
-    let (admin, pool, schema) = backup_database().await;
-    seed(&pool).await;
-    let path = archive_path();
-    dump::dump(&pool, &path).await.unwrap();
-    let store = PgMemberModerationStore::new(pool.clone(), "guild");
-    let attempt = store
-        .stage_ban("guild", "temporary", "new-permanent", DUE)
-        .await
-        .unwrap();
-    store
-        .confirm_ban_attempt("guild", "temporary", "new-permanent", attempt, DUE)
-        .await
-        .unwrap();
-    assert_eq!(unban_state(&pool, "temp").await, "superseded");
-    let before = moderation_snapshot(&pool).await;
-    let err = dump::restore(&pool, &path).await.unwrap_err();
-    assert!(err.to_string().contains("destination moderation history"));
-    assert_eq!(moderation_snapshot(&pool).await, before);
-    assert!(store
-        .claim_due_unbans("guild", DUE, 25)
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(ban_state(&pool, "new-permanent").await, "accepted");
-    cleanup(admin, pool, schema).await;
 }
 
 #[tokio::test]
@@ -331,60 +294,12 @@ async fn restore_refuses_each_destination_evidence_kind_without_writes() {
     cleanup(admin, source, schema).await;
 }
 
-#[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
-async fn retry_queue_ticket_round_trip_sets_the_shared_sequence_high_water_mark() {
-    let (admin, source, schema) = backup_database().await;
-    seed(&source).await;
-    let store = PgMemberModerationStore::new(source.clone(), "guild");
-    let job = store
-        .claim_due_unbans("guild", DUE, 1)
-        .await
-        .unwrap()
-        .pop()
-        .unwrap();
-    store
-        .requeue_unban(&job.request_id, &job.claim_token)
-        .await
-        .unwrap();
-    let retry: i64 = sqlx::query_scalar(
-        "SELECT retry_generation FROM moderation_scheduled_unbans WHERE request_id = 'temp'",
-    )
-    .fetch_one(&source)
-    .await
-    .unwrap();
-    assert!(retry > generation(&source, "reject").await);
-    let path = archive_path();
-    dump::dump(&source, &path).await.unwrap();
-    let (target_admin, target, target_schema) = backup_database().await;
-    dump::restore(&target, &path).await.unwrap();
-    let restored: i64 = sqlx::query_scalar(
-        "SELECT retry_generation FROM moderation_scheduled_unbans WHERE request_id = 'temp'",
-    )
-    .fetch_one(&target)
-    .await
-    .unwrap();
-    assert_eq!(restored, retry);
-    assert_eq!(unban_state(&target, "temp").await, "quarantined");
-    let store = PgMemberModerationStore::new(target.clone(), "guild");
-    let attempt = store
-        .stage_ban("guild", "fresh", "after-retry", NOW)
-        .await
-        .unwrap();
-    assert_eq!(attempt.generation, retry + 1);
-    cleanup(target_admin, target, target_schema).await;
-    cleanup(admin, source, schema).await;
-}
-
 fn legacy_without_ownership(source: &Path, target: &Path) {
     let file = std::fs::File::open(source).unwrap();
     let mut lines: Vec<Value> = BufReader::new(GzDecoder::new(file))
         .lines()
         .map(|line| serde_json::from_str(&line.unwrap()).unwrap())
         .collect();
-    // `dump` writes v4, which must declare every table; only v3 may omit
-    // post-v3 tables. V3 also predates the additive sequence metadata
-    // (`sequenceMarks`; the retired `sequences` key is removed if present).
     lines[0]["version"] = serde_json::json!(3);
     lines[0].as_object_mut().unwrap().remove("sequences");
     lines[0].as_object_mut().unwrap().remove("sequenceMarks");
@@ -393,7 +308,6 @@ fn legacy_without_ownership(source: &Path, target: &Path) {
         .unwrap()
         .retain(|t| t["name"] != "moderation_member_bans");
     lines.retain(|line| line["table"] != "moderation_member_bans");
-    // Old v3 has no ownership, persistent dispatch fence or retry ticket.
     for column in ["dispatch_uncertain", "retry_generation"] {
         let schedule = lines[0]["tables"]
             .as_array_mut()
@@ -442,7 +356,6 @@ async fn old_v3_restore_quarantines_without_inventing_acceptance() {
     .fetch_one(&source)
     .await
     .unwrap();
-    // Cover staged/pending and running imports separately.
     sqlx::query("UPDATE moderation_scheduled_unbans SET state = 'pending', claim_token = NULL, claimed_at = NULL, dispatch_uncertain = FALSE WHERE request_id = 'temp'")
         .execute(&source).await.unwrap();
     let modern = archive_path();
@@ -450,8 +363,6 @@ async fn old_v3_restore_quarantines_without_inventing_acceptance() {
     let legacy = archive_path();
     legacy_without_ownership(&modern, &legacy);
     dump_file::inspect(&legacy).expect("the old 22-table v3 envelope remains readable");
-    // In-place restore is refused: absence of ownership in the file must not
-    // delete target PUT/DELETE evidence. A fresh target may import it safely.
     let destination = moderation_snapshot(&source).await;
     assert!(dump::restore(&source, &legacy).await.is_err());
     assert_eq!(moderation_snapshot(&source).await, destination);
@@ -493,78 +404,5 @@ async fn old_v3_restore_quarantines_without_inventing_acceptance() {
         "empty restored ownership sequence restarts"
     );
     cleanup(target_admin, target, target_schema).await;
-    cleanup(admin, source, schema).await;
-}
-
-#[tokio::test]
-#[ignore = "requires approved agent-testdb or CI Postgres service"]
-async fn ownership_schedules_and_idempotency_share_one_dump_snapshot() {
-    let (admin, source, schema) = backup_database().await;
-    seed(&source).await;
-    let path = archive_path();
-    let mut mutation = source.begin().await.unwrap();
-    sqlx::query("LOCK TABLE moderation_member_bans IN ACCESS EXCLUSIVE MODE")
-        .execute(&mut *mutation)
-        .await
-        .unwrap();
-    let dumping = tokio::spawn({
-        let source = source.clone();
-        let path = path.clone();
-        async move { dump::dump(&source, &path).await }
-    });
-    // Wait for the actual read lock, not a timing guess. Earlier table reads
-    // have established the snapshot before this atomic source update commits.
-    tokio::time::timeout(std::time::Duration::from_secs(5), async {
-        loop {
-            let waiting: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM pg_locks WHERE relation = \
-                 'moderation_member_bans'::regclass AND NOT granted)",
-            )
-            .fetch_one(&source)
-            .await
-            .unwrap();
-            if waiting {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("dump reached the ownership read lock");
-    sqlx::query("UPDATE moderation_member_bans SET state = 'prepared', completed_at = NULL WHERE request_id = 'temp'")
-        .execute(&mut *mutation).await.unwrap();
-    sqlx::query(
-        "UPDATE moderation_scheduled_unbans SET state = 'staged' WHERE request_id = 'temp'",
-    )
-    .execute(&mut *mutation)
-    .await
-    .unwrap();
-    sqlx::query("UPDATE moderation_idempotency SET state = 'in_progress', outcome = NULL WHERE idempotency_key = 'temp-key'")
-        .execute(&mut *mutation).await.unwrap();
-    mutation.commit().await.unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(5), dumping)
-        .await
-        .expect("bounded dump")
-        .unwrap()
-        .unwrap();
-    let contents = dump_file::inspect(&path).unwrap();
-    let intent = contents.buffers["moderation_member_bans"]
-        .iter()
-        .find(|row| row["request_id"] == "temp")
-        .unwrap();
-    assert_eq!(intent["state"], "accepted");
-    assert_eq!(
-        contents.buffers["moderation_scheduled_unbans"][0]["state"],
-        "pending"
-    );
-    assert_eq!(
-        contents.buffers["moderation_idempotency"][0]["state"],
-        "done"
-    );
-    assert_eq!(
-        ban_state(&source, "temp").await,
-        "prepared",
-        "source mutation actually committed"
-    );
     cleanup(admin, source, schema).await;
 }

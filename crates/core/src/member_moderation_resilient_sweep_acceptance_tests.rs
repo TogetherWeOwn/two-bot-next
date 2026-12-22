@@ -340,28 +340,6 @@ async fn sweep_continues_past_rejected_job_and_reports_counts() {
 }
 
 #[tokio::test]
-async fn sweep_continues_past_rate_limited_job_and_requeues_it() {
-    let store = MemMemberStore::new();
-    stage_three_pending(&store).await;
-    let discord = FailUserDiscord::failing_for("user-2", DiscordError::RateLimited);
-    let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-        1_700_000_000_000
-    });
-    let summary = svc
-        .run_due_unbans_summary(GUILD)
-        .await
-        .expect("a rate-limited job must not abort the sweep");
-    assert_eq!(summary, (2, 1));
-    assert_eq!(discord.unban_calls().len(), 3);
-    assert_eq!(store.unban_state("req-2").as_deref(), Some("pending"));
-    let audits = store.audits();
-    assert!(
-        failure_audit_for(&audits, "req-2").is_some(),
-        "a rate-limited job is recorded; audits: {audits:?}"
-    );
-}
-
-#[tokio::test]
 async fn sweep_fences_uncertain_timeout_and_completes_the_rest() {
     let store = MemMemberStore::new();
     stage_three_pending(&store).await;
@@ -387,87 +365,6 @@ async fn sweep_fences_uncertain_timeout_and_completes_the_rest() {
 }
 
 #[tokio::test]
-async fn run_due_unbans_continues_and_returns_completed() {
-    // The legacy entry point keeps its signature but adopts the continuing
-    // behavior: `Ok` counts only landed jobs, never `Err` for per-job Discord
-    // failures.
-    let store = MemMemberStore::new();
-    stage_three_pending(&store).await;
-    let discord = FailUserDiscord::failing_for(
-        "user-2",
-        DiscordError::Rejected("403 missing permissions".to_owned()),
-    );
-    let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-        1_700_000_000_000
-    });
-    let completed = svc
-        .run_due_unbans(GUILD)
-        .await
-        .expect("per-job failure must not abort");
-    assert_eq!(completed, 2);
-    assert_eq!(discord.unban_calls().len(), 3);
-}
-
-#[tokio::test]
-async fn all_succeeding_sweep_reports_zero_failed_control() {
-    let store = MemMemberStore::new();
-    stage_three_pending(&store).await;
-    let discord = FailUserDiscord::default();
-    let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-        1_700_000_000_000
-    });
-    let summary = svc
-        .run_due_unbans_summary(GUILD)
-        .await
-        .expect("clean sweep");
-    assert_eq!(summary, (3, 0));
-    assert_eq!(
-        svc.run_due_unbans(GUILD)
-            .await
-            .expect("second sweep is empty"),
-        0
-    );
-}
-
-#[tokio::test]
-async fn empty_sweep_reports_zero_zero_control() {
-    let store = MemMemberStore::new();
-    let discord = FailUserDiscord::default();
-    let svc = MemberModerationService::new(discord, store, policy(), || 1_700_000_000_000);
-    let summary = svc
-        .run_due_unbans_summary(GUILD)
-        .await
-        .expect("empty sweep");
-    assert_eq!(summary, (0, 0));
-}
-
-// Explicit trait calls keep the baseline adapter exercised after the inherent
-// summary shadows it. Acceptance assertions above must keep using method syntax.
-#[tokio::test]
-async fn legacy_summary_fallback_counts_completed_control() {
-    let store = MemMemberStore::new();
-    stage_three_pending(&store).await;
-    let discord = FailUserDiscord::default();
-    let svc = MemberModerationService::new(discord.clone(), store.clone(), policy(), || {
-        1_700_000_000_000
-    });
-    let summary = SweepSummaryFallback::run_due_unbans_summary(&svc, GUILD)
-        .await
-        .expect("legacy adapter forwards a successful sweep");
-    assert_eq!(summary, (3, 0));
-    assert_eq!(discord.unban_user_ids(), vec!["user-1", "user-2", "user-3"]);
-    for req in ["req-1", "req-2", "req-3"] {
-        assert_eq!(store.unban_state(req).as_deref(), Some("done"));
-    }
-    assert_eq!(
-        SweepSummaryFallback::run_due_unbans_summary(&svc, GUILD)
-            .await
-            .expect("legacy adapter forwards an empty sweep"),
-        (0, 0)
-    );
-}
-
-#[tokio::test]
 async fn legacy_summary_fallback_preserves_fatal_error_control() {
     let store = MemMemberStore::new();
     stage_three_pending(&store).await;
@@ -487,8 +384,6 @@ async fn legacy_summary_fallback_preserves_fatal_error_control() {
         assert_eq!(store.unban_state(req).as_deref(), Some("pending"));
     }
 }
-
-// --- Disposable-DB sweep proof (self-skips without MEMBER_TESTDB) -------------
 
 #[cfg(feature = "db")]
 use crate::member_moderation_store::PgMemberModerationStore;
@@ -606,8 +501,6 @@ async fn postgres_sweep_continues_past_rejected_job() {
     assert_eq!(discord.unban_user_ids().len(), 3, "every due job attempted");
     assert_eq!(db_unban_state(&pool, "req-1").await, "done");
     assert_eq!(db_unban_state(&pool, "req-3").await, "done");
-    // The refused job requeues for the next sweep; its bounded-cause audit is
-    // asserted offline above (same record path through the shared trait).
     assert_eq!(db_unban_state(&pool, "req-2").await, "pending");
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(&admin)

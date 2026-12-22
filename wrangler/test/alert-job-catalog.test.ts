@@ -1,16 +1,3 @@
-/** Job-catalog drift guard (TOG-12376). `evaluateMetrics` covers jobs without
- * an entry in `JOB_INTERVAL_SECONDS`, outside `TICKER_STALE_JOBS`, and outside
- * `UNKNOWN_STALE_EXCLUDED` through the fail-closed `job_unknown_stale` ticket
- * (a coarse 2-hour fallback, never a precise cadence), so every label in the
- * Rust `JOBS` allowlist (`crates/core/src/metrics.rs`) must still have a
- * cadence equal to its registered Rust `*_INTERVAL_MS / 1000`, ticker_stale
- * coverage with a reason, or an explicit, reasoned unknown-stale entry, and
- * `docs/metrics.md` must list every label. Only a cadence, ticker coverage,
- * or event-driven exclusion in `src/alert-rules.ts` retires the coarse
- * fallback; a reasoned unknown-stale note alone does not. Unlisted future
- * labels ticket rather than staying silent in the meantime.
- * Reads the Rust sources as text; never compiles or runs anything.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync, readdirSync } from "node:fs";
@@ -26,27 +13,26 @@ const selfRoleHandlersRs = read("crates/bot/src/self_role_handlers.rs");
 const memberRuntimeRs = read("crates/bot/src/member_runtime.rs");
 const automodGatewayRs = read("crates/bot/src/automod_gateway.rs");
 const lfgJobsRs = read("crates/bot/src/lfg_jobs.rs");
+const botSources = readdirSync(new URL("crates/bot/src/", root), { recursive: true, encoding: "utf8" })
+  .filter((file) => file.endsWith(".rs") && !/(?:\b|_)tests?\b|acceptance/.test(file))
+  .map((file): [string, string] => [file, read(`crates/bot/src/${file}`)]);
 const metricsMd = read("docs/metrics.md");
 
-/** Labels with no fixed Worker cadence. `invite_snapshot`, `other`,
- * `audit_retry`, `feeds`, `self_role_recovery`, `member_unban_sweep` and
- * `automod_expiry` are covered by the fail-closed `job_unknown_stale`
- * ticket (`UNKNOWN_JOB_STALE_SECONDS`) instead of `job_stale`/`ticker_stale`;
- * `session_checkpoint` is event-driven and excluded from the fallback via
- * `UNKNOWN_STALE_EXCLUDED` (still listed here with its reason so the catalog
- * stays explicit). */
 const UNKNOWN_STALE_JOBS = new Map<string, string>([
   ["invite_snapshot", "no periodic caller; stays zero until a real caller records a completion"],
   ["session_checkpoint", "event-driven: one success per durable gateway commit, not a scheduled tick"],
-  ["other", "catch-all for unknown job names only; every registered producer now has its own label, so this slot has no single cadence"],
+  ["other", "catch-all for unknown job names only; every registered producer has its own label, so this slot has no single cadence"],
   ["feeds", "covered by job_unknown_stale, not job_stale: boot-configured supervisor cadence (60–86400 s) with a live-configurable inner polling gate; skipped polls return success and reset the consecutive-failure streak, so failure alerting is reliable only while the live interval is at most the boot cadence; neither a fixed Worker cadence nor a last-success timestamp measures feed delivery freshness"],
   ["self_role_recovery", "covered by job_unknown_stale, not job_stale: 30 s recovery sweep with 0–5 s jitter and a 25 s timeout; two intervals are too close to the ~60 s scrape cadence for safe job_stale paging. This label-only slice retains failure-only alerting rather than adding ticker_stale policy; a successful sweep need not settle every repair"],
   ["member_unban_sweep", "covered by job_unknown_stale, not job_stale: 30 s unban sweep (UNBAN_SWEEP_INTERVAL_SECONDS) with startup jitter and a 180 s attempt timeout; two intervals are too close to the ~60 s scrape cadence for safe job_stale paging, and one attempt may outlive its cadence. Failure alerting is per-label job_consecutive_failures at 3; a sweep with no completions is covered only by the coarse 2-hour fallback"],
   ["automod_expiry", "covered by job_unknown_stale, not job_stale: 60 s repeat-history expiry tick (EXPIRY_CADENCE) with startup jitter and a 5 s timeout; a gateway without built activation is a no-op success, and the job only does real work when TWO_AUTOMOD=1. Failure alerting is per-label job_consecutive_failures at 3; staleness uses the coarse 2-hour fallback, not a precise cadence"],
   ["voice_heat", "covered by job_unknown_stale: the private sampler can complete a tick without a fresh observation; no cadence-based paging"],
+  ["retention", "covered by job_unknown_stale: 15 minute pass (RETENTION_CADENCE_SECONDS) with a 120 s timeout, registered in retention_jobs.rs; formerly folded into other"],
+  ["event_social", "covered by job_unknown_stale: 60 s discovery and delivery tick with a 45 s timeout, registered in event_social.rs; formerly folded into other"],
+  ["giveaway_countdown", "covered by job_unknown_stale: 15 s countdown refresh, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
+  ["giveaway_draw", "covered by job_unknown_stale: 15 s due-scan draw, parked when the automations gate is off; registered in giveaway_runtime.rs; formerly folded into other"],
   ["audit_retry", "covered by job_unknown_stale, not ticker_stale: 30 s supervisor sweep with parked/halt reporting in audit_runtime.rs (parked when unconfigured, halted sweeps still record success); a wedged sweep that keeps failing surfaces via job_consecutive_failures, and only a truly wedged sweep tickets here; not registered through the website/community schedulers this catalog parses"],
 ]);
-/** 15 s tickers covered by `ticker_stale` (TICKER_STALE_SECONDS window), not `job_stale`. */
 const TICKER_COVERED = new Map<string, string>([
   ["scheduled_messages", "15 s ticker registered in scheduled_jobs.rs; covered by ticker_stale, not the website/community schedulers this catalog parses"],
   ["settings", "DB-only 15 s version poll registered in settings_jobs.rs, parked without DATABASE_URL; covered by ticker_stale, not the website/community schedulers this catalog parses"],
@@ -58,7 +44,6 @@ function parseJobs(source: string): string[] {
   return [...block[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
 }
 
-/** `pub const NAME: u64 = <integer product>;` across crates/core/src/*.rs. */
 function coreIntervalsMs(): Map<string, number> {
   const out = new Map<string, number>();
   const dir = "crates/core/src/";
@@ -73,7 +58,6 @@ function coreIntervalsMs(): Map<string, number> {
   return out;
 }
 
-/** `Kind::X => CONST` arms of a registration file's `fn cadence`. */
 function cadenceArms(source: string, file: string): Map<string, string> {
   const body = /\nfn cadence\(kind: Kind\) -> Duration \{([\s\S]*?)\n\}/.exec(source);
   assert.ok(body, `${file}: fn cadence not found`);
@@ -82,23 +66,28 @@ function cadenceArms(source: string, file: string): Map<string, string> {
   return arms;
 }
 
-/** Registered scheduled-job name -> its Rust cadence in seconds. */
 function rustCadenceSeconds(): Map<string, number> {
   const intervals = coreIntervalsMs();
   const pairs: [string, string, Map<string, string>][] = [];
 
-  // website_jobs.rs: `NAMES` zipped with the schedule returned at startup.
   const names = /pub const NAMES: \[&str; \d+\] = \[([^\]]*)\];/.exec(websiteJobsRs);
   const schedule = /\nfn website_tick_schedules\([\s\S]*?\n\}/.exec(websiteJobsRs);
   assert.ok(names && schedule && /\.zip\(website_tick_schedules\(/.test(websiteJobsRs),
     "website_jobs.rs: NAMES/website_tick_schedules registration not found");
-  const webNames = [...names[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!);
+  // NAMES pairs with the schedule by position, so read every entry in order, constants included.
+  const webNames = names[1]!.split(",").map((entry) => entry.trim()).filter(Boolean).map((entry) => {
+    const quoted = /^"([^"]+)"$/.exec(entry);
+    if (quoted) return quoted[1]!;
+    const module = /^crate::(\w+)::NAME$/.exec(entry);
+    assert.ok(module, `website_jobs.rs: unsupported NAMES entry ${entry}`);
+    return directJobNames(read(`crates/bot/src/${module[1]}.rs`), `${module[1]}.rs`)[0]!;
+  });
   const webKinds = [...schedule[0]!.matchAll(/\(\s*Kind::(\w+),/g)].map((m) => m[1]!);
-  assert.equal(webNames.length, webKinds.length, "website_jobs.rs: NAMES and kinds differ in length");
+  assert.deepEqual(webNames.slice(webKinds.length), ["settings"],
+    "website_jobs.rs: the entry past the schedules must be the separately registered settings poll");
   const webArms = cadenceArms(websiteJobsRs, "website_jobs.rs");
-  webNames.forEach((name, i) => pairs.push([name, webKinds[i]!, webArms]));
+  webKinds.forEach((kind, i) => pairs.push([webNames[i]!, kind, webArms]));
 
-  // community_jobs.rs: `("presence_probe", Kind::PresenceProbe, gate)` tuples.
   const communityArms = cadenceArms(communityJobsRs, "community_jobs.rs");
   const tuples = [...communityJobsRs.matchAll(/\(\s*"([a-z_]+)",\s*Kind::(\w+),/g)];
   assert.ok(tuples.length > 0, "community_jobs.rs: registration tuples not found");
@@ -114,7 +103,6 @@ function rustCadenceSeconds(): Map<string, number> {
     assert.ok(!out.has(name), `${name} registered twice`);
     out.set(name, ms / 1000);
   }
-  // LFG uses a fixed supervised cadence rather than a Kind/_INTERVAL_MS table.
   const lfgCadence = /const CADENCE: Duration = Duration::from_secs\((\d+)\);/.exec(lfgJobsRs);
   assert.ok(lfgCadence, "lfg_jobs.rs: fixed CADENCE not found");
   assert.match(lfgJobsRs, /Job\s*\{\s*name:\s*NAME,\s*cadence:\s*CADENCE,/);
@@ -123,22 +111,20 @@ function rustCadenceSeconds(): Map<string, number> {
   return out;
 }
 
-/** Direct Job producers outside the website/community cadence catalogs.
- * Understands `name: "literal"`, `name: SOME_CONST` and the one
- * `name: NAMES[0]` indirection used by `member_runtime.rs`
- * (`NAMES = [SWEEP_JOB_NAME]`). */
 function directJobNames(source: string, file: string): string[] {
   const constants = new Map([...source.matchAll(/\bconst ([A-Z_]+): &str = "([^"]+)";/g)]
     .map((m) => [m[1]!, m[2]!]));
   const arrays = new Map([...source.matchAll(/\bconst ([A-Z_]+): \[&str; \d+\] = \[([^\]]*)\];/g)]
     .map((m) => [m[1]!, m[2]!.split(",").map((s) => s.trim()).filter(Boolean)]));
   const bodies = source.replace(/->\s*Job\s*\{/g, "");
+  const aliases = new Map([...source.matchAll(/\bconst ([A-Z_]+): &str = ([A-Z_]+\[\d+\]);/g)]
+    .map((m) => [m[1]!, m[2]!]));
   const producers = [...bodies.matchAll(/\bJob\s*\{\s*name:\s*("[^"]+"|[A-Z_]+(?:\[\d+\])?)\s*,/g)];
   assert.ok(producers.length > 0, `${file}: no direct Job producers found`);
   assert.equal(producers.length, [...bodies.matchAll(/\bJob\s*\{/g)].length,
     `${file}: unsupported Job producer; extend the catalog parser`);
   return producers.map((m) => {
-    const raw = m[1]!;
+    const raw = aliases.get(m[1]!) ?? m[1]!;
     if (raw.startsWith('"')) return raw.slice(1, -1);
     const indexed = /^([A-Z_]+)\[(\d+)\]$/.exec(raw);
     if (indexed) {
@@ -158,6 +144,23 @@ function directJobNames(source: string, file: string): string[] {
   });
 }
 
+const NAMED_BY_CADENCE_TABLE = ["website_jobs.rs", "community_jobs.rs"];
+
+function supervisedJobNames(sources: [string, string][]): string[] {
+  return sources.flatMap(([file, source]) => {
+    const literals = [...source.replace(/(?:->|\bstruct|\benum)\s*Job\s*\{/g, "").matchAll(/\bJob\s*\{/g)].length;
+    if (literals === 0) return [];
+    if (!NAMED_BY_CADENCE_TABLE.includes(file)) return directJobNames(source, file);
+    assert.equal(literals, 1, `${file}: build a job with its own name in its own module so this catalog can read the name`);
+    return [];
+  });
+}
+
+function unmeteredJobNames(): string[] {
+  const skip = /let emit_metrics = name != crate::(\w+)::NAME;/.exec(read("crates/bot/src/jobs.rs"));
+  return skip ? directJobNames(read(`crates/bot/src/${skip[1]}.rs`), `${skip[1]}.rs`) : [];
+}
+
 interface Catalog {
   jobs: readonly string[];
   registered: readonly string[];
@@ -167,7 +170,8 @@ interface Catalog {
   exempt: ReadonlyMap<string, string>;
 }
 
-/** Every mismatch between the Rust allowlist/cadences and the Worker tables. */
+const UNLABELLED = "supervised job has no metrics label, so its failures count as job=\"other\"; add its name to JOBS in crates/core/src/metrics.rs";
+
 function catalogGaps({ jobs, registered, rust, worker, ticker, exempt }: Catalog): string[] {
   const gaps: string[] = [];
   const cadence = new Map(Object.entries(worker));
@@ -194,30 +198,22 @@ function catalogGaps({ jobs, registered, rust, worker, ticker, exempt }: Catalog
   for (const job of cadence.keys()) if (!jobs.includes(job)) gaps.push(`${job}: cadence for a label outside Rust JOBS`);
   for (const job of ticker.keys()) if (!jobs.includes(job)) gaps.push(`${job}: ticker_stale coverage for a label outside Rust JOBS`);
   for (const job of exempt.keys()) if (!jobs.includes(job)) gaps.push(`${job}: unknown-stale entry for a label outside Rust JOBS`);
-  for (const job of new Set([...rust.keys(), ...registered])) if (!jobs.includes(job)) gaps.push(`${job}: registered job missing from Rust JOBS`);
+  for (const job of new Set([...rust.keys(), ...registered])) if (!jobs.includes(job)) gaps.push(`${job}: ${UNLABELLED}`);
   return gaps;
 }
 
 const JOBS = parseJobs(metricsRs);
 const RUST = rustCadenceSeconds();
-const REGISTERED = [...new Set([
-  ...directJobNames(feedJobsRs, "feed_jobs.rs"),
-  ...directJobNames(selfRoleHandlersRs, "self_role_handlers.rs"),
-  ...directJobNames(memberRuntimeRs, "member_runtime.rs"),
-  ...directJobNames(automodGatewayRs, "automod_gateway.rs"),
-  ...directJobNames(lfgJobsRs, "lfg_jobs.rs"),
-  ...directJobNames(read("crates/bot/src/voice_snapshot.rs"), "voice_snapshot.rs"),
-])];
+const UNMETERED = unmeteredJobNames();
+const REGISTERED = [...new Set(supervisedJobNames(botSources))].filter((job) => !UNMETERED.includes(job));
 const real: Catalog = { jobs: JOBS, registered: REGISTERED, rust: RUST, worker: JOB_INTERVAL_SECONDS, ticker: TICKER_COVERED, exempt: UNKNOWN_STALE_JOBS };
 
 test("parses the full Rust job allowlist and every registered cadence", () => {
   assert.deepEqual(JOBS, [
     "invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events",
     "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages",
-    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "other",
+    "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "giveaway_countdown", "giveaway_draw", "other",
   ]);
-  // Rust *_INTERVAL_MS / 1000: community_snapshots.rs:45,47, scheduled_events.rs:26,
-  // presence.rs:36, community.rs:61, inactivity.rs:27.
   assert.deepEqual(Object.fromEntries(RUST), {
     counter: 60, rank: 600, scheduled_events: 600,
     presence_probe: 3600, community_scorecard: 60, inactivity: 3600,
@@ -239,7 +235,6 @@ test("feed and self-role producers retain their real cadence and explicit unknow
 });
 
 test("unban sweep and automod expiry producers retain their real cadence and explicit unknown-stale entries", () => {
-  assert.deepEqual(REGISTERED, ["feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat"]);
   assert.match(memberRuntimeRs, /UNBAN_SWEEP_INTERVAL_SECONDS/);
   assert.match(memberRuntimeRs, /Job\s*\{\s*name:\s*NAMES\[0\],\s*cadence,/);
   assert.match(automodGatewayRs, /const EXPIRY_CADENCE: Duration = Duration::from_secs\(60\);/);
@@ -248,6 +243,18 @@ test("unban sweep and automod expiry producers retain their real cadence and exp
     assert.ok(UNKNOWN_STALE_JOBS.get(job)?.trim(), `${job}: missing reasoned unknown-stale entry`);
     assert.ok(!Object.hasOwn(JOB_INTERVAL_SECONDS, job));
     assert.ok(!TICKER_STALE_JOBS.includes(job));
+  }
+});
+
+test("fixed producers register their own job labels", () => {
+  const owners: Record<string, string[]> = {
+    "settings_jobs.rs": ["settings"],
+    "audit_runtime.rs": ["audit_retry"],
+    "scheduled_jobs.rs": ["scheduled_messages"],
+    "steam_jobs.rs": ["steam_import"],
+  };
+  for (const [file, labels] of Object.entries(owners)) {
+    assert.deepEqual(directJobNames(read(`crates/bot/src/${file}`), file), labels, file);
   }
 });
 
@@ -263,15 +270,14 @@ test("LFG sweep retains its fixed 60 s cadence without falling back to unknown-s
   ]);
 });
 
-test("a registered direct producer absent from JOBS fails the catalog", () => {
-  for (const [source, file] of [[feedJobsRs, "feed_jobs.rs"], [selfRoleHandlersRs, "self_role_handlers.rs"], [memberRuntimeRs, "member_runtime.rs"], [automodGatewayRs, "automod_gateway.rs"], [lfgJobsRs, "lfg_jobs.rs"]]) {
-    const mutated = source + '\nfn fixture() -> Job { Job { name: "fake_producer", cadence: Duration::from_secs(30), } }';
-    const registered = directJobNames(mutated, file!);
-    assert.ok(registered.includes("fake_producer"), "fixture did not inject a registered producer");
-    assert.deepEqual(catalogGaps({ ...real, registered: [...REGISTERED, ...registered] }), [
-      "fake_producer: registered job missing from Rust JOBS",
-    ]);
+test("a supervised job absent from JOBS fails the catalog, in a known module or a new one", () => {
+  const fixture = '\nfn fixture() -> Job { Job { name: "fake_producer", cadence: Duration::from_secs(30), } }';
+  for (const [file, source] of [["retention_jobs.rs", read("crates/bot/src/retention_jobs.rs")], ["new_module.rs", ""]]) {
+    const registered = supervisedJobNames([[file!, source + fixture]]);
+    assert.deepEqual(catalogGaps({ ...real, registered }), [`fake_producer: ${UNLABELLED}`]);
   }
+  assert.throws(() => supervisedJobNames([["website_jobs.rs", websiteJobsRs + fixture]]), /in its own module/);
+  assert.throws(() => supervisedJobNames([["new_module.rs", "fn job(name: &'static str) -> Job { Job { name, } }"]]), /new_module\.rs/);
 });
 
 test("every Rust JOBS label has a matching staleness cadence, ticker coverage or a reasoned unknown-stale entry", () => {

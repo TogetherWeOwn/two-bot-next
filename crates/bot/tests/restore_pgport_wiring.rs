@@ -57,8 +57,6 @@ async fn restore_portless_candidate_refuses_when_pgport_steers_to_live_port() {
     let candidate = format!("postgres://restore-probe:{CANDIDATE_SECRET_SENTINEL}@127.0.0.1/app");
 
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_two-bot"));
-    // Child-only env isolation: no inherited database, proxy, or uploader,
-    // and no process-global env mutation can race another test.
     cmd.env_clear()
         .kill_on_drop(true)
         .current_dir(&dir.0)
@@ -68,8 +66,6 @@ async fn restore_portless_candidate_refuses_when_pgport_steers_to_live_port() {
         .env("TWO_DATABASE_URL", &live)
         .env("TWO_RESTORE_URL", &candidate)
         .env("PGPORT", "5433");
-    // Under cargo-llvm-cov the child is instrumented: forward the harness
-    // redirect (it carries `%p`/`%m`, so each child keeps its own profile).
     if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
         cmd.env("LLVM_PROFILE_FILE", profile);
     }

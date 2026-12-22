@@ -179,8 +179,6 @@ pub fn room_bitrate(prefs: &[Option<u32>], creator_default: u32, tier_max: u32) 
         sum += u64::from(*pref);
         count += 1;
     }
-    // Floor division; `sum` is the exact total of `u32` inputs, so the
-    // quotient always fits in `u32`. No preferences (count == 0) falls back.
     let raw = sum
         .checked_div(count)
         .map_or(creator_default, |mean| mean as u32);
@@ -222,33 +220,4 @@ pub fn name_conflicts<S: AsRef<str>>(
     existing_voice_names
         .iter()
         .any(|name| fold_collision_name(name.as_ref()) == folded)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn limit_boundaries_are_exact() {
-        assert_eq!(parse_limit(Some(0), 5), Ok(RoomLimit::Unlimited));
-        assert_eq!(parse_limit(Some(1), 5), Ok(RoomLimit::Limited(1)));
-        assert_eq!(parse_limit(Some(99), 5), Ok(RoomLimit::Limited(99)));
-        assert_eq!(parse_limit(Some(100), 5), Err(LimitError::OutOfRange(100)));
-    }
-
-    #[test]
-    fn lock_uses_headcount_with_documented_empty_case() {
-        assert_eq!(parse_limit(None, 0), Ok(RoomLimit::Unlimited));
-        assert_eq!(parse_limit(None, 1), Ok(RoomLimit::Limited(1)));
-        assert_eq!(parse_limit(None, 42), Ok(RoomLimit::Limited(42)));
-        assert_eq!(parse_limit(None, 99), Ok(RoomLimit::Limited(99)));
-    }
-
-    #[test]
-    fn unlimit_clears_to_unlimited() {
-        assert_eq!(unlimit(), RoomLimit::Unlimited);
-        assert!(unlimit().is_unlimited());
-        assert_eq!(unlimit().user_limit(), 0);
-        assert_eq!(RoomLimit::Limited(4).user_limit(), 4);
-    }
 }

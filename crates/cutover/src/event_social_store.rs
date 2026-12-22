@@ -21,7 +21,6 @@ pub async fn enqueue(
 }
 
 pub async fn claim(pool: &PgPool) -> Result<Vec<(String, String)>, sqlx::Error> {
-    // Lease before HTTP without retaining a transaction or connection across it.
     sqlx::query_as(
         "WITH due AS (
              SELECT event_key FROM event_social_deliveries

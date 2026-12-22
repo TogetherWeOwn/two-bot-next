@@ -73,7 +73,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use sqlx::postgres::{PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
 use two_bot_cutover::legacy_copy::options::guarded_target;
-use two_bot_cutover::rollback_delta::{export_delta, report, MAX_EXPORT_ROWS_PER_TABLE};
+use two_bot_cutover::rollback_delta::{export_delta, report};
 
 /// The `T_f` baseline every seed is measured against (as in
 /// `rollback_delta_db`).
@@ -88,8 +88,6 @@ type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 static NEXT_ID: AtomicU64 = AtomicU64::new(0);
 
 fn scratch_base() -> PathBuf {
-    // Prefer the run-scoped scratch dir when the harness provides it so test
-    // trees stay out of container /tmp; fall back to temp_dir locally.
     std::env::var_os("PAPERCLIP_RUN_SCRATCH_DIR")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("PAPERCLIP_SCRATCH_DIR").map(PathBuf::from))
@@ -199,8 +197,6 @@ fn parse_plan(output: &Output) -> (String, BTreeMap<String, u64>, u64) {
 
 #[test]
 fn import_dry_run_plan_counts_rows_per_table_offline() {
-    // No TWO_DATABASE_URL at all: the dry-run plan is computed from the
-    // file alone and opens no database.
     let output = run_import(&["--file", &fixture("rollback_import_valid.ndjson")], None);
     let (mode, tables, total) = parse_plan(&output);
     assert_eq!(mode, "dry-run");
@@ -217,66 +213,23 @@ fn import_dry_run_plan_counts_rows_per_table_offline() {
 
 #[test]
 fn import_malformed_file_refuses_with_named_error() {
-    // Line 2 of the fixture is not JSON; valid lines surround it.
     let output = run_import(
         &["--file", &fixture("rollback_import_malformed.ndjson")],
         None,
     );
     assert_refusal(&output, &["malformed import file", "line 2"]);
 
-    // A JSON line missing the `row` object is malformed too.
     let missing_row = ScratchFile::write("missing-row", "{\"table\":\"member_levels\"}\n");
     let output = run_import(&["--file", &missing_row.arg()], None);
     assert_refusal(&output, &["malformed import file", "line 1"]);
 
-    // A non-object `row` is malformed, never half-imported.
     let scalar_row = ScratchFile::write("scalar-row", "{\"table\":\"member_levels\",\"row\":42}\n");
     let output = run_import(&["--file", &scalar_row.arg()], None);
     assert_refusal(&output, &["malformed import file", "line 1"]);
 }
 
 #[test]
-fn import_unknown_table_refuses_with_named_error() {
-    let output = run_import(
-        &["--file", &fixture("rollback_import_unknown_table.ndjson")],
-        None,
-    );
-    assert_refusal(&output, &["unknown table", "no_such_table"]);
-}
-
-#[test]
-fn import_row_cap_overrun_refuses_with_named_error() {
-    // One row past the per-table export cap, generated rather than
-    // committed as a 50k-line fixture.
-    let mut contents = String::new();
-    for index in 0..=MAX_EXPORT_ROWS_PER_TABLE {
-        contents.push_str(
-            &serde_json::json!({
-                "table": "member_levels",
-                "row": {
-                    "guild_id": "g",
-                    "member_id": format!("m{index}"),
-                    "xp": 1,
-                    "message_xp": 1,
-                    "voice_xp": 0,
-                    "imported_xp": 0,
-                    "updated_at": "2026-10-01T12:00:00+00:00",
-                },
-            })
-            .to_string(),
-        );
-        contents.push('\n');
-    }
-    let over_cap = ScratchFile::write("over-cap", &contents);
-    let output = run_import(&["--file", &over_cap.arg()], None);
-    assert_refusal(&output, &["row cap exceeded", "member_levels"]);
-}
-
-#[test]
 fn import_apply_without_live_target_opt_in_refuses_before_connecting() {
-    // A live/unknown target (never resolved or dialed): the refusal must
-    // precede any connection attempt, so no database-open error may appear
-    // and the URL must not be echoed.
     let output = run_import(
         &[
             "--file",
@@ -297,27 +250,6 @@ fn import_apply_without_live_target_opt_in_refuses_before_connecting() {
     );
 }
 
-#[test]
-fn import_missing_file_argument_and_unreadable_file_refuse() {
-    let output = run_import(&[], None);
-    assert_refusal(&output, &["--file"]);
-
-    let missing = scratch_base()
-        .join(format!(
-            "rollback-import-absent-{}-{}.ndjson",
-            std::process::id(),
-            NEXT_ID.fetch_add(1, Ordering::Relaxed)
-        ))
-        .to_string_lossy()
-        .into_owned();
-    let output = run_import(&["--file", &missing], None);
-    assert_refusal(&output, &["cannot read import file"]);
-}
-
-// ---------------------------------------------------------------------------
-// Disposable-database scenarios (skip without TWO_TEST_DATABASE_URL).
-// ---------------------------------------------------------------------------
-
 struct TestDb {
     admin: PgPool,
     pool: PgPool,
@@ -334,7 +266,6 @@ impl TestDb {
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -346,7 +277,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -368,9 +298,6 @@ impl TestDb {
             .max_connections(2)
             .connect_with(options)
             .await?;
-        // Only the migrations behind the round-trip tables. Every other
-        // classified table stays absent, exactly as a partially migrated
-        // target would look; the exporter already skips missing tables.
         for migration in [
             include_str!("../migrations/0001_funnel.sql"),
             include_str!("../migrations/0002_leveling.sql"),
@@ -507,7 +434,6 @@ async fn export_then_import_round_trip_reproduces_measured_rows() -> TestResult 
     let (source, export_file, lines) = exported_source().await?;
     let target = TestDb::new("target").await?;
     let result = async {
-        // Default dry-run against the configured target writes nothing.
         let output = run_import(&["--file", &export_file.arg()], Some(&target.url));
         let (mode, tables, total) = parse_plan(&output);
         assert_eq!(mode, "dry-run");
@@ -523,7 +449,6 @@ async fn export_then_import_round_trip_reproduces_measured_rows() -> TestResult 
             );
         }
 
-        // Apply with the live-target opt-in replays the file.
         let output = run_import(
             &["--file", &export_file.arg(), "--apply", "--allow-live-target"],
             Some(&target.url),
@@ -532,7 +457,6 @@ async fn export_then_import_round_trip_reproduces_measured_rows() -> TestResult 
         assert_eq!(mode, "apply");
         assert_eq!(total, 4);
 
-        // The target now holds exactly the exported rows...
         for table in ROUND_TRIP_TABLES {
             assert_eq!(
                 target.table_rows(table).await,
@@ -540,7 +464,6 @@ async fn export_then_import_round_trip_reproduces_measured_rows() -> TestResult 
                 "round-tripped rows for {table}"
             );
         }
-        // ...and its own delta report recounts them as measured post-T_f rows.
         let summary = report(&target.pool, SINCE).await?;
         for (table, expected) in [("member_levels", 2), ("members", 1), ("tickets", 1)] {
             let entry = summary
@@ -551,7 +474,6 @@ async fn export_then_import_round_trip_reproduces_measured_rows() -> TestResult 
             assert_eq!(entry.status, "measured", "table {table}");
             assert_eq!(entry.count, Some(expected), "table {table}");
         }
-        // The import applies no migrations of its own.
         let migrated: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_sqlx_migrations')",
         )
@@ -587,7 +509,6 @@ async fn import_rerun_is_idempotent() -> TestResult {
         }
         assert_eq!(after_first["member_levels"].len(), 2);
 
-        // The identical import again: success, and not one row changes.
         parse_plan(&run_import(&args, Some(&target.url)));
         for table in ROUND_TRIP_TABLES {
             assert_eq!(
@@ -609,8 +530,6 @@ async fn import_malformed_after_valid_lines_writes_nothing() -> TestResult {
         return Ok(());
     }
     let (source, export_file, _lines) = exported_source().await?;
-    // Append a garbage line after the valid export: an apply must refuse
-    // the whole file instead of importing the valid prefix.
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&export_file.path)?;

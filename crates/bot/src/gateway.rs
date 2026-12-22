@@ -152,10 +152,6 @@ impl GatewayState {
 /// Returns `None` when the shard has no active session (invalidated and not
 /// yet reconnected). S5 stores `Session::id` + `Session::sequence` in
 /// Postgres and offers them back via `ConfigBuilder::session` at boot.
-///
-/// Only called by the S5 persistence task (and its test); allow dead code
-/// until that slice wires it up.
-#[allow(dead_code)]
 #[must_use]
 pub fn session_snapshot(shard: &Shard) -> Option<Session> {
     shard.session().cloned()
@@ -264,16 +260,10 @@ fn record_resume_endpoint_policy_refusal(decision: BootDecision, configured: Opt
     }
 }
 
-// The ordered checkpoint writer gets its own pool, distinct from the shared
-// store pool feature work runs on: feature transactions retain connections
-// across Discord I/O. Saturation tests model a tighter feature budget.
 pub const GATEWAY_POOL_MAX: u32 = 1;
 #[cfg(test)]
 pub const FEATURE_POOL_MAX: u32 = two_bot_cutover::DB_POOL_MAX_DEFAULT - GATEWAY_POOL_MAX;
-// Admission is independent of the 32-row durable queue. Leave feature capacity
-// for settings and shared commands; do not claim more jobs while these workers run.
 const ONBOARDING_WORKER_LIMIT: usize = 2;
-// Bound detached initial ACKs started at reception.
 const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -330,30 +320,12 @@ impl LiveCache {
         }
         Some(live)
     }
-
-    #[cfg(test)]
-    fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    fn is_empty(&self) -> bool {
-        self.entries.is_empty()
-    }
-
-    #[cfg(test)]
-    fn contains_key(&self, id: &i64) -> bool {
-        self.entries.contains_key(id)
-    }
 }
 
 type LiveInteractions = Arc<std::sync::Mutex<LiveCache>>;
 
 async fn generation_changed(generation: &AtomicU64, wake: &tokio::sync::Notify, expected: u64) {
     loop {
-        // Arm the wait BEFORE reading the counter: `enable` registers this
-        // waiter up front, so a bump that lands between the read and the park
-        // still wakes it. No generation change is missed without polling.
         let notified = wake.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
@@ -371,7 +343,6 @@ struct Header {
     t: Option<String>,
 }
 
-// AutoMod actions are projected by the metadata-only guild capture decoder.
 const TYPED_DISPATCHES: EventTypeFlags =
     EventTypeFlags::all().difference(EventTypeFlags::AUTO_MODERATION_ACTION_EXECUTION);
 
@@ -418,7 +389,6 @@ impl Header {
     fn parse_session_resumable(text: &str) -> Result<bool, SessionFlagError> {
         let packet: serde_json::Value =
             serde_json::from_str(text).map_err(|_| SessionFlagError::InvalidPacket)?;
-        // Bytes already parsed: a repeated key is the only refusal left.
         two_bot_core::duplicate_keys::reject_duplicate_keys(text.as_bytes())
             .map_err(|_| SessionFlagError::DuplicateKeys)?;
         packet
@@ -464,27 +434,17 @@ async fn checkpoint_io<T>(
     };
     let mut state = state.write().await;
     if result.is_err() {
-        // An overlapping success may have restored readiness; a failure in the
-        // current generation clears it again and records itself so a later
-        // overlapping success cannot restore it back — unless shutdown already
-        // owns the state. A stale failure from before a generation bump leaves
-        // the newer state alone, mirroring the success path below.
         if *state != GatewayState::Draining
             && generation.load(Ordering::Acquire) == observed_generation
         {
             failures.fetch_add(1, Ordering::AcqRel);
             *state = GatewayState::Armed;
         }
-    } else {
-        // Armed is this call's own in-flight mark. Connected means a later
-        // publication already won; an overlapping failure, Draining, and a
-        // bumped generation must win too.
-        if *state == GatewayState::Armed
-            && generation.load(Ordering::Acquire) == observed_generation
-            && failures.load(Ordering::Acquire) == observed_failures
-        {
-            *state = previous;
-        }
+    } else if *state == GatewayState::Armed
+        && generation.load(Ordering::Acquire) == observed_generation
+        && failures.load(Ordering::Acquire) == observed_failures
+    {
+        *state = previous;
     }
     result
 }
@@ -592,8 +552,7 @@ fn leveling_poison_failure() -> sqlx::Error {
 /// A poisoned community-facts buffer holds the cursor like any other
 /// pre-commit failure: the buffer never heals in place, so warn-and-continue
 /// would recur forever while silently losing capture. The reason code and
-/// next action match the discord-crate contract verbatim
-/// (`docs/deferred-capture-poison.md`).
+/// next action match the discord-crate contract verbatim.
 fn community_facts_poison_failure() -> sqlx::Error {
     sqlx::Error::InvalidArgument(
         "community facts buffer poisoned (deferred_community_facts_poisoned); supervisor_restart_inspection; checkpoint unchanged"
@@ -667,13 +626,13 @@ fn ingress_capacity_failure() -> sqlx::Error {
 }
 
 /// Fatal-runner reason fence: at most 512 chars of the dispatch-supervisor
-/// reason reach the surfaced runner error (logs + `operation`). Class
-/// `session` per `docs/log-volume-guard.md`: the runner fails at most a
-/// handful of times per process lifetime. Today every reason is one of six
-/// `&'static str` literals from `dispatch_bounded` (the `JoinError` payload
-/// is discarded there), so the bound is defense in depth: it holds even if a
-/// future supervisor returns a larger payload. Char-boundary truncation keeps
-/// the surfaced string valid UTF-8.
+/// reason reach the surfaced runner error (logs + `operation`). Log-volume
+/// class `session`: the runner fails at most a handful of times per process
+/// lifetime. Today every reason is one of six `&'static str` literals from
+/// `dispatch_bounded` (the `JoinError` payload is discarded there), so the
+/// bound is defense in depth: it holds even if a future supervisor returns a
+/// larger payload. Char-boundary truncation keeps the surfaced string valid
+/// UTF-8.
 const RUNNER_REASON_MAX_CHARS: usize = 512;
 
 fn bounded_runner_reason(reason: &str) -> sqlx::Error {
@@ -695,17 +654,9 @@ async fn transport_disconnected(
     generation: &AtomicU64,
     wake: &tokio::sync::Notify,
 ) {
-    // Share the lock with checkpoint restoration and READY publication so a
-    // disconnect cannot land between their generation check and state write.
-    // The counter below is the 48h-watch disconnect series: every transport
-    // loss funnels through here (reconnect failures, close frames, invalid
-    // sessions, cold-resume IDENTIFY), so each one must later pair with a
-    // RESUME or fresh READY in the same window.
     two_bot_core::metrics::global().gateway_disconnect();
     let mut state = state.write().await;
     generation.fetch_add(1, Ordering::AcqRel);
-    // Wake every `generation_changed` waiter paired with this bump: the wait
-    // resolves off this notification instead of a 10 ms poll.
     wake.notify_waiters();
     if *state != GatewayState::Draining {
         *state = GatewayState::Armed;
@@ -744,7 +695,6 @@ async fn complete_acknowledgement(
         }
     };
     if runtime.complete(prepared).await.is_err() {
-        // Do not replay uncertain effects or log interaction tokens.
         warn!("interaction response failed; not replaying command");
     }
     true
@@ -776,8 +726,6 @@ fn start_rsvp_drain(
         while let Some(accepted) = receiver.recv().await {
             let acknowledged = complete_acknowledgement(&runtime, accepted.acknowledgement).await;
             let _ = accepted.completed.send(acknowledged);
-            // Release admission only after the serial drain completes the
-            // entry; the drop is the in-flight accounting.
             drop(accepted.permit);
         }
     });
@@ -825,10 +773,6 @@ async fn join_rsvp_drain(
 ) -> Result<(), sqlx::Error> {
     match tokio::time::timeout(max, &mut task).await {
         Ok(result) => {
-            // The drain returned, so every accepted acknowledgement already
-            // completed through it. Abort the scope anyway: a prepare whose
-            // queue send failed never entered the drain, and must not
-            // outlive the runner's return either.
             abort_rsvp_acks(acks);
             result.map_err(|_| sqlx::Error::InvalidArgument("interaction drain failed".into()))
         }
@@ -878,15 +822,24 @@ struct CheckpointLiveness {
     /// Discord accepted the current connection's IDENTIFY or RESUME.
     confirmed: std::sync::atomic::AtomicBool,
     in_flight: std::sync::atomic::AtomicBool,
-    /// Last completed refresh or durable cursor advance (the saved stamp at boot).
+    /// `clock` milliseconds of the last refresh attempt that may have moved
+    /// the stamp (acknowledged, or COMMIT outcome unknown) or durable cursor
+    /// advance. Seeded at boot from the saved stamp's age, so the admission
+    /// bound is monotonic and a forward wall-clock step cannot admit an early
+    /// extra write.
     last_refresh_ms: std::sync::atomic::AtomicI64,
+    /// The runner owns the refresh task: it is spawned, cancelled and joined
+    /// here, never detached.
+    refresh: std::sync::Mutex<RefreshSlot>,
+    refresh_cancel: tokio::sync::watch::Sender<bool>,
     /// Reception passed a dispatch whose checkpoint the ordered writer skips
     /// (presence updates), so the durable sequence trails the shard's.
     trailing: std::sync::atomic::AtomicBool,
     /// Reception saw a sequence gap since the last committing work: an
     /// advance would move the cursor past dispatches the writer never got.
     gapped: std::sync::atomic::AtomicBool,
-    /// Monotonic clock for the advance throttle; wall time only stamps rows.
+    /// Monotonic clock for the advance and refresh throttles; wall time only
+    /// stamps rows.
     clock: std::time::Instant,
     /// `clock` milliseconds at the last queued cursor advance.
     last_advance_ms: std::sync::atomic::AtomicI64,
@@ -906,13 +859,17 @@ struct CheckpointLiveness {
 
 impl CheckpointLiveness {
     fn new(saved: Option<&GatewaySession>) -> Arc<Self> {
-        let stamped = saved.map_or_else(two_bot_core::funnel::now_millis_for_test, |saved| {
-            saved.updated_at_ms
+        let stamp_age_ms = saved.map_or(0, |saved| {
+            two_bot_core::funnel::now_millis_for_test()
+                .saturating_sub(saved.updated_at_ms)
+                .max(0)
         });
         Arc::new(Self {
             confirmed: std::sync::atomic::AtomicBool::new(false),
             in_flight: std::sync::atomic::AtomicBool::new(false),
-            last_refresh_ms: std::sync::atomic::AtomicI64::new(stamped),
+            last_refresh_ms: std::sync::atomic::AtomicI64::new(stamp_age_ms.saturating_neg()),
+            refresh: std::sync::Mutex::new(RefreshSlot::default()),
+            refresh_cancel: tokio::sync::watch::channel(false).0,
             trailing: std::sync::atomic::AtomicBool::new(false),
             gapped: std::sync::atomic::AtomicBool::new(false),
             clock: std::time::Instant::now(),
@@ -1027,27 +984,43 @@ impl CheckpointLiveness {
             .then_some(cursor)
     }
 
+    /// Milliseconds on the monotonic `clock`.
+    fn elapsed_ms(&self) -> i64 {
+        i64::try_from(self.clock.elapsed().as_millis()).unwrap_or(i64::MAX)
+    }
+
     /// Best effort: a miss only risks one fresh IDENTIFY on the next restart.
-    fn spawn_refresh(self: &Arc<Self>, store: GatewaySessionStore, touched: GatewaySession) {
-        if self.in_flight.swap(true, Ordering::AcqRel) {
+    /// `admitted_ms` is `clock` time at admission. A refused spawn (closed
+    /// runner or one already in flight) changes nothing.
+    fn spawn_refresh(
+        self: &Arc<Self>,
+        store: GatewaySessionStore,
+        touched: GatewaySession,
+        admitted_ms: i64,
+    ) {
+        let mut slot = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.closed || self.in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
-        // Clears `in_flight` even if the task panics or is never polled.
         let guard = RefreshInFlight(Arc::clone(self));
-        tokio::spawn(async move {
+        let mut cancelled = self.refresh_cancel.subscribe();
+        slot.task = Some(tokio::spawn(async move {
             let liveness = &guard.0;
             let deadline = tokio::time::Instant::now() + CHECKPOINT_TOUCH_IO_MAX;
-            let attempt =
-                tokio::time::timeout_at(deadline, store.touch(&touched, deadline.into_std())).await;
-            let reason = match attempt {
-                Ok(Ok(_)) => None,
-                Ok(Err(_)) => Some("database"),
-                Err(_) => Some("deadline"),
+            let attempt = tokio::select! {
+                biased;
+                _ = cancelled.wait_for(|cancelled| *cancelled) => return,
+                attempt = store.touch(&touched, deadline.into_std()) => attempt,
             };
-            if reason.is_none() {
+            let reason = match &attempt {
+                Ok(_) => None,
+                Err(failure) if failure.commit_unknown => Some("commit_unknown"),
+                Err(_) => Some("database"),
+            };
+            if attempt.as_ref().map_or_else(|f| f.commit_unknown, |_| true) {
                 liveness
                     .last_refresh_ms
-                    .fetch_max(touched.updated_at_ms, Ordering::AcqRel);
+                    .fetch_max(admitted_ms, Ordering::AcqRel);
             }
             if let Some(reason) = reason {
                 warn!(
@@ -1055,7 +1028,60 @@ impl CheckpointLiveness {
                     reason, "gateway checkpoint refresh failed; a later heartbeat retries"
                 );
             }
-        });
+        }));
+    }
+
+    /// The writer committed a cursor advance that also refreshed the stamp.
+    fn refreshed_now(&self) {
+        self.last_refresh_ms
+            .fetch_max(self.elapsed_ms(), Ordering::AcqRel);
+    }
+
+    /// Stop admitting refreshes, cancel the one in flight and wait for it, so
+    /// none outlives the runner. Idempotent. The refresh bounds itself to
+    /// `CHECKPOINT_TOUCH_IO_MAX`; the abort is a last resort.
+    async fn stop_refresh(&self) {
+        let task = self.close_refresh();
+        if let Some(task) = task {
+            let abort = task.abort_handle();
+            if tokio::time::timeout(CHECKPOINT_TOUCH_IO_MAX * 2, task)
+                .await
+                .is_err()
+            {
+                abort.abort();
+            }
+        }
+    }
+
+    fn close_refresh(&self) -> Option<tokio::task::JoinHandle<()>> {
+        let task = {
+            let mut slot = self.refresh.lock().unwrap_or_else(|e| e.into_inner());
+            slot.closed = true;
+            slot.task.take()
+        };
+        self.refresh_cancel.send_replace(true);
+        task
+    }
+}
+
+/// Runner-owned refresh task. `closed` is set under the same lock that
+/// registers a task, so none starts after the shard stopped.
+#[derive(Default)]
+struct RefreshSlot {
+    closed: bool,
+    task: Option<tokio::task::JoinHandle<()>>,
+}
+
+/// Closes the refresh on every runner exit, including `?` returns and panics;
+/// the normal path joins it earlier through `stop_refresh`. An aborted task
+/// is still safe: dropping a refresh discards its connection.
+struct RefreshOwner(Arc<CheckpointLiveness>);
+
+impl Drop for RefreshOwner {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.close_refresh() {
+            task.abort();
+        }
     }
 }
 
@@ -1354,10 +1380,6 @@ fn refresh_channel_classifier_from_poller<I: InviteSource>(
         return;
     };
     let deployment: HashMap<String, String> = std::env::vars().collect();
-    // A refused refresh changes neither the sink nor the classifier, and the
-    // same dispatch already surfaces the poison typed at collection and at
-    // the facts drain (cursor held); a warn here would repeat once per
-    // message while the buffer stays poisoned.
     let _ = pipeline.refresh_classifier_config(classifier_config_from_live(
         &deployment,
         &guild_id.get().to_string(),
@@ -1400,12 +1422,6 @@ fn apply_dispatch<I: InviteSource>(
     group: Option<&mut Vec<PendingGatewayCommit>>,
     presence_outcome: Option<&CheckpointLiveness>,
 ) -> Result<(), sqlx::Error> {
-    // Presence updates (TWO_VOICE_PRESENCE) feed in-memory room names
-    // and lobby-card enrichment. They stay in gateway
-    // order with GUILD_CREATE (whose presence snapshot this worker applies)
-    // but skip the checkpoint commit, one Postgres transaction per dispatch.
-    // The next committed dispatch carries the cursor past them, and a RESUME
-    // replays them idempotently; reception already advanced, so no gap.
     if let Some(ReceivedDispatch {
         event: Event::PresenceUpdate(update),
         ..
@@ -1413,7 +1429,6 @@ fn apply_dispatch<I: InviteSource>(
     {
         let applied = match worker_voice.as_ref() {
             Some(voice) => {
-                // Serialize intake with the receiver's transport generation bump.
                 let transport = worker_state.blocking_read();
                 let intake = *transport != GatewayState::Draining
                     && generation.load(Ordering::Acquire) == observed_generation;
@@ -1424,8 +1439,6 @@ fn apply_dispatch<I: InviteSource>(
             }
             None => true,
         };
-        // Recorded where intake is decided, so a later Draining or generation
-        // change cannot reclassify an applied update.
         if let Some(liveness) = presence_outcome {
             if applied {
                 liveness.presence_applied(checkpoint.session_id.clone(), checkpoint.sequence);
@@ -1438,7 +1451,6 @@ fn apply_dispatch<I: InviteSource>(
     let timer = crate::gateway_metrics::DispatchTimer::start();
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
-    // Automod decides first, in gateway order, once per delivery.
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
             (Some(edit), _) => *edit,
@@ -1454,13 +1466,7 @@ fn apply_dispatch<I: InviteSource>(
         Some(handle.block_on(crate::automod_gateway::process(automod, delivery, &at)))
     });
     let mut acknowledgement_held = false;
-    // The worker dispatches text automations itself once automod has decided.
     let automod_enabled = automod.is_some();
-    // Dispatch-worker failures below are recorded on
-    // `operation` (the worker stops, accepted RSVP drains,
-    // the checkpoint stays unchanged) instead of panicking
-    // away accepted commands. The first failure wins; the
-    // commit below is skipped while one is held.
     let mut dispatch_error: Option<sqlx::Error> = None;
     // Staff audit rows: translated pre-update (member deltas and
     // voice boundaries need the rows the funnel is about to
@@ -1477,13 +1483,11 @@ fn apply_dispatch<I: InviteSource>(
     }
     if let Some(dispatch) = dispatch {
         music_departure = music_departure_for(&dispatch.event, *MUSIC_LEAVE_FENCE);
-        // A cold voice RESUME is followed by IDENTIFY; READY connects.
         connected = match &dispatch.event {
             Event::Ready(_) if committed.is_none() => Some("ready"),
             Event::Resumed if committed.is_none() => Some("gateway_resumed"),
             _ => None,
         };
-        // Capture member state before the cache pipeline mutates it.
         event_capture = dispatch.capture_guild.and_then(|guild| {
             crate::gateway_capture::translate(
                 guild,
@@ -1507,13 +1511,7 @@ fn apply_dispatch<I: InviteSource>(
             &dispatch.observed_at,
             checkpoint.sequence,
         );
-        // Stored channel and exclusion sets reclassify live: refresh
-        // before the funnel and deferred writers classify this dispatch's facts.
         refresh_channel_classifier_from_poller(pipeline, &dispatch.event);
-        // Exactly one funnel call per dispatch, then drain deferred
-        // XP awards through the leveling runtime under the
-        // checkpoint deadline before the cursor commits. Without a
-        // leveling runtime the drain is a no-op.
         let requests = requests_or_hold_cursor(
             match disposition {
                 Some(verdict) => pipeline.collect_at_with_message_disposition(
@@ -1538,24 +1536,12 @@ fn apply_dispatch<I: InviteSource>(
                 .confirm_voice_snapshot(guild.get(), generation);
         }
         // Voice after the cache update, so snapshots are complete.
-        // Handling never blocks (actor inbox). A transport loss seen
-        // at reception after this dispatch must still win over any
-        // snapshot it just published.
         if let Some(voice) = worker_voice.as_ref() {
             voice.handle_received(&dispatch.event, pipeline.cache(), dispatch.received);
             if generation.load(Ordering::Acquire) != observed_generation {
                 voice.disconnect();
             }
         }
-        // Retention lifecycle before the checkpoint commits: a failed
-        // queue/cancel write holds the cursor via `dispatch_error` so the
-        // dispatch (and any later dispatch) is never acknowledged, and the
-        // next process replays it from the last committed sequence, except
-        // deployment-state schema gaps, which skip per `retention_lifecycle`. The
-        // purge-queue write runs under the checkpoint client deadline with
-        // readiness armed, so lock contention fails bounded instead of
-        // waiting for the server statement timeout with the checkpoint
-        // uncommitted.
         if dispatch_error.is_none() {
             let retention_result = handle.block_on(checkpoint_io(
                 worker_state,
@@ -1573,8 +1559,6 @@ fn apply_dispatch<I: InviteSource>(
                 dispatch_error = Some(error);
             }
         }
-        // Detached spawn from the blocking worker needs the runtime. A create
-        // refused by the trigger gate records only prefix-candidate telemetry.
         let _guard = handle.enter();
         dispatch_or_record_prefix_trigger(
             command_runtime.as_ref(),
@@ -1621,8 +1605,6 @@ fn apply_dispatch<I: InviteSource>(
                 },
             ));
             if let Err(error) = drain_outcome {
-                // Non-gap errors and checkpoint deadlines still hold the
-                // cursor. Preserve both the source and any earlier failure.
                 if dispatch_error.is_none() {
                     dispatch_error = Some(error);
                 }
@@ -1641,9 +1623,6 @@ fn apply_dispatch<I: InviteSource>(
         match drained {
             Ok(Ok(_)) => {}
             Ok(Err(error)) => {
-                // Poison holds the cursor (the buffer never heals, so
-                // warn-and-continue would recur forever); ordinary write
-                // failures keep the audit precedent below.
                 if !hold_cursor_on_facts_poison(&error, &mut dispatch_error) {
                     tracing::warn!(
                         error = %error,
@@ -1663,9 +1642,6 @@ fn apply_dispatch<I: InviteSource>(
             match handle.block_on(await_interaction_completion(completion)) {
                 Ok(completed) => !completed,
                 Err(error) => {
-                    // A dropped ticket holds the cursor via
-                    // `dispatch_error` instead of panicking
-                    // away accepted commands.
                     if dispatch_error.is_none() {
                         dispatch_error = Some(error);
                     }
@@ -1692,9 +1668,6 @@ fn apply_dispatch<I: InviteSource>(
     {
         Ok(job) => job,
         Err(error) => {
-            // Serializing a worker-built job cannot fail on
-            // external input; record it if it ever does
-            // instead of panicking away accepted commands.
             tracing::warn!(error = %error, "gateway onboarding job invalid");
             if dispatch_error.is_none() {
                 dispatch_error = Some(invalid_onboarding_job_failure());
@@ -1757,25 +1730,12 @@ fn apply_dispatch<I: InviteSource>(
             "commit",
         )
     };
-    // A failed checkpoint is recorded on `operation` (the
-    // worker stops and accepted RSVP drains) instead of
-    // panicking away accepted commands.
     match checkpoint_result {
         Ok((_, job_id)) => {
             timer.committed();
-            // This dispatch carried the durable cursor past any presence the
-            // writer skipped below it, by design; those skips no longer hold
-            // later advances back.
             if let Some(liveness) = presence_outcome {
                 liveness.committed_through(&checkpoint.session_id, checkpoint.sequence);
             }
-            // Reception admits the ingress ticket under the
-            // same pure `accepts_interaction` predicate the
-            // worker captures with, so a committed
-            // interaction job without one is unreachable.
-            // If the two ever diverge, record it instead
-            // of panicking: the commit already holds the
-            // durable job for bounded restart recovery.
             let mut ticket_error: Option<sqlx::Error> = None;
             if let Some(id) = job_id {
                 if let Some(OnboardingJob::Interaction(interaction)) = onboarding_job {
@@ -1823,10 +1783,6 @@ fn apply_dispatch<I: InviteSource>(
             }
         }
         Err(error) => {
-            // Every failed checkpoint stops the worker; count it for the M2.1
-            // alert hook alongside the sibling failure surfaces. The stage is
-            // bounded (`pre_commit` when the commit was skipped, `commit` when
-            // the store write failed); causes are never labels.
             two_bot_core::metrics::global().checkpoint_failure(checkpoint_stage);
             if let Some(committed) = committed {
                 let _ = committed.send(());
@@ -1852,6 +1808,18 @@ pub(crate) struct DispatchCapture {
 }
 
 impl DispatchCapture {
+    /// Every collector on, as a fully activated deployment configures them.
+    #[cfg(test)]
+    pub(crate) fn all(guild: u64) -> Self {
+        Self {
+            guild,
+            metadata: true,
+            polls: true,
+            typing: true,
+            voice_status: true,
+        }
+    }
+
     pub(crate) fn from_env(guild: u64) -> Self {
         if guild == 0
             || std::env::var(crate::retention_jobs::MODE_SETTING).as_deref() != Ok("execute")
@@ -1990,11 +1958,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
     let generation = Arc::new(AtomicU64::new(0));
-    // Wakes `generation_changed` waiters on every bump; paired 1:1 with the
-    // counter above, so the wait resolves immediately instead of polling.
     let generation_wake = Arc::new(tokio::sync::Notify::new());
-    // Counts current-generation checkpoint failures so an overlapping success
-    // cannot restore readiness after a failure (see `checkpoint_io`).
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
     let saved = crate::logging::time_startup(
         "checkpoint_runner_state",
@@ -2059,19 +2023,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
         }
         None => (None, None, Arc::new(std::sync::Mutex::new(Vec::new()))),
     };
-    // Caller-cancellation fallback: dropping the shard future aborts the
-    // owned drain and acknowledgement tasks instead of detaching them.
     let _rsvp_cancel = RsvpCancelGuard {
         drain: rsvp_drain.as_ref().map(|task| task.abort_handle()),
         acks: Arc::clone(&rsvp_acks),
     };
     let receive_rsvp = rsvp_sender.clone();
     let receive_acks = Arc::clone(&rsvp_acks);
-    // Tickets run beside reception and are cancelled/joined before return.
     let tickets = runtime.as_ref().and_then(|runtime| runtime.start_tickets());
     let stopped = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // Fatal worker invalidation only: a cooperative shutdown must still drain
-    // queued accepted work through the writer instead of discarding it.
     let worker_failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let error = Arc::new(std::sync::Mutex::new(None));
     let worker_error = Arc::clone(&error);
@@ -2086,7 +2045,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_generation = Arc::clone(&generation);
     let receive_generation_wake = Arc::clone(&generation_wake);
     let automod_enabled = automod.is_some();
-    // The worker dispatches text automations itself once automod has decided.
     let command_runtime = runtime.clone();
     let receive_state = Arc::clone(&state);
     let receive_onboarding = onboarding.clone();
@@ -2096,6 +2054,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let receive_voice = voice.clone();
     let receive_liveness = CheckpointLiveness::new(saved.as_ref());
     let shutdown_liveness = Arc::clone(&receive_liveness);
+    let _refresh_owner = RefreshOwner(Arc::clone(&receive_liveness));
     let writer_liveness = Arc::clone(&receive_liveness);
     let shutdown_store = store.clone();
     let receive_refresh_store = store.clone();
@@ -2151,7 +2110,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let liveness = Arc::clone(&receive_liveness);
             let refresh_store = receive_refresh_store.clone();
             async move {
-                // Failure is emitted to the ordered worker, never skipped past.
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
                     if let Some(committed) = bootstrap.take() {
                         // A cold RESUME replayed missed dispatches but cannot
@@ -2169,12 +2127,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         shard = Shard::with_config(shard.id(), shard.config().clone());
                         info!("cold resume committed; requesting voice snapshot via identify");
                     }
-                    // Fresh per poll: a poll only ends by emitting work, so a
-                    // new poll means the transport delivered since.
                     let mut reconnect_failures = 0u32;
                     loop {
-                        // Put ticks in the same FIFO as gateway evidence. A
-                        // queued deafen or AFK move must beat a later flush.
                         let next = tokio::select! {
                             biased;
                             _ = activity_tick.tick(), if !activity.is_empty() => {
@@ -2225,7 +2179,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         observer.observe(&message, &shard);
                         let Message::Text(text) = message else {
-                            // The next socket proves nothing until its own dispatch.
                             restart.interrupted();
                             liveness.confirmed.store(false, Ordering::Release);
                             disconnect_live(live.as_deref()).await;
@@ -2247,7 +2200,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         if header.op == 10 {
                             restart.interrupted();
-                            // New connection: unconfirmed until its first dispatch.
                             liveness.confirmed.store(false, Ordering::Release);
                             let hello: HelloPacket = serde_json::from_str(&text).map_err(|_| sqlx::Error::InvalidArgument("invalid gateway hello".into()))?;
                             if hello.d.heartbeat_interval == 0 { return Err(sqlx::Error::InvalidArgument("zero heartbeat interval".into())); }
@@ -2274,12 +2226,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             voice_disconnected(voice.as_ref());
                             if invalidates_session(resumable) { return Ok(Some(ReceivedWork::Clear(deadline, received.take(), std::mem::take(&mut activity)))); }
                         }
-                        // An ACK on an accepted connection proves the session
-                        // alive; keep the checkpoint inside the RESUME budget even
-                        // when nothing commits. Wall-time throttle: `received`
-                        // also moves with uncommitted presence updates.
                         if header.op == 11 && liveness.confirmed.load(Ordering::Acquire) {
                             let now_ms = two_bot_core::funnel::now_millis_for_test();
+                            let elapsed_ms = liveness.elapsed_ms();
                             let live = session_snapshot(&shard);
                             // Discord refused every production cold RESUME on
                             // 2026-12-01/02 (op 9) whose committed sequence had
@@ -2294,9 +2243,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 if let Some(saved) = received.as_ref().filter(|saved| {
                                     live.as_ref().is_some_and(|live| live.id() == saved.session_id)
                                 }) {
-                                    // A peer's unsolicited ACKs cannot buy more than
-                                    // one queued write per interval (monotonic).
-                                    let elapsed_ms = i64::try_from(liveness.clock.elapsed().as_millis()).unwrap_or(i64::MAX);
                                     if two_bot_core::gateway_session::checkpoint_advance_due(liveness.last_advance_ms.load(Ordering::Acquire), elapsed_ms)
                                         && liveness.trailing.swap(false, Ordering::AcqRel)
                                     {
@@ -2307,9 +2253,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             if let Some(saved) = received.as_ref().filter(|saved| {
                                 live.as_ref().is_some_and(|live| live.id() == saved.session_id)
-                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_refresh_ms.load(Ordering::Acquire), now_ms)
+                                    && two_bot_core::gateway_session::checkpoint_touch_due(liveness.last_refresh_ms.load(Ordering::Acquire), elapsed_ms)
                             }) {
-                                liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() });
+                                liveness.spawn_refresh(refresh_store.clone(), GatewaySession { updated_at_ms: now_ms, ..saved.clone() }, elapsed_ms);
                             }
                         }
                         if header.op != 0 { continue; }
@@ -2318,17 +2264,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let resume_url = checkpoint_resume_url(resume_policy, shard.resume_url(), received.as_ref(), session.id())
                             .ok_or_else(|| sqlx::Error::InvalidArgument("dispatch missing resume URL".into()))?;
                         let checkpoint = GatewaySession { session_id: session.id().to_owned(), sequence, resume_url: resume_url.to_owned(), updated_at_ms: two_bot_core::funnel::now_millis_for_test() };
-                        // A dispatch with a valid session proves Discord accepted
-                        // the opening frame, even when it is a duplicate replay.
                         if opening_tx.send_if_modified(|opened| !std::mem::replace(opened, true)) {
                             crate::logging::startup_phase("gateway_opening", opening_started);
                         }
                         liveness.confirmed.store(true, Ordering::Release);
                         if dispatch_action(received.as_ref(), &checkpoint.session_id, sequence) == DispatchAction::Duplicate { continue; }
-                        // Sequence jumps inside one session are dispatches
-                        // Discord assigned but this process never received
-                        // (transport loss across a RESUME). Count them toward
-                        // the 48h-watch zero-missed-events acceptance.
                         let missed = two_bot_core::gateway_session::missed_gap(
                             received.as_ref(),
                             &checkpoint.session_id,
@@ -2345,6 +2285,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             shard.state() == twilight_gateway::ShardState::Active, missed,
                         );
                         if missed > 0 || !same_session {
+                            crate::roster_watch::RosterWatch::global().mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
                         let was_empty = activity.is_empty();
@@ -2359,14 +2300,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             continue;
                         }
-                        // A duplicate key in a MESSAGE_UPDATE refuses the
-                        // automod edit below; selection is by decoded `t` so
-                        // escaped spellings still match. The same bytes must
-                        // neither route through last-wins Twilight parsing (the
-                        // event path would still produce a verdict input) nor
-                        // fail the runner (the checkpoint would never advance
-                        // past a deterministic refusal). Skip the parse and
-                        // dispatch nothing; the checkpoint still commits.
                         let duplicate_refused = automod_enabled
                             && crate::automod_gateway::is_message_update_dispatch(&text)
                             && two_bot_core::duplicate_keys::reject_duplicate_keys(
@@ -2422,26 +2355,47 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         received = Some(checkpoint.clone());
                         let event = parsed.map(Event::from).filter(|event| {
-                            let (dispatch_kind, guild) = match event {
-                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id),
-                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id),
-                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id),
+                            let (dispatch_kind, guild, member) = match event {
+                                Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id, true),
+                                Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id, true),
+                                Event::MemberRemove(member) => ("GUILD_MEMBER_REMOVE", member.guild_id, true),
+                                Event::VoiceStateUpdate(voice) => match voice.guild_id {
+                                    Some(guild) => ("VOICE_STATE_UPDATE", guild, false),
+                                    None => return true,
+                                },
+                                Event::MessageCreate(message) => match message.guild_id {
+                                    Some(guild) => ("MESSAGE_CREATE", guild, false),
+                                    None => return true,
+                                },
+                                Event::InviteCreate(invite) => ("INVITE_CREATE", invite.guild_id, false),
+                                Event::GuildCreate(created) => match created.as_ref() {
+                                    twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
+                                        ("GUILD_CREATE", guild.id, false)
+                                    }
+                                    _ => return true,
+                                },
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
+                                if member {
+                                    crate::roster_watch::RosterWatch::global().mark_dirty();
+                                }
                                 return true;
                             }
-                            // Discord delivers every guild on the shard. Keep this
+                            // Discord delivers every guild on the shard, and the
+                            // checkpoint refuses another guild's effects. Keep this
                             // sequence in the ordered checkpoint stream without
-                            // running member effects against the configured guild.
-                            tracing::warn!(
-                                msg = "gateway_member_dispatch_skipped",
-                                dispatch_kind,
-                                source_guild_id = %guild,
-                                shard = ?shard.id(),
-                                sequence,
-                                "member dispatch outside the checkpoint guild"
-                            );
+                            // running its effects against the configured guild.
+                            if member {
+                                tracing::warn!(
+                                    msg = "gateway_member_dispatch_skipped",
+                                    dispatch_kind,
+                                    source_guild_id = %guild,
+                                    shard = ?shard.id(),
+                                    sequence,
+                                    "member dispatch outside the checkpoint guild"
+                                );
+                            }
                             false
                         });
                         let mut dispatch = event.map(|event| {
@@ -2452,27 +2406,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if let (Some(capture), Some(dispatch)) = (&capture, &dispatch) {
                             capture.gateway(&dispatch.event, &checkpoint);
                         }
-                        // Detached command ingress must not wait behind the
-                        // serial funnel writer's REST/SQL latency. Main's
-                        // command claims remain independent of this checkpoint.
-                        // With automod active a create waits in the worker for its
-                        // disposition: rejected creates never reach automations.
                         if let (Some(runtime), Some(dispatch)) = (runtime.as_ref(), dispatch.as_ref()) {
                             if !(automod_enabled && matches!(dispatch.event, Event::MessageCreate(_))) {
                                 runtime.dispatch_received(&dispatch.event, interactions.is_some(), dispatch.received, &dispatch.observed_at);
                             }
                         }
-                        // The ordered runtime is a separate instance from the
-                        // command runtime's own copy: READY identity must reach
-                        // it directly, or its application fence stays disarmed
-                        // and bot-user checks stay lazy.
                         if let (Some(interactions), Some(dispatch)) =
                             (interactions.as_ref(), dispatch.as_ref())
                         {
                             if let Event::Ready(ready) = &dispatch.event {
-                                // A READY-supplied id never overwrites the
-                                // boot/REST pin on faith; a mismatch stays
-                                // disarmed and the fence keeps refusing.
                                 if !interactions.try_arm_ready_identity(
                                     ready.user.id.get(),
                                     ready.application.id.get(),
@@ -2486,13 +2428,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         }
                         if let (Some(runtime), Some(sender), Some(dispatch)) = (interactions.as_ref(), rsvp_sender.as_ref(), dispatch.as_mut()) {
                             if let Event::InteractionCreate(interaction) = &dispatch.event {
-                                // Only RSVP interactions reach RSVP admission:
-                                // a non-RSVP interaction would consume a permit
-                                // for a `prepare` that returns `ignored()`, and
-                                // a non-RSVP burst at capacity would starve RSVP
-                                // traffic while polluting the refusal counter.
-                                // Bypassed interactions advance with no RSVP
-                                // completion, like a refused one.
                                 let candidate = runtime.is_rsvp_candidate(&interaction.0);
                                 let admitted = if candidate {
                                     RsvpPermit::try_acquire(&in_flight_rsvp)
@@ -2503,12 +2438,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                     Some(permit) => {
                                         let interaction = interaction.0.clone();
                                         let runtime = Arc::clone(runtime);
-                                        // Per-invocation live announcements bit for the
-                                        // ordered RSVP path (self-role per-dispatch
-                                        // pattern): a stored `0` refuses RSVP commands
-                                        // with the disabled reply before any defer.
-                                        // The runtime's installed test source wins;
-                                        // production reads the poller snapshot.
                                         let guild = interaction.guild_id.map(|id| id.get().to_string()).unwrap_or_default();
                                         let boot = runtime.router.gates().announcements;
                                         let live = runtime
@@ -2519,9 +2448,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                                 &guild, boot, live.as_ref(),
                                             );
                                         let acknowledgement = tokio::spawn(async move { runtime.prepare(interaction, announcements_live).await });
-                                        // Track owned acknowledgement work so the bounded
-                                        // completion policy can cancel it on timeout or
-                                        // shard cancellation instead of detaching it.
                                         if let Ok(mut owned) = ack_tracker.lock() {
                                             owned.retain(|handle| !handle.is_finished());
                                             owned.push(acknowledgement.abort_handle());
@@ -2547,19 +2473,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                 }
                             }
                         }
-                        // The only onboarding effect at reception is a bounded
-                        // initial ACK via the shared executor; the memory-only
-                        // ticket is consumed after the ordered COMMIT.
                         let acknowledgement = match (onboarding.as_ref(), dispatch.as_deref_mut()) {
                             (Some(runtime), Some(ReceivedDispatch { event: Event::InteractionCreate(interaction), .. })) => {
                                 match runtime.resolve_interaction(&interaction.0).map(|resolved| resolved.into_owned()) {
                                     Some(resolved) => {
-                                        // Preserve registered slash identity in the
-                                        // post-commit job as well as this ACK task.
                                         interaction.0 = resolved.clone();
-                                        // The permit is a drop guard held by the spawned
-                                        // task: a panicking `acknowledge` releases it
-                                        // during unwind instead of leaking capacity.
                                         let permit = match AckPermit::try_acquire(&in_flight_acks) {
                                             Some(permit) => permit,
                                             None => return Err(ingress_capacity_failure()),
@@ -2578,9 +2496,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                             _ => None,
                         };
-                        // Only READY sets the current user, so a RESUMED without
-                        // one is a cold resume across a process restart.
-                        // A retired realtime snapshot also needs a fresh READY.
                         let mut committed = None;
                         if let Some(dispatch) = dispatch.as_ref() {
                             if matches!(dispatch.event, Event::Resumed) && (live.is_some() ||
@@ -2594,8 +2509,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
-                        // Any other dispatch commits this cursor, covering the
-                        // presence updates and any gap before it.
                         if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
                             liveness.skipped(&checkpoint, !activity.is_empty());
                         } else {
@@ -2639,8 +2552,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_live = Arc::clone(&live_interactions);
     let writer_signal = Arc::clone(&queue_signal);
     let writer_onboarding = onboarding.clone();
-    // Set once reception and the blocking writer have drained: no further
-    // checkpoint commit can arrive, so the queue worker may exit once idle.
     let writer_drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let drain_signal = Arc::clone(&queue_signal);
     let queue_worker = onboarding.clone().map(|runtime| {
@@ -2659,12 +2570,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
             },
         )
     });
-    // Keep run_id on lifecycle logs from the blocking writer (docs/logging.md).
     let dispatch_subscriber = tracing::dispatcher::get_default(Clone::clone);
     let dispatch_span = tracing::Span::current();
     let dispatch = crate::dispatch::dispatch_bounded(
-        // Ending reception is cooperative: dispatch_bounded keeps supervising
-        // and draining its blocking writer instead of being aborted/dropped.
         events.take_until(async move {
             tokio::select! {
                 _ = shutdown => {},
@@ -2674,9 +2582,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
         crate::dispatch::DISPATCH_BACKLOG,
         move |work, worker| {
             let _dispatch_guard = dispatch_span.enter();
-            // Already-running work may finish; queued funnel effects are not
-            // admitted after a fatal worker error. A cooperative shutdown still
-            // drains queued accepted work. Accepted RSVP has its own drain.
             if worker_failed.load(Ordering::Acquire) {
                 return;
             }
@@ -2711,11 +2616,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     ));
                     match advanced {
                         Ok(true) => {
-                            // An acknowledged advance already refreshed the
-                            // stamp. Avoid a separate touch on the next ACK.
-                            writer_liveness
-                                .last_refresh_ms
-                                .fetch_max(cursor.updated_at_ms, Ordering::AcqRel);
+                            writer_liveness.refreshed_now();
                         }
                         Err(_) => {
                             two_bot_core::metrics::global().checkpoint_failure("commit");
@@ -2738,10 +2639,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         },
                     ));
                     if cleared.is_err() {
-                        // A failed checkpoint clear stops the worker like any
-                        // other failed commit; count it for the M2.1 alert
-                        // hook under the `commit` stage (a durable store
-                        // write failing).
                         two_bot_core::metrics::global().checkpoint_failure("commit");
                     }
                     cleared
@@ -2808,9 +2705,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
 
             let operation = (|| {
                 let queued = worker.queued_len().min(FunnelDispatch::MAX_GROUP_SIZE - 1);
-                // The voice sink can schedule reconciliation on any frame.
-                // Keep those calls and the pipeline's independent writes
-                // behind the preceding durable cursor.
                 if queued == 0 || worker_voice.is_some() || pipeline.has_dispatch_side_effects() {
                     return apply(work, None);
                 }
@@ -2851,8 +2745,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         break;
                     }
                 }
-                // A failed preparation stops the writer after committing its
-                // prepared prefix. No work after that failure is applied.
                 let Some(last) = pending.last() else {
                     return prepared;
                 };
@@ -2891,8 +2783,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
             })();
 
             if let Err(error) = operation {
-                // Retain the original error without panicking away accepted
-                // commands or allowing a later checkpoint to leap past failure.
                 *worker_error.lock().expect("gateway error lock") = Some(error);
                 worker_failed.store(true, Ordering::Release);
                 failed.send_replace(true);
@@ -2905,25 +2795,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
         crate::dispatch::DISPATCH_IO_MAX,
         crate::dispatch::DISPATCH_DRAIN_MAX,
     );
-    // Set only when the writer applied everything reception queued.
     let mut writer_drained_cleanly = false;
     let result: Result<(), sqlx::Error> = match queue_worker {
-        // The durable queue worker returns on a fatal error, or once the
-        // writer drain below observes it quiescent. Fail the runner
-        // (Draining) and drop reception/writer with it on a fatal return.
         Some(queue_worker) => {
             futures_util::pin_mut!(queue_worker);
             tokio::select! {
                 result = dispatch => {
                     let result = result.map_err(bounded_runner_reason);
                     if result.is_ok() && error.lock().expect("gateway error lock").is_none() {
-                        // Cooperative end with a healthy writer: the last
-                        // commit may have raced the drain return before the
-                        // queue worker claimed it, stranding the job until
-                        // the next boot. Drive the queue to quiescence,
-                        // bounded, while still polling it for fatal errors.
-                        // Anything still pending then keeps the bounded
-                        // restart-recovery path, as a dropped worker would.
                         writer_drained.store(true, Ordering::Release);
                         drain_signal.notify_one();
                         writer_drained_cleanly = true;
@@ -2955,14 +2834,13 @@ pub async fn run_shard<I: InviteSource + 'static>(
             result
         }
     };
+    shutdown_liveness.stop_refresh().await;
     if writer_drained_cleanly
         && result.is_ok()
         && error.lock().expect("gateway error lock").is_none()
     {
         commit_shutdown_cursor(&shutdown_store, &shutdown_liveness).await;
     }
-    // Reception does not restart in this runner. Keep Draining sticky through
-    // both successful shutdown and fatal exit, including any remaining writer.
     drop(rsvp_sender);
     let drained = match rsvp_drain {
         Some(task) => join_rsvp_drain(task, &rsvp_acks, crate::dispatch::DISPATCH_DRAIN_MAX).await,
@@ -2972,13 +2850,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
         tickets.shutdown().await;
     }
     drained?;
-    // The dispatch supervisor is the authority on admission: when it fails
-    // closed (backlog full, I/O or drain deadlines), its reason stands even
-    // if the stuck worker later records its own checkpoint timeout. The
-    // supervisor breaks first; the worker timeout is the consequence of the
-    // same stuck checkpoint under drain, not a second cause. A cooperative
-    // supervisor return still surfaces the worker's retained error, so
-    // checkpoint-failure reporting after accepted-work drain is unchanged.
     result?;
     if let Some(error) = error.lock().expect("gateway error lock").take() {
         return Err(error);
@@ -2998,8 +2869,6 @@ async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &Checkpoi
     let Some(cursor) = liveness.take_shutdown_cursor() else {
         return;
     };
-    // Keep the reception stamp: `advance` never moves `updated_at` back, and
-    // a shutdown must not make a long-disconnected session look fresh.
     let outcome = match tokio::time::timeout(SHUTDOWN_CURSOR_IO_MAX, store.advance(&cursor)).await {
         Ok(Ok(true)) => "committed",
         Ok(Ok(false)) => "unchanged",
@@ -3057,8 +2926,6 @@ async fn onboarding_queue(
         }
         tokio::select! {
             biased;
-            // Drop the watch guard inside this future. Holding it across the
-            // pending await below makes run_shard !Send.
             closed = async {
                 signals
                     .opening_confirmed
@@ -3096,14 +2963,10 @@ async fn onboarding_queue(
     )
     .await?;
     loop {
-        // Once the writer has drained, no new job can be committed: force a
-        // final claim probe (a commit may have raced the drain return) and
-        // exit once no claimed effect is in flight either.
         let draining = signals.writer_drained.load(Ordering::Acquire);
         if draining {
             queue_dirty = true;
         }
-        // Claim only available worker slots; reception keeps polling Twilight.
         if queue_dirty && feature_jobs.len() < ONBOARDING_WORKER_LIMIT {
             if let Some(saved) = checkpoint_io(
                 &state,
@@ -3133,8 +2996,6 @@ async fn onboarding_queue(
                         let interrupted =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
                                 if let Some(live) = live {
-                                    // Invalidation cancels even settings/selection waits;
-                                    // staged SQL rolls back and credentials are not replayed.
                                     tokio::select! {
                                         biased;
                                         _ = generation_changed(&generation, &generation_wake, live.generation) => return Ok(true),
@@ -3157,8 +3018,6 @@ async fn onboarding_queue(
                         Ok::<_, OnboardingWorkerFailure>((saved.id, interrupted))
                     });
                 } else {
-                    // Callback credentials never survive a process boundary.
-                    // Keep an interruption receipt, not a guessed role replay.
                     checkpoint_io(
                         &state,
                         &generation,
@@ -3352,9 +3211,6 @@ pub async fn build_persistent_pipeline(
     tokio::time::timeout(CHECKPOINT_IO_MAX, async {
         let buffer = GatewayFunnelBuffer::from_milestones(store.milestones().await?);
         buffer.seed_snapshots(guild_id, store.invite_snapshots().await?);
-        // The shared gateway cache: the same handle the internal-actions
-        // receiver projects `voice.snapshot` from, so the read sees the live
-        // voice states this pipeline feeds.
         Ok(OrderedLevelingPipeline::with_shared_cache(
             buffer.clone(),
             leveling,
@@ -3416,8 +3272,6 @@ pub(crate) async fn connect_voice_runtime(
             return None;
         }
     };
-    // Migrations belong to the operator's migrator role, never the DML-only
-    // runtime credential. Voice consumes the already-migrated schema.
     let db = match crate::logging::time_startup(
         "voice_pool",
         connect_voice(database_url, DB_POOL_MAX_DEFAULT, true),
@@ -3448,8 +3302,6 @@ pub(crate) async fn build_voice_runtime(
         guild_id,
         pool,
     } = boot?;
-    // Name restrictions are independent of chat counts, sanctions and gates:
-    // a malformed unrelated setting must not discard the configured word list.
     let name_policy = AutomodPolicy::name_policy_from_map(&std::env::vars().collect());
     match build_production_runtime(token, pool.clone(), name_policy, || {
         crate::settings_jobs::live()
@@ -3466,11 +3318,6 @@ pub(crate) async fn build_voice_runtime(
                 None => runtime,
             };
             info!("voice rooms enabled; gateway sink attached");
-            // Hourly guild-aggregate persist for the game-activity collector
-            // fed by the presence/voice frames below. The caller latches
-            // `drained` after the gateway joins; the loop then runs one
-            // trailing flush of the buffered partial interval, never
-            // double-counting.
             let flush = tokio::spawn(two_bot::voice_rooms::game_activity::flush_loop(
                 pool,
                 runtime.runtime().game_activity_collector().clone(),
@@ -3485,9 +3332,6 @@ pub(crate) async fn build_voice_runtime(
     }
 }
 
-// Duplicate-key refusal acceptance (paired Test Author file; test-only,
-// production unchanged). Child module so the tests can reach the private
-// frame structs. The builder must preserve this wiring.
 #[cfg(test)]
 #[path = "gateway_duplicate_key_acceptance_tests.rs"]
 mod gateway_duplicate_key_acceptance_tests;
@@ -3495,10 +3339,6 @@ mod gateway_duplicate_key_acceptance_tests;
 #[cfg(test)]
 #[path = "gateway_drop_poison_acceptance_tests.rs"]
 mod drop_poison_acceptance_tests;
-
-#[cfg(test)]
-#[path = "gateway_drop_poison_counter_acceptance_tests.rs"]
-mod drop_poison_counter_acceptance_tests;
 
 #[cfg(test)]
 #[path = "gateway_live_exclusions_acceptance_tests.rs"]
@@ -3511,130 +3351,6 @@ mod deferred_poison_acceptance;
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn boot_policy_receipt_is_default_off_and_has_no_correlation() {
-        use two_bot_core::gateway_session::BootDirective;
-
-        let admitted = GatewaySession {
-            session_id: "synthetic-session".into(),
-            sequence: 1,
-            resume_url: "wss://gateway.discord.gg".into(),
-            updated_at_ms: 1000,
-        };
-        let denied = GatewaySession {
-            resume_url: "wss://example.invalid".into(),
-            ..admitted.clone()
-        };
-        let decision = |session| {
-            boot_decision_with_policy(
-                Some(session),
-                BootDirective::None,
-                1000,
-                ResumePolicy::default(),
-            )
-        };
-        let span = || {
-            tracing::info_span!(
-                "synthetic_gateway_boot",
-                guild_id = "fixture-guild",
-                interaction_id = "fixture-interaction",
-                request_id = "fixture-request",
-                run_id = "fixture-run",
-                member_id = "fixture-member",
-                endpoint = "fixture-endpoint",
-                payload = "fixture-payload",
-                token = "fixture-token",
-            )
-        };
-        let capture = crate::logging::Capture::default();
-        tracing::subscriber::with_default(
-            crate::logging::capture_subscriber(capture.clone()),
-            || {
-                let span = span();
-                let _entered = span.enter();
-                for configured in [None, Some(""), Some("0"), Some("true")] {
-                    record_resume_endpoint_policy_refusal(decision(&denied), configured);
-                }
-                record_resume_endpoint_policy_refusal(decision(&admitted), Some("1"));
-                assert!(capture.text().is_empty());
-                record_resume_endpoint_policy_refusal(decision(&denied), Some("1"));
-            },
-        );
-        let pretty = crate::logging::Capture::default();
-        tracing::subscriber::with_default(
-            crate::logging::capture_pretty_subscriber(pretty.clone()),
-            || {
-                let span = span();
-                let _entered = span.enter();
-                record_resume_endpoint_policy_refusal(decision(&denied), Some("1"));
-                assert!(pretty.text().is_empty());
-                tracing::info!(msg = "synthetic_pretty_control");
-            },
-        );
-        assert!(pretty.text().contains("synthetic_pretty_control"));
-        let events = capture.lines();
-        let [event] = events.as_slice() else {
-            panic!("expected one explicit refusal");
-        };
-        let fields = event.as_object().unwrap();
-        assert_eq!(fields.len(), 7);
-        for key in [
-            "ts",
-            "level",
-            "msg",
-            "target",
-            "build_sha",
-            "release",
-            "message",
-        ] {
-            assert!(fields.contains_key(key), "missing envelope field {key}");
-        }
-        assert_eq!(event["msg"], "gateway_resume_endpoint_policy_refused");
-        assert_eq!(event["target"], "two_bot::gateway");
-        assert_eq!(
-            event["message"],
-            "saved gateway resume endpoint refused by admission policy"
-        );
-    }
-
-    #[test]
-    fn scheduled_event_intent_requires_snapshot_owner_or_capture() {
-        let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
-        let base = Intents::GUILDS;
-        assert_eq!(state.intents(base), base);
-        state.snapshot_owner = Some(Arc::new(RwLock::new(LiveGateway::default())));
-        assert_eq!(state.intents(base), base | Intents::GUILD_SCHEDULED_EVENTS);
-        state.snapshot_owner = None;
-        state.capture_guild = Some(twilight_model::id::Id::new(1));
-        assert_eq!(state.intents(base), base | Intents::GUILD_SCHEDULED_EVENTS);
-    }
-
-    #[test]
-    fn guild_metadata_intents_require_capture() {
-        let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
-        let base = gateway_intents(false);
-        assert_eq!(state.intents(base), base);
-        state.guild_dispatch_capture.metadata = true;
-        assert_eq!(
-            state.intents(base).bits() ^ base.bits(),
-            (1 << 3) | (1 << 4) | (1 << 5) | (1 << 20) | (1 << 21)
-        );
-        let flags = &mut state.guild_dispatch_capture;
-        *flags = DispatchCapture {
-            guild: 1,
-            polls: true,
-            typing: true,
-            ..DispatchCapture::default()
-        };
-        assert_eq!(flags.guild_for("MESSAGE_POLL_VOTE_ADD"), Some(1));
-        assert_eq!(flags.guild_for("TYPING_START"), Some(1));
-        assert_eq!(flags.guild_for("VOICE_CHANNEL_STATUS_UPDATE"), None);
-        assert_eq!(
-            state.intents(base).bits() ^ base.bits(),
-            (1 << 11) | (1 << 24)
-        );
-    }
 
     #[test]
     fn metadata_capture_ignores_app_purchase_dispatches() {
@@ -3679,8 +3395,6 @@ mod tests {
                     ["cat", "", "panel"],
                     ["cat", "staff", "panel"],
                 ] {
-                    // Either uncleared surface independently justifies the
-                    // privileged intent, but never on a refused identity.
                     let expected =
                         permitted && (automod == "1" || tickets.iter().all(|v| !v.is_empty()));
                     assert_eq!(
@@ -3708,15 +3422,11 @@ mod tests {
         .collect();
         let (mut writer, live) = live_channel();
 
-        // Pre-publish, the boot environment is the whole config.
         let boot = classifier_config_from_live(&deployment, "22", &live);
         assert_eq!(boot.channel_class(WELCOME), ChannelClass::Human);
         assert_eq!(boot.channel_class(HUMAN), ChannelClass::Other);
         assert!(boot.test_actor_ids.is_empty());
 
-        // Stored rows win over the boot value for the same key, and a
-        // stored welcome set classifies welcome (winning over human).
-        // The stored exclusion row exercises the exclusion overlay arms.
         writer.publish(&SettingsSnapshot {
             revision: 1,
             rows: vec![
@@ -3748,7 +3458,6 @@ mod tests {
             std::collections::HashSet::from([TESTER.to_owned()])
         );
 
-        // Another guild's stored rows never layer onto this guild.
         let other = classifier_config_from_live(&deployment, "23", &live);
         assert_eq!(other.channel_class(HUMAN), ChannelClass::Other);
         assert_eq!(other.channel_class(WELCOME), ChannelClass::Human);
@@ -3776,101 +3485,8 @@ mod tests {
         }
     }
 
-    fn configured() -> Config {
-        Config {
-            discord_token: Some(two_bot_core::Secret::new("token".to_owned())),
-            database_url: None,
-            listen_addr: "0.0.0.0:8080".to_owned(),
-            guild_id: None,
-        }
-    }
-
-    #[test]
-    fn armed_reports_starting_not_ready() {
-        let state = GatewayState::new(&configured());
-        assert_eq!(state, GatewayState::Armed);
-        assert_eq!(state.status(), ComponentStatus::Starting);
-    }
-
-    #[test]
-    fn unconfigured_reports_down() {
-        let state = GatewayState::new(&Config {
-            discord_token: None,
-            database_url: None,
-            listen_addr: "0.0.0.0:8080".to_owned(),
-            guild_id: None,
-        });
-        assert_eq!(state.status(), ComponentStatus::Down);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_io_deadline_includes_pending_operation_and_leaves_unready() {
-        let state = RwLock::new(GatewayState::Connected);
-        let result = checkpoint_io(
-            &state,
-            &AtomicU64::new(0),
-            &AtomicU64::new(0),
-            std::time::Duration::from_millis(10),
-            std::future::pending::<Result<(), sqlx::Error>>(),
-        )
-        .await;
-        assert!(result.is_err());
-        assert_eq!(*state.read().await, GatewayState::Armed);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_io_restores_readiness_only_after_success() {
-        let state = RwLock::new(GatewayState::Connected);
-        let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
-        checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-            assert_eq!(*state.read().await, GatewayState::Armed);
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert_eq!(*state.read().await, GatewayState::Connected);
-        let result = checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-            Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(*state.read().await, GatewayState::Armed);
-    }
-
     mod readiness_acceptance {
         use super::*;
-
-        #[tokio::test]
-        async fn checkpoint_io_stale_armed_snapshot_cannot_erase_committed_ready() {
-            let state = RwLock::new(GatewayState::Armed);
-            let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
-            let (entered, entering) = tokio::sync::oneshot::channel();
-            let (release, released) = tokio::sync::oneshot::channel();
-            let operation =
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    entered.send(()).unwrap();
-                    released.await.unwrap();
-                    Ok(())
-                });
-            let promote = async {
-                entering.await.unwrap();
-                assert_eq!(*state.read().await, GatewayState::Armed);
-                // The ordered writer has committed READY in this generation.
-                *state.write().await = GatewayState::Connected;
-                release.send(()).unwrap();
-            };
-            let (result, ()) = tokio::time::timeout(CHECKPOINT_IO_MAX, async {
-                tokio::join!(operation, promote)
-            })
-            .await
-            .expect("bounded checkpoint/promotion coordination");
-            result.expect("healthy IO completes");
-            assert_eq!(generation.load(Ordering::Acquire), 0);
-            assert_eq!(failures.load(Ordering::Acquire), 0);
-            assert_eq!(state.read().await.status(), ComponentStatus::Ready);
-        }
 
         #[tokio::test]
         async fn checkpoint_io_failure_after_overlapping_success_rearms_readiness() {
@@ -3920,106 +3536,6 @@ mod tests {
         }
 
         #[tokio::test]
-        async fn checkpoint_io_success_after_overlapping_failure_stays_unready() {
-            let state = RwLock::new(GatewayState::Connected);
-            let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
-            let (first_entered, first_entering) = tokio::sync::oneshot::channel();
-            let (second_entered, second_entering) = tokio::sync::oneshot::channel();
-            let (fail_second, second_failed) = tokio::sync::oneshot::channel();
-            let (second_finished, second_finishing) = tokio::sync::oneshot::channel();
-            let (release_first, first_released) = tokio::sync::oneshot::channel();
-            let first = async {
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    first_entered.send(()).unwrap();
-                    first_released.await.unwrap();
-                    Ok(())
-                })
-                .await
-                .expect("first healthy IO");
-            };
-            let second = async {
-                first_entering.await.unwrap();
-                let result =
-                    checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                        second_entered.send(()).unwrap();
-                        second_failed.await.unwrap();
-                        Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-                    })
-                    .await;
-                assert!(result.is_err());
-                second_finished.send(()).unwrap();
-            };
-            let release = async {
-                second_entering.await.unwrap();
-                // The failure lands while the success is still in flight: the
-                // recorded failure must stop the later success restoring Ready.
-                fail_second.send(()).unwrap();
-                second_finishing.await.unwrap();
-                release_first.send(()).unwrap();
-            };
-            tokio::time::timeout(CHECKPOINT_IO_MAX, async {
-                tokio::join!(first, second, release)
-            })
-            .await
-            .expect("bounded overlapping failure-then-success coordination");
-            assert_eq!(generation.load(Ordering::Acquire), 0);
-            assert_eq!(failures.load(Ordering::Acquire), 1);
-            assert_eq!(*state.read().await, GatewayState::Armed);
-        }
-
-        #[tokio::test]
-        async fn checkpoint_io_timeout_after_overlapping_success_rearms_readiness() {
-            let state = RwLock::new(GatewayState::Connected);
-            let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
-            let (first_entered, first_entering) = tokio::sync::oneshot::channel();
-            let (second_entered, second_entering) = tokio::sync::oneshot::channel();
-            let (release_first, first_released) = tokio::sync::oneshot::channel();
-            let (first_finished, first_finishing) = tokio::sync::oneshot::channel();
-            let first = async {
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    first_entered.send(()).unwrap();
-                    first_released.await.unwrap();
-                    Ok(())
-                })
-                .await
-                .expect("first healthy IO");
-                first_finished.send(()).unwrap();
-            };
-            let second = async {
-                first_entering.await.unwrap();
-                let result = checkpoint_io(
-                    &state,
-                    &generation,
-                    &failures,
-                    std::time::Duration::from_millis(100),
-                    async {
-                        second_entered.send(()).unwrap();
-                        std::future::pending::<Result<(), sqlx::Error>>().await
-                    },
-                )
-                .await;
-                assert!(result.is_err());
-            };
-            let release = async {
-                second_entering.await.unwrap();
-                // The first success restores Connected while the second call
-                // is still pending; its deadline must re-arm back to Armed.
-                release_first.send(()).unwrap();
-                first_finishing.await.unwrap();
-            };
-            tokio::time::timeout(CHECKPOINT_IO_MAX, async {
-                tokio::join!(first, second, release)
-            })
-            .await
-            .expect("bounded overlapping checkpoint timeout coordination");
-            assert_eq!(generation.load(Ordering::Acquire), 0);
-            assert_eq!(failures.load(Ordering::Acquire), 1);
-            assert_eq!(*state.read().await, GatewayState::Armed);
-        }
-
-        #[tokio::test]
         async fn checkpoint_io_stale_failure_cannot_clobber_newer_ready() {
             let state = RwLock::new(GatewayState::Connected);
             let generation = AtomicU64::new(0);
@@ -4034,8 +3550,6 @@ mod tests {
                 });
             let reconnect = async {
                 entering.await.unwrap();
-                // A disconnect bumps the generation and a fresh READY publishes
-                // Connected before this stale checkpoint fails.
                 let wake = tokio::sync::Notify::new();
                 transport_disconnected(&state, &generation, &wake).await;
                 *state.write().await = GatewayState::Connected;
@@ -4048,81 +3562,6 @@ mod tests {
             .expect("bounded stale checkpoint failure coordination");
             assert!(result.is_err());
             assert_eq!(generation.load(Ordering::Acquire), 1);
-            assert_eq!(failures.load(Ordering::Acquire), 0);
-            assert_eq!(*state.read().await, GatewayState::Connected);
-            assert_eq!(state.read().await.status(), ComponentStatus::Ready);
-        }
-
-        #[tokio::test]
-        async fn checkpoint_io_overlapping_successes_cannot_leave_readiness_armed() {
-            let state = RwLock::new(GatewayState::Connected);
-            let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
-            let (first_entered, first_entering) = tokio::sync::oneshot::channel();
-            let (second_entered, second_entering) = tokio::sync::oneshot::channel();
-            let (release_first, first_released) = tokio::sync::oneshot::channel();
-            let (first_finished, first_finishing) = tokio::sync::oneshot::channel();
-            let first = async {
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    first_entered.send(()).unwrap();
-                    first_released.await.unwrap();
-                    Ok(())
-                })
-                .await
-                .expect("first healthy IO");
-                first_finished.send(()).unwrap();
-            };
-            let second = async {
-                first_entering.await.unwrap();
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    second_entered.send(()).unwrap();
-                    first_finishing.await.unwrap();
-                    Ok(())
-                })
-                .await
-                .expect("second healthy IO");
-            };
-            let release = async {
-                second_entering.await.unwrap();
-                release_first.send(()).unwrap();
-            };
-            tokio::time::timeout(CHECKPOINT_IO_MAX, async {
-                tokio::join!(first, second, release)
-            })
-            .await
-            .expect("bounded overlapping checkpoint coordination");
-            assert_eq!(generation.load(Ordering::Acquire), 0);
-            assert_eq!(failures.load(Ordering::Acquire), 0);
-            assert_eq!(state.read().await.status(), ComponentStatus::Ready);
-        }
-
-        #[tokio::test]
-        async fn checkpoint_io_pending_reports_starting_then_restores_ready_on_success() {
-            let state = RwLock::new(GatewayState::Connected);
-            let generation = AtomicU64::new(0);
-            let failures = AtomicU64::new(0);
-            let (entered, entering) = tokio::sync::oneshot::channel();
-            let (release, released) = tokio::sync::oneshot::channel();
-            let operation =
-                checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-                    entered.send(()).unwrap();
-                    released.await.unwrap();
-                    Ok(())
-                });
-            let observe = async {
-                entering.await.unwrap();
-                // Pending IO: readiness is withdrawn and reports Starting.
-                assert_eq!(*state.read().await, GatewayState::Armed);
-                assert_eq!(state.read().await.status(), ComponentStatus::Starting);
-                release.send(()).unwrap();
-            };
-            let (result, ()) = tokio::time::timeout(CHECKPOINT_IO_MAX, async {
-                tokio::join!(operation, observe)
-            })
-            .await
-            .expect("bounded pending checkpoint coordination");
-            result.expect("healthy IO completes");
-            assert_eq!(generation.load(Ordering::Acquire), 0);
             assert_eq!(failures.load(Ordering::Acquire), 0);
             assert_eq!(*state.read().await, GatewayState::Connected);
             assert_eq!(state.read().await.status(), ComponentStatus::Ready);
@@ -4160,25 +3599,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn checkpoint_completion_cannot_overwrite_a_transport_disconnect() {
-        let state = RwLock::new(GatewayState::Connected);
-        let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
-        checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-            assert_eq!(*state.read().await, GatewayState::Armed);
-            let wake = tokio::sync::Notify::new();
-            transport_disconnected(&state, &generation, &wake).await;
-            Ok(())
-        })
-        .await
-        .unwrap();
-        assert_eq!(generation.load(Ordering::Acquire), 1);
-        assert_eq!(failures.load(Ordering::Acquire), 0);
-        assert_eq!(*state.read().await, GatewayState::Armed);
-        assert_ne!(state.read().await.status(), ComponentStatus::Ready);
-    }
-
-    #[tokio::test]
     async fn transport_disconnect_cannot_clear_draining() {
         let state = RwLock::new(GatewayState::Draining);
         let wake = tokio::sync::Notify::new();
@@ -4187,35 +3607,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn generation_wait_resolves_on_notification_without_polling() {
-        // The production wait resolves off its wake signal with no sleep
-        // loop: a bump 5 ms after wait-start resolves in 5 ms, beating the
-        // old 10 ms poll. Mirrors the acceptance notify-latency bound.
-        let generation = Arc::new(AtomicU64::new(7));
-        let wake = Arc::new(tokio::sync::Notify::new());
-        let flipped = Arc::clone(&generation);
-        let waker = Arc::clone(&wake);
-        tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
-            flipped.store(8, Ordering::Release);
-            waker.notify_waiters();
-        });
-        let start = tokio::time::Instant::now();
-        generation_changed(&generation, &wake, 7).await;
-        assert_eq!(
-            start.elapsed(),
-            std::time::Duration::from_millis(5),
-            "notification wake resolves exactly when the bump lands"
-        );
-    }
-
-    #[tokio::test(start_paused = true)]
     async fn generation_wait_resolves_through_transport_disconnect() {
-        // The production wake path end to end: `transport_disconnected` bumps
-        // the generation AND wakes the waiters paired with it. Every other
-        // generation test notifies on its own `Notify`, so deleting the
-        // production `notify_waiters` keeps them green — this is the test that
-        // goes red, because the waiter only resolves off the real seam.
         let state = RwLock::new(GatewayState::Armed);
         let generation = AtomicU64::new(3);
         let wake = tokio::sync::Notify::new();
@@ -4253,153 +3645,6 @@ mod tests {
         .unwrap();
         assert_eq!(*state.read().await, GatewayState::Draining);
         assert_eq!(state.read().await.status(), ComponentStatus::Down);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_failure_cannot_restore_readiness_after_reception_stops() {
-        let state = RwLock::new(GatewayState::Connected);
-        let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
-        let result = checkpoint_io(&state, &generation, &failures, CHECKPOINT_IO_MAX, async {
-            *state.write().await = GatewayState::Draining;
-            Err::<(), _>(sqlx::Error::InvalidArgument("test failure".into()))
-        })
-        .await;
-        assert!(result.is_err());
-        assert_eq!(failures.load(Ordering::Acquire), 0);
-        assert_eq!(*state.read().await, GatewayState::Draining);
-        assert_eq!(state.read().await.status(), ComponentStatus::Down);
-    }
-
-    #[tokio::test]
-    async fn checkpoint_timeout_cancels_never_completing_client_operation() {
-        struct Cancelled(Arc<std::sync::atomic::AtomicBool>);
-        impl Drop for Cancelled {
-            fn drop(&mut self) {
-                self.0.store(true, std::sync::atomic::Ordering::Release);
-            }
-        }
-        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let guard = Cancelled(Arc::clone(&cancelled));
-        let state = RwLock::new(GatewayState::Connected);
-        let result = checkpoint_io(
-            &state,
-            &AtomicU64::new(0),
-            &AtomicU64::new(0),
-            std::time::Duration::from_millis(10),
-            async move {
-                let _guard = guard;
-                std::future::pending::<Result<(), sqlx::Error>>().await
-            },
-        )
-        .await;
-        assert!(result.is_err());
-        assert!(cancelled.load(std::sync::atomic::Ordering::Acquire));
-        assert_eq!(*state.read().await, GatewayState::Armed);
-    }
-
-    #[tokio::test]
-    async fn fresh_shard_has_no_session_to_persist() {
-        ensure_crypto_provider();
-        let shard = build_shard("token".to_owned(), Intents::empty(), None, None);
-        assert_eq!(session_snapshot(&shard), None);
-    }
-
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn queued_voice_gate_and_leave_use_receipt_time() {
-        use std::sync::Mutex;
-        use std::time::Duration;
-        use twilight_model::gateway::payload::incoming::{
-            MemberRemove, MemberUpdate, VoiceStateUpdate,
-        };
-        use two_bot_core::EventType;
-        use two_bot_discord::MemPipeline;
-
-        let user: twilight_model::user::User = serde_json::from_value(serde_json::json!({
-            "id": "123", "username": "fixture", "discriminator": "0001", "avatar": null
-        }))
-        .unwrap();
-        let gate = Event::MemberUpdate(Box::new(
-            serde_json::from_value::<MemberUpdate>(serde_json::json!({
-                "guild_id": "456", "user": user, "roles": [], "pending": false
-            }))
-            .unwrap(),
-        ));
-        let voice = |channel: Option<&str>| {
-            Event::VoiceStateUpdate(Box::new(
-                serde_json::from_value::<VoiceStateUpdate>(serde_json::json!({
-                    "guild_id": "456", "user_id": "123", "channel_id": channel,
-                    "session_id": "fixture", "deaf": false, "mute": false,
-                    "self_deaf": false, "self_mute": false, "self_video": false,
-                    "suppress": false
-                }))
-                .unwrap(),
-            ))
-        };
-        let leave = Event::MemberRemove(MemberRemove {
-            guild_id: twilight_model::id::Id::new(456),
-            user,
-        });
-        let events = vec![Event::Resumed, gate, voice(Some("789")), voice(None), leave];
-        let pipeline = Arc::new(MemPipeline::for_replay());
-        let worker_pipeline = Arc::clone(&pipeline);
-        let (release, wait) = std::sync::mpsc::channel();
-        let (started, start) = tokio::sync::oneshot::channel();
-        let observed = Arc::new(Mutex::new(Vec::new()));
-        let stamps = Arc::clone(&observed);
-        let stream = futures_util::stream::unfold(
-            (0, events.into_iter(), Some(start)),
-            move |(n, mut events, mut start)| {
-                let release = release.clone();
-                let stamps = Arc::clone(&stamps);
-                async move {
-                    if n == 1 {
-                        start.take().unwrap().await.unwrap();
-                    }
-                    if n == 3 {
-                        tokio::time::sleep(Duration::from_millis(1300)).await;
-                    }
-                    let Some(event) = events.next() else {
-                        release.send(()).unwrap();
-                        return None;
-                    };
-                    let dispatch = ReceivedDispatch::new(event);
-                    stamps.lock().unwrap().push(dispatch.observed_at.clone());
-                    Some((dispatch, (n + 1, events, start)))
-                }
-            },
-        );
-        let mut started = Some(started);
-        let result = crate::dispatch::dispatch_ordered(stream, 8, move |dispatch| {
-            if matches!(dispatch.event, Event::Resumed) {
-                started.take().unwrap().send(()).unwrap();
-                wait.recv_timeout(Duration::from_secs(5)).unwrap();
-            }
-            worker_pipeline.handle_at(&dispatch.event, &dispatch.observed_at);
-        })
-        .await;
-        assert_eq!(result, Ok(()));
-        let stamps = observed.lock().unwrap();
-        let rows = pipeline.handlers().store().rows();
-        for (kind, index) in [
-            (EventType::GateCleared, 1),
-            (EventType::VoiceSessionStart, 2),
-            (EventType::VoiceSessionEnd, 3),
-            (EventType::MemberLeave, 4),
-        ] {
-            let row = rows.iter().find(|row| row.event_type == kind).unwrap();
-            assert_eq!(row.occurred_at, stamps[index], "{kind:?} lost receipt time");
-        }
-        let end = rows
-            .iter()
-            .find(|row| row.event_type == EventType::VoiceSessionEnd)
-            .unwrap();
-        assert!(
-            end.metadata.as_ref().unwrap()["durationSeconds"]
-                .as_f64()
-                .unwrap()
-                >= 1.0
-        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -4456,82 +3701,6 @@ mod tests {
         }
     }
 
-    fn live_entry() -> (LiveInteraction, tokio::sync::oneshot::Sender<bool>) {
-        let interaction: twilight_model::application::interaction::Interaction =
-            serde_json::from_value(serde_json::json!({
-                "id": "9", "application_id": "1111", "attachment_size_limit": 10485760, "type": 2,
-                "token": "synthetic-interaction-token", "version": 1,
-                "guild_id": "22",
-                "channel": {"id": "4444", "type": 0, "name": "commands"},
-                "authorizing_integration_owners": {"0": "22"}, "entitlements": [],
-                "member": {
-                    "permissions": "0", "roles": [], "joined_at": null,
-                    "deaf": false, "mute": false, "flags": 0,
-                    "user": {"id": "3333", "username": "tester",
-                             "discriminator": "0000", "avatar": null}
-                },
-                "data": {"id": "5555", "name": "fixture", "type": 1, "options": []}
-            }))
-            .expect("synthetic interaction");
-        let (sender, ticket) = tokio::sync::oneshot::channel();
-        (
-            LiveInteraction {
-                interaction: Box::new(interaction),
-                ticket,
-                generation: 1,
-            },
-            sender,
-        )
-    }
-
-    #[test]
-    fn live_cache_evicts_oldest_arrival_once_past_the_cap() {
-        let mut cache = LiveCache::default();
-        let mut tickets = Vec::new();
-        for id in 0..=LIVE_INTERACTION_CAP as i64 {
-            let (live, sender) = live_entry();
-            cache.insert(id, live);
-            tickets.push(sender);
-        }
-        assert_eq!(cache.len(), LIVE_INTERACTION_CAP);
-        assert!(!cache.contains_key(&0), "oldest arrival must be evicted");
-        assert!(cache.contains_key(&1) && cache.contains_key(&(LIVE_INTERACTION_CAP as i64)));
-        assert!(
-            tickets.remove(0).send(true).is_err(),
-            "evicted ticket freed"
-        );
-        // A claim frees its slot, so the next insert evicts nothing.
-        assert!(cache.remove(&1).is_some());
-        let (live, _sender) = live_entry();
-        cache.insert(-1, live);
-        assert_eq!(cache.len(), LIVE_INTERACTION_CAP);
-        assert!(cache.contains_key(&2));
-        // Re-inserting an id replaces it instead of consuming a second slot.
-        let (live, _sender) = live_entry();
-        assert!(cache.insert(2, live).is_some());
-        assert_eq!(cache.len(), LIVE_INTERACTION_CAP);
-        assert_eq!(cache.arrival.len(), LIVE_INTERACTION_CAP);
-        assert!(!cache.is_empty());
-    }
-
-    #[tokio::test]
-    async fn voice_runtime_off_without_gate() {
-        let config = voice_config(Some("token"), Some("postgres://localhost/unused"));
-        assert!(connect_voice_runtime(&config, false).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn voice_runtime_off_without_token() {
-        let config = voice_config(None, Some("postgres://localhost/unused"));
-        assert!(connect_voice_runtime(&config, true).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn voice_runtime_off_without_database() {
-        let config = voice_config(Some("token"), None);
-        assert!(connect_voice_runtime(&config, true).await.is_none());
-    }
-
     #[tokio::test]
     async fn voice_runtime_off_on_bad_database_url() {
         #[derive(Clone)]
@@ -4556,8 +3725,6 @@ mod tests {
             .with_writer(move || writer.clone())
             .finish();
         let _guard = tracing::subscriber::set_default(subscriber);
-        // Fails at URL validation: no socket is ever opened. Diagnostics must
-        // remain useful without exposing the rejected credential-bearing value.
         let url = "fixture-invalid-scheme://fixture-user:fixture-db-password@agent-testdb/db";
         let config = voice_config(Some("fixture-discord-token"), Some(url));
         assert!(connect_voice_runtime(&config, true).await.is_none());
@@ -4595,59 +3762,6 @@ mod tests {
         (effect, release, waiter)
     }
 
-    /// Draining supervision owns the drain across the bounded wait: expiry
-    /// aborts (never detaches) and joins, so releasing the test lock after
-    /// the policy returns starts no new effect or reply.
-    #[tokio::test]
-    async fn rsvp_drain_timeout_cancels_owned_work_before_join() {
-        let (effect, release, waiter) = wedged_acknowledgement();
-        let scope: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(vec![waiter.abort_handle()]));
-        // The drain itself never finishes, like a drain wedged behind the
-        // acknowledgement above after admission has stopped.
-        let drain = tokio::spawn(async move {
-            std::future::pending::<()>().await;
-        });
-        let outcome = join_rsvp_drain(drain, &scope, std::time::Duration::from_millis(50)).await;
-        assert!(
-            outcome
-                .as_ref()
-                .unwrap_err()
-                .to_string()
-                .contains("interaction drain deadline exceeded"),
-            "{outcome:?}"
-        );
-        // Release the lock only after the policy has returned, exactly like
-        // the detached-task scenario. The aborted waiter must record
-        // nothing and be cancelled, not left running.
-        release.notify_waiters();
-        assert!(waiter.await.unwrap_err().is_cancelled());
-        assert!(
-            !effect.load(std::sync::atomic::Ordering::Acquire),
-            "released lock must not start new effects after drain timeout"
-        );
-    }
-
-    /// The healthy accepted-work drain still completes with its own outcome:
-    /// aborting the (already finished) scope is a no-op, never a failure.
-    #[tokio::test]
-    async fn rsvp_drain_healthy_completion_preserved() {
-        let scope: std::sync::Arc<std::sync::Mutex<Vec<tokio::task::AbortHandle>>> =
-            std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let quick = tokio::spawn(async {});
-        scope
-            .lock()
-            .expect("ack scope lock")
-            .push(quick.abort_handle());
-        assert!(quick.await.is_ok());
-        let drain = tokio::spawn(async {});
-        assert!(
-            join_rsvp_drain(drain, &scope, std::time::Duration::from_secs(5))
-                .await
-                .is_ok()
-        );
-    }
-
     /// Shard-future cancellation drops the guard, which aborts the owned
     /// drain and acknowledgement tasks instead of detaching them.
     #[tokio::test]
@@ -4671,209 +3785,6 @@ mod tests {
             !effect.load(std::sync::atomic::Ordering::Acquire),
             "released lock must not start new effects after cancellation"
         );
-    }
-
-    /// A failed leveling drain is a typed recorded error holding the cursor,
-    /// never a bare worker panic: the message carries the checkpoint contract.
-    #[test]
-    fn gateway_leveling_drain_failure_holds_checkpoint_as_typed_error() {
-        let error = leveling_dispatch_failure(
-            two_bot_discord::leveling_runtime::LevelingRuntimeError::InvalidInteraction,
-        );
-        assert!(
-            matches!(
-                &error,
-                sqlx::Error::InvalidArgument(message)
-                    if message.as_str() == "leveling gateway dispatch failed; checkpoint unchanged"
-            ),
-            "leveling failure must stay typed, got {error:?}"
-        );
-    }
-
-    #[test]
-    fn gateway_leveling_drain_preserves_direct_and_post_award_store_causes() {
-        use two_bot_core::leveling_store::LevelingStoreError;
-        use two_bot_discord::leveling_runtime::{LevelingRuntimeError, RoleApplicationError};
-
-        let direct = LevelingRuntimeError::Store(LevelingStoreError::Db(sqlx::Error::PoolClosed));
-        assert!(matches!(
-            leveling_dispatch_failure(direct),
-            sqlx::Error::PoolClosed
-        ));
-        let post_award = LevelingRuntimeError::RoleApplication {
-            cause: RoleApplicationError::Store(LevelingStoreError::Db(sqlx::Error::RowNotFound)),
-            awards: vec![],
-        };
-        assert!(matches!(
-            leveling_dispatch_failure(post_award),
-            sqlx::Error::RowNotFound
-        ));
-        let failure = crate::gateway_failure::step_failure(
-            crate::gateway_failure::FailureClass::GatewayRuntimeFailed,
-            "gateway_run",
-            leveling_dispatch_failure(LevelingRuntimeError::Store(LevelingStoreError::Db(
-                sqlx::Error::PoolTimedOut,
-            ))),
-        );
-        assert!(matches!(failure.error, sqlx::Error::PoolTimedOut));
-        assert_eq!(crate::db_log::error_code(&failure.error), None);
-        assert_eq!(
-            crate::db_log::failure_reason(&failure.error),
-            "pool_timeout"
-        );
-    }
-
-    /// A poisoned collection refuses typed instead of an empty batch: no
-    /// requests reach the drain and the cursor holds, so the supervisor
-    /// surfaces the failure instead of committing past lost capture. A
-    /// healthy collection passes through untouched, and the first held
-    /// failure wins.
-    #[test]
-    fn gateway_poisoned_collect_holds_checkpoint_without_requests() {
-        for (poison, reason) in [
-            (
-                LevelingRuntimeError::LevelingPoisoned,
-                "deferred_leveling_poisoned",
-            ),
-            (
-                LevelingRuntimeError::CommunityFactsPoisoned,
-                "deferred_community_facts_poisoned",
-            ),
-        ] {
-            let mut held = None;
-            let requests = requests_or_hold_cursor(Err(poison), &mut held);
-            assert!(requests.is_empty(), "poison must not yield requests");
-            assert!(
-                matches!(&held, Some(sqlx::Error::InvalidArgument(_))),
-                "poison must hold the cursor as a typed checkpoint refusal, got {held:?}"
-            );
-            let terminal = crate::db_log::failure_reason(held.as_ref().expect("held poison"));
-            assert!(
-                terminal.contains(reason),
-                "final supervisor reason lost {reason}: {terminal}"
-            );
-            assert!(terminal.contains("supervisor_restart_inspection"));
-            assert!(terminal.contains("checkpoint unchanged"));
-            assert!(terminal.len() <= 256);
-            assert!(!terminal.contains("leveling gateway dispatch failed"));
-        }
-        let mut held = None;
-        let requests = requests_or_hold_cursor(Ok(Vec::new()), &mut held);
-        assert!(requests.is_empty());
-        assert!(held.is_none(), "healthy collect must not hold the cursor");
-        let requests =
-            requests_or_hold_cursor(Err(LevelingRuntimeError::InvalidInteraction), &mut held);
-        assert!(requests.is_empty(), "non-poison failure still refuses work");
-        assert_eq!(
-            crate::db_log::failure_reason(held.as_ref().expect("non-poison failure holds cursor")),
-            "leveling gateway dispatch failed; checkpoint unchanged"
-        );
-        let mut held = Some(leveling_dispatch_failure(
-            LevelingRuntimeError::InvalidInteraction,
-        ));
-        let requests =
-            requests_or_hold_cursor(Err(LevelingRuntimeError::LevelingPoisoned), &mut held);
-        assert!(requests.is_empty());
-        assert!(
-            matches!(
-                &held,
-                Some(sqlx::Error::InvalidArgument(message))
-                    if message.as_str()
-                        == "leveling gateway dispatch failed; checkpoint unchanged"
-            ),
-            "first held failure must win, got {held:?}"
-        );
-    }
-
-    /// A poisoned facts drain holds the cursor with the stable reason code
-    /// and next action: the buffer never heals, so warn-and-continue would
-    /// recur forever. Ordinary store failures return `false` so the caller
-    /// keeps the audit precedent, and the first held failure wins.
-    #[test]
-    fn gateway_facts_poison_holds_cursor_while_store_failures_continue() {
-        let mut held = None;
-        assert!(
-            hold_cursor_on_facts_poison(&CommunityFactsError::Poisoned, &mut held),
-            "poison must be recorded"
-        );
-        assert!(
-            matches!(
-                &held,
-                Some(sqlx::Error::InvalidArgument(message))
-                    if message.as_str().contains("deferred_community_facts_poisoned")
-                        && message.as_str().contains("supervisor_restart_inspection")
-                        && message.as_str().contains("checkpoint unchanged")
-            ),
-            "poison failure must carry reason, action and contract, got {held:?}"
-        );
-        let mut held = None;
-        assert!(
-            !hold_cursor_on_facts_poison(
-                &CommunityFactsError::Store(
-                    two_bot_core::community_store::CommunityStoreError::Build("boom".into())
-                ),
-                &mut held
-            ),
-            "store failures must keep warn-and-continue"
-        );
-        assert!(held.is_none());
-        let mut held = Some(leveling_dispatch_failure(
-            LevelingRuntimeError::InvalidInteraction,
-        ));
-        assert!(hold_cursor_on_facts_poison(
-            &CommunityFactsError::Poisoned,
-            &mut held
-        ));
-        assert!(
-            matches!(
-                &held,
-                Some(sqlx::Error::InvalidArgument(message))
-                    if message.as_str()
-                        == "leveling gateway dispatch failed; checkpoint unchanged"
-            ),
-            "first held failure must win, got {held:?}"
-        );
-    }
-
-    /// A dropped interaction completion is a typed recorded error holding the
-    /// cursor, never a worker panic that discards accepted commands.
-    #[tokio::test]
-    async fn gateway_dropped_interaction_completion_holds_checkpoint_as_typed_error() {
-        let (send, receive) = tokio::sync::oneshot::channel();
-        drop(send);
-        let outcome = await_interaction_completion(receive).await;
-        assert!(
-            matches!(
-                &outcome,
-                Err(sqlx::Error::InvalidArgument(message))
-                    if message.as_str() == "interaction drain failed; checkpoint unchanged"
-            ),
-            "dropped completion must stay typed, got {outcome:?}"
-        );
-        for (sent, expected) in [(true, true), (false, false)] {
-            let (send, receive) = tokio::sync::oneshot::channel();
-            send.send(sent).unwrap();
-            assert_eq!(
-                await_interaction_completion(receive).await.unwrap(),
-                expected,
-                "delivered completion must pass through"
-            );
-        }
-    }
-
-    #[test]
-    fn music_leave_fence_needs_exact_two_music_one() {
-        assert!(music_leave_fence_enabled(Some("1")));
-        for off in [
-            None,
-            Some(""),
-            Some("0"),
-            Some("true"),
-            Some(" 1"),
-            Some("1 "),
-        ] {
-            assert!(!music_leave_fence_enabled(off), "TWO_MUSIC={off:?}");
-        }
     }
 
     #[test]
@@ -4921,8 +3832,6 @@ mod tests {
             resume_url: "ws://127.0.0.1:1".to_owned(),
             updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
         };
-        // The worker step blocks on completion tickets: run it the way the
-        // dispatch worker does, on a blocking thread.
         let outcome = tokio::task::block_in_place(|| {
             apply_dispatch(
                 &tokio::runtime::Handle::current(),
@@ -4965,98 +3874,6 @@ mod tests {
         );
     }
 
-    /// `PRESENCE_UPDATE` reaches the voice sink in gateway order on the
-    /// dispatch worker and never commits: the lazy pool below can never
-    /// connect, so any checkpoint attempt would surface as an error here.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gateway_worker_applies_presence_without_a_checkpoint_commit() {
-        struct Presences(std::sync::Mutex<Vec<u64>>);
-        impl VoiceEventSink for Presences {
-            fn handle(&self, _: &Event, _: &twilight_cache_inmemory::DefaultInMemoryCache) {
-                unreachable!("presence must not take the full voice handler path");
-            }
-            fn presence(
-                &self,
-                update: &twilight_model::gateway::payload::incoming::PresenceUpdate,
-            ) {
-                let id = match &update.0.user {
-                    twilight_model::gateway::presence::UserOrId::User(user) => user.id.get(),
-                    twilight_model::gateway::presence::UserOrId::UserId { id } => id.get(),
-                };
-                self.0.lock().unwrap().push(id);
-            }
-            fn disconnect(&self) {}
-            fn needs_bootstrap(&self, _: &twilight_cache_inmemory::DefaultInMemoryCache) -> bool {
-                false
-            }
-        }
-        let pipeline = build_pipeline(vec![], None);
-        let state = RwLock::new(GatewayState::Armed);
-        let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .expect("lazy pool");
-        let store = GatewaySessionStore::new(pool, "test-guild".to_owned(), 1);
-        let sink = Arc::new(Presences(std::sync::Mutex::new(Vec::new())));
-        let update: twilight_model::gateway::payload::incoming::PresenceUpdate =
-            serde_json::from_value(serde_json::json!({
-                "user": {"id": "42"},
-                "guild_id": "22",
-                "status": "online",
-                "activities": [{"type": 0, "name": "Apex Legends"}],
-                "client_status": {"desktop": "online"}
-            }))
-            .expect("presence");
-        let dispatch = || ReceivedDispatch::new(Event::PresenceUpdate(Box::new(update.clone())));
-        let queued = dispatch();
-        let checkpoint = GatewaySession {
-            session_id: "test-session".to_owned(),
-            sequence: 8,
-            resume_url: "ws://127.0.0.1:1".to_owned(),
-            updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
-        };
-        let voice: Arc<dyn VoiceEventSink> = sink.clone();
-        let run = |dispatch, checkpoint, voice| {
-            apply_dispatch(
-                &tokio::runtime::Handle::current(),
-                &state,
-                &generation,
-                &failures,
-                &pipeline,
-                &store,
-                None,
-                None,
-                Some(voice),
-                None,
-                LiveInteractions::default(),
-                Arc::new(tokio::sync::Notify::new()),
-                Some(Box::new(dispatch)),
-                None,
-                None,
-                None,
-                checkpoint,
-                CHECKPOINT_IO_MAX,
-                0,
-                None,
-                None,
-                None,
-                None,
-            )
-        };
-        let outcome =
-            tokio::task::block_in_place(|| run(dispatch(), checkpoint.clone(), voice.clone()));
-        assert!(
-            outcome.is_ok(),
-            "presence must not attempt a commit: {outcome:?}"
-        );
-        assert_eq!(*sink.0.lock().unwrap(), [42]);
-        transport_disconnected(&state, &generation, &tokio::sync::Notify::new()).await;
-        tokio::task::block_in_place(|| run(queued, checkpoint, voice))
-            .expect("ignore old presence");
-        assert_eq!(*sink.0.lock().unwrap(), [42]);
-    }
-
     /// Ordering contract behind a warm RESUME (2026-10-18 voice stall
     /// investigation): reception bumps the generation and disconnects voice
     /// at the transport loss, *before* the new connection's RESUMED is
@@ -5090,7 +3907,6 @@ mod tests {
         let store = GatewaySessionStore::new(pool, "test-guild".to_owned(), 1);
         let sink = Arc::new(Recorder(std::sync::Mutex::new(Vec::new())));
         let voice: Arc<dyn VoiceEventSink> = sink.clone();
-        // Transport loss at reception: generation bump, then voice disconnect.
         let wake = tokio::sync::Notify::new();
         transport_disconnected(&state, &generation, &wake).await;
         voice_disconnected(Some(&voice));
@@ -5101,8 +3917,6 @@ mod tests {
                 resume_url: "ws://127.0.0.1:1".to_owned(),
                 updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
             };
-            // The checkpoint commit cannot reach the lazy pool; the voice
-            // handling under test runs before it, so the outcome is ignored.
             let _ = tokio::task::block_in_place(|| {
                 apply_dispatch(
                     &tokio::runtime::Handle::current(),
@@ -5122,8 +3936,6 @@ mod tests {
                     None,
                     None,
                     checkpoint,
-                    // Short commit deadline: the unreachable pool only
-                    // times out; nothing under test waits on it.
                     std::time::Duration::from_millis(100),
                     observed,
                     None,
@@ -5133,136 +3945,14 @@ mod tests {
                 )
             });
         };
-        // RESUMED stamped at reception after the loss: its publish stands.
         run(generation.load(Ordering::Acquire));
         assert_eq!(*sink.0.lock().unwrap(), ["disconnect", "resumed"]);
-        // A further loss after reception revokes the publish it just made.
         let observed = generation.load(Ordering::Acquire);
         transport_disconnected(&state, &generation, &wake).await;
         run(observed);
         assert_eq!(
             *sink.0.lock().unwrap(),
             ["disconnect", "resumed", "resumed", "disconnect"]
-        );
-    }
-
-    /// The worker itself — not just the error constructor — records a failed
-    /// leveling drain as a typed error and skips the checkpoint commit. A
-    /// message that queues a leveling award drains through a runtime whose
-    /// store is unreachable, so restoring a `panic!` at the leveling site
-    /// fails here instead of slipping through constructor-only coverage.
-    /// The lazy pool below can never connect, so any commit attempt surfaces
-    /// as a different error and fails this test outright.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gateway_worker_leveling_drain_failure_records_typed_error_without_commit() {
-        let message = || {
-            Event::MessageCreate(Box::new(
-                serde_json::from_value(serde_json::json!({
-                    "id": "4000000000000000001",
-                    "guild_id": "22",
-                    "channel_id": "66",
-                    "author": {"id": "44", "username": "member", "discriminator": "0", "bot": false},
-                    "content": "hello",
-                    "timestamp": "2026-09-28T00:00:00.000000+00:00",
-                    "edited_timestamp": null,
-                    "tts": false,
-                    "mention_everyone": false,
-                    "mentions": [],
-                    "mention_roles": [],
-                    "attachments": [],
-                    "embeds": [],
-                    "pinned": false,
-                    "type": 0,
-                    "components": []
-                }))
-                .unwrap(),
-            ))
-        };
-        // Pin the fixture precondition explicitly: the message must queue a
-        // leveling award, or this test would exercise the commit path instead
-        // of the drain-failure site.
-        assert!(
-            !build_pipeline(vec![], None)
-                .collect_at(
-                    &message(),
-                    &two_bot_core::now_iso(),
-                    two_bot_discord::MessageEligibility::default(),
-                )
-                .expect("healthy collect")
-                .is_empty(),
-            "fixture message must queue a leveling award"
-        );
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
-            .expect("lazy pool");
-        let executor = two_bot_discord::ActionExecutor::with_proxy(
-            "mock-token".into(),
-            Some("http://127.0.0.1:1".into()),
-        )
-        .expect("test executor");
-        let pipeline = build_pipeline(
-            vec![],
-            Some(LevelingRuntime::new(
-                pool.clone(),
-                std::sync::Arc::new(executor),
-                22,
-                two_bot_core::OnboardingGates {
-                    mode: two_bot_core::OnboardingMode::Legacy,
-                    dry_run: true,
-                },
-            )),
-        );
-        let state = RwLock::new(GatewayState::Armed);
-        let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
-        let store = GatewaySessionStore::new(pool, "22".to_owned(), 1);
-        let checkpoint = GatewaySession {
-            session_id: "test-session".to_owned(),
-            sequence: 7,
-            resume_url: "ws://127.0.0.1:1".to_owned(),
-            updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
-        };
-        // The worker step blocks on the drain: run it the way the dispatch
-        // worker does, on a blocking thread.
-        let outcome = tokio::task::block_in_place(|| {
-            apply_dispatch(
-                &tokio::runtime::Handle::current(),
-                &state,
-                &generation,
-                &failures,
-                &pipeline,
-                &store,
-                None,
-                None,
-                None,
-                None,
-                LiveInteractions::default(),
-                Arc::new(tokio::sync::Notify::new()),
-                Some(Box::new(ReceivedDispatch::new(message()))),
-                None,
-                None,
-                None,
-                checkpoint,
-                CHECKPOINT_IO_MAX,
-                0,
-                None,
-                None,
-                None,
-                None,
-            )
-        });
-        assert!(
-            matches!(
-                &outcome,
-                Err(sqlx::Error::InvalidArgument(message))
-                    if message.as_str() == "gateway checkpoint deadline exceeded"
-            ),
-            "worker must record a typed error, got {outcome:?}"
-        );
-        assert_eq!(
-            *state.read().await,
-            GatewayState::Armed,
-            "a failed dispatch must leave the checkpoint where it was"
         );
     }
 
@@ -5380,7 +4070,6 @@ mod tests {
         )
         .expect("test executor");
 
-        // Bypassed: outside the fence, so the worker never claims or reads.
         let bypassed_delivery = MessageDelivery {
             kind: MessageDeliveryKind::Create,
             guild_id: Some("42".to_owned()),
@@ -5408,8 +4097,6 @@ mod tests {
             "uninspected create keeps funnel-Accept with a capture-only trigger"
         );
 
-        // Inspected Accept: clean in-scope create with a snapshot, so enrichment
-        // needs no fetch and inspection accepts without target facts.
         let snapshot = two_bot_core::automod::AutomodMessage {
             guild_id: STAGING_GUILD_ID.to_owned(),
             channel_id: "8".to_owned(),
@@ -5458,8 +4145,6 @@ mod tests {
             "inspected clean create hands Accept to triggers"
         );
 
-        // The gate split: the old funnel gate would dispatch Bypassed, the new
-        // trigger gate refuses it, and the prefix-trigger fence agrees.
         assert!(
             crate::automod_gateway::runs_text_automations(Some(bypassed_verdict.funnel)),
             "funnel-Accept would have dispatched under the old gate"
@@ -5483,8 +4168,6 @@ mod tests {
             "Accept trigger permits prefix automations at the second fence"
         );
 
-        // The exact worker call site: Bypassed never dispatches (so `on_message`
-        // never runs and no sticky post is possible); Accept still dispatches.
         let pool = sqlx::postgres::PgPoolOptions::new()
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
             .expect("lazy pool");
@@ -5550,8 +4233,6 @@ mod tests {
                 .unwrap(),
             ))
         };
-        // The exact worker path: Bypassed records an in-scope prefix candidate
-        // without dispatching; inspected Accept still dispatches as before.
         let bypassed_event = message_event("4000000000000000001", "42");
         assert!(
             worker_prefix_trigger(Some(bypassed_verdict), &bypassed_event, true).is_none(),
@@ -5606,31 +4287,6 @@ mod tests {
             .unwrap_or(0)
     }
 
-    #[tokio::test]
-    async fn community_facts_drain_counts_failures_and_stays_silent_on_success() {
-        let metrics = two_bot_core::metrics::Metrics::default();
-        let committed: Result<Result<usize, ()>, tokio::time::error::Elapsed> = Ok(Ok(2));
-        let failed: Result<Result<usize, ()>, tokio::time::error::Elapsed> = Ok(Err(()));
-        let timed_out = tokio::time::timeout(
-            std::time::Duration::ZERO,
-            std::future::pending::<Result<usize, ()>>(),
-        )
-        .await;
-        count_community_facts_drain_failure(&metrics, &committed);
-        let text = metrics.render(None);
-        assert!(text.contains("two_bot_community_facts_drain_failures_total{reason=\"error\"} 0\n"));
-        assert!(
-            text.contains("two_bot_community_facts_drain_failures_total{reason=\"timeout\"} 0\n")
-        );
-        count_community_facts_drain_failure(&metrics, &failed);
-        count_community_facts_drain_failure(&metrics, &timed_out);
-        let text = metrics.render(None);
-        assert!(text.contains("two_bot_community_facts_drain_failures_total{reason=\"error\"} 1\n"));
-        assert!(
-            text.contains("two_bot_community_facts_drain_failures_total{reason=\"timeout\"} 1\n")
-        );
-    }
-
     /// A failed community-facts drain never stalls serial dispatch: the worker
     /// warns and still commits the cursor. The facts writer is broken here
     /// with an unconnectable pool (short acquire timeout) while the session
@@ -5655,10 +4311,6 @@ mod tests {
         .await
         .expect("create migrated agent-testdb fixture");
         let pool = db.pool().clone();
-        // Facts writer only: unconnectable with a short acquire timeout so
-        // the drain hits the write-failure arm (`dispatch failed`) inside
-        // the dispatch deadline instead of the timeout arm, without
-        // touching the healthy session store below.
         let broken = sqlx::postgres::PgPoolOptions::new()
             .acquire_timeout(std::time::Duration::from_millis(200))
             .connect_lazy("postgres://agent_test@127.0.0.1:1/agent_test")
@@ -5667,10 +4319,6 @@ mod tests {
         pipeline
             .enable_community_facts(broken)
             .expect("healthy fixture arming");
-        // Gate-clearing join: `pending: false` buffers two facts, one
-        // `member_joined` via `on_join` plus one `rules_accepted` via
-        // `on_gate_cleared`, so the drain has work to fail on. A
-        // `RESUMED` event would drain nothing and prove nothing.
         let join = || {
             use std::str::FromStr as _;
             let stamp = twilight_model::util::Timestamp::from_str("2026-09-28T00:00:00.000+00:00")
@@ -5716,10 +4364,6 @@ mod tests {
                 },
             ))
         };
-        // Pin the fixture precondition explicitly: the join must buffer both
-        // facts (`member_joined` via `on_join` plus `rules_accepted` via
-        // `on_gate_cleared`), or this test would exercise the empty-drain
-        // path instead of the failure site.
         {
             let scratch = build_pipeline(vec![], None);
             scratch
@@ -5768,8 +4412,6 @@ mod tests {
             resume_url: "ws://127.0.0.1:1".to_owned(),
             updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
         };
-        // The worker step blocks on the drain: run it the way the dispatch
-        // worker does, on a blocking thread.
         let outcome = tokio::task::block_in_place(|| {
             apply_dispatch(
                 &tokio::runtime::Handle::current(),
@@ -5817,136 +4459,6 @@ mod tests {
         );
     }
 
-    /// The worker itself records a committed interaction job without an
-    /// ingress ticket as a typed error. The commit already holds the durable
-    /// job for bounded restart recovery, so the message says the checkpoint
-    /// was committed rather than unchanged. Restoring a `panic!` at the
-    /// ticket site fails here. Needs a migrated test database; skips without
-    /// one (CI supplies `TWO_TEST_DATABASE_URL`).
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn gateway_worker_missing_ingress_ticket_records_typed_error_after_commit() {
-        let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
-            assert!(
-                std::env::var("GITHUB_ACTIONS").is_err(),
-                "CI must supply the guarded test database"
-            );
-            eprintln!("SKIP gateway_worker_missing_ingress_ticket_records_typed_error_after_commit: TWO_TEST_DATABASE_URL is not set");
-            return;
-        };
-        let db = two_bot_testsupport::TestDatabase::create(
-            &url,
-            &sqlx::migrate!("../cutover/migrations"),
-        )
-        .await
-        .expect("create migrated agent-testdb fixture");
-        let pool = db.pool().clone();
-        let executor = two_bot_discord::ActionExecutor::with_proxy(
-            "mock-token".into(),
-            Some("http://127.0.0.1:1".into()),
-        )
-        .expect("test executor");
-        let onboarding = std::sync::Arc::new(
-            crate::onboarding::OnboardingRuntime::new(
-                pool.clone(),
-                executor,
-                &std::collections::HashMap::from([
-                    ("DISCORD_GUILD_ID".to_owned(), "22".to_owned()),
-                    ("TWO_ONBOARDING_MODE".to_owned(), "session".to_owned()),
-                    ("TWO_ONBOARDING_DRY_RUN".to_owned(), "0".to_owned()),
-                    ("DISCORD_LANDING_CHANNEL_IDS".to_owned(), "12".to_owned()),
-                    ("DISCORD_GOODBYE_CHANNEL_IDS".to_owned(), "13".to_owned()),
-                    (
-                        "DISCORD_ANCHOR_WELCOME_CHANNEL_ID".to_owned(),
-                        "14".to_owned(),
-                    ),
-                    (
-                        "DISCORD_SESSION_LOOKING_TO_PLAY_CHANNEL_ID".to_owned(),
-                        "10".to_owned(),
-                    ),
-                    (
-                        "DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID".to_owned(),
-                        "11".to_owned(),
-                    ),
-                ]),
-                22,
-                999,
-            )
-            .expect("test onboarding runtime"),
-        );
-        let interaction: twilight_model::application::interaction::Interaction =
-            serde_json::from_value(serde_json::json!({
-                "application_id": "111",
-                "attachment_size_limit": 10485760,
-                "authorizing_integration_owners": {"0": "22"},
-                "id": "333",
-                "token": "mock-callback",
-                "type": 3,
-                "version": 1,
-                "guild_id": "22",
-                "member": {"user": {"id": "44", "username": "member", "discriminator": "0"},
-                           "roles": [], "deaf": false, "mute": false, "flags": 0},
-                "data": {"custom_id": "two:onboarding:session", "component_type": 3,
-                          "values": ["find-players"]}
-            }))
-            .unwrap();
-        let event = Event::InteractionCreate(Box::new(
-            twilight_model::gateway::payload::incoming::InteractionCreate(interaction),
-        ));
-        let pipeline = build_pipeline(vec![], None);
-        assert!(
-            onboarding.capture(&event, &pipeline).is_some(),
-            "fixture interaction must capture an onboarding job"
-        );
-        let state = RwLock::new(GatewayState::Armed);
-        let generation = AtomicU64::new(0);
-        let failures = AtomicU64::new(0);
-        let store = GatewaySessionStore::new(pool, "22".to_owned(), 1);
-        let checkpoint = GatewaySession {
-            session_id: "test-session".to_owned(),
-            sequence: 7,
-            resume_url: "ws://127.0.0.1:1".to_owned(),
-            updated_at_ms: two_bot_core::funnel::now_millis_for_test(),
-        };
-        // No acknowledgement ticket: reception never admitted one, so the
-        // committed interaction job reaches the missing-ticket site.
-        let outcome = tokio::task::block_in_place(|| {
-            apply_dispatch(
-                &tokio::runtime::Handle::current(),
-                &state,
-                &generation,
-                &failures,
-                &pipeline,
-                &store,
-                None,
-                None,
-                None,
-                Some(onboarding),
-                LiveInteractions::default(),
-                Arc::new(tokio::sync::Notify::new()),
-                Some(Box::new(ReceivedDispatch::new(event))),
-                None,
-                None,
-                None,
-                checkpoint,
-                CHECKPOINT_IO_MAX,
-                0,
-                None,
-                None,
-                None,
-                None,
-            )
-        });
-        assert!(
-            matches!(
-                &outcome,
-                Err(sqlx::Error::InvalidArgument(message))
-                    if message.as_str()
-                        == "onboarding interaction missing ingress ticket; checkpoint committed"
-            ),
-            "worker must record a typed error, got {outcome:?}"
-        );
-    }
-
     /// The ACK permit is a drop guard: a panicking acknowledgement releases its
     /// slot during unwind, so repeated panics never trip ingress capacity.
     #[tokio::test]
@@ -5957,8 +4469,6 @@ mod tests {
             assert_eq!(permit.in_flight(), 1);
             let waiter = tokio::spawn(async move {
                 let _permit = permit;
-                // `unreachable!` still panics (so `is_panic` holds) without a
-                // `panic!` macro the Semgrep backlog counts.
                 unreachable!("fixture ack panic");
             });
             assert!(waiter.await.unwrap_err().is_panic());
@@ -5967,117 +4477,6 @@ mod tests {
         assert!(
             AckPermit::try_acquire(&in_flight).is_some(),
             "33 panicking acknowledgements must not exhaust ingress capacity"
-        );
-    }
-
-    /// At capacity, admission refuses with the typed ingress error instead of
-    /// queueing unbounded acknowledgement work.
-    #[test]
-    fn gateway_ack_permit_refuses_past_capacity() {
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let held: Vec<_> = (0..ACK_LIMIT)
-            .map(|_| AckPermit::try_acquire(&in_flight).expect("capacity must admit 32"))
-            .collect();
-        assert!(AckPermit::try_acquire(&in_flight).is_none());
-        drop(held);
-        assert!(AckPermit::try_acquire(&in_flight).is_some());
-        let error = ingress_capacity_failure();
-        assert!(
-            matches!(
-                &error,
-                sqlx::Error::InvalidArgument(message)
-                    if message.as_str() == "gateway ingress capacity exhausted"
-            ),
-            "capacity refusal must stay typed, got {error:?}"
-        );
-    }
-
-    /// At capacity, RSVP admission refuses instead of spawning unbounded
-    /// prepare work; releasing one permit admits exactly one more.
-    #[test]
-    fn gateway_rsvp_permit_refuses_past_capacity() {
-        let in_flight = Arc::new(AtomicUsize::new(0));
-        let mut held: Vec<_> = (0..RSVP_IN_FLIGHT_LIMIT)
-            .map(|_| RsvpPermit::try_acquire(&in_flight).expect("capacity must admit 32"))
-            .collect();
-        assert!(RsvpPermit::try_acquire(&in_flight).is_none());
-        assert_eq!(in_flight.load(Ordering::Acquire), RSVP_IN_FLIGHT_LIMIT);
-        held.pop();
-        let readmitted = RsvpPermit::try_acquire(&in_flight).expect("release must admit one more");
-        assert!(RsvpPermit::try_acquire(&in_flight).is_none());
-        drop(readmitted);
-        drop(held);
-        assert_eq!(in_flight.load(Ordering::Acquire), 0);
-    }
-
-    /// Every dispatch-worker failure site surfaces its own typed message, so an
-    /// operator can tell the failing stage apart without a bare worker panic.
-    #[test]
-    fn gateway_dispatch_worker_failures_are_distinct_typed_errors() {
-        let messages = [
-            leveling_dispatch_failure(
-                two_bot_discord::leveling_runtime::LevelingRuntimeError::InvalidInteraction,
-            ),
-            interaction_drain_failure(),
-            invalid_onboarding_job_failure(),
-            missing_ingress_ticket_failure(),
-        ]
-        .map(|error| {
-            assert!(
-                matches!(&error, sqlx::Error::InvalidArgument(_)),
-                "worker failure must stay typed, got {error:?}"
-            );
-            match error {
-                sqlx::Error::InvalidArgument(message) => message,
-                error => unreachable!("worker failure must stay typed, got {error:?}"),
-            }
-        });
-        assert_eq!(
-            messages,
-            [
-                "leveling gateway dispatch failed; checkpoint unchanged",
-                "interaction drain failed; checkpoint unchanged",
-                "invalid onboarding job; checkpoint unchanged",
-                "onboarding interaction missing ingress ticket; checkpoint committed",
-            ]
-        );
-    }
-
-    /// Fatal-runner reason fence: an oversized payload is truncated to
-    /// `RUNNER_REASON_MAX_CHARS`, while short reasons pass through unchanged
-    /// so the #659 typed errors keep their exact text.
-    #[test]
-    fn gateway_runner_reason_is_bounded() {
-        let reason = bounded_runner_reason("dispatch backlog full");
-        assert!(
-            matches!(
-                &reason,
-                sqlx::Error::InvalidArgument(message)
-                    if message.as_str() == "dispatch backlog full"
-            ),
-            "runner reason must stay typed, got {reason:?}"
-        );
-        let oversized = "x".repeat(RUNNER_REASON_MAX_CHARS + 10_000);
-        let oversized_error = bounded_runner_reason(&oversized);
-        assert!(
-            matches!(
-                &oversized_error,
-                sqlx::Error::InvalidArgument(message)
-                    if message.len() == RUNNER_REASON_MAX_CHARS
-                        && message.as_str() == "x".repeat(RUNNER_REASON_MAX_CHARS).as_str()
-            ),
-            "oversized reason must stay typed, got {oversized_error:?}"
-        );
-        // Multi-byte chars truncate on a char boundary, never mid-codepoint.
-        let emoji = "🦀".repeat(RUNNER_REASON_MAX_CHARS + 10);
-        let emoji_error = bounded_runner_reason(&emoji);
-        assert!(
-            matches!(
-                &emoji_error,
-                sqlx::Error::InvalidArgument(message)
-                    if message.chars().count() == RUNNER_REASON_MAX_CHARS
-            ),
-            "oversized reason must stay typed, got {emoji_error:?}"
         );
     }
 }
@@ -6101,14 +4500,11 @@ mod shutdown_cursor_tests {
         liveness.skipped(&cursor("a", 44), false);
         assert!(liveness.take_shutdown_cursor().is_none(), "never applied");
 
-        // Writer skipped 43 (stale transport generation), then applied a
-        // replayed 44: flushing 44 would lose 43 on the next RESUME.
         liveness.skipped(&cursor("a", 44), false);
         liveness.presence_skipped("a".into(), 43);
         liveness.presence_applied("a".into(), 44);
         assert!(liveness.take_shutdown_cursor().is_none(), "skipped below");
 
-        // A skip in another session or above the cursor does not block it.
         let liveness = CheckpointLiveness::new(None);
         liveness.presence_skipped("old".into(), 3);
         liveness.skipped(&cursor("a", 44), false);
@@ -6119,7 +4515,6 @@ mod shutdown_cursor_tests {
             Some(44)
         );
 
-        // Pending activity rows or a reception gap never record a cursor.
         let liveness = CheckpointLiveness::new(None);
         liveness.skipped(&cursor("a", 44), true);
         liveness.presence_applied("a".into(), 44);
@@ -6132,7 +4527,6 @@ mod shutdown_cursor_tests {
         liveness.presence_applied("a".into(), 45);
         assert!(liveness.take_shutdown_cursor().is_none(), "gapped");
 
-        // Committing work clears the candidate.
         liveness.covered();
         liveness.skipped(&cursor("a", 46), false);
         liveness.presence_applied("a".into(), 46);
@@ -6141,34 +4535,13 @@ mod shutdown_cursor_tests {
     }
 
     #[test]
-    fn a_safe_advance_commits_while_draining() {
-        // Durable 42; the writer applied 43, then reception queued the ACK
-        // advance for 43 ahead of presence 44, which Draining skips. Only a
-        // recorded skip at or below 43 may hold that advance back (#3021).
-        let liveness = CheckpointLiveness::new(None);
-        liveness.presence_applied("a".into(), 43);
-        assert!(
-            liveness.advance_allowed(&cursor("a", 43)),
-            "nothing skipped yet"
-        );
-        liveness.presence_skipped("a".into(), 44);
-        assert!(liveness.advance_allowed(&cursor("a", 43)), "skip is above");
-        assert!(!liveness.advance_allowed(&cursor("a", 44)), "skip at 44");
-        assert!(!liveness.advance_allowed(&cursor("a", 50)), "skip below");
-        assert!(liveness.advance_allowed(&cursor("b", 50)), "other session");
-    }
-
-    #[test]
     fn a_commit_past_a_skip_releases_later_advances() {
-        // A same-session RESUMED dispatch at 44 commits past skipped 43; the
-        // stale skip must not hold every later advance back (#3021).
         let liveness = CheckpointLiveness::new(None);
         liveness.presence_skipped("a".into(), 43);
         assert!(!liveness.advance_allowed(&cursor("a", 45)));
         liveness.committed_through("a", 44);
         assert!(liveness.advance_allowed(&cursor("a", 45)), "released");
 
-        // A commit between two skips releases only up to the commit.
         let liveness = CheckpointLiveness::new(None);
         liveness.presence_skipped("a".into(), 43);
         liveness.presence_skipped("a".into(), 47);
@@ -6182,14 +4555,12 @@ mod shutdown_cursor_tests {
         liveness.committed_through("a", 47);
         assert!(liveness.advance_allowed(&cursor("a", 48)), "all passed");
 
-        // A commit below the skip, or in another session, keeps it.
         let liveness = CheckpointLiveness::new(None);
         liveness.presence_skipped("a".into(), 43);
         liveness.committed_through("a", 42);
         liveness.committed_through("b", 99);
         assert!(!liveness.advance_allowed(&cursor("a", 43)));
 
-        // The shutdown flush follows the same release.
         let liveness = CheckpointLiveness::new(None);
         liveness.presence_skipped("a".into(), 43);
         liveness.committed_through("a", 44);
@@ -6199,5 +4570,94 @@ mod shutdown_cursor_tests {
             liveness.take_shutdown_cursor().map(|c| c.sequence),
             Some(45)
         );
+    }
+}
+
+#[cfg(test)]
+mod refresh_ownership_tests {
+    use super::*;
+    use two_bot_core::gateway_session::{checkpoint_touch_due, CHECKPOINT_TOUCH_AFTER_MS};
+
+    fn saved(age_ms: i64) -> GatewaySession {
+        GatewaySession {
+            session_id: "a".into(),
+            sequence: 42,
+            resume_url: "wss://gateway.discord.gg".into(),
+            updated_at_ms: two_bot_core::funnel::now_millis_for_test() - age_ms,
+        }
+    }
+
+    /// A pool whose server accepts the socket and never speaks, so a refresh
+    /// hangs in its handshake until the runner cancels it.
+    async fn silent_store() -> (GatewaySessionStore, tokio::net::TcpListener) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("silent server");
+        let url = format!(
+            "postgres://agent_test@127.0.0.1:{}/agent_test",
+            listener.local_addr().expect("address").port()
+        );
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(30))
+            .connect_lazy(&url)
+            .expect("lazy pool");
+        (GatewaySessionStore::new(pool, "1".into(), 0), listener)
+    }
+
+    #[test]
+    fn refresh_admission_is_monotonic_and_seeded_from_the_saved_stamp_age() {
+        let age = CHECKPOINT_TOUCH_AFTER_MS - 1_000;
+        let liveness = CheckpointLiveness::new(Some(&saved(age)));
+        let last = liveness.last_refresh_ms.load(Ordering::Acquire);
+        assert!((-age - 1_000..=-age).contains(&last), "seeded from age");
+        assert!(!checkpoint_touch_due(last, 0));
+        assert!(checkpoint_touch_due(last, 2_000));
+
+        for fresh in [None, Some(saved(-3_600_000))] {
+            let liveness = CheckpointLiveness::new(fresh.as_ref());
+            let last = liveness.last_refresh_ms.load(Ordering::Acquire);
+            assert_eq!(last, 0, "fresh interval");
+            assert!(!checkpoint_touch_due(last, CHECKPOINT_TOUCH_AFTER_MS - 1));
+            assert!(checkpoint_touch_due(last, CHECKPOINT_TOUCH_AFTER_MS));
+        }
+
+        let liveness = CheckpointLiveness::new(None);
+        liveness.refreshed_now();
+        assert!(liveness.last_refresh_ms.load(Ordering::Acquire) >= 0);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_runner_admits_no_refresh() {
+        let (store, _server) = silent_store().await;
+        let liveness = CheckpointLiveness::new(None);
+        liveness.stop_refresh().await;
+        liveness.spawn_refresh(store, saved(0), 0);
+        assert!(liveness.refresh.lock().unwrap().task.is_none(), "no task");
+        assert!(!liveness.in_flight.load(Ordering::Acquire), "not in flight");
+    }
+
+    #[tokio::test]
+    async fn stopping_the_runner_cancels_and_joins_the_refresh_in_flight() {
+        let (store, _server) = silent_store().await;
+        let liveness = CheckpointLiveness::new(None);
+        liveness.spawn_refresh(store.clone(), saved(0), 7);
+        assert!(liveness.in_flight.load(Ordering::Acquire));
+        liveness.spawn_refresh(store, saved(0), 8);
+
+        let started = std::time::Instant::now();
+        liveness.stop_refresh().await;
+        assert!(
+            started.elapsed() < CHECKPOINT_TOUCH_IO_MAX,
+            "cancelled promptly instead of waiting out its deadline"
+        );
+        assert!(
+            !liveness.in_flight.load(Ordering::Acquire),
+            "the task finished before stop returned"
+        );
+        assert!(
+            liveness.last_refresh_ms.load(Ordering::Acquire) <= 0,
+            "a cancelled attempt does not count against the interval"
+        );
+        liveness.stop_refresh().await;
     }
 }

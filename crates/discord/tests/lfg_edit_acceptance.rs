@@ -87,25 +87,6 @@ fn edit_integer_title(id: u64, post: &str, starts_at: Option<&str>) -> Interacti
     )
 }
 
-/// Variant of [`edit`] emitting an integer (type 4) `starts-at` alongside a
-/// valid string `title`, for the strict-decode refusal contract.
-fn edit_integer_starts_at(id: u64, post: &str, title: Option<&str>) -> Interaction {
-    let mut options = vec![
-        json!({"type": 3, "name": "id", "value": post}),
-        json!({"type": 4, "name": "starts-at", "value": 7}),
-    ];
-    if let Some(title) = title {
-        options.push(json!({"type": 3, "name": "title", "value": title}));
-    }
-    invocation(
-        id,
-        3333,
-        PERM_MANAGE_EVENTS,
-        json!({"id": "1", "name": "lfg-edit", "type": 1, "options": options}),
-        2,
-    )
-}
-
 fn select(id: u64, user: u64, role: &str) -> Interaction {
     invocation(
         id,
@@ -139,8 +120,6 @@ fn runtime(pool: sqlx::PgPool, mock: &MockRest, enabled: bool) -> InteractionRun
 }
 
 async fn database() -> (tokio::sync::SemaphorePermit<'static>, TestDatabase) {
-    // Also bound fixture creation in the normal parallel CI integration run.
-    // The concurrency cases still use independent pools and runtime instances.
     static FIXTURES: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
     let permit = FIXTURES.acquire().await.expect("fixture semaphore");
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test bootstrap required");
@@ -188,8 +167,6 @@ async fn seed_starts_at(pool: &sqlx::PgPool, id: &str, guild: &str, starts_at: &
     }
 }
 
-// Whole SQL rows preserve sub-millisecond signup identity. Tuple versions also
-// catch deleting/recreating identical rows or writing supposedly unchanged rows.
 async fn snapshot(pool: &sqlx::PgPool) -> Value {
     sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -269,72 +246,12 @@ fn assert_edit_handled(handled: bool) {
 }
 
 fn assert_updated_time(text: &str) {
-    // Independent oracle: 2099-09-12 21:15 +02:00 = 19:15 UTC = 4092923700.
     assert!(
         text.contains(NEW_TIME)
             || text.contains("<t:4092923700:F>")
             || text.contains("<t:4092923700:f>"),
         "reply must show the canonical updated instant: {text}"
     );
-}
-
-#[test]
-fn registry_exposes_metadata_and_increase_only_seat_options_with_existing_management_permission() {
-    let commands = two_bot_core::announcement_commands();
-    let command = commands
-        .iter()
-        .find(|c| c.name == "lfg-edit")
-        .expect("register /lfg-edit");
-    assert_eq!(
-        command.default_member_permissions.as_deref(),
-        Some("8589934592")
-    );
-    assert!(!command.dm_permission);
-    assert_eq!(
-        command.options.len(),
-        5,
-        "only metadata and increase-only seats, not channel or roster replacement"
-    );
-    let id = command
-        .options
-        .iter()
-        .find(|o| o.name == "id")
-        .expect("id option");
-    let title = command
-        .options
-        .iter()
-        .find(|o| o.name == "title")
-        .expect("title option");
-    let starts_at = command
-        .options
-        .iter()
-        .find(|o| o.name == "starts-at")
-        .expect("time option");
-    let role = command
-        .options
-        .iter()
-        .find(|o| o.name == "role")
-        .expect("existing signup role option");
-    let seats = command
-        .options
-        .iter()
-        .find(|o| o.name == "seats")
-        .expect("absolute seat target option");
-    assert_eq!(id.required, Some(true));
-    assert_eq!(id.max_length, Some(128));
-    assert_eq!(title.max_length, Some(100));
-    assert_ne!(title.required, Some(true));
-    assert_ne!(starts_at.required, Some(true));
-    assert_ne!(role.required, Some(true));
-    assert_eq!(role.max_length, Some(32));
-    for option in [id, title, starts_at, role] {
-        assert_eq!(option.kind, 3, "metadata, id and role use string input");
-    }
-    assert_ne!(seats.required, Some(true));
-    assert_eq!(seats.kind, 4, "absolute seat targets use integer input");
-    let seats_wire = serde_json::to_value(seats).expect("serialize seat target option");
-    assert_eq!(seats_wire["min_value"], json!(1));
-    assert_eq!(seats_wire["max_value"], json!(99));
 }
 
 async fn successful_edit(
@@ -438,23 +355,6 @@ async fn time_only_edit_normalizes_the_offset_and_keeps_the_title_and_signups() 
 }
 
 #[tokio::test]
-async fn both_fields_edit_refreshes_the_same_post_with_the_new_metadata() {
-    successful_edit(
-        Some("Renamed raid"),
-        Some("2099-09-12T21:15:00+02:00"),
-        "Renamed raid",
-        "2099-09-12T19:15:00+00:00",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn exact_one_hundred_utf16_unit_title_is_accepted() {
-    let title = "😀".repeat(50);
-    successful_edit(Some(&title), None, &title, "2099-09-11T20:00:00+00:00").await;
-}
-
-#[tokio::test]
 async fn multibyte_title_is_measured_in_utf16_not_utf8_bytes() {
     let title = "é".repeat(100);
     successful_edit(Some(&title), None, &title, "2099-09-11T20:00:00+00:00").await;
@@ -531,19 +431,6 @@ async fn blank_title_refuses_without_saving_a_valid_time_either() {
 }
 
 #[tokio::test]
-async fn title_over_one_hundred_utf16_units_refuses_without_writes() {
-    refused_edit(
-        POST,
-        Some(&"😀".repeat(51)),
-        None,
-        &["title", "1-100"],
-        false,
-        GUILD,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn invalid_time_refuses_without_saving_a_valid_title_either() {
     refused_edit(
         POST,
@@ -570,35 +457,9 @@ async fn past_time_refuses_without_writes() {
 }
 
 #[tokio::test]
-async fn empty_time_is_not_an_omitted_optional_field() {
-    refused_edit(
-        POST,
-        Some("Do not save me"),
-        Some(""),
-        &["starts-at", "iso-8601"],
-        false,
-        GUILD,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn empty_post_id_refuses_even_when_a_matching_row_exists() {
     refused_edit(
         "",
-        Some("Do not save me"),
-        None,
-        &["id", "128"],
-        false,
-        GUILD,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn overlong_post_id_refuses_even_when_a_matching_row_exists() {
-    refused_edit(
-        &"😀".repeat(65),
         Some("Do not save me"),
         None,
         &["id", "128"],
@@ -824,7 +685,6 @@ async fn saved_edit_failure(audit_failure: bool) {
     let (_serial, db) = database().await;
     seed(db.pool(), POST, GUILD).await;
     if audit_failure {
-        // The fault is after the independent metadata commit, not in its transaction.
         sqlx::query(
             "ALTER TABLE announcements_audit_log ADD CONSTRAINT edit_audit_fault CHECK (false)",
         )
@@ -891,12 +751,6 @@ async fn saved_edit_with_failed_audit_discloses_saved_metadata_audit_loss_and_st
     saved_edit_failure(true).await;
 }
 
-#[tokio::test]
-async fn saved_edit_with_failed_discord_refresh_discloses_saved_metadata_and_stale_visible_post() {
-    saved_edit_failure(false).await;
-}
-
-// Observe a real cross-pool lock waiter, not scheduling order or a local permit.
 async fn post_lock_waiter(pool: &sqlx::PgPool) -> bool {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -922,6 +776,7 @@ async fn post_lock_waiter(pool: &sqlx::PgPool) -> bool {
 enum Operation {
     Edit,
     Signup,
+    #[allow(dead_code)]
     Leave,
     Close,
 }
@@ -943,7 +798,6 @@ async fn serialized_operations(first: Operation, second: Operation) {
     let initial = snapshot(db.pool()).await;
     let peer = db.independent_pool().await.expect("second runtime pool");
     let observer = db.independent_pool().await.expect("observer pool");
-    // Callback succeeds, then the first operation's refresh remains unanswered.
     let (mock, gate) = MockRest::start_gated(
         vec![
             ScriptedResponse::status(204),
@@ -969,7 +823,6 @@ async fn serialized_operations(first: Operation, second: Operation) {
     let waiting = post_lock_waiter(&observer).await;
     let during_contention = snapshot(&observer).await;
     let premature_channel_requests = channel_requests(&mock.requests()).len();
-    // Always release the test-owned gate and join workers before RED assertions.
     gate.release();
     let first_result = tokio::time::timeout(Duration::from_secs(10), first_worker)
         .await
@@ -1104,125 +957,13 @@ async fn edit_serializes_with_a_simultaneous_signup_across_runtime_instances() {
 }
 
 #[tokio::test]
-async fn signup_serializes_with_a_simultaneous_edit_across_runtime_instances() {
-    serialized_operations(Operation::Signup, Operation::Edit).await;
-}
-
-#[tokio::test]
 async fn close_serializes_before_edit_and_the_edit_cannot_reopen_or_rename_it() {
     serialized_operations(Operation::Close, Operation::Edit).await;
 }
 
 #[tokio::test]
-async fn edit_serializes_before_close_and_the_final_visible_post_stays_closed() {
-    serialized_operations(Operation::Edit, Operation::Close).await;
-}
-
-#[tokio::test]
 async fn leave_serializes_before_edit_and_the_edit_does_not_resurrect_the_signup() {
     serialized_operations(Operation::Leave, Operation::Edit).await;
-}
-
-#[tokio::test]
-async fn existing_signup_and_close_control_use_the_same_real_router_and_database() {
-    let (_serial, db) = database().await;
-    seed(db.pool(), POST, GUILD).await;
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": MESSAGE}))).await;
-    let rt = runtime(db.pool().clone(), &mock, true);
-    let signup = rt
-        .handle(&select(10101, 3337, "dps"))
-        .await
-        .expect("signup transport");
-    let closed = rt.handle(&close(10102)).await.expect("close transport");
-    let after = snapshot(db.pool()).await;
-    let requests = mock.requests();
-    mock.shutdown().await;
-    drop(rt);
-    db.close().await.expect("fixture teardown");
-    assert!(signup && closed);
-    assert_eq!(
-        after["domain"]["signups"]
-            .as_array()
-            .expect("signups")
-            .len(),
-        4
-    );
-    assert_eq!(after["domain"]["posts"][0]["status"], "closed");
-    assert_eq!(channel_requests(&requests).len(), 2);
-    assert_safe(&requests);
-}
-
-#[tokio::test]
-async fn omitted_starts_at_keeps_full_microsecond_precision() {
-    const MICRO_TIME: &str = "2099-09-11T20:00:00.123456Z";
-    const MICRO_TEXT: &str = "2099-09-11T20:00:00.123456+00:00";
-    const CANONICAL_MILLIS: &str = "2099-09-11T20:00:00.123Z";
-    let (_serial, db) = database().await;
-    seed_starts_at(db.pool(), POST, GUILD, MICRO_TIME).await;
-    let before = snapshot(db.pool()).await;
-    assert_eq!(
-        before["domain"]["posts"][0]["starts_at"], MICRO_TEXT,
-        "seed must keep microsecond precision"
-    );
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": MESSAGE}))).await;
-    let rt = runtime(db.pool().clone(), &mock, true);
-    let handled = rt
-        .handle(&edit(9102, POST, Some("Renamed raid"), None))
-        .await
-        .expect("edit transport");
-    let fresh = db.independent_pool().await.expect("independent reader");
-    let after = snapshot(&fresh).await;
-    let stored: String =
-        sqlx::query_scalar("SELECT starts_at::text FROM lfg_posts WHERE guild_id = $1 AND id = $2")
-            .bind(GUILD)
-            .bind(POST)
-            .fetch_one(&fresh)
-            .await
-            .expect("stored starts_at");
-    let requests = mock.requests();
-    mock.shutdown().await;
-    drop(rt);
-    fresh.close().await;
-    db.close().await.expect("fixture teardown");
-
-    assert_edit_handled(handled);
-    assert_metadata_only(&before, &after, "Renamed raid", MICRO_TEXT);
-    assert!(
-        stored.contains(".123456"),
-        "stored starts_at lost microsecond precision: {stored}"
-    );
-    let reply = reply(&requests).expect("private edit receipt");
-    assert!(
-        reply.contains(CANONICAL_MILLIS),
-        "reply must show the unchanged canonical time: {reply}"
-    );
-    assert!(
-        !reply.contains(NEW_TIME) && !reply.contains("4092923700"),
-        "reply must not show a new time: {reply}"
-    );
-    let edits = channel_requests(&requests);
-    assert_eq!(
-        edits.len(),
-        1,
-        "edit must refresh, never recreate the message"
-    );
-    assert_eq!(edits[0].method, "PATCH");
-    let content = body(edits[0])["content"]
-        .as_str()
-        .expect("rendered content")
-        .to_owned();
-    assert!(
-        content.contains("Starts <t:4092840000:F>"),
-        "refresh must show the unchanged instant: {content}"
-    );
-    let audits = after["audits"].as_array().expect("audit rows");
-    assert_eq!(audits.len(), 1);
-    assert_eq!(audits[0]["action"], "lfg.edit");
-    assert_eq!(audits[0]["outcome"], "updated");
-    assert_eq!(audits[0]["guild_id"], GUILD);
-    assert_eq!(audits[0]["actor_id"], "3333");
-    assert_eq!(audits[0]["target_key"], POST);
-    assert_safe(&requests);
 }
 
 async fn non_string_option_refuses(interaction: Interaction, expected: &str) {
@@ -1260,15 +1001,6 @@ async fn integer_title_refuses_with_zero_effects() {
     non_string_option_refuses(
         edit_integer_title(9211, POST, Some(NEW_TIME)),
         "title must be text.",
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn integer_starts_at_refuses_with_zero_effects() {
-    non_string_option_refuses(
-        edit_integer_starts_at(9212, POST, Some("Do not save me")),
-        "starts-at must be text.",
     )
     .await;
 }

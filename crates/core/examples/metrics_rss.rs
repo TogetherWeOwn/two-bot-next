@@ -1,7 +1,6 @@
 //! Linux local-fixture measurement: no Discord, database, or deployment calls.
 //! Run on an admitted controller or ephemeral CI: cargo run -p two-bot-core --example metrics_rss
 
-// Local measurement CLI intentionally reports its fixture result to stdout.
 #![allow(clippy::print_stdout)]
 
 use std::{hint::black_box, time::Duration};
@@ -74,7 +73,6 @@ fn main() {
     peak = peak.max(after);
     let delta = peak.saturating_sub(baseline);
     println!("metrics_rss baseline_bytes={baseline} after_bytes={after} sampled_peak_bytes={peak} delta_bytes={delta} registry_bytes={} exposition_bytes={bytes} unknown_labels=100000 scrapes=10000 lite_budget_bytes=268435456", std::mem::size_of::<Metrics>());
-    // This is the instrumentation fixture, not a whole-bot/gateway cache budget proof.
     assert!(
         delta < 4 * 1024 * 1024,
         "metrics fixture exceeded 4 MiB incremental budget"

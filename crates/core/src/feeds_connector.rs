@@ -343,9 +343,6 @@ async fn fetch_inner<R: FeedResolver, C: FeedConnector>(
         let response = connector.get(&request).await?;
         let status = response.status;
         if REDIRECT_STATUSES.contains(&status) {
-            // Drop the hop body before planning the next request: the old
-            // connection is cancelled, never drained into the pool.
-            // A non-ASCII Location is a refused redirect, never a joined one.
             let location = response
                 .policy_header("location", FetchError::RedirectRefused)?
                 .unwrap_or("")
@@ -401,8 +398,6 @@ async fn read_body(
     validate_content_type(
         response.policy_header("content-type", FetchError::UnsupportedContentType)?,
     )?;
-    // A malformed declared length grants nothing: ignore it and let the
-    // cumulative streaming cap stay authoritative.
     let advertised = content_length(response.header("content-length").filter(|v| v.is_ascii()));
     let coding = content_codings(&response)?;
     let mut limited = LimitedBody::new(advertised)?;
@@ -455,8 +450,6 @@ impl FeedResponse {
         for (header_name, value) in &self.headers {
             if header_name.eq_ignore_ascii_case(name) {
                 if found.is_some() {
-                    // Ambiguous: two values for one policy header. Refuse
-                    // rather than reading the first and ignoring the rest.
                     return Err(FeedConnectError::Policy(refusal));
                 }
                 found = Some(value.as_str());
@@ -666,8 +659,6 @@ impl Service<Name> for PinnedResolver {
                 next: 0,
             }))
         } else {
-            // The dialer must never resolve a name the request did not pin;
-            // refusal fails the connection before any socket opens.
             std::future::ready(Err(io::Error::other(format!(
                 "pinned feed resolver refused unexpected name {name:?}"
             ))))
@@ -699,8 +690,6 @@ impl FeedConnector for PinnedHttpsConnector {
         &'a self,
         request: &'a PublicRequest,
     ) -> Result<FeedResponse, FeedConnectError> {
-        // The resolver answers only this request's pinned addresses, so
-        // happy-eyeballs races and retries can only ever touch them.
         let mut http = HttpConnector::new_with_resolver(PinnedResolver::new(request));
         // The Uri still carries `https`; without this the connector
         // refuses the scheme before dialling.
@@ -711,9 +700,6 @@ impl FeedConnector for PinnedHttpsConnector {
             .https_only()
             .enable_http1()
             .wrap_connector(http);
-        // A fresh Client per request: the pool is empty at build and
-        // dropped at drop, so no connection survives across requests or
-        // across differently-pinned hosts.
         let client: Client<_, Empty<Bytes>> = Client::builder(TokioExecutor::new()).build(https);
         let req = Self::build_request(request.url())?;
         let res = client
@@ -731,17 +717,12 @@ impl FeedResponse {
             .headers()
             .iter()
             .map(|(name, value)| {
-                // Lossy, never silent: `from_utf8_lossy` emits U+FFFD for
-                // non-ASCII bytes, so `policy_header` still sees and refuses
-                // malformed policy metadata instead of reading it as empty.
-                // Unrelated opaque headers keep their lossy value untouched.
                 (
                     name.as_str().to_ascii_lowercase(),
                     String::from_utf8_lossy(value.as_bytes()).into_owned(),
                 )
             })
             .collect();
-        // Skip trailers; propagate stream errors so truncation fails loudly.
         let stream = BodyStream::new(res.into_body()).filter_map(|frame| async move {
             match frame {
                 Ok(frame) => frame.into_data().ok().map(Ok),

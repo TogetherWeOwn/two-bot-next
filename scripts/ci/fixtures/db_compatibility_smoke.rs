@@ -1,4 +1,3 @@
-// CI adapter for the merge-base runtime stores on the upgraded database.
 use two_bot_core::{database_tls::TlsPolicy, scheduled_store};
 use two_bot_cutover::{db, raid_tools};
 

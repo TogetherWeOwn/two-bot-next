@@ -135,7 +135,6 @@ fn first_sentence(description: &str) -> String {
     let mut length = 0;
     for word in description.split_whitespace() {
         let separator = usize::from(!sentence.is_empty());
-        // Leave room for a period when the last complete word is unpunctuated.
         let next_length = length + separator + word.chars().count();
         if next_length >= 199 {
             break;
@@ -231,7 +230,6 @@ fn central_local(utc: OffsetDateTime) -> Option<OffsetDateTime> {
 }
 
 fn public_copy(value: &str, limit: usize) -> String {
-    // Public event copy can still contain raw Discord snowflakes or mentions.
     let mut copy = String::with_capacity(value.len());
     for part in value.split_inclusive(|c: char| !c.is_ascii_digit()) {
         let digits = part.trim_end_matches(|c: char| !c.is_ascii_digit());

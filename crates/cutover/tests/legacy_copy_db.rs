@@ -9,7 +9,6 @@ use two_bot_cutover::legacy_copy::{copy, mapping, options::guarded_target, CopyE
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 struct Pair {
@@ -31,8 +30,6 @@ impl Pair {
             format!("two_bot_test_copy_s_{suffix}"),
             format!("two_bot_test_copy_t_{suffix}"),
         ];
-        // Same fail-closed parsed-options guard as the copier. CI resolves this
-        // exact hostname to its service in the existing prepare-DB step.
         let options = guarded_target(
             &format!("postgres://agent_test:@agent-testdb:5432/{}", names[0]),
             false,
@@ -87,8 +84,6 @@ fn database_sql(operation: &str, name: &str) -> sqlx::AssertSqlSafe<String> {
 }
 
 fn projection(table: &Table, source: bool) -> sqlx::AssertSqlSafe<String> {
-    // Compiled mapping identifiers only. Compare every mapped value in native
-    // target types, preserving timestamp precision, NULL, JSONB and big IDs.
     let fields = table
         .columns
         .iter()
@@ -129,13 +124,11 @@ async fn initialize(source: &PgPool, target: &PgPool) -> TestResult {
         "the pinned 0001–0042 set has repeated prefixes"
     );
     for path in paths {
-        // Pinned, vendored SQL files only; no operator-supplied path or SQL.
         sqlx::raw_sql(sqlx::AssertSqlSafe(std::fs::read_to_string(&path)?))
             .execute(source)
             .await
             .map_err(|error| format!("{}: {error}", path.file_name().unwrap().to_string_lossy()))?;
     }
-    // Includes the additive 0390 preservation of legacy 0041 scan evidence.
     sqlx::migrate!("./migrations").run(target).await?;
     sqlx::raw_sql(include_str!("fixtures/legacy_copy_seed.sql"))
         .execute(source)
@@ -154,7 +147,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         }
         rows
     };
-    // Dry-run counts all tables but must not mutate seed rows, revisions or sequences.
     let dry = copy(&source, &target, &tables, 1, false).await?;
     for (table, receipt) in tables.iter().zip(&dry) {
         assert!(receipt.source_rows > 0, "{} fixture is empty", table.source);
@@ -173,8 +165,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         .await?;
     assert!(!sequence_called);
 
-    // Force a genuine interruption AFTER the first batch committed. The second
-    // batch errors inside Postgres, not through a mock or a private test hook.
     sqlx::raw_sql("CREATE FUNCTION copy_interrupt() RETURNS trigger LANGUAGE plpgsql AS $$
         BEGIN IF NEW.id = 10 THEN RAISE EXCEPTION 'synthetic interruption'; END IF; RETURN NEW; END $$;
         CREATE TRIGGER copy_interrupt BEFORE INSERT ON events FOR EACH ROW EXECUTE FUNCTION copy_interrupt();")
@@ -253,9 +243,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         "no-op replay issues no settings DML"
     );
 
-    // A genuine import change must invalidate destination CAS even when the
-    // source retains the SAME legacy version. Preserve the existing mapping;
-    // do not weaken equality/parity checks to accommodate rewritten versions.
     let settings = tables
         .iter()
         .find(|t| t.source == "guild_settings")
@@ -310,7 +297,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         0
     );
 
-    // Every preserved serial/version allocator must advance past copied IDs.
     for table in &tables {
         if let Some(sequence) = table.sequence {
             let maximum: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -338,8 +324,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         "replay cannot lower sequences"
     );
 
-    // Append-only: an equal replay is allowed, a divergent audit row refuses
-    // rather than updating, silently ignoring, or disabling the target trigger.
     let audit = tables
         .iter()
         .find(|t| t.source == "guild_settings_audit")
@@ -367,8 +351,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
             .is_err()
     );
 
-    // Selected schema preflight and unresolved delivery validation occur before
-    // any target DML even when the bad table comes after a changed source row.
     sqlx::query("UPDATE events SET source='updated fixture' WHERE id=2")
         .execute(&source)
         .await?;
@@ -405,8 +387,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         "fixture"
     );
 
-    // Ordinary changed rows upsert; alternate unique-key collisions fail and do
-    // not overwrite an unrelated primary-key row.
     assert_eq!(
         copy(&source, &target, &[*events], 1, true).await?[0].changed,
         1
@@ -423,8 +403,6 @@ async fn scenarios(source: PgPool, target: PgPool) -> TestResult {
         "target"
     );
 
-    // New target-only audit fields keep defaults (not NULL), with no delivery
-    // work enqueued; administrative halt evidence is preserved.
     let row = sqlx::query("SELECT delivery_generation, delivery_accepted_at FROM operational_audit_log WHERE entry_id='audit1'").fetch_one(&target).await?;
     assert_eq!(row.try_get::<i64, _>("delivery_generation")?, 0);
     assert!(row
@@ -445,7 +423,6 @@ async fn two_database_copy_acceptance() -> TestResult {
     let pair = Pair::new().await?;
     let source = pair.source.clone();
     let target = pair.target.clone();
-    // Ensure cleanup also runs when an assertion panics in the scenario task.
     let result = tokio::spawn(scenarios(source, target)).await;
     pair.cleanup().await?;
     result??;

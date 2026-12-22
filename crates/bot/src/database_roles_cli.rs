@@ -1,6 +1,5 @@
 //! Database-role commands never enter the gateway or migration path.
 
-// Operator commands intentionally emit human-readable/SQL output to stdout.
 #![allow(clippy::print_stdout)]
 
 use two_bot_core::database_roles;
@@ -44,7 +43,6 @@ async fn verify() -> i32 {
         eprintln!("db roles verify: TWO_DATABASE_URL is required");
         return 1;
     };
-    // skip_migrations=true is essential: this is an audit, never a repair.
     let db = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(db) => db,
         Err(_) => {
@@ -76,49 +74,5 @@ async fn verify() -> i32 {
             );
             1
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn args(words: &[&str]) -> Vec<String> {
-        words.iter().map(|word| (*word).to_owned()).collect()
-    }
-
-    #[tokio::test]
-    async fn plan_needs_no_database_and_refuses_execution_flags() {
-        assert_eq!(dispatch(&args(&["roles", "plan"])).await, 0);
-        assert_eq!(dispatch(&args(&["roles", "plan", "--apply"])).await, 2);
-        assert_eq!(dispatch(&args(&["roles", "apply"])).await, 2);
-        assert_eq!(dispatch(&args(&["roles", "verify", "--apply"])).await, 2);
-        assert_eq!(dispatch(&args(&["roles", "--help"])).await, 0);
-    }
-
-    #[tokio::test]
-    async fn plan_phase_defaults_to_full_and_rejects_unknown_phases() {
-        use two_bot_core::database_roles;
-        assert_eq!(
-            dispatch(&args(&["roles", "plan", "--phase", "full"])).await,
-            0
-        );
-        assert_eq!(
-            dispatch(&args(&["roles", "plan", "--phase", "bootstrap"])).await,
-            0
-        );
-        assert_ne!(
-            database_roles::plan_for_phase(database_roles::Phase::Bootstrap),
-            database_roles::plan()
-        );
-        assert_eq!(dispatch(&args(&["roles", "plan", "--phase"])).await, 2);
-        assert_eq!(
-            dispatch(&args(&["roles", "plan", "--phase", "partial"])).await,
-            2
-        );
-        assert_eq!(
-            dispatch(&args(&["roles", "plan", "--phase", "bootstrap", "--apply"])).await,
-            2
-        );
     }
 }

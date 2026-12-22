@@ -4,10 +4,11 @@ import { test } from "node:test";
 import { MUSIC_HOST } from "../src/music-bridge.ts";
 import { MusicBot } from "../src/music/bot.ts";
 import { sendCard, type CardUpdate } from "../src/music/card.ts";
+import emojis from "../src/music/emojis.json" with { type: "json" };
 
 const GUILD = "100000000000000001";
 const A = "200000000000000001";
-const KEY = "ab".repeat(16); // a fixture launch key, not a credential
+const KEY = "ab".repeat(16);
 const APP = "400000000000000001";
 const OTHER_APP = "400000000000000002";
 const MARKER = "abcdefghij0123456789";
@@ -18,9 +19,10 @@ function bot(session?: object, running = true, fence?: number, renewed = (epoch:
   const calls: string[] = [];
   const runtime = { running };
   const env = { MUSIC_BOT_TOKEN_1: "token-1", MUSIC_BOT_TOKEN_2: "token-2", GUILD_MUSIC: { getByName: (name: string) => ({
-    settings: async () => ({ accent: "state" }),
+    settings: async () => ({ accent: "cover", small_art: true }),
     renew: async (identity: number, epoch: number) => (calls.push(`renew ${name} ${identity} ${epoch}`), renewed(epoch)),
     release: async (identity: number, epoch: number) => { calls.push(`release ${name} ${identity} ${epoch}`); },
+    interruptResume: async () => {},
   }) } };
   const put = async (key: string | Record<string, unknown>, value?: unknown) => {
     for (const [k, v] of Object.entries(typeof key === "string" ? { [key]: value } : key)) values.set(k, v);
@@ -41,28 +43,25 @@ test("heartbeats need the current epoch and launch key; only the current launch 
   assert.equal(await live.instance.heartbeat(3, KEY), true);
   assert.deepEqual(live.calls, [`renew ${GUILD} 1 3`, "activity"]);
   const other = bot(SESSION);
-  assert.equal(await other.instance.heartbeat(2, KEY), false); // a queued beat from the retired epoch
-  assert.equal(await other.instance.heartbeat(3, "f".repeat(32)), false); // a retiring process guessing the epoch
+  assert.equal(await other.instance.heartbeat(2, KEY), false);
+  assert.equal(await other.instance.heartbeat(3, "f".repeat(32)), false);
   assert.deepEqual(other.calls, []);
   const expired = bot({ ...SESSION, epoch: 4 });
   assert.equal(await expired.instance.heartbeat(4, KEY), false);
   assert.deepEqual(expired.calls, [`renew ${GUILD} 1 4`, "destroy"]);
 
-  // The renewal fails only after a replacement launched: the replacement survives.
   const replaced = bot({ ...SESSION, epoch: 4 }, true, 4, () => false);
   replaced.instance.env.GUILD_MUSIC.getByName = () => ({
     renew: async () => (replaced.values.set("session", { ...SESSION, epoch: 5, key: "a".repeat(32) }), false),
   }) as never;
   assert.equal(await replaced.instance.heartbeat(4, KEY), false);
   assert.equal(replaced.runtime.running, true);
-  // A late successful renewal never extends the replacement's inactivity timer.
   const late = bot(SESSION);
   late.instance.env.GUILD_MUSIC.getByName = () => ({
     renew: async () => (late.values.set("session", { ...SESSION, epoch: 4, key: "a".repeat(32) }), true),
   }) as never;
   assert.equal(await late.instance.heartbeat(3, KEY), true);
   assert.deepEqual(late.calls, []);
-  // A launch still starting neither renews nor is stopped by its own early beat.
   const starting = bot({ ...SESSION, phase: "starting" });
   assert.equal(await starting.instance.heartbeat(3, KEY), false);
   assert.deepEqual([starting.calls, starting.runtime.running], [[], true]);
@@ -85,7 +84,7 @@ test("occupancy reads are scoped to the live launch and return no roster", async
   const { instance, values } = bot(SESSION);
   instance.env.MUSIC_CONTROL_HMAC = "11".repeat(32);
   instance.env.GUILD_MUSIC.getByName = () => ({ settings: async () => ({
-    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "state",
+    stay_247: true, pause_when_empty: true, autoplay_mode: "radio", accent: "cover",
   }) }) as never;
   let calls = 0;
   instance.env.TWO_BOT = { fetch: async (request: Request) => {
@@ -357,13 +356,12 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
   const running = bot(SESSION);
   assert.equal(await running.instance.stopAndConfirm(3), true);
   assert.deepEqual([running.calls, running.values.has("session"), running.values.get("fence")], [["destroy"], false, 3]);
-  await assert.rejects(running.instance.launch({ ...SESSION, epoch: 3 }), /stale epoch/); // a delayed launch of the stopped epoch
+  await assert.rejects(running.instance.launch({ ...SESSION, epoch: 3 }), /stale epoch/);
   assert.equal(await bot({ ...SESSION, epoch: 5 }).instance.stopAndConfirm(3), false);
   const stuck = bot(SESSION);
   stuck.instance.destroy = async () => {};
   assert.equal(await stuck.instance.stopAndConfirm(3), false);
 
-  // onStop is also reachable over RPC: while the process still runs it ends nothing.
   const live = bot(SESSION);
   await live.instance.onStop({ exitCode: 0, reason: "exit" });
   assert.deepEqual([live.calls, live.values.get("session")], [[], SESSION]);
@@ -375,7 +373,7 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
 
   const fresh = bot(undefined, false, 3);
   fresh.instance.startAndWaitForPorts = async (options: unknown) => {
-    await fresh.instance.onStop({ exitCode: 0, reason: "exit" }); // the previous process's late exit event
+    await fresh.instance.onStop({ exitCode: 0, reason: "exit" });
     fresh.calls.push(JSON.stringify(options));
     fresh.runtime.running = true;
   };
@@ -384,7 +382,6 @@ test("stops are confirmed and fenced, and only the running process's exit ends i
   const vars = options.startOptions.envVars;
   assert.equal(vars.MUSIC_DISCORD_TOKEN, "token-1");
   assert.ok(!JSON.stringify(options).includes("token-2"));
-  // No NNTune configuration: the container gets no NNTune variables at all.
   assert.deepEqual(Object.keys(vars).filter((name) => name.startsWith("NNTUNE_")), []);
   assert.deepEqual(fresh.values.get("session"), { guild: GUILD, channel: A, identity: 1, epoch: 4, key: vars.MUSIC_HEARTBEAT_KEY, phase: "running" });
 });
@@ -409,16 +406,20 @@ test("a launch hands its container the complete NNTune configuration", async () 
 });
 
 test("only the chosen application inventory reaches a normal launch, with its guild accent", async () => {
-  const assets = { nt_play: { id: APP, animated: false } };
+  const [app, other] = Object.keys(emojis) as [keyof typeof emojis, keyof typeof emojis];
+  const assets = emojis[app];
   for (const qualification of [undefined, true] as const) {
     const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
     Object.assign(fresh.instance.env, {
-      MUSIC_BOT_APP_1: APP, MUSIC_BOT_APP_2: OTHER_APP,
-      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art",
-      MUSIC_APPLICATION_EMOJIS: JSON.stringify({ [APP]: assets, [OTHER_APP]: { nt_stop: { id: OTHER_APP } } }),
+      MUSIC_BOT_APP_1: app, MUSIC_BOT_APP_2: other,
+      MUSIC_PLACEHOLDER_IMAGE_URL: "https://example.com/art", MUSIC_CONTROL_HMAC: "ab".repeat(32),
+      TWO_BOT: { fetch: async (request: Request) => {
+        assert.equal(new URL(request.url).pathname, "/internal/music/command");
+        return Response.json({ music: "1448076000000000001" });
+      } },
     });
     const guild = fresh.instance.env.GUILD_MUSIC.getByName(GUILD);
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover" }) }) as never;
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "cover", small_art: true }) }) as never;
     await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, qualification });
     const vars = JSON.parse(fresh.calls[0]!).startOptions.envVars;
     if (qualification) {
@@ -427,18 +428,28 @@ test("only the chosen application inventory reaches a normal launch, with its gu
     }
     assert.deepEqual(JSON.parse(vars.MUSIC_CARD_EMOJIS), assets);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_CARD_ART, "small");
+    assert.equal(vars.MUSIC_COMMAND_ID, "1448076000000000001");
     assert.match(vars.MUSIC_CARD_MARKER, /^[0-9a-f]{20}$/);
     const { key } = fresh.values.get("session") as { key: string };
-    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "state" }) }) as never;
-    assert.equal(await fresh.instance.heartbeat(4, key, true), "state");
+    fresh.instance.env.GUILD_MUSIC.getByName = () => ({ ...guild, settings: async () => ({ accent: "off", small_art: false }) }) as never;
+    assert.deepEqual(await fresh.instance.heartbeat(4, key, true), { accent: "off", art: "large" });
   }
+});
+
+test("a launch whose /music command ID is unreadable still starts, without the ID", async () => {
+  const fresh = bot(undefined, false, 3, (epoch) => epoch === 4);
+  Object.assign(fresh.instance.env, { MUSIC_BOT_APP_1: Object.keys(emojis)[0], MUSIC_CONTROL_HMAC: "ab".repeat(32),
+    TWO_BOT: { fetch: async () => new Response(null, { status: 404 }) } });
+  await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4 });
+  assert.equal(JSON.parse(fresh.calls[0]!).startOptions.envVars.MUSIC_COMMAND_ID, undefined);
 });
 
 test("player launches publish and control cover, placeholder, and text-only cards", async (t) => {
   const placeholder = "https://example.com/placeholder.png";
   const invalid = "http://example.com/placeholder.png";
   const fixture = readFileSync(new URL("../../crates/music-core/tests/fixtures/card_playing.json", import.meta.url), "utf8");
-  const cover = JSON.parse(fixture).components[0].components[1].accessory.media.url as string;
+  const cover = JSON.parse(fixture).components[0].components[0].accessory.media.url as string;
   const message = "300000000000000001";
   const endpoint = `https://discord.com/api/v10/channels/${A}/messages`;
   const writes: { url: string; method: string | undefined; body: ReturnType<typeof JSON.parse> }[] = [];
@@ -456,7 +467,7 @@ test("player launches publish and control cover, placeholder, and text-only card
     instance.env.GUILD_MUSIC.getByName = (guild) => {
       assert.equal(guild, GUILD);
       return {
-        settings: async () => ({ accent: "cover" }),
+        settings: async () => ({ accent: "cover", small_art: true }),
         publishCard: async (identity: number, epoch: number, update: CardUpdate) => {
           assert.deepEqual([identity, epoch], [1, 3]);
           const response = await sendCard("token-1", A, update.create ? null : message, update, () => true);
@@ -470,6 +481,7 @@ test("player launches publish and control cover, placeholder, and text-only card
     assert.match(marker, /^[0-9a-f]{20}$/);
     assert.equal(vars.MUSIC_CARD_MARKER, marker);
     assert.equal(vars.MUSIC_CARD_ACCENT, "cover");
+    assert.equal(vars.MUSIC_CARD_ART, "small");
     assert.equal(vars.MUSIC_PLACEHOLDER_IMAGE_URL, setting === placeholder ? placeholder : undefined);
 
     const presses: unknown[] = [];
@@ -480,15 +492,13 @@ test("player launches publish and control cover, placeholder, and text-only card
       return new Response(null, { status: 204 });
     } }) });
     const publish = async (revision: number, toggle: "pause" | "play") => {
-      // The ids stay as the Rust builder wrote them; only the session's marker and revision change.
       const { components } = JSON.parse(fixture.replaceAll("twm:k3v9q2m7x4c8b1n5z6w0:41:", `twm:${marker}:${revision}:`)
         .replace(`:${revision}:pause`, `:${revision}:${toggle}`));
       const parts = components[0].components;
-      if (artwork) parts[1].accessory.media.url = artwork;
-      else parts.splice(1, 1, ...parts[1].components);
+      if (artwork) parts[0].accessory.media.url = artwork;
+      else parts.splice(0, 1, ...parts[0].components);
       const rows = parts.filter((part: { type: number }) => part.type === 1);
       const ids = rows.map((row: { components: { custom_id: string }[] }) => row.components.map((button) => button.custom_id));
-      rows[0].components[1].label = toggle === "pause" ? "Pause" : "Play";
       const create = revision === 1;
       const response = await instance.publishCard(3, key, new Request("http://music.internal/card", {
         method: "POST", body: JSON.stringify({ marker, create, body: { components }, fallback: null }),
@@ -505,7 +515,7 @@ test("player launches publish and control cover, placeholder, and text-only card
       const sentRows = sent.filter((part: { type: number }) => part.type === 1);
       assert.deepEqual(sentRows.map((row: { components: { custom_id: string }[] }) =>
         row.components.map((button: { custom_id: string }) => button.custom_id)), ids);
-      return sentRows[0].components[1].custom_id as string;
+      return sentRows[0].components[2].custom_id as string;
     };
     const customId = await publish(1, "pause");
     const until = Date.now() + 10_000;
@@ -546,7 +556,7 @@ test("only qualification launches give the SDK a longer, abortable allocation bu
       fresh.runtime.running = true;
     }) as MusicBot["startAndWaitForPorts"];
     await fresh.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 4, ...(qualification ? { qualification } : {}) });
-    assert.deepEqual(fresh.calls, []); // no release during allocation
+    assert.deepEqual(fresh.calls, []);
     assert.equal((fresh.values.get("session") as { phase: string }).phase, "running");
   }
 });
@@ -576,7 +586,6 @@ test("the private card route rejects a wrong launch key before reading the body"
 });
 
 test("a failed or stopped launch never leaves a credentialed process holding a released lease", async () => {
-  // Readiness fails while the process still runs and cannot be confirmed down: the lease is kept to expire.
   const hung = bot(undefined, false, 4);
   hung.instance.startAndWaitForPorts = async () => { hung.runtime.running = true; throw Error("ports not ready"); };
   hung.instance.destroy = async () => { hung.calls.push("destroy"); };
@@ -584,14 +593,13 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
   assert.deepEqual(hung.calls, ["destroy"]);
   const retiring = hung.values.get("session") as { key: string; phase: string };
   assert.equal(retiring.phase, "retiring");
-  assert.equal(await hung.instance.heartbeat(5, retiring.key), false); // its beats stop it again, never renew
+  assert.equal(await hung.instance.heartbeat(5, retiring.key), false);
   assert.deepEqual(hung.calls, ["destroy", "destroy"]);
   const failed = bot(undefined, false, 4);
   failed.instance.startAndWaitForPorts = async () => { throw Error("start failed"); };
   await assert.rejects(failed.instance.launch({ guild: GUILD, channel: A, identity: 1, epoch: 5 }), /start failed/);
   assert.deepEqual([failed.calls, failed.values.has("session")], [["destroy", `release ${GUILD} 1 5`], false]);
 
-  // A stop arrives while startup is pending: it waits, and the started process is retired.
   const racing = bot(undefined, false, 4);
   let started!: () => void;
   racing.instance.startAndWaitForPorts = () => new Promise<void>((resolve) => { started = () => { racing.runtime.running = true; resolve(); }; });
@@ -600,7 +608,7 @@ test("a failed or stopped launch never leaves a credentialed process holding a r
   let confirmed = false;
   const stop = racing.instance.stopAndConfirm(5).then((value) => (confirmed = true, value));
   for (let tick = 0; tick < 5; tick++) await new Promise((resolve) => setImmediate(resolve));
-  assert.equal(confirmed, false); // no confirmation while startup is pending
+  assert.equal(confirmed, false);
   started();
   await assert.rejects(launch, /stopped during launch/);
   assert.equal(await stop, true);
@@ -626,16 +634,14 @@ test("a receipt comes only from this epoch's running process, under its own epoc
       live.calls.push(url), new Response(body, { status, headers: { "x-music-epoch": epoch } })) }) });
     return live;
   };
-  // Malformed UTF-8 is refused, not repaired into a valid-looking receipt.
   assert.equal(await answer("3", 200, new Uint8Array([...new TextEncoder().encode('{"x":"'), 0xff, 0x22, 0x7d])).instance.receipt(3), null);
-  // A leading BOM stays in the text, so the gate's strict decoder still sees and refuses it.
   assert.deepEqual(await answer("3", 200, new Uint8Array([0xef, 0xbb, 0xbf, ...new TextEncoder().encode("{}")])).instance.receipt(3),
     { status: 200, body: "\ufeff{}" });
   const live = answer("3");
   assert.deepEqual(await live.instance.receipt(3), { status: 200, body: '{"opus_frames_sent":55}' });
   assert.deepEqual(live.calls, ["http://music/receipt"]);
   assert.deepEqual(await answer("3", 503).instance.receipt(3), { status: 503, body: '{"opus_frames_sent":55}' });
-  assert.equal(await answer("2").instance.receipt(3), null); // another launch's process
+  assert.equal(await answer("2").instance.receipt(3), null);
   for (const [label, live, epoch] of [["stale epoch", answer("3"), 2], ["stopped", answer("3"), 3]] as const) {
     if (label === "stopped") await live.instance.stopAndConfirm(3);
     assert.equal(await live.instance.receipt(epoch), null, label);
@@ -661,19 +667,17 @@ test("a command's cold start retries one failed start within the same epoch and 
   const later = () => Date.now() + 60_000;
   const tick = async () => { for (let i = 0; i < 5; i++) await new Promise((resolve) => setImmediate(resolve)); };
 
-  // One transient failure then success serves the play under the same epoch, key and lease.
   const transient = scripted("fail", "ok");
   const deadline = later();
   await transient.instance.launch(room, deadline);
   assert.equal(transient.starts.length, 2);
   assert.equal(transient.starts[0].startOptions.envVars.MUSIC_HEARTBEAT_KEY, transient.starts[1].startOptions.envVars.MUSIC_HEARTBEAT_KEY);
   assert.equal(transient.starts[1].startOptions.envVars.MUSIC_EPOCH, "5");
-  assert.deepEqual(transient.calls, ["destroy"]); // a clean container for the retry; the lease is never released
+  assert.deepEqual(transient.calls, ["destroy"]);
   const session = transient.values.get("session") as { epoch: number; phase: string; key: string };
   assert.deepEqual([session.epoch, session.phase, session.key], [5, "running", transient.starts[1].startOptions.envVars.MUSIC_HEARTBEAT_KEY]);
   assert.equal(transient.runtime.running, true);
 
-  // The retry is bounded by the deadline.
   const real = AbortSignal.timeout;
   const waits: number[] = [];
   AbortSignal.timeout = (ms: number) => (waits.push(ms), real.call(AbortSignal, ms));
@@ -682,17 +686,15 @@ test("a command's cold start retries one failed start within the same epoch and 
     const cutoff = Date.now() + 20_000;
     await bounded.instance.launch(room, cutoff);
     assert.equal(waits.length, 1);
-    assert.ok(waits[0] > 0 && waits[0] <= 17_000, String(waits[0])); // the deadline less the command reserve
+    assert.ok(waits[0] > 0 && waits[0] <= 17_000, String(waits[0]));
     assert.equal(bounded.starts[1].cancellationOptions?.abort instanceof AbortSignal, true);
   } finally { AbortSignal.timeout = real; }
 
-  // Two failures retire once and release the lease once.
   const twice = scripted("fail", "fail");
   await assert.rejects(twice.instance.launch(room, later()), /start 2 failed/);
   assert.equal(twice.starts.length, 2);
   assert.deepEqual([twice.calls, twice.values.has("session")], [["destroy", "destroy", `release ${GUILD} 1 5`], false]);
 
-  // No deadline (qualification joins) or too little time left: today's single start.
   for (const [label, limit, qualification] of [["no deadline", undefined, undefined], ["expired", Date.now() - 1, undefined],
     ["too little time", Date.now() + 9_000, undefined], ["unsafe deadline", Number.NaN, undefined], ["qualification", later(), true]] as const) {
     const single = scripted("fail", "ok");
@@ -701,7 +703,6 @@ test("a command's cold start retries one failed start within the same epoch and 
     assert.deepEqual(single.calls, ["destroy", `release ${GUILD} 1 5`], label);
   }
 
-  // A container that cannot be confirmed down is never started over; its lease is kept to expire.
   const wedged = scripted("fail", "ok");
   wedged.instance.destroy = async () => { wedged.calls.push("destroy"); wedged.runtime.running = true; };
   await assert.rejects(wedged.instance.launch(room, later()), /start 1 failed/);
@@ -709,7 +710,6 @@ test("a command's cold start retries one failed start within the same epoch and 
   assert.equal((wedged.values.get("session") as { phase: string }).phase, "retiring");
   assert.ok(!wedged.calls.some((call) => call.startsWith("release")));
 
-  // Time lost to the destroy, or a stop during it, ends the retry before a second start.
   const slow = scripted("fail", "ok");
   const slowDestroy = slow.instance.destroy;
   slow.instance.destroy = async () => { await slowDestroy.call(slow.instance); await new Promise((resolve) => setTimeout(resolve, 600)); };
@@ -721,7 +721,6 @@ test("a command's cold start retries one failed start within the same epoch and 
   await assert.rejects(stopDuring.instance.launch(room, later()), /start 1 failed/);
   assert.equal(stopDuring.starts.length, 1);
 
-  // A stop during the first attempt wins: no second start.
   let failFirst!: () => void;
   const first = new Promise<void>((_, reject) => { failFirst = () => reject(Error("start 1 failed")); });
   const stoppedFirst = scripted(first);
@@ -733,7 +732,6 @@ test("a command's cold start retries one failed start within the same epoch and 
   assert.equal(await stopFirst, true);
   assert.equal(stoppedFirst.starts.length, 1);
 
-  // A newer epoch during the first attempt wins as well.
   let failNewer!: () => void;
   const newer = scripted(new Promise<void>((_, reject) => { failNewer = () => reject(Error("start 1 failed")); }));
   const launchNewer = newer.instance.launch(room, later());
@@ -743,7 +741,6 @@ test("a command's cold start retries one failed start within the same epoch and 
   await assert.rejects(launchNewer, /start 1 failed/);
   assert.equal(newer.starts.length, 1);
 
-  // A stop during the retry wins: the started process is retired, with no third start.
   let finishRetry!: () => void;
   const retried = scripted("fail", new Promise<void>((resolve) => { finishRetry = resolve; }));
   const launchRetry = retried.instance.launch(room, later());

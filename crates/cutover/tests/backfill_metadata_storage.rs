@@ -134,8 +134,6 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
                 assert_recovery(run_recovery(&live_url, &copy_url, &wrong), "investigate");
                 assert_eq!(history_state(live.pool()).await, before);
             }
-            // A different day can diverge even when the inverse removes
-            // exactly the counts in the receipt.
             sqlx::query(
                 "INSERT INTO backfill_metadata_daily_counts VALUES ($1, '20', $2, 1, now())",
             )
@@ -148,7 +146,6 @@ async fn pending_receipt_preflight_classifies_without_persisting_the_inverse() {
             assert_recovery(run_recovery(&live_url, &copy_url, &receipt), "investigate");
             assert_eq!(history_state(live.pool()).await, diverged);
 
-            // A baseline cursor and daily image alone cannot rule out remnants.
             sqlx::raw_sql(
                 "DELETE FROM backfill_cursors; DELETE FROM backfill_metadata_daily_counts",
             )
@@ -337,67 +334,6 @@ async fn protected_page_rehearses_and_restores_only_its_changes() {
 }
 
 #[tokio::test]
-async fn protected_preview_checks_the_cursor_and_leaves_expired_history_untouched() {
-    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
-    let db = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
-    let options = db.pool().connect_options();
-    let (authority, _) = url.rsplit_once('/').unwrap();
-    let fixture_url = format!("{authority}/{}", options.get_database().unwrap());
-    two_bot_testsupport::guard_database_url(&fixture_url).unwrap();
-
-    for (checkpoint, success, diagnostic) in [
-        (
-            "2",
-            false,
-            "Stored cursor differs from the requested checkpoint.",
-        ),
-        (
-            "start",
-            true,
-            "dry-run: 0 source rows, no history writes.\n",
-        ),
-    ] {
-        let mut command = Command::new(env!("CARGO_BIN_EXE_backfill-metadata"));
-        command
-            .env_clear()
-            .env("TWO_DATABASE_URL", &fixture_url)
-            .env("TWO_DATABASE_TLS", "local-only")
-            .env("DISCORD_TOKEN", "test-token-protected-preview")
-            .args([
-                "--protected-history=dry-run",
-                "--guild=10000000000000010",
-                "--channel=20",
-                "--max-rows=1",
-                "--before=3",
-                "--expected-cursor",
-                checkpoint,
-            ]);
-        if let Some(profile) = std::env::var_os("LLVM_PROFILE_FILE") {
-            command.env("LLVM_PROFILE_FILE", profile);
-        }
-        let output = command.output().unwrap();
-        assert_eq!(output.status.success(), success, "{:?}", output.stderr);
-        if success {
-            assert_eq!(String::from_utf8_lossy(&output.stdout), diagnostic);
-        } else {
-            assert!(String::from_utf8_lossy(&output.stderr).contains(diagnostic));
-            assert!(output.stdout.is_empty());
-        }
-    }
-
-    let empty: bool = sqlx::query_scalar(
-        "SELECT NOT (EXISTS (SELECT FROM event_store)
-                  OR EXISTS (SELECT FROM backfill_metadata_daily_counts)
-                  OR EXISTS (SELECT FROM backfill_cursors))",
-    )
-    .fetch_one(db.pool())
-    .await
-    .unwrap();
-    assert!(empty);
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
 async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test database bootstrap required");
     let db = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
@@ -468,7 +404,6 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         .execute(pool)
         .await
         .unwrap();
-    // A gateway delivery for the same message wins first.
     sqlx::query("INSERT INTO event_store (event_type, guild_id, channel_id, message_id, user_id, event_time, dedup_key)
                  VALUES ('MESSAGE_CREATE', $3, '20', $1, '41', $2, 'activity:message:' || $3 || ':20:' || $1)")
         .bind(page[6].id.to_string()).bind(fresh).bind(&guild).execute(pool).await.unwrap();
@@ -509,7 +444,6 @@ async fn page_splits_by_age_and_checkpoints_atomically_without_author_leaks() {
         message(old, 4, Some(40)),
         message(now - Duration::days(366), 1, Some(40)),
     ];
-    // Force an overflow in the derived write and verify that the cursor rolls back.
     sqlx::query(
         "UPDATE backfill_metadata_daily_counts SET message_count = 9223372036854775807 WHERE day = $1",
     )

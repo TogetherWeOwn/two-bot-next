@@ -60,9 +60,6 @@ pub fn checked_base(
     if raw.is_empty() || raw.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err(bad());
     }
-    // Exact lowercase scheme with `://`. This refuses `ftp://`, `file://`,
-    // `ws(s)://`, scheme-relative `//host`, schemeless `host:port`, and
-    // single-colon `http:host` forms before `Url` can normalize them.
     let after_scheme = if let Some(rest) = raw.strip_prefix("http://") {
         rest
     } else if let Some(rest) = raw.strip_prefix("https://") {
@@ -70,16 +67,13 @@ pub fn checked_base(
     } else {
         return Err(bad());
     };
-    // Query and fragment are refused outright, even on loopback.
     if raw.contains('?') || raw.contains('#') {
         return Err(bad());
     }
-    // Authority is scheme end through the next `/` (no `?`/`#` remain).
     let authority = after_scheme.split('/').next().unwrap_or("");
     if authority.is_empty() {
         return Err(bad());
     }
-    // Userinfo (`user@`, `:pass@`, empty `:@`) never reaches parsing.
     if authority.contains('@') {
         return Err(bad());
     }
@@ -87,12 +81,9 @@ pub fn checked_base(
     if authority.contains('%') {
         return Err(bad());
     }
-    // Non-ASCII hosts (fullwidth, Cyrillic, ideographic separators).
     if !authority.is_ascii() {
         return Err(bad());
     }
-    // Exact host comparison on the raw authority, before `Url` lowercases,
-    // strips trailing dots, or decodes anything.
     if let Some(bracketed) = authority.strip_prefix('[') {
         let Some(end) = bracketed.find(']') else {
             return Err(bad());
@@ -116,7 +107,6 @@ pub fn checked_base(
         if authority.contains('[') || authority.contains(']') {
             return Err(bad());
         }
-        // Unbracketed hosts carry at most one `:` (host:port).
         if authority.matches(':').count() > 1 {
             return Err(bad());
         }
@@ -242,7 +232,6 @@ impl GuildConfigDiscordApi {
             let payload = body.clone().map(|b| b.to_string().into_bytes());
             let permit = match &self.admission {
                 Some(admission) => Some(admission.admit().await?),
-                // `checked_base` enforces loopback on explicit test seams.
                 None if checked_base(Some(self.api_base.expose()), "GUILD_CONFIG_API_BASE", "")
                     .is_ok() =>
                 {
@@ -254,8 +243,6 @@ impl GuildConfigDiscordApi {
                 http::request(method.clone(), &url, headers, payload, self.timeout_secs).await?;
             let status = res.status.as_u16();
             let response = res.json();
-            // A full mutation 5xx/redirect or unusable success receipt is still
-            // uncertain. Dropping its permit retains durable occupancy.
             let definite = method == HttpMethod::GET
                 || matches!(status, 400 | 401 | 403 | 404 | 405 | 429)
                 || mutation_receipt_is_definite(&method, path, status, response.as_ref());
@@ -527,7 +514,6 @@ impl GuildConfigDiscordApi {
                             })
                             .unwrap_or("");
                         let id = if entry.get("id").is_some_and(Value::is_string) {
-                            // Literal operation IDs are already live IDs.
                             source
                         } else {
                             plan.known_ids
@@ -619,8 +605,6 @@ impl GuildConfigDiscordApi {
                 )));
             }
         }
-        // Channel and overwrite writes run after the @everyone PATCH, so
-        // their effective bits derive from post-transition authority.
         if !post_administrator {
             let mut blocked_targets = Vec::new();
             for target in &plan.overwrite_targets {
@@ -730,7 +714,6 @@ impl GuildConfigDiscordApi {
         let roles_path = format!("{guild_path}/roles");
         let channels_path = format!("{guild_path}/channels");
         let emojis_path = format!("{guild_path}/emojis");
-        // One token lane: do not compete with ourselves for admission.
         let guild = self.request_json("GET", &guild_path, None).await;
         let roles = self.request_json("GET", &roles_path, None).await;
         let channels = self.request_json("GET", &channels_path, None).await;
@@ -802,7 +785,6 @@ impl GuildConfigDiscordApi {
     ) -> Result<Option<Value>, GuildConfigApiError> {
         let (status, response) = self.request_json(method, path, Some(body)).await?;
         if !(200..300).contains(&status) {
-            // Remote JSON can echo Authorization, even on a normal refusal.
             return Err(GuildConfigApiError::Discord(format!(
                 "Discord write failed: HTTP {status}."
             )));

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { DatabaseSync } from "node:sqlite";
 import { test, type TestContext } from "node:test";
-import { GuildMusic, SETTLED_MS, type MusicEnv } from "../src/music/guild.ts";
+import { emojiInventory } from "../src/music/card.ts";
+import emojis from "../src/music/emojis.json" with { type: "json" };
+import { ENDED, ENDED_CARD_MS, GuildMusic, NOT_IN_VOICE, SETTLED_MS, STAFF_ONLY, type MusicEnv } from "../src/music/guild.ts";
 
 const GUILD = "100000000000000001";
 const CHANNEL = "200000000000000001";
@@ -50,14 +52,12 @@ function setup(t: TestContext, reply: Reply, db = new DatabaseSync(":memory:"), 
   // The runtime clears a fired alarm before calling alarm().
   const fire = () => { state.alarm = null; return music.alarm(); };
   const cards = () => db.prepare("SELECT marker, state, failures, alerted, due, cursor FROM cards").all();
-  /** A session that begins MARKER, optionally settles it, and ends. */
   const ended = async (message?: string | null) => {
     await music.lease(GUILD, CHANNEL);
     await music.cardBegin(1, 1, MARKER);
     if (message !== undefined) await music.cardSettled(1, 1, MARKER, message);
     await music.release(1, 1);
   };
-  /** Fires each due alarm until the records are gone or `limit` wakes have passed. */
   const drain = async (limit = 8) => {
     for (let wake = 0; wake < limit && cards().length; wake++) {
       time.now = Math.max(time.now, state.alarm ?? time.now);
@@ -74,7 +74,6 @@ const card = (id: string, author: string, marker: string, channel = CHANNEL) => 
 const READABLE = String((1n << 10n) | (1n << 16n));
 const ID = "300000000000000001";
 
-/** A Discord stand-in: the bot user, a guild where @everyone can read history, and routed messages. */
 function discord(messages: (call: Call) => Response | undefined, overwrites: unknown[] = []): Reply {
   return (call) => {
     const routed = messages(call);
@@ -91,6 +90,72 @@ const sf = (offset: number) => String(((BigInt(1_800_000_000_000) - 1_420_070_40
 const missing = (code: number) => Response.json({ code, message: "Unknown" }, { status: 404 });
 const history = (call: Call) => call.method === "GET" && call.path.startsWith(`/channels/${CHANNEL}/messages?`);
 const deletes = (calls: Call[]) => calls.filter((call) => call.method === "DELETE").map((call) => call.path.split("/").at(-1));
+
+test("the next card edit clears erased requester and radio tags without pinging", async (t) => {
+  let allowed: string[] | null = [ID, OTHER_BOT];
+  const { music, calls, time } = setup(t, ({ method }) => method === "POST"
+    ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 204 }), undefined, {
+    MUSIC_CONTROL_HMAC: "01".repeat(32),
+    TWO_BOT: { fetch: async (req: Request) => {
+      assert.equal(new URL(req.url).pathname, "/internal/music/requesters");
+      assert.deepEqual(await req.json(), { guild_id: GUILD, opened_ms: time.now, user_ids: [ID, OTHER_BOT] });
+      return allowed ? Response.json(allowed) : new Response(null, { status: 503 });
+    } } as never,
+  });
+  const update = () => {
+    const components = card(ID, BOT, MARKER).components;
+    const text = (content: string) => ({ type: 10, content });
+    const section = { type: 9, components: [`-# \`03\`・<@${ID}>`, `-# Community Radio · from <@${ID}>'s favorites`].map(text),
+      accessory: { type: 11, media: { url: "https://example.com/cover.png" } } };
+    components[0]!.components.push(section as never, text(`**Track** - Artist\n-# \`04\`・<@${OTHER_BOT}>`) as never);
+    return { marker: MARKER, create: true, opened_ms: time.now, body: { components }, fallback: null };
+  };
+  await music.lease(GUILD, CHANNEL);
+  assert.equal((await music.publishCard(1, 1, update())).status, 204);
+  assert.match(JSON.stringify(calls[0]?.body), new RegExp(`<@${ID}>`));
+  allowed = [OTHER_BOT];
+  assert.equal((await music.publishCard(1, 1, update())).status, 204);
+  const edit = JSON.stringify(calls[1]?.body);
+  assert.ok(!edit.includes(ID) && edit.includes(`<@${OTHER_BOT}>`));
+  assert.ok(edit.includes("Community Radio · from a member's favorites"));
+  allowed = null;
+  assert.equal((await music.publishCard(1, 1, update())).status, 204);
+  assert.ok(!/<@\d/.test(JSON.stringify(calls[2]?.body)), "an unavailable check hides every tag");
+  assert.deepEqual(calls.map(({ body }) => body?.allowed_mentions), [{ parse: [] }, { parse: [] }, { parse: [] }]);
+});
+
+test("an ended card keeps its buttons and restores once, only for a member in voice", async (t) => {
+  const USER = "500000000000000001", SONG = "10000000-0000-4000-8000-000000000001";
+  let voice: string | null = null;
+  const enqueued: unknown[] = [];
+  const { music, time, fire, calls } = setup(t, ({ method, path }) => {
+    if (path === `/guilds/${GUILD}/voice-states/${USER}`) {
+      return voice ? Response.json({ user_id: USER, channel_id: voice }) : missing(10065);
+    }
+    return method === "PATCH" ? Response.json(card(ID, BOT, MARKER)) : new Response(null, { status: 500 });
+  }, undefined, {
+    NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
+    MUSIC_BOT: { getByName: () => ({ enqueue: async (...args: unknown[]) => (enqueued.push(args[2]), 204) }) },
+  });
+  await music.lease(GUILD, CHANNEL);
+  await music.cardBegin(1, 1, MARKER);
+  await music.cardSettled(1, 1, MARKER, ID);
+  const body = { components: [{ type: 2, custom_id: `twm:${MARKER}:4:restore` }] };
+  assert.equal((await music.publishCard(1, 1, { marker: MARKER, create: false, body, fallback: null, restore: [[SONG, 1000]] })).status, 204);
+  await music.release(1, 1);
+  time.now += ENDED_CARD_MS - 1;
+  await fire();
+  assert.deepEqual(deletes(calls), []);
+  let presses = 0;
+  const press = (action: string) => music.press({ id: String(++presses), until: time.now + MINUTE, identity: 1, guild: GUILD,
+    channel: CHANNEL, message: ID, user: USER, roles: [], permissions: "0", customId: `twm:${MARKER}:4:${action}` });
+  assert.equal(await press("restore"), NOT_IN_VOICE);
+  voice = CHANNEL;
+  assert.equal(await press("autoplay"), STAFF_ONLY);
+  assert.deepEqual(await press("restore"), { message: `Restored 1 song in <#${CHANNEL}>.` });
+  assert.deepEqual(enqueued, [SONG]);
+  assert.equal(await press("restore"), ENDED);
+});
 
 test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {
   let patches = 0;
@@ -174,34 +239,34 @@ test("a card is recorded before its create, deleted by its verified ID when the 
   const dup = [card(sf(9), BOT, MARKER)];
   const { music, calls, state, fire, cards, time, drain } = setup(t, discord((call) => {
     if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
-    if (history(call)) return Response.json(dup.splice(0)); // a retried create's second copy, once
+    if (history(call)) return Response.json(dup.splice(0));
   }));
   assert.deepEqual(await music.lease(GUILD, CHANNEL), { identity: 1, epoch: 1 });
   await assert.rejects(music.cardBegin(1, 1, "ABCDEFGHIJ0123456789"), /invalid marker/);
   await assert.rejects(music.cardBegin(1, 1, "twm:abcdefghij012345"), /invalid marker/);
-  assert.equal(await music.cardBegin(1, 2, MARKER), false); // a stale epoch never creates a card
+  assert.equal(await music.cardBegin(1, 2, MARKER), false);
   assert.equal(await music.cardBegin(1, 1, MARKER), true);
-  assert.equal(await music.cardBegin(1, 1, MARKER), true); // a retried begin is idempotent
-  assert.equal(await music.cardBegin(2, 1, MARKER), false); // no slot: identity 2 holds no lease
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
+  assert.equal(await music.cardBegin(2, 1, MARKER), false);
   await assert.rejects(music.cardSettled(1, 1, MARKER, "1 OR 1=1"), /invalid message/);
   await music.cardSettled(1, 1, MARKER, ID);
-  await music.cardSettled(1, 1, MARKER, "300000000000000009"); // only the first outcome counts
+  await music.cardSettled(1, 1, MARKER, "300000000000000009");
   time.now += 1000;
   await music.release(1, 1);
   assert.equal(state.alarm, time.now);
-  assert.equal(await music.cardBegin(1, 1, NEWER), false); // the ended lease cannot add cards
+  assert.equal(await music.cardBegin(1, 1, NEWER), false);
   await fire();
   assert.deepEqual(calls.map((call) => `${call.method} ${call.path}`), [
     "GET /users/@me", `GET /channels/${CHANNEL}/messages/${ID}`, `DELETE /channels/${CHANNEL}/messages/${ID}`,
   ]);
-  await fire(); // the record finishes with readable marker scans
+  await fire();
   assert.deepEqual(deletes(calls), [ID, sf(9)]);
-  assert.equal(cards().length, 1); // one readable pass is not enough
+  assert.equal(cards().length, 1);
   await drain();
   assert.ok(calls.every((call) => call.auth === "Bot token-one"));
   assert.deepEqual(cards(), []);
   const count = calls.length;
-  time.now = state.alarm!; // the pre-claimed retry wakes once and finds nothing
+  time.now = state.alarm!;
   await fire();
   assert.equal(calls.length, count);
   assert.equal(state.alarm, null);
@@ -218,7 +283,7 @@ test("a reported ID that is missing or not this card is never deleted; the card 
       if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return reply();
       if (history(call)) return Response.json(copy.splice(0));
     }));
-    await ended(ID); // a caller bug: another message's ID
+    await ended(ID);
     await fire();
     assert.deepEqual(cards().map((row) => row.state), ["created"]);
     await drain();
@@ -235,16 +300,16 @@ test("every copy of an unresolved card is deleted by exact marker and author, an
     { id: sf(2), channel_id: CHANNEL, author: { id: "500000000000000001" }, content: `twm:${MARKER}:3:pause` },
     card(sf(1), BOT, MARKER),
   ];
-  const pages = [page, [card(sf(7), BOT, MARKER)]]; // a late create lands before the settle pass
+  const pages = [page, [card(sf(7), BOT, MARKER)]];
   const { calls, fire, cards, time, state, ended, drain } = setup(t, discord((call) => (history(call) ? Response.json(pages.shift() ?? []) : undefined)));
   const started = time.now;
-  await ended(); // crashed between create and ID save
+  await ended();
   await fire();
   const boundary = (BigInt(started - MINUTE) - 1_420_070_400_000n) << 22n;
   assert.equal(calls.filter(history).map((call) => call.path).join(), `/channels/${CHANNEL}/messages?limit=100&after=${boundary}`);
   assert.deepEqual(deletes(calls), [sf(6), sf(1)]);
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
-  time.now = state.alarm!; // the pre-claimed retry wakes once and rearms for the settle time
+  time.now = state.alarm!;
   await fire();
   time.now = started + SETTLED_MS;
   await drain();
@@ -261,18 +326,18 @@ test("an ambiguous create is scanned in pages and retired only after it settles 
   await ended();
   time.now += 1000;
   await fire();
-  assert.equal(state.alarm, time.now); // the next page is due at once
+  assert.equal(state.alarm, time.now);
   assert.equal(cards()[0]!.cursor, last);
   await fire();
   assert.ok(calls.filter(history).at(-1)!.path.endsWith(`after=${last}`));
   // A first empty scan cannot prove absence: Discord may still finish the create.
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
-  time.now = state.alarm!; // the pre-claimed retry wakes once and rearms for the settle time
+  time.now = state.alarm!;
   await fire();
   assert.equal(state.alarm, started + SETTLED_MS);
   time.now = started + SETTLED_MS;
   await fire();
-  assert.equal(cards()[0]!.state, "unresolved"); // the first settled pass needs a second one
+  assert.equal(cards()[0]!.state, "unresolved");
   time.now += MINUTE;
   await fire();
   assert.deepEqual(cards(), []);
@@ -286,11 +351,11 @@ test("a scan without permission to read history, before or after its pages, is a
   const { calls, fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json(full) : undefined), overwrites));
   await ended(null);
   await fire();
-  assert.deepEqual(calls.filter(history), []); // unreadable before the first page
+  assert.deepEqual(calls.filter(history), []);
   assert.deepEqual(cards().map((row) => [row.state, row.failures]), [["failed", 1]]);
   overwrites.length = 0;
   time.now = state.alarm!;
-  await fire(); // page one is readable; then history is revoked and page two comes back empty
+  await fire();
   overwrites.push({ id: GUILD, type: 0, allow: "0", deny: String(1n << 16n) });
   full.length = 0;
   time.now = state.alarm!;
@@ -309,9 +374,9 @@ test("only Discord's Unknown Channel retires a card's record; any other 404 is a
 });
 
 test("a history page that does not advance or is malformed is a failure, not an endless or finished scan", async (t) => {
-  const stripped = { id: sf(1), channel_id: CHANNEL, author: { id: BOT } }; // the card without its components
+  const stripped = { id: sf(1), channel_id: CHANNEL, author: { id: BOT } };
   const elsewhere = card(sf(1), BOT, MARKER, "200000000000000002");
-  const listed = { ...card(sf(1), BOT, MARKER), author: { id: [BOT] } }; // an author ID that is not a string
+  const listed = { ...card(sf(1), BOT, MARKER), author: { id: [BOT] } };
   for (const page of [Array.from({ length: 100 }, () => card(ID, BOT, NEWER)), [{}], [stripped], [elsewhere], [listed], null]) {
     const { fire, cards, state, time, ended } = setup(t, discord((call) => (history(call) ? Response.json(page) : undefined)));
     await ended(null);
@@ -338,7 +403,6 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   t.mock.method(console, "error", (line: unknown) => String(line).includes("music_card_cleanup_exhausted") && errors.push(String(line)));
   await ended(ID);
   const endedAt = time.now;
-  // The retry is claimed and armed before the network wait, so a reset still retries.
   let release!: () => void;
   hold = new Promise((resolve) => { release = resolve; });
   const pending = fire();
@@ -363,10 +427,10 @@ test("failed cleanups back off, alert once after 24 h with a fixed reason and ke
   assert.equal(errors.length, 1);
   assert.deepEqual(JSON.parse(errors[0]!), { event: "music_card_cleanup_exhausted", failures: 10, state: "created", reason: "delete_500" });
   assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[11, 1]]);
-  status = 404; // deleted by someone else meanwhile
+  status = 404;
   time.now += DAY;
   await fire();
-  await drain(); // then readable marker scans find no other copy
+  await drain();
   assert.deepEqual(cards(), []);
 });
 
@@ -396,12 +460,10 @@ test("the exhausted cleanup alert reaches ops once, after the retry is recorded,
   outcome = () => { throw Error("two-bot is unreachable"); };
   time.now = endedAt + DAY;
   await fire();
-  // The alert carries no card, channel or member data, and the retry was already recorded.
   assert.deepEqual(seen, [{ event: "music_card_cleanup_exhausted", guild: GUILD }]);
   const [recorded] = rows[0] as { failures: number; alerted: number; due: number }[];
   assert.deepEqual([recorded!.failures, recorded!.alerted], [10, 1]);
   assert.ok(recorded!.due > time.now, JSON.stringify([recorded, time.now]));
-  // The refused alert is not lost: the card is reported again on its next daily retry.
   assert.deepEqual(cards().map((row) => [row.failures, row.alerted]), [[10, 0]]);
   outcome = () => new Response(null, { status: 204 });
   time.now = state.alarm!;
@@ -416,7 +478,7 @@ test("the exhausted cleanup alert reaches ops once, after the retry is recorded,
 test("an identity without a token keeps its card record and retries", async (t) => {
   const { music, fire, cards, calls } = setup(t, discord(() => undefined));
   await music.lease(GUILD, CHANNEL);
-  await music.lease(GUILD, "200000000000000002"); // identity 2 has no token
+  await music.lease(GUILD, "200000000000000002");
   await music.cardBegin(2, 1, MARKER);
   await music.cardSettled(2, 1, MARKER, ID);
   await music.release(2, 1);
@@ -441,13 +503,13 @@ test("the settle window follows the latest begin of a create retried late in a s
   const { music, fire, cards, state, time, drain } = setup(t, discord((call) => (history(call) ? Response.json([]) : undefined)));
   await music.lease(GUILD, CHANNEL);
   await music.cardBegin(1, 1, MARKER);
-  for (let step = 0; step < 90; step++) { // two hours of heartbeats
+  for (let step = 0; step < 90; step++) {
     time.now += 80_000;
     assert.equal(await music.renew(1, 1), true);
   }
-  assert.equal(await music.cardBegin(1, 1, MARKER), true); // the first create is only now sent
+  assert.equal(await music.cardBegin(1, 1, MARKER), true);
   const begun = time.now;
-  await music.release(1, 1); // crashed with that create in flight
+  await music.release(1, 1);
   await drain(2);
   assert.deepEqual(cards().map((row) => row.state), ["unresolved"]);
   assert.equal(state.alarm, begun + SETTLED_MS);
@@ -460,24 +522,47 @@ test("card records are capped per lease", async (t) => {
   await music.lease(GUILD, CHANNEL);
   for (const index of [0, 1, 2, 3]) assert.equal(await music.cardBegin(1, 1, `abcdefghij012345678${index}`), true);
   assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456784"), false);
-  assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456783"), true); // a retried begin still succeeds
+  assert.equal(await music.cardBegin(1, 1, "abcdefghij0123456783"), true);
 });
 
-test("guild music settings default to autoplay off and the state accent, and persist validated staff changes", async (t) => {
+test("guild music settings default to autoplay off, the cover accent and small art, and persist validated staff changes", async (t) => {
   const { music, make } = setup(t, discord(() => undefined));
-  const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "state" };
+  const defaults = { stay_247: false, pause_when_empty: true, autoplay_mode: "off", accent: "cover", small_art: true };
   assert.deepEqual(await music.settings(), defaults);
   const radio = { ...defaults, stay_247: true, autoplay_mode: "radio" };
   assert.deepEqual(await music.updateSettings(GUILD, { stay_247: true, autoplay_mode: "radio" }), radio);
-  assert.deepEqual(await music.updateSettings(GUILD, { accent: "cover" }), { ...radio, accent: "cover" });
+  assert.deepEqual(await music.updateSettings(GUILD, { accent: "off" }), { ...radio, accent: "off" });
   await assert.rejects(music.updateSettings(GUILD, { accent: "red" as "cover" }), /invalid accent/);
+  assert.equal((await music.updateSettings(GUILD, { accent: "state" as "cover" })).accent, "cover");
+  await music.updateSettings(GUILD, { accent: "off" });
   await assert.rejects(music.updateSettings(GUILD, { autoplay_mode: "yes" as "off" }), /invalid autoplay/);
   await assert.rejects(music.updateSettings("100000000000000002", { stay_247: false }), /invalid guild/);
-  assert.deepEqual(await make().settings(), { ...radio, accent: "cover" });
+  await assert.rejects(music.updateSettings(GUILD, { small_art: 0 as unknown as boolean }), /invalid art size/);
+  const toggle = { id: "100000000000000077", until: Date.now() + 60_000 };
+  assert.equal((await music.toggleSetting(GUILD, "small_art", toggle)).small_art, false);
+  assert.equal((await music.toggleSetting(GUILD, "small_art", toggle)).small_art, false, "a press delivered twice flips once");
+  assert.deepEqual(await make().settings(), { ...radio, accent: "off", small_art: false });
+});
+
+test("a settings change asks each live player to re-read it at once; autoplay and ended players are left alone", async (t) => {
+  const refreshed: [string, number][] = [];
+  const { music } = setup(t, discord(() => undefined), undefined, {
+    MUSIC_BOT: { getByName: (name: string) => ({ refreshSettings: async (epoch: number) => { refreshed.push([name, epoch]); } }) },
+  });
+  const { identity, epoch } = (await music.lease(GUILD, CHANNEL)) as { identity: number; epoch: number };
+  await music.updateSettings(GUILD, { autoplay_mode: "off" });
+  assert.deepEqual(refreshed, []);
+  await music.updateSettings(GUILD, { small_art: false });
+  await music.updateSettings(GUILD, { stay_247: false });
+  assert.deepEqual(refreshed, [[`${GUILD}:${identity}`, epoch], [`${GUILD}:${identity}`, epoch]]);
+  assert.equal((await music.updateSettings(GUILD, { pause_when_empty: true })).stay_247, true, "Auto Pause on turns 24/7 on");
+  await music.release(identity, epoch);
+  await music.updateSettings(GUILD, { small_art: true });
+  assert.equal(refreshed.length, 3);
 });
 
 test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes only the ended card", async (t) => {
-  let limit: string | null = "600"; // ten minutes, past the two-minute backoff
+  let limit: string | null = "600";
   const page = [card(sf(1), OTHER_BOT, MARKER), card(sf(2), BOT, NEWER), card(sf(3), BOT, MARKER)];
   const { make, calls, state, time, cards, ended } = setup(t, discord((call) => {
     if (call.method === "GET" && call.path === `/channels/${CHANNEL}/messages/${ID}`) return Response.json(card(ID, BOT, MARKER));
@@ -494,8 +579,8 @@ test("a cleanup 429 waits out a valid Retry-After across a reload, then deletes 
   await fire();
   assert.deepEqual(deletes(calls), [ID]);
   assert.deepEqual(cards().map((row) => [row.failures, row.due]), [[1, first + 30_000 + 10 * MINUTE]]);
-  music = make(); // a reload keeps the persisted retry
-  time.now = state.alarm!; // the pre-claimed two-minute retry wakes once and rearms for Retry-After
+  music = make();
+  time.now = state.alarm!;
   const count = calls.length;
   await fire();
   assert.equal(calls.length, count);
@@ -531,6 +616,185 @@ test("a rate-limited read defers the identity's other due cards without another 
   await music.release(1, 1);
   await fire();
   assert.deepEqual(calls.map((call) => call.path), ["/users/@me", `/channels/${CHANNEL}/messages/${ID}`]);
-  // Both wait out Retry-After; the skipped card records no failure.
   assert.deepEqual(cards().map((row) => [row.failures, row.due]).sort(), [[0, time.now + 10 * MINUTE], [1, time.now + 10 * MINUTE]]);
+});
+
+test("an identity's icons come only from its own application's inventory", () => {
+  const [first, second] = Object.keys(emojis) as [string, string];
+  const env = { MUSIC_BOT_APP_1: first, MUSIC_BOT_APP_2: second, MUSIC_BOT_APP_3: OTHER_BOT } as unknown as MusicEnv;
+  assert.deepEqual(emojiInventory(env, 1), emojis[first as keyof typeof emojis]);
+  assert.deepEqual(emojiInventory(env, 2), emojis[second as keyof typeof emojis]);
+  assert.notDeepEqual(emojiInventory(env, 1), emojiInventory(env, 2));
+  assert.deepEqual(emojiInventory(env, 3), {});
+  assert.deepEqual(emojiInventory(env, 4), {});
+});
+
+const KIB = 1024;
+const MIB = 1024 * KIB;
+const EVERYONE = { id: GUILD, permissions: READABLE };
+const sized = (shape: Record<string, unknown>, bytes: number) => {
+  const base = JSON.stringify({ ...shape, pad: "" }).length;
+  return JSON.stringify({ ...shape, pad: "a".repeat(bytes - base) });
+};
+const metered = (total: number, chunk = 64 * KIB) => {
+  const seen = { pulled: 0 };
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      if (seen.pulled >= total) return controller.close();
+      const size = Math.min(chunk, total - seen.pulled);
+      seen.pulled += size;
+      controller.enqueue(new Uint8Array(size).fill(0x78));
+    },
+  });
+  return { seen, body };
+};
+
+// A cleanup that fails past its first day logs the fixed reason at once, so a test can read why it failed.
+async function failedReason(t: TestContext, reply: Reply) {
+  const errors: { reason: string }[] = [];
+  t.mock.method(console, "error", (line: unknown) => String(line).includes("music_card_cleanup_exhausted") && errors.push(JSON.parse(String(line))));
+  const run = setup(t, reply);
+  await run.ended();
+  run.time.now += DAY;
+  await run.fire();
+  return { ...run, reason: errors[0]?.reason };
+}
+
+test("cleanup reads a maximum guild, channel and member and a typical 100-message history page", async (t) => {
+  const roles = Array.from({ length: 249 }, (_, index) => ({ id: sf(1000 + index), name: "é".repeat(100), permissions: READABLE, position: index,
+    icon: "i".repeat(32), tags: { bot_id: ID } }));
+  const emojis = Array.from({ length: 500 }, (_, index) => ({ id: sf(5000 + index), name: "e".repeat(32), roles: [ID, ID], animated: index % 2 === 0,
+    user: { id: ID, username: "u".repeat(32), global_name: "é".repeat(32), avatar: "a".repeat(32) } }));
+  const guild = { owner_id: OTHER_BOT, roles: [EVERYONE, ...roles], emojis };
+  const overwrites = Array.from({ length: 100 }, (_, index) => ({ id: sf(100 + index), type: index % 2, allow: READABLE, deny: "0" }));
+  const filler = Array.from({ length: 99 }, (_, index) => ({ id: sf(100 + index), channel_id: CHANNEL, author: { id: "500000000000000001" },
+    content: "x".repeat(1000), embeds: [{ type: "rich", title: "t".repeat(70), description: "d".repeat(300), url: `https://example.com/${"p".repeat(100)}` }] }));
+  const page = [...filler.slice(0, 50), card(sf(7), BOT, MARKER), ...filler.slice(50)];
+  const member = { roles: Array.from({ length: 250 }, (_, index) => sf(2000 + index)) };
+  assert.ok(JSON.stringify(guild).length > 150 * KIB && JSON.stringify(guild).length < MIB / 2, "the guild fixture is near the real maximum");
+  assert.ok(JSON.stringify(page).length > 100 * KIB && JSON.stringify(page).length < MIB / 2);
+  const { calls, fire, cards, ended } = setup(t, discord((call) => {
+    if (call.path === `/guilds/${GUILD}`) return Response.json(guild);
+    if (call.path === `/guilds/${GUILD}/members/${BOT}`) return Response.json(member);
+    if (call.path === `/channels/${CHANNEL}`) return Response.json({ guild_id: GUILD, permission_overwrites: overwrites });
+    if (history(call)) return Response.json(page);
+  }));
+  await ended();
+  await fire();
+  assert.deepEqual(deletes(calls), [sf(7)]);
+  assert.equal(cards()[0]!.failures, 0);
+});
+
+test("a Discord read of exactly 1 MiB is accepted", async (t) => {
+  const { calls, fire, cards, ended } = setup(t, discord((call) => {
+    if (call.path === `/guilds/${GUILD}`) return new Response(sized({ owner_id: OTHER_BOT, roles: [EVERYONE] }, MIB));
+    if (history(call)) return Response.json([]);
+  }));
+  await ended();
+  await fire();
+  assert.equal(cards()[0]!.failures, 0);
+  assert.ok(calls.some(history), "the scan went on past the guild read");
+});
+
+test("a Discord read one byte past 1 MiB fails as guild_size and stops the scan", async (t) => {
+  const over = await failedReason(t, discord((call) => (call.path === `/guilds/${GUILD}` ? new Response(sized({ owner_id: OTHER_BOT, roles: [EVERYONE] }, MIB + 1)) : undefined)));
+  assert.equal(over.reason, "guild_size");
+  assert.equal(over.cards()[0]!.failures, 1);
+  assert.deepEqual(over.calls.filter(history), []);
+});
+
+test("an oversized 200 body is cancelled shortly past the limit, whatever length it declares", async (t) => {
+  const stream = metered(256 * MIB);
+  const { reason, cards } = await failedReason(t, discord((call) => (call.path === `/guilds/${GUILD}`
+    ? new Response(stream.body, { headers: { "content-length": "999" } }) : undefined)));
+  assert.equal(reason, "guild_size");
+  assert.equal(cards()[0]!.failures, 1);
+  assert.ok(stream.seen.pulled > MIB && stream.seen.pulled <= MIB + 256 * KIB, `pulled ${stream.seen.pulled} bytes`);
+});
+
+test("multibyte text split across chunk edges is read intact", async (t) => {
+  const bytes = new TextEncoder().encode(JSON.stringify({ owner_id: OTHER_BOT, roles: [EVERYONE], note: "é€😀".repeat(500) }));
+  const body = () => new ReadableStream<Uint8Array>({ start(controller) {
+    for (let at = 0; at < bytes.length; at += 7) controller.enqueue(bytes.slice(at, at + 7));
+    controller.close();
+  } });
+  const { calls, fire, cards, ended } = setup(t, discord((call) => {
+    if (call.path === `/guilds/${GUILD}`) return new Response(body());
+    if (history(call)) return Response.json([]);
+  }));
+  await ended();
+  await fire();
+  assert.equal(cards()[0]!.failures, 0);
+  assert.ok(calls.some(history), "the scan went on past the guild read");
+});
+
+test("an empty 200 body is a JSON failure, not a size failure", async (t) => {
+  const { reason, cards } = await failedReason(t, discord((call) => (call.path === `/guilds/${GUILD}` ? new Response(null, { status: 200 }) : undefined)));
+  assert.equal(reason, "guild_json");
+  assert.equal(cards()[0]!.failures, 1);
+});
+
+test("a 404 body past 4 KiB is not trusted as gone, and one of exactly 4 KiB still is", async (t) => {
+  const unknown = { code: 10003, message: "Unknown Channel" };
+  const over = await failedReason(t, discord((call) => (call.path === `/channels/${CHANNEL}`
+    ? new Response(sized(unknown, 4 * KIB + 1), { status: 404 }) : undefined)));
+  assert.equal(over.reason, "channel_404");
+  assert.equal(over.cards().length, 1, "the card is kept for a retry");
+  assert.equal(over.cards()[0]!.failures, 1);
+
+  const at = setup(t, discord((call) => (call.path === `/channels/${CHANNEL}` ? new Response(sized(unknown, 4 * KIB), { status: 404 }) : undefined)));
+  await at.ended();
+  await at.fire();
+  assert.deepEqual(at.cards(), [], "a whole 404 at the limit still retires the card");
+});
+
+test("an oversized 404 stream is cancelled shortly past 4 KiB", async (t) => {
+  const stream = metered(256 * MIB, 4 * KIB);
+  const { reason } = await failedReason(t, discord((call) => (call.path === `/channels/${CHANNEL}` ? new Response(stream.body, { status: 404 }) : undefined)));
+  assert.equal(reason, "channel_404");
+  assert.ok(stream.seen.pulled <= 16 * KIB, `pulled ${stream.seen.pulled} bytes`);
+});
+
+// Discord-shaped worst realistic page: Nitro-length multibyte replies that each carry their referenced message.
+const reply = (index: number, content = "你".repeat(4000)) => ({
+  id: sf(100 + index), channel_id: CHANNEL, author: { id: "500000000000000001" }, content,
+  referenced_message: { id: sf(index), channel_id: CHANNEL, author: { id: "500000000000000002" }, content },
+});
+const bytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
+// A 100-message page of exactly `size` bytes, padded in its last message.
+const pageOf = (size: number, first: unknown[] = []) => {
+  const page = [...first, ...Array.from({ length: 100 - first.length }, (_, index) => reply(index + 1, "x"))];
+  page[99] = { ...(page[99] as object), content: "x".repeat(size - bytes(page) + 1) };
+  assert.equal(bytes(page), size);
+  return page;
+};
+
+test("a legitimate history page of several MiB is read and its card deleted", async (t) => {
+  const page = [...Array.from({ length: 49 }, (_, index) => reply(index + 1)), card(sf(7), BOT, MARKER),
+    ...Array.from({ length: 50 }, (_, index) => reply(index + 50))];
+  assert.ok(bytes(page) > 2 * MIB && bytes(page) < 4 * MIB, `the fixture is ${bytes(page)} bytes`);
+  const { calls, fire, cards, ended } = setup(t, discord((call) => (history(call) ? Response.json(page) : undefined)));
+  await ended();
+  await fire();
+  assert.deepEqual(deletes(calls), [sf(7)]);
+  assert.equal(cards()[0]!.failures, 0);
+});
+
+test("a history page is read at exactly 8 MiB and refused as history_size one byte past", async (t) => {
+  const at = pageOf(8 * MIB, [card(sf(7), BOT, MARKER)]);
+  const ok = setup(t, discord((call) => (history(call) ? new Response(JSON.stringify(at)) : undefined)));
+  await ok.ended();
+  await ok.fire();
+  assert.deepEqual(deletes(ok.calls), [sf(7)]);
+
+  const over = await failedReason(t, discord((call) => (history(call) ? new Response(JSON.stringify(pageOf(8 * MIB + 1))) : undefined)));
+  assert.equal(over.reason, "history_size");
+  assert.deepEqual(deletes(over.calls), []);
+});
+
+test("a history page past 8 MiB is cancelled shortly past the cap", async (t) => {
+  const stream = metered(256 * MIB);
+  const { reason } = await failedReason(t, discord((call) => (history(call) ? new Response(stream.body) : undefined)));
+  assert.equal(reason, "history_size");
+  assert.ok(stream.seen.pulled > 8 * MIB && stream.seen.pulled <= 8 * MIB + 256 * KIB, `pulled ${stream.seen.pulled} bytes`);
 });

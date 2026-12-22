@@ -38,7 +38,7 @@ name. Fields such as `sequence`, `resume`, `error`, `job_id` or
 | `gateway deploy replay committed` | `crates/bot/src/gateway_restart.rs` (`RestartReplay::committed`) | A committed cold RESUMED marker. Carries the deploy ID, session digest, offered and resumed sequences, arrival time in Unix milliseconds, unique replayed dispatch count, missing sequences and whether the subsequent snapshot rebuild calls IDENTIFY. Fixed `msg` is `gateway_deploy_replay` |
 | `gateway reconnect failed; Twilight will retry` | `crates/bot/src/gateway.rs` (`run_shard`) | Transport reconnect attempt failed; Twilight owns the retry |
 | `cold resume committed; requesting voice snapshot via identify` | `crates/bot/src/gateway.rs` (`run_shard`) | Cold voice RESUME committed; reception IDENTIFies for a fresh voice snapshot |
-| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database` or `deadline`; a COMMIT already sent has an unknown outcome); the next heartbeat ACK retries and a restart meanwhile may IDENTIFY fresh ([gateway-recovery](gateway-recovery.md) item 2) |
+| `gateway checkpoint refresh failed; a later heartbeat retries` | `crates/bot/src/gateway.rs` (`CheckpointLiveness::spawn_refresh`) | Optional heartbeat checkpoint refresh, run outside the dispatch queue, did not confirm a commit (`reason=database`, or `commit_unknown` once COMMIT may have been sent); a refresh that changed nothing retries on the next heartbeat ACK, an unknown outcome waits out the five-minute interval, and a restart meanwhile may IDENTIFY fresh |
 | `gateway shutdown cursor flushed` | `crates/bot/src/gateway.rs` (`commit_shutdown_cursor`) | After a cooperative drain, the newest skipped presence cursor was offered to the checkpoint; `outcome` is `committed`, `unchanged`, `database` or `deadline` and `sequence` is the offered cursor |
 | `gateway ready; checkpoint committed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Dispatch committed and shard marked Connected |
 | `gateway leveling dispatch failed` | `crates/bot/src/gateway.rs` (`apply_dispatch`) | Leveling funnel drain failed inside the checkpoint deadline |
@@ -157,7 +157,8 @@ Additional gateway series pair with the labels above:
 | `two_bot_onboarding_start_completions_total` | Label-free process counter for delivered game-role applies, clears or reachable session routes from the `#start-here` picker |
 | `two_bot_gateway_latency_seconds` | Last heartbeat ACK round-trip; `NaN` until measured |
 | `two_bot_interaction_ack_seconds{kind}` | Gateway receipt to the first confirmed Discord callback for a slash command or component in the shared command runtime. Both fixed command kinds render from process start. See the [metrics contract](metrics.md#label-allowlists-stable) for buckets and coverage |
-| `two_bot_interaction_outcomes_total{kind,command,outcome}` | Shared-runtime slash and component results. Bounded by compiled command names and component labels. See the [member command metrics contract](metrics.md#member-command-quality) for error and deadline semantics |
+| `two_bot_interaction_outcomes_total{kind,command,outcome}` | Shared-runtime component results (slash results moved to `two_bot_command_invocations_total`). Bounded by component labels. See the [member command metrics contract](metrics.md#member-command-quality) for error and deadline semantics |
+| `two_bot_command_invocations_total{command,outcome}` | Slash-command results: every published built-in name at 0 from boot plus `other` for custom commands, at most 100 label values and no user, guild or channel labels. Error and deadline semantics in the [member command metrics contract](metrics.md#member-command-quality) |
 | `two_bot_gateway_prefix_trigger_refused_total{reason="verdict"}` | In-scope prefix candidates refused by the automod verdict; the worker records candidates even when its capture-only gate prevents detached dispatch. Unmatched content, scope mismatches, bot/webhook messages and disabled text-command gates never increment it |
 | `two_bot_presence_capture_total{outcome}` | Presence-update capture decisions on the hot path; `outcome` is `inserted` (first delivery stored a row), `duplicate` (same-key retry absorbed by the dedup key) or `rejected` (refused before the insert). Deliberately unconsumed: no production callsite records the family yet |
 | `two_bot_channel_activity_dropped_rows_total{reason}` | Discarded channel-activity rows grouped by `queue_full`, `queue_closed` or `write_failed`. Each series starts at zero and the reason is the only label. Operators use these samples for the [controlled capture smoke](runbook.md#event-store-capture-gaps-and-lag) |
@@ -309,8 +310,7 @@ Recovery completions and the open-path controls-post rollback are not
 instrumented. No member text, channel name, ticket id or error string ever
 becomes a label. No alert rule consumes this family yet; read it alongside
 the `ticket_lifecycle` log lines. Full series, label and cause vocabularies
-live in `docs/ticket-lifecycle-observability.md` and
-`docs/metrics.md`.
+live in `docs/metrics.md` and `crates/core/src/metrics.rs`.
 
 | Series | Meaning |
 | --- | --- |
@@ -366,7 +366,7 @@ Each label owns independent `two_bot_job_runs_total{job,outcome}`,
 `two_bot_job_consecutive_failures{job}` and
 `two_bot_job_last_error_class{job,class}` series (see the job allowlist
 `JOBS` in `metrics.rs`). Success in one label never clears another label's
-streak. The first four labels below have no `JOB_INTERVAL_SECONDS` cadence
+streak. Every label below except `lfg_sweep` has no `JOB_INTERVAL_SECONDS` cadence
 entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 `lfg_sweep` has a 60-second cadence entry and uses `job_stale`.
 
@@ -378,6 +378,10 @@ entry, so staleness tickets via `job_unknown_stale` instead of `job_stale`.
 | `automod_expiry` | `automod_gateway.rs` (`expiry_job`) | Automod repeat-history expiry tick every 60 s; a gateway without built activation is a no-op success, and real expiry work runs only with the automod gate on; failure-only alerting |
 | `lfg_sweep` | `lfg_jobs.rs` (`register`) | Bounded LFG lifecycle sweep every 60 s under announcement/identity gates; at most 20 candidates, row-local failures continue, and success does not prove every row or message refresh settled; 60 s `job_stale` cadence |
 | `voice_heat` | `voice_snapshot.rs` (`heat::job`) | Private five-minute sampler; shares the retention pool only with execute admission and gateway prerequisites. Gaps still flush completed hours. No new reader access; staleness uses `job_unknown_stale` |
+| `retention` | `retention_jobs.rs` (`job`) | Retention pass every 15 min (`dry_run` or `execute` mode); a database failure aborts the pass and retries next cadence; formerly counted under `other` |
+| `event_social` | `event_social.rs` (`publisher_job`) | Event-social discovery and webhook delivery every 60 s; formerly counted under `other` |
+| `giveaway_countdown` | `giveaway_runtime.rs` (`register`) | Giveaway countdown refresh every 15 s under the automations gate; formerly counted under `other` |
+| `giveaway_draw` | `giveaway_runtime.rs` (`register_draw`) | Giveaway due-scan draw every 15 s under the automations gate; formerly counted under `other` |
 
 ## Alert rules
 
@@ -727,8 +731,7 @@ this fails.
   `crates/bot/src/server.rs`, `crates/bot/src/shutdown.rs`
 - `crates/bot/src/gateway_metrics.rs`, `crates/core/src/metrics.rs`
 - `crates/bot/src/gateway_failure.rs`, `docs/startup-diagnostics.md`
-- `docs/metrics.md`, `docs/watch-signal-queries.md`,
-  `docs/gateway-recovery.md`
+- `docs/metrics.md`, `docs/watch-signal-queries.md`
 - Job producers: `crates/bot/src/feed_jobs.rs`,
   `crates/bot/src/self_role_handlers.rs`, `crates/bot/src/member_runtime.rs`,
   `crates/bot/src/automod_gateway.rs`

@@ -76,11 +76,6 @@ fn probe_value(key: &str) -> Value {
     }
 }
 
-// ---------------------------------------------------------------------------
-// (1) catalog partition: every entry classifies per its declared class,
-//     unknown names fail closed, and the prefix refuses future gates.
-// ---------------------------------------------------------------------------
-
 #[test]
 fn catalog_partition_matches_declared_classes() {
     let prefix: &str = ENV_ONLY_KEY_PREFIXES[0];
@@ -90,16 +85,12 @@ fn catalog_partition_matches_declared_classes() {
         let guarded = *class == SettingClass::EnvOnly || key.starts_with(prefix);
         assert_eq!(is_env_only_key(key), guarded, "{key}");
         assert_eq!(is_storable_key(key), !guarded, "{key}");
-        // Declared env-only is a policy answer about a classified key; a
-        // storable key under the prefix would still report declared, so pin
-        // the exact rule rather than assuming no overlap.
         assert_eq!(
             is_declared_env_only(key),
             *class == SettingClass::EnvOnly || key.starts_with(prefix),
             "{key}"
         );
     }
-    // Unknown names fail closed: refused for storage, never declared.
     for probe in [UNKNOWN_PROBE, "ANOTHER_UNLISTED_SETTING"] {
         assert_eq!(classify_key(probe), None, "{probe}");
         assert!(is_env_only_key(probe), "{probe}");
@@ -107,7 +98,6 @@ fn catalog_partition_matches_declared_classes() {
         assert!(!is_declared_env_only(probe), "{probe}");
         assert!(assert_storable_key(probe).is_err(), "{probe}");
     }
-    // A gate added under the prefix tomorrow is refused before classification.
     for probe in [
         prefix_probe("FUTURE_GATE_PROBE"),
         prefix_probe("ALLOW_ANYTHING_PROBE"),
@@ -117,8 +107,6 @@ fn catalog_partition_matches_declared_classes() {
         assert!(!is_storable_key(&probe), "{probe}");
         assert!(assert_storable_key(&probe).is_err(), "{probe}");
     }
-    // Every catalog key already under the prefix is env-only: dashboard
-    // writes to that namespace are refused by construction.
     for (key, class) in SETTING_CLASSES
         .iter()
         .filter(|(key, _)| key.starts_with(prefix))
@@ -127,10 +115,6 @@ fn catalog_partition_matches_declared_classes() {
         assert!(!is_storable_key(key), "{key}");
     }
 }
-
-// ---------------------------------------------------------------------------
-// (2) assert_storable_key: storable classes pass, env-only and unknown refuse.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn assert_storable_key_refuses_env_only_and_unknown() {
@@ -145,12 +129,6 @@ fn assert_storable_key_refuses_env_only_and_unknown() {
     assert!(assert_storable_key(UNKNOWN_PROBE).is_err());
     assert!(assert_storable_key(&prefix_probe("PROBE_GATE")).is_err());
 }
-
-// ---------------------------------------------------------------------------
-// (3) validate_write: per-key class decision plus the attribution and
-//     encoding bounds, with ValidatedWrite / WriteRefusal / WriteAction
-//     outcomes.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn validate_write_decides_per_key_class() {
@@ -180,7 +158,6 @@ fn validate_write_outcome_matrix() {
     let cold = first_key(SettingClass::Cold);
     let env_only = first_key(SettingClass::EnvOnly);
 
-    // Hot and cold validate; delete validates too (the documented undo path).
     let write = validate_write(GUILD, hot, Some(json!(3)), ACTOR).expect("hot validates");
     assert_eq!(write.class, SettingClass::Hot);
     assert_eq!(write.action, WriteAction::Upsert(json!(3)));
@@ -193,8 +170,6 @@ fn validate_write_outcome_matrix() {
         WriteAction::Delete
     );
 
-    // Refusals name the key; prefix-unlisted names refuse as env-only, plain
-    // unlisted names refuse as unknown.
     match validate_write(GUILD, env_only, Some(json!(1)), ACTOR) {
         Err(WriteRefusal::EnvOnly(err)) => assert_eq!(err.key.as_str(), env_only),
         other => panic!("expected env-only refusal, got {other:?}"),
@@ -208,8 +183,6 @@ fn validate_write_outcome_matrix() {
         other => panic!("expected unknown refusal, got {other:?}"),
     }
 
-    // The key guard runs before attribution: a forbidden key with no actor is
-    // still a key refusal, while a storable key with no actor is unattributed.
     assert!(matches!(
         validate_write(GUILD, env_only, Some(json!(1)), ""),
         Err(WriteRefusal::EnvOnly(_))
@@ -223,8 +196,6 @@ fn validate_write_outcome_matrix() {
         Err(WriteRefusal::MissingActor)
     );
 
-    // Decoded NUL is refused in values, arrays, and object entries; a literal
-    // backslash escape is valid text, not a NUL.
     assert_eq!(
         validate_write(GUILD, hot, Some(json!("synthetic\0value")), ACTOR),
         Err(WriteRefusal::NullCharacter)
@@ -238,11 +209,6 @@ fn validate_write_outcome_matrix() {
         "escaped text is not a NUL byte"
     );
 }
-
-// ---------------------------------------------------------------------------
-// (4) RefreshReport: hot-wired changes apply live, everything else storable
-//     reports cold, env-only and unknown rows are ignored with a reason.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn hot_wired_is_a_writable_hot_subset() {
@@ -285,7 +251,6 @@ fn refresh_partitions_hot_cold_and_ignored() {
     assert_eq!((report.from_revision, report.to_revision), (0, 1));
     assert_eq!((report.from_rows, report.to_rows), (0, 6));
 
-    // Exactly the wired key reports hot, with env-string from/to.
     assert_eq!(report.hot.len(), 1);
     let change = &report.hot[0];
     assert_eq!(change.guild_id, GUILD);
@@ -293,7 +258,6 @@ fn refresh_partitions_hot_cold_and_ignored() {
     assert_eq!(change.old, None);
     assert_eq!(change.new.as_deref(), Some("7"));
 
-    // Hot-but-unwired reports cold (stored, restart to apply), next to cold.
     let cold_keys: HashSet<&str> = report.cold.iter().map(|c| c.key.as_str()).collect();
     assert_eq!(cold_keys, HashSet::from([unwired_hot, cold]));
     let unwired = report
@@ -304,8 +268,6 @@ fn refresh_partitions_hot_cold_and_ignored() {
     assert_eq!(unwired.old, None);
     assert_eq!(unwired.new.as_deref(), Some("1"));
 
-    // Ignored rows carry the reason: declared env-only (catalog or prefix)
-    // versus never-classified unknown.
     assert_eq!(report.ignored.len(), 3);
     let reasons: Vec<(&str, IgnoreReason)> = report
         .ignored
@@ -316,7 +278,6 @@ fn refresh_partitions_hot_cold_and_ignored() {
     assert!(reasons.contains(&(prefixed.as_str(), IgnoreReason::EnvOnly)));
     assert!(reasons.contains(&(UNKNOWN_PROBE, IgnoreReason::Unknown)));
 
-    // Ignored rows never read back through either read API; storable rows do.
     assert_eq!(cache.get(GUILD, wired), Some(&json!(7)));
     assert_eq!(cache.get(GUILD, cold), Some(&json!("synthetic")));
     assert_eq!(cache.get(GUILD, env_only), None);
@@ -329,7 +290,6 @@ fn refresh_partitions_hot_cold_and_ignored() {
     assert!(cache.env_snapshot(None).is_empty());
     assert!(!cache.needs_refresh(1, 6), "second poll is a no-op");
 
-    // Deleting the wired row reports a hot change back to unset.
     let narrowed = snapshot(
         2,
         vec![
@@ -349,11 +309,6 @@ fn refresh_partitions_hot_cold_and_ignored() {
     assert_eq!(report.hot[0].new, None);
     assert_eq!(cache.get(GUILD, wired), None);
 }
-
-// ---------------------------------------------------------------------------
-// (5) to_env_string: typed values render the way the environment carried
-//     them, and empty-map loader defaults render without live IDs.
-// ---------------------------------------------------------------------------
 
 #[test]
 fn env_rendering_round_trips_typed_values() {
@@ -406,7 +361,6 @@ fn empty_map_loader_defaults_render_without_live_ids() {
     assert!(classifier.staging_actor_ids.is_empty());
     assert!(classifier.test_actor_ids.is_empty());
 
-    // Disabled gates carry no identity: nothing to leak into a rendering.
     let moderation = ModerationGates::from_map(&empty).expect("empty map parses");
     assert!(!moderation.enabled);
     assert!(moderation.owen_user_id.is_empty());
@@ -416,7 +370,6 @@ fn empty_map_loader_defaults_render_without_live_ids() {
     assert_eq!(onboarding.mode.as_str(), "legacy");
     assert!(!onboarding.dry_run);
 
-    // Every default renders, and no rendering embeds a live ID.
     let snowflake = regex::Regex::new(r"\b[0-9]{17,20}\b").expect("static pattern");
     let rendered = [
         to_env_string(&json!(features.feed_poll_seconds)),

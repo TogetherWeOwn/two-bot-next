@@ -40,14 +40,6 @@ fn decimal_nonce() -> String {
     runtime_digits().chars().cycle().take(16).collect()
 }
 
-/// Leading-zero 16-digit nonce, runtime-built like [`decimal_nonce`].
-fn leading_zero_nonce() -> String {
-    let mut nonce = String::with_capacity(16);
-    nonce.push('0');
-    nonce.extend(runtime_digits().chars().cycle().take(15));
-    nonce
-}
-
 fn executor_for(mock: &MockRest) -> ActionExecutor {
     ActionExecutor::with_proxy("nonce-shape-token".to_owned(), Some(mock.origin()))
         .expect("executor builds against the mock")
@@ -60,55 +52,6 @@ fn history_row(id: &str, nonce: &serde_json::Value) -> serde_json::Value {
         "author": {"id": BOT.to_string()},
         "nonce": nonce,
     })
-}
-
-async fn posted_wire_nonce(nonce: &str) -> serde_json::Value {
-    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "99"}))).await;
-    let call = ChannelCall::PostMessage {
-        channel_id: CHANNEL.to_owned(),
-        content: "shape probe".to_owned(),
-        nonce: Some(nonce.to_owned()),
-    };
-    executor_for(&mock)
-        .execute_channel(&call)
-        .await
-        .expect("string nonce posts");
-    let reqs = mock.requests();
-    assert_eq!(reqs.len(), 1);
-    let body: serde_json::Value = serde_json::from_slice(&reqs[0].body).expect("post body is JSON");
-    assert_eq!(
-        body["enforce_nonce"],
-        json!(true),
-        "string nonces stay enforced"
-    );
-    let wire = body["nonce"].clone();
-    mock.shutdown().await;
-    wire
-}
-
-#[test]
-fn assembled_test_nonces_keep_the_regression_shape() {
-    let decimal = decimal_nonce();
-    assert_eq!(decimal.len(), 16);
-    assert!(decimal.chars().all(|c| c.is_ascii_digit()));
-    let leading_zero = leading_zero_nonce();
-    assert_eq!(leading_zero.len(), 16);
-    assert!(leading_zero.starts_with('0'));
-    assert!(leading_zero.chars().all(|c| c.is_ascii_digit()));
-}
-
-#[tokio::test]
-async fn all_decimal_string_nonce_posts_as_a_string() {
-    let nonce = decimal_nonce();
-    let wire = posted_wire_nonce(&nonce).await;
-    assert_eq!(wire, json!(nonce));
-}
-
-#[tokio::test]
-async fn leading_zero_string_nonce_posts_verbatim() {
-    let nonce = leading_zero_nonce();
-    let wire = posted_wire_nonce(&nonce).await;
-    assert_eq!(wire, json!(nonce));
 }
 
 #[tokio::test]

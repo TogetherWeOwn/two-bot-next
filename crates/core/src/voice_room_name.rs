@@ -157,7 +157,6 @@ pub fn decide_custom_name(
     if text.chars().count() > MAX_CUSTOM_NAME_CHARS {
         return Err(NameRefusal::TooLong);
     }
-    // Template text first, so a blocked word in any branch is refused now.
     filter_channel_name(text, checks.policy, checks.filter)?;
     let rendered = resolve_room_name(
         text,

@@ -742,7 +742,6 @@ async fn event_store_s7_duplicate_delivery_inserts_once() {
         .await
         .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_invite_event(&db.pool, &event)
         .await
         .expect("duplicate delivery is resume-safe");
@@ -784,7 +783,6 @@ async fn event_store_s7_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s7_privacy_tripwire_rejects_descriptions_and_locations() {
     let db = TestDb::new().await;
-    // Tripwire part 1: no free-text column may exist to hold the payload.
     let columns = table_columns(&db.pool).await;
     assert!(
         !columns.is_empty(),
@@ -796,9 +794,6 @@ async fn event_store_s7_privacy_tripwire_rejects_descriptions_and_locations() {
             "privacy fence: no {forbidden} column; has {columns:?}"
         );
     }
-    // Tripwire part 2: fixtures carrying code + description + name + location +
-    // username free text persist their ids, code hash, timestamps and enums
-    // only; the sentinels appear in no stored row.
     let invite_event = InviteEvent {
         event_type: "INVITE_CREATE",
         channel_id: CHANNEL,

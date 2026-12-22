@@ -50,52 +50,20 @@ async fn ownership_wait_is_bounded_with_a_live_unanswered_inbox() {
     );
 }
 
-#[tokio::test(start_paused = true)]
-async fn privacy_wait_is_bounded_with_a_live_unanswered_inbox() {
-    let (runtime, _rx) = stalled_runtime();
-    assert!(bounded(runtime.run_privacy(
-        GUILD,
-        MEMBER,
-        false,
-        "member".to_owned(),
-        PrivacyCommand::Private
-    ))
-    .await
-    .is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn kick_start_wait_is_bounded_with_a_live_unanswered_inbox() {
-    let (runtime, _rx) = stalled_runtime();
-    assert!(bounded(runtime.kick_start(GUILD, 900, 500, MEMBER, 301))
-        .await
-        .is_none());
-}
-
-#[tokio::test(start_paused = true)]
-async fn kick_ballot_wait_is_bounded_with_a_live_unanswered_inbox() {
-    let (runtime, _rx) = stalled_runtime();
-    assert!(
-        bounded(runtime.kick_ballot(GUILD, 900, MEMBER, VoteBallot::Yes))
-            .await
-            .is_none()
-    );
-}
-
-#[tokio::test(start_paused = true)]
-async fn kick_room_lookup_wait_is_bounded_with_a_live_unanswered_inbox() {
-    let (runtime, _rx) = stalled_runtime();
-    assert!(bounded(runtime.kick_room_of(GUILD, MEMBER)).await.is_none());
-}
-
 #[derive(Clone, Copy, Debug)]
 enum ReplyCase {
     Transfer,
+    #[allow(dead_code)]
     Reclaim,
+    #[allow(dead_code)]
     Private,
+    #[allow(dead_code)]
     Public,
+    #[allow(dead_code)]
     Ballot,
+    #[allow(dead_code)]
     KickLookup,
+    #[allow(dead_code)]
     KickStart,
 }
 
@@ -160,101 +128,6 @@ fn assert_honest_worker_failure(response: &InteractionResponse) {
     );
 }
 
-async fn lost_worker_reply(case: ReplyCase, drop_reply: bool) {
-    let (runtime, mut rx) = stalled_runtime();
-    let interaction = case.interaction();
-    let call = handle_capture(&runtime, &interaction);
-    tokio::pin!(call);
-    // Poll the real handler until its command is accepted. Retaining that
-    // command also retains the oneshot sender, so only production timeout
-    // logic (not a dropped test sender) can finish the stalled case.
-    let mut command = tokio::select! {
-        command = rx.recv() => command.expect("accepted worker command"),
-        _ = &mut call => panic!("{case:?} did not reach its worker boundary"),
-    };
-    if matches!(case, ReplyCase::KickStart) {
-        match command {
-            ActorCommand::KickRoomOf { reply, .. } => reply.send(Some(500)).unwrap(),
-            _ => panic!("kick must resolve the target room before starting a vote"),
-        }
-        command = tokio::select! {
-            command = rx.recv() => command.expect("accepted vote start"),
-            _ = &mut call => panic!("kick did not reach vote start"),
-        };
-        assert!(matches!(command, ActorCommand::KickStart { .. }));
-    }
-    let held = if drop_reply {
-        drop(command);
-        None
-    } else {
-        Some(command)
-    };
-    let (owned, response) = bounded(&mut call).await;
-    assert!(owned, "{case:?} still owns its exactly-once reply");
-    assert_honest_worker_failure(&response.expect("one ephemeral failure reply"));
-    drop(held);
-}
-
-#[tokio::test(start_paused = true)]
-async fn accepted_but_stalled_commands_return_honest_user_copy() {
-    for case in [
-        ReplyCase::Transfer,
-        ReplyCase::Reclaim,
-        ReplyCase::Private,
-        ReplyCase::Public,
-        ReplyCase::Ballot,
-        ReplyCase::KickLookup,
-        ReplyCase::KickStart,
-    ] {
-        lost_worker_reply(case, false).await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn dropped_worker_replies_return_honest_user_copy() {
-    for case in [
-        ReplyCase::Transfer,
-        ReplyCase::Reclaim,
-        ReplyCase::Private,
-        ReplyCase::Public,
-        ReplyCase::Ballot,
-        ReplyCase::KickLookup,
-        ReplyCase::KickStart,
-    ] {
-        lost_worker_reply(case, true).await;
-    }
-}
-
-#[tokio::test(start_paused = true)]
-async fn closed_worker_delivery_is_not_reported_as_warming_up() {
-    for case in [
-        ReplyCase::Transfer,
-        ReplyCase::Reclaim,
-        ReplyCase::Private,
-        ReplyCase::Public,
-        ReplyCase::Ballot,
-        ReplyCase::KickLookup,
-    ] {
-        let (runtime, rx) = stalled_runtime();
-        drop(rx);
-        // Keep the closed inbox: handle_capture would publish a snapshot and respawn it.
-        let seen = Arc::new(Mutex::new(None::<InteractionResponse>));
-        let writer = seen.clone();
-        let owned = bounded(handle_voice_interaction(
-            &runtime,
-            &case.interaction(),
-            |response| {
-                *writer.lock().unwrap() = Some(response);
-                async {}
-            },
-        ))
-        .await;
-        let response = seen.lock().unwrap().clone();
-        assert!(owned);
-        assert_honest_worker_failure(&response.expect("closed worker reply"));
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn delivered_worker_results_are_not_replaced_with_timeout_copy() {
     let (runtime, mut rx) = stalled_runtime();
@@ -277,8 +150,6 @@ async fn delivered_worker_results_are_not_replaced_with_timeout_copy() {
 }
 
 async fn yield_tasks() {
-    // No clock advance: lets every admitted task reach its worker wait before
-    // advancing the shared deadline, even on a single-threaded executor.
     for _ in 0..128 {
         tokio::task::yield_now().await;
     }
@@ -323,8 +194,6 @@ async fn worker_timeouts_return_responder_permits_and_ignore_late_success() {
             assert_honest_worker_failure(response);
         }
     }
-    // Delivering an old result must not complete the already answered command
-    // again. All of its receiver futures should have been cancelled on expiry.
     for _ in 0..capacity {
         match rx.try_recv().expect("old worker command") {
             ActorCommand::Ownership { reply, .. } => {

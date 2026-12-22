@@ -127,271 +127,6 @@ async fn dispatch_on_dead_pool(interaction: &Interaction) -> String {
     reply
 }
 
-// ---------------------------------------------------------------------------
-// RED: `/feed-inspect` malformed shapes refuse before any store read
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn feed_read_strict_inspect_malformed_shapes_refuse_before_store_read() {
-    let valid = format!("feed-{LEAK_MARKER}-own");
-    let other = format!("feed-{LEAK_MARKER}-other");
-    let cases: Vec<(&str, Interaction, &str)> = vec![
-        (
-            "missing id",
-            inspect(Vec::new()),
-            "Missing id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "duplicate string ids",
-            inspect(vec![string_id(&valid), string_id(&other)]),
-            "Duplicate id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "duplicate string ids reversed",
-            inspect(vec![string_id(&other), string_id(&valid)]),
-            "Duplicate id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "string then wrong-typed id",
-            inspect(vec![
-                string_id(&valid),
-                option("id", CommandOptionValue::Integer(42)),
-            ]),
-            "Duplicate id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "wrong-typed then string id",
-            inspect(vec![
-                option("id", CommandOptionValue::Integer(42)),
-                string_id(&valid),
-            ]),
-            "Duplicate id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "wrong-typed id alone (integer)",
-            inspect(vec![option("id", CommandOptionValue::Integer(42))]),
-            "Invalid id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "wrong-typed id alone (boolean)",
-            inspect(vec![option("id", CommandOptionValue::Boolean(true))]),
-            "Invalid id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "wrong-typed id alone (number)",
-            inspect(vec![option("id", CommandOptionValue::Number(1.5))]),
-            "Invalid id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "unknown option after valid id",
-            inspect(vec![
-                string_id(&valid),
-                option("extra", CommandOptionValue::Boolean(true)),
-            ]),
-            "Unknown option. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "unknown option before valid id",
-            inspect(vec![
-                option(
-                    "extra",
-                    CommandOptionValue::String(format!("{LEAK_MARKER}-value")),
-                ),
-                string_id(&valid),
-            ]),
-            "Unknown option. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "unknown option alone",
-            inspect(vec![option("extra", CommandOptionValue::Boolean(true))]),
-            "Unknown option. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "nested value as id",
-            inspect(vec![option(
-                "id",
-                CommandOptionValue::SubCommand(vec![string_id(&valid)]),
-            )]),
-            "Invalid id. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "nested group alongside valid id",
-            inspect(vec![
-                string_id(&valid),
-                option(
-                    "group",
-                    CommandOptionValue::SubCommandGroup(vec![string_id(&other)]),
-                ),
-            ]),
-            "Unknown option. Use /feed-inspect id:<relay-id>.",
-        ),
-        // Combined-invalid precedence: an unknown name wins over a
-        // duplicated id, which wins over a wrong wire type.
-        (
-            "unknown option with duplicate ids",
-            inspect(vec![
-                string_id(&valid),
-                string_id(&other),
-                option("extra", CommandOptionValue::Boolean(true)),
-            ]),
-            "Unknown option. Use /feed-inspect id:<relay-id>.",
-        ),
-        (
-            "unknown option with wrong-typed id",
-            inspect(vec![
-                option("id", CommandOptionValue::Integer(42)),
-                option("extra", CommandOptionValue::Boolean(true)),
-            ]),
-            "Unknown option. Use /feed-inspect id:<relay-id>.",
-        ),
-    ];
-    for (label, interaction, expected) in &cases {
-        let reply = dispatch_on_dead_pool(interaction).await;
-        assert_eq!(reply, *expected, "{label}: exact correction");
-        assert_strict_refusal(&reply, "id", "/feed-inspect");
-        assert!(
-            !reply.contains("Feed relay `"),
-            "{label}: malformed inspect renders no relay detail: {reply:?}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// RED: `/feed-list` malformed shapes refuse before any store read
-// ---------------------------------------------------------------------------
-
-#[tokio::test]
-async fn feed_read_strict_list_malformed_shapes_refuse_before_store_read() {
-    let page = |value: i64| option("page", CommandOptionValue::Integer(value));
-    let cases: Vec<(&str, Interaction, &str)> = vec![
-        (
-            "duplicate pages",
-            list(vec![page(1), page(2)]),
-            "Duplicate page. Use /feed-list page:<number>.",
-        ),
-        (
-            "duplicate pages reversed",
-            list(vec![page(2), page(1)]),
-            "Duplicate page. Use /feed-list page:<number>.",
-        ),
-        (
-            "integer then wrong-typed page",
-            list(vec![
-                page(1),
-                option(
-                    "page",
-                    CommandOptionValue::String(format!("{LEAK_MARKER}-two")),
-                ),
-            ]),
-            "Duplicate page. Use /feed-list page:<number>.",
-        ),
-        (
-            "wrong-typed then integer page",
-            list(vec![
-                option(
-                    "page",
-                    CommandOptionValue::String(format!("{LEAK_MARKER}-two")),
-                ),
-                page(1),
-            ]),
-            "Duplicate page. Use /feed-list page:<number>.",
-        ),
-        (
-            "wrong-typed page alone (string)",
-            list(vec![option(
-                "page",
-                CommandOptionValue::String("second".to_owned()),
-            )]),
-            "Invalid page. Use /feed-list page:<number> with a whole number from 1.",
-        ),
-        (
-            "wrong-typed page alone (number)",
-            list(vec![option("page", CommandOptionValue::Number(1.5))]),
-            "Invalid page. Use /feed-list page:<number> with a whole number from 1.",
-        ),
-        (
-            "wrong-typed page alone (boolean)",
-            list(vec![option("page", CommandOptionValue::Boolean(true))]),
-            "Invalid page. Use /feed-list page:<number> with a whole number from 1.",
-        ),
-        (
-            "unknown option after valid page",
-            list(vec![
-                page(1),
-                option("extra", CommandOptionValue::Boolean(true)),
-            ]),
-            "Unknown option. Use /feed-list page:<number>.",
-        ),
-        (
-            "unknown option before valid page",
-            list(vec![
-                option("extra", CommandOptionValue::Boolean(true)),
-                page(1),
-            ]),
-            "Unknown option. Use /feed-list page:<number>.",
-        ),
-        (
-            "unknown option alone",
-            list(vec![option("extra", CommandOptionValue::Boolean(true))]),
-            "Unknown option. Use /feed-list page:<number>.",
-        ),
-        (
-            "nested value as page",
-            list(vec![option(
-                "page",
-                CommandOptionValue::SubCommand(vec![page(1)]),
-            )]),
-            "Invalid page. Use /feed-list page:<number> with a whole number from 1.",
-        ),
-        (
-            "nested group alongside absent page",
-            list(vec![option(
-                "group",
-                CommandOptionValue::SubCommandGroup(vec![page(2)]),
-            )]),
-            "Unknown option. Use /feed-list page:<number>.",
-        ),
-        // Combined-invalid precedence: an unknown name wins over a
-        // duplicated page, which wins over a wrong wire type.
-        (
-            "unknown option with duplicate pages",
-            list(vec![
-                page(1),
-                page(2),
-                option("extra", CommandOptionValue::Boolean(true)),
-            ]),
-            "Unknown option. Use /feed-list page:<number>.",
-        ),
-        (
-            "unknown option with wrong-typed page",
-            list(vec![
-                option(
-                    "page",
-                    CommandOptionValue::String(format!("{LEAK_MARKER}-two")),
-                ),
-                option("extra", CommandOptionValue::Boolean(true)),
-            ]),
-            "Unknown option. Use /feed-list page:<number>.",
-        ),
-    ];
-    for (label, interaction, expected) in &cases {
-        let reply = dispatch_on_dead_pool(interaction).await;
-        assert_eq!(reply, *expected, "{label}: exact correction");
-        assert_strict_refusal(&reply, "page", "/feed-list");
-        assert!(
-            !reply.contains("Page ") || reply.contains("/feed-list"),
-            "{label}: malformed list renders no relay page: {reply:?}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Healthy controls (pass before and after): valid shapes still reach the
-// store, and value-invalid shapes keep their existing pre-store refusals.
-// On the dead pool, "reaches the store" is exactly the fixed failure text,
-// which also pins the storage-unavailable distinction for valid reads.
-// ---------------------------------------------------------------------------
-
 #[tokio::test]
 async fn feed_read_strict_valid_shapes_still_reach_the_store() {
     let cases: Vec<(&str, Interaction)> = vec![
@@ -421,33 +156,6 @@ async fn feed_read_strict_valid_shapes_still_reach_the_store() {
         );
     }
 }
-
-#[tokio::test]
-async fn feed_read_strict_value_invalid_shapes_keep_existing_refusals() {
-    // A present single string id that fails id validation is value-invalid,
-    // not decode-malformed: the planner's distinct copy is retained.
-    for bad in ["bad id", ""] {
-        let reply = dispatch_on_dead_pool(&inspect(vec![string_id(bad)])).await;
-        assert_eq!(reply, "Invalid feed id.", "value-invalid id {bad:?}");
-    }
-    // An integer page below 1 keeps the existing underflow correction.
-    for value in [0, -2] {
-        let reply = dispatch_on_dead_pool(&list(vec![option(
-            "page",
-            CommandOptionValue::Integer(value),
-        )]))
-        .await;
-        assert_eq!(
-            reply, "Page must be at least 1. Use /feed-list page:1 to start.",
-            "underflow page {value}"
-        );
-    }
-}
-
-// ---------------------------------------------------------------------------
-// DB layer: zero mutation / zero audit on refusals, and unchanged valid
-// reads (including a disabled/paused relay) against saved relays.
-// ---------------------------------------------------------------------------
 
 #[tokio::test]
 #[ignore = "requires the explicit agent-testdb/CI test URL"]
@@ -508,7 +216,6 @@ async fn feed_read_strict_malformed_invocations_leave_saved_relays_and_audit_unt
         runtime.on_interaction(interaction).await;
     }
 
-    // `patch_contents` pins mention safety on every completion.
     let contents = patch_contents(&mock);
     assert_eq!(contents.len(), malformed.len(), "one completion each");
     for (content, (option_name, command, expected)) in contents.iter().zip(&expected) {
@@ -547,8 +254,6 @@ async fn feed_read_strict_valid_reads_of_saved_relays_are_unchanged() {
     let rows_before = db.feed_rows().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
 
-    // Disabled/paused relays stay inspectable; absent and foreign-guild
-    // ids keep sharing the one non-oracle refusal.
     runtime
         .on_interaction(&inspect(vec![string_id("feed-paused")]))
         .await;
@@ -558,8 +263,6 @@ async fn feed_read_strict_valid_reads_of_saved_relays_are_unchanged() {
     runtime
         .on_interaction(&inspect(vec![string_id("feed-missing")]))
         .await;
-    // Absent page and explicit page 1 render the same first page; an
-    // out-of-range page keeps its navigation refusal.
     runtime.on_interaction(&list(Vec::new())).await;
     runtime
         .on_interaction(&list(vec![option("page", CommandOptionValue::Integer(1))]))

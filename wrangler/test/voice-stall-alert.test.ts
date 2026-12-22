@@ -10,16 +10,6 @@ import {
 import { ALERT_INPUT_LABELS, ALERT_OPTIONAL_INPUT_LABELS, parseAlertScrape } from "../src/metrics-scrape.ts";
 import { metricsBody, metricsLines } from "./fixtures/metrics.ts";
 
-// Acceptance contract: the five emitted voice stall series in
-// docs/observability-event-catalog.md ("Consumed by no alert rule") get
-// pipeline coverage. Four are consumed here: the halt latch pages while 1,
-// the self-heal counter tickets on any increase, the live-not-ready age
-// pages past the host-watchdog 120 s bound, and the queue oldest age
-// tickets past the in-process stuck bound. Queue depth
-// (`two_bot_voice_queue_pending{lane}`) is deliberately unconsumed: depth
-// without age is not a failure signal, so it stays a manual complement
-// with its deferral recorded in the catalog.
-
 const HALTED = "voice_worker_halted";
 const SELF_HEAL = "voice_live_self_heal";
 const NOT_READY = "voice_live_not_ready";
@@ -45,8 +35,6 @@ test("catalog: rule ids match the Rust evidence list, preserve append positions 
   const rustIds = /pub const ALERT_RULE_IDS: \[&str; \d+\] = \[([\s\S]*?)\];/.exec(evidence);
   assert.ok(rustIds, "ALERT_RULE_IDS not found in crates/core/src/evidence.rs");
   assert.deepEqual(RULES.map((r) => r.id), [...rustIds[1]!.matchAll(/"([^"]+)"/g)].map((m) => m[1]!));
-  // The 29-rule historical prefix ends with the prefix-verdict ticket; the
-  // four stall rules append after it without displacing anything.
   assert.equal(RULES[28]?.id, "prefix_trigger_verdict_refusals");
   assert.equal(RULES[29]?.id, HALTED);
   assert.equal(RULES[30]?.id, SELF_HEAL);
@@ -106,8 +94,6 @@ test("scrape validation: the four consumed families are optional-when-present an
       .some((family) => l.startsWith(`${family} `) || l.startsWith(`${family}{`)))
     .join("\n");
   assert.ok(parseAlertScrape(older), "older exposition without the stall family still parses");
-  // Present but malformed fails the whole scrape: a bad row must never
-  // silently hold a rule off or on.
   for (const value of ["NaN", "+Inf", "-1", "0.5", "garbage", "1e20"]) {
     for (const family of [SELF_HEAL_SERIES, NOT_READY_SERIES, STALL_SERIES]) {
       assert.equal(parseAlertScrape(full.replace(`${family} 0`, `${family} ${value}`)), null,
@@ -140,7 +126,6 @@ test("queue depth stays unconsumed: rising depths alone never fire any rule", ()
 });
 
 test("halted latch pages while 1 and clears on a valid 0", () => {
-  // Level-triggered: the first 1 reading pages without a baseline sample.
   const firing = ev([line(HALTED_SERIES, 1)]);
   assert.deepEqual(firing.firing, [HALTED]);
   const held = ev([line(HALTED_SERIES, 1)], firing.state);
@@ -155,7 +140,6 @@ test("halted latch pages while 1 and clears on a valid 0", () => {
   const resolved = transitionMessages(held.firing, cleared.firing);
   assert.equal(resolved.length, 1);
   assert.match(resolved[0]!, new RegExp(`RESOLVED ${HALTED}\\. Build: unknown\\. Logs: `));
-  // A healthy latch never fires, however many quiet samples pass.
   let quiet = ev([line(HALTED_SERIES, 0)]);
   assert.deepEqual(quiet.firing, []);
   quiet = ev([line(HALTED_SERIES, 0)], quiet.state);
@@ -164,12 +148,10 @@ test("halted latch pages while 1 and clears on a valid 0", () => {
 
 test("self-heal counter tickets on any increase, never on the first sample or a reset", () => {
   const heal = (n: number | string) => [line(SELF_HEAL_SERIES, n)];
-  // First sample only stores the baseline, even with a large nonzero count.
   assert.deepEqual(ev(heal(0)).firing, []);
   const baseline = ev(heal(10_000));
   assert.deepEqual(baseline.firing, []);
   assert.equal(baseline.state.voiceLiveSelfHeal, 10_000);
-  // Any increase tickets, however small; each increase is one window verdict.
   const fired = ev(heal(10_001), baseline.state);
   assert.deepEqual(fired.firing, [SELF_HEAL]);
   const ticket = transitionMessages(baseline.firing, fired.firing)[0]!;
@@ -179,7 +161,6 @@ test("self-heal counter tickets on any increase, never on the first sample or a 
   assert.deepEqual(flat.firing, [], "a flat window is a quiet window, not a held ticket");
   assert.match(transitionMessages(fired.firing, flat.firing)[0]!, new RegExp(`RESOLVED ${SELF_HEAL}\\.`));
   assert.deepEqual(ev(heal(10_005), flat.state).firing, [SELF_HEAL], "the next increase tickets again");
-  // A counter that went backwards means the process restarted: re-baseline silently.
   const restart = ev(heal(2), fired.state);
   assert.deepEqual(restart.firing, []);
   assert.equal(restart.state.voiceLiveSelfHeal, 2);
@@ -204,7 +185,6 @@ test("live-not-ready pages past 120 s and clears at or below it", () => {
   const cleared = ev(age(0), climbing.state);
   assert.deepEqual(cleared.firing, []);
   assert.match(transitionMessages(climbing.firing, cleared.firing)[0]!, new RegExp(`RESOLVED ${NOT_READY}\\.`));
-  // A recovered-then-degraded view pages again without a new baseline.
   assert.deepEqual(ev(age(200), cleared.state).firing, [NOT_READY]);
 });
 
@@ -269,9 +249,6 @@ test("self-heal: a missing sample keeps the baseline but posts no window verdict
   const baseline = ev(heal(5));
   const fired = ev(heal(6), baseline.state);
   assert.deepEqual(fired.firing, [SELF_HEAL]);
-  // No window, no verdict: a gap carries no evidence either way, so it holds
-  // the firing ticket (never a RESOLVED) and the baseline survives it. Only
-  // the next valid flat sample proves repairs stopped and resolves once.
   for (const gap of [[], [line(SELF_HEAL_SERIES, "NaN")]] as const) {
     const unknown = ev([...gap], fired.state);
     assert.deepEqual(unknown.firing, [SELF_HEAL], "a gap holds the ticket");
@@ -290,13 +267,10 @@ test("self-heal: a missing sample keeps the baseline but posts no window verdict
 
 test("stall state survives DO reconstruction and reads legacy storage without the new fields", () => {
   const heal = (n: number) => [line(SELF_HEAL_SERIES, n)];
-  // A baseline round-tripped through JSON keeps judging windows.
   let state = ev(heal(40)).state;
   state = ev(heal(40), JSON.parse(JSON.stringify(state))).state;
   assert.deepEqual(state.firing, []);
   assert.deepEqual(ev(heal(41), JSON.parse(JSON.stringify(state))).firing, [SELF_HEAL]);
-  // Storage written before these rules existed has none of their fields: the
-  // first counter sample is a baseline, while level latches judge at once.
   const legacy = {
     firing: [] as string[], rest429: 0, restTotal: 0, poolStreak: 0, dbErrors: 0,
     sendBlocked: 0, sendBlockedStreak: 0, voiceOps: 0, voiceFailures: 0,
@@ -325,15 +299,12 @@ test("the new rules do not disturb unrelated rules sharing the same scrape", () 
 });
 
 test("the live-not-ready evidence flag is true only for a current valid age sample", () => {
-  // The keepalive freezes the remediation scope on this flag, so it must
-  // track the sample itself, not the (possibly retained) firing state.
   assert.equal(ev([line(NOT_READY_SERIES, 0)]).voiceLiveNotReadyEvidence, true);
   assert.equal(ev([line(NOT_READY_SERIES, 121)]).voiceLiveNotReadyEvidence, true);
   assert.equal(ev([]).voiceLiveNotReadyEvidence, false);
   for (const malformed of ["-1", "1.5", "NaN"]) {
     assert.equal(ev([line(NOT_READY_SERIES, malformed)]).voiceLiveNotReadyEvidence, false, `age ${malformed}`);
   }
-  // Retained firing carries no evidence: the alert holds, the flag stays false.
   const fired = ev([line(NOT_READY_SERIES, 121)]);
   const held = ev([], fired.state);
   assert.deepEqual(held.firing, [NOT_READY]);

@@ -49,8 +49,6 @@ impl InternalChannelRequest {
         };
         let actor_id = require_snowflake(body, "actor_id")?.to_owned();
         let channel_id = require_snowflake(body, "channel_id")?.to_owned();
-        // Tighten the legacy shape check to canonical, nonzero u64 identities:
-        // ledger keys and REST identities must never refer to different channels.
         for id in [&actor_id, &channel_id] {
             if !canonical_id(id) {
                 return Err(error(ErrorCode::Malformed, "invalid Discord id"));
@@ -221,7 +219,6 @@ impl InternalChannelExecutor {
             action: request.action,
             actor: actor.clone(),
             target: None,
-            // Channel verbs skip member hierarchy entirely.
             bot_highest_role_position: 0,
             reason: request.reason.clone(),
             duration_seconds: None,
@@ -318,7 +315,6 @@ impl InternalChannelExecutor {
                 .to_string(),
             created_at: now.to_owned(),
         };
-        // Read-only failures are always proven pre-mutation, even timeouts.
         let current = match self
             .discord
             .get_guild_channel_overwrite(&request.channel_id, &self.config.guild_id)
@@ -447,8 +443,6 @@ impl InternalChannelExecutor {
                 let record = match self.store.get_lockdown(&request.channel_id).await {
                     Ok(record) => record,
                     Err(failure) => {
-                        // Recovery lookup is read-only: preserve any seed, but
-                        // atomically release both reservations before returning.
                         self.abort(&ticket, &audit, None).await?;
                         return Err(database_error(failure));
                     }
@@ -645,8 +639,6 @@ fn discord_error(failure: DiscordError) -> ActionError {
         DiscordError::Timeout => ErrorCode::UpstreamTimeout,
         DiscordError::RateLimited => ErrorCode::RateLimited,
         DiscordError::Unavailable(_) => ErrorCode::DiscordUnavailable,
-        // Local guard refusals never reached the wire: a dead token is an
-        // outage, any other refusal is a retryable local pause.
         DiscordError::Guard(GuardError::TokenInvalid) => ErrorCode::DiscordUnavailable,
         DiscordError::Guard(_) => {
             return error(ErrorCode::RateLimited, failure.to_string()).with_retry_after(1);

@@ -15,8 +15,6 @@ type Approval = Parameters<ReturnType<typeof bindStagingAutomodDeploymentTranspo
 type BoundAuthority = typeof boundStagingAutomodAuthority<AuthorityContext, Approval["issuedLease"], Approval["action"], Approval>;
 type Providers = Readonly<{
   authority: Parameters<BoundAuthority>[0];
-  // Only an authenticated caller can prepare. Durable confirmation uses the
-  // separate, read-only authority deadline below.
   prepareLease?: (context: AuthorityContext) => Promise<void>;
   readWorker: () => TransportInputs[0];
   readInventory: TransportInputs[1];
@@ -36,11 +34,6 @@ function admitted(context: Context | undefined): context is Context {
     && typeof context.runId === "string" && /^[1-9][0-9]{0,19}$/.test(context.runId);
 }
 
-/** Dormant entry for the authenticated protected staging job. Supply options
- * from trusted job state and use readWorker only to obtain local bindings.
- * Authenticate the inventory against its producer's workflow SHA and run ID
- * in readInventory. Invoke the exact private instance identified by the transport.
- */
 export async function runStagingAutomodRehearsal(
   options: Readonly<{ enabled?: boolean; context?: Context }>, providers: Providers,
 ) {
@@ -52,8 +45,6 @@ export async function runStagingAutomodRehearsal(
   if (providers.prepareLease) {
     try { await providers.prepareLease(expected); }
     catch {
-      // An interrupted acquisition can already be durable. Read the exact
-      // issued lease independently before approving either action.
     }
   }
   const inputs = await readStagingAutomodJobInputs(expected, boundStagingAutomodAuthority(providers.authority));

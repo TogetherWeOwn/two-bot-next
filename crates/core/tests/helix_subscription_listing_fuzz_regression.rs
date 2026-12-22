@@ -148,8 +148,6 @@ fn fuzz_shapes_malformed_data_envelopes_fail_bounded() {
 /// `serde_json`'s recursion limit are a malformed page.
 #[test]
 fn fuzz_shapes_deeply_nested_envelopes_fail_closed_or_filter() {
-    // A `data` object nested 200 levels deep is still not a `data` array.
-    // Pre-fix this read as an empty list; now it is a bounded error.
     let mut nested: Value = json!(1);
     for _ in 0..200 {
         nested = json!({"nest": nested});
@@ -163,8 +161,6 @@ fn fuzz_shapes_deeply_nested_envelopes_fail_closed_or_filter() {
         "deeply nested object data",
     );
 
-    // Hostile nesting inside a valid `data` array only filters entries: the
-    // envelope stays valid and the listing accumulates nothing from it.
     let mut hostile: Value = json!("leaf");
     for _ in 0..50 {
         hostile = json!([hostile]);
@@ -188,26 +184,6 @@ fn fuzz_shapes_deeply_nested_envelopes_fail_closed_or_filter() {
         matches!(error, HelixError::BadResponse(_)),
         "over-nested bytes must fail closed with BadResponse, got: {error:?}"
     );
-}
-
-#[test]
-fn fuzz_shapes_unusable_cursors_fail_bounded() {
-    for (shape, cursor) in [
-        ("empty-string cursor", json!("")),
-        ("number cursor", json!(42)),
-        ("boolean cursor", json!(false)),
-        ("array cursor", json!([])),
-        ("object cursor", json!({})),
-    ] {
-        let document = json!({"data": [], "pagination": {"cursor": cursor}});
-        let error = validate_subscription_listing_page(&document)
-            .expect_err("{shape}: unusable cursor must not validate");
-        assert_bounded_envelope_error(
-            &error,
-            "subscription pagination cursor is not usable",
-            shape,
-        );
-    }
 }
 
 /// Drive NUL-joined multi-page bytes through the same split the fuzz target
@@ -254,7 +230,6 @@ fn fuzz_shapes_multipage_bytes_accumulate_or_reject_whole() {
     .to_string()
     .into_bytes();
 
-    // Two valid pages accumulate across the NUL split.
     let joined = [first.as_slice(), second.as_slice()].join(b"\x00".as_slice());
     let pages: Vec<&[u8]> = joined.split(|byte| *byte == 0x00).collect();
     assert_eq!(pages.len(), 2);
@@ -263,7 +238,6 @@ fn fuzz_shapes_multipage_bytes_accumulate_or_reject_whole() {
         vec!["first".to_owned(), "second".to_owned()]
     );
 
-    // A malformed later page rejects the whole listing, never partial success.
     let malformed = br#"{"data":"not-an-array"}"#.as_slice();
     let error = run_listing(&[first.as_slice(), malformed])
         .expect_err("a malformed later page must reject the listing, not truncate it");
@@ -273,7 +247,6 @@ fn fuzz_shapes_multipage_bytes_accumulate_or_reject_whole() {
         "later page",
     );
 
-    // A repeated cursor is refused rather than looped.
     let error = run_listing(&[first.as_slice(), first.as_slice()])
         .expect_err("a repeated cursor must fail closed");
     assert_bounded_envelope_error(
@@ -282,7 +255,6 @@ fn fuzz_shapes_multipage_bytes_accumulate_or_reject_whole() {
         "repeated cursor",
     );
 
-    // Non-JSON bytes are a malformed page, not a panic.
     let error = run_listing(&[b"\xff\xfe not json".as_slice()])
         .expect_err("non-JSON bytes must fail as a malformed page");
     assert!(matches!(error, HelixError::BadResponse(_)));

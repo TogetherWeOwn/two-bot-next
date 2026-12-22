@@ -52,8 +52,6 @@ os.execv(sys.argv[1], [sys.argv[1], 'backup'])
         .env("TWO_DATABASE_TLS", "local-only")
         .env("TWO_BACKUP_DIR", dir)
         .env("TWO_BACKUP_KEEP", "2")
-        // A local marker, not a bucket/network command. The CLI appends the
-        // backup path; it must never invoke this after a failed dump.
         .env(
             "TWO_BACKUP_UPLOAD_CMD",
             format!("/usr/bin/touch {}", marker.display()),
@@ -76,7 +74,6 @@ fn candidates(dir: &Path) -> Vec<PathBuf> {
 }
 
 fn drill_latest(dir: &Path) -> PathBuf {
-    // Same selector as the shipped restore drill, replacing only its directory.
     let output = Command::new("/usr/bin/bash")
         .args([
             "-o",
@@ -94,7 +91,6 @@ fn drill_latest(dir: &Path) -> PathBuf {
 }
 
 fn save_output(dir: &Path, label: &str, output: &Output) {
-    // Preserve fault evidence in run scratch even if a later assertion fails.
     std::fs::write(
         dir.join(format!("{label}.result.txt")),
         format!(
@@ -129,8 +125,6 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
     let backups = dir.join("backups");
     std::fs::create_dir(&backups).unwrap();
     let marker = dir.join("upload-invoked");
-    // Only the supplied test principal; a connection error aborts without any
-    // credential search or fallback. The schema lives in this new dedicated DB.
     let pool = sqlx::PgPool::connect(&url)
         .await
         .expect("given test DB credential");
@@ -139,8 +133,6 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
         .await
         .unwrap();
     for table in dump_file::DUMP_TABLES {
-        // Audited identifiers come exclusively from the production allowlist.
-        // This compact fixture supports every owned table's stable ORDER BY.
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP TABLE IF EXISTS {table}")))
             .execute(&pool)
             .await
@@ -156,14 +148,12 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
         .await
         .unwrap();
     }
-    // Incompressible enough that both gzip writes and final output exceed 500.
     sqlx::query("INSERT INTO events (guild_id, body) SELECT 'g', string_agg(md5(i::text), '') FROM generate_series(1, 1000) AS i")
         .execute(&pool).await.unwrap();
     let previous = backups.join("two-funnel-previous.ndjson.gz");
     dump::dump(&pool, &previous).await.unwrap();
     let saved = std::fs::read(&previous).unwrap();
     assert!(saved.len() > 500);
-    // An additional valid recovery point proves the failed CLI doesn't prune.
     let older = backups.join("two-funnel-older.ndjson.gz");
     dump::dump(&pool, &older).await.unwrap();
     let baseline = candidates(&backups);
@@ -216,7 +206,6 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
         dump_file::inspect(&path).unwrap();
     }
 
-    // Source-budget refusal must take the same no-prune/no-upload CLI path.
     sqlx::query("UPDATE events SET body = $1")
         .bind("x".repeat(dump_file::MAX_DUMP_LINE_BYTES as usize + 1))
         .execute(&pool)
@@ -262,8 +251,6 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
     for path in orphaned {
         assert!(path.exists(), "retention must ignore crash temporaries");
     }
-    // Empty events still refuse semantic acceptance, retaining every previous
-    // archive and never reaching upload, even though the envelope is valid v4.
     let empty_backups = dir.join("empty-events");
     std::fs::create_dir(&empty_backups).unwrap();
     for name in ["first", "second", "third"] {
@@ -291,8 +278,6 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
     assert_eq!(candidates(&empty_backups).len(), 4);
     std::fs::remove_dir_all(empty_backups).unwrap();
 
-    // The actual CLI must warn about v3's absent newer tables even in a
-    // file-only dry run. No restore URL, credentials or database probe supplied.
     let legacy = dir.join("legacy-v3.ndjson.gz");
     let mut encoder = dump_file::new_encoder();
     for line in include_str!("fixtures/legacy-v3-native.ndjson").lines() {
@@ -319,7 +304,6 @@ async fn cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dum
     assert!(stderr.contains("singleton resets to zero"));
     std::fs::remove_file(legacy).unwrap();
     pool.close().await;
-    // Keep the bounded textual evidence above; remove only test backup files.
     std::fs::remove_dir_all(backups).unwrap();
     std::fs::remove_file(marker).unwrap();
 }

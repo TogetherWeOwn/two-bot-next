@@ -56,9 +56,6 @@ const UNPROVEN: [Evidence; 8] = [
     Evidence::WrongType,
 ];
 
-// A cached channel id must not authorize a later DELETE after the channel's
-// ownership/privacy evidence changes. The same pending row can close once the
-// full proof is restored, without transcript capture or duplicate creation.
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI service container"]
 async fn cleanup_pending_open_rollback_revalidates_proof_on_each_retry() {
@@ -91,8 +88,6 @@ async fn cleanup_pending_open_rollback_revalidates_proof_on_each_retry() {
             .record_channel("rollback", "600")
             .await
             .unwrap();
-        // Crash after controls failed and cleanup was durably scheduled. No
-        // saved close/transcript exists: this is specifically open rollback.
         sqlx::query("UPDATE tickets SET status='cleanup_pending' WHERE id='rollback'")
             .execute(&db.pool)
             .await
@@ -225,8 +220,6 @@ async fn recover_open(evidence: Evidence) -> Vec<String> {
     failures
 }
 
-// Moving proof validation after ensure_controls would expose controls in a
-// foreign/reparented/public channel even though the persisted row is Open.
 #[tokio::test]
 #[ignore = "requires agent-testdb or CI service container"]
 async fn open_missing_controls_refuses_unproven_receipts_before_posting() {

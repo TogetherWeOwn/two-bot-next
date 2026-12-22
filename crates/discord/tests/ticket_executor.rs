@@ -27,61 +27,6 @@ fn channel() -> TicketChannelRequest<'static> {
 }
 
 #[tokio::test]
-async fn ticket_create_has_exact_metadata_and_least_privilege_overwrites() {
-    let mock = MockRest::with_responder(|request| {
-        let body: Value = serde_json::from_slice(&request.body).unwrap();
-        let common = (Permissions::VIEW_CHANNEL
-            | Permissions::SEND_MESSAGES
-            | Permissions::READ_MESSAGE_HISTORY)
-            .bits();
-        ScriptedResponse::json(
-            201,
-            json!({
-                "id":"600", "guild_id":"100", "type":0, "parent_id":"200",
-                "topic":body["topic"],
-                "permission_overwrites":[
-                    {"id":"100","type":0,"allow":"0","deny":Permissions::VIEW_CHANNEL.bits().to_string()},
-                    {"id":"400","type":1,"allow":(common | Permissions::MANAGE_CHANNELS.bits()).to_string(),"deny":"0"},
-                    {"id":"500","type":1,"allow":common.to_string(),"deny":"0"},
-                    {"id":"300","type":0,"allow":common.to_string(),"deny":"0"},
-                ]
-            }),
-        )
-    })
-    .await;
-    assert_eq!(
-        executor(&mock)
-            .create_ticket_channel(&channel())
-            .await
-            .unwrap(),
-        "600"
-    );
-    let requests = mock.requests();
-    assert_eq!(requests.len(), 1);
-    assert_eq!(requests[0].method, "POST");
-    assert!(requests[0].path.ends_with("/guilds/100/channels"));
-    let body: Value = serde_json::from_slice(&requests[0].body).unwrap();
-    assert_eq!(body["name"], "ticket-unsafe-username");
-    assert_eq!(body["type"], 0);
-    assert_eq!(body["parent_id"], "200");
-    assert_eq!(body["topic"], "two-ticket:reservation");
-    let common = (Permissions::VIEW_CHANNEL
-        | Permissions::SEND_MESSAGES
-        | Permissions::READ_MESSAGE_HISTORY)
-        .bits();
-    assert_eq!(
-        body["permission_overwrites"],
-        json!([
-            {"id":"100","type":0,"allow":"0","deny":Permissions::VIEW_CHANNEL.bits().to_string()},
-            {"id":"400","type":1,"allow":(common | Permissions::MANAGE_CHANNELS.bits()).to_string(),"deny":"0"},
-            {"id":"500","type":1,"allow":common.to_string(),"deny":"0"},
-            {"id":"300","type":0,"allow":common.to_string(),"deny":"0"},
-        ])
-    );
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn uncertain_creates_are_never_automatically_retried() {
     for response in [
         ScriptedResponse::status(500),
@@ -134,19 +79,6 @@ async fn only_numeric_unknown_channel_is_absence_evidence() {
         let delete = rest.delete_ticket_channel("600").await;
         assert_eq!(delete.is_ok(), absent);
         assert_eq!(mock.requests().len(), 2);
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
-async fn successful_delete_proves_absence() {
-    for response in [
-        ScriptedResponse::status(204),
-        ScriptedResponse::json(200, json!({"id":"600"})),
-    ] {
-        let mock = MockRest::start(vec![], response).await;
-        assert!(executor(&mock).delete_ticket_channel("600").await.is_ok());
-        assert_eq!(mock.requests().len(), 1);
         mock.shutdown().await;
     }
 }

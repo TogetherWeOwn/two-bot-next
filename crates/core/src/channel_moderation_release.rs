@@ -92,7 +92,6 @@ impl ChannelModerationStore {
         let claim_token = Secret::new(row.get::<String, _>("claim_token"));
         let mut claim: Value = serde_json::from_str(row.get::<&str, _>("claim_json"))
             .map_err(|_| sqlx::Error::InvalidArgument("invalid lane inspection".to_owned()))?;
-        // Hash a structured, unambiguous snapshot, not a concatenation of inputs.
         let fingerprint = json!([
             guild_id,
             channel_id,
@@ -151,7 +150,6 @@ impl ChannelModerationStore {
         if removed.rows_affected() != 1 {
             return Ok(None);
         }
-        // The erased request hash makes claim() refuse every reuse of this key.
         let result = json!({
             "text": "An operator reconciled and released this attempt; no Discord mutation was retried.",
             "outcome": "operator_released",
@@ -175,7 +173,6 @@ impl ChannelModerationStore {
         .fetch_optional(&mut *tx)
         .await?;
         let Some(retired) = retired else {
-            // Dropping the transaction rolls back the lane deletion too.
             return Ok(None);
         };
         let metadata = json!({
@@ -184,7 +181,6 @@ impl ChannelModerationStore {
             "database_login": retired.get::<String, _>("database_login"),
             "recovery_seed": "untouched",
         });
-        // No ON CONFLICT suppression: an absent audit must never free the lane.
         let audit_id: String = sqlx::query_scalar(
             "INSERT INTO moderation_audit
                (request_id, guild_id, actor_id, action, target_id, channel_id, reason,

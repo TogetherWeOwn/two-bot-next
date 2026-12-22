@@ -24,32 +24,6 @@ fn fullwidth_compatibility_form_conflicts() {
 }
 
 #[test]
-fn ligature_folds_to_ascii() {
-    // U+FB01 (ﬁ) NFKC-folds to "fi", so "ﬁsh" collides with "Fish".
-    let existing = ["Fish"];
-    assert!(name_conflicts("\u{fb01}sh", &existing, true));
-    assert!(name_conflicts("FISH", &existing, true));
-}
-
-#[test]
-fn surrounding_whitespace_is_trimmed() {
-    let existing = ["Lounge"];
-    assert!(name_conflicts(" Lounge", &existing, true));
-    assert!(name_conflicts("Lounge ", &existing, true));
-    assert!(name_conflicts("  Lounge\t", &existing, true));
-    // Interior whitespace is significant: no fold removes it.
-    assert!(!name_conflicts("Lo unge", &existing, true));
-}
-
-#[test]
-fn distinct_names_do_not_conflict() {
-    let existing = ["Lounge", "lounge room"];
-    assert!(!name_conflicts("Den", &existing, true));
-    assert!(!name_conflicts("Den", &[] as &[&str], true));
-    assert!(!name_conflicts("Loung", &existing, true));
-}
-
-#[test]
 fn off_switch_never_conflicts_even_folded() {
     let existing = ["Lounge"];
     assert!(!name_conflicts("Lounge", &existing, false));

@@ -96,8 +96,6 @@ async fn rejected_commit_requeues_play_and_voice_for_exact_retry() {
         .await
         .expect("remove only the fixture fault");
 
-    // No new observations: the retry must recover the drained interval,
-    // retain its voice overlap and extend the same play carry to its clock.
     assert_eq!(
         persist_guild(pool, &collector, GUILD, 60 * MIN, T0 + 35 * MIN)
             .await

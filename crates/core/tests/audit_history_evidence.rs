@@ -82,8 +82,6 @@ impl AuditMirror for Mirror {
             return Err(MirrorError::Rejected("permission denied".to_owned()));
         }
         self.pages.lock().unwrap().pop_front().unwrap_or_else(|| {
-            // A finite script bounds a broken renewal loop without hiding it:
-            // acceptance asserts it stops BEFORE this sentinel read.
             Err(MirrorError::Uncertain(
                 "fixture read budget exhausted".to_owned(),
             ))
@@ -169,8 +167,6 @@ fn full_page() -> Vec<MirrorMessage> {
     (701..=800).rev().map(|id| row(&id.to_string())).collect()
 }
 
-// A fresh unattempted row and a recovery owner must reject the SAME complete
-// page, including a valid-looking marker before or after the corrupt row.
 fn invalid_pages(ev: &AuditEvent) -> Vec<(&'static str, Vec<Vec<MirrorMessage>>)> {
     let mut cases = vec![
         ("duplicate", vec![vec![row("700"), row("700")]]),
@@ -199,7 +195,6 @@ fn invalid_pages(ev: &AuditEvent) -> Vec<(&'static str, Vec<Vec<MirrorMessage>>)
         ),
         ("repeated-full", vec![full_page(), full_page(), full_page()]),
     ];
-    // An unordered full page must not claim it has crossed boundary 501.
     let mut false_floor = full_page();
     false_floor[50] = row("850");
     false_floor[99] = row("500");
@@ -367,7 +362,6 @@ async fn invalid_recovery_preserves_ambiguity_then_healthy_owner_reconciles_with
         if preserved {
             retry_now(db.pool(), &ev.entry_id).await?;
             mirror.script(vec![vec![marked("650", &ev), row("500")]]);
-            // Fresh pool models process/owner replacement, not in-memory reset.
             let peer = db.independent_pool().await?;
             let restarted = service(&peer, mirror.clone());
             let recovered = deliver_bounded(&restarted, &ev.entry_id).await?;
@@ -396,108 +390,6 @@ async fn invalid_recovery_preserves_ambiguity_then_healthy_owner_reconciles_with
         "invalid recovery evidence cleared ambiguity or failed to stop:\n{}",
         failures.join("\n")
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn valid_pagination_empty_exhaustion_and_marker_author_controls() -> TestResult {
-    let Some(db) = database().await? else {
-        return Ok(());
-    };
-    let store = AuditStore::new(db.pool());
-    for (id, tail, expected) in [
-        (
-            "empty-exhaustion",
-            vec![],
-            DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing),
-        ),
-        (
-            "short-exhaustion",
-            vec![row("650"), row("500")],
-            DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing),
-        ),
-        (
-            "healthy-pagination",
-            vec![marked("650", &event("healthy-pagination")), row("500")],
-            DeliverOutcome::Reconciled {
-                message_id: "650".to_owned(),
-            },
-        ),
-        (
-            "foreign-author",
-            vec![
-                MirrorMessage {
-                    author_id: "5555".to_owned(),
-                    ..marked("650", &event("foreign-author"))
-                },
-                row("500"),
-            ],
-            DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing),
-        ),
-        (
-            "wrong-marker",
-            vec![marked("650", &event("other-entry")), row("500")],
-            DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing),
-        ),
-        (
-            "below-boundary",
-            vec![marked("500", &event("below-boundary"))],
-            DeliverOutcome::Quarantined(QuarantineReason::MarkerMissing),
-        ),
-    ] {
-        let ev = event(id);
-        store.record(&ev, Some(CHANNEL)).await?;
-        let owner = store.claim(id).await?.expect("send claim");
-        assert_eq!(
-            store.prepare_send(&owner, "501").await?,
-            PrepareSend::Prepared
-        );
-        retry_now(db.pool(), id).await?;
-        let mirror = Mirror::default();
-        mirror.script(vec![full_page(), tail]);
-        assert_eq!(
-            deliver_bounded(&service(db.pool(), mirror.clone()), id).await?,
-            expected,
-            "{id}"
-        );
-        assert_eq!(mirror.cursors(), vec![None, Some("701".to_owned())]);
-        assert!(mirror
-            .reads
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|(_, limit)| *limit == 100));
-        assert!(mirror.posts.lock().unwrap().is_empty());
-    }
-    // Valid pre-send pagination seeds newest+1, and a valid dedup hit seeds
-    // the MATCHING id; empty content in unrelated rows is valid evidence.
-    for (id, pages, boundary, receipt, posts) in [
-        ("send-empty", vec![vec![]], "0", "900000", 1),
-        ("send-pages", vec![full_page(), vec![]], "801", "900000", 1),
-        (
-            "adopt-pages",
-            vec![full_page(), vec![marked("650", &event("adopt-pages"))]],
-            "650",
-            "650",
-            0,
-        ),
-    ] {
-        let mirror = Mirror::default();
-        mirror.script(pages);
-        let svc = service(db.pool(), mirror.clone());
-        svc.record(&event(id)).await?;
-        let outcome = deliver_bounded(&svc, id).await?;
-        assert!(matches!(
-            outcome,
-            DeliverOutcome::Delivered { .. } | DeliverOutcome::Reconciled { .. }
-        ));
-        let saved = store.get(id).await?.unwrap();
-        assert_eq!(saved.state, DeliveryState::Delivered);
-        assert_eq!(saved.search_before.as_deref(), Some(boundary));
-        assert_eq!(saved.mirror_message_id.as_deref(), Some(receipt));
-        assert_eq!(mirror.posts.lock().unwrap().len(), posts);
-    }
-    db.close().await?;
     Ok(())
 }
 

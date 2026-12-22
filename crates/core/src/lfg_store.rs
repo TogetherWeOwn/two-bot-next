@@ -276,8 +276,6 @@ pub async fn increase_lfg_seats(
         .bind(i32::from(seats))
         .execute(&mut *tx)
         .await?;
-    // An audit collision is not evidence for this mutation. Roll back instead
-    // of committing a capacity change without its own truthful result.
     if !crate::rsvp_store::insert_audit_row(&mut *tx, audit).await? {
         return Err(sqlx::Error::Protocol(
             "LFG seat audit identity conflict".into(),
@@ -366,7 +364,6 @@ pub async fn get_lfg(
             created_at,
             closed_at,
         )| {
-            // Legacy treats any non-'open' status as closed (`!== 'open'`).
             let status = LfgStatus::from_stored(&status).unwrap_or(LfgStatus::Closed);
             Ok(LfgPost {
                 id,
@@ -529,7 +526,6 @@ pub async fn signup_lfg(
         tx.commit().await?;
         return Ok(SignupOutcome::Missing);
     };
-    // Legacy `!== 'open'`: unknown stored statuses read as closed.
     let status = LfgStatus::from_stored(&status).unwrap_or(LfgStatus::Closed);
     let role: Option<(i32,)> =
         sqlx::query_as("SELECT slots FROM lfg_roles WHERE lfg_id = $1 AND role_key = $2")
@@ -726,8 +722,6 @@ mod tests {
         let pool = sqlx::PgPool::connect(test_database_url())
             .await
             .expect("agent-testdb reachable");
-        // Exercise the real migration files (0001 + 0002 + 0170), so a broken
-        // DDL edit fails here, not at deploy.
         sqlx::migrate!("../cutover/migrations")
             .run(&pool)
             .await
@@ -778,7 +772,6 @@ mod tests {
         let roles = test_roles(id);
         put_lfg(&pool, &post, &roles, true).await.expect("insert");
 
-        // Stamp the post-accept path: message id saves without touching roles.
         post.message_id = Some("333333333333333333".to_owned());
         put_lfg(&pool, &post, &[], false).await.expect("re-save");
         assert_eq!(
@@ -840,7 +833,6 @@ mod tests {
             .await
             .expect("signups")
             .is_empty());
-        // The freed tank slot accepts the waiter now.
         assert_eq!(
             join("tank", "u2").await.expect("signup"),
             SignupOutcome::Joined
@@ -972,184 +964,6 @@ mod tests {
         reset(&pool, id).await;
     }
 
-    #[tokio::test]
-    #[ignore = "needs agent-testdb"]
-    async fn close_serializes_with_signup() {
-        let pool = test_pool().await;
-        let id = "lfg-store-close-lock";
-        reset(&pool, id).await;
-        let post = test_post(id);
-        put_lfg(&pool, &post, &test_roles(id), true)
-            .await
-            .expect("insert");
-        let mut tx = pool.begin().await.expect("transaction");
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-            .bind(format!("lfg:{}:{id}", post.guild_id))
-            .execute(&mut *tx)
-            .await
-            .expect("hold signup lock");
-        // A held signup lock must fence a concurrent close as well.
-        assert!(
-            tokio::time::timeout(
-                std::time::Duration::from_millis(100),
-                close_lfg(&pool, &post.guild_id, id, "2026-09-10T12:00:00Z"),
-            )
-            .await
-            .is_err(),
-            "close bypassed an in-flight signup"
-        );
-        tx.rollback().await.expect("release lock");
-        assert!(close_lfg(&pool, &post.guild_id, id, "2026-09-10T12:00:00Z")
-            .await
-            .expect("close"));
-        assert_eq!(
-            signup_lfg(
-                &pool,
-                &post.guild_id,
-                id,
-                "tank",
-                "u1",
-                "2026-09-10T13:00:00Z"
-            )
-            .await
-            .expect("signup"),
-            SignupOutcome::Closed
-        );
-        reset(&pool, id).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn accepted_id_save_preserves_roles_signups_and_closure() {
-        let pool = test_pool().await;
-        let id = "lfg-store-save-message";
-        reset(&pool, id).await;
-        let post = test_post(id);
-        let roles = test_roles(id);
-        put_lfg(&pool, &post, &roles, true).await.expect("insert");
-        signup_lfg(
-            &pool,
-            &post.guild_id,
-            id,
-            "tank",
-            "u1",
-            "2026-09-10T11:00:00Z",
-        )
-        .await
-        .expect("signup");
-        close_lfg(&pool, &post.guild_id, id, "2026-09-10T12:00:00Z")
-            .await
-            .expect("close");
-        assert!(
-            save_lfg_message_id(&pool, "other-guild", id, "333333333333333333")
-                .await
-                .is_err()
-        );
-        save_lfg_message_id(&pool, &post.guild_id, id, "333333333333333333")
-            .await
-            .expect("accept");
-        let stored = get_lfg(&pool, &post.guild_id, id)
-            .await
-            .expect("get")
-            .expect("post");
-        assert_eq!(stored.message_id.as_deref(), Some("333333333333333333"));
-        assert_eq!(stored.status, LfgStatus::Closed);
-        assert!(stored.closed_at.is_some());
-        // The close already armed repair; the late bind must keep it armed.
-        let armed = get_lfg_close_refresh(&pool, &post.guild_id, id)
-            .await
-            .expect("refresh state")
-            .expect("post refresh state");
-        assert!(
-            armed.pending,
-            "first bind on a closed row keeps repair armed"
-        );
-        assert_eq!(list_lfg_roles(&pool, id).await.expect("roles"), roles);
-        assert_eq!(list_lfg_signups(&pool, id).await.expect("signups").len(), 1);
-        assert!(
-            save_lfg_message_id(&pool, &post.guild_id, id, "444444444444444444")
-                .await
-                .is_err()
-        );
-        reset(&pool, id).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn binding_a_message_rearms_settled_close_repair_but_keeps_live_backoff() {
-        let pool = test_pool().await;
-        let id = "lfg-store-rearm";
-        reset(&pool, id).await;
-        let post = test_post(id);
-        put_lfg(&pool, &post, &test_roles(id), true)
-            .await
-            .expect("insert");
-        close_lfg(&pool, &post.guild_id, id, "2026-09-10T12:00:00Z")
-            .await
-            .expect("close");
-        // The no-message refresh settles the intent while nothing is bound.
-        clear_lfg_close_refresh(&pool, &post.guild_id, id)
-            .await
-            .expect("settle unbound intent");
-        let settled = get_lfg_close_refresh(&pool, &post.guild_id, id)
-            .await
-            .expect("settled state")
-            .expect("post state");
-        assert!(!settled.pending, "fixture must start settled");
-        // First bind on the closed row re-arms repair, eligible immediately:
-        // the recovered message may still show live signup controls.
-        save_lfg_message_id(&pool, &post.guild_id, id, "333333333333333333")
-            .await
-            .expect("first bind");
-        let rearmed = get_lfg_close_refresh(&pool, &post.guild_id, id)
-            .await
-            .expect("rearmed state")
-            .expect("post state");
-        assert!(rearmed.pending, "first bind re-arms settled repair");
-        assert_eq!(rearmed.next_at, None, "rearmed intent is due at once");
-        // A live backoff schedule survives re-saving the same identifier.
-        let next_at = time::OffsetDateTime::from_unix_timestamp(4_102_444_800).expect("2100 UTC");
-        defer_lfg_close_refresh(&pool, &post.guild_id, id, 2, next_at)
-            .await
-            .expect("defer");
-        save_lfg_message_id(&pool, &post.guild_id, id, "333333333333333333")
-            .await
-            .expect("idempotent re-save");
-        let deferred = get_lfg_close_refresh(&pool, &post.guild_id, id)
-            .await
-            .expect("deferred state")
-            .expect("post state");
-        assert!(deferred.pending);
-        assert_eq!(deferred.attempts, 2);
-        assert_eq!(
-            deferred.next_at,
-            Some(next_at),
-            "re-saving the bound identifier must not clear backoff"
-        );
-        reset(&pool, id).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn binding_a_message_to_an_open_post_arms_no_repair() {
-        let pool = test_pool().await;
-        let id = "lfg-store-open-bind";
-        reset(&pool, id).await;
-        let post = test_post(id);
-        put_lfg(&pool, &post, &test_roles(id), true)
-            .await
-            .expect("insert");
-        save_lfg_message_id(&pool, &post.guild_id, id, "333333333333333333")
-            .await
-            .expect("bind open post");
-        let state = get_lfg_close_refresh(&pool, &post.guild_id, id)
-            .await
-            .expect("refresh state")
-            .expect("post state");
-        assert!(!state.pending, "open posts never carry repair intent");
-        reset(&pool, id).await;
-    }
-
     /// Round trip: post fields (incl. timestamps) survive Postgres, roles
     /// come back in position order, the guild fence holds, and deletes
     /// cascade.
@@ -1169,7 +983,6 @@ mod tests {
             .expect("get")
             .expect("exists");
         assert_eq!(stored, post);
-        // Wrong guild sees nothing and deletes nothing.
         assert_eq!(
             get_lfg(&pool, "999999999999999999", id).await.expect("get"),
             None

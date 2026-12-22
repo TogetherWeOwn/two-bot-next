@@ -1,7 +1,7 @@
 //! Fixed inputs and expected values for the control contract tests.
 use std::time::Duration;
 
-use music_core::{autoplay::*, control::*, lease::Session, listen::*, queue::Limits};
+use music_core::{autoplay::*, control::*, lease::Session, queue::Limits};
 
 pub const LENGTH: Duration = Duration::from_secs(30);
 pub const LIMITS: Limits = Limits {
@@ -198,16 +198,3 @@ pub const MAC_CASES: [(Envelope<'static>, Direction, u64, bool, bool); 8] = [
         false,
     ),
 ];
-pub const LISTEN: ListenPayload<'static> = ListenPayload {
-    listened_at: None,
-    track_metadata: SongDetails {
-        artist_name: "Artist",
-        track_name: "Title",
-        release_name: Some("Album"),
-        additional_info: MusicBrainzIds {
-            recording_mbid: "00000000-0000-0000-0000-000000000001",
-            release_mbid: Some("00000000-0000-0000-0000-000000000002"),
-            artist_mbids: &["00000000-0000-0000-0000-000000000003"],
-        },
-    },
-};

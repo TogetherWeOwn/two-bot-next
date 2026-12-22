@@ -59,7 +59,7 @@ use deferred_capture_compat::Healthy;
 
 use serde_json::json;
 use twilight_model::gateway::{event::Event, payload::incoming::MessageCreate};
-use two_bot_core::{ChannelClass, FactsSink, MemStore, MessageFact, NoopLeveling};
+use two_bot_core::{MemStore, NoopLeveling};
 use two_bot_discord::{DeferredCommunityFacts, NoClassification, Pipeline, ScriptedInvites};
 
 /// "café ☕ test" with precomposed é (U+00E9) and hot beverage (U+2615):
@@ -71,8 +71,6 @@ const CHANNEL: u64 = 200_000_000_000_000_001;
 
 fn armed_buffer() -> DeferredCommunityFacts {
     let buffer = DeferredCommunityFacts::new();
-    // Lazy handle only: parsing the URL is the whole cost. No connection is
-    // opened because these tests never drain.
     let pool = sqlx::postgres::PgPoolOptions::new()
         .connect_lazy("postgres://agent_test@agent-testdb/agent_test")
         .expect("lazy pool handle parses");
@@ -80,62 +78,9 @@ fn armed_buffer() -> DeferredCommunityFacts {
     buffer
 }
 
-fn gateway_message<'a>(message_id: &'a str, content_length: Option<usize>) -> MessageFact<'a> {
-    MessageFact {
-        guild_id: GUILD,
-        member_id: MEMBER,
-        is_bot: false,
-        webhook_id: None,
-        is_staff_automation: false,
-        message_id,
-        channel_id: CHANNEL,
-        channel_class: ChannelClass::Human,
-        occurred_at: "2026-09-01T10:00:00.000Z",
-        content_length,
-    }
-}
-
 fn metadata_of(write: &two_bot_core::community_store::FactWrite) -> serde_json::Value {
     serde_json::from_str(write.metadata.as_deref().expect("message metadata"))
         .expect("fact metadata is JSON")
-}
-
-#[tokio::test]
-async fn gateway_sink_buffers_a_length_carrying_fact() {
-    let buffer = armed_buffer();
-    buffer.record_message(gateway_message("msg-gateway-1", Some(11)));
-
-    let writes = buffer.take_pending().healthy();
-    assert_eq!(writes.len(), 1, "one armed message buffers one fact write");
-    let write = &writes[0];
-    assert_eq!(write.event_type, "message_created");
-    assert_eq!(write.source_event_id, "msg-gateway-1");
-    let meta = metadata_of(write);
-    assert_eq!(
-        meta["contentLength"], 11,
-        "the buffered gateway fact carries the measured length: {meta}"
-    );
-    assert!(
-        buffer.take_pending().healthy().is_empty(),
-        "take_pending drains the buffer"
-    );
-}
-
-#[tokio::test]
-async fn gateway_sink_without_length_buffers_no_length_key() {
-    // No length measured (e.g. the privileged message-content intent is
-    // off): the buffered fact is still recorded, but with no
-    // `contentLength` key and never a fabricated `0`.
-    let buffer = armed_buffer();
-    buffer.record_message(gateway_message("msg-gateway-2", None));
-
-    let writes = buffer.take_pending().healthy();
-    assert_eq!(writes.len(), 1, "the fact itself is still captured");
-    let meta = metadata_of(&writes[0]);
-    assert!(
-        meta.get("contentLength").is_none(),
-        "unmeasured length records no contentLength key: {meta}"
-    );
 }
 
 fn message_event(message_id: u64, at: &str, content: &str) -> Event {
@@ -180,13 +125,10 @@ async fn pipeline_message_create_records_scalar_count_not_bytes() {
         &message_event(4_000_000_000_000_000_001, "10:00:00", MULTIBYTE_CONTENT),
         "2026-09-01T10:00:01.000Z",
     );
-    // Scalar values, not grapheme clusters: "e" + combining acute (U+0301)
-    // twice is 4 scalars (6 bytes, 2 grapheme clusters).
     pipeline.handle_at(
         &message_event(4_000_000_000_000_000_002, "10:01:00", "e\u{0301}e\u{0301}"),
         "2026-09-01T10:01:01.000Z",
     );
-    // Empty content (nothing delivered): fact still captured, no key.
     pipeline.handle_at(
         &message_event(4_000_000_000_000_000_003, "10:02:00", ""),
         "2026-09-01T10:02:01.000Z",

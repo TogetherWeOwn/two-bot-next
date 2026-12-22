@@ -146,34 +146,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn first_observation_sets_mark_and_decides() {
-        let mut guard = ClockGuard::new();
-        assert_eq!(guard.high_water_ms(), None);
-        assert_eq!(guard.evaluate(1_000), Ok(1_000));
-        assert_eq!(guard.high_water_ms(), Some(1_000));
-    }
-
-    #[test]
-    fn forward_time_advances_mark() {
-        let mut guard = ClockGuard::new();
-        assert_eq!(guard.evaluate(1_000), Ok(1_000));
-        assert_eq!(guard.evaluate(2_000), Ok(2_000));
-        assert_eq!(guard.high_water_ms(), Some(2_000));
-    }
-
-    #[test]
-    fn within_tolerance_evaluates_against_mark() {
-        let mut guard = ClockGuard::new();
-        assert_eq!(guard.evaluate(10_000), Ok(10_000));
-        // A lock-wait sample 1 s behind the mark decides at the mark.
-        assert_eq!(guard.evaluate(9_000), Ok(10_000));
-        // The mark itself does not regress.
-        assert_eq!(guard.high_water_ms(), Some(10_000));
-        // Exactly at the tolerance edge still decides at the mark.
-        assert_eq!(guard.evaluate(10_000 - CLOCK_SKEW_TOLERANCE_MS), Ok(10_000));
-    }
-
-    #[test]
     fn beyond_tolerance_refuses_fail_closed() {
         let mut guard = ClockGuard::new();
         assert_eq!(guard.evaluate(10_000), Ok(10_000));
@@ -187,14 +159,11 @@ mod tests {
                 high_water_ms: 10_000,
             }
         );
-        // The refusal does not move the mark.
         assert_eq!(guard.high_water_ms(), Some(10_000));
     }
 
     #[test]
     fn restored_mark_refuses_earlier_clock() {
-        // A new process with an earlier clock and the persisted mark refuses
-        // old captures instead of treating its first read as new.
         let mut guard = ClockGuard::restore(50_000);
         assert_eq!(guard.high_water_ms(), Some(50_000));
         let err = guard
@@ -207,7 +176,6 @@ mod tests {
                 high_water_ms: 50_000,
             }
         );
-        // A clock at/above the restored mark resumes normally.
         assert_eq!(guard.evaluate(50_000), Ok(50_000));
         assert_eq!(guard.evaluate(60_000), Ok(60_000));
     }

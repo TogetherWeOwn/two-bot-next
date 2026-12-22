@@ -34,7 +34,8 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_automod_previews_total{result,filter,mode}` | AutoMod preview outcomes. Counts once before callback dispatch, including explicit guild and disabled refusals; a successful audited replay does not count. Audit failures count only as `unavailable`. See the 24 fixed label tuples below |
 | `two_bot_handler_duration_seconds` | Cumulative histogram over nonduplicate dispatch parse/pipeline/durable commit, including failures; seconds |
 | `two_bot_interaction_ack_seconds{kind}` | Time from gateway receipt of `INTERACTION_CREATE` to Discord's first confirmed initial callback for a slash command or component handled by the shared command runtime. Includes discovery help, custom commands, and busy replies. Separate voice, onboarding, and ordered RSVP runtimes use their own callback paths |
-| `two_bot_interaction_outcomes_total{kind,command,outcome}` | Terminal shared-runtime slash and component results. One `handled` or `errored` count per observed interaction, plus `missed_3s_deadline` when the initial callback was unconfirmed or confirmed after 3 seconds. Labels are compiled command names and fixed component families, with custom commands and unknown labels grouped under `other` |
+| `two_bot_interaction_outcomes_total{kind,command,outcome}` | Terminal shared-runtime component results (`kind` is `component`; slash results are in `two_bot_command_invocations_total`). One `handled` or `errored` count per observed component interaction, plus `missed_3s_deadline` when the initial callback was unconfirmed or confirmed after 3 seconds. Labels are fixed component families, with unknown labels grouped under `other` |
+| `two_bot_command_invocations_total{command,outcome}` | Terminal shared-runtime slash-command results by member-visible command: one `handled` or `errored` count per observed interaction, plus `missed_3s_deadline` when the initial callback was unconfirmed or confirmed after 3 seconds. Every published built-in name renders at 0 from boot, so a quiet command reads 0 instead of missing. Other custom and unknown commands fold into `other`, and a custom row that shares a built-in name counts under that name; no user, guild or channel labels. At most 100 label values (`COMMAND_INVOCATION_LABEL_CAP`), asserted in `crates/core/src/metrics.rs` |
 | `two_bot_rest_requests_total{route,result}` | Executor HTTP sends, including retries; result `2xx`, `3xx`, `4xx`, `429`, `5xx` at response headers or `transport` (failure/cancellation/timeout before headers); later body failures do not hide 429/5xx |
 | `two_bot_rest_guard_invalid_requests_total` | Shared guard observations of 401, 403 or 429 response headers, across guarded REST callers |
 | `two_bot_rest_guard_rejected_requests_total` | Shared guard local refusals from `admit` or `check_now`, before any REST wire attempt; excludes admission timeout/cancellation |
@@ -54,11 +55,12 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_db_errors_total{op}` | Recorded storage-layer failures: send-admission SQL uses `op="admission"`, voice actor load uses `op="other"`; unknown instrumented operations also collapse to `other`. Not a database-wide total |
 | `two_bot_containment_store_errors_total{op}` | Containment-store failures; `op` is `complete_incident` or `other`. A failed completion increments `complete_incident` once and marks the staff alert outcome-unknown because the terminal outcome could not be durably recorded. Fixed two series from process start; no guild, actor, incident or error text labels |
 | `two_bot_send_admissions_total{outcome}` | Send-admission `admit()` decisions; `outcome` is `admitted`, `blocked`, `storage_error` (also counted in `two_bot_db_errors_total{op="admission"}`) or `other` |
+| `two_bot_send_admission_blocked_total{route_class}` | Blocked send admissions by route class of the refused send: `members_read`, `guild_read`, `events_read`, `events_write`, `channel_write`, `member_write`, `interaction` or `other`. Eight fixed series from process start; ids, paths and error text never become labels |
 | `two_bot_gateway_prefix_trigger_refused_total{reason}` | In-scope prefix candidates refused by the automod verdict before any trigger lookup; `reason` is `verdict` (contained, timed-out, uninspected, unrecorded or missing verdict) or `other`. The worker records candidates even when its capture-only gate prevents detached dispatch. Unmatched content (no trigger), scope mismatches, bot/webhook messages and disabled text-command gates never increment this family |
 | `two_bot_job_runs_total{job,outcome}` | Completed attempts; outcome is `success` or `failure` (including returned errors, timeouts and isolated panics) |
 | `two_bot_job_last_success_timestamp_seconds{job}` | Last successful completion time in Unix seconds; zero means no success recorded |
 | `two_bot_job_consecutive_failures{job}` | Failed completions since the last success; resets to zero on success |
-| `two_bot_job_last_error_class{job,class}` | One-hot class of the last failed completion; clears on success; fixed 18 × 7 = 126 series |
+| `two_bot_job_last_error_class{job,class}` | One-hot class of the last failed completion; clears on success; fixed 22 × 7 = 154 series |
 | `two_bot_voice_operations_total{op,outcome}` | Finished room create/move/delete outcomes; `op` is `create`, `move` or `delete`, `outcome` is `success`, `category_full`, `discord`, `persistence`, `cancelled` or `refused` (create admission refused: cap or rolling burst); retries and 429 backoffs are not outcomes |
 | `two_bot_voice_reconcile_actions_total{action}` | Reconcile changes: newly queued deletes/ownership handoffs and actual access-state transitions; `action` is `delete_enqueued`, `suspended`, `resumed` or `succession_enqueued`. Repeated unchanged passes do not increment these counters |
 | `two_bot_voice_dead_letters_total{action}` | Queue writes that exhausted `QUEUE_MAX_ATTEMPTS` (10); `action` is `create`, `move`, `delete`, `companion`, `ownership`, `kick`, `rename`, `limit` or `other` |
@@ -109,7 +111,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_eventsub_reconcile_errors_total{error_class}` | EventSub reconcile failure sites by the same fixed `error_class` strings as the `error_class` log field: `reconcile_action_failed` (once per failed plan action), `reconcile_prior_failed` (once per pass that found failed subscriptions), `reconcile_unhealthy` (once per non-converged pass) or `reconcile_failed` (listing or plan failures), plus `other` for unknown classes. No status code, body, broadcaster, subscription id or secret ever becomes a label. The `eventsub_reconcile_prior_failed` rule tickets on any `reconcile_prior_failed` increase after a healthy or pending pass completes with no failed-pass growth in the window (mid-pass scrapes retain all baselines; first samples and any counter reset re-baseline silently; a missing or invalid finding or pass-outcome row is no window); the other sites pair with a failed pass in the same run, so the failed-pass ticket already names that window |
 | `two_bot_feed_fetches_total{outcome}` | Feed fetch attempts by bounded outcome: `success` (2xx fetch), `invalid_source` (source refused before dialling), `refused_redirect` (redirect refused by policy) or `failure` (every other failure, including non-2xx HTTP). One sample per fetch; per-outcome, never per-feed, so no source URL, host or feed id reaches a label. Deliberately unwatched: every non-success attempt pairs 1:1 with an errors increment, so the errors sum carries the same signal with finer reason codes; see the catalog |
 | `two_bot_feed_fetch_errors_total{error_class}` | Failed feed fetches by bounded error class: `invalid_source`, `non_public_address`, `redirect_refused`, `too_large`, `invalid_encoding`, `unsupported_content_type`, `unsupported_encoding`, `resolve`, `transport`, `deadline`, `http_error` (completed non-2xx fetch) or `other`. One sample per failed fetch alongside `two_bot_feed_fetches_total`; successes record nothing here. No URL, host, header or body bytes reach a label. The `feed_fetch_failures` rule tickets on any summed increase (first sample is baseline-only, restarts re-baseline, missing family is no window) |
-| `two_bot_ticket_lifecycle_total{event,outcome}` | Terminal ticket lifecycle events by bounded `event` and `outcome` (see label allowlists below). Retire, abandon, successful claim and successful close count once each alongside their `ticket_lifecycle` log line; the purge pass counts one per deleted transcript body (not one per pass) and reports a `db_cause` outcome instead of `deleted` when its storage write fails. No member text, channel name, ticket id or error string ever becomes a label. No alert rule consumes this family yet; read it alongside the lifecycle log lines in [ticket-lifecycle-observability.md](ticket-lifecycle-observability.md) |
+| `two_bot_ticket_lifecycle_total{event,outcome}` | Terminal ticket lifecycle events by bounded `event` and `outcome` (see label allowlists below). Retire, abandon, successful claim and successful close count once each alongside their `ticket_lifecycle` log line; the purge pass counts one per deleted transcript body (not one per pass) and reports a `db_cause` outcome instead of `deleted` when its storage write fails. No member text, channel name, ticket id or error string ever becomes a label. No alert rule consumes this family yet; read it alongside the `ticket_lifecycle` log lines |
 
 ### Gateway restart evidence per deploy
 
@@ -185,7 +187,8 @@ The supervisor records all three job metrics centrally after each completed
 attempt. Individual periodic jobs need no instrumentation. The current scheduled
 labels are `counter`, `rank`, `scheduled_events`, `presence_probe`,
 `community_scorecard`, `inactivity`, `audit_retry`, `self_role_recovery`, `feeds`,
-`member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `settings` and `scheduled_messages`
+`member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
+`event_social`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
 (the two 15 s tickers). The community, audit, recovery, feed, unban-sweep,
 automod-expiry, LFG lifecycle and ticker names may be parked by configuration.
 All allowlisted series are exposed from process startup at zero, even before the
@@ -211,13 +214,10 @@ not a scheduled-job count and its failures are not instrumented here.
 job names share the `other` counters, timestamp and failure streak; an unknown
 success resets that shared streak, and `other` is now an unknown-name-only
 fallback: every registered producer has its own label.
-`feeds`, `self_role_recovery`, `member_unban_sweep`, `automod_expiry` and `lfg_sweep` have
+`feeds`, `self_role_recovery`, `member_unban_sweep`, `automod_expiry`, `lfg_sweep`,
+`retention`, `event_social`, `giveaway_countdown` and `giveaway_draw` have
 independent counters, timestamps and streaks: success in any one cannot clear
-failures or change last-success in another or in `other`. Add new scheduled
-names to the compile-time allowlist, never to a dynamic label map. The
-supervisor fixture checks the current website/community, audit,
-scheduled-message, feed, self-role recovery, unban-sweep, automod-expiry and
-LFG lifecycle names against that allowlist.
+failures or change last-success in another or in `other`.
 
 No scheduler or registration gate changes are implied by these labels. Feed
 supervisor cadence follows the live interval (boot default 300 s, range
@@ -253,7 +253,7 @@ REST clients are not silently claimed as covered.
   event or job completion. Per-command outcome series are added on first use,
   with `other` emitted from boot for each kind. The byte-budget regression
   saturates EventSub, AutoMod preview, pool, REST guard and interaction
-  samples, with 1 KiB headroom under the 96 KiB metrics body cap.
+  samples, with 1 KiB headroom under the 128 KiB metrics body cap.
 
 ### Game price funnel
 
@@ -311,7 +311,7 @@ as dynamic labels.
   replays, retained claims, bypassed and unavailable inspections never count.
   No message text, excerpts or user IDs become labels; unrecognised outcomes
   collapse to `sanction_refused`, never to a new series.
-- `two_bot_automod_previews_total{result,filter,mode}` — [AutoMod preview spec §6](automod-preview-spec.md#6-persistence-audit-and-privacy).
+- `two_bot_automod_previews_total{result,filter,mode}` — one content-free count per `/automod-preview` verdict.
   `matched` uses `bad_words`, `repeated_message`, `mention_spam`, `invite_link`,
   `external_link`, or `attachment_type`, with mode `dry_run` or `enforce`.
   `no_match`, `exempt`, `partial`, and `rate_limited` use `filter=none` and either
@@ -353,19 +353,20 @@ as dynamic labels.
   `invite_snapshot`, `session_checkpoint`, `counter`, `rank`,
   `scheduled_events`, `settings`, `presence_probe`, `community_scorecard`,
   `inactivity`, `audit_retry`, `scheduled_messages`, `feeds`, `self_role_recovery`,
-  `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `other`; `outcome` is `success` or `failure`.
+  `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
+  `event_social`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
   `session_checkpoint` records successful durable gateway commits; zero means
   never run. `audit_retry` is the audit supervisor's 30 s retry sweep.
   `member_unban_sweep` is the 30 s unban sweep. `automod_expiry` is the 60 s
   repeat-history expiry tick (real work only when `TWO_AUTOMOD=1`).
   `lfg_sweep` is the 60 s bounded LFG lifecycle pass (at most 20 candidates,
   announcements and boot identity gates required); row failures continue the
-  batch with a warning. See [LFG lifecycle](lfg-port.md#bounded-lifecycle-maintenance).
+  batch with a warning.
   `settings` is the DB-only 15 s `guild_settings` version poll.
 - `two_bot_job_last_error_class{job,class}` — `job` uses the list above;
   `class` is one of `database`, `rest`, `configuration`, `timeout`, `panic`,
   `feed` or `recovery_required` (the fixed `ErrorClass` variants). Each of the
-  18 jobs has one series per class (126 total); exactly the latest failure's class
+  22 jobs has one series per class (154 total); exactly the latest failure's class
   is `1`, and every class is `0` before a failure or after success. Unknown job
   names fold into `other`; class labels are fixed enum names, never error text.
 - `two_bot_voice_operations_total{op,outcome}` — `op` is `create`, `move`
@@ -419,7 +420,7 @@ as dynamic labels.
   (creator/generator target or previous channel) are not samples, while
   session-lobby and permanent protected-channel joins still sample. No member,
   channel or time labels and no per-event log line; hourly curves use
-  `increase(...[1h])` (see `docs/voice-occupancy-curve.md`).
+  `increase(...[1h])`.
 - `two_bot_db_errors_total{op}` — `op` is `admission` or `other`. Recorded
   by `Metrics::db_error`; send-admission SQL (admit/extend/complete storage
   failures) reports as `admission`, and failed voice actor store loads
@@ -433,6 +434,10 @@ as dynamic labels.
   `blocked`, `storage_error` or `other`. Recorded once per `admit()`
   decision by the Postgres admission gate; failed `complete()`/`extend()`
   storage writes count only in `two_bot_db_errors_total`.
+- `two_bot_send_admission_blocked_total{route_class}` — one count per `blocked`
+  `admit()` decision, classified by the refused request's method and path
+  shape (`SEND_ADMISSION_BLOCKED_ROUTE_CLASSES`). Recorded by the REST executor
+  beside the `blocked` outcome; unknown classes collapse to `other`.
 - `two_bot_gateway_prefix_trigger_refused_total{reason}` — `reason` is
   `verdict` or `other`. Recorded once on the verdict-refusal arm in
   `crates/discord/src/custom_commands.rs` for prefix candidates only: the arm
@@ -617,10 +622,13 @@ as dynamic labels.
 
 ### Member command quality
 
-`handled` requires a confirmed callback within 3 seconds and a flow with no recorded failure.
-Failures after a timely defer count as `errored`. Late or unconfirmed callbacks count as
-both `errored` and `missed_3s_deadline`. Timely policy or input refusals without a recorded
-failure count as handled. Silent Help refusals for a different guild or application are excluded.
+`handled` and `errored` describe the flow: `errored` is a flow that recorded a failure, panicked
+or was cancelled, and `handled` is every other flow, including timely policy or input refusals.
+`missed_3s_deadline` is counted independently when the initial callback was unconfirmed or
+confirmed after 3 seconds, so a command that succeeded but acknowledged late reads `handled` and
+`missed_3s_deadline`, never `errored`. A flow whose callback task could not be admitted never
+ran, so it counts `errored` and `missed_3s_deadline`. Silent Help refusals for a different guild
+or application are excluded.
 
 The optloop reads authenticated `/ops/metrics` and reports `errored / (handled + errored)`
 when the denominator is nonzero. Ack p95 is the first histogram bucket's upper bound
@@ -766,7 +774,7 @@ Every DO ops read — the background alert scrape, the summary proxy, the
 read-only ops proxies (metrics, gateway, backfill and the signed
 backfill-progress read) and the keepalive `/readyz` probe — shares a single
 end-to-end six-second deadline across the container fetch and the body read.
-The streaming cap is 96 KiB for metrics and 64 KiB for the other reads.
+The streaming cap is 128 KiB for metrics and 64 KiB for the other reads.
 The deadline does not rely on the SDK
 or the response stream honoring abort: a fetch or body that ignores
 cancellation still settles the caller at six seconds, a response that only
@@ -784,7 +792,8 @@ without resolving active tickets (a failed scrape invalidates all dispatch
 baselines and breaks the lag streak).
 The validator requires every always-emitted series consumed by the rules,
 including all current label combinations from `crates/core/src/metrics.rs`,
-with finite nonnegative integer inputs (pool-configured is 0 or 1). Additional
+with finite nonnegative integer inputs written as exact integers, so a token
+that only rounds to one is refused (pool-configured is 0 or 1). Additional
 series are accepted, including new label values with the same consumed schema;
 unrelated `NaN` latency and histogram `+Inf` remain valid Prometheus values.
 A complete valid scrape still persists state before notifying. This validation
@@ -814,7 +823,7 @@ exposition proxy, and ownership and bearer controls are unchanged.
   deadline (`504` at the deadline, generic body — the SDK resolves aborts
   as a 500 Response, which is mapped to 504 without proxying its text, and
   a fetch or stream that ignores abort still settles at the deadline) and
-  the upstream metrics body is capped at 96 KiB (larger → `502`, generic body).
+  the upstream metrics body is capped at 128 KiB (larger → `502`, generic body).
 - Rules live in `wrangler/src/alert-rules.ts`; each links to a
   [runbook](runbook.md#metrics-alerts) section (a test enforces the anchors):
 
@@ -942,8 +951,8 @@ three completed failures; `feeds` does the same subject to the skipped-tick cave
 above. A sweep with no completions is covered only by the coarse 2-hour
 fallback, not a precise cadence.
 `wrangler/test/alert-job-catalog.test.ts` checks website/community cadence
-catalogs and direct feed/self-role/unban-sweep/automod-expiry job producers.
-It fails when a registered producer is absent from `JOBS` or a `JOBS` label
+catalogs and reads every other supervised job name from `crates/bot/src`.
+It fails when a supervised job is absent from `JOBS` or a `JOBS` label
 has neither a matching cadence, ticker_stale coverage, nor a reasoned
 unknown-stale entry. Only a cadence, ticker coverage, or event-driven exclusion
 in `wrangler/src/alert-rules.ts` retires the fallback; a reasoned note alone does

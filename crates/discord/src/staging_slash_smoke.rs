@@ -193,8 +193,6 @@ fn valid_rank_profile(profile: &LevelProfile) -> bool {
     if profile.guild_id != TWO_STAGING_GUILD_ID || profile.xp > MAX_STORED_XP {
         return false;
     }
-    // Bound XP before curve evaluation, and use its canonical level rather than
-    // evaluating unchecked arithmetic on the fixture's arbitrary level.
     let level = level_for_xp(profile.xp);
     profile.level == level && profile.next_level_xp == total_xp_for_level(level + 1)
 }
@@ -243,10 +241,6 @@ async fn exercise<T: SmokeTransports, S: SmokeFixtures>(
     fixtures: &S,
     transports: &T,
 ) -> Observation {
-    // /help is a compiled core command now, but it needs no fixture: offline
-    // router and renderer tests pin it, so this fixture-driven smoke records it
-    // as skipped rather than inventing an interaction. /ping is still not a
-    // core command.
     if step == SmokeStep::Help {
         return Observation::CoveredByOfflineTests;
     }

@@ -1,7 +1,3 @@
-// Production status contract: the P2 read waits out version propagation AND a
-// transient request failure (timeout, transport, unparseable answer) inside
-// one bounded budget. Anything else stops at once. Every failure prints
-// fixed vocabulary with attempts and elapsed time, never provider text.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { REFUSAL_REASONS, control } from './production-ownership-control.mjs';
@@ -16,7 +12,6 @@ function owner(epoch, deploymentId = 'new-deployment') {
   return { deploymentId, epoch, phase: 'active' };
 }
 
-// Each scripted entry is one response; a string body is sent verbatim, anything else as JSON.
 function fixture(script, hooks = {}) {
   const calls = [];
   const waits = [];
@@ -139,9 +134,6 @@ test('status classifies a manual abort as a timeout', async () => {
 });
 
 test('status stops retrying once the next wait would exceed the status window', async () => {
-  // The rollback path reads status through a subprocess capped at 420 s; a
-  // hanging endpoint must not outlive the caller. Wall time, not attempts,
-  // ends this loop: each attempt consumes over a minute here.
   let now = 0;
   const script = [transport(), transport(), transport(), transport(),
     transport(), transport(), transport(), transport()];
@@ -200,8 +192,6 @@ test('status never retries a non-propagation 5xx', async () => {
 });
 
 test('status without a pinned deployment still survives a transient failure', async () => {
-  // The rollback path reads without an expected deployment: propagation has
-  // no meaning there, but a single blip must not fail the restore either.
   const f = fixture([transport(), ok(80)]);
   const result = await f.invoke({ action: 'status' });
   assert.equal(result.deploymentId, 'new-deployment');
@@ -210,8 +200,6 @@ test('status without a pinned deployment still survives a transient failure', as
 });
 
 test('takeover reports a transport failure instead of the generic catch-all', async () => {
-  // Takeover keeps its 5xx-only retry policy (a POST may have committed);
-  // classification only makes the fatal cause printable for triage.
   const f = fixture([ok(80), transport()]);
   const message = await failure(f.invoke({ action: 'takeover', expectedEpoch: 80, expectedDeploymentId: 'new-deployment' }));
   assert.match(message, /^Ownership control request failed attempts=1 elapsed=\d+s; stop, do not change credentials$/);
@@ -220,8 +208,6 @@ test('takeover reports a transport failure instead of the generic catch-all', as
 });
 
 test('allow-list matches the Worker refusal vocabulary', async () => {
-  // Same pin as the staging client: every OwnershipRefused literal plus the
-  // operation_failed fallback, nothing else.
   const { readdir, readFile } = await import('node:fs/promises');
   const srcDir = new URL('../src/', import.meta.url);
   const sources = await Promise.all((await readdir(srcDir)).filter((name) => name.endsWith('.ts'))

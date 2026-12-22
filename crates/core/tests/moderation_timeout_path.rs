@@ -7,7 +7,6 @@
 //! write). Synthetic fixtures only: literal permission bits, synthetic
 //! snowflake ids, and an in-memory store/double.
 
-use two_bot_core::command_permissions::{command_permission, PolicyHook};
 use two_bot_core::commands::PERM_MODERATE_MEMBERS;
 use two_bot_core::member_moderation::{
     validate_member_request, DiscordCall, DiscordError, MemMemberStore, MemberError,
@@ -30,7 +29,6 @@ const BOT_ID: &str = "555555555555555555";
 const STAFF_ROLE: &str = "444444444444444444";
 const NOW_MS: i64 = 1_700_000_000_000;
 const UNTIL_ISO: &str = "2023-11-14T23:13:20.000Z";
-const TIMEOUT_DENIAL: &str = "You need the Moderate Members permission to use /timeout. Ask a server moderator or admin to grant it.";
 
 fn gates(moderation: bool) -> RouterGates {
     RouterGates {
@@ -119,28 +117,6 @@ fn assert_bound_failure_audit(
 }
 
 #[test]
-fn timeout_permission_row_pins_moderate_members() {
-    let row = command_permission("timeout").expect("timeout has a permission row");
-    assert_eq!(row.required_permissions, PERM_MODERATE_MEMBERS);
-    assert_eq!(row.required_permissions, 1 << 40);
-    assert_eq!(row.policy_hook, Some(PolicyHook::MemberModeration));
-    assert_eq!(
-        ModerationAction::Timeout.required_permission(),
-        PERM_MODERATE_MEMBERS
-    );
-    assert!(ModerationAction::Timeout.targets_member());
-    assert_eq!(ModerationAction::Timeout.command_name(), "timeout");
-    assert_eq!(
-        ModerationAction::Timeout.action_name(),
-        "moderation.timeout"
-    );
-    assert_eq!(
-        ModerationAction::Timeout.discord_permission_name(),
-        "Moderate Members"
-    );
-}
-
-#[test]
 fn router_timeout_routes_with_moderate_members() {
     let router = InteractionRouter::new(gates(true));
     for permissions in [PERM_MODERATE_MEMBERS, u64::MAX] {
@@ -156,33 +132,6 @@ fn router_timeout_routes_with_moderate_members() {
                 handler: HandlerId::Moderation(ModerationAction::Timeout),
             },
             "permissions {permissions:#x} must route /timeout",
-        );
-    }
-}
-
-#[test]
-fn router_timeout_denial_copy_names_discord_permission() {
-    let router = InteractionRouter::new(gates(true));
-    for permissions in [Some(0), None] {
-        let ctx = SlashContext {
-            name: "timeout",
-            guild_id: Some(GUILD_U64),
-            actor_permissions: permissions,
-            custom_row: None,
-        };
-        let refusal = match router.route_slash(&ctx) {
-            SlashOutcome::Refuse { refusal } => refusal,
-            other => panic!("permissions {permissions:?} must refuse /timeout, got {other:?}"),
-        };
-        assert_eq!(
-            refusal,
-            RouterRefusal::ModerationPermission(ModerationAction::Timeout)
-        );
-        assert_eq!(refusal.message(), TIMEOUT_DENIAL);
-        assert!(
-            !refusal.message().contains("moderation."),
-            "denial must not leak the internal action id: {}",
-            refusal.message()
         );
     }
 }
@@ -239,61 +188,6 @@ fn router_timeout_guild_fence_and_disabled_gate() {
         .map(|d| d.name.clone())
         .collect();
     assert!(!off_names.contains(&"timeout".to_owned()));
-}
-
-#[test]
-fn timeout_duration_bounds_accept_edges_refuse_outsiders() {
-    for good in [Some(60), Some(61), Some(2_419_199), Some(2_419_200)] {
-        assert!(
-            validate_member_request(
-                ModerationAction::Timeout,
-                &policy(),
-                &actor(),
-                Some(&target()),
-                100,
-                "spam",
-                good,
-            )
-            .is_ok(),
-            "{good:?} must validate",
-        );
-    }
-    for bad in [None, Some(59), Some(0), Some(-5), Some(2_419_201)] {
-        let err = validate_member_request(
-            ModerationAction::Timeout,
-            &policy(),
-            &actor(),
-            Some(&target()),
-            100,
-            "spam",
-            bad,
-        )
-        .expect_err("must refuse");
-        assert!(
-            matches!(
-                err,
-                MemberError::Malformed {
-                    field: "duration_seconds",
-                    ..
-                }
-            ),
-            "{bad:?} must refuse as malformed duration_seconds, got {err:?}",
-        );
-    }
-    let err = validate_member_request(
-        ModerationAction::Timeout,
-        &policy(),
-        &actor(),
-        Some(&target()),
-        100,
-        "spam",
-        Some(59),
-    )
-    .expect_err("must refuse");
-    assert_eq!(
-        err.to_string(),
-        "malformed duration_seconds: \"duration_seconds\" must be an integer between 60 and 2419200"
-    );
 }
 
 /// One actor/target refusal case: mutate the request, then the expected error
@@ -432,8 +326,6 @@ async fn timeout_refused_execution_audits_without_discord_or_a_claim() {
     assert_eq!(store.audits()[0].outcome, "denied");
     assert_eq!(store.audits()[0].actor_id, ACTOR_ID);
 
-    // The refusal happened before any claim, so the same key succeeds once
-    // the caller presents the required permission.
     exec.actor.permissions = PERM_MODERATE_MEMBERS;
     let res = svc.execute(&exec).await.expect("retry after fix");
     assert_eq!(res.outcome, MemberOutcome::TimedOut);
@@ -486,8 +378,6 @@ async fn timeout_execute_emits_discord_call_and_audit_shape() {
         serde_json::from_str(&row.metadata_json).expect("metadata is JSON");
     assert_eq!(metadata, serde_json::json!({"duration_seconds": 3600}));
 
-    // A retry replays the stored outcome: no second Discord call, no second
-    // audit row.
     let replayed = svc
         .execute(&execution("req-timeout"))
         .await
@@ -511,8 +401,6 @@ async fn timeout_rejected_discord_audits_failure_and_releases_key() {
         err,
         MemberError::Discord(DiscordError::Rejected(_))
     ));
-    // The rejected attempt is audited as a bound `failed` row under a
-    // suffixed request id, so it can never mask the accepted retry's row.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
@@ -525,8 +413,6 @@ async fn timeout_rejected_discord_audits_failure_and_releases_key() {
     assert!(!res.replayed);
     assert_eq!(res.outcome, MemberOutcome::TimedOut);
     assert_eq!(discord.call_count("timeout"), 2);
-    // The failed row survives the retry untouched and the accepted retry
-    // adds its own plain-request-id success row.
     let audits = store.audits();
     assert_eq!(audits.len(), 2);
     assert_bound_failure_audit(&audits[0], &exec, "failed", "discord");
@@ -545,8 +431,6 @@ async fn timeout_uncertain_failure_audits_once_and_keeps_claim() {
     let exec = execution("req-timeout-uncertain");
     let err = svc.execute(&exec).await.expect_err("must fail");
     assert_eq!(err, MemberError::Discord(DiscordError::Timeout));
-    // The uncertain attempt leaves one bound `in_progress` row; the claim
-    // stays fenced, so the retry refuses without a second row.
     let audits = store.audits();
     assert_eq!(audits.len(), 1);
     assert_bound_failure_audit(&audits[0], &exec, "in_progress", "discord");

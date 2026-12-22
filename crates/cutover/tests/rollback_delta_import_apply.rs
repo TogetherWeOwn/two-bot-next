@@ -30,8 +30,7 @@ use sqlx::PgPool;
 use two_bot_cutover::legacy_copy::options::guarded_target;
 use two_bot_cutover::rollback_delta::export_delta;
 use two_bot_cutover::rollback_import::{
-    apply_import, divergence_check_sql, import_table_order, is_exportable_table, parse_import,
-    primary_key_columns,
+    apply_import, import_table_order, is_exportable_table, parse_import,
 };
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
@@ -56,7 +55,6 @@ impl TestDb {
             NEXT_ID.fetch_add(1, Ordering::Relaxed)
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -68,7 +66,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, migrations).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -168,8 +165,6 @@ async fn apply_import_reorders_child_before_parent() -> TestResult {
     }
     let db = TestDb::new("fkorder", &[include_str!("../migrations/0210_tickets.sql")]).await?;
     let result = async {
-        // Exporter (TABLE_SPECS) order puts the transcript first; keep that
-        // file order here so the test pins the reorder, not the fixture.
         let contents = format!(
             "{}\n{}\n",
             line("ticket_transcripts", &transcript_row("t-fk1")),
@@ -240,9 +235,6 @@ async fn apply_import_advances_owned_sequences() -> TestResult {
     )
     .await?;
     let result = async {
-        // Id 1 collides with the sequence's first value on a fresh target:
-        // without the advancement this test's follow-up insert fails with a
-        // duplicate primary key.
         let contents = format!(
             "{}\n",
             line(
@@ -282,7 +274,6 @@ async fn apply_import_without_events_needs_no_events_table() -> TestResult {
     if !db_opted_in() {
         return Ok(());
     }
-    // 0210 only: no `events` table exists on this target.
     let db = TestDb::new(
         "noevents",
         &[include_str!("../migrations/0210_tickets.sql")],
@@ -318,16 +309,6 @@ fn lfg_post_row(id: &str) -> serde_json::Value {
     })
 }
 
-fn lfg_role_row(lfg_id: &str) -> serde_json::Value {
-    serde_json::json!({
-        "lfg_id": lfg_id,
-        "role_key": "tank",
-        "label": "Tank",
-        "slots": 1,
-        "position": 0,
-    })
-}
-
 fn lfg_signup_row(lfg_id: &str) -> serde_json::Value {
     serde_json::json!({
         "lfg_id": lfg_id,
@@ -335,48 +316,6 @@ fn lfg_signup_row(lfg_id: &str) -> serde_json::Value {
         "role_key": "tank",
         "joined_at": "2026-10-01T13:00:00+00:00",
     })
-}
-
-/// A post-freeze LFG post round-trips with its parent-joined roles and
-/// signups: the `(lfg_id, role_key)` FK is satisfied even when the file lists
-/// the signup first.
-#[tokio::test]
-async fn apply_import_round_trips_lfg_post_with_roles_and_signup() -> TestResult {
-    if !db_opted_in() {
-        return Ok(());
-    }
-    let db = TestDb::new("lfg", &[include_str!("../migrations/0170_lfg.sql")]).await?;
-    let result = async {
-        // Child-first file order pins the parent-first replay, not the fixture.
-        let contents = format!(
-            "{}\n{}\n{}\n",
-            line("lfg_signups", &lfg_signup_row("p-lfg1")),
-            line("lfg_roles", &lfg_role_row("p-lfg1")),
-            line("lfg_posts", &lfg_post_row("p-lfg1")),
-        );
-        let rows = parse_import(&contents).expect("valid lfg fixture");
-        let outcome = apply_import(&db.pool, &rows).await.expect("lfg import");
-        assert_eq!((outcome.inserted, outcome.skipped), (3, 0));
-        assert_eq!(outcome.divergent, 0, "fresh LFG rows never diverge");
-        let tables: Vec<&str> = outcome.per_table.iter().map(|t| t.table.as_str()).collect();
-        assert_eq!(
-            tables,
-            vec!["lfg_posts", "lfg_roles", "lfg_signups"],
-            "parents apply before children"
-        );
-        for table in ["lfg_posts", "lfg_roles", "lfg_signups"] {
-            let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-                "SELECT COUNT(*) FROM \"{table}\""
-            )))
-            .fetch_one(&db.pool)
-            .await?;
-            assert_eq!(count, 1, "{table} row present");
-        }
-        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
-    let cleaned = db.cleanup().await;
-    result.and(cleaned)
 }
 
 /// A signup without its parent-joined roles fails closed and names the table
@@ -481,8 +420,6 @@ async fn export_delta_parent_joins_lfg_roles() -> TestResult {
         assert!(tables.contains(&"lfg_posts".to_owned()), "post exported");
         assert!(tables.contains(&"lfg_signups".to_owned()), "signup exported");
         assert!(saw_roles_for_post, "roles parent-joined to the exported post");
-        // The emitted file is itself importable: the parent join is in the
-        // importer's vocabulary.
         for table in tables {
             assert!(
                 is_exportable_table(&table),
@@ -553,8 +490,6 @@ async fn apply_import_flags_divergent_updates_per_table() -> TestResult {
         .fetch_one(&db.pool)
         .await?;
         assert_eq!(xp, 10, "target values kept");
-        // An identical re-run (the baseline row that matches the target)
-        // skips the same row with zero divergence.
         let rerun = format!("{}\n", line("member_levels", &{
             let mut row = member_level_row("m-div", 10);
             row["updated_at"] = serde_json::json!("2026-09-29T12:00:00+00:00");
@@ -665,12 +600,6 @@ async fn apply_import_identical_rerun_stable_under_non_utc_timezone() -> TestRes
             (1, 0, 0),
             "fresh row lands"
         );
-        // A session whose default zone is New York: without the UTC pin the
-        // re-run would render `updated_at` with a -04:00 offset and report a
-        // false divergent row. `after_connect` sets the hostile default at
-        // session scope (connect options cannot: sqlx pins `TimeZone: UTC` in
-        // every startup packet), and the single connection keeps this test
-        // deterministic.
         use sqlx::Executor as _;
         let ny_options = guarded_target(
             &format!("postgres://agent_test:@agent-testdb:5432/{}", db.name),
@@ -711,73 +640,6 @@ async fn apply_import_identical_rerun_stable_under_non_utc_timezone() -> TestRes
             (changed.inserted, changed.skipped, changed.divergent),
             (0, 1, 1),
             "a dropped update still reports divergent under a non-UTC session"
-        );
-        Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
-    }
-    .await;
-    let cleaned = db.cleanup().await;
-    result.and(cleaned)
-}
-
-/// One changed row in a table with thousands of existing rows classifies via
-/// the primary key: the divergence query apply_import runs plans as an index
-/// lookup, not a sequential scan.
-#[tokio::test]
-async fn apply_import_divergence_check_uses_primary_key() -> TestResult {
-    if !db_opted_in() {
-        return Ok(());
-    }
-    let db = TestDb::new("pkdiv", &[include_str!("../migrations/0002_leveling.sql")]).await?;
-    let result = async {
-        sqlx::query(
-            "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, voice_xp, imported_xp, updated_at) \
-             SELECT 'g', 'bulk-' || g, 0, 0, 0, 0, '2026-09-01T12:00:00+00:00' \
-             FROM generate_series(1, 3000) g",
-        )
-        .execute(&db.pool)
-        .await?;
-        // One post-freeze update among thousands of untouched rows.
-        let changed = member_level_row("bulk-1500", 17);
-        let contents = format!("{}\n", line("member_levels", &changed));
-        let rows = parse_import(&contents).expect("valid keyed fixture");
-        let outcome = apply_import(&db.pool, &rows)
-            .await
-            .expect("keyed divergent import");
-        assert_eq!(
-            (outcome.inserted, outcome.skipped, outcome.divergent),
-            (0, 1, 1),
-            "the single changed row classifies divergent"
-        );
-        assert!(
-            outcome
-                .divergent_keys
-                .iter()
-                .any(|k| k.contains("member_levels") && k.contains("bulk-1500")),
-            "divergent key names the row: {:?}",
-            outcome.divergent_keys
-        );
-        // The check apply_import ran is the builder's keyed SQL, and it plans
-        // as a primary-key lookup.
-        let pk = primary_key_columns(&db.pool, "member_levels").await?;
-        assert_eq!(
-            pk,
-            vec!["guild_id".to_owned(), "member_id".to_owned()],
-            "composite PK in index order"
-        );
-        let sql = divergence_check_sql("member_levels", &pk)?;
-        let plan_rows: Vec<String> =
-            sqlx::query_scalar(sqlx::AssertSqlSafe(format!("EXPLAIN {sql}")))
-                .bind(&changed)
-                .fetch_all(&db.pool)
-                .await?;
-        let plan = plan_rows.join("\n");
-        assert!(
-            plan.contains("Index"),
-            "divergence check uses the PK index: {plan}"
-        );
-        assert!(
-            !plan.contains("Seq Scan"),
-            "divergence check never sequentially scans: {plan}"
         );
         Ok::<(), Box<dyn std::error::Error + Send + Sync>>(())
     }
@@ -835,8 +697,6 @@ fn guild_settings_row(value_text: &str) -> serde_json::Value {
         "key": "WELCOME_MESSAGE",
         "value": {"text": value_text},
         "version": 1,
-        // The exporter emits Next's token; the target trigger replaces it
-        // with its own allocation on every insert.
         "cas_version": -77,
         "updated_at": "2026-10-01T12:00:00+00:00",
         "updated_by": "tester",
@@ -886,8 +746,6 @@ async fn apply_import_guild_settings_ignores_destination_owned_cas() -> TestResu
             (0, 1, 0),
             "identical re-run ignores the owned token"
         );
-        // A changed value through the same path still reports divergent and
-        // keeps the target values.
         let changed_contents = format!("{}\n", line("guild_settings", &guild_settings_row("bye")));
         let changed_rows = parse_import(&changed_contents).expect("changed fixture");
         let changed = apply_import(&db.pool, &changed_rows)

@@ -6,18 +6,6 @@ import {
   type Evaluation, type MetricsAlertState,
 } from "../src/alert-rules.ts";
 
-/**
- * Acceptance contract for the EventSub tampered-signature alert.
- *
- * The Rust classifier counts every BadSignature delivery into
- * `two_bot_eventsub_classified_total{kind="tampered"}`. A sustained rise in
- * that counter means an active forgery attempt or a broken secret rotation
- * and must raise exactly one page, while an isolated probe (one rising
- * scrape window, then flat) must stay quiet. These tests pin the outcome,
- * not any particular streak constant: the first rising window never pages,
- * and a run of consecutive rising windows does.
- */
-
 const RULE = "eventsub_tampered";
 const KINDS = ["challenge", "notification", "revocation", "tampered", "ignored", "invalid_secret", "invalid_header", "body_too_large", "bad_signature", "invalid_timestamp", "stale_timestamp", "invalid_body", "duplicate_keys", "wrong_subscription", "invalid_challenge", "invalid_callback", "invalid_broadcaster_id", "too_many_broadcasters", "other"] as const;
 const TICK_SECONDS = 60;
@@ -27,7 +15,6 @@ function body(extra: string[]): string {
   return ["# HELP x y", "# TYPE x gauge", ...extra, ""].join("\n");
 }
 
-/** Full classified family as the Rust exposition emits it: every fixed kind, always. */
 function classified(counts: Partial<Record<(typeof KINDS)[number], number>>): string[] {
   return KINDS.map((kind) => `two_bot_eventsub_classified_total{kind="${kind}"} ${counts[kind] ?? 0}`);
 }
@@ -35,7 +22,6 @@ function classified(counts: Partial<Record<(typeof KINDS)[number], number>>): st
 const evAt = (lines: string[], prev: MetricsAlertState, now: number): Evaluation =>
   evaluateMetrics(parseExposition(body(lines)), prev, now);
 
-/** Feed tampered counter values, one scrape per tick, threading state like the keepalive does. */
 function feed(values: number[], prev: MetricsAlertState = EMPTY_STATE, startTick = 0): Evaluation[] {
   const out: Evaluation[] = [];
   let state = prev;
@@ -47,7 +33,6 @@ function feed(values: number[], prev: MetricsAlertState = EMPTY_STATE, startTick
   return out;
 }
 
-/** Drive baseline + consecutive rising windows until the rule fires (or the budget runs out). */
 function surged(): { evals: Evaluation[]; firing: Evaluation; lastValue: number; nextTick: number } {
   const evals = feed([0, 1, 3, 6, 10, 15, 21]);
   const firing = evals.find((r) => r.firing.includes(RULE));
@@ -56,7 +41,6 @@ function surged(): { evals: Evaluation[]; firing: Evaluation; lastValue: number;
   return { evals, firing, lastValue: [0, 1, 3, 6, 10, 15, 21][index]!, nextTick: index + 1 };
 }
 
-/** All alert/resolved messages a firing-key sequence would send, in order. */
 function allTransitions(evals: Evaluation[]): string[] {
   const messages: string[] = [];
   let before: string[] = [];
@@ -74,26 +58,20 @@ test("first valid sample is baseline only, even with a nonzero tampered counter"
 });
 
 test("an isolated tampered rise in a single window stays quiet", () => {
-  // One forged probe between two scrapes, then nothing: never a page.
   for (const r of feed([0, 1, 1, 1, 1])) assert.deepEqual(r.firing, []);
-  // A bigger single-window burst is still a single window.
   for (const r of feed([0, 25, 25, 25])) assert.deepEqual(r.firing, []);
 });
 
 test("a sustained tampered surge raises exactly one page transition", () => {
   const { evals } = surged();
-  // The baseline and the first rising window stay quiet; only the sustained run pages.
   assert.deepEqual(evals[0]!.firing, []);
   assert.deepEqual(evals[1]!.firing, [], "first rising window must not page on its own");
-  // Once firing, the key is exactly the bare rule id: no broadcaster, subscription
-  // or other subject suffix ever rides on the fixed kind signal.
   const fired = evals[evals.length - 1]!;
   assert.deepEqual(fired.firing, [RULE]);
   const messages = allTransitions(evals);
   assert.equal(messages.length, 1, `expected one page transition, got: ${messages.join(" | ")}`);
   assert.match(messages[0]!, new RegExp(`^two-bot-next ALERT ${RULE}:`));
   assert.doesNotMatch(messages[0]!, /\(ticket\)/, "tampered surge pages; it is not ticket-severity");
-  // Page severity is the absence of the ticket marker on the rule definition.
   assert.equal(ruleFor(RULE)?.severity, undefined, "tampered surge pages");
 });
 
@@ -109,25 +87,19 @@ test("continued rises keep firing without re-paging, and a flat valid window res
   const resolution = transitionMessages([RULE], resolved.firing);
   assert.equal(resolution.length, 1);
   assert.match(resolution[0]!, new RegExp(`^two-bot-next RESOLVED ${RULE}\\.`));
-  // Staying flat after recovery stays quiet.
   assert.deepEqual(feed([flatValue, flatValue], resolved.state, nextTick + 3).map((r) => r.firing), [[], []]);
 });
 
 test("missing or malformed scrapes preserve a firing alert and never manufacture recovery", () => {
   const { firing, lastValue, nextTick } = surged();
   const at = (lines: string[], tick: number) => evAt(lines, firing.state, T0 + (nextTick + tick) * TICK_SECONDS);
-  // Older container / scrape without the family.
   assert.deepEqual(at([], 0).firing, [RULE]);
   assert.deepEqual(at([`two_bot_job_consecutive_failures{job="counter"} 0`], 1).firing, [RULE]);
-  // Non-numeric value.
   assert.deepEqual(at([`two_bot_eventsub_classified_total{kind="tampered"} NaN`], 2).firing, [RULE]);
-  // Duplicated tampered rows are not a valid sample.
   assert.deepEqual(at([
     `two_bot_eventsub_classified_total{kind="tampered"} ${lastValue}`,
     `two_bot_eventsub_classified_total{kind="tampered"} ${lastValue}`,
   ], 3).firing, [RULE]);
-  // None of the bad scrapes corrupted the baseline: the next valid flat sample
-  // still resolves, instead of looking like a fresh rise or holding forever.
   let state = firing.state;
   state = at([], 0).state;
   state = evAt([`two_bot_eventsub_classified_total{kind="tampered"} NaN`], state, T0 + (nextTick + 4) * TICK_SECONDS).state;
@@ -144,14 +116,11 @@ test("malformed scrapes never fire on their own", () => {
 });
 
 test("a counter reset rebaselines without fabricating a surge", () => {
-  // Baseline at 10, one quiet rise, then the process restarts (counter drops).
   const before = feed([10, 11]);
   const reset = evAt(classified({ tampered: 1 }), before[before.length - 1]!.state, T0 + 2 * TICK_SECONDS);
   assert.deepEqual(reset.firing, []);
-  // A single rise after the reset is again just an isolated window.
   const afterReset = feed([2, 2], reset.state, 3);
   for (const r of afterReset) assert.deepEqual(r.firing, []);
-  // A fresh sustained run from the new baseline pages again.
   const again = feed([3, 5, 8, 12, 17, 23], afterReset[afterReset.length - 1]!.state, 5);
   assert.deepEqual(again[again.length - 1]!.firing, [RULE]);
 });
@@ -167,7 +136,6 @@ test("only the tampered kind feeds the rule; every other kind can surge silently
     assert.deepEqual(r.firing, [], `tick ${i}: non-tampered growth must not fire ${RULE}`);
     state = r.state;
   }
-  // An unrecognized kind value is not the tampered signal either.
   const forged = evAt([`two_bot_eventsub_classified_total{kind="forged"} 99`], state, T0 + 6 * TICK_SECONDS);
   assert.ok(!forged.firing.includes(RULE));
 });
@@ -189,15 +157,12 @@ test("rows carrying labels beyond the fixed kind never drive the alert or leak i
 });
 
 test("older containers without the family and legacy stored state stay quiet and never throw", () => {
-  // No family in any scrape: nothing fires, however long it runs.
   let state = EMPTY_STATE;
   for (let i = 0; i < 4; i++) {
     const r = evAt([], state, T0 + i * TICK_SECONDS);
     assert.deepEqual(r.firing, []);
     state = r.state;
   }
-  // Durable Object state written before this rule existed has none of its
-  // fields; the first family sample against it is a baseline, not a window.
   const legacy = {
     firing: [] as string[], rest429: 0, restTotal: 0, poolStreak: 0, dbErrors: 0, sendBlocked: 0, sendBlockedStreak: 0,
     voiceOps: 0, voiceFailures: 0, voiceDeadLetters: 0, voiceOrphans: 0, gatewayMissed: 0, gatewayMissedSeen: false,

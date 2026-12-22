@@ -32,13 +32,13 @@ fn markers_are_random_and_controls_round_trip() {
     assert!(
         first.len() == 20 && first != second && first.bytes().all(|b| b.is_ascii_alphanumeric())
     );
-    let mut card = card(Status::Playing, None);
+    let mut card = card(Status::Playing, Some(live_track()));
     for (status, action) in [
         (Status::Playing, Action::Pause),
         (Status::Paused, Action::Play),
     ] {
         card.status = status;
-        let toggle = button(&render(&card).body, 0, 1);
+        let toggle = button(&render(&card).body, 0, 2);
         let parsed = Control::parse(toggle["custom_id"].as_str().unwrap());
         assert_eq!(
             parsed,
@@ -49,40 +49,29 @@ fn markers_are_random_and_controls_round_trip() {
             })
         );
     }
-    // Every rendered button parses back to its own action name, so a renamed or added button
-    // that the parser does not know fails here.
     let body = render(&card).body;
     let rows = body["components"][0]["components"].as_array().unwrap();
     for row in rows.iter().filter(|part| part["type"] == 1) {
         for control in row["components"].as_array().unwrap() {
-            let ids = match control["type"].as_u64().unwrap() {
-                2 => vec![control["custom_id"].as_str().unwrap().to_owned()],
-                _ => control["options"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .map(|option| {
-                        format!(
-                            "twm:{MARKER}:{REVISION}:{}",
-                            option["value"].as_str().unwrap()
-                        )
-                    })
-                    .collect(),
+            let Some(id) = control["custom_id"]
+                .as_str()
+                .filter(|_| control["type"] == 2)
+            else {
+                continue;
             };
-            // Browse and Settings are answered by the Worker and have no container action.
-            for id in ids
+            if ["browse", "settings", "playlists", "toggle_247"]
                 .iter()
-                .filter(|id| !id.ends_with(":browse") && !id.ends_with(":settings"))
+                .any(|own| id.ends_with(&format!(":{own}")))
             {
-                let parsed = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
-                assert_eq!(
-                    id,
-                    &format!("twm:{MARKER}:{REVISION}:{}", wire(parsed.action))
-                );
+                continue;
             }
+            let parsed = Control::parse(id).unwrap_or_else(|| panic!("{id}"));
+            assert_eq!(
+                id,
+                format!("twm:{MARKER}:{REVISION}:{}", wire(parsed.action))
+            );
         }
     }
-    // The music Worker's interactions.ts decodes the same fixture, so both parsers agree.
     let fixture: Value = serde_json::from_str(include_str!("fixtures/controls.json")).unwrap();
     for case in fixture["valid"].as_array().unwrap() {
         let id = case[0].as_str().unwrap();
@@ -126,12 +115,11 @@ fn create_uses_the_card_marker_as_its_nonce() {
 fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
     let created = create(&card(Status::Playing, None)).unwrap().body;
     let mut stopped = card(Status::Stopped, None);
-    (stopped.revision, stopped.resumable) = (99, false);
+    stopped.revision = 99;
     let stopped = render(&stopped).body;
-    let play = button(&stopped, 0, 1);
-    assert_eq!(play["disabled"], true);
+    let disconnect = button(&stopped, 0, 0);
     assert_eq!(
-        Control::parse(play["custom_id"].as_str().unwrap())
+        Control::parse(disconnect["custom_id"].as_str().unwrap())
             .unwrap()
             .marker,
         MARKER
@@ -149,22 +137,21 @@ fn recovery_selects_only_this_bots_marked_card_in_the_channel() {
     let poll = json!({"components": [{"type": 1, "components": [{"custom_id": "poll:1"}]}]});
     let messages = [
         reply,
-        message(650, 99, 30, &created), // another bot's copy of our buttons
+        message(650, 99, 30, &created),
         json!({"id": "660", "author": {"id": "020"}, "channel_id": "30", "components": created["components"]}),
         // `u64::from_str` accepts a leading `+`; a canonical snowflake never has one.
         json!({"id": "110", "author": {"id": "+20"}, "channel_id": "30", "components": created["components"]}),
         json!({"id": "120", "author": {"id": "20"}, "channel_id": "+30", "components": created["components"]}),
         json!({"id": "+130", "author": {"id": "20"}, "channel_id": "30", "components": created["components"]}),
         json!({"id": "670", "author": {"id": "20"}, "channel_id": "30", "components": [{"type": 1,
-            "components": [{"type": 3, "custom_id": format!("twm:{MARKER}:41:play")}]}]}), // a select menu
-        message(640, 20, 31, &created), // our own card in another channel
+            "components": [{"type": 3, "custom_id": format!("twm:{MARKER}:41:play")}]}]}),
+        message(640, 20, 31, &created),
         message(500, 20, 30, &newer),
         message(300, 20, 30, &stopped),
         message(200, 20, 30, &created),
-        message(200, 20, 30, &created), // a page retry repeats it
+        message(200, 20, 30, &created),
         message(100, 20, 30, &poll),
     ];
-    // Deleting at session end touches only this bot's cards with this marker in this channel.
     let found = recover(20, 30, MARKER, &messages);
     assert_eq!(
         found,

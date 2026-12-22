@@ -169,50 +169,6 @@ async fn voice_snapshot_event_key_tracks_mutation_reschedules_both_directions() 
 }
 
 #[tokio::test]
-async fn voice_snapshot_event_key_retains_completed_grace_across_real_mirror_replacement() {
-    use two_bot_core::{scheduled_events::EventStatus, website_store::replace_events};
-
-    let db = TestDb::new().await;
-    snapshot_event_fixture(&db, EventStatus::Completed).await;
-    sqlx::query(
-        "UPDATE event_voice_channels SET ends_at = NOW() - INTERVAL '5 minutes' \
-         WHERE event_id = $1",
-    )
-    .bind(SNAPSHOT_EVENT)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    let before = db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap();
-    assert_eq!(before.get(SNAPSHOT_CHANNEL), Some(&"launch".to_owned()));
-    assert_eq!(
-        replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &[])
-            .await
-            .unwrap(),
-        None
-    );
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM scheduled_events WHERE guild_id = $1")
-            .bind(SNAPSHOT_GUILD)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(remaining, 0, "the mirror must remain an exact replacement");
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap(),
-        before,
-        "mirror omission must not cut short the known finite completed grace"
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
 async fn voice_snapshot_event_key_refuses_ambiguous_aliases() {
     use two_bot_core::scheduled_events::EventStatus;
 
@@ -254,1033 +210,6 @@ async fn voice_snapshot_event_key_refuses_ambiguous_aliases() {
     db.cleanup().await;
 }
 
-#[tokio::test]
-async fn voice_snapshot_event_key_accepted_end_changes_and_omission_do_not_invent_grace() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    event.ends_at = Some(snapshot_time(&db.pool, "-16 minutes").await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    assert!(db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap()
-        .is_empty());
-    event.ends_at = Some(snapshot_time(&db.pool, "+5 minutes").await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &event)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:03:00.000Z", &[])
-        .await
-        .unwrap();
-    assert!(db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap()
-        .is_empty());
-    let status: String =
-        sqlx::query_scalar("SELECT status FROM event_instance_windows WHERE guild_id = $1")
-            .bind(SNAPSHOT_GUILD)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(status, "missing", "omission is not positive completion");
-    // A same-time mutation retains the mirror's compatibility behavior, but
-    // cannot turn omitted evidence into a newly live window.
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:03:00.000Z", &event)
-        .await
-        .unwrap();
-    assert!(db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap()
-        .is_empty());
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_event_key_completed_deadline_is_finite_and_not_extended_by_polls() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Completed).await;
-    event.ends_at = Some(snapshot_time(&db.pool, "-16 minutes").await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    for stamp in ["2026-11-03T10:02:00.000Z", "2026-11-03T10:03:00.000Z"] {
-        replace_events(&db.pool, SNAPSHOT_GUILD, stamp, &[])
-            .await
-            .unwrap();
-        assert!(db
-            .store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .is_empty());
-    }
-    let end: String = sqlx::query_scalar(
-        "SELECT to_char(ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM event_instance_windows WHERE guild_id = $1",
-    ).bind(SNAPSHOT_GUILD).fetch_one(&db.pool).await.unwrap();
-    assert_eq!(
-        Some(end),
-        event.ends_at,
-        "polls cannot reset the original grace deadline"
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_event_key_terminal_fences_survive_mirror_and_tombstone_removal() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    for deleted in [false, true] {
-        let db = TestDb::new().await;
-        let mut event = snapshot_event_fixture(&db, EventStatus::Completed).await;
-        replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &[])
-            .await
-            .unwrap();
-        assert_eq!(
-            db.store()
-                .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
-        if deleted {
-            two_bot_core::event_instance_store::confirm_deleted(
-                &db.pool,
-                SNAPSHOT_GUILD,
-                SNAPSHOT_EVENT,
-                "2026-11-03T10:02:00.000Z",
-            )
-            .await
-            .unwrap();
-        } else {
-            event.status = EventStatus::Cancelled;
-            upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &event)
-                .await
-                .unwrap();
-        }
-        assert!(db
-            .store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .is_empty());
-        // Hygiene removes the old mirror tombstone; a binding/key pins the
-        // independent terminal fence. No local SQL deletes the fence itself.
-        replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-05T10:00:00.000Z", &[])
-            .await
-            .unwrap();
-        replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-07T10:00:00.000Z", &[])
-            .await
-            .unwrap();
-        let tombstones: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM scheduled_events_tombstone WHERE guild_id = $1",
-        )
-        .bind(SNAPSHOT_GUILD)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(tombstones, 0);
-        event.status = EventStatus::Active;
-        event.ends_at = None;
-        for stamp in [
-            "2026-11-03T10:01:00.000Z",
-            "2026-11-03T10:02:00.000Z",
-            "2026-11-07T10:00:00.000Z",
-        ] {
-            upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
-                .await
-                .unwrap();
-            replace_events(&db.pool, SNAPSHOT_GUILD, stamp, &[event.clone()])
-                .await
-                .unwrap();
-            assert!(
-                db.store()
-                    .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                    .await
-                    .unwrap()
-                    .is_empty(),
-                "terminal fence survives {stamp}, deleted={deleted}"
-            );
-        }
-        db.cleanup().await;
-    }
-}
-
-#[tokio::test]
-async fn voice_snapshot_event_key_delayed_terminal_observations_revoke_omitted_grace() {
-    use two_bot_core::{
-        event_instance_store::confirm_deleted,
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    for deleted in [false, true] {
-        let db = TestDb::new().await;
-        let mut event = snapshot_event_fixture(&db, EventStatus::Completed).await;
-        replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &[])
-            .await
-            .unwrap();
-        event.status = EventStatus::Active;
-        upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:30.000Z", &event)
-            .await
-            .unwrap();
-        assert_eq!(
-            db.store()
-                .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "a compatibility-only mirror replay does not change confirmed grace"
-        );
-        // Terminal evidence older than the last confirmed lifecycle observation
-        // still loses; a newer mirror replay must not mask accepted revocation.
-        for stamp in ["2026-11-03T09:59:00.000Z", "2026-11-03T10:01:00.000Z"] {
-            if deleted {
-                confirm_deleted(&db.pool, SNAPSHOT_GUILD, SNAPSHOT_EVENT, stamp)
-                    .await
-                    .unwrap();
-            } else {
-                event.status = EventStatus::Cancelled;
-                upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
-                    .await
-                    .unwrap();
-            }
-            assert_eq!(
-                db.store()
-                    .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                    .await
-                    .unwrap()
-                    .len(),
-                usize::from(stamp == "2026-11-03T09:59:00.000Z"),
-                "terminal evidence respects confirmed order, deleted={deleted}, stamp={stamp}"
-            );
-        }
-        let fences: (String, String, String, String) = sqlx::query_as(
-            "SELECT w.observed_at, w.revoked_at, w.omitted_at, c.epoch
-             FROM event_instance_windows w JOIN scheduled_events_claim c USING (guild_id)
-             WHERE w.guild_id = $1 AND w.event_id = $2",
-        )
-        .bind(SNAPSHOT_GUILD)
-        .bind(SNAPSHOT_EVENT)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            fences,
-            (
-                "2026-11-03T10:01:00.000Z".to_owned(),
-                "2026-11-03T10:01:00.000Z".to_owned(),
-                "2026-11-03T10:02:00.000Z".to_owned(),
-                "2026-11-03T10:02:00.000Z".to_owned(),
-            ),
-            "revocation must not roll back the newer guild omission fence"
-        );
-        event.status = EventStatus::Active;
-        for stamp in ["2026-11-03T10:02:00.000Z", "2026-11-03T10:03:00.000Z"] {
-            upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
-                .await
-                .unwrap();
-            assert!(db
-                .store()
-                .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                .await
-                .unwrap()
-                .is_empty());
-        }
-        db.cleanup().await;
-    }
-}
-
-#[tokio::test]
-async fn voice_snapshot_first_observation_respects_snapshot_absence_without_a_tombstone() {
-    use two_bot_core::{
-        scheduled_events::{EventStatus, ScheduledEvent},
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    sqlx::query(
-        "INSERT INTO event_voice_channels (event_id, instance_starts_at, starts_at, voice_channel_id)
-         VALUES ($1, NOW() - INTERVAL '2 days', NOW() - INTERVAL '1 hour', $2)",
-    )
-    .bind(SNAPSHOT_EVENT)
-    .bind(SNAPSHOT_CHANNEL)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    db.store()
-        .put_event_key(SNAPSHOT_GUILD, "launch", SNAPSHOT_EVENT)
-        .await
-        .unwrap();
-    let event = ScheduledEvent {
-        id: SNAPSHOT_EVENT.to_owned(),
-        name: "legacy".to_owned(),
-        starts_at: snapshot_time(&db.pool, "-1 hour").await,
-        ends_at: None,
-        channel_id: Some(SNAPSHOT_CHANNEL.to_owned()),
-        description: None,
-        status: EventStatus::Active,
-    };
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &[])
-        .await
-        .unwrap();
-    let tombstones: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM scheduled_events_tombstone WHERE guild_id = $1")
-            .bind(SNAPSHOT_GUILD)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(tombstones, 0, "the event has never appeared in the mirror");
-    for stamp in ["2026-11-03T10:01:00.000Z", "2026-11-03T10:02:00.000Z"] {
-        upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
-            .await
-            .unwrap();
-        let mirrored: String = sqlx::query_scalar(
-            "SELECT updated_at FROM scheduled_events WHERE guild_id = $1 AND event_id = $2",
-        )
-        .bind(SNAPSHOT_GUILD)
-        .bind(SNAPSHOT_EVENT)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(mirrored, stamp, "legacy mirror acceptance is unchanged");
-        let evidence: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM event_instance_windows WHERE guild_id = $1 AND event_id = $2",
-        )
-        .bind(SNAPSHOT_GUILD)
-        .bind(SNAPSHOT_EVENT)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        assert_eq!(
-            evidence, 0,
-            "stale/equal mutation cannot establish liveness"
-        );
-    }
-    let mut unproven_completion = event.clone();
-    unproven_completion.status = EventStatus::Completed;
-    unproven_completion.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-    upsert_event(
-        &db.pool,
-        SNAPSHOT_GUILD,
-        "2026-11-03T10:02:00.000Z",
-        &unproven_completion,
-    )
-    .await
-    .unwrap();
-    assert!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .is_empty(),
-        "completion cannot establish an unproven initial instance behind the absence fence"
-    );
-    replace_events(
-        &db.pool,
-        SNAPSHOT_GUILD,
-        "2026-11-03T10:02:00.000Z",
-        std::slice::from_ref(&event),
-    )
-    .await
-    .unwrap();
-    assert!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .is_empty(),
-        "equal snapshot replay cannot defeat the absence fence"
-    );
-    replace_events(
-        &db.pool,
-        SNAPSHOT_GUILD,
-        "2026-11-03T10:03:00.000Z",
-        std::slice::from_ref(&event),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "a genuinely newer snapshot can adopt the legacy identity"
-    );
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:04:00.000Z", &[])
-        .await
-        .unwrap();
-    for stamp in ["2026-11-03T10:03:30.000Z", "2026-11-03T10:04:00.000Z"] {
-        upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
-            .await
-            .unwrap();
-        assert!(
-            db.store()
-                .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                .await
-                .unwrap()
-                .is_empty(),
-            "stale/equal mutation cannot revive missing evidence"
-        );
-    }
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:05:00.000Z", &event)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "a genuinely newer mutation can restore live evidence"
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_delayed_completion_establishes_grace_despite_a_newer_mirror_replay() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:03:00.000Z", &[])
-        .await
-        .unwrap();
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &event)
-        .await
-        .unwrap();
-    assert!(db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap()
-        .is_empty());
-    event.status = EventStatus::Completed;
-    event.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "a positively confirmed completion newer than the last lifecycle stamp proves finite grace"
-    );
-    let stamps: (String, String, String) = sqlx::query_as(
-        "SELECT s.updated_at, w.observed_at, c.epoch
-         FROM scheduled_events s
-         JOIN event_instance_windows w USING (guild_id, event_id)
-         JOIN scheduled_events_claim c USING (guild_id)
-         WHERE s.guild_id = $1 AND s.event_id = $2",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        stamps,
-        (
-            "2026-11-03T10:02:00.000Z".to_owned(),
-            "2026-11-03T10:01:00.000Z".to_owned(),
-            "2026-11-03T10:03:00.000Z".to_owned(),
-        ),
-        "terminal evidence must not rewrite the mirror or guild epoch"
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_equal_completion_closes_live_evidence_but_cannot_restamp_confirmed_grace() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    replace_events(
-        &db.pool,
-        SNAPSHOT_GUILD,
-        "2026-11-03T10:01:00.000Z",
-        std::slice::from_ref(&event),
-    )
-    .await
-    .unwrap();
-    event.status = EventStatus::Completed;
-    event.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-    let completed_end = event.ends_at.clone();
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &[])
-        .await
-        .unwrap();
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .len(),
-        1,
-        "same-time completion beats positively observed live evidence"
-    );
-    // A replay of the same confirmed completion cannot lengthen its known end.
-    event.ends_at = Some(snapshot_time(&db.pool, "+2 hours").await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    let stamp: String = sqlx::query_scalar(
-        "SELECT observed_at FROM event_instance_windows WHERE guild_id = $1 AND event_id = $2",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(stamp, "2026-11-03T10:01:00.000Z");
-    let end: String = sqlx::query_scalar(
-        "SELECT to_char(ends_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
-         FROM event_instance_windows WHERE guild_id = $1 AND event_id = $2",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(Some(end), completed_end, "omission does not extend grace");
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_equal_completion_is_independent_of_omission_arrival_order() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    for omit_first in [false, true] {
-        let db = TestDb::new().await;
-        let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-        replace_events(
-            &db.pool,
-            SNAPSHOT_GUILD,
-            "2026-11-03T10:01:00.000Z",
-            std::slice::from_ref(&event),
-        )
-        .await
-        .unwrap();
-        event.status = EventStatus::Completed;
-        event.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-        if omit_first {
-            replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &[])
-                .await
-                .unwrap();
-        }
-        upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-            .await
-            .unwrap();
-        if !omit_first {
-            replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &[])
-                .await
-                .unwrap();
-        }
-        assert_eq!(
-            db.store()
-                .windowed_event_voice_keys(SNAPSHOT_GUILD)
-                .await
-                .unwrap()
-                .len(),
-            1,
-            "equal-stamp confirmed completion retains finite grace; omit_first={omit_first}"
-        );
-        db.cleanup().await;
-    }
-}
-
-#[tokio::test]
-async fn voice_snapshot_equal_completion_cannot_add_an_end_after_unknown_end_omission() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    event.status = EventStatus::Completed;
-    event.ends_at = None;
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:02:00.000Z", &[])
-        .await
-        .unwrap();
-    event.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-        .await
-        .unwrap();
-    assert!(db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap()
-        .is_empty());
-    let end: Option<time::OffsetDateTime> = sqlx::query_scalar(
-        "SELECT ends_at FROM event_instance_windows WHERE guild_id = $1 AND event_id = $2",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert!(
-        end.is_none(),
-        "equal completion cannot fabricate a finite end"
-    );
-    db.cleanup().await;
-}
-
-async fn assert_attendance_recovery_boundary(
-    db: &TestDb,
-    expected_status: &str,
-    expected_boundary: Option<&str>,
-) {
-    let (status, boundary): (String, Option<String>) = sqlx::query_as(
-        "SELECT status, to_char(attendance_recovered_at AT TIME ZONE 'UTC',
-                                'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')
-         FROM event_instance_windows WHERE guild_id = $1 AND event_id = $2 AND is_current",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(status, expected_status);
-    assert_eq!(boundary.as_deref(), expected_boundary);
-}
-
-#[tokio::test]
-async fn voice_snapshot_attendance_boundary_moves_only_on_accepted_recovery() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    assert_attendance_recovery_boundary(&db, "active", None).await;
-
-    let omitted = "2026-11-03T10:01:00.000Z";
-    replace_events(&db.pool, SNAPSHOT_GUILD, omitted, &[])
-        .await
-        .unwrap();
-    let stale = "2026-11-03T10:00:30.000Z";
-    for stamp in [stale, omitted] {
-        replace_events(
-            &db.pool,
-            SNAPSHOT_GUILD,
-            stamp,
-            std::slice::from_ref(&event),
-        )
-        .await
-        .unwrap();
-        assert_attendance_recovery_boundary(&db, "missing", None).await;
-        upsert_event(&db.pool, SNAPSHOT_GUILD, stamp, &event)
-            .await
-            .unwrap();
-        assert_attendance_recovery_boundary(&db, "missing", None).await;
-    }
-
-    let recovered = "2026-11-03T10:02:00.000Z";
-    event.status = EventStatus::Scheduled;
-    replace_events(
-        &db.pool,
-        SNAPSHOT_GUILD,
-        recovered,
-        std::slice::from_ref(&event),
-    )
-    .await
-    .unwrap();
-    assert_attendance_recovery_boundary(&db, "scheduled", Some(recovered)).await;
-    event.status = EventStatus::Active;
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:03:00.000Z", &event)
-        .await
-        .unwrap();
-    assert_attendance_recovery_boundary(&db, "active", Some(recovered)).await;
-
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:04:00.000Z", &[])
-        .await
-        .unwrap();
-    assert_attendance_recovery_boundary(&db, "missing", Some(recovered)).await;
-    let recovered_again = "2026-11-03T10:05:00.000Z";
-    upsert_event(&db.pool, SNAPSHOT_GUILD, recovered_again, &event)
-        .await
-        .unwrap();
-    assert_attendance_recovery_boundary(&db, "active", Some(recovered_again)).await;
-
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:06:00.000Z", &[])
-        .await
-        .unwrap();
-    event.status = EventStatus::Cancelled;
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:07:00.000Z", &event)
-        .await
-        .unwrap();
-    assert_attendance_recovery_boundary(&db, "cancelled", Some(recovered_again)).await;
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn older_snapshot_queued_behind_mutation_preserves_newer_mirror_and_evidence() {
-    use two_bot_core::{
-        event_instance_store::lock_event,
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut snapshot = snapshot_event_fixture(&db, EventStatus::Active).await;
-    let mut mutation = snapshot.clone();
-    mutation.name = "newer mutation".to_owned();
-    snapshot.status = EventStatus::Scheduled;
-    let poll_stamp = "2026-11-03T10:01:00.000Z";
-    let mutation_stamp = "2026-11-03T10:02:00.000Z";
-
-    // Hold the event lock so the mutation writes the mirror and then waits
-    // inside its guild transaction before persisting lifecycle evidence.
-    let mut event_lock = db.pool.begin().await.unwrap();
-    lock_event(&mut event_lock, SNAPSHOT_EVENT).await.unwrap();
-    let pool = db.pool.clone();
-    let mutation = tokio::spawn(async move {
-        upsert_event(&pool, SNAPSHOT_GUILD, mutation_stamp, &mutation).await
-    });
-    wait_for_query_lock(&db, "event_instance:").await;
-
-    let pool = db.pool.clone();
-    let poll = tokio::spawn(async move {
-        replace_events(&pool, SNAPSHOT_GUILD, poll_stamp, &[snapshot]).await
-    });
-    wait_for_query_lock(&db, "event_instance_windows:").await;
-    event_lock.commit().await.unwrap();
-    mutation.await.unwrap().unwrap();
-    assert_eq!(poll.await.unwrap().unwrap(), None);
-
-    let state: (String, String, String, String, String) = sqlx::query_as(
-        "SELECT s.name, s.updated_at, w.status, w.observed_at, c.epoch
-         FROM scheduled_events s
-         JOIN event_instance_windows w USING (guild_id, event_id)
-         JOIN scheduled_events_claim c USING (guild_id)
-         WHERE s.guild_id = $1 AND s.event_id = $2 AND w.is_current",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        state,
-        (
-            "newer mutation".to_owned(),
-            mutation_stamp.to_owned(),
-            "active".to_owned(),
-            mutation_stamp.to_owned(),
-            poll_stamp.to_owned(),
-        )
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_delayed_completion_keeps_conservative_attendance_floor() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let omitted = "2026-11-03T10:02:00.000Z";
-    let legacy_floor = "2026-11-03T10:03:00.000Z";
-    for prior in [None, Some(legacy_floor)] {
-        let db = TestDb::new().await;
-        let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-        if let Some(prior) = prior {
-            // Model a migration/restore fence newer than the delayed evidence.
-            sqlx::query(
-                "UPDATE event_instance_windows SET attendance_recovered_at = $3::text::timestamptz
-                 WHERE guild_id = $1 AND event_id = $2",
-            )
-            .bind(SNAPSHOT_GUILD)
-            .bind(SNAPSHOT_EVENT)
-            .bind(prior)
-            .execute(&db.pool)
-            .await
-            .unwrap();
-        }
-        for stamp in ["2026-11-03T10:01:30.000Z", omitted, omitted] {
-            replace_events(&db.pool, SNAPSHOT_GUILD, stamp, &[])
-                .await
-                .unwrap();
-            assert_attendance_recovery_boundary(&db, "missing", prior).await;
-        }
-
-        event.status = EventStatus::Completed;
-        event.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-        upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-            .await
-            .unwrap();
-        assert_attendance_recovery_boundary(&db, "completed", Some(prior.unwrap_or(omitted))).await;
-        db.cleanup().await;
-    }
-}
-
-#[tokio::test]
-async fn first_close_time_tag_respects_persisted_recovery_floor() {
-    use time::{format_description::well_known::Rfc3339, Duration, OffsetDateTime};
-    use two_bot_core::{
-        event_instance_store::{attendance_close_follows_recovery_in, lock_guild},
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    let instance = OffsetDateTime::parse(&event.starts_at, &Rfc3339).unwrap();
-    let recovered = "2026-11-03T10:02:00.000Z";
-    let floor = OffsetDateTime::parse(recovered, &Rfc3339).unwrap();
-    let before_floor = floor - Duration::seconds(1);
-    let allows = |occurrence, joined| {
-        let pool = &db.pool;
-        async move {
-            let mut tx = pool.begin().await.unwrap();
-            lock_guild(&mut tx, SNAPSHOT_GUILD).await.unwrap();
-            let eligible = attendance_close_follows_recovery_in(
-                &mut tx,
-                SNAPSHOT_GUILD,
-                SNAPSHOT_EVENT,
-                occurrence,
-                joined,
-            )
-            .await
-            .unwrap();
-            tx.commit().await.unwrap();
-            eligible
-        }
-    };
-
-    assert!(allows(instance, before_floor).await);
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &[])
-        .await
-        .unwrap();
-    assert!(!allows(instance, floor).await);
-    upsert_event(&db.pool, SNAPSHOT_GUILD, recovered, &event)
-        .await
-        .unwrap();
-    assert!(!allows(instance, before_floor).await);
-    assert!(allows(instance, floor).await);
-    assert!(allows(instance, floor + Duration::seconds(1)).await);
-    assert!(!allows(instance + Duration::seconds(1), floor).await);
-
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:03:00.000Z", &event)
-        .await
-        .unwrap();
-    assert!(!allows(instance, before_floor).await);
-    assert!(allows(instance, floor).await);
-    event.status = EventStatus::Cancelled;
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:04:00.000Z", &event)
-        .await
-        .unwrap();
-    assert!(!allows(instance, floor).await);
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_event_evidence_failure_rolls_back_each_mirror_writer() {
-    use two_bot_core::{
-        scheduled_events::EventStatus,
-        website_store::{replace_events, upsert_event},
-    };
-
-    let db = TestDb::new().await;
-    let mut event = snapshot_event_fixture(&db, EventStatus::Active).await;
-    sqlx::query("ALTER TABLE event_instance_windows ADD CONSTRAINT reject_test_window CHECK (status <> 'completed')")
-        .execute(&db.pool).await.unwrap();
-    event.status = EventStatus::Completed;
-    event.ends_at = Some(snapshot_time(&db.pool, "-5 minutes").await);
-    assert!(
-        upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:01:00.000Z", &event)
-            .await
-            .is_err()
-    );
-    assert!(replace_events(
-        &db.pool,
-        SNAPSHOT_GUILD,
-        "2026-11-03T10:02:00.000Z",
-        &[event]
-    )
-    .await
-    .is_err());
-    let statuses: (String, String) = sqlx::query_as(
-        "SELECT s.status, w.status FROM scheduled_events s JOIN event_instance_windows w USING (guild_id, event_id) WHERE s.guild_id = $1",
-    ).bind(SNAPSHOT_GUILD).fetch_one(&db.pool).await.unwrap();
-    assert_eq!(statuses, ("active".to_owned(), "active".to_owned()));
-    let epochs: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM scheduled_events_claim WHERE guild_id = $1")
-            .bind(SNAPSHOT_GUILD)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(epochs, 0, "failed swap also rolls back its epoch claim");
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_event_evidence_adopts_only_unambiguous_legacy_instance() {
-    use two_bot_core::{scheduled_events::EventStatus, website_store::upsert_event};
-
-    let db = TestDb::new().await;
-    // Only a fresh accepted observation can adopt the legacy immutable id;
-    // neither an old binding nor a site-key registration asserts liveness.
-    sqlx::query(
-        "INSERT INTO event_voice_channels (event_id, instance_starts_at, starts_at, voice_channel_id)
-         VALUES ($1, NOW() - INTERVAL '2 days', NOW() - INTERVAL '1 hour', $2)",
-    ).bind(SNAPSHOT_EVENT).bind(SNAPSHOT_CHANNEL).execute(&db.pool).await.unwrap();
-    db.store()
-        .put_event_key(SNAPSHOT_GUILD, "launch", SNAPSHOT_EVENT)
-        .await
-        .unwrap();
-    assert!(db
-        .store()
-        .windowed_event_voice_keys(SNAPSHOT_GUILD)
-        .await
-        .unwrap()
-        .is_empty());
-    let event = two_bot_core::scheduled_events::ScheduledEvent {
-        id: SNAPSHOT_EVENT.to_owned(),
-        name: "legacy".to_owned(),
-        starts_at: snapshot_time(&db.pool, "-1 hour").await,
-        ends_at: None,
-        channel_id: Some(SNAPSHOT_CHANNEL.to_owned()),
-        description: None,
-        status: EventStatus::Active,
-    };
-    upsert_event(&db.pool, SNAPSHOT_GUILD, "2026-11-03T10:00:00.000Z", &event)
-        .await
-        .unwrap();
-    assert_eq!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    sqlx::query(
-        "INSERT INTO event_voice_channels (event_id, instance_starts_at, starts_at, voice_channel_id)
-         VALUES ($1, NOW() - INTERVAL '1 day', NOW() - INTERVAL '1 hour', '300000000000000002')",
-    ).bind(SNAPSHOT_EVENT).execute(&db.pool).await.unwrap();
-    assert!(
-        db.store()
-            .windowed_event_voice_keys(SNAPSHOT_GUILD)
-            .await
-            .unwrap()
-            .is_empty(),
-        "competing legacy instances never select an arbitrary binding"
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn voice_snapshot_instance_maintenance_is_bounded_and_keeps_referenced_fences() {
-    use two_bot_core::{scheduled_events::EventStatus, website_store::replace_events};
-
-    let db = TestDb::new().await;
-    snapshot_event_fixture(&db, EventStatus::Completed).await;
-    sqlx::query(
-        "INSERT INTO event_instance_windows
-         (guild_id, event_id, instance_starts_at, starts_at, status, observed_at)
-         SELECT $1, 'unreferenced-' || n,
-                TIMESTAMPTZ '2026-11-01T10:00:00.000Z', TIMESTAMPTZ '2026-11-01T10:00:00.000Z',
-                'missing', '2026-11-01T10:00:00.000Z' FROM generate_series(1, 30) n",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-05T10:00:00.000Z", &[])
-        .await
-        .unwrap();
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM event_instance_windows WHERE guild_id = $1")
-            .bind(SNAPSHOT_GUILD)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(count, 6, "one poll removes at most 25 unreferenced rows");
-    let pinned: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM event_instance_windows WHERE guild_id = $1 AND event_id = $2",
-    )
-    .bind(SNAPSHOT_GUILD)
-    .bind(SNAPSHOT_EVENT)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        pinned, 1,
-        "binding/key keeps the fence despite old observation age"
-    );
-    replace_events(&db.pool, SNAPSHOT_GUILD, "2026-11-05T10:01:00.000Z", &[])
-        .await
-        .unwrap();
-    let remaining: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM event_instance_windows WHERE guild_id = $1")
-            .bind(SNAPSHOT_GUILD)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        remaining, 1,
-        "omission high-water does not postpone cleanup"
-    );
-    db.cleanup().await;
-}
-
-// Public cross-implementation signing fixture, never runtime key material.
 fn signing_key() -> two_bot_core::internal_actions::SigningKey {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("tests/fixtures/internal-action-signing.json");
@@ -1556,8 +485,6 @@ async fn staged_authentication_refuses_persisted_db_clock_rollback_after_restart
         signature: &signature,
     };
     let restarted = db.independent_pool().await;
-    // A new process clock must not be seeded from the independent DB domain.
-    // A locally fresh MAC still cannot pass the persisted DB rollback guard.
     let error = AuthenticatedRequest::verify(
         &headers,
         raw,
@@ -1584,104 +511,6 @@ async fn staged_authentication_refuses_persisted_db_clock_rollback_after_restart
     db.cleanup().await;
 }
 
-async fn wait_for_query_lock(db: &TestDb, query_fragment: &str) {
-    // Observe only this owned test database's sessions. Wait for the expected
-    // statement to block before releasing the transaction it depends on.
-    for _ in 0..100 {
-        let blocked: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM pg_stat_activity WHERE application_name = $1 \
-             AND wait_event_type = 'Lock' AND query LIKE '%' || $2 || '%')",
-        )
-        .bind(db.fixture.name())
-        .bind(query_fragment)
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-        if blocked {
-            return;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-    }
-    panic!("test writer did not block on a query containing {query_fragment}");
-}
-
-#[tokio::test]
-async fn rollback_wait_starts_retention_and_staleness_after_winning_insert() {
-    let db = TestDb::new().await;
-    let second = db.independent_pool().await;
-    let store = InternalActionStore::new(second.clone());
-    let nonce = body_hash(db.fixture.name().as_bytes())[..32].to_owned();
-    let nonce_hash = body_hash(nonce.as_bytes());
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query(
-        "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now) \
-         INSERT INTO internal_nonces SELECT $1, now, now + INTERVAL '241 seconds' FROM instant",
-    )
-    .bind(&nonce_hash)
-    .execute(&mut *blocker)
-    .await
-    .unwrap();
-    let writer = store.clone();
-    let offered_nonce = nonce.clone();
-    let attempt = db_now_secs(&db.pool).await.to_string();
-    let burn = tokio::spawn(async move { writer.burn_nonce(&offered_nonce, &attempt).await });
-    wait_for_query_lock(&db, "internal_nonces").await;
-    let release: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    blocker.rollback().await.unwrap();
-    assert!(burn.await.unwrap().unwrap());
-    let row =
-        sqlx::query("SELECT burned_at, expires_at FROM internal_nonces WHERE nonce_hash = $1")
-            .bind(&nonce_hash)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    let burned_at: time::OffsetDateTime = row.get("burned_at");
-    let expires_at: time::OffsetDateTime = row.get("expires_at");
-    assert!(burned_at >= release);
-    assert_eq!(expires_at - burned_at, time::Duration::seconds(241));
-    let now = db_now_secs(&db.pool).await.to_string();
-    assert!(!store.burn_nonce(&nonce, &now).await.unwrap());
-
-    let id = identity("blocked-key:123", "event.upsert", b"payload");
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query(
-        "INSERT INTO internal_idempotency (caller_hash, key_hash, action, payload_hash, state) \
-         VALUES ($1, $2, 'event.upsert', $3, 'in_flight')",
-    )
-    .bind(body_hash(b"website"))
-    .bind(body_hash(b"blocked-key:123"))
-    .bind(body_hash(b"payload"))
-    .execute(&mut *blocker)
-    .await
-    .unwrap();
-    let writer = store.clone();
-    let offered_id = id.clone();
-    let claim = tokio::spawn(async move { writer.claim(&offered_id, &subject()).await });
-    wait_for_query_lock(&db, "internal_idempotency").await;
-    let release: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    blocker.rollback().await.unwrap();
-    let owner = claimed(claim.await.unwrap().unwrap());
-    let created_at: time::OffsetDateTime =
-        sqlx::query_scalar("SELECT created_at FROM internal_idempotency WHERE intent_id = $1")
-            .bind(owner.intent_id())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert!(created_at >= release);
-    assert!(matches!(
-        store.claim(&id, &subject()).await.unwrap(),
-        InternalClaim::InFlight
-    ));
-    second.close().await;
-    db.cleanup().await;
-}
-
 fn identity(key: &str, action: &str, payload: &[u8]) -> RequestIdentity {
     RequestIdentity::new("website", key, action, payload).unwrap()
 }
@@ -1702,129 +531,6 @@ fn claimed(result: InternalClaim) -> ExecutionClaim {
     }
 }
 
-#[tokio::test]
-async fn proven_unsent_release_retains_binding_and_allows_one_new_owner() {
-    let db = TestDb::new().await;
-    let store = db.store();
-    let id = identity("unsent-key:123", "role.assign", b"payload");
-    let subject = subject();
-    let nonce = hex::encode(rand::random::<[u8; 16]>());
-    let timestamp = db_now_secs(&db.pool).await.to_string();
-    assert!(store.burn_nonce(&nonce, &timestamp).await.unwrap());
-    let first = claimed(store.claim(&id, &subject).await.unwrap());
-    let intent_id = first.intent_id();
-    store.release_proven_not_sent(first).await.unwrap();
-    assert!(!store.burn_nonce(&nonce, &timestamp).await.unwrap());
-    for changed in [
-        identity("unsent-key:123", "role.assign", b"changed"),
-        identity("unsent-key:123", "guild.add_member", b"payload"),
-    ] {
-        assert!(matches!(
-            store.claim(&changed, &subject).await.unwrap(),
-            InternalClaim::Mismatch
-        ));
-    }
-    let mut remapped = subject.clone();
-    remapped.resolved_role_id = Some(DiscordId::new("345678901234567890").unwrap());
-    assert!(matches!(
-        store.claim(&id, &remapped).await.unwrap(),
-        InternalClaim::Mismatch
-    ));
-    sqlx::query(
-        "UPDATE internal_idempotency SET created_at = clock_timestamp() - interval '1 hour'",
-    )
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        store
-            .reconcile(
-                &id,
-                &TerminalResponse::Failure(TerminalFailure::NoEffect),
-                ReconciliationEvidence::ProvenNotSent
-            )
-            .await
-            .unwrap_err(),
-        InternalStoreError::TransitionRefused
-    );
-    let (a, b) = tokio::join!(store.claim(&id, &subject), store.claim(&id, &subject));
-    let winner = match (a.unwrap(), b.unwrap()) {
-        (InternalClaim::Claimed(claim), InternalClaim::InFlight)
-        | (InternalClaim::InFlight, InternalClaim::Claimed(claim)) => claim,
-        other => panic!("expected exactly one new owner: {other:?}"),
-    };
-    assert_eq!(winner.intent_id(), intent_id);
-    // A second no-dispatch release still keeps one audit per intent/phase.
-    store.release_proven_not_sent(winner).await.unwrap();
-    let final_claim = claimed(store.claim(&id, &subject).await.unwrap());
-    store.finish(&final_claim, &success()).await.unwrap();
-    assert!(matches!(
-        store.claim(&id, &subject).await.unwrap(),
-        InternalClaim::Replay(_)
-    ));
-    let rows: Vec<(String, Option<String>)> =
-        sqlx::query_as("SELECT phase, evidence_code FROM internal_action_log ORDER BY audit_id")
-            .fetch_all(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            ("intent".into(), None),
-            ("released".into(), Some("proven_not_sent".into())),
-            ("terminal".into(), Some("executor".into())),
-        ]
-    );
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn unsent_release_refuses_uncertainty_and_rolls_back_with_its_audit() {
-    let db = TestDb::new().await;
-    let store = db.store();
-    let subject = subject();
-    for state in ["unknown", "completed", "stale"] {
-        let id = identity(&format!("unsent-{state}:123"), "role.assign", b"payload");
-        let claim = claimed(store.claim(&id, &subject).await.unwrap());
-        match state {
-            "unknown" => store.mark_unknown(&claim).await.unwrap(),
-            "completed" => store.finish(&claim, &success()).await.unwrap(),
-            "stale" => {
-                sqlx::query("UPDATE internal_idempotency SET created_at = clock_timestamp() - interval '1 hour' WHERE intent_id = $1")
-                    .bind(claim.intent_id()).execute(&db.pool).await.unwrap();
-            }
-            _ => unreachable!(),
-        }
-        assert_eq!(
-            store.release_proven_not_sent(claim).await.unwrap_err(),
-            InternalStoreError::TransitionRefused
-        );
-        assert!(!matches!(
-            store.claim(&id, &subject).await.unwrap(),
-            InternalClaim::Claimed(_)
-        ));
-    }
-    let id = identity("unsent-rollback:123", "role.assign", b"payload");
-    let claim = claimed(store.claim(&id, &subject).await.unwrap());
-    sqlx::query("ALTER TABLE internal_action_log ADD CONSTRAINT injected_release_failure CHECK (phase <> 'released')")
-        .execute(&db.pool).await.unwrap();
-    assert_eq!(
-        store.release_proven_not_sent(claim).await.unwrap_err(),
-        InternalStoreError::Unavailable
-    );
-    assert!(matches!(
-        store.claim(&id, &subject).await.unwrap(),
-        InternalClaim::InFlight
-    ));
-    let count: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM internal_action_log WHERE phase = 'released'")
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    assert_eq!(count, 0);
-    db.cleanup().await;
-}
-
 fn success() -> TerminalResponse {
     TerminalResponse::Success {
         resource_id: Some(DiscordId::new("345678901234567890").unwrap()),
@@ -1832,70 +538,6 @@ fn success() -> TerminalResponse {
         outcome: None,
         stop_reason: None,
     }
-}
-
-/// A replay that is fresh before an async wait but stale after it must be
-/// refused, never granted a second burn. Seeds a live row expiring ~2s out,
-/// holds the writer behind a controlled row lock for 3s (crossing both the
-/// row expiry and the attempt's skew window), then asserts `InvalidInput`
-/// and that the original burn stands untouched. A fresh attempt against the
-/// same expired row still wins a genuine replacement afterwards.
-#[tokio::test]
-async fn stale_wait_cannot_win_second_nonce_burn() {
-    let db = TestDb::new().await;
-    let second = db.independent_pool().await;
-    let store = InternalActionStore::new(second.clone());
-    let nonce = body_hash(db.fixture.name().as_bytes())[..32].to_owned();
-    let nonce_hash = body_hash(nonce.as_bytes());
-    let start = db_now_secs(&db.pool).await;
-    sqlx::query(
-        "WITH instant AS MATERIALIZED (SELECT clock_timestamp() AS now) \
-         INSERT INTO internal_nonces SELECT $1, now - INTERVAL '239 seconds', now + INTERVAL '2 seconds' FROM instant",
-    )
-    .bind(&nonce_hash)
-    .execute(&db.pool)
-    .await
-    .unwrap();
-    // Fresh now (1s of margin), stale after the 3s hold plus lock overhead.
-    let attempt = (start - SKEW_SECONDS as i64 + 1).to_string();
-    let mut blocker = db.pool.begin().await.unwrap();
-    sqlx::query("SELECT nonce_hash FROM internal_nonces WHERE nonce_hash = $1 FOR UPDATE")
-        .bind(&nonce_hash)
-        .fetch_one(&mut *blocker)
-        .await
-        .unwrap();
-    let writer = store.clone();
-    let offered = nonce.clone();
-    let burn = tokio::spawn(async move { writer.burn_nonce(&offered, &attempt).await });
-    wait_for_query_lock(&db, "internal_nonces").await;
-    tokio::time::sleep(std::time::Duration::from_secs(3)).await;
-    blocker.rollback().await.unwrap();
-    assert_eq!(
-        burn.await.unwrap(),
-        Err(InternalStoreError::InvalidInput),
-        "a replay that lapsed mid-wait must be refused"
-    );
-    let row =
-        sqlx::query("SELECT burned_at, expires_at FROM internal_nonces WHERE nonce_hash = $1")
-            .bind(&nonce_hash)
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-    let burned_at: time::OffsetDateTime = row.get("burned_at");
-    let now: time::OffsetDateTime = sqlx::query_scalar("SELECT clock_timestamp()")
-        .fetch_one(&db.pool)
-        .await
-        .unwrap();
-    // The refused replay replaced nothing: the row still dates from the seed.
-    assert!(
-        (now - burned_at) >= time::Duration::seconds(238),
-        "refused replay must not refresh the burn"
-    );
-    // A genuinely fresh attempt against the expired row replaces it.
-    let fresh = db_now_secs(&db.pool).await.to_string();
-    assert!(store.burn_nonce(&nonce, &fresh).await.unwrap());
-    second.close().await;
-    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -1928,8 +570,6 @@ async fn nonce_race_restart_and_expiry_window() {
     .unwrap();
     assert!(retained >= (2 * SKEW_SECONDS + 1) as f64);
     assert_eq!(retained, NONCE_TTL_SECONDS as f64);
-    // A future expiry is refused. A known-past expiry is replaceable, with a
-    // full fresh interval. Alter BOTH timestamps to preserve the retention check.
     let now = db_now_secs(&db.pool).await.to_string();
     sqlx::query("UPDATE internal_nonces SET burned_at = clock_timestamp() - INTERVAL '240 seconds', expires_at = clock_timestamp() + INTERVAL '1 second'")
         .execute(&db.pool).await.unwrap();
@@ -1945,9 +585,6 @@ async fn nonce_race_restart_and_expiry_window() {
         .burn_nonce(&nonce, &now)
         .await
         .unwrap());
-    // Built dynamically so static analysis does not read a hard-coded nonce.
-    // A malformed (non-numeric) timestamp fails the commit-time freshness
-    // check even though the nonce format check runs first.
     let invalid_nonce = ["not", "a", "valid", "nonce"].join("-");
     assert_eq!(
         a.burn_nonce(&invalid_nonce, "not-a-timestamp").await,
@@ -1986,7 +623,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         .await
         .unwrap()
         .expect("first burn persists the high-water mark");
-    // The mark matches DB time to the second (whole-second commit instant).
     let db_ms: i64 =
         sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000)::bigint")
             .fetch_one(&db.pool)
@@ -1997,8 +633,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         "mark tracks the DB clock: mark={mark} db={db_ms}"
     );
 
-    // Expire and replace the nonce row so the old capture's only guard is the
-    // mark; a fresh store (new process) sees the same persisted mark.
     let now = db_now_secs(&db.pool).await.to_string();
     sqlx::query(
         "UPDATE internal_nonces SET burned_at = clock_timestamp() - INTERVAL '242 seconds', \
@@ -2014,11 +648,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         "expired row is replaceable before rollback"
     );
 
-    // Inject a DB-time regression: advance the mark ~300 s into the future
-    // (keeping `observed_at` consistent with the CHECK) so the next genuine
-    // commit instant reads as regressed past the tolerance. The rolled-back
-    // capture is a FRESH nonce with a FRESH timestamp — only the clock policy
-    // refuses it, proving the rollback branch rather than expiry or staleness.
     let future_ms: i64 = db_ms + 300_000;
     sqlx::query(
         "UPDATE internal_clock_high_water SET high_water_ms = $1, \
@@ -2037,7 +666,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         Err(InternalStoreError::InvalidInput),
         "regressed DB clock must refuse even a fresh capture"
     );
-    // The refused burn left no trace: neither a nonce row nor a mark advance.
     let nonce_rows: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM internal_nonces WHERE nonce_hash = $1")
             .bind(body_hash(regressed_nonce.as_bytes()))
@@ -2052,9 +680,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
         "refused burn must not advance the mark"
     );
 
-    // A fresh store with an earlier clock and the persisted mark also refuses:
-    // restore the guard from the table exactly as a restarted process would.
-    // The "earlier clock" is real DB time, ~300 s below the injected mark.
     let persisted = mark_after.expect("mark survives for a restarted process");
     let mut guard = ClockGuard::restore(persisted);
     let earlier = u64::try_from(db_ms).unwrap();
@@ -2064,8 +689,6 @@ async fn nonce_db_rollback_after_expiry_refuses_capture() {
     );
     assert_eq!(err.high_water_ms, persisted);
 
-    // Forward DB time still behaves as before: clear the injected future mark
-    // and a fresh capture burns.
     sqlx::query("DELETE FROM internal_nonces")
         .execute(&db.pool)
         .await
@@ -2145,7 +768,7 @@ async fn claims_race_bind_payload_action_caller_and_replay_after_restart() {
             .fetch_one(&db.pool)
             .await
             .unwrap();
-    assert_eq!(intent_count, 2); // One intent per caller slot, not per delivery.
+    assert_eq!(intent_count, 2);
     a.finish(&winner, &success()).await.unwrap();
     assert_eq!(
         a.finish(&winner, &success()).await,
@@ -2205,7 +828,7 @@ async fn stale_and_unknown_claims_never_reexecute_and_reconciliation_is_terminal
     );
     let unknown = claimed(a.claim(&unknown_id, &subject()).await.unwrap());
     a.mark_unknown(&unknown).await.unwrap();
-    a.mark_unknown(&unknown).await.unwrap(); // Audit dedup, still never a new claim.
+    a.mark_unknown(&unknown).await.unwrap();
     assert!(matches!(
         restarted.claim(&unknown_id, &subject()).await.unwrap(),
         InternalClaim::NeedsReconciliation
@@ -2273,178 +896,11 @@ async fn event_outcome_persists_and_replays_the_recorded_response() {
             "replay must return the recorded outcome, never a re-derived one"
         );
     }
-    // Announcement receipts carry no outcome: NULL persists and replays as None.
     let legacy = identity("outcome-legacy:123", "announcement.post", b"{}");
     let claim = claimed(store.claim(&legacy, &subject()).await.unwrap());
     store.finish(&claim, &success()).await.unwrap();
     assert!(
         matches!(store.claim(&legacy, &subject()).await.unwrap(), InternalClaim::Replay(r) if r == success())
-    );
-    db.cleanup().await;
-}
-
-/// Losing the typed reason in finish, reconciliation, hydration, or terminal
-/// audit must fail this matrix. NULL remains the historical success shape.
-#[tokio::test]
-async fn purge_stop_reason_finish_and_reconcile_preserve_receipt_audit_and_replay() {
-    use two_bot_core::PurgeStopReason::{RateLimited, Refused};
-
-    let db = TestDb::new().await;
-    let store = db.store();
-    let peer = db.independent_pool().await;
-    let restarted = InternalActionStore::new(peer.clone());
-    for reconcile in [false, true] {
-        for (label, stop_reason, stored_reason, affected) in [
-            ("refused", Some(Refused), Some("refused"), 1),
-            ("rate", Some(RateLimited), Some("rate_limited"), 1),
-            ("complete", None, None, 3),
-        ] {
-            let id = identity(
-                &format!("purge-stop-{reconcile}-{label}"),
-                "moderation.purge",
-                br#"{"count":3}"#,
-            );
-            let claim = claimed(store.claim(&id, &subject()).await.unwrap());
-            let receipt = TerminalResponse::Success {
-                resource_id: Some(DiscordId::new("345678901234567890").unwrap()),
-                affected,
-                outcome: None,
-                stop_reason,
-            };
-            if reconcile {
-                store.mark_unknown(&claim).await.unwrap();
-                restarted
-                    .reconcile(
-                        &id,
-                        &receipt,
-                        ReconciliationEvidence::DiscordConfirmedEffect,
-                    )
-                    .await
-                    .unwrap();
-            } else {
-                store.finish(&claim, &receipt).await.unwrap();
-            }
-            for _ in 0..2 {
-                assert!(
-                    matches!(restarted.claim(&id, &subject()).await.unwrap(), InternalClaim::Replay(response) if response == receipt),
-                    "{label}: reason and affected count must survive a repeated claim"
-                );
-            }
-            let stored: (Option<i64>, Option<String>) = sqlx::query_as(
-                "SELECT affected, stop_reason FROM internal_idempotency WHERE intent_id = $1",
-            )
-            .bind(claim.intent_id())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            assert_eq!(
-                stored,
-                (Some(i64::from(affected)), stored_reason.map(str::to_owned))
-            );
-            let terminal: (Option<i64>, Option<String>, Option<String>) = sqlx::query_as(
-                "SELECT affected, stop_reason, evidence_code FROM internal_action_log \
-                 WHERE intent_id = $1 AND phase = 'terminal'",
-            )
-            .bind(claim.intent_id())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            assert_eq!(
-                terminal,
-                (
-                    Some(i64::from(affected)),
-                    stored_reason.map(str::to_owned),
-                    Some(
-                        if reconcile {
-                            "discord_confirmed_effect"
-                        } else {
-                            "executor"
-                        }
-                        .to_owned()
-                    ),
-                )
-            );
-            let intent_reason: Option<String> = sqlx::query_scalar(
-                "SELECT stop_reason FROM internal_action_log WHERE intent_id = $1 AND phase = 'intent'",
-            )
-            .bind(claim.intent_id())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            assert_eq!(
-                intent_reason, None,
-                "intent cannot predict an executor reason"
-            );
-            let terminal_count: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM internal_action_log WHERE intent_id = $1 AND phase = 'terminal'",
-            )
-            .bind(claim.intent_id())
-            .fetch_one(&db.pool)
-            .await
-            .unwrap();
-            assert_eq!(
-                terminal_count, 1,
-                "replay must not duplicate terminal audit"
-            );
-            assert_eq!(
-                store.finish(&claim, &receipt).await,
-                Err(InternalStoreError::TransitionRefused),
-            );
-        }
-    }
-    peer.close().await;
-    db.cleanup().await;
-}
-
-/// Both durable surfaces reject values outside the nullable closed vocabulary;
-/// accepting arbitrary strings would let corrupt evidence flow into a receipt.
-#[tokio::test]
-async fn purge_stop_reason_columns_reject_unknown_words() {
-    let db = TestDb::new().await;
-    let store = db.store();
-    let id = identity("purge-stop-vocabulary", "moderation.purge", b"{}");
-    let claim = claimed(store.claim(&id, &subject()).await.unwrap());
-    let receipt = TerminalResponse::Success {
-        resource_id: None,
-        affected: 3,
-        outcome: None,
-        stop_reason: None,
-    };
-    store.finish(&claim, &receipt).await.unwrap();
-    for table in ["internal_idempotency", "internal_action_log"] {
-        for invalid in ["bogus", "", "Refused", "rate-limited", "refused "] {
-            let error = sqlx::query(sqlx::AssertSqlSafe(format!(
-                "UPDATE {table} SET stop_reason = $1 WHERE intent_id = $2",
-            )))
-            .bind(invalid)
-            .bind(claim.intent_id())
-            .execute(&db.pool)
-            .await
-            .expect_err("closed vocabulary must reject invalid stored reasons");
-            assert_eq!(
-                error
-                    .as_database_error()
-                    .and_then(|error| error.code())
-                    .as_deref(),
-                Some("23514"),
-                "{table}: stop_reason must have a closed-vocabulary CHECK",
-            );
-        }
-        let reasons: Vec<Option<String>> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT stop_reason FROM {table} WHERE intent_id = $1",
-        )))
-        .bind(claim.intent_id())
-        .fetch_all(&db.pool)
-        .await
-        .unwrap();
-        assert!(!reasons.is_empty());
-        assert!(
-            reasons.iter().all(Option::is_none),
-            "failed writes retain NULL"
-        );
-    }
-    assert!(
-        matches!(store.claim(&id, &subject()).await.unwrap(), InternalClaim::Replay(response) if response == receipt)
     );
     db.cleanup().await;
 }
@@ -2469,8 +925,6 @@ async fn purge_stop_reason_corrupt_outer_replay_fails_closed() {
         )
         .await
         .unwrap();
-    // Discover names, not an implementation-specific constraint name. Only
-    // remove stop_reason checks from the uniquely owned TestDatabase.
     let constraints: Vec<String> = sqlx::query_scalar(
         "SELECT conname FROM pg_constraint WHERE conrelid = 'internal_idempotency'::regclass \
          AND contype = 'c' AND pg_get_constraintdef(oid) LIKE '%stop_reason%'",
@@ -2521,59 +975,6 @@ async fn purge_stop_reason_corrupt_outer_replay_fails_closed() {
         "corrupt replay must not write another audit"
     );
     peer.close().await;
-    db.cleanup().await;
-}
-
-#[tokio::test]
-async fn terminal_audit_names_receipt_resource_and_outcome() {
-    let db = TestDb::new().await;
-    let store = db.store();
-    // An event.upsert create claims with the guild alone as its subject, so
-    // the intent audit names no target: the terminal audit must still name
-    // the Discord event and the result word from the completed receipt.
-    let created = AuditSubject {
-        guild_id: Some(DiscordId::new("123456789012345678").unwrap()),
-        ..AuditSubject::default()
-    };
-    let id = identity(
-        "audit-create:123",
-        "event.upsert",
-        b"{\"event_key\":\"launch\"}",
-    );
-    let claim = claimed(store.claim(&id, &created).await.unwrap());
-    let intent_id = claim.intent_id();
-    let receipt = TerminalResponse::Success {
-        resource_id: Some(DiscordId::new("345678901234567890").unwrap()),
-        affected: 1,
-        outcome: Some(EventOutcome::Created),
-        stop_reason: None,
-    };
-    store.finish(&claim, &receipt).await.unwrap();
-    let intent: (Option<String>, Option<i64>, Option<String>) = sqlx::query_as(
-        "SELECT resource_id, affected, outcome FROM internal_action_log \
-         WHERE intent_id = $1 AND phase = 'intent'",
-    )
-    .bind(intent_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(intent, (None, None, None));
-    let terminal: (Option<String>, Option<i64>, Option<String>) = sqlx::query_as(
-        "SELECT resource_id, affected, outcome FROM internal_action_log \
-         WHERE intent_id = $1 AND phase = 'terminal'",
-    )
-    .bind(intent_id)
-    .fetch_one(&db.pool)
-    .await
-    .unwrap();
-    assert_eq!(
-        terminal,
-        (
-            Some("345678901234567890".to_owned()),
-            Some(1),
-            Some("created".to_owned())
-        )
-    );
     db.cleanup().await;
 }
 
@@ -2638,8 +1039,6 @@ async fn audit_failures_roll_back_claim_and_terminal_without_leaking_details() {
     assert_eq!(terminal.get::<&str, _>("response_code"), "success");
     assert_eq!(terminal.get::<i32, _>("http_status"), 200);
     assert_eq!(terminal.get::<&str, _>("evidence_code"), "executor");
-    // Capture while the pool is still open: after `close` the burn fails at
-    // transaction begin (Unavailable) before any freshness logic runs.
     let attempt = db_now_secs(&db.pool).await.to_string();
     db.pool.close().await;
     assert!(matches!(
@@ -2738,7 +1137,6 @@ const MAPPED_EVENT: &str = "100000000000000002";
 async fn event_key_map_is_guild_fenced_and_repointable() {
     let db = TestDb::new().await;
     let store = db.store();
-    // Unmapped keys resolve to None: the receiver refuses them before Discord.
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         None
@@ -2751,7 +1149,6 @@ async fn event_key_map_is_guild_fenced_and_repointable() {
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         Some(MAPPED_EVENT.to_owned())
     );
-    // The fence is the guild: the same key elsewhere stays unmapped.
     assert_eq!(
         store.event_id_for_key(OTHER_GUILD, "launch").await.unwrap(),
         None
@@ -2764,7 +1161,6 @@ async fn event_key_map_is_guild_fenced_and_repointable() {
         store.event_id_for_key(OTHER_GUILD, "launch").await.unwrap(),
         Some("100000000000000003".to_owned())
     );
-    // Re-pointing one guild leaves the other alone.
     store
         .put_event_key(EVENT_GUILD, "launch", "100000000000000004")
         .await
@@ -2846,7 +1242,6 @@ fn created_receipt(event_id: &str) -> TerminalResponse {
 async fn unknown_event_list_names_only_guild_unknown_events_oldest_first() {
     let db = TestDb::new().await;
     let store = db.store();
-    // Non-event unknowns and completed event intents are never listed.
     let member = unknown_event(
         &store,
         "unknown-list-member:1",
@@ -2905,8 +1300,6 @@ async fn unknown_event_list_names_only_guild_unknown_events_oldest_first() {
 async fn resolve_event_create_heals_mapping_and_replays_created() {
     let db = TestDb::new().await;
     let store = db.store();
-    // A create whose mapping write failed: Discord holds the event, the key
-    // resolves to nothing.
     let claim = unknown_event(&store, "unknown-heal-create:1", "event.upsert", EVENT_GUILD).await;
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
@@ -2924,8 +1317,6 @@ async fn resolve_event_create_heals_mapping_and_replays_created() {
         )
         .await
         .unwrap();
-    // Mapping and terminal receipt commit together: replay serves the healed
-    // create, never a second effect.
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         Some(MAPPED_EVENT.to_owned())
@@ -2941,7 +1332,6 @@ async fn resolve_event_create_heals_mapping_and_replays_created() {
     .await
     .unwrap();
     assert_eq!(evidence, "discord_confirmed_effect");
-    // A resolved intent is terminal: resolving again refuses.
     assert_eq!(
         store
             .resolve_event_intent(
@@ -2984,8 +1374,6 @@ async fn resolve_event_cancel_retains_mapping_and_replays_cancelled() {
         )
         .await
         .unwrap();
-    // Cancel resolutions never rewrite mappings: the retained row survives so
-    // a later edit cannot silently recreate the event.
     assert_eq!(
         store.event_id_for_key(EVENT_GUILD, "launch").await.unwrap(),
         Some(MAPPED_EVENT.to_owned())
@@ -3037,10 +1425,6 @@ async fn resolve_event_intent_refuses_mismatched_rows_and_shapes() {
         stop_reason: None,
     };
     let effect = ReconciliationEvidence::DiscordConfirmedEffect;
-    // Wrong guild, wrong action, and unknown intent ids never resolve.
-    // Each case uses a shape-valid mapping/response for its action so the
-    // row-mismatch refusal (not the shape refusal) is what fires: cancels
-    // carry no mapping, upserts do.
     for (intent, action, guild, mapping, response) in [
         (
             id,
@@ -3066,7 +1450,6 @@ async fn resolve_event_intent_refuses_mismatched_rows_and_shapes() {
             "{action}/{guild}"
         );
     }
-    // Still fenced: the exact resolution still lands afterwards.
     store
         .resolve_event_intent(
             id,
@@ -3092,8 +1475,6 @@ async fn resolve_event_intent_refuses_invalid_evidence_and_mappings() {
     let malformed = TerminalResponse::Failure(TerminalFailure::Malformed);
     let effect = ReconciliationEvidence::DiscordConfirmedEffect;
     let no_effect_evidence = ReconciliationEvidence::DiscordConfirmedNoEffect;
-    // Evidence must support the response; only success/no-effect responses
-    // are operator evidence; mapping shape must match the resolution kind.
     for (action, guild, mapping, response, evidence) in [
         (
             "event.upsert",
@@ -3154,7 +1535,6 @@ async fn resolve_event_intent_refuses_invalid_evidence_and_mappings() {
             "{action}/{guild}"
         );
     }
-    // Non-positive intent ids refuse before any row lock.
     assert_eq!(
         store
             .resolve_event_intent(

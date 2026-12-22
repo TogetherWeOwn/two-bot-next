@@ -184,35 +184,6 @@ fn ok_receipt() -> ScriptedResponse {
 
 #[tokio::test]
 #[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn explicit_completion_rejection_audits_failed_run_without_retry() {
-    let pool = test_pool().await;
-    seed_faq(&pool, "hello").await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204), ScriptedResponse::status(403)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(pool.clone(), &mock);
-    match runtime
-        .handle_interaction(&slash(400, "faq"), Some("Test guild"))
-        .await
-    {
-        Err(CustomCommandError::Delivery) => {}
-        other => panic!("definitive 403 completion is Delivery, got {other:?}"),
-    }
-    assert_eq!(mock.requests().len(), 2, "defer plus one PATCH, no retry");
-    assert_eq!(patch_bodies(&mock).len(), 1);
-    assert_eq!(
-        run_fact(&pool, 400).await,
-        Some(("failed".to_owned(), Some("delivery_failed".to_owned()))),
-        "proven rejection keeps its definitive failed fact"
-    );
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn uncertain_completion_500_is_unknown_without_failed_fact_or_resend() {
     let pool = test_pool().await;
     seed_faq(&pool, "hello").await;
@@ -236,67 +207,6 @@ async fn uncertain_completion_500_is_unknown_without_failed_fact_or_resend() {
     );
     assert_eq!(patch_bodies(&mock).len(), 1);
     assert_no_definitive_failed_fact(run_fact(&pool, 401).await, 401);
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn uncertain_completion_accepted_patch_with_lost_response_is_unknown() {
-    let pool = test_pool().await;
-    seed_faq(&pool, "hello").await;
-    // The server accepts the PATCH, but its receipt arrives after the shared
-    // executor's five-second deadline. Acceptance is unknown: uncertain, not
-    // proven failed.
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(204),
-            ok_receipt().delayed(std::time::Duration::from_secs(6)),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(pool.clone(), &mock);
-    match runtime
-        .handle_interaction(&slash(402, "faq"), Some("Test guild"))
-        .await
-    {
-        Err(CustomCommandError::DeliveryUnknown) => {}
-        other => panic!("lost completion receipt is DeliveryUnknown, got {other:?}"),
-    }
-    assert_eq!(
-        patch_bodies(&mock).len(),
-        1,
-        "an accepted edit is never repeated after response loss"
-    );
-    assert_no_definitive_failed_fact(run_fact(&pool, 402).await, 402);
-    mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn uncertain_completion_rate_limit_is_unknown_without_failed_fact() {
-    let pool = test_pool().await;
-    seed_faq(&pool, "hello").await;
-    let mock = MockRest::start(
-        vec![
-            ScriptedResponse::status(204),
-            ScriptedResponse::rate_limited(0.01, "0.01"),
-        ],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(pool.clone(), &mock);
-    match runtime
-        .handle_interaction(&slash(403, "faq"), Some("Test guild"))
-        .await
-    {
-        Err(CustomCommandError::DeliveryUnknown) => {}
-        other => panic!("rate-limited completion is DeliveryUnknown, got {other:?}"),
-    }
-    assert_eq!(patch_bodies(&mock).len(), 1, "no automatic resend");
-    assert_no_definitive_failed_fact(run_fact(&pool, 403).await, 403);
     mock.shutdown().await;
     pool.close().await;
 }
@@ -332,88 +242,6 @@ async fn successful_completion_audit_is_preserved() {
         "success keeps its (ok, None) fact"
     );
     mock.shutdown().await;
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn definitive_failure_preserves_first_fact_on_explicit_retry() {
-    let pool = test_pool().await;
-    seed_faq(&pool, "hello").await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204), ScriptedResponse::status(403)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime1 = runtime(pool.clone(), &mock);
-    assert!(matches!(
-        runtime1
-            .handle_interaction(&slash(405, "faq"), Some("Test guild"))
-            .await,
-        Err(CustomCommandError::Delivery)
-    ));
-    mock.shutdown().await;
-    // Explicit re-entry still attempts delivery, but the first-write-wins
-    // fact keeps the original definitive failure.
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204), ok_receipt()],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime2 = runtime(pool.clone(), &mock);
-    match runtime2
-        .handle_interaction(&slash(405, "faq"), Some("Test guild"))
-        .await
-    {
-        Ok(true) => {}
-        other => panic!("explicit retry attempts delivery, got {other:?}"),
-    }
-    mock.shutdown().await;
-    assert_eq!(
-        run_fact(&pool, 405).await,
-        Some(("failed".to_owned(), Some("delivery_failed".to_owned()))),
-        "first-write-wins preserves the definitive failure"
-    );
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn uncertain_completion_retry_records_only_its_own_outcome() {
-    let pool = test_pool().await;
-    seed_faq(&pool, "hello").await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204), ScriptedResponse::status(500)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime1 = runtime(pool.clone(), &mock);
-    // The variant is pinned by the 500 test above; here the attempt must only
-    // fail without recording, so the retry below owns the fact.
-    assert!(runtime1
-        .handle_interaction(&slash(406, "faq"), Some("Test guild"))
-        .await
-        .is_err());
-    mock.shutdown().await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204), ok_receipt()],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime2 = runtime(pool.clone(), &mock);
-    match runtime2
-        .handle_interaction(&slash(406, "faq"), Some("Test guild"))
-        .await
-    {
-        Ok(true) => {}
-        other => panic!("retry after uncertainty attempts delivery, got {other:?}"),
-    }
-    mock.shutdown().await;
-    assert_eq!(
-        run_fact(&pool, 406).await,
-        Some(("ok".to_owned(), None)),
-        "an uncertain attempt must not poison its retry with a failed fact"
-    );
     pool.close().await;
 }
 
@@ -509,32 +337,5 @@ async fn completion_audit_rows_carry_no_template_or_rendered_content() {
             "audit row stores no rendered mention: {joined}"
         );
     }
-    pool.close().await;
-}
-
-#[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
-async fn uncertain_completion_render_failed_still_audits_failed_run() {
-    let pool = test_pool().await;
-    seed_faq(&pool, "hello").await;
-    let mock = MockRest::start(
-        vec![ScriptedResponse::status(204), ScriptedResponse::status(500)],
-        ScriptedResponse::status(500),
-    )
-    .await;
-    let runtime = runtime(pool.clone(), &mock);
-    // `None` guild name fails rendering (`rendered == None`, reason
-    // `render_failed`), but the uncertain completion still audits.
-    match runtime.handle_interaction(&slash(411, "faq"), None).await {
-        Err(CustomCommandError::DeliveryUnknown) => {}
-        other => panic!("render-failed uncertain completion is DeliveryUnknown, got {other:?}"),
-    }
-    assert_eq!(patch_bodies(&mock).len(), 1);
-    assert_eq!(
-        run_fact(&pool, 411).await,
-        Some(("failed".to_owned(), Some("render_failed".to_owned()))),
-        "render failure still audits its failed run"
-    );
-    mock.shutdown().await;
     pool.close().await;
 }

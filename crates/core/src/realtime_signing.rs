@@ -50,7 +50,6 @@ mod tests {
 
     #[test]
     fn signs_the_ingest_path_and_the_original_utf8_bytes() {
-        // Same synthetic input as the companion hub's Web Crypto verification test.
         let key = Secret::new(String::from("offline signing fixture"));
         let raw = "{ \"name\": \"é\" }\n".as_bytes();
         let signed = sign_ingest(&key, 1_800_000_000, [0xaa; 16], raw).unwrap();

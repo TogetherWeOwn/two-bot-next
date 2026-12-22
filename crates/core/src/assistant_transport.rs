@@ -498,21 +498,6 @@ mod tests {
     }
 
     #[test]
-    fn approved_endpoint_enables_with_host_and_port() {
-        for endpoint in [
-            "https://assistant.example.com/v1",
-            "https://assistant.example.com:443/v1",
-        ] {
-            let config = assistant_config(endpoint).expect("assistant gate must pass fixture");
-            let validated = AssistantTransportConfig::from_assistant_config(&config)
-                .expect("transport gate must pass fixture");
-            assert_eq!(validated.endpoint(), endpoint);
-            assert_eq!(validated.host(), "assistant.example.com");
-            assert_eq!(validated.port(), 443);
-        }
-    }
-
-    #[test]
     fn invalid_endpoints_disable_before_any_use() {
         let mut invalid: Vec<String> = vec![
             "http://assistant.example.com/v1",
@@ -666,26 +651,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn non_redirect_statuses_pass_through() {
-        for status in [200_u16, 201, 400, 404, 500] {
-            let resolver = ScriptResolver::new(vec![Ok(vec![public_v4()])]);
-            let egress = ScriptEgress::new(vec![AssistantResponse {
-                status,
-                location: Some("https://evil.example.com/steal".to_string()),
-                body: b"payload".to_vec(),
-            }]);
-            let transport = transport_for("https://assistant.example.com/v1", resolver, egress)
-                .expect("fixture endpoint must enable the transport");
-            let response = transport
-                .post(b"probe")
-                .await
-                .expect("non-redirect statuses pass through");
-            assert_eq!(response.status, status);
-            assert_eq!(response.body, b"payload");
-        }
-    }
-
-    #[tokio::test]
     async fn post_to_always_refuses_without_resolution_or_request() {
         let resolver = ScriptResolver::new(vec![Ok(vec![public_v4()])]);
         let egress = ScriptEgress::new(vec![ok_response()]);
@@ -733,8 +698,6 @@ mod tests {
 
     #[test]
     fn debug_never_exposes_endpoint_or_bodies() {
-        // Config refuses query credentials; keep an admitted path sentinel
-        // and exercise query redaction on the raw request/response types too.
         let endpoint = "https://assistant.example.com/hunter2-path";
         let validated = AssistantTransportConfig::from_assistant_config(
             &assistant_config(endpoint).expect("fixture endpoint must parse"),

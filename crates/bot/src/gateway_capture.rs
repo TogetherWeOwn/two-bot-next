@@ -104,7 +104,6 @@ fn role_delta(
                 "removed": before.difference(&after).map(ToString::to_string).collect::<Vec<_>>(),
             })
         }
-        // Without a baseline we cannot infer which role IDs changed.
         None => serde_json::json!([]),
     }
 }

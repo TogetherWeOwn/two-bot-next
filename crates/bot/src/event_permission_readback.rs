@@ -122,7 +122,6 @@ impl Readback {
     }
 
     fn read(&self, gateway: &RwLock<GatewayState>) -> Option<EventPermissionEvidence> {
-        // Keep readiness and all policy inputs fenced through the projection.
         let state = gateway.try_read().ok()?;
         if *state != GatewayState::Connected {
             return None;

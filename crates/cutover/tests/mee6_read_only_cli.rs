@@ -15,7 +15,6 @@ const GUILD: &str = "1545644954272137297";
 const EXPORT: &str = r#"[{"id":"100000000000000001","xp":150},{"id":"100000000000000001","xp":100},{"id":"100000000000000002","xp":200},{"id":"100000000000000003","xp":250},{"id":"100000000000000004","xp":400}]"#;
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -36,7 +35,6 @@ impl TestDb {
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -48,7 +46,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -143,9 +140,6 @@ fn database_sql(operation: &str, name: &str) -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(format!("{operation} \"{name}\""))
 }
 
-// Include every public relation, column/default, constraint and index, then
-// every table row and sequence state (not just member_levels row counts).
-// Catalog definitions: https://www.postgresql.org/docs/18/catalogs.html
 async fn snapshot(pool: &PgPool) -> Result<Value, sqlx::Error> {
     let schema: Value = sqlx::query_scalar(
         "SELECT jsonb_build_object(
@@ -170,7 +164,6 @@ async fn snapshot(pool: &PgPool) -> Result<Value, sqlx::Error> {
     .await?;
     let mut data = serde_json::Map::new();
     for name in names {
-        // Identifiers originate in this owned database's catalog, quoted safely.
         let quoted = name.replace('"', "\"\"");
         let rows: Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM public.\"{quoted}\" t"
@@ -210,8 +203,6 @@ async fn read_only_scenarios(db: std::sync::Arc<TestDb>) -> TestResult {
         assert!(!db.manifest.exists());
     }
 
-    // Provision only the read-side tables: no migration ledger. A suppressed
-    // migration must neither create other feature tables nor an audit row.
     sqlx::raw_sql(
         "CREATE TABLE member_levels (
             guild_id TEXT NOT NULL, member_id TEXT NOT NULL,

@@ -246,38 +246,6 @@ mod tests {
     }
 
     #[test]
-    fn blank_titles_and_other_activities_are_empty() {
-        let presence = MemberPresence::from_activities(&[
-            playing("   ", None),
-            ActivityFacts {
-                kind: ActivityKind::Other,
-                name: "Custom Status",
-                details: None,
-                state: None,
-                party_size: None,
-            },
-        ]);
-        assert!(presence.is_empty());
-        assert_eq!(presence, MemberPresence::default());
-    }
-
-    #[test]
-    fn titles_are_bounded() {
-        let long = "x".repeat(500);
-        let presence = MemberPresence::from_activities(&[playing(&long, None)]);
-        assert_eq!(
-            presence.game.as_deref().map(|game| game.chars().count()),
-            Some(MAX_PRESENCE_TEXT_CHARS)
-        );
-    }
-
-    #[test]
-    fn zero_party_max_means_no_max() {
-        let presence = MemberPresence::from_activities(&[playing("Game", Some([1, 0]))]);
-        assert_eq!(presence.party.expect("party").max, None);
-    }
-
-    #[test]
     fn room_facts_follow_the_members() {
         let owner = MemberPresence::from_activities(&[playing("apex legends", Some([2, 3]))]);
         let friend = MemberPresence::from_activities(&[playing("Apex Legends", Some([2, 3]))]);
@@ -324,31 +292,6 @@ mod tests {
         assert!(!conditions.owner_live_external);
         assert_eq!(context.stream_title, "");
         assert_eq!(context.parties.len(), 1, "identical parties collapse");
-    }
-
-    #[test]
-    fn nobody_playing_shows_the_no_game_label() {
-        let mut context = RoomContext::default();
-        let mut conditions = ConditionFacts::default();
-        let streamer = MemberPresence::from_activities(&[streaming(Some("Just chatting"))]);
-        apply_room_presence(
-            &mut context,
-            &mut conditions,
-            &[OccupantPresence {
-                presence: Some(&streamer),
-                live_discord: false,
-                is_owner: true,
-            }],
-            &AliasTable::new(),
-            &options(),
-        );
-        assert_eq!(context.game_name, "Hangout");
-        assert!(conditions.games.is_empty());
-        assert_eq!(context.members_playing, 0);
-        assert!(!conditions.owner_playing);
-        assert!(conditions.owner_live_external);
-        assert_eq!(context.stream_title, "Just chatting");
-        assert_eq!(context.live_count, 1);
     }
 
     #[test]

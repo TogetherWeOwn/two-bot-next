@@ -14,10 +14,6 @@ use two_bot_core::internal_actions::{
 };
 use two_bot_core::ModerationAction;
 
-// Independent oracles, written from the documented grammar and bounds rather
-// than by calling the production validators, so agreement proves the rule
-// holds instead of restating the implementation.
-
 fn oracle_key_charset(text: &str) -> bool {
     text.bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
@@ -84,7 +80,6 @@ fn check_string_grammars(text: &str) {
         oracle_settings_key_shape(text)
     );
 
-    // The header-shaped refusal must agree with the boolean grammar.
     assert_eq!(
         validate_idempotency_key(Some(text), "event.upsert").is_ok(),
         valid_idempotency_key(text)
@@ -99,16 +94,11 @@ fn check_freshness(text: &str, knob: u16) {
 }
 
 fn check_bind_and_keys(text: &str) {
-    // A successful bind is the normalised private address, never a wildcard.
-    // Not asserted: that the result parses as an IP. `[[::1]]` normalises
-    // once to `[::1]`, and the private check normalises again, so the bound
-    // string can keep one bracket pair.
     if let Ok(bound) = assert_private_bind(text) {
         assert_eq!(bound, normalise_bind_host(text));
         assert!(is_private_address(&bound));
         assert!(!matches!(bound.as_str(), "" | "0.0.0.0" | "::" | "*"));
     }
-    // A hostname or garbage is never private: only parsed IP literals count.
     if normalise_bind_host(text)
         .parse::<std::net::IpAddr>()
         .is_err()
@@ -116,8 +106,6 @@ fn check_bind_and_keys(text: &str) {
         assert!(!is_private_address(text));
     }
 
-    // Key maps fail closed: every accepted entry is a trimmed key plus a
-    // canonical snowflake.
     for built in [build_role_keys(text), build_channel_keys(text)] {
         if let Ok(map) = built {
             for (key, id) in &map {
@@ -126,8 +114,6 @@ fn check_bind_and_keys(text: &str) {
             }
         }
     }
-    // Signing-key specs: ids are unique and non-empty, and the ring is never
-    // empty on success.
     if let Ok(keys) = parse_keys(text) {
         assert!(!keys.is_empty());
         let mut seen = std::collections::HashSet::new();
@@ -192,10 +178,8 @@ fn check_allowlist(text: &str) {
     let flags = InternalFlags::from_map(&HashMap::new());
     let verdict = assert_allowed(text, &flags, true, true);
     if !is_implemented(text) {
-        // Unknown actions are never runnable, whatever the flags say.
         assert!(verdict.is_err(), "unknown action accepted: {text:?}");
     }
-    // Acceptance needs both the allowlist and an enabled flag.
     if verdict.is_ok() {
         assert!(is_implemented(text) && flags.enabled.contains(text));
     }
@@ -219,8 +203,6 @@ fn check_request_id(data: &[u8]) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Raw bytes into the strict body parser: the size ceiling is absolute,
-    // success means a single JSON object, and parsing is deterministic.
     match parse_body_object(data) {
         Ok(map) => {
             assert!(data.len() <= MAX_BODY_BYTES);
@@ -234,9 +216,6 @@ fuzz_target!(|data: &[u8]| {
         Err(_) => assert!(parse_body_object(data).is_err()),
     }
 
-    // Each NUL-separated field (and the whole input) through the string
-    // grammars; invalid UTF-8 is replaced, never dropped, to keep the
-    // hostile bytes reachable.
     let text = String::from_utf8_lossy(data);
     let knob = u16::from(data.first().copied().unwrap_or(0)) << 4;
     for field in text.split('\0').take(8) {

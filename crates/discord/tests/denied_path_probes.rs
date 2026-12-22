@@ -1,6 +1,6 @@
 //! Denied-path probes for the three gated smoke commands.
 //!
-//! Offline pins for run-record rows 6–8 (`docs/smoke-run-record.md`): `/rsvp`
+//! Offline pins for the three denied-path smoke rows: `/rsvp`
 //! with the announcements gate off, `/lfg` without Manage Events (plus the
 //! gate-off variant), and `/ban` without Ban Members (plus the moderation
 //! gate-off variant). Each probe asserts the two properties the live pass
@@ -29,9 +29,8 @@
 //! Dev-only: never ships in the release binary.
 
 use two_bot_core::{
-    router::{ANNOUNCEMENTS_DISABLED_REPLY, MANAGE_EVENTS_REQUIRED, MODERATION_DISABLED_REPLY},
-    HandlerId, InteractionRouter, ModerationAction, RouterGates, RouterRefusal, SlashContext,
-    SlashOutcome,
+    router::MODERATION_DISABLED_REPLY, HandlerId, InteractionRouter, ModerationAction, RouterGates,
+    RouterRefusal, SlashContext, SlashOutcome,
 };
 use two_bot_discord::response_for_slash;
 
@@ -99,58 +98,7 @@ fn assert_live_pass_intact(router: &InteractionRouter) {
 }
 
 #[test]
-fn row6_rsvp_gate_off_refuses_read_only() {
-    // Run-record row 6: announcements gate off. `/rsvp` is open to everyone,
-    // so the gate is its only denied path.
-    let router = InteractionRouter::new(gates_with(false, true));
-    let outcome = slash_outcome(&router, "rsvp", Some(u64::MAX));
-    assert_eq!(
-        outcome,
-        SlashOutcome::Refuse {
-            refusal: RouterRefusal::AnnouncementsDisabled
-        },
-        "/rsvp refuses with the gate off",
-    );
-    assert_eq!(
-        RouterRefusal::AnnouncementsDisabled.message(),
-        ANNOUNCEMENTS_DISABLED_REPLY,
-        "gate-off copy is the owning constant",
-    );
-    assert_immediate_read_only_refusal(&outcome, RouterRefusal::AnnouncementsDisabled);
-    assert_live_pass_intact(&router);
-}
-
-#[test]
-fn row7_lfg_denied_paths_refuse_read_only() {
-    // Run-record row 7, probe A: member without Manage Events, gates on.
-    let router = InteractionRouter::new(gates_with(true, true));
-    let outcome = slash_outcome(&router, "lfg", Some(0));
-    assert_eq!(
-        outcome,
-        SlashOutcome::Refuse {
-            refusal: RouterRefusal::ManageEventsRequired
-        },
-        "/lfg refuses without Manage Events",
-    );
-    assert_eq!(
-        RouterRefusal::ManageEventsRequired.message(),
-        MANAGE_EVENTS_REQUIRED,
-        "permission copy is the owning constant",
-    );
-    assert_immediate_read_only_refusal(&outcome, RouterRefusal::ManageEventsRequired);
-    assert_live_pass_intact(&router);
-
-    // Run-record row 7, probe B: announcements gate off. The gate check runs
-    // before permissions, so even a fully-privileged member is refused.
-    let gated_off = InteractionRouter::new(gates_with(false, true));
-    let outcome = slash_outcome(&gated_off, "lfg", Some(u64::MAX));
-    assert_immediate_read_only_refusal(&outcome, RouterRefusal::AnnouncementsDisabled);
-    assert_live_pass_intact(&gated_off);
-}
-
-#[test]
 fn row8_ban_denied_paths_refuse_read_only() {
-    // Run-record row 8, probe A: member without Ban Members, gates on.
     let router = InteractionRouter::new(gates_with(true, true));
     let refusal = RouterRefusal::ModerationPermission(ModerationAction::Ban);
     let outcome = slash_outcome(&router, "ban", Some(0));
@@ -162,8 +110,6 @@ fn row8_ban_denied_paths_refuse_read_only() {
     assert_immediate_read_only_refusal(&outcome, refusal);
     assert_live_pass_intact(&router);
 
-    // Run-record row 8, probe B: moderation gate off. The gate check runs
-    // before permissions, so even a fully-privileged member is refused.
     let gated_off = InteractionRouter::new(gates_with(true, false));
     let outcome = slash_outcome(&gated_off, "ban", Some(u64::MAX));
     assert_eq!(

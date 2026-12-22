@@ -1,18 +1,3 @@
-/**
- * Protected acceptance: expire observations and bound the entire browser poll.
- * Drive the exact Worker-served script, without appending private entrypoints.
- * No implementation diff was consulted. Existing acceptance files stay intact.
- *
- * Operational outer bounds are deliberately loose: a hung poll and an old
- * observation must become explicitly unavailable within 60 seconds (four
- * nominal 15-second poll periods). The implementation chooses the shorter
- * deadline/TTL and copy. A request's budget must NOT restart at headers.
- *
- * Breaks caught: unbounded fetch/body waits, per-tick fan-out, uncancelled
- * reconnect/disconnect work, retained green READY, timer leaks, stale writes
- * after abort/timeout, and an old expiry timer invalidating recovered status.
- * Node's test glob registers this file. See the sibling manifest for handoff.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -170,7 +155,6 @@ for (const phase of ["headers", "body"] as const) {
   });
 
   test(`a late ${phase} success cannot resurrect READY after its timeout`, async () => {
-    // Deliberately non-cooperative promises: cancellation is not a fencing substitute.
     const p = await page(false);
     await landReady(p);
     await p.tick();

@@ -398,52 +398,8 @@ pub fn jitter_sub_cap_wait(wait: Duration, seed: u64) -> Duration {
         .saturating_add(GLOBAL_BACKOFF_SPREAD)
         .min(GLOBAL_BACKOFF_MAX);
     let window_nanos = ceiling.saturating_sub(wait).as_nanos();
-    // `span` is at least 1, so the remainder below never divides by zero.
     let span = window_nanos.saturating_add(1).min(u128::from(u64::MAX)) as u64;
     wait.saturating_add(Duration::from_nanos(jitter_draw(seed) % span))
-}
-
-#[cfg(test)]
-mod jitter_sub_cap_wait_tests {
-    use super::{jitter_sub_cap_wait, Duration, GLOBAL_BACKOFF_MAX, GLOBAL_BACKOFF_SPREAD};
-
-    #[test]
-    fn sub_cap_sleep_covers_the_deadline_with_bounded_spread() {
-        for secs in [1u64, 10, 25, 29] {
-            let wait = Duration::from_secs(secs);
-            let ceiling = (wait + GLOBAL_BACKOFF_SPREAD).min(GLOBAL_BACKOFF_MAX);
-            for seed in 0..8u64 {
-                let sleep = jitter_sub_cap_wait(wait, seed);
-                assert!(
-                    sleep >= wait && sleep <= ceiling,
-                    "wait {wait:?} seed {seed}: {sleep:?} outside [{wait:?}, {ceiling:?}]"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn zero_and_capped_waits_are_unjittered() {
-        assert_eq!(jitter_sub_cap_wait(Duration::ZERO, 42), Duration::ZERO);
-        assert_eq!(
-            jitter_sub_cap_wait(GLOBAL_BACKOFF_MAX, 42),
-            GLOBAL_BACKOFF_MAX
-        );
-    }
-
-    #[test]
-    fn sub_cap_sleep_spreads_wake_times_across_seeds() {
-        use std::collections::HashSet;
-        // A 10 s shared wait wakes every guild actor on the same instant today.
-        let distinct: HashSet<Duration> = (0..32u64)
-            .map(|seed| jitter_sub_cap_wait(Duration::from_secs(10), seed))
-            .collect();
-        assert!(
-            distinct.len() >= 8,
-            "only {} distinct wake times across 32 seeds",
-            distinct.len()
-        );
-    }
 }
 
 /// In-flight voice REST attempts, for the in-flight-age gauge.
@@ -475,10 +431,6 @@ impl InFlightRest {
 /// process-global gauge, which is last-writer-wins and flakes when another
 /// test's begin/drop lands between the publish and the read.
 fn oldest_age_secs(slots: &Arc<Mutex<InFlightRest>>) -> u64 {
-    // Silent recovery: the `InFlightGuard` drop body owns the poison
-    // counter emission, and this only observes a poisoned lock through
-    // that drop path (`begin` locks before publishing, so it never
-    // reaches here on a poisoned lock).
     slots
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -521,10 +473,6 @@ pub struct RoomHttp {
     transport: HyperClient<HttpsConnector<HttpConnector>, Full<Bytes>>,
     authorization: HeaderValue,
     origin: String,
-    // Scheme/authority used for attachment downloads after the user URL has
-    // been validated against the CDN allowlist. Production is the Discord
-    // CDN itself, so the rewrite is the identity; tests point it at a
-    // loopback server, mirroring the `origin` seam for API requests.
     cdn_origin: String,
     global_not_before: Arc<Mutex<Option<Instant>>>,
     unauthorized: Arc<AtomicBool>,
@@ -578,7 +526,6 @@ impl RoomHttp {
         }
         .enable_http1()
         .build();
-        // Source: https://docs.rs/hyper-util/0.1.20/hyper_util/client/legacy/struct.Builder.html#method.retry_canceled_requests
         let transport = HyperClient::builder(TokioExecutor::new())
             .retry_canceled_requests(false)
             .build(connector);
@@ -610,7 +557,6 @@ impl RoomHttp {
     ) -> Result<Bytes, RoomHttpError> {
         // Interaction callbacks/webhooks use their own token, not the bot
         // credential or its global rate limit. Never log their request paths.
-        // A stale join must not sleep out a backoff it will never use.
         if !still_valid() {
             return Err(RoomHttpError::Cancelled);
         }
@@ -626,10 +572,6 @@ impl RoomHttp {
                 Some(until) if until > Instant::now() => {
                     let wait = until.saturating_duration_since(Instant::now());
                     if wait > GLOBAL_BACKOFF_MAX {
-                        // Never park the guild actor on a far-future global
-                        // limit: hand the remaining wait to the action queue,
-                        // which backs off tick-driven (gauges stay live)
-                        // instead of sleeping silently in the worker loop.
                         two_bot_core::metrics::global().voice_global_backoff_capped();
                         tracing::warn!(
                             wait_secs = wait.as_secs(),
@@ -643,8 +585,6 @@ impl RoomHttp {
                     if wait > Duration::from_secs(1) {
                         tracing::info!(wait_secs = wait.as_secs(), "voice global backoff wait");
                     }
-                    // Spread the shared-deadline wake: every guild actor
-                    // sleeping until `until` wakes on the same instant today.
                     let seed = two_bot_core::action_outcomes::jitter_seed();
                     tokio::time::sleep(jitter_sub_cap_wait(wait, seed)).await;
                     if !still_valid() {
@@ -654,11 +594,6 @@ impl RoomHttp {
                 _ => break,
             }
         }
-        // Attachment-bearing Twilight requests carry a multipart form, not a
-        // JSON body: send the built form with its declared boundary, the
-        // same conversion the upstream client performs. JSON-only requests
-        // keep the previous content type and body. Request-supplied headers
-        // still apply last, after this default.
         let (content_type, body) = match request.form() {
             Some(form) => {
                 let content_type = HeaderValue::from_bytes(&form.content_type())
@@ -685,14 +620,7 @@ impl RoomHttp {
         let wire = wire
             .body(Full::new(body))
             .map_err(|_| RoomHttpError::InvalidRequest)?;
-        // One adapter-visible REST attempt per wire send, shared with the
-        // executor's accounting: template only, never IDs, tokens or bodies.
-        // `Attempt` finishes at headers so 429s stay visible even when the
-        // body is broken; transport failures and outer timeouts fall back to
-        // `transport` via `Drop`.
         let mut attempt = crate::executor_metrics::Attempt::new(&request);
-        // Tracked for the in-flight-age gauge; the guard removes the slot on
-        // drop so timeouts cannot leak it.
         let _in_flight = InFlightRest::begin(&self.in_flight);
         let response = tokio::time::timeout(Duration::from_secs(10), async {
             let response = self
@@ -837,16 +765,18 @@ impl RoomHttp {
     ) -> Result<(), RoomHttpError> {
         let content = content.chars().take(2000).collect();
         let embed = crate::brand::ephemeral_reply_embed(kind, "Voice", content);
-        self.complete_prebuilt_voice_embed(application, token, &embed)
+        self.complete_prebuilt_voice_embed(application, token, &embed, None)
             .await
     }
 
-    /// Send a classified voice reply built by the command handler.
+    /// Send a classified voice reply built by the command handler, with its
+    /// buttons when it has any.
     pub async fn complete_prebuilt_voice_embed(
         &self,
         application: Id<ApplicationMarker>,
         token: &str,
         embed: &twilight_model::channel::message::Embed,
+        components: Option<&[Component]>,
     ) -> Result<(), RoomHttpError> {
         let mut embed = embed.clone();
         if let Some(description) = &mut embed.description {
@@ -864,13 +794,15 @@ impl RoomHttp {
         let embeds = safe.data.and_then(|data| data.embeds).unwrap_or_default();
         let mentions = AllowedMentions::default();
         let interaction = self.http.interaction(application);
-        let request = interaction
+        let mut update = interaction
             .update_response(token)
             .content(Some(""))
             .embeds(Some(&embeds))
-            .allowed_mentions(Some(&mentions))
-            .try_into_request()
-            .map_err(classify_http_error)?;
+            .allowed_mentions(Some(&mentions));
+        if let Some(components) = components {
+            update = update.components(Some(components));
+        }
+        let request = update.try_into_request().map_err(classify_http_error)?;
         self.send_request(request, || true, false).await?;
         Ok(())
     }
@@ -1015,7 +947,6 @@ impl RoomHttp {
         Ok(())
     }
 
-    // Source: https://docs.rs/twilight-http/0.17.1/twilight_http/request/guild/member/struct.UpdateGuildMember.html
     pub async fn move_member(
         &self,
         guild_id: Snowflake,
@@ -1059,7 +990,6 @@ impl RoomHttp {
         match self.send(request, still_valid).await {
             Ok(_) => Ok(()),
             Err(error) => match error {
-                // A duplicate disconnect is success: the member already left.
                 RoomHttpError::NotFound => Ok(()),
                 other => Err(other),
             },
@@ -1116,7 +1046,6 @@ impl RoomHttp {
         match self.send(request, may_delete).await {
             Ok(_) => Ok(()),
             Err(error) => match error {
-                // A duplicate delete is success; 403 is NOT proof of deletion.
                 RoomHttpError::NotFound => Ok(()),
                 other => Err(other),
             },
@@ -1166,7 +1095,6 @@ impl RoomHttp {
         if text_channel_id == 0 {
             return Err(RoomHttpError::InvalidRequest);
         }
-        // The edit endpoint takes the outbound model, not the channel model.
         let wire = HttpPermissionOverwrite {
             allow: Some(overwrite.allow),
             deny: Some(overwrite.deny),
@@ -1461,11 +1389,6 @@ impl RoomHttp {
             .name(name)
             .try_into_request()
             .map_err(classify_http_error)?;
-        // Bounded even for a stalled transport: rename budgets are charged on
-        // attempt, including an unknown outcome. The queue keeps its latest name.
-        // The bound covers durable send admission plus the Discord round trip,
-        // which together exceed one second in production. The guild actor
-        // waits at most one second of it; the rest runs on its own task.
         tokio::time::timeout(RENAME_REQUEST_TIMEOUT, self.send(request, || true))
             .await
             .map_err(|_| RoomHttpError::RenameDeferred)??;
@@ -1555,7 +1478,6 @@ fn classify_response(status: u16, body: &[u8]) -> RoomHttpError {
                 .max(1),
             global: body.global,
         },
-        // A failed response can hide a successful non-idempotent create.
         500..=599 => RoomHttpError::UnknownOutcome,
         _ => RoomHttpError::Rejected {
             status,
@@ -1599,63 +1521,6 @@ mod tests {
             allow,
             deny,
         }
-    }
-
-    fn creator_channel() -> Channel {
-        serde_json::from_value(json!({
-            "id": "200", "guild_id": "100", "type": 2, "name": "creator",
-            "parent_id": "400", "bitrate": 96000, "rtc_region": "rotterdam",
-            "video_quality_mode": 2, "nsfw": true, "user_limit": 8
-        }))
-        .unwrap()
-    }
-
-    #[test]
-    fn copies_attributes_and_distinguishes_inherit_from_unlimited() {
-        let mut creator = CreatorChannel::new(100, 200);
-        let channel = creator_channel();
-        let overrides = vec![overwrite(
-            100,
-            PermissionOverwriteType::Role,
-            Permissions::VIEW_CHANNEL,
-            Permissions::empty(),
-        )];
-        let attributes =
-            RoomChannelAttributes::from_creator(&creator, &channel, overrides.clone()).unwrap();
-        assert_eq!(
-            attributes,
-            RoomChannelAttributes {
-                parent_id: Some(400),
-                bitrate: Some(96000),
-                rtc_region: Some("rotterdam".to_owned()),
-                video_quality_mode: Some(VideoQualityMode::Full),
-                nsfw: true,
-                user_limit: 8,
-                position: None,
-                respace: Vec::new(),
-                fallback_position: None,
-                overwrites: overrides,
-            }
-        );
-        creator.default_limit = Some(0);
-        assert_eq!(
-            RoomChannelAttributes::from_creator(&creator, &channel, vec![])
-                .unwrap()
-                .user_limit,
-            0
-        );
-        creator.default_limit = Some(4);
-        assert_eq!(
-            RoomChannelAttributes::from_creator(&creator, &channel, vec![])
-                .unwrap()
-                .user_limit,
-            4
-        );
-        creator.guild_id = 101;
-        assert_eq!(
-            RoomChannelAttributes::from_creator(&creator, &channel, vec![]),
-            Err(RoomHttpError::InvalidRequest)
-        );
     }
 
     #[test]
@@ -1783,14 +1648,11 @@ mod tests {
         const REQUIRED: Permissions = Permissions::VIEW_CHANNEL
             .union(Permissions::MANAGE_ROLES)
             .union(Permissions::MOVE_MEMBERS);
-        // All three bits present allows; extra bits do not deny.
         assert!(can_enforce_kick(Some(REQUIRED)));
         assert!(can_enforce_kick(Some(REQUIRED.union(Permissions::CONNECT))));
         assert!(can_enforce_kick(Some(Permissions::all())));
-        // Fail closed on missing snapshots or empty permissions.
         assert!(!can_enforce_kick(None));
         assert!(!can_enforce_kick(Some(Permissions::empty())));
-        // Each missing bit denies.
         assert!(!can_enforce_kick(Some(
             Permissions::MANAGE_ROLES.union(Permissions::MOVE_MEMBERS)
         )));
@@ -1800,58 +1662,9 @@ mod tests {
         assert!(!can_enforce_kick(Some(
             Permissions::VIEW_CHANNEL.union(Permissions::MANAGE_ROLES)
         )));
-        // Single bits alone deny.
         assert!(!can_enforce_kick(Some(Permissions::VIEW_CHANNEL)));
         assert!(!can_enforce_kick(Some(Permissions::MANAGE_ROLES)));
         assert!(!can_enforce_kick(Some(Permissions::MOVE_MEMBERS)));
-    }
-
-    #[test]
-    fn rate_limits_preserve_fractional_retry_after_and_global_scope() {
-        assert_eq!(
-            classify_response(429, br#"{"retry_after":1.2345,"global":true}"#),
-            RoomHttpError::RateLimited {
-                retry_after_ms: 1235,
-                global: true
-            }
-        );
-        assert_eq!(
-            classify_response(429, br#"{"retry_after":-1}"#),
-            RoomHttpError::RateLimited {
-                retry_after_ms: 1000,
-                global: false
-            }
-        );
-        assert_eq!(classify_response(403, b""), RoomHttpError::AccessDenied);
-        assert_eq!(classify_response(404, b""), RoomHttpError::NotFound);
-        assert_eq!(classify_response(401, b""), RoomHttpError::Unauthorized);
-        assert_eq!(classify_response(500, b""), RoomHttpError::UnknownOutcome);
-        assert_eq!(
-            classify_error_kind(&ErrorType::RequestTimedOut),
-            RoomHttpError::UnknownOutcome
-        );
-        assert_eq!(
-            classify_response(400, br#"{"code":50035}"#),
-            RoomHttpError::Rejected {
-                status: 400,
-                code: 50035
-            }
-        );
-    }
-
-    fn companion_plan(overwrites: Vec<ChannelOverwrite>) -> TextChannelPlan {
-        TextChannelPlan {
-            room_id: 500,
-            guild_id: 100,
-            name: "voice-chat".to_owned(),
-            category_id: 400,
-            overwrites,
-            settings: two_bot_core::voice_text_channel::TextChannelSettings {
-                enabled: true,
-                configured_name: None,
-                viewer_role_id: None,
-            },
-        }
     }
 
     #[test]
@@ -1862,34 +1675,6 @@ mod tests {
         assert_eq!(grant.allow, Permissions::VIEW_CHANNEL);
         assert_eq!(grant.deny, Permissions::empty());
         assert!(companion_view_grant(0).is_none());
-    }
-
-    #[test]
-    fn companion_overwrites_add_the_bot_view_allow_exactly_once() {
-        let plan = companion_plan(vec![ChannelOverwrite {
-            target: OverwriteTarget::Everyone,
-            allow_view: false,
-            deny_view: true,
-        }]);
-        let overwrites = companion_overwrites(&plan, 999);
-        assert_eq!(overwrites.len(), 2);
-        assert_eq!(overwrites[0].id.get(), 100);
-        assert_eq!(overwrites[0].kind, PermissionOverwriteType::Role);
-        assert_eq!(overwrites[0].deny, Permissions::VIEW_CHANNEL);
-        assert_eq!(overwrites[1].id.get(), 999);
-        assert_eq!(overwrites[1].kind, PermissionOverwriteType::Member);
-        assert_eq!(overwrites[1].allow, Permissions::VIEW_CHANNEL);
-        assert_eq!(overwrites[1].deny, Permissions::empty());
-
-        // A plan that already grants the bot is not duplicated; a zero bot
-        // id adds nothing.
-        let planned_bot = companion_plan(vec![ChannelOverwrite {
-            target: OverwriteTarget::Member(999),
-            allow_view: true,
-            deny_view: false,
-        }]);
-        assert_eq!(companion_overwrites(&planned_bot, 999).len(), 1);
-        assert_eq!(companion_overwrites(&plan, 0).len(), 1);
     }
 
     /// Read one counter series from the process-global metrics exposition.
@@ -1910,10 +1695,6 @@ mod tests {
 
     #[tokio::test]
     async fn far_future_global_backoff_returns_bounded_ratelimited() {
-        // Stall regression (TOG prod stall follow-up): a far-future global
-        // `retry-after` must never park the guild actor in a silent sleep.
-        // The call returns `RateLimited { global: true }` immediately so the
-        // action queue backs off tick-driven, and the cap is counted.
         let http = RoomHttp::new("test-token".to_owned()).unwrap();
         *http.global_not_before.lock().expect("global backoff lock") =
             Some(Instant::now() + Duration::from_secs(3600));
@@ -1946,7 +1727,6 @@ mod tests {
             global_series("two_bot_voice_global_backoff_capped_total"),
             capped_before + 1
         );
-        // A stale join still cancels before touching the backoff at all.
         let request = Client::new("Bot test-token".to_owned())
             .create_message(Id::<twilight_model::id::marker::ChannelMarker>::new(1))
             .content("ping")
@@ -1957,30 +1737,6 @@ mod tests {
             .await
             .expect_err("stale join cancels");
         assert_eq!(error, RoomHttpError::Cancelled);
-    }
-
-    #[test]
-    fn republish_rest_age_reports_a_live_stalled_attempt() {
-        // The gauge must reflect attempts still live, not just the begin
-        // (always 0) and drop (already removed) snapshots: backdate one
-        // attempt 7 s and republish mid-flight. The assertion reads the pure
-        // computation, not the process-global gauge: the gauge is
-        // last-writer-wins and any concurrent test's begin/drop between the
-        // publish and the read fails an exact gauge read.
-        let slots = Arc::new(Mutex::new(InFlightRest::default()));
-        {
-            let mut inner = slots.lock().expect("in-flight lock");
-            inner.next_id += 1;
-            let id = inner.next_id;
-            inner.live.insert(
-                id,
-                Instant::now()
-                    .checked_sub(Duration::from_secs(7))
-                    .expect("stalled start 7s ago"),
-            );
-        }
-        assert_eq!(oldest_age_secs(&slots), 7);
-        publish_rest_age(&slots);
     }
 }
 

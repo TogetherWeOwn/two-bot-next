@@ -5,7 +5,6 @@ export const COMMAND_ANALYTICS_ACK = "x-two-command-analytics-ack";
 export const COMMAND_ANALYTICS_KEY = "two-bot:command-analytics:v1";
 export const COMMAND_ANALYTICS_MAX_BYTES = 32 * 1024;
 
-// Keep these bounds and dimensions in sync with the private Rust counter.
 const MAX_ROWS = 96;
 const batchId = /^[a-f0-9]{32}$/;
 const label = /^[a-z][a-z0-9_: -]{0,95}$/;

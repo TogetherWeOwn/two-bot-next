@@ -14,7 +14,6 @@ const GUILD: &str = "1545644954272137297";
 
 type TestResult = Result<(), Box<dyn std::error::Error + Send + Sync>>;
 
-// Parallel tests share one pid and can read the same clock tick.
 static NEXT_DB: AtomicU64 = AtomicU64::new(0);
 
 struct TestDb {
@@ -33,7 +32,6 @@ impl TestDb {
             NEXT_DB.fetch_add(1, Ordering::Relaxed)
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -45,7 +43,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -67,9 +64,6 @@ impl TestDb {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        // Only the funnel projection the report reads: no migration ledger.
-        // A suppressed migration must neither create other feature tables nor
-        // an audit row.
         sqlx::raw_sql(include_str!("../migrations/0001_funnel.sql"))
             .execute(&pool)
             .await?;
@@ -94,8 +88,6 @@ impl TestDb {
     }
 
     async fn seed(&self, sql: &str) -> TestResult {
-        // Seed SQL is static string literals at the call sites; the wrapper
-        // copies into an Arc so no 'static borrow escapes this method.
         sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
             .execute(&self.pool)
             .await?;
@@ -103,8 +95,6 @@ impl TestDb {
     }
 
     async fn snapshot(&self) -> Result<serde_json::Value, sqlx::Error> {
-        // Tables only: sequences (e.g. events_id_seq from BIGSERIAL) hold no
-        // row data and cannot be selected as rowsets.
         let names: Vec<String> = sqlx::query_scalar(
             "SELECT c.relname::text FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
              WHERE n.nspname = 'public' AND c.relkind IN ('r', 'p') ORDER BY c.relname",
@@ -113,7 +103,6 @@ impl TestDb {
         .await?;
         let mut data = serde_json::Map::new();
         for name in names {
-            // Identifiers originate in this owned database's catalog, quoted safely.
             let quoted = name.replace('"', "\"\"");
             let rows: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
                 "SELECT COALESCE(jsonb_agg(to_jsonb(t) ORDER BY to_jsonb(t)::text), '[]'::jsonb) FROM public.\"{quoted}\" t"
@@ -170,10 +159,6 @@ fn successful_stdout(output: &Output) -> String {
     String::from_utf8_lossy(&output.stdout).into_owned()
 }
 
-// Legacy rule ported to the `members` projection: joined, never cleared,
-// still present, not a bot, join past the threshold. Cleared / recent /
-// left / bot rows are not stuck; a missing join timestamp rides along as
-// unknown instead of being guessed at.
 async fn stuck_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     db.seed(
         "INSERT INTO members (guild_id, member_id, joined_at, gate_cleared_at, left_at, is_bot) VALUES
@@ -189,8 +174,6 @@ async fn stuck_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     let seeded = db.snapshot().await?;
 
     let out = successful_stdout(&db.run(&[]));
-    // Exactly the 20-day join and the unknown join: cleared (29d), recent
-    // (2d), left, bot and other-guild rows stay out.
     assert!(
         out.contains("100000000000000001"),
         "stuck member listed:\n{out}"
@@ -210,8 +193,6 @@ async fn stuck_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     }
     assert!(out.contains("1 stuck past 14 days"), "counts:\n{out}");
 
-    // A tighter threshold still lists only genuinely past-threshold rows:
-    // the 2-day join is not yet due at 7 days.
     let out7 = successful_stdout(&db.run(&["--threshold-days", "7"]));
     assert!(out7.contains("100000000000000001"), "stuck at 7d:\n{out7}");
     assert!(
@@ -219,7 +200,6 @@ async fn stuck_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
         "recent join not due at 7d:\n{out7}"
     );
 
-    // Read-only: the report never migrates (no ledger) and never changes a row.
     let migrated: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM pg_tables WHERE schemaname = 'public' AND tablename = '_sqlx_migrations')",
     )

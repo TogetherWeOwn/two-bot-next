@@ -10,6 +10,7 @@ use serde_json::json;
 use two_bot_cutover::settings::SettingsStore;
 use two_bot_testsupport::TestDatabase;
 
+#[allow(dead_code)]
 pub async fn database(key: &str) -> TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL")
         .expect("runtime scope regression requires disposable TWO_TEST_DATABASE_URL");
@@ -49,6 +50,7 @@ pub async fn database(key: &str) -> TestDatabase {
     db
 }
 
+#[allow(dead_code)]
 pub fn assert_reads(receipts: &[Query], snapshot_rows: Option<u64>, poll: bool) {
     let snapshots: Vec<_> = receipts
         .iter()

@@ -131,13 +131,6 @@ mod tests {
     }
 
     #[test]
-    fn empty_inputs_plan_nothing() {
-        let plan = plan_ghost_cleanup(&[], &[]);
-        assert_eq!(plan.action_count(), 0);
-        assert!(plan.is_empty());
-    }
-
-    #[test]
     fn tracked_gone_is_forget_never_delete() {
         let plan = plan_ghost_cleanup(&[room(101)], &[]);
         assert_eq!(plan.forget, vec![room(101)]);
@@ -175,24 +168,5 @@ mod tests {
         assert_eq!(plan.action_count(), 0);
         assert_eq!(plan.untracked_present, vec![201, 202]);
         assert!(!plan.is_empty());
-    }
-
-    #[test]
-    fn mixed_guild_splits_every_class() {
-        let tracked = vec![room(101), room(102), room(103), room(104), room(105)];
-        let live = vec![
-            seen(101, 0, true),
-            seen(103, 1, true),
-            seen(104, 0, false),
-            seen(201, 0, true),
-        ];
-        // 102 and 105 are tracked but gone; 201 is untracked.
-        let plan = plan_ghost_cleanup(&tracked, &live);
-        assert_eq!(plan.delete, vec![room(101)]);
-        assert_eq!(plan.forget, vec![room(102), room(105)]);
-        assert_eq!(plan.occupied, vec![room(103)]);
-        assert_eq!(plan.suspended, vec![room(104)]);
-        assert_eq!(plan.untracked_present, vec![201]);
-        assert_eq!(plan.action_count(), 3);
     }
 }

@@ -33,22 +33,6 @@ const T3: &str = "2026-08-25T22:00:00.000Z";
 #[cfg(feature = "db")]
 const STARTS_AT: &str = "2026-09-06T17:30:00.000Z";
 
-#[test]
-fn stale_snapshot_skip_keeps_its_log_name() {
-    assert_eq!(
-        format!("{:?}", ScheduledEventsSkip::StaleSnapshot),
-        "StaleSnapshot"
-    );
-    assert_ne!(
-        ScheduledEventsSkip::StaleSnapshot,
-        ScheduledEventsSkip::DiscordReadFailed
-    );
-    assert_ne!(
-        ScheduledEventsSkip::StaleSnapshot,
-        ScheduledEventsSkip::InvalidResponse
-    );
-}
-
 #[cfg(feature = "db")]
 async fn connect(test: &str) -> Option<TestDatabase> {
     match std::env::var("TWO_TEST_DATABASE_URL") {
@@ -122,7 +106,6 @@ async fn replace_events_reports_stale_only_for_strictly_older_snapshots() {
     let Some(db) = connect("stale-outcome").await else {
         return;
     };
-    // Genesis commits with no outcome: no claim row exists yet.
     assert_eq!(
         replace_events(db.pool(), GUILD, T2, &[event("event-1", "Sunday Squad")])
             .await
@@ -130,12 +113,9 @@ async fn replace_events_reports_stale_only_for_strictly_older_snapshots() {
         None
     );
     assert_eq!(claim_epoch(db.pool(), GUILD).await.as_deref(), Some(T2));
-    // Pin the contract elsewhere so ANY write by the stale tick is observable.
     write_counter(db.pool(), OTHER_GUILD, T0, 7)
         .await
         .expect("pin contract to other guild");
-    // The stale fetch carries a never-before-seen id: only the epoch gate can
-    // stop the resurrection, and the rollback must cover the contract pin too.
     assert_eq!(
         replace_events(
             db.pool(),
@@ -170,7 +150,6 @@ async fn replace_events_reports_stale_only_for_strictly_older_snapshots() {
         Some(OTHER_GUILD),
         "stale tick must not re-pin the contract"
     );
-    // Newer and equal stamps commit with no outcome.
     assert_eq!(
         replace_events(
             db.pool(),

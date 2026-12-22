@@ -12,7 +12,6 @@ const target = Object.freeze({
 });
 const api = "https://discord.com/api/v10";
 const commands = `${api}/applications/${target.applicationId}/guilds/${target.guildId}/commands`;
-// Match automod_preview_definition and command_to_twilight for the guild endpoint.
 const definition = {
   name: target.name,
   type: 1,
@@ -42,20 +41,14 @@ export type StagingAutomodCleanupGrant = Readonly<{ owned: StagingAutomodOwnedCo
 
 type DiscordTransport = {
   env: Readonly<PreviewEnv> & { readonly TWO_DEPLOY_ENV?: string };
-  // One Fetch API attempt, with abort and without redirects or retries.
   request: (url: string, init: RequestInit) => Promise<Response>;
 };
 type Publication = DiscordTransport & {
-  // Return admission only while the caller holds the exclusive AutoMod window.
   currentAdmission: () => Promise<StagingAutomodAdmission | undefined>;
-  // Return true only for a new, exclusive durable intent. Keep it for recovery.
   persistIntent: (intent: StagingAutomodPublicationIntent) => Promise<boolean>;
-  // Bind the validated 201 receipt to its intent. Return true after durable commit.
   recordCreated: (owned: StagingAutomodOwnedCommand) => Promise<boolean>;
 };
 type Cleanup = DiscordTransport & {
-  // Issue only after publication is fenced and drained and the durable owned
-  // record is reread. Recovery retains the original lease and the hold.
   currentCleanupGrant: () => Promise<StagingAutomodCleanupGrant | undefined>;
 };
 
@@ -207,8 +200,7 @@ function transport(deps: DiscordTransport, cutoff: number, now: () => number) {
   };
 }
 
-/** Discord POST is an upsert. The ownership gate must exclude other writers
- * throughout this operation. Uncertain results retain intent for recovery. */
+/** Discord POST is an upsert. */
 export async function publishStagingAutomod(admission: StagingAutomodAdmission | undefined, deps: Publication,
   now = Date.now): Promise<StagingAutomodOwnedCommand> {
   let intentAttempted = false;
@@ -235,7 +227,6 @@ export async function publishStagingAutomod(admission: StagingAutomodAdmission |
     const intent = Object.freeze({ lease, publishBefore, target, baseline });
     await requireCurrent();
     intentAttempted = true;
-    // Hold the gate through each durable commit, even past the Discord cutoff.
     if (await deps.persistIntent(intent) !== true) throw refused();
     discord.check();
     if (await discord.settle(fingerprint(await absent())) !== baseline) throw refused();
@@ -254,8 +245,6 @@ export async function publishStagingAutomod(admission: StagingAutomodAdmission |
   }
 }
 
-/** Independent scoped read after the protected caller has fenced, drained and
- * stopped the window. A lost receipt can prove absence against the baseline. */
 export async function inspectStagingAutomod(intent: StagingAutomodPublicationIntent,
   command: CommandRevision | null, deps: DiscordTransport, readBefore: number,
   now = Date.now): Promise<"absent" | "owned"> {
@@ -276,7 +265,6 @@ export async function inspectStagingAutomod(intent: StagingAutomodPublicationInt
   return "absent";
 }
 
-/** Delete the exact durable owned record. Recovery owns state and affirmative stop. */
 export async function removeOwnedStagingAutomod(grant: StagingAutomodCleanupGrant | undefined, deps: Cleanup,
   now = Date.now): Promise<string> {
   let deleteAttempted = false;

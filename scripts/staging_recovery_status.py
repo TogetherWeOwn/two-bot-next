@@ -1,5 +1,3 @@
-"""Bracket no-start staging ownership and database evidence with provider reads."""
-
 from datetime import datetime, timezone
 from hashlib import sha256
 from io import BytesIO
@@ -47,8 +45,6 @@ def github(path, *, binary=False):
 
 
 def status_control_path(path):
-    # Keep Python import paths in scope, including added modules. The fixture
-    # tests can change independently of the runner's inventory tooling.
     test_only = path.startswith(("scripts/ci/test_", "scripts/test_")) or (
         path.startswith("scripts/ci/fixtures/") and path.endswith(".json")
     )
@@ -79,8 +75,6 @@ def verify_dispatch(env, api=github, *, workflow=WORKFLOW):
     if tip == sha:
         return
 
-    # Accept an advanced main only with ancestry and unchanged controls proven
-    # for the two immutable commits. Never execute code from the moving tip.
     comparison = mapping(api(f"compare/{sha}...{tip}?per_page=1&page=1"))
     require(comparison.get("status") == "ahead" and number(comparison.get("behind_by")) == 0
             and number(comparison.get("ahead_by")) > 0

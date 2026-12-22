@@ -82,8 +82,6 @@ pub fn event_to_automod(event: &Event, receipt_ms: u64) -> Option<MessageDeliver
             let (snapshot, create_pending_roles) = if roles.is_some() || message.author.bot {
                 (Some(facts), None)
             } else {
-                // Retain the gateway revision while waiting for member facts.
-                // REST may already contain a later edit of this same message.
                 (None, Some(facts))
             };
             Some(MessageDelivery {
@@ -180,7 +178,6 @@ fn snapshot(
         author_is_bot: message.author.bot,
         role_ids: roles.to_vec(),
         content: message.content.clone(),
-        // A reply reference alone is not an explicit ping.
         mentioned_user_ids: message
             .mentions
             .iter()

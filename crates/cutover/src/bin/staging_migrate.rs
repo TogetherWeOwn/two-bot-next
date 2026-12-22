@@ -1,7 +1,8 @@
 //! Migration entrypoint with an explicit staging/production target.
 //!
 //! ```text
-//! staging-migrate --target staging|production --plan|--apply --source-sha <40hex>
+//! staging-migrate --target staging|production --plan|--apply|--deletion-status|--absent-servers
+//!   --source-sha <40hex>
 //!   --staging-host <host> --staging-database <db> [--staging-branch-id <branch>]
 //!   (staging only)
 //!   --production-host <host> --production-database <db>
@@ -38,14 +39,23 @@
 //! required for `*.psdb.cloud` hosts and must match the binding username's
 //! `{role}.{branch_id}` suffix; empty (the default) means no pin and is
 //! accepted for Neon and test hosts.
-//! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout).
+//!
+//! `--deletion-status` uses the plan binding to print private queue counts; see
+//! `two_bot_cutover::staging_migrate::run_deletion_status`. Never send its
+//! stdout to a log of this public repository.
+//!
+//! `--absent-servers --application-id <bot id>` uses the same binding, on staging
+//! only. It also needs the bot's DISCORD_TOKEN, the bot's send lane in
+//! TWO_DATABASE_URL and the declared servers in STAGING_ABSENCE_SERVERS. See
+//! docs/runbook.md, "Data kept for servers the bot left".
+//! Exit: 0 ok, 2 refused before any DDL, 1 failed (evidence on stdout),
+//! 3 `--absent-servers` met a server that is not declared.
 
-// Operator CLI reports intentionally use stdout; runtime/library modules do not.
 #![allow(clippy::print_stdout)]
 
 use two_bot_cutover::staging_migrate::{
-    run, run_release_classification, run_release_inverse, Request, RunError, Target, PLAN_URL_ENV,
-    PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
+    run, run_absent_servers, run_deletion_status, run_release_classification, run_release_inverse,
+    Request, RunError, Target, PLAN_URL_ENV, PROD_PLAN_URL_ENV, PROD_URL_ENV, URL_ENV,
 };
 
 fn main() {
@@ -56,12 +66,16 @@ fn real_main() -> i32 {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     let mut apply = None;
     let mut classify = false;
+    let mut deletion_status = false;
+    let mut absent_servers = false;
     let mut values = std::collections::HashMap::new();
     let mut it = argv.iter();
     while let Some(arg) = it.next() {
         match arg.as_str() {
             "--plan" => apply = Some(false),
             "--apply" => apply = Some(true),
+            "--deletion-status" => deletion_status = true,
+            "--absent-servers" => absent_servers = true,
             "--classify-interrupted-release" => classify = true,
             "--target"
             | "--source-sha"
@@ -78,6 +92,7 @@ fn real_main() -> i32 {
             | "--plan-manifest-sha256"
             | "--store-plan-manifest-sha256"
             | "--plan-run-id"
+            | "--application-id"
             | "--inverse-attendance-fence-sha256"
             | "--plan-manifest-path" => match it.next() {
                 Some(v) => {
@@ -88,7 +103,11 @@ fn real_main() -> i32 {
             other => return refused(&format!("unknown argument {other}")),
         }
     }
-    let Some(apply) = apply else {
+    let reading = deletion_status || absent_servers;
+    if reading && (apply.is_some() || classify || deletion_status == absent_servers) {
+        return refused("--deletion-status and --absent-servers each run alone");
+    }
+    let Some(apply) = apply.or(reading.then_some(false)) else {
         return refused("choose exactly --plan or --apply");
     };
     if classify && (!apply || values.contains_key("--inverse-attendance-fence-sha256")) {
@@ -102,8 +121,6 @@ fn real_main() -> i32 {
         None => return refused("--target staging|production is required"),
     };
     let get = |k: &str| values.get(k).cloned().unwrap_or_default();
-    // Each target uses only its own host/database flags: a staging run never
-    // reads a production pin and a production run never reads a staging pin.
     let (expected_host, expected_database, expected_branch_id) = match target {
         Target::Staging => {
             if values.contains_key("--production-host")
@@ -136,9 +153,6 @@ fn real_main() -> i32 {
             )
         }
     };
-    // Each target and mode reads only its own binding: a plan run can never
-    // borrow the migrator credential, a staging run can never borrow the
-    // production credential, and an absent binding refuses before connecting.
     let binding = match (target, apply) {
         (Target::Staging, true) => URL_ENV,
         (Target::Staging, false) => PLAN_URL_ENV,
@@ -170,6 +184,12 @@ fn real_main() -> i32 {
         Err(_) => return refused("runtime init failed"),
     };
     match runtime.block_on(async {
+        if deletion_status {
+            return run_deletion_status(&req).await;
+        }
+        if absent_servers {
+            return run_absent_servers(&req, &get("--application-id")).await;
+        }
         match (classify, values.get("--inverse-attendance-fence-sha256")) {
             (true, _) => run_release_classification(&req).await,
             (false, Some(fence)) => run_release_inverse(&req, fence).await,
@@ -185,6 +205,10 @@ fn real_main() -> i32 {
             println!("{evidence}");
             eprintln!("staging-migrate failed: {m}");
             1
+        }
+        Err(undeclared @ RunError::Undeclared) => {
+            eprintln!("staging-migrate {undeclared}");
+            3
         }
     }
 }

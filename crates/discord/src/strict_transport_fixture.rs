@@ -71,7 +71,6 @@ impl SendAdmission for Admission {
             if tokio::time::Instant::now() >= at {
                 return Err(AdmissionError::Deadline);
             }
-            // Reuse the fixture's one-shot claim/ack probe for bounded reads.
             let claim = match self.resume_strict {
                 Some(_) => self.admit_strict(),
                 None => self.admit(),

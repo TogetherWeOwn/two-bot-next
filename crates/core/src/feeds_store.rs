@@ -145,9 +145,6 @@ pub async fn remove_feed_with_evidence(
 ) -> Result<FeedRemovalEvidence, FeedStoreError> {
     let mut tx = pool.begin().await?;
     lock_feed_delivery(&mut tx, guild_id, id).await?;
-    // Under the fence: refuse while unresolved pending delivery evidence
-    // remains, so the `ON DELETE CASCADE` ledger can never delete
-    // uncertainty. Only settled or never-pending relays are deleted.
     let pending: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM feed_deliveries d JOIN feed_relays f ON f.id = d.feed_id
          WHERE d.feed_id = $1 AND f.guild_id = $2 AND d.state = 'pending'",
@@ -541,7 +538,6 @@ pub async fn pending_deliveries(
                 channel_id: feed.channel_id.clone(),
                 item_key: row.try_get("item_key")?,
                 nonce: row.try_get("nonce")?,
-                // Recovered claims only reconcile history; this is never sent.
                 content: String::new(),
                 suppress_mentions: true,
                 enforce_nonce: true,

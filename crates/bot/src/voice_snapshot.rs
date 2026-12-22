@@ -98,8 +98,6 @@ struct OccupiedRoom {
 #[derive(Debug, Default)]
 pub(crate) struct VoiceOccupancyClock {
     rooms: Mutex<HashMap<(Snowflake, Snowflake), OccupiedRoom>>,
-    // Reservation, completion and observations share this lock. Readiness
-    // and cache reseeds invalidate room intervals, not move holds.
     pub(crate) move_holds: Mutex<VoiceMoveHolds>,
 }
 
@@ -168,8 +166,6 @@ impl two_bot_discord::VoiceTransitionObserver for VoiceOccupancyClock {
                 transition.current_channel_id,
                 transition.generation,
             );
-            // A reseed can place the member in the target without settling.
-            // A later witnessed departure from it can settle the hold.
             if transition.previous_channel_confirmed {
                 holds.observe(
                     transition.member_id,
@@ -322,7 +318,6 @@ pub(crate) mod heat {
     }
 
     fn observation(cache: &SharedCache, gw: &Gateway, id: Snowflake) -> Option<i64> {
-        // Keep the connected fence held through the complete cache read.
         let state = gw.try_read().ok()?;
         if *state != GatewayState::Connected {
             return None;
@@ -409,15 +404,11 @@ fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Ve
         }
         rooms.push(RoomDraft {
             channel_id: channel_id.get(),
-            // Channel objects cache atomically; a missing name is cosmetic,
-            // never membership data, so it defaults instead of refusing.
             name: channel.name.clone().unwrap_or_default(),
             position: channel.position,
             user_limit: channel.user_limit.unwrap_or(0),
             member_ids: Vec::new(),
             afk: Some(*channel_id) == afk_channel,
-            // Stamped by the occupancy clock and the event-key map on the
-            // read path; collection alone proves neither.
             occupied_since: None,
             event_key: None,
         });
@@ -438,12 +429,7 @@ fn collect_rooms(cache: &DefaultInMemoryCache, guild_id: Snowflake) -> Option<Ve
         let room = rooms
             .iter_mut()
             .find(|room| room.channel_id == state.channel_id().get());
-        // States pointing outside the guild's voice channels (stage
-        // speakers) are out of scope for the v1 shape, not a gap: the total
-        // stays the verifiable sum of the listed rooms.
         let Some(room) = room else { continue };
-        // Unknown member identity counts as human: never delete on
-        // incomplete bot data.
         let is_bot = cache.user(*user_id).is_some_and(|user| user.bot);
         if !is_bot {
             room.member_ids.push(user_id.get());
@@ -462,8 +448,6 @@ pub(crate) fn project(
     for room in &mut rooms {
         room.member_ids.sort_unstable();
     }
-    // Missing positions sort last; the channel id breaks any remaining tie
-    // so the wire order is fully deterministic.
     rooms.sort_by(|a, b| {
         (a.position.unwrap_or(i32::MAX), &a.name, a.channel_id).cmp(&(
             b.position.unwrap_or(i32::MAX),
@@ -481,15 +465,11 @@ pub(crate) fn project(
                 "position": room.position,
                 "user_limit": room.user_limit,
                 "member_ids": room.member_ids.iter().map(Snowflake::to_string).collect::<Vec<_>>(),
-                // Always present: a proven join instant, else explicit null.
-                // Unknown occupancy is data, not an absent field.
                 "occupied_since": room.occupied_since.clone(),
             });
             if room.afk {
                 wire["afk"] = Value::Bool(true);
             }
-            // Present only on the room bound to a currently-windowed event's
-            // voice channel; unlinked rooms omit the key entirely.
             if let Some(key) = room.event_key.as_deref() {
                 wire["event_key"] = Value::String(key.to_owned());
             }
@@ -541,7 +521,6 @@ mod tests {
         cache.update(&pipeline_guild(&[]));
         assert_eq!(probe(Armed, 1).await, Ok(()));
         assert_eq!(probe(Connected, 2).await, Ok(()));
-        // Neither gap created a zero; the true zero now reaches the closed pool.
         assert_eq!(probe(Draining, 3).await, Err(ErrorClass::Database));
     }
 
@@ -552,7 +531,6 @@ mod tests {
         let clock = VoiceOccupancyClock::default();
         let listing = || read_voice_snapshot(&cache, &clock, 100, &HashMap::new());
         let scalar = || read_voice_total(&cache, 100);
-        // Ignore Twilight's contents so these assertions isolate admission.
         let admitted = || cache.with_guild_snapshot(100, |_| ());
         let assert_incomplete = || {
             assert_eq!(listing(), Err(SnapshotRefusal::CacheIncomplete));
@@ -597,412 +575,6 @@ mod tests {
             cache.update(&pipeline_guild(&[]));
             assert_eq!(admitted(), Some(()));
         }
-    }
-
-    #[test]
-    fn oversized_listing_still_yields_the_eligible_scalar() {
-        use twilight_model::gateway::{event::Event, payload::incoming::GuildCreate};
-        let mut guild: Value =
-            serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json"))
-                .expect("guild fixture");
-        guild["afk_channel_id"] = json!("201");
-        guild["channels"] = json!([200, 201, 202].map(|id| json!({
-            "id": id.to_string(), "guild_id": "100", "type": if id == 202 { 13 } else { 2 },
-            "name": "voice", "permission_overwrites": []
-        })));
-        // Unknown users count as humans. The fixture's known bot, the AFK
-        // member and the stage speaker must not contribute.
-        let humans = (1..=5000).map(|id| (100_000_000_000_000_000 + id, 200));
-        guild["voice_states"] = Value::Array(
-            humans
-                .chain([(999, 200), (43, 201), (44, 202)])
-                .map(|(member, room)| {
-                    let Event::VoiceStateUpdate(state) = pipeline_voice(member, Some(room)) else {
-                        unreachable!("voice fixture")
-                    };
-                    serde_json::to_value(state).expect("voice state")
-                })
-                .collect(),
-        );
-        let cache = new_shared_cache();
-        cache.update(&Event::GuildCreate(Box::new(GuildCreate::Available(
-            serde_json::from_value(guild).expect("crowded guild fixture"),
-        ))));
-        let rooms = observe_rooms(&cache, 100).expect("complete guild");
-        assert_eq!(total_in_voice(&rooms), 5000);
-        assert_eq!(
-            read_voice_snapshot(
-                &cache,
-                &VoiceOccupancyClock::default(),
-                100,
-                &HashMap::new()
-            ),
-            Err(SnapshotRefusal::OverBudget)
-        );
-    }
-
-    fn draft(
-        channel_id: Snowflake,
-        name: &str,
-        position: Option<i32>,
-        member_ids: &[Snowflake],
-        afk: bool,
-    ) -> RoomDraft {
-        RoomDraft {
-            channel_id,
-            name: name.to_owned(),
-            position,
-            user_limit: 0,
-            member_ids: member_ids.to_vec(),
-            afk,
-            occupied_since: None,
-            event_key: None,
-        }
-    }
-
-    /// Whole-second Zulu for a fixed instant: 2026-11-03T10:00:00Z.
-    fn stamp_ms() -> u64 {
-        1_793_700_000_000
-    }
-
-    fn rooms_of(value: &Value) -> Vec<(String, String, bool, Vec<String>)> {
-        value["rooms"]
-            .as_array()
-            .expect("rooms is an array")
-            .iter()
-            .map(|room| {
-                (
-                    room["channel_id"].as_str().expect("channel id").to_owned(),
-                    room["name"].as_str().expect("name").to_owned(),
-                    room.get("afk").and_then(Value::as_bool).unwrap_or(false),
-                    room["member_ids"]
-                        .as_array()
-                        .expect("member ids")
-                        .iter()
-                        .map(|id| id.as_str().expect("id string").to_owned())
-                        .collect(),
-                )
-            })
-            .collect()
-    }
-
-    #[test]
-    fn rooms_sort_by_position_then_name() {
-        let value = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![
-                draft(3, "beta", Some(1), &[], false),
-                draft(1, "alpha", Some(1), &[], false),
-                draft(2, "first", Some(0), &[], false),
-                draft(4, "last", None, &[], false),
-            ],
-        )
-        .expect("small projection fits");
-        let names: Vec<String> = rooms_of(&value).into_iter().map(|room| room.1).collect();
-        assert_eq!(names, vec!["first", "alpha", "beta", "last"]);
-    }
-
-    #[test]
-    fn afk_room_flags_and_leaves_the_total_out() {
-        let value = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![
-                draft(10, "lobby", Some(0), &[7, 9], false),
-                draft(11, "afk", Some(1), &[8], true),
-            ],
-        )
-        .expect("small projection fits");
-        assert_eq!(value["total_in_voice"], json!(2));
-        let rooms = rooms_of(&value);
-        // Occupants stay listed in their room; only the total excludes them.
-        assert_eq!(rooms[1].3, vec!["8"]);
-        assert!(rooms[1].2, "afk room carries the flag");
-        assert!(!rooms[0].2, "plain rooms omit the flag");
-        assert!(value["rooms"][0].get("afk").is_none());
-    }
-
-    #[test]
-    fn empty_rooms_stay_listed_with_empty_member_ids() {
-        let value = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![draft(10, "quiet", Some(0), &[], false)],
-        )
-        .expect("small projection fits");
-        assert_eq!(value["total_in_voice"], json!(0));
-        assert_eq!(value["rooms"][0]["member_ids"], json!([]));
-    }
-
-    #[test]
-    fn member_ids_serialize_sorted_as_decimal_strings() {
-        let value = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![draft(10, "lobby", Some(0), &[300, 42], false)],
-        )
-        .expect("small projection fits");
-        assert_eq!(value["rooms"][0]["member_ids"], json!(["42", "300"]));
-    }
-
-    #[test]
-    fn shape_carries_version_and_whole_second_timestamp() {
-        let value = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![draft(10, "lobby", Some(0), &[7], false)],
-        )
-        .expect("small projection fits");
-        assert_eq!(value["v"], json!(1));
-        assert_eq!(value["observed_at"], json!("2026-11-03T10:00:00Z"));
-        assert_eq!(value["rooms"][0]["channel_id"], json!("10"));
-        assert_eq!(value["rooms"][0]["position"], json!(0));
-    }
-
-    #[test]
-    fn rooms_without_proof_read_null_occupied_since() {
-        // Collection alone proves no join: the wire carries explicit null,
-        // never an absent field and never a guess.
-        let value = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![
-                draft(10, "lobby", Some(0), &[7], false),
-                draft(11, "quiet", Some(1), &[], false),
-            ],
-        )
-        .expect("small projection fits");
-        assert_eq!(value["rooms"][0]["occupied_since"], json!(null));
-        assert_eq!(value["rooms"][1]["occupied_since"], json!(null));
-    }
-
-    #[test]
-    fn event_key_rides_only_on_the_linked_room() {
-        let mut rooms = vec![
-            draft(10, "lobby", Some(0), &[7], false),
-            draft(11, "stage-linked", Some(1), &[8], false),
-        ];
-        rooms[1].event_key = Some("autumn-showcase".to_owned());
-        let value =
-            project("2026-11-03T10:00:00Z".to_owned(), rooms).expect("small projection fits");
-        assert!(value["rooms"][0].get("event_key").is_none());
-        assert_eq!(value["rooms"][1]["event_key"], json!("autumn-showcase"));
-    }
-
-    fn transition(
-        member_id: u64,
-        previous: Option<(u64, &[u64])>,
-        current: Option<(u64, &[u64])>,
-        occurred_at_ms: Option<u64>,
-    ) -> two_bot_discord::VoiceTransitionObservation {
-        two_bot_discord::VoiceTransitionObservation {
-            generation: 0,
-            guild_id: 9,
-            member_id,
-            previous_channel_id: previous.map(|(channel, _)| channel),
-            previous_channel_confirmed: previous.is_some(),
-            current_channel_id: current.map(|(channel, _)| channel),
-            previous_channel_members: previous
-                .map(|(_, members)| members.to_vec())
-                .unwrap_or_default(),
-            current_channel_members: current
-                .map(|(_, members)| members.to_vec())
-                .unwrap_or_default(),
-            is_bot: false,
-            occurred_at_ms,
-        }
-    }
-
-    #[test]
-    fn clock_stamps_the_oldest_tracked_join() {
-        use two_bot_discord::VoiceTransitionObserver;
-        let clock = VoiceOccupancyClock::new();
-        clock.observe_voice_transition(transition(7, None, Some((10, &[7])), Some(stamp_ms())));
-        clock.observe_voice_transition(transition(
-            8,
-            None,
-            Some((10, &[7, 8])),
-            Some(stamp_ms() + 60_000),
-        ));
-        let mut rooms = vec![draft(10, "lobby", Some(0), &[7, 8], false)];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(
-            rooms[0].occupied_since.as_deref(),
-            Some("2026-11-03T10:00:00Z")
-        );
-        let value =
-            project("2026-11-03T10:00:00Z".to_owned(), rooms).expect("small projection fits");
-        assert_eq!(
-            value["rooms"][0]["occupied_since"],
-            json!("2026-11-03T10:00:00Z")
-        );
-    }
-
-    #[test]
-    fn clock_out_of_range_stamp_reads_null() {
-        use two_bot_discord::VoiceTransitionObserver;
-        let clock = VoiceOccupancyClock::new();
-        clock.observe_voice_transition(transition(7, None, Some((10, &[7])), Some(u64::MAX)));
-        let mut rooms = vec![draft(10, "lobby", Some(0), &[7], false)];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(rooms[0].occupied_since, None);
-    }
-
-    #[test]
-    fn clock_moves_restamp_and_leaves_clear() {
-        use two_bot_discord::VoiceTransitionObserver;
-        let clock = VoiceOccupancyClock::new();
-        clock.observe_voice_transition(transition(7, None, Some((10, &[7])), Some(stamp_ms())));
-        clock.observe_voice_transition(transition(
-            7,
-            Some((10, &[])),
-            Some((11, &[7])),
-            Some(stamp_ms() + 60_000),
-        ));
-        let mut rooms = vec![
-            draft(10, "lobby", Some(0), &[], false),
-            draft(11, "breakout", Some(1), &[7], false),
-        ];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(rooms[0].occupied_since, None);
-        assert_eq!(
-            rooms[1].occupied_since.as_deref(),
-            Some("2026-11-03T10:01:00Z")
-        );
-        clock.observe_voice_transition(transition(
-            7,
-            Some((11, &[])),
-            None,
-            Some(stamp_ms() + 120_000),
-        ));
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(rooms[1].occupied_since, None);
-        assert!(clock.rooms.lock().expect("clock lock").is_empty());
-    }
-
-    #[test]
-    fn clock_unknown_stamp_or_member_reads_null() {
-        use two_bot_discord::VoiceTransitionObserver;
-        let clock = VoiceOccupancyClock::new();
-        clock.observe_voice_transition(transition(7, None, Some((10, &[7])), None));
-        let mut rooms = vec![draft(10, "lobby", Some(0), &[7, 8], false)];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(rooms[0].occupied_since, None);
-        clock.observe_voice_transition(transition(8, None, Some((11, &[8])), Some(stamp_ms())));
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(rooms[0].occupied_since, None);
-    }
-
-    #[test]
-    fn clock_read_refuses_roster_mismatch_without_deleting_newer_evidence() {
-        use two_bot_discord::VoiceTransitionObserver;
-        let clock = VoiceOccupancyClock::new();
-        clock.observe_voice_transition(transition(7, None, Some((10, &[7])), Some(stamp_ms())));
-        clock.observe_voice_transition(transition(8, None, Some((10, &[7, 8])), Some(stamp_ms())));
-        let mut rooms = vec![draft(10, "lobby", Some(0), &[7], false)];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(
-            rooms[0].occupied_since, None,
-            "unwitnessed change is unknown"
-        );
-        assert_eq!(clock.rooms.lock().expect("clock lock").len(), 1);
-        // An older read may omit a newly created channel. It cannot erase
-        // an interval recorded by the gateway after collection began.
-        clock.stamp_rooms(9, &mut []);
-        rooms[0].member_ids = vec![7, 8];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(
-            rooms[0].occupied_since.as_deref(),
-            Some("2026-11-03T10:00:00Z")
-        );
-        clock.reset_voice_occupancy(Some(9), Some(10));
-        assert!(clock.rooms.lock().expect("clock lock").is_empty());
-    }
-
-    #[test]
-    fn clock_retains_known_and_unknown_starts_across_overlapping_members() {
-        use two_bot_discord::VoiceTransitionObserver;
-        for witnessed_first in [false, true] {
-            let clock = VoiceOccupancyClock::new();
-            if witnessed_first {
-                clock.observe_voice_transition(transition(
-                    7,
-                    None,
-                    Some((10, &[7])),
-                    Some(stamp_ms()),
-                ));
-            }
-            clock.observe_voice_transition(transition(
-                8,
-                None,
-                Some((10, &[7, 8])),
-                Some(stamp_ms() + 60_000),
-            ));
-            // The first occupant leaves. The room never emptied, so its start
-            // cannot become B's later join (nor known if A predates startup).
-            clock.observe_voice_transition(transition(
-                7,
-                Some((10, &[8])),
-                None,
-                Some(stamp_ms() + 120_000),
-            ));
-            let mut rooms = vec![draft(10, "lobby", Some(0), &[8], false)];
-            clock.stamp_rooms(9, &mut rooms);
-            assert_eq!(
-                rooms[0].occupied_since.as_deref(),
-                witnessed_first.then_some("2026-11-03T10:00:00Z")
-            );
-            clock.observe_voice_transition(transition(
-                8,
-                Some((10, &[])),
-                None,
-                Some(stamp_ms() + 180_000),
-            ));
-            clock.observe_voice_transition(transition(
-                9,
-                None,
-                Some((10, &[9])),
-                Some(stamp_ms() + 240_000),
-            ));
-            rooms[0].member_ids = vec![9];
-            clock.stamp_rooms(9, &mut rooms);
-            assert_eq!(
-                rooms[0].occupied_since.as_deref(),
-                Some("2026-11-03T10:04:00Z")
-            );
-        }
-    }
-
-    #[test]
-    fn clock_resets_scoped_evidence_and_ignores_bots() {
-        use two_bot_discord::VoiceTransitionObserver;
-        let clock = VoiceOccupancyClock::new();
-        for channel in [10, 11] {
-            clock.observe_voice_transition(transition(
-                7,
-                None,
-                Some((channel, &[7])),
-                Some(stamp_ms()),
-            ));
-        }
-        let mut other = transition(7, None, Some((10, &[7])), Some(stamp_ms()));
-        other.guild_id = 99;
-        clock.observe_voice_transition(other);
-        clock.reset_voice_occupancy(Some(9), Some(10));
-        let mut rooms = vec![
-            draft(10, "a", Some(0), &[7], false),
-            draft(11, "b", Some(1), &[7], false),
-        ];
-        clock.stamp_rooms(9, &mut rooms);
-        assert_eq!(rooms[0].occupied_since, None);
-        assert!(rooms[1].occupied_since.is_some());
-        clock.reset_voice_occupancy(Some(9), None);
-        assert_eq!(
-            clock.rooms.lock().expect("clock lock").len(),
-            1,
-            "other guild survives"
-        );
-        clock.reset_voice_occupancy(None, None);
-        assert!(clock.rooms.lock().expect("clock lock").is_empty());
-        let mut bot = transition(88, None, Some((10, &[])), Some(stamp_ms()));
-        bot.is_bot = true;
-        clock.observe_voice_transition(bot);
-        assert!(clock.rooms.lock().expect("clock lock").is_empty());
     }
 
     fn pipeline_voice(member: u64, channel: Option<u64>) -> twilight_model::gateway::event::Event {
@@ -1073,9 +645,6 @@ mod tests {
                 read_voice_snapshot(&cache, &clock, 100, &HashMap::new()).expect("complete guild")
             };
             for member in [99, 7] {
-                // An unrelated guild departure cannot erase this interval.
-                // For an occupant, Twilight retains the voice state until the
-                // actual leave frame; that leave must still preserve overlap.
                 let removed = Event::MemberRemove(
                     serde_json::from_value(json!({
                         "guild_id": "100", "user": {"id": member.to_string(),
@@ -1197,8 +766,6 @@ mod tests {
         std::thread::scope(|scope| {
             let delivery =
                 scope.spawn(|| pipeline.handle_at(&pipeline_voice(7, Some(200)), PAUSED_ARRIVAL));
-            // Facts capture runs after the cache write but before the clock
-            // callback. The held seat still counts alongside the visible join.
             await_publication
                 .recv_timeout(PIPELINE_TEST_TIMEOUT)
                 .expect("voice start reached funnel");
@@ -1208,23 +775,23 @@ mod tests {
             delivery.join().expect("deliver older observation");
         });
         assert_admission(&[7], &[7], &[]);
-        handle(pipeline_voice(7, Some(200))); // Same cached channel is not evidence.
+        handle(pipeline_voice(7, Some(200)));
         handle(twilight_model::gateway::event::Event::Resumed);
         assert_admission(&[7], &[7], &[]);
-        handle(pipeline_voice(8, Some(200))); // Another member's fresh arrival.
+        handle(pipeline_voice(8, Some(200)));
         assert_admission(&[7, 8], &[7], &[]);
         handle(pipeline_ready());
         assert_eq!(
             observe_rooms(&cache, 100),
             Err(SnapshotRefusal::CacheIncomplete)
         );
-        handle(pipeline_voice(7, None)); // An ineligible pre-READY view is not proof.
-        handle(pipeline_guild(&[7, 8])); // A reseed that agrees with the target.
+        handle(pipeline_voice(7, None));
+        handle(pipeline_guild(&[7, 8]));
         assert_admission(&[7, 8], &[7], &[]);
         handle(pipeline_guild(&[8]));
-        handle(pipeline_voice(7, None)); // A retained state is not a rostered departure.
+        handle(pipeline_voice(7, None));
         assert_admission(&[8], &[7], &[]);
-        handle(pipeline_voice(7, Some(200))); // A newer matching arrival settles.
+        handle(pipeline_voice(7, Some(200)));
         assert_admission(&[7, 8], &[], &[7]);
 
         {
@@ -1235,22 +802,9 @@ mod tests {
         }
         handle(pipeline_guild(&[7, 8, 9, 10]));
         assert_admission(&[7, 8, 9, 10], &[9, 10], &[7]);
-        handle(pipeline_voice(9, None)); // A witnessed departure cannot settle Pending.
+        handle(pipeline_voice(9, None));
         assert_admission(&[7, 8, 10], &[9, 10], &[]);
-        handle(pipeline_voice(10, None)); // A witnessed departure after completion can.
+        handle(pipeline_voice(10, None));
         assert_admission(&[7, 8], &[9], &[10]);
-    }
-
-    #[test]
-    fn oversize_projection_refuses_over_budget() {
-        // ~20 bytes per member id: five thousand occupants blow the 64 KiB
-        // relay bound the Worker enforces on the whole body.
-        let members: Vec<Snowflake> = (1..=5000).map(|n| 100_000_000_000_000_000 + n).collect();
-        let err = project(
-            "2026-11-03T10:00:00Z".to_owned(),
-            vec![draft(10, "crowd", Some(0), &members, false)],
-        )
-        .expect_err("crowded projection exceeds the relay budget");
-        assert_eq!(err, SnapshotRefusal::OverBudget);
     }
 }

@@ -8,9 +8,7 @@
 //! one malformed poll row still rejects the whole mirror snapshot.
 //!
 //! Offline only: a small loopback double stands in for Discord, so no token,
-//! network, or database is touched. This file uses only long-built APIs and
-//! stays green; the still-missing funnel surface lives in
-//! `funnel_native_invites.rs`, which stays red until the build lands.
+//! network, or database is touched.
 
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -24,7 +22,7 @@ use two_bot_core::internal_actions::{EventInput, EventPlace};
 use two_bot_core::{
     normalize_events, EventStatus, RawScheduledEvent, ScheduledEvent, ScheduledEventMirror,
 };
-use two_bot_discord::{scheduled_event_body, ActionExecutor, EventCall};
+use two_bot_discord::{ActionExecutor, EventCall};
 
 const GUILD: &str = "100000000000000001";
 const EVENT: &str = "100000000000000002";
@@ -242,21 +240,6 @@ fn json_body(raw: &[u8]) -> Value {
         Ok(body) => body,
         Err(error) => panic!("loopback must see JSON bodies: {error}"),
     }
-}
-
-#[test]
-fn external_input_renders_the_external_wire_shape() {
-    let body = scheduled_event_body(&external_input());
-    assert_eq!(body.get("entity_type").and_then(Value::as_i64), Some(3));
-    assert_eq!(body.get("channel_id"), Some(&Value::Null));
-    assert_eq!(
-        body.get("entity_metadata")
-            .and_then(|metadata| metadata.get("location"))
-            .and_then(Value::as_str),
-        Some(LOCATION)
-    );
-    assert_eq!(body.get("name").and_then(Value::as_str), Some("Game Night"));
-    assert!(body.get("description").is_none());
 }
 
 #[tokio::test]

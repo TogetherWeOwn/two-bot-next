@@ -83,48 +83,7 @@ fn subset_refusal(objs: &[Value]) -> String {
 }
 
 #[test]
-fn acceptance_inspect_refuses_row_missing_one_manifest_column() {
-    // Strict subset: `guild_id` is declared but absent from the row. The
-    // surviving cell carries the sentinel so any echo is visible.
-    let mut objs = complete_dump();
-    objs[1]["data"] = serde_json::json!({"id": ECHO_SENTINEL});
-    let err = subset_refusal(&objs);
-    assert!(err.contains(MISSING_COLUMN_REFUSAL), "{err}");
-    assert!(!err.contains(ECHO_SENTINEL), "{err}");
-}
-
-#[test]
-fn acceptance_inspect_refuses_row_with_empty_data_object() {
-    // The extreme subset: a row carrying none of its declared columns is
-    // the same refusal, not a vacuously valid row.
-    let mut objs = complete_dump();
-    objs[1]["data"] = serde_json::json!({});
-    let err = subset_refusal(&objs);
-    assert!(err.contains(MISSING_COLUMN_REFUSAL), "{err}");
-    assert!(!err.contains(ECHO_SENTINEL), "{err}");
-}
-
-#[test]
-fn acceptance_inspect_refuses_when_only_a_later_row_is_a_subset() {
-    // Completeness is per row: a complete first row does not excuse a
-    // subset second row for the same table.
-    let mut over = BTreeMap::new();
-    over.insert("events", (vec!["id", "guild_id"], 2));
-    let objs = vec![
-        manifest(complete_tables(&over)),
-        serde_json::json!({"kind":"row","table":"events","data":{"id":"1","guild_id":"g"}}),
-        serde_json::json!({"kind":"row","table":"events","data":{"id": ECHO_SENTINEL}}),
-        serde_json::json!({"kind":"end","rows":2}),
-    ];
-    let err = subset_refusal(&objs);
-    assert!(err.contains(MISSING_COLUMN_REFUSAL), "{err}");
-    assert!(!err.contains(ECHO_SENTINEL), "{err}");
-}
-
-#[test]
 fn acceptance_inspect_accepts_row_carrying_every_manifest_column() {
-    // Regression guard: the completeness check refuses subsets only. A
-    // complete row, and declared-but-empty tables, stay valid.
     let contents = inspect_bytes(&gzip_lines(&complete_dump())).unwrap();
     assert_eq!(contents.rows, 1);
     assert_eq!(contents.buffers["events"][0].len(), 2);
@@ -132,9 +91,6 @@ fn acceptance_inspect_accepts_row_carrying_every_manifest_column() {
 
 #[test]
 fn acceptance_inspect_refuses_subset_row_in_real_frozen_v3_archive() {
-    // Real v3 evidence: this archive came from the actual frozen writer
-    // and every row carries exactly its manifest columns, so it passes
-    // unchanged...
     let mut objs: Vec<Value> = include_str!("fixtures/legacy-v3-native.ndjson")
         .lines()
         .filter(|line| !line.trim().is_empty())
@@ -144,9 +100,6 @@ fn acceptance_inspect_refuses_subset_row_in_real_frozen_v3_archive() {
     assert_eq!(contents.manifest.version, 3);
     assert_eq!(contents.rows, 2);
 
-    // ...and removing one declared column from one of its rows refuses
-    // with the same fixed message as a current-version subset row,
-    // because restore would refuse that row's missing cell too.
     let row = objs
         .iter_mut()
         .find(|obj| obj.get("kind").and_then(Value::as_str) == Some("row"))

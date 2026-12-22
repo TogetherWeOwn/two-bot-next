@@ -25,7 +25,6 @@ function fixedTarget(target: Approval["target"]): boolean {
     && target.guildId === STAGING_AUTOMOD_TARGET.guildId;
 }
 
-/** Job-side adapter for an injected private handoff. */
 export function runStagingAutomodPrivateJob(job: Runner[0], issuedLease: Runner[1],
   { start, recover }: Approvals, transport: Transport,
 ) {
@@ -40,12 +39,6 @@ export function runStagingAutomodPrivateJob(job: Runner[0], issuedLease: Runner[
   });
 }
 
-/** Dormant binding. Supply context from the already authenticated protected
- * job, the original issued lease, and separate approvals from protected
- * authority. These scope checks do not authenticate GitHub context or grant
- * authority. The Worker still authenticates the separately supplied ownership
- * control bearer and calls invoke only after admission.
- */
 export async function runStagingAutomodBoundJob(context: ProtectedContext | undefined,
   issuedLease: Runner[1] | undefined, approvals: Approvals | undefined, worker: PrivateWorker,
 ) {

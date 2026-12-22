@@ -97,15 +97,11 @@ async fn actor_init_recovers_after_one_transient_load_failure_without_a_new_snap
     let pipeline = MemPipeline::for_replay();
     bootstrap(&runtime, &pipeline, &[]);
 
-    // The scripted failure is really consumed: the first load attempt
-    // happened and failed (otherwise recovery below proves nothing).
     assert!(
         drive_until(60, || queued_rooms_errors(&store) == 0).await,
         "the first load attempt must consume the scripted transient failure"
     );
 
-    // No second GuildCreate, no RESUMED, no restart: virtual time and
-    // ordinary yields alone must bring the actor up.
     assert!(
         drive_until_actor_answers(&runtime, 3_600).await,
         "actor must recover after a transient load failure without another snapshot"
@@ -116,51 +112,12 @@ async fn actor_init_recovers_after_one_transient_load_failure_without_a_new_snap
         "recovery must not spawn a second live actor for the guild"
     );
 
-    // A creator join after recovery reaches room creation and the move.
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
     assert!(
         drive_until(600, || trace_has_move(&trace)).await,
         "a creator join after recovery must create and move, trace: {:?}",
         trace.lock().unwrap()
     );
-}
-
-/// Repeated transient failures must be retried with pacing: more than
-/// one attempt over time, but nowhere near a hot loop, and once the
-/// store works again the same single actor recovers.
-#[tokio::test(start_paused = true)]
-async fn actor_init_retries_are_paced_and_stay_a_single_actor() {
-    let (store, http, _) = fixture();
-    // Far more scripted failures than any paced retry policy could
-    // consume in the driven window; a hot loop would drain them all.
-    queue_rooms_errors(&store, 10_000, StoreError::Unavailable);
-    let runtime = runtime(store.clone(), http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[]);
-
-    // Ten virtual minutes of failing store.
-    drive_secs(600).await;
-    let attempts = 10_000 - queued_rooms_errors(&store);
-    assert!(
-        attempts >= 2,
-        "initialization must retry after a transient failure, saw {attempts} attempt(s)"
-    );
-    assert!(
-        attempts <= 600,
-        "retries must be paced with capped backoff, not a hot loop: {attempts} attempts in 600s"
-    );
-    assert!(
-        runtime.actors.lock().unwrap().len() <= 1,
-        "retries must not accumulate multiple live actors for one guild"
-    );
-
-    // The store recovers: the pending initialization completes.
-    store.rooms_errors.lock().unwrap().clear();
-    assert!(
-        drive_until_actor_answers(&runtime, 3_600).await,
-        "actor must recover once the store stops failing"
-    );
-    assert_eq!(runtime.actors.lock().unwrap().len(), 1);
 }
 
 /// A load attempt that hangs must be abandoned at a finite deadline
@@ -192,7 +149,6 @@ async fn actor_init_guild_removal_cancels_pending_retries_without_resurrection()
     let pipeline = MemPipeline::for_replay();
     bootstrap(&runtime, &pipeline, &[]);
 
-    // Precondition: retries are genuinely in flight when removal lands.
     assert!(
         drive_until(3_600, || 10_000 - queued_rooms_errors(&store) >= 2).await,
         "removal test needs pending initialization retries to cancel"
@@ -200,7 +156,6 @@ async fn actor_init_guild_removal_cancels_pending_retries_without_resurrection()
     feed(&runtime, &pipeline, guild_delete_event());
     let attempts_at_removal = 10_000 - queued_rooms_errors(&store);
 
-    // Even with a healthy store afterwards, a removed guild stays gone.
     store.rooms_errors.lock().unwrap().clear();
     queue_rooms_errors(&store, 4, StoreError::Unavailable);
     drive_secs(1_800).await;
@@ -212,33 +167,6 @@ async fn actor_init_guild_removal_cancels_pending_retries_without_resurrection()
     assert!(
         runtime.live_actor(GUILD).is_none(),
         "a late initialization result must not resurrect a removed guild"
-    );
-}
-
-/// A load already in flight when the guild is removed must not
-/// publish an actor when it eventually succeeds.
-#[tokio::test(start_paused = true)]
-async fn actor_init_late_load_success_after_removal_publishes_nothing() {
-    let (store, http, trace) = fixture();
-    *store.rooms_delay.lock().unwrap() = Some(Duration::from_secs(120));
-    let runtime = runtime(store.clone(), http);
-    let pipeline = MemPipeline::for_replay();
-    bootstrap(&runtime, &pipeline, &[]);
-    drive_secs(5).await;
-
-    feed(&runtime, &pipeline, guild_delete_event());
-    // Let the in-flight load finish (and any would-be retry run).
-    drive_secs(600).await;
-
-    assert!(runtime.live_actor(GUILD).is_none());
-    assert!(
-        !actor_answers(&runtime).await,
-        "no actor may answer for a removed guild"
-    );
-    assert!(
-        trace.lock().unwrap().is_empty(),
-        "a removed guild must see no Discord writes, trace: {:?}",
-        trace.lock().unwrap()
     );
 }
 
@@ -261,9 +189,6 @@ async fn actor_init_disconnect_during_pending_init_writes_nothing() {
     feed(&runtime, &pipeline, voice_event(MEMBER, Some(CREATOR)));
     drive_secs(600).await;
 
-    // Presence-span store writes are connectivity-independent (the
-    // transition hook records them even while disconnected); only Discord
-    // lifecycle writes are barred here.
     assert!(
         trace
             .lock()

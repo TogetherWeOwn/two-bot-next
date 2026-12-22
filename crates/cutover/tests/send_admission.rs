@@ -117,7 +117,6 @@ async fn cutover_success_releases_lane_and_live_unguarded_constructor_refuses() 
         .unwrap()
         .is_empty());
     gate.admit().await.unwrap().complete(None).await.unwrap();
-    // This production-shaped constructor must refuse before any wire I/O.
     let unguarded = RestClient::new("cutover-fixture".to_owned());
     assert!(matches!(
         unguarded.guild_channels(Id::new(111111111111111111)).await,

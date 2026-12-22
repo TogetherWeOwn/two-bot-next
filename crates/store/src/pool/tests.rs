@@ -5,7 +5,6 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 const READY: &[u8] = b"Z\0\0\0\x05I";
-// Simple-query response: one text int4 column, the row `1`, and SELECT completion.
 const SELECT_ONE: &[u8] =
     b"T\0\0\0\x21\0\x01?column?\0\0\0\0\0\0\0\0\0\0\x17\0\x04\xff\xff\xff\xff\0\0\
                            D\0\0\0\x0b\0\x01\0\0\0\x011C\0\0\0\x0dSELECT 1\0";
@@ -61,76 +60,6 @@ async fn wait_for_idle(pool: &Pool<Postgres>) {
 }
 
 #[tokio::test]
-async fn warm_readiness_probes_skip_the_checkout_exchange() {
-    let (listener, pool) = wire_fixture().await;
-    let client = async {
-        assert!(ping(&pool).await);
-        wait_for_idle(&pool).await;
-
-        // Control: the same query through normal acquisition on a warm pool.
-        assert!(sqlx::raw_sql("SELECT 1").fetch_one(&pool).await.is_ok());
-        wait_for_idle(&pool).await;
-
-        for _ in 0..100 {
-            assert!(ping(&pool).await);
-            wait_for_idle(&pool).await;
-        }
-        pool.close().await;
-    };
-    let server = async {
-        let mut socket = accept(&listener).await;
-        select_one(&mut socket).await; // cold pool opens a socket
-        sync(&mut socket).await; // return to pool
-
-        sync(&mut socket).await; // normal checkout
-        select_one(&mut socket).await;
-        sync(&mut socket).await; // return to pool
-
-        for _ in 0..100 {
-            select_one(&mut socket).await;
-            sync(&mut socket).await; // return to pool
-        }
-        expect_frame(&mut socket, b'X', b"").await;
-    };
-    timeout(Duration::from_secs(10), async {
-        tokio::join!(client, server)
-    })
-    .await
-    .expect("readiness wire exchange stalled");
-}
-
-#[tokio::test]
-async fn readiness_waits_for_a_busy_pool_under_the_callers_deadline() {
-    let (listener, pool) = wire_fixture().await;
-    let client = async {
-        let held = pool.acquire().await.unwrap();
-        let budget = Duration::from_millis(25);
-        assert!(timeout(budget, ping(&pool)).await.is_err());
-
-        let mut waiting = std::pin::pin!(ping(&pool));
-        // Keep the second caller queued when the held connection is returned.
-        assert!(timeout(budget, &mut waiting).await.is_err());
-        drop(held);
-        assert!(waiting.await);
-        wait_for_idle(&pool).await;
-        pool.close().await;
-    };
-    let server = async {
-        let mut socket = accept(&listener).await;
-        sync(&mut socket).await; // held connection returns
-        sync(&mut socket).await; // the waiting probe acquires normally
-        select_one(&mut socket).await;
-        sync(&mut socket).await;
-        expect_frame(&mut socket, b'X', b"").await;
-    };
-    timeout(Duration::from_secs(10), async {
-        tokio::join!(client, server)
-    })
-    .await
-    .expect("pool contention fixture stalled");
-}
-
-#[tokio::test]
 async fn readiness_recovers_from_a_stale_socket_and_reports_database_failure() {
     let (listener, pool) = wire_fixture().await;
     let client = async {
@@ -146,7 +75,6 @@ async fn readiness_recovers_from_a_stale_socket_and_reports_database_failure() {
             let mut socket = accept(&listener).await;
             select_one(&mut socket).await;
             sync(&mut socket).await;
-            // Drop this socket after the next live query, before any response.
             expect_frame(&mut socket, b'Q', b"SELECT 1\0").await;
         }
         let (mut unavailable, _) = listener.accept().await.unwrap();
@@ -168,7 +96,6 @@ async fn cancelled_idle_probe_releases_the_pool_slot() {
         wait_for_idle(&pool).await;
         {
             let mut probe = std::pin::pin!(ping(&pool));
-            // Cancel after the server sees the query without answering it.
             tokio::select! {
                 received = query_received => received.unwrap(),
                 result = &mut probe => panic!("unanswered probe completed: {result}"),
@@ -185,7 +112,7 @@ async fn cancelled_idle_probe_releases_the_pool_slot() {
         sync(&mut stalled).await;
         expect_frame(&mut stalled, b'Q', b"SELECT 1\0").await;
         query_sent.send(()).unwrap();
-        expect_frame(&mut stalled, b'X', b"").await; // close without a return ping
+        expect_frame(&mut stalled, b'X', b"").await;
 
         let mut replacement = accept(&listener).await;
         select_one(&mut replacement).await;

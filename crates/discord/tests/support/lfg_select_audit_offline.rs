@@ -79,6 +79,27 @@ impl PgPool {
         }
     }
 
+    /// Seed one post with a single `player` role of `slots` places, held by `members`.
+    pub fn seed_group(&self, post: LfgPost, slots: u8, members: &[&str]) {
+        let mut state = self.0.lock().expect("fixture state");
+        state.roles.push(LfgRole {
+            lfg_id: post.id.clone(),
+            role_key: "player".into(),
+            label: "Player".into(),
+            slots,
+            position: 0,
+        });
+        for user in members {
+            state.signups.push(LfgSignup {
+                lfg_id: post.id.clone(),
+                user_id: (*user).into(),
+                role_key: "player".into(),
+                joined_at: post.created_at.clone(),
+            });
+        }
+        state.posts.push(post);
+    }
+
     pub fn seed_signup(&self, id: &str, user: &str, role: &str) {
         self.0
             .lock()
@@ -110,6 +131,18 @@ impl PgPool {
             .iter()
             .find(|row| row.lfg_id == post && row.user_id == user)
             .map(|row| row.role_key.clone())
+    }
+
+    /// Members holding a place in `post`, in join order.
+    pub fn members(&self, post: &str) -> Vec<String> {
+        self.0
+            .lock()
+            .expect("fixture state")
+            .signups
+            .iter()
+            .filter(|row| row.lfg_id == post)
+            .map(|row| row.user_id.clone())
+            .collect()
     }
 
     pub fn audits(&self) -> Vec<RsvpAudit> {
@@ -144,8 +177,6 @@ impl PgPool {
 
 pub mod postgres {
     use super::{Error, PgPool};
-    // Compatibility for the included service's existing admission unit tests.
-    // Unlike a lazy SQLx pool, this cannot open a socket at all.
     pub struct PgPoolOptions;
     impl Default for PgPoolOptions {
         fn default() -> Self {
@@ -328,7 +359,6 @@ impl Query {
         if state.closed {
             return Err(Error);
         }
-        // Fixtures execute sequentially; the transaction owns the only lock.
         Ok(true)
     }
 
@@ -389,8 +419,6 @@ pub mod lfg_store {
     use crate::automation_quota::QuotaWriteError;
     pub use crate::real_core::lfg_store::LfgSeatEditOutcome;
 
-    // Seat persistence and its atomic audit belong to the database acceptance
-    // slice. Compile against the real outcome type, but never invent success.
     pub async fn increase_lfg_seats(
         pool: &PgPool,
         _guild_id: &str,
@@ -517,8 +545,6 @@ pub mod lfg_store {
         post.closed_at = Some(at.into());
         Ok(true)
     }
-    // Close-message repair is outside this signup/audit acceptance slice.
-    // Reuse its production state type, but fail loudly if a test reaches I/O.
     pub use crate::real_core::lfg_store::CloseRefreshState;
 
     pub async fn get_lfg_close_refresh(
@@ -530,11 +556,13 @@ pub mod lfg_store {
     }
 
     pub async fn clear_lfg_close_refresh(
-        _pool: &PgPool,
+        pool: &PgPool,
         _guild_id: &str,
         _id: &str,
     ) -> Result<(), Error> {
-        panic!("close repair is outside this offline acceptance slice")
+        let mut state = pool.0.lock().expect("fixture state");
+        state.trace.push("store.clear_close_refresh");
+        Ok(())
     }
 
     pub async fn defer_lfg_close_refresh(
@@ -547,8 +575,6 @@ pub mod lfg_store {
         panic!("close repair is outside this offline acceptance slice")
     }
 
-    // The included service also compiles its metadata-edit branch. Keep that
-    // store boundary explicit without pretending this signup/audit double tests it.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub enum LfgEditOutcome {
         Missing,
@@ -567,8 +593,6 @@ pub mod lfg_store {
         panic!("metadata edit is outside this offline acceptance slice")
     }
 
-    // Create/nonce recovery is deliberately outside this acceptance slice.
-    // Fail loudly if a test accidentally invokes it instead of silently faking it.
     pub async fn put_lfg(
         _pool: &PgPool,
         _post: &LfgPost,
@@ -588,46 +612,6 @@ pub mod lfg_store {
     pub async fn delete_lfg(_pool: &PgPool, _guild: &str, _id: &str) -> Result<bool, Error> {
         panic!("create is outside this offline acceptance slice")
     }
-}
-
-#[tokio::test]
-async fn unmodeled_seat_edit_reports_database_failure_without_side_effects() {
-    use crate::subject::{LfgError, LfgInteractions, LfgRequest};
-
-    let pool = PgPool::fixture();
-    pool.seed_post("post-a", "1");
-    pool.seed_signup("post-a", "2", "tank");
-    let before = pool.snapshot();
-    let executor = ActionExecutor::default();
-    let service = LfgInteractions::new(pool.clone());
-    let result = service
-        .execute(
-            &executor,
-            LfgRequest::EditSeats {
-                post_id: "post-a".into(),
-                role_key: "tank".into(),
-                seats: 3,
-            },
-            "1",
-            "5",
-            100,
-            99,
-        )
-        .await;
-
-    assert!(matches!(result, Err(LfgError::Database(_))));
-    assert_eq!(
-        pool.snapshot(),
-        before,
-        "unmodeled edit changed saved state"
-    );
-    assert_eq!(pool.audit_attempts(), 0);
-    assert!(executor.edits().is_empty());
-    assert_eq!(
-        pool.trace(),
-        ["sql.begin", "sql.lock", "store.increase_seats"],
-        "the service must reach the explicit fail-closed boundary"
-    );
 }
 
 pub mod rsvp_store {

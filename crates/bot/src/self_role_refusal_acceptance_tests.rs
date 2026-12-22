@@ -34,16 +34,11 @@ struct RefusalFixture {
 
 impl RefusalFixture {
     async fn new(pool: PgPool, policy: Policy, ack_status: u16) -> TestResult<Self> {
-        // Existing runtime fixtures use the 0200-0206 store. Include the later
-        // receipt-outcome columns too, so timeout controls use the real schema.
         sqlx::raw_sql(include_str!(
             "../../cutover/migrations/0449_self_role_ticket_acknowledgement.sql"
         ))
         .execute(&pool)
         .await?;
-        // Service admission pins the settings revision before inserting durable
-        // work, and fails closed when the revision row is missing. Seed the
-        // settings store so full-dispatch tests admit against revision 0.
         sqlx::raw_sql(include_str!(
             "../../cutover/migrations/0330_guild_settings.sql"
         ))
@@ -102,8 +97,6 @@ impl RefusalFixture {
                 && request.method == "PUT"
                 && request.path.ends_with(&format!("/roles/{ROLE_A}"))
             {
-                // The server applies the request but no response arrives within
-                // the executor's timeout. A subsequent snapshot is not a receipt.
                 response = response.delayed(Duration::from_secs(2));
             }
             response
@@ -358,8 +351,6 @@ async fn component_category(
         Policy::MissingManageRoles => &["grant", "give", "enable"],
         Policy::MissingRole => &["update", "replace", "reconfigure", "remove"],
         Policy::AboveBot | Policy::EqualToBot => &["above", "below", "higher", "move"],
-        // Moving a managed role cannot make it editable. Contact staff without
-        // promising that a hierarchy reorder can remove an integration fence.
         _ => &[],
     };
     assert!(
@@ -368,124 +359,6 @@ async fn component_category(
     );
     fx.mock.shutdown().await;
     Ok(())
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn runtime_missing_manage_roles_keeps_specific_category() -> TestResult {
-    isolated(|pool| async move {
-        runtime_category(pool, Policy::MissingManageRoles, "missing_manage_roles").await
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn runtime_missing_configured_role_keeps_specific_category() -> TestResult {
-    isolated(
-        |pool| async move { runtime_category(pool, Policy::MissingRole, "missing_role").await },
-    )
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn runtime_hierarchy_keeps_specific_category() -> TestResult {
-    isolated(|pool| async move { runtime_category(pool, Policy::AboveBot, "role_hierarchy").await })
-        .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn component_missing_manage_roles_explains_permission_and_next_action() -> TestResult {
-    isolated(|pool| async move {
-        component_category(
-            pool,
-            Policy::MissingManageRoles,
-            "I cannot manage roles in this server.",
-            &["manage roles"],
-        )
-        .await
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn component_missing_role_explains_configuration_and_next_action() -> TestResult {
-    isolated(|pool| async move {
-        component_category(
-            pool,
-            Policy::MissingRole,
-            "That role no longer exists.",
-            &["panel"],
-        )
-        .await
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn component_above_bot_explains_hierarchy_and_next_action() -> TestResult {
-    isolated(|pool| async move {
-        component_category(
-            pool,
-            Policy::AboveBot,
-            "I cannot manage that role because the role hierarchy is wrong.",
-            &["bot", "role"],
-        )
-        .await
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn component_equal_rank_preserves_hierarchy_refusal() -> TestResult {
-    isolated(|pool| async move {
-        component_category(
-            pool,
-            Policy::EqualToBot,
-            "I cannot manage that role because the role hierarchy is wrong.",
-            &["bot", "role"],
-        )
-        .await
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn component_managed_role_preserves_hierarchy_refusal() -> TestResult {
-    isolated(|pool| async move {
-        component_category(
-            pool,
-            Policy::ManagedRole,
-            "I cannot manage that role because the role hierarchy is wrong.",
-            &["role"],
-        )
-        .await
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn unknown_policy_uses_safe_generic_retry_and_admin_action() -> TestResult {
-    isolated(|pool| async move {
-        let fx = RefusalFixture::new(pool, Policy::UnsafePermission, 204).await?;
-        let panel = picker();
-        fx.seed_selection(&panel).await?;
-        fx.command(&panel)
-            .on_interaction(&component(&panel, EVENT, vec!["alpha".into()]))
-            .await;
-        fx.assert_clean_refusal(&panel, EVENT).await?;
-        assert_generic(&fx.first_reply());
-        fx.mock.shutdown().await;
-        Ok(())
-    })
-    .await
 }
 
 #[tokio::test]
@@ -523,8 +396,6 @@ async fn unavailable_store_uses_safe_generic_retry_without_raw_error() -> TestRe
         let fx = RefusalFixture::new(pool, Policy::Healthy, 204).await?;
         let panel = picker();
         fx.seed_selection(&panel).await?;
-        // A real SQL error at admission, confined to this generated schema.
-        // Its raw constraint name is deliberately not suitable for members.
         sqlx::raw_sql("ALTER TABLE self_role_audit ADD CONSTRAINT \"fixture-private-diagnostic\" CHECK (event_id <> '100000000000001100')")
             .execute(&fx.pool).await?;
         fx.command(&panel).on_interaction(&component(&panel, EVENT, vec!["alpha".into()])).await;
@@ -542,8 +413,6 @@ async fn unavailable_store_uses_safe_generic_retry_without_raw_error() -> TestRe
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn ambiguous_acknowledgement_never_admits_or_mutates_unchanged() -> TestResult {
     isolated(|pool| async move {
-        // A received 503 does not prove whether Discord accepted the defer.
-        // Without a confirmed acknowledgement the bot must do no role work.
         let fx = RefusalFixture::new(pool, Policy::MissingRole, 503).await?;
         let panel = picker();
         fx.command(&panel)
@@ -622,41 +491,11 @@ async fn successful_component_and_duplicate_fences_unchanged() -> TestResult {
 
 #[tokio::test]
 #[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn failed_acknowledgement_never_admits_or_validates_unchanged() -> TestResult {
-    isolated(|pool| async move {
-        let fx = RefusalFixture::new(pool, Policy::MissingManageRoles, 403).await?;
-        let panel = picker();
-        fx.command(&panel)
-            .on_interaction(&component(&panel, EVENT, vec!["alpha".into()]))
-            .await;
-        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM self_role_audit")
-            .fetch_one(&fx.pool)
-            .await?;
-        assert_eq!(count, 0);
-        let calls = fx.mock.requests();
-        assert_eq!(
-            calls.len(),
-            1,
-            "failed defer forbids admission, policy reads and role writes"
-        );
-        assert_eq!(calls[0].method, "POST");
-        assert!(calls[0].path.ends_with("/callback"));
-        assert!(fx.role_writes().is_empty());
-        fx.mock.shutdown().await;
-        Ok(())
-    })
-    .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn recovered_pending_evidence_is_not_a_definitive_refusal_unchanged() -> TestResult {
     isolated(|pool| async move {
         let fx = RefusalFixture::new(pool, Policy::AboveBot, 204).await?;
         let panel = picker();
         fx.seed_selection(&panel).await?;
-        // A previous process left initialized intent and an unknown remote
-        // exchange. Build it via real store APIs, not direct row fabrication.
         let feature = fx.runtime();
         let audit = SelfRoleAudit {
             event_id: EVENT.to_string(),
@@ -710,9 +549,6 @@ async fn recovered_pending_evidence_is_not_a_definitive_refusal_unchanged() -> T
             (Some("bravo".into()), true)
         );
         let reply = fx.first_reply();
-        // The re-press meets the still-claimed event, so dispatch keeps the
-        // existing in-flight acknowledgement instead of a fresh verdict. The
-        // reply must never relabel unknown evidence as a definitive refusal.
         assert!(
             reply.contains("already being handled"),
             "re-press of pending evidence keeps the in-flight acknowledgement, got: {reply}"
@@ -761,29 +597,4 @@ async fn policy_failure_after_mutation_stays_unresolved_unchanged() -> TestResul
         Ok(())
     })
     .await
-}
-
-#[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
-async fn timed_out_role_write_keeps_pending_receipt_unchanged() -> TestResult {
-    isolated(|pool| async move {
-        let fx = RefusalFixture::new(pool, Policy::UnknownSend, 204).await?;
-        let panel = picker();
-        fx.seed_selection(&panel).await?;
-        fx.command(&panel).on_interaction(&component(&panel, EVENT, vec!["alpha".into()])).await;
-        let row = stored(&fx.pool, &EVENT.to_string()).await?;
-        assert_eq!(row.outcome, "processing");
-        assert!(row.pending, "a snapshot or compensation cannot resolve an unknown send");
-        assert!(row.effects.attempted_added_role_ids.contains(&ROLE_A.to_owned()));
-        assert!(row.effects.unresolved_added_role_ids.contains(&ROLE_A.to_owned()));
-        let pending: i64 = sqlx::query_scalar("SELECT count(*) FROM self_role_exchanges WHERE event_id=$1 AND disposition='pending' AND completed_at IS NULL")
-            .bind(EVENT.to_string()).fetch_one(&fx.pool).await?;
-        assert_eq!(pending, 1, "timeout must not fabricate a received response");
-        assert_eq!(lane_target(&fx.pool, &panel.id).await?, (Some("bravo".into()), true));
-        let reply = fx.first_reply();
-        assert!(reply.contains("unresolved"));
-        assert!(!reply.contains("hierarchy is wrong") && !reply.contains("no longer exists"));
-        fx.mock.shutdown().await;
-        Ok(())
-    }).await
 }

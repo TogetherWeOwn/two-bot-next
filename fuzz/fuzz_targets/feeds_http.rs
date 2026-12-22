@@ -36,7 +36,6 @@ fn check_source(text: &str) {
     let Ok(url) = validate_source(text) else {
         return;
     };
-    // Acceptance implies the full source contract.
     assert!(
         text.len() <= MAX_FEED_SOURCE_BYTES,
         "overlong source accepted"
@@ -54,8 +53,6 @@ fn check_source(text: &str) {
         Some(443),
         "non-443 source accepted"
     );
-    // An accepted literal must be public; an accepted domain must not be
-    // localhost (trailing-dot and case-insensitive, like production).
     // Match the typed host: `Host` displays IPv6 with brackets, so a
     // string round-trip through `IpAddr::from_str` never parses IPv6.
     match url.host().expect("host checked") {
@@ -83,9 +80,6 @@ fn check_source(text: &str) {
 fn check_public(ip: IpAddr) {
     let first = is_public_address(ip);
     assert_eq!(first, is_public_address(ip), "nondeterministic {ip}");
-    // The obvious std refusals must never read as public. The production
-    // blocklist is wider (CGNAT, TEST-NET, NAT64, 6to4, documentation); the
-    // unit suite pins those ranges exactly.
     match ip {
         IpAddr::V4(v4) => {
             if v4.is_private()
@@ -150,8 +144,6 @@ fn check_body(data: &[u8], content_length: Option<u64>) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    // Fixed matrix, independent of the fuzzer input: boundary refusals and
-    // acceptances stay reachable instead of starving behind random bytes.
     assert!(LimitedBody::new(Some(MAX_FEED_BYTES as u64 + 1)).is_err());
     assert!(LimitedBody::new(Some(MAX_FEED_BYTES as u64)).is_ok());
     assert!(validate_content_type(None).is_ok());
@@ -161,8 +153,6 @@ fuzz_target!(|data: &[u8]| {
     let base = validate_source("https://example.org/old").expect("fixed base is valid");
     assert!(redirect_target(&base, "/new", MAX_REDIRECT_HOPS).is_err());
 
-    // Arbitrary bytes reach the string seams through lossy conversion, never
-    // dropped, so hostile bytes stay reachable.
     let text = String::from_utf8_lossy(data);
     let mut parts = text.split('\0');
     let source = parts.next().unwrap_or("");
@@ -182,8 +172,6 @@ fuzz_target!(|data: &[u8]| {
     check_content_type(content_type);
     check_content_type(&text);
 
-    // Byte-derived socket addresses: the first windows cover IPv4 and IPv6
-    // without waiting for the fuzzer to spell a printable literal.
     if data.len() >= 4 {
         check_public(IpAddr::V4(Ipv4Addr::new(
             data[0], data[1], data[2], data[3],
@@ -200,9 +188,6 @@ fuzz_target!(|data: &[u8]| {
         check_public(IpAddr::V6(Ipv6Addr::from(octets)));
     }
 
-    // Redirects: the low hops byte covers both valid (< 3) and overflow
-    // (>= 3) hops on every input; a fuzzed valid base keeps the arbitrary
-    // current-URL path reachable alongside the fixed base.
     let hops = usize::from(data.first().copied().unwrap_or(0)) % 8;
     for target in [location, &text] {
         if let Ok(url) = redirect_target(&base, target, hops) {
@@ -218,8 +203,6 @@ fuzz_target!(|data: &[u8]| {
         }
     }
 
-    // Bodies: a byte-derived content length keeps the oversized-header path
-    // reachable; chunked pushes prove the cap counts decompressed bytes.
     let content_length = if data.len() >= 8 {
         let mut wire = [0u8; 8];
         wire.copy_from_slice(&data[..8]);

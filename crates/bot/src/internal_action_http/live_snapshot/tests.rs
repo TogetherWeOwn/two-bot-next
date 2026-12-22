@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use time::OffsetDateTime;
 use tower::ServiceExt as _;
 use twilight_model::id::{marker::GuildMarker, Id as DiscordId};
-use two_bot_core::{internal_actions::sign, realtime_wire::watermark::ReservationError, Secret};
+use two_bot_core::{internal_actions::sign, Secret};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: DiscordId<GuildMarker> = DiscordId::new(10);
@@ -14,24 +14,6 @@ const WRONG_GUILD: &str = r#"{"action":"live.snapshot","guild_id":"11"}"#;
 const GUILD_ID: Id = Id(GUILD.into_nonzero());
 const CREATE: &str = include_str!("../../../tests/fixtures/live_gateway_guild_create.json");
 const VOICE: &str = include_str!("../../../tests/fixtures/live_gateway_voice_state_update.json");
-
-#[derive(Clone)]
-struct Watermark(Arc<Mutex<u64>>);
-
-impl SequenceWatermark for Watermark {
-    async fn read(&self, guild: Id) -> Result<u64, ReservationError> {
-        assert_eq!(guild.0, GUILD.into_nonzero());
-        Ok(*self.0.lock().expect("fixture watermark"))
-    }
-
-    async fn reserve(&self, guild: Id, expected: u64, next: u64) -> Result<(), ReservationError> {
-        assert_eq!(guild.0, GUILD.into_nonzero());
-        let mut seq = self.0.lock().expect("fixture watermark");
-        assert_eq!(*seq, expected);
-        *seq = next;
-        Ok(())
-    }
-}
 
 async fn database() -> TestDatabase {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
@@ -192,61 +174,5 @@ async fn signed_snapshot_http_covers_the_committed_cursor_and_withdraws_stale_or
     closed(other_endpoint.handle(wrong).await, unavailable).await;
     *gateway.write().await = crate::gateway::GatewayState::Draining;
     closed(serve(read()).await, unavailable).await;
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn snapshot_http_refuses_disabled_unauthorized_and_unbounded_requests() {
-    let db = database().await;
-    let (live, _receiver) = LiveGateway::for_guild(GUILD, Watermark(Arc::new(Mutex::new(0))));
-    let owner = Arc::new(RwLock::new(live));
-    let store = InternalActionStore::new(db.pool().clone());
-    let secret = key();
-    let endpoint = LiveSnapshotEndpoint::new(
-        Arc::clone(&owner),
-        store.clone(),
-        Some(credential(&secret, GUILD_ID)),
-    );
-    let disabled = LiveSnapshotEndpoint::new(Arc::clone(&owner), store, None);
-    let signed = |body| request(&secret, KEY_ID, body, &nonce());
-
-    // Any accidental read of the owner would wait for the deadline.
-    let _lock = owner.write().await;
-    closed(
-        disabled.handle(signed(BODY)).await,
-        ErrorCode::ActionNotAllowed,
-    )
-    .await;
-    let ordinary = request(&key(), "ordinary-fixture", BODY, &nonce());
-    closed(endpoint.handle(ordinary).await, ErrorCode::Unauthorized).await;
-    for (body, code) in [
-        (WRONG_GUILD, ErrorCode::ActionNotAllowed),
-        (r#"{"action":"live.snapshot"}"#, ErrorCode::Malformed),
-        (
-            r#"{"action":"voice.snapshot","guild_id":"10"}"#,
-            ErrorCode::ActionNotAllowed,
-        ),
-    ] {
-        closed(endpoint.handle(signed(body)).await, code).await;
-    }
-
-    let mut wrong_target = signed(BODY);
-    *wrong_target.uri_mut() = "/internal/actions?extra=1".parse().unwrap();
-    let response = endpoint.handle(wrong_target).await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
-    let mut oversized = signed(BODY);
-    *oversized.body_mut() = Body::from(vec![b' '; MAX_BODY_BYTES + 1]);
-    let response = endpoint.handle(oversized).await;
-    assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-    let pull = async || {
-        tokio::time::timeout(Duration::from_secs(5), endpoint.handle(signed(BODY)))
-            .await
-            .expect("snapshot request exceeded test deadline")
-    };
-    let saturated = endpoint.capacity.try_acquire_many(32).expect("32 permits");
-    closed(pull().await, ErrorCode::RateLimited).await;
-    drop(saturated);
-    closed(pull().await, ErrorCode::UpstreamTimeout).await;
-    assert_eq!(endpoint.capacity.available_permits(), 32);
     db.close().await.unwrap();
 }

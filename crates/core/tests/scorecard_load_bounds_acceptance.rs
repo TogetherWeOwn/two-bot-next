@@ -16,9 +16,6 @@ const GUILD: &str = "load-acceptance-guild";
 const VERSION: &str = "load-acceptance-v1";
 const START: &str = "2026-08-31T00:00:00.000Z";
 const END: &str = "2026-09-07T00:00:00.000Z";
-// Acceptance resource ceiling: the store must refuse a 2x-10,000-fact week,
-// not return the first 10,000 as though it represented the entire week.
-// The Builder may select a stricter ceiling; the ordinary fixture is tiny.
 const WEEK_FACT_CEILING: i64 = 10_000;
 
 fn load(watermark: i64) -> ScorecardLoad {
@@ -101,8 +98,6 @@ async fn ordinary_load_preserves_every_scoped_byte_and_id_order() {
     second.actor_id = None;
     second.metadata = None;
     let third = normal_row(21, "message_created", "2026-09-06T23:59:59.999Z");
-    // Insert out of order; raw metadata whitespace, UTF-8, NULLs and exact
-    // timestamp precision must survive without normalization or sampling.
     for row in [&third, &first, &second] {
         seed_row(pool, row).await;
     }
@@ -143,7 +138,6 @@ async fn ordinary_load_preserves_every_scoped_byte_and_id_order() {
         existing_scorecard_json: None,
     };
     db.close().await.expect("close owned scorecard fixture");
-    // Heartbeat query order is not a contract; fact ID encounter order is.
     let mut actual = actual;
     actual.coverage.sort_by(|a, b| a.stream.cmp(&b.stream));
     let mut expected = expected;
@@ -165,8 +159,6 @@ async fn ordinary_load_preserves_every_scoped_byte_and_id_order() {
 
 fn unrepresentative_refusal<T>(result: &Result<T, CommunityStoreError>) -> bool {
     result.as_ref().err().is_some_and(|error| {
-        // A failed SQL statement or unknown fixture type is infra/setup RED,
-        // never proof of the cap's domain refusal.
         if matches!(
             error,
             CommunityStoreError::Db(_) | CommunityStoreError::UnknownFactType(_)

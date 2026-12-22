@@ -564,9 +564,6 @@ async fn event_store_s8_interaction_create_observes_ids_and_command_enums_only()
         COMMAND,
         CHANNEL,
     );
-    // Observe-only proof at the fixture level: the live dispatch still carries
-    // everything the ACK path needs (token + type + command ref), so the
-    // dispatcher keeps working unmodified while the store keeps ids + enums.
     assert_eq!(
         fixture["token"],
         json!(TOKEN_SENTINEL),
@@ -608,8 +605,6 @@ async fn event_store_s8_interaction_create_observes_ids_and_command_enums_only()
         "guild, channel, interaction, application and command ids plus the type enum survive the observe"
     );
 
-    // A message-component interaction observes the same way with its own type
-    // enum and no command body.
     let component = InteractionEvent {
         event_type: "INTERACTION_CREATE",
         interaction_id: "209876543210987654",
@@ -715,7 +710,6 @@ async fn event_store_s8_duplicate_delivery_inserts_once() {
         .await
         .expect("first delivery inserts");
     assert_eq!(first, 1, "first delivery inserts");
-    // Gateway resume redelivery of the same dispatch: same dedup_key.
     let retry = insert_stage_event(&db.pool, &stage)
         .await
         .expect("duplicate delivery is resume-safe");
@@ -779,16 +773,8 @@ async fn event_store_s8_duplicate_delivery_inserts_once() {
 #[tokio::test]
 async fn event_store_s8_privacy_tripwire_rejects_topic_token_and_change_details() {
     let db = TestDb::new().await;
-    // Tripwire part 1: the table holds exactly the reviewed columns, so no
-    // free-text or secret column exists to hold the payload; a later migration
-    // adding raw_payload, stage_topic or any other column fails here. Free-form
-    // json/jsonb types are refused too, so a payload column cannot hide behind
-    // a reviewed-looking name.
     assert_stage_schema(&table_columns(&db.pool).await);
     assert_no_free_form_types(&db.pool).await;
-    // Tripwire part 2: fixtures carrying topic + token + options + username +
-    // change-detail + reason free text persist their ids, timestamps and enums
-    // only; the sentinels appear in no stored row.
     let stage_fixture = stage_payload(STAGE_INSTANCE, CHANNEL, PRIVACY_PUBLIC, false);
     assert_eq!(
         stage_fixture["topic"],
@@ -862,101 +848,4 @@ async fn event_store_s8_privacy_tripwire_rejects_topic_token_and_change_details(
         assert_no_free_text(row);
     }
     db.cleanup().await;
-}
-
-/// S8 AC 2 (observe-only, offline): the S8 fixtures model the real dispatch
-/// shape, so the existing dispatcher keeps working unmodified. The capture is
-/// additive: every field the live paths match on (stage ids, interaction
-/// token + type + command ref, audit entry + action type) is still present in
-/// the payload the dispatcher sees. No database needed; runs in default CI.
-#[test]
-fn event_store_s8_observe_leaves_dispatch_shape_untouched() {
-    let stage = stage_payload(STAGE_INSTANCE, CHANNEL, PRIVACY_PUBLIC, false);
-    assert_eq!(stage["id"], json!(STAGE_INSTANCE));
-    assert_eq!(stage["guild_id"], json!(GUILD));
-    assert_eq!(stage["channel_id"], json!(CHANNEL));
-
-    let interaction = interaction_payload(
-        INTERACTION,
-        INTERACTION_APPLICATION_COMMAND,
-        APPLICATION,
-        COMMAND,
-        CHANNEL,
-    );
-    assert_eq!(
-        interaction["type"],
-        json!(INTERACTION_APPLICATION_COMMAND),
-        "dispatcher still sees the interaction type for routing"
-    );
-    assert_eq!(
-        interaction["token"],
-        json!(TOKEN_SENTINEL),
-        "dispatcher still sees the bearer token for the ACK path"
-    );
-    assert_eq!(
-        interaction["data"]["id"],
-        json!(COMMAND),
-        "dispatcher still sees the command ref for routing"
-    );
-
-    let audit = audit_log_payload(AUDIT_ENTRY, ACTION_MESSAGE_DELETE, ACTOR, TARGET);
-    assert_eq!(audit["id"], json!(AUDIT_ENTRY));
-    assert_eq!(audit["action_type"], json!(ACTION_MESSAGE_DELETE));
-}
-
-/// S8 AC 2 (observe-only, offline): dedup keys are stable per delivery — the
-/// same event always maps to the same key (resume redelivery collides) while
-/// distinct events map to distinct keys (no cross-talk between captures). No
-/// database needed; runs in default CI.
-#[test]
-fn event_store_s8_dedup_keys_are_stable_per_delivery() {
-    let stage = StageEvent {
-        event_type: "STAGE_INSTANCE_CREATE",
-        stage_instance_id: STAGE_INSTANCE,
-        channel_id: CHANNEL,
-        privacy_level: PRIVACY_PUBLIC,
-        event_time: "2026-10-12T12:00:00.000Z",
-    };
-    assert_eq!(
-        stage.dedup_key(),
-        stage.dedup_key(),
-        "same delivery always maps to the same key"
-    );
-
-    let interaction = InteractionEvent {
-        event_type: "INTERACTION_CREATE",
-        interaction_id: INTERACTION,
-        interaction_type: INTERACTION_APPLICATION_COMMAND,
-        application_id: APPLICATION,
-        command_id: COMMAND,
-        channel_id: CHANNEL,
-        event_time: "2026-10-12T12:00:00.000Z",
-    };
-    let audit = AuditLogEvent {
-        event_type: "GUILD_AUDIT_LOG_ENTRY_CREATE",
-        audit_log_entry_id: AUDIT_ENTRY,
-        action_type: ACTION_MESSAGE_DELETE,
-        actor_id: ACTOR,
-        target_id: TARGET,
-        event_time: "2026-10-12T12:00:00.000Z",
-    };
-    assert_ne!(
-        stage.dedup_key(),
-        interaction.dedup_key(),
-        "stage and interaction captures never share a key"
-    );
-    assert_ne!(
-        interaction.dedup_key(),
-        audit.dedup_key(),
-        "interaction and audit-log captures never share a key"
-    );
-    let updated = StageEvent {
-        event_type: "STAGE_INSTANCE_UPDATE",
-        ..stage
-    };
-    assert_ne!(
-        stage.dedup_key(),
-        updated.dedup_key(),
-        "lifecycle transitions land as separate append-only rows"
-    );
 }

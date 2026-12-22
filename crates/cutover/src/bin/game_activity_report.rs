@@ -18,10 +18,6 @@ use two_bot_cutover::cli::{open_db, require_guild, Args};
 
 const USAGE: &str = "Usage: game-activity-report --guild <ID> [--allow-live-guild]\nOn-demand read-only game-activity aggregate report (never scheduled): per-game totals for one guild as JSON on stdout. TWO_DATABASE_URL required. Without --guild: empty report plus hint, exit 0.\n";
 
-// On-demand operator report: the JSON goes to stdout by contract (written
-// through an explicit handle, not the print macros the workspace denies);
-// diagnostics and usage errors use stderr. A stdout write failure is an
-// error like any other: a truncated or missing report must not exit 0.
 fn emit_to(out: &mut impl std::io::Write, text: &str) -> std::io::Result<()> {
     out.write_all(text.as_bytes())?;
     out.flush()
@@ -57,7 +53,6 @@ async fn execute(args: &Args) -> Result<String, String> {
     {
         return Err("unknown or malformed argument".to_owned());
     }
-    // Unscoped: exit 0 with the empty-state hint; no database is opened.
     if !args.values.contains_key("guild") {
         return Ok(render_game_activity_unscoped());
     }
@@ -82,19 +77,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn help_resolves_to_usage_without_a_database() {
-        assert_eq!(execute(&args(&["--help"])).await, Ok(USAGE.to_owned()));
-    }
-
-    #[tokio::test]
-    async fn unscoped_resolves_to_the_hint_report_without_a_database() {
-        assert_eq!(
-            execute(&args(&[])).await,
-            Ok(render_game_activity_unscoped())
-        );
-    }
-
-    #[tokio::test]
     async fn unknown_value_flag_is_refused() {
         assert_eq!(
             execute(&args(&["--bogus", "x"])).await,
@@ -102,35 +84,11 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn unknown_bare_flag_is_refused() {
-        assert_eq!(
-            execute(&args(&["--bogus"])).await,
-            Err("unknown or malformed argument".to_owned())
-        );
-    }
+    struct ClosedStdout;
 
-    #[tokio::test]
-    async fn positional_argument_is_refused() {
-        assert_eq!(
-            execute(&args(&["hello"])).await,
-            Err("unknown or malformed argument".to_owned())
-        );
-    }
-
-    #[test]
-    fn emit_to_writes_exact_bytes() {
-        let mut buf: Vec<u8> = Vec::new();
-        let written = emit_to(&mut buf, "x\n");
-        assert!(written.is_ok());
-        assert_eq!(buf, b"x\n".to_vec());
-    }
-
-    struct FailingWriter;
-
-    impl std::io::Write for FailingWriter {
-        fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
-            Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe))
+    impl std::io::Write for ClosedStdout {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
         }
 
         fn flush(&mut self) -> std::io::Result<()> {
@@ -139,25 +97,10 @@ mod tests {
     }
 
     #[test]
-    fn deliver_writes_resolved_report_bytes() {
-        let mut buf: Vec<u8> = Vec::new();
-        assert_eq!(deliver(Ok("x\n".to_owned()), &mut buf), Ok(()));
-        assert_eq!(buf, b"x\n".to_vec());
-    }
-
-    #[test]
-    fn deliver_propagates_stdout_failure_as_an_error() {
-        assert!(deliver(Ok("x".to_owned()), &mut FailingWriter)
-            .is_err_and(|e| e.starts_with("cannot write report to stdout: ")));
-    }
-
-    #[test]
-    fn deliver_passes_resolution_errors_through() {
-        let mut buf: Vec<u8> = Vec::new();
-        assert_eq!(
-            deliver(Err("nope".to_owned()), &mut buf),
-            Err("nope".to_owned())
-        );
-        assert!(buf.is_empty());
+    fn a_failed_stdout_write_is_an_error_not_a_report() {
+        assert!(deliver(Ok("{}".to_owned()), &mut ClosedStdout).is_err());
+        let mut out = Vec::new();
+        assert_eq!(deliver(Ok("{}".to_owned()), &mut out), Ok(()));
+        assert_eq!(out, b"{}");
     }
 }

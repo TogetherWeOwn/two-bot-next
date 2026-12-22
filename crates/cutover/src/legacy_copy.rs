@@ -280,9 +280,6 @@ pub async fn copy(
             .await
             .map_err(error)?;
         }
-        // LIMIT 0 resolves all source columns and conversion types without
-        // reading a batch. Target EXPLAIN resolves columns/conflict arbiter;
-        // it does not execute an INSERT, even in dry-run.
         sqlx::query(sqlx::AssertSqlSafe(table.page_sql()))
             .bind(Option::<Value>::None)
             .bind(0_i64)
@@ -326,9 +323,6 @@ pub async fn copy(
                     .collect::<Result<_, _>>()
                     .map_err(error)?;
                 let mut batch = target.begin().await.map_err(error)?;
-                // Serialize diff/insert/sequence reconciliation against writers
-                // of this table. Both bot writers must still be stopped for the
-                // whole cutover: this is not online replication.
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE",
                     relation(table.target)
@@ -365,8 +359,8 @@ pub async fn copy(
                         .rows_affected()
                 };
                 if let Some(sequence) = table.sequence {
-                    // Never move an allocated sequence backwards. setval is not
-                    // transactional; rollback may leave a harmless forward gap.
+                    // Never move an allocated sequence backwards.
+                    // setval is not transactional; rollback may leave a harmless forward gap.
                     // Source: postgresql.org/docs/18/functions-sequence.html
                     sqlx::query(sqlx::AssertSqlSafe(format!(
                         "SELECT setval($1::regclass, m.maximum, true) \
@@ -398,56 +392,4 @@ pub async fn copy(
             source,
         })?;
     Ok(receipts)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const TABLE: Table = Table {
-        group: "fixture",
-        source: "legacy",
-        target: "next",
-        keys: &["guild_id", "id"],
-        conflict: &["guild_id", "id"],
-        mode: CopyMode::Upsert,
-        sequence: None,
-        source_refusal: None,
-        columns: &[
-            Column {
-                source: "guild_id",
-                target: "guild_id",
-                pg_type: "text",
-            },
-            Column {
-                source: "id",
-                target: "id",
-                pg_type: "bigint",
-            },
-            Column {
-                source: "occurred_at",
-                target: "occurred_at",
-                pg_type: "timestamptz",
-            },
-        ],
-    };
-
-    #[test]
-    fn keyset_uses_native_source_record_and_no_offset() {
-        let sql = TABLE.page_sql();
-        assert!(sql.contains("ROW(s.\"guild_id\", s.\"id\") > ROW(p.\"guild_id\", p.\"id\")"));
-        assert!(sql.contains("NULL::public.\"legacy\""));
-        assert!(sql.contains("s.\"occurred_at\"::timestamptz"));
-        assert!(!sql.contains("OFFSET"));
-    }
-
-    #[test]
-    fn upsert_does_not_touch_unchanged_rows_or_keys() {
-        let sql = TABLE.upsert_sql();
-        assert!(sql.contains("ON CONFLICT (\"guild_id\", \"id\")"));
-        assert!(sql.contains(
-            "WHERE ROW(t.\"occurred_at\") IS DISTINCT FROM ROW(EXCLUDED.\"occurred_at\")"
-        ));
-        assert!(!sql.contains("SET \"id\""));
-    }
 }

@@ -1,17 +1,3 @@
-/**
- * Protected failing-first MCP request-validation acceptance. No source changes.
- * Exercise the real Worker with the synthetic request/DO-recorder patterns from
- * mcp.test.ts (its helpers are file-local); no network or live services.
- *
- * Policy: malformed envelopes/IDs -> -32600; malformed method params/tool
- * arguments -> -32602. Only string/number IDs are echoed; otherwise use null.
- * Errors are fixed and non-echoing, before any DO lookup/container read.
- * Preserve the existing null/missing-ID policy: ordinary methods -> -32600;
- * notification-prefixed methods -> empty 202, without dispatch. A string/number
- * ID makes a notification-named method a request: -32601, not silent 202.
- * Harmless envelope/method-param padding remains allowed; the strict empty
- * object schema applies to tool arguments, not every object in the request.
- */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -56,7 +42,6 @@ function harness() {
 
 let callerSeq = 0;
 function request(body: unknown): Request {
-  // Each case gets its own documented IPv6 caller, never a shared rate bucket.
   return new Request("https://probe.invalid/mcp", {
     method: "POST",
     headers: { authorization: `Bearer ${MCP_TOKEN}`, "content-type": "application/json",
@@ -87,8 +72,6 @@ async function assertRefused(input: unknown, code: number, id: string | number |
   assert.deepEqual(body, { jsonrpc: "2.0", id, error: { code, message } });
 }
 
-// Catch accepting non-object roots/batches, malformed protocol/method fields,
-// or reflecting unsafe correlation values on the early envelope-error path.
 const BAD_ENVELOPES: [string, unknown, string | number | null][] = [
   ["null root", null, null], ["string root", SENTINEL, null], ["number root", 42, null],
   ["boolean root", true, null], ["array root", [], null],
@@ -153,8 +136,6 @@ for (const [label, params] of [
   });
 }
 
-// All five tools advertise the same no-argument object schema. Include keys
-// that would be missed by an inherited-property or truthiness-only check.
 const BAD_ARGUMENTS: [string, unknown][] = [
   ["null", null], ["string", SENTINEL], ["number", 1], ["true", true], ["false", false],
   ["empty array", []], ["array", [SENTINEL]], ["unexpected key", { unexpected: SENTINEL }],
@@ -208,8 +189,6 @@ for (const method of ["notifications/initialized", "notifications/synthetic"]) {
   }
 }
 
-// Positive controls kill overbroad refusal fixes and preserve correlation,
-// version negotiation, catalog, existing padding and the actual tool read path.
 for (const id of [SAFE_ID, "café-€", "", 0, 17, -3]) {
   test(`valid: tools/call preserves ${JSON.stringify(id)} and performs one bounded GET`, async () => {
     const h = harness();

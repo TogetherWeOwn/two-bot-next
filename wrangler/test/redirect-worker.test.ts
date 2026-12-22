@@ -1,4 +1,3 @@
-/** Production fetch wiring, with local store and caller-budget fixtures only. */
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import worker, { type Env } from "../src/index.ts";
@@ -29,8 +28,6 @@ test("Worker shares misses across request-scoped store instances", async (t) => 
 });
 
 test("Worker drops misses when the mapping configuration changes", async (t) => {
-  // Count store lookups while keeping the real snapshot behavior: a mocked
-  // lookup would bypass the snapshot and could never produce a miss.
   const realLookup = RedirectStore.prototype.lookup;
   const lookups: string[] = [];
   t.mock.method(RedirectStore.prototype, "lookup", async function (
@@ -106,9 +103,6 @@ test("Worker serves repeated misses across requests with one store lookup", asyn
     return null;
   });
   t.mock.method(RedirectStore.prototype, "recordClick", async () => {});
-  // Within the short negative TTLs (handler 2s, store 2s) the second request
-  // for the same slug must not reach the store again — even though each
-  // request builds its own RedirectStore, the isolate-level caches hold.
   for (const path of ["/store-missing", "/STORE-MISSING/"]) {
     assert.equal((await fetch(path, { "CF-Connecting-IP": "192.0.2.9" })).status, 404);
   }
@@ -125,10 +119,6 @@ test("spoofed X-Forwarded-For cannot smuggle identity into the store path", asyn
   t.mock.method(RedirectStore.prototype, "recordClick", async (click: RedirectClick) => {
     clicks.push(click);
   });
-  // Hostile header even carries a slug-looking token: the store must still
-  // see exactly the path slug, and the click must carry no header content.
-  // Caller identity comes only from CF-Connecting-IP (index.ts); no Node
-  // hop-walking over X-Forwarded-For exists on this path.
   const res = await fetch("/store-clean", {
     "CF-Connecting-IP": "203.0.113.77",
     "X-Forwarded-For": "198.51.100.99, evil-slug, 10.0.0.1",
@@ -170,7 +160,6 @@ test("Worker forwards the bucket's real hold on a redirect 429", async (t) => {
   assert.equal(later.status, 429);
   assert.equal(later.headers.get("retry-after"), "40");
   assert.equal(lookups, 1, "held retries never reach the store");
-  // Only the wait leaves the handler, never the caller key.
   for (const [, value] of later.headers) assert.ok(!value.includes(edge));
   assert.ok(!(await later.text()).includes(edge));
 });

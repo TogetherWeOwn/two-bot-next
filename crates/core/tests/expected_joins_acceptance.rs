@@ -36,13 +36,11 @@ fn tracker(start_ms: i64) -> (Arc<AtomicI64>, ExpectedJoins) {
 fn note_before_add_is_consumed_by_matching_join_within_ttl() {
     let (t, mut joins) = tracker(1_000_000);
     joins.expect(GUILD_A, MEMBER, WEB_ONE_CLICK_SOURCE.to_owned());
-    // The gateway event lands just inside the TTL window.
     t.store(1_000_000 + 29_999, Ordering::SeqCst);
     assert_eq!(
         joins.consume(GUILD_A, MEMBER).as_deref(),
         Some(WEB_ONE_CLICK_SOURCE)
     );
-    // Consuming clears the note: no double attribution.
     assert!(joins.consume(GUILD_A, MEMBER).is_none());
 }
 
@@ -53,7 +51,6 @@ fn note_before_add_is_consumed_by_matching_join_within_ttl() {
 fn expired_note_is_dropped_and_join_falls_back_to_unknown() {
     let (t, mut joins) = tracker(0);
     joins.expect(GUILD_A, MEMBER, WEB_ONE_CLICK_SOURCE.to_owned());
-    // Exactly at the TTL boundary the note is already stale (`t - at < ttl`).
     t.store(EXPECTED_JOIN_TTL_SECONDS as i64 * 1000, Ordering::SeqCst);
     assert!(joins.consume(GUILD_A, MEMBER).is_none());
     assert!(joins.is_empty());
@@ -65,11 +62,8 @@ fn expired_note_is_dropped_and_join_falls_back_to_unknown() {
 fn notes_are_keyed_by_guild_and_member() {
     let (_t, mut joins) = tracker(0);
     joins.expect(GUILD_A, MEMBER, WEB_ONE_CLICK_SOURCE.to_owned());
-    // Same member, other guild: no credit.
     assert!(joins.consume(GUILD_B, MEMBER).is_none());
-    // Same guild, other member: no credit.
     assert!(joins.consume(GUILD_A, OTHER_MEMBER).is_none());
-    // The real guild+member still holds its note.
     assert_eq!(
         joins.consume(GUILD_A, MEMBER).as_deref(),
         Some(WEB_ONE_CLICK_SOURCE)
@@ -84,7 +78,6 @@ fn dying_between_add_and_event_reports_unknown_never_fabricated() {
     let (_t, mut before_crash) = tracker(0);
     before_crash.expect(GUILD_A, MEMBER, WEB_ONE_CLICK_SOURCE.to_owned());
     assert_eq!(before_crash.len(), 1);
-    // The process dies with its in-memory notes; nothing is consumed.
     drop(before_crash);
 
     let (_t, mut after_restart) = tracker(5_000);

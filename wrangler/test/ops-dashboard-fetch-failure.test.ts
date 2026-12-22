@@ -1,34 +1,3 @@
-/**
- * Acceptance tests: a current fetch failure must replace stale readiness.
- *
- * Contract pinned here, driven only through the served page's public
- * surface (Connect/Disconnect clicks and the polling interval):
- *
- * - When the current poll's `fetch` rejects (network failure, abort of the
- *   live request, Worker unreachable) after a valid READY or NOT READY
- *   report rendered, the previous report must be replaced with an explicit
- *   unavailable/failure summary. The stale heading, component states, job
- *   values and build stamp must not stay on screen as if current; only the
- *   existing `fetch failed` status line changing is not enough.
- * - A rejected obsolete poll (older sequence in the same connection, or a
- *   previous generation after Disconnect/reconnect) must not clear a
- *   newer successful report or overwrite a disconnected state.
- * - A following valid poll recovers on the same connection (no reconnect
- *   click, still exactly one interval); valid 200/503 reports, HTML
- *   escaping, and the existing HTTP-refusal / invalid-report failure
- *   states are unchanged (passing controls).
- *
- * The failure summary's exact wording is the implementer's choice: tests
- * require a non-empty summary matching /fail|unavailable/i with every
- * stale marker gone, so any explicit failure rendering satisfies them.
- * The fake fetch honours `AbortSignal`, so an implementation that aborts
- * superseded polls sees the same rejection a browser would deliver, and
- * snapshot-equality assertions keep the obsolete-poll cases independent
- * of how the staleness guard is implemented.
- *
- * Run: node --import ./test/cloudflare-loader.mjs --test test/ops-dashboard-fetch-failure.test.ts
- */
-
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import vm from "node:vm";
@@ -252,7 +221,6 @@ function refusalResponse(status: number): StubResponse {
   };
 }
 
-/** A READY report whose every rendered field carries a unique marker. */
 const readyBody = (marker: string) => ({
   components: [[`comp-${marker}`, "ready"]],
   jobs: {
@@ -262,7 +230,6 @@ const readyBody = (marker: string) => ({
   build_id: "b",
 });
 
-/** A NOT READY report whose every rendered field carries a unique marker. */
 const notReadyBody = (marker: string) => ({
   components: [
     [`comp-${marker}`, "ready"],
@@ -278,11 +245,6 @@ const notReadyBody = (marker: string) => ({
 
 type Page = ReturnType<typeof makePage>;
 
-/**
- * The summary after a current fetch failure: an explicit failure state,
- * not the previous report. Every marker from the stale report is gone and
- * neither readiness heading survives.
- */
 function assertFailureSummary(page: Page, staleMarker: string, context: string) {
   const { status, summary } = page.snapshot();
   assert.equal(status, "fetch failed", `${context}: status line must stay "fetch failed"`);
@@ -311,7 +273,6 @@ function assertFailureSummary(page: Page, staleMarker: string, context: string) 
   }
 }
 
-/** Connect and land one valid report, asserting the control render. */
 async function pageWithReport(
   script: string,
   status: number,
@@ -379,7 +340,6 @@ test("a valid poll after a current fetch failure recovers without reconnecting",
   page.fetches[1]!.reject(new Error("synthetic network failure"));
   await flush();
   assertFailureSummary(page, "delta", "current rejection before recovery");
-  // No Connect click: the same live interval drives the recovery poll.
   await page.tick();
   assert.equal(page.fetches.length, 3);
   assert.equal(page.intervals.size, 1, "recovery keeps the one live interval");

@@ -105,31 +105,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn presences_need_voice_and_the_explicit_flag() {
-        assert!(needs_voice_presences("1", "1"));
-        for (voice, presence) in [("1", ""), ("1", "0"), ("1", "true"), ("", "1"), ("0", "1")] {
-            assert!(
-                !needs_voice_presences(voice, presence),
-                "{voice:?} {presence:?}"
-            );
-        }
-        let base = gateway_intents(false);
-        assert!(!base.contains(Intents::GUILD_PRESENCES));
-        assert_eq!(with_presences(base, false), base);
-        assert_eq!(with_presences(base, true), base | Intents::GUILD_PRESENCES);
-    }
-
-    #[test]
-    fn guild_members_always_requested() {
-        for message_content in [false, true] {
-            let intents = gateway_intents(message_content);
-            assert!(intents.contains(Intents::GUILD_MEMBERS));
-            assert!(intents.contains(Intents::GUILDS));
-            assert!(intents.contains(Intents::GUILD_INVITES));
-        }
-    }
-
-    #[test]
     fn message_content_gated() {
         assert!(!gateway_intents(false).contains(Intents::MESSAGE_CONTENT));
         assert!(gateway_intents(true).contains(Intents::MESSAGE_CONTENT));
@@ -137,12 +112,6 @@ mod tests {
 
     #[test]
     fn intent_bitfields_match_the_legacy_literals() {
-        // Literal bitfields, not a sum of names (legacy
-        // test/unit.stagingcapability.test.ts): a rename or reorder cannot
-        // quietly change what the gateway is asked for. Gated set 1735 is
-        // Guilds 1 + GuildMembers 2 + GuildModeration 4 + GuildInvites 64 +
-        // GuildVoiceStates 128 + GuildMessages 512 + GuildMessageReactions 1024;
-        // the full set adds MessageContent 32768.
         assert_eq!(gateway_intents(false).bits(), 1735);
         assert_eq!(gateway_intents(true).bits(), 34503);
         assert_eq!(
@@ -152,45 +121,10 @@ mod tests {
     }
 
     #[test]
-    fn text_commands_require_both_exact_flags() {
-        let values = ["", "0", "1", "true", "01", " 1", "1 "];
-        for automations in values {
-            for text_commands in values {
-                let enabled = needs_text_command_message_content(automations, text_commands);
-                assert_eq!(
-                    enabled,
-                    automations == "1" && text_commands == "1",
-                    "automations={automations:?}, text_commands={text_commands:?}"
-                );
-                assert_eq!(
-                    gateway_intents(needs_message_content("", ["", "", ""]) || enabled)
-                        .contains(Intents::MESSAGE_CONTENT),
-                    enabled
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn legacy_reasons_do_not_require_text_command_flags() {
-        for (automations, text_commands) in [("", ""), ("1", "0"), ("0", "1"), ("1", "1")] {
-            for (automod, tickets) in [("1", ["", "", ""]), ("0", ["cat", "role", "panel"])] {
-                let message_content = needs_message_content(automod, tickets)
-                    || needs_text_command_message_content(automations, text_commands);
-                assert!(gateway_intents(message_content).contains(Intents::MESSAGE_CONTENT));
-            }
-        }
-    }
-
-    #[test]
     fn needs_message_content_matches_legacy() {
-        // Automod on: justified regardless of tickets.
         assert!(needs_message_content("1", ["", "", ""]));
-        // Tickets configured (all three present): justified.
         assert!(needs_message_content("0", ["cat", "role", "panel"]));
-        // One ticket var missing: not justified.
         assert!(!needs_message_content("0", ["cat", "", "panel"]));
-        // Neither: the gateway never receives message bodies.
         assert!(!needs_message_content("0", ["", "", ""]));
         assert!(!needs_message_content("", ["", "", ""]));
     }

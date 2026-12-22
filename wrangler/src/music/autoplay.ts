@@ -25,7 +25,7 @@ export async function eligibleVoice({ room, token }: Readback, user: string, sig
       typeof voice.deaf !== "boolean" || typeof voice.self_deaf !== "boolean") return;
     if (voice.channel_id !== room.channel || voice.deaf || voice.self_deaf) return "ineligible";
     return { member: voice.member };
-  } catch { /* the voice read failed */ }
+  } catch { }
 }
 
 export async function readback({ callback, secret }: Pick<Readback, "callback" | "secret">, route: Parameters<typeof callbackRequest>[1],
@@ -33,6 +33,30 @@ export async function readback({ callback, secret }: Pick<Readback, "callback" |
   const signed = await callbackRequest(secret, route, body, signal, attempt);
   if (!signed) throw Error("music callback unavailable");
   return relayControl((forward) => callback.fetch(forward), signed, signal);
+}
+
+export async function humansPresent(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string }, guild_id: string, channel_id: string) {
+  const callback = env.TWO_BOT;
+  if (!callback) return "unverifiable";
+  try {
+    const response = await readback({ callback, secret: env.MUSIC_CONTROL_HMAC ?? "" },
+      "humans-present", { guild_id, channel_id }, AbortSignal.timeout(3_000));
+    if (!response.ok) return "unverifiable";
+    const body = await response.json<{ presence: string }>();
+    return body.presence === "occupied" || body.presence === "empty" ? body.presence : "unverifiable";
+  } catch {
+    return "unverifiable";
+  }
+}
+
+export async function musicCommandId(env: { TWO_BOT?: Fetcher; MUSIC_CONTROL_HMAC?: string }, guild_id: string) {
+  const callback = env.TWO_BOT;
+  if (!callback) return;
+  try {
+    const response = await readback({ callback, secret: env.MUSIC_CONTROL_HMAC ?? "" }, "command", { guild_id }, AbortSignal.timeout(1_500));
+    const { music } = response.ok ? await response.json<{ music?: unknown }>() : {};
+    return typeof music === "string" && SNOWFLAKE.test(music) ? music : undefined;
+  } catch { }
 }
 
 export async function autoplayCandidates(input: Readback, revision: number, live: () => Promise<boolean>) {

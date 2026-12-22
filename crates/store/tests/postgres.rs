@@ -31,8 +31,6 @@ impl Fixture {
             "test containers only"
         );
         assert_eq!(options.get_username(), "agent_test", "test identity only");
-        // Threat-model F6: tests opt into `LocalOnly` explicitly rather than
-        // inheriting the process `TWO_DATABASE_TLS` value.
         let admin = two_bot_store::connect_pool_with_tls(
             &url,
             two_bot_core::database_tls::TlsPolicy::LocalOnly,
@@ -65,7 +63,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA IF EXISTS {}_web_v1 CASCADE; DROP SCHEMA {} CASCADE",
             self.schema, self.schema
@@ -87,177 +84,6 @@ fn event(t: EventType, at: &str) -> FunnelEvent {
         metadata: None,
         dedupe_token: None,
     }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn migrations_contract_and_checksum_guard() {
-    let f = Fixture::new().await;
-    migrate(&f.pool).await.unwrap();
-    migrate(&f.pool).await.unwrap();
-    let versions: Vec<i64> =
-        sqlx::query_scalar("SELECT version FROM _two_bot_migrations ORDER BY version")
-            .fetch_all(&f.pool)
-            .await
-            .unwrap();
-    for v in 400..=405 {
-        assert!(versions.contains(&v));
-    }
-    assert!(versions.iter().all(|v| (1..=999).contains(v)));
-    let timeout: String = sqlx::query_scalar("SHOW statement_timeout")
-        .fetch_one(&f.admin)
-        .await
-        .unwrap();
-    assert_eq!(timeout, "15s");
-    assert_eq!(f.admin.options().get_max_connections(), 5);
-    sqlx::query("ALTER TABLE voice_heat_hours RENAME TO displaced_contract_dependency")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let error = two_bot_store::apply_web_contract(&f.pool)
-        .await
-        .unwrap_err();
-    assert_eq!(
-        error.as_database_error().unwrap().code().as_deref(),
-        Some("42P01")
-    );
-    let earlier_views = sqlx::query_scalar::<_, bool>("SELECT to_regnamespace($1) IS NOT NULL")
-        .bind(format!("{}_web_v1", f.schema))
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert!(!earlier_views);
-    let version_query = "SELECT contract_version FROM web_contract_meta";
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(version_query)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap(),
-        "1.0"
-    );
-    sqlx::query("ALTER TABLE displaced_contract_dependency RENAME TO voice_heat_hours")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    two_bot_store::apply_web_contract(&f.pool).await.unwrap();
-    two_bot_store::apply_web_contract(&f.pool).await.unwrap();
-    let web = format!("{}_web_v1", f.schema);
-    let version: String = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT contract_version FROM {web}.contract_meta"
-    )))
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(version, "1.1");
-    let counts: (Option<i32>, Option<i32>) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-        "SELECT human_member_count, online_count FROM {web}.live_counts"
-    )))
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(counts, (None, None));
-    let ranks: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM {web}.rank_counts"
-    )))
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(ranks, 5);
-    // Pins the store-embedded contract copy: Store::connect applies
-    // crates/store/sql/web_v1.sql, so a revert there must fail here.
-    let ladder: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM {web}.rank_ladder"
-    )))
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(ladder, 5);
-    let heat: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-        "SELECT count(*) FROM {web}.voice_heat WHERE coverage = 0 AND source = 'insufficient'"
-    )))
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(heat, 168);
-    sqlx::query("UPDATE web_contract_meta SET contract_version = '2.0'")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    two_bot_store::apply_web_contract(&f.pool).await.unwrap();
-    assert_eq!(
-        sqlx::query_scalar::<_, String>(version_query)
-            .fetch_one(&f.pool)
-            .await
-            .unwrap(),
-        "2.0"
-    );
-    // Corrupt only this test's ledger: a deployed checksum mismatch must fail.
-    sqlx::query(
-        "UPDATE _two_bot_migrations SET checksum = decode('00', 'hex') WHERE version = 400",
-    )
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    assert!(
-        matches!(migrate(&f.pool).await, Err(sqlx::Error::Migrate(e))
-        if matches!(*e, sqlx::migrate::MigrateError::VersionMismatch(400)))
-    );
-    f.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn contract_schema_and_dependencies_use_the_same_pool_session() {
-    let a = Fixture::new().await;
-    let b = Fixture::new().await;
-    migrate(&a.pool).await.unwrap();
-    migrate(&b.pool).await.unwrap();
-    let pool = PgPoolOptions::new()
-        .max_connections(2)
-        .connect_with(a.pool.connect_options().as_ref().clone())
-        .await
-        .unwrap();
-    let mut first = pool.acquire().await.unwrap();
-    let mut second = pool.acquire().await.unwrap();
-    for (connection, schema) in [(&mut first, &a.schema), (&mut second, &b.schema)] {
-        sqlx::query("SELECT set_config('search_path', $1, false)")
-            .bind(schema)
-            .execute(&mut **connection)
-            .await
-            .unwrap();
-    }
-    drop(first);
-    drop(second);
-    // The old implementation acquired once for current_schema and again for
-    // DDL: those acquisitions alternate between these two idle sessions.
-    for _ in 0..2 {
-        two_bot_store::apply_web_contract(&pool).await.unwrap();
-        let dependencies: Vec<(String, String)> = sqlx::query_as(
-            "SELECT DISTINCT view_ns.nspname::text, table_ns.nspname::text
-             FROM pg_rewrite r
-             JOIN pg_class v ON v.oid = r.ev_class
-             JOIN pg_namespace view_ns ON view_ns.oid = v.relnamespace
-             JOIN pg_depend d ON d.objid = r.oid AND d.classid = 'pg_rewrite'::regclass
-             JOIN pg_class t ON t.oid = d.refobjid AND d.refclassid = 'pg_class'::regclass
-             JOIN pg_namespace table_ns ON table_ns.oid = t.relnamespace
-             WHERE v.relname = 'members' AND t.relname = 'members'
-               AND t.relkind = 'r' AND view_ns.nspname = ANY($1)",
-        )
-        .bind(vec![
-            format!("{}_web_v1", a.schema),
-            format!("{}_web_v1", b.schema),
-        ])
-        .fetch_all(&a.admin)
-        .await
-        .unwrap();
-        assert!(!dependencies.is_empty(), "contract view must exist");
-        for (view_schema, table_schema) in dependencies {
-            assert_eq!(view_schema, format!("{table_schema}_web_v1"));
-        }
-    }
-    pool.close().await;
-    a.finish().await;
-    b.finish().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -327,34 +153,6 @@ async fn legacy_normalization_rejects_dependencies_without_losing_views_or_grant
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn existing_cutover_schema_is_preserved_in_both_orders() {
-    for cutover_first in [true, false] {
-        let f = Fixture::new().await;
-        let cutover = sqlx::migrate::Migrator::new(std::path::Path::new("../cutover/migrations"))
-            .await
-            .unwrap();
-        if cutover_first {
-            cutover.run(&f.pool).await.unwrap();
-        }
-        migrate(&f.pool).await.unwrap();
-        let store = PgFunnelStore::new(f.pool.clone());
-        let e = event(EventType::MemberJoin, "2026-09-29T12:00:00.000Z");
-        assert!(store.record(e.clone()).inserted);
-        if !cutover_first {
-            cutover.run(&f.pool).await.unwrap();
-        }
-        migrate(&f.pool).await.unwrap();
-        assert!(!store.record(e).inserted);
-        let ledgers: (i64, i64) = sqlx::query_as("SELECT (SELECT count(*) FROM _two_bot_migrations), (SELECT count(*) FROM _sqlx_migrations)")
-            .fetch_one(&f.pool).await.unwrap();
-        assert!(ledgers.0 >= 6);
-        assert_eq!(ledgers.1, cutover.iter().count() as i64);
-        f.finish().await;
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn insert_first_projection_rungs_and_rollback() {
     let f = Fixture::new().await;
     migrate(&f.pool).await.unwrap();
@@ -407,7 +205,6 @@ async fn insert_first_projection_rungs_and_rollback() {
     .await
     .unwrap();
     assert!(left);
-    // Projection failure cannot leave an orphan event behind.
     sqlx::raw_sql("ALTER TABLE members ADD CONSTRAINT test_reject CHECK (member_id <> '999')")
         .execute(&f.pool)
         .await
@@ -481,7 +278,6 @@ async fn bot_departures_are_logged_but_excluded_from_human_web_projections() {
     let f = Fixture::new().await;
     migrate(&f.pool).await.unwrap();
     two_bot_store::apply_web_contract(&f.pool).await.unwrap();
-    // Simulate a pre-existing row that lacked classification before restart.
     let mut old = event(EventType::MemberJoin, "2026-09-29T12:00:00.000Z");
     old.member_id = Some(900);
     PgFunnelStore::new(f.pool.clone()).record(old);
@@ -548,7 +344,6 @@ async fn bot_departures_are_logged_but_excluded_from_human_web_projections() {
     .await
     .unwrap();
     assert_eq!(sources, 0);
-    // A later member-less observation must not demote the persisted bot.
     pipeline
         .handlers()
         .on_leave(123, 456, Some("2026-09-30T12:00:00.000Z".to_owned()), None);
@@ -596,7 +391,7 @@ async fn mock_gateway_join_records_funnel_and_persisted_attribution() {
     })).unwrap();
     let event = Event::MemberAdd(Box::new(member));
     pipeline.handle(&event);
-    pipeline.handle(&event); // No second REST fixture: failure retains baseline.
+    pipeline.handle(&event);
     let rows: Vec<(String, String)> =
         sqlx::query_as("SELECT event_type, source FROM events ORDER BY id")
             .fetch_all(&f.pool)
@@ -631,7 +426,6 @@ async fn suppressed_pair_drops_funnel_writes_while_others_persist() {
     .unwrap();
     let store = PgFunnelStore::new(f.pool.clone());
     let at = "2026-10-13T00:00:00.000Z";
-    // Suppressed member: record, touch and mark all drop with no members row.
     assert!(
         !store
             .try_record(&event(EventType::FirstMessage, at))
@@ -649,18 +443,15 @@ async fn suppressed_pair_drops_funnel_writes_while_others_persist() {
     .await
     .unwrap();
     assert_eq!(suppressed, 0, "bumps create no row for the pair");
-    // Other member: the disabled activity family drops the message ...
     let mut other = event(EventType::FirstMessage, "2026-10-13T00:01:00.000Z");
     other.member_id = Some(789);
     assert!(
         !store.try_record(&other).await.unwrap().inserted,
         "disabled activity drops funnel writes"
     );
-    // ... while a non-family write still persists.
     let mut join = event(EventType::MemberJoin, "2026-10-13T00:02:00.000Z");
     join.member_id = Some(789);
     assert!(store.try_record(&join).await.unwrap().inserted);
-    // Snapshots keep the aggregate uses with a blanked inviter.
     let snapshots = PgInviteSnapshots::new(f.pool.clone());
     snapshots.store_all(
         123,

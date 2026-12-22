@@ -31,10 +31,6 @@ impl Database {
         let url = std::env::var("TWO_TEST_DATABASE_URL")
             .expect("explicit isolated test service required");
         let ci = std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true");
-        // Also accept the workspace bootstrap URL used by the check.yml
-        // coverage sweep; the connection below still targets `agent_test`
-        // with an isolated schema, so data never lands in the bootstrap
-        // database.
         let host = if url == "postgres://agent_test@agent-testdb:5432/agent_test"
             || url == "postgres://agent_test:@agent-testdb:5432/two_bot_test_ci"
         {
@@ -48,7 +44,6 @@ impl Database {
             panic!("non-test database refused")
         };
         assert!(std::env::var_os("PGOPTIONS").is_none());
-        // No inherited password or .pgpass; no ambient host, role or TLS mode.
         let options = PgConnectOptions::new_without_pgpass()
             .host(host)
             .port(5432)
@@ -545,7 +540,6 @@ async fn purge_of_messages_older_than_fourteen_days_deletes_them_singly() {
             ScriptedResponse::status(204),
             ScriptedResponse::status(204),
         ],
-        // A bulk delete here would hit the default and fail the purge.
         ScriptedResponse::status(400),
     )
     .await;
@@ -567,7 +561,6 @@ async fn purge_of_messages_older_than_fourteen_days_deletes_them_singly() {
 #[ignore = "requires agent-testdb or CI service"]
 async fn repeated_lockdown_keeps_first_seed_and_unlock_restores_exact_masks() {
     let db = Database::open().await;
-    // Lockdown denies sending, thread and reaction bits, not just SEND_MESSAGES.
     let locked_deny = (8192 | two_bot_core::LOCKDOWN_BITS).to_string();
     let mock = MockRest::start(
         vec![
@@ -714,8 +707,6 @@ async fn unlock_preserves_access_restrictions_added_after_lockdown() {
             vec![
                 prior,
                 ScriptedResponse::status(204),
-                // Admin removed VIEW_CHANNEL allow and denied it, and added an
-                // unrelated allow. An absent seed must not cause a blind DELETE.
                 overwrite("16384", "3072"),
                 ScriptedResponse::status(204),
             ],
@@ -1329,7 +1320,6 @@ async fn stale_tickets_and_action_only_mismatch_never_admit_runtime_effects() {
         "in_progress"
     );
     assert!(db.store.release(&new).await.unwrap());
-    // Exact same content hash, ONLY the action differs.
     db.store
         .claim(GUILD, "80", "moderation.unlock", &hash, "now")
         .await

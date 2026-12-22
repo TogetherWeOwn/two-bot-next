@@ -1,49 +1,5 @@
 #!/usr/bin/env python3
-"""Live staging embed smoke: post, read back, assert the brand (stdlib only).
-
-The smoke posts Rust-rendered Help, announcement/Echo, RSVP and Voice embeds to staging.
-It verifies branding, rendered text and fields on read-back, then deletes each message.
-Command delivery, event publication and ephemeral visibility are outside this check.
-
-The posting identity is the dedicated staging test bot (TWO Voice
-Synthetic (staging), the same bot the voice synthetic drives), never the
-staging product bot: the product bot's token stays out of GitHub by
-recorded decision (docs/staging-slash-smoke.md "Why it is not a GitHub
-workflow"), while the test bot's token already lives in the
-`voice-synthetic` GitHub environment and the bot lives only in the
-staging guild.
-
-Fences, all before the first request:
-  * the guild id must be exactly the TWO Staging guild (the shared fence
-    in staging_automation_read_smoke; the live guild refuses by name);
-  * the test bot token comes only from $TWO_VOICE_SYNTHETIC_BOT_TOKEN and
-    is never printed, logged or written to evidence; a 401 refuses with a
-    fixed message and no substitute credential is ever tried;
-  * the payload file must carry schema help_embed_smoke.v3, every required embed
-    and each row’s expected colour/footer/icon, and each payload embed must
-    already match those expectations;
-  * the channel id must be a canonical snowflake. Its staging-guild and
-    text-type membership is then verified with GET channels/{id} before
-    anything is posted, and the token must belong to a bot that is none
-    of the product applications and is a member of exactly the staging
-    guild (GET users/@me, GET users/@me/guilds).
-
-Exit status: 0 PASS, 1 a check failed, 2 refused by a fence (nothing was
-posted), 3 a cleanup delete failed — or a post whose outcome was lost
-(timeout, 5xx, unreadable answer) could not be reconciled against the
-pre-post channel anchor — and a posted message may remain in the test
-channel. A lost post that reconciliation removes (or proves absent)
-stays a retryable exit 1. Status 3 is distinct so the workflow fails at once instead
-of retrying: a later clean attempt must never read green over a message
-an earlier attempt left behind. Evidence carries row results, message ids
-and asserted values only — never the token, a request body or a remote
-error body.
-
-Usage:
-  TWO_VOICE_SYNTHETIC_BOT_TOKEN=... DISCORD_STAGING_GUILD_ID=... \\
-  DISCORD_STAGING_HELP_SMOKE_CHANNEL_ID=... \\
-      python3 scripts/staging_help_embed_smoke.py --payloads FILE [--evidence FILE]
-"""
+"""Live staging embed smoke: post, read back, assert the brand (stdlib only)."""
 
 import argparse
 from dataclasses import dataclass, field
@@ -72,19 +28,11 @@ TEXT_CHANNEL_TYPES = (0, 5)
 TEXT_ONLY_FOOTER_KEYS = ("rsvp_ok", "rsvp_error", "voice_ok", "voice_warn", "voice_error")
 EMBED_KEYS = ("help", "help_topic", "help_warn", "help_error",
               "announcement", "echo", *TEXT_ONLY_FOOTER_KEYS)
-# The product applications a test-bot token must never turn out to be:
-# staging product bot (the shared fence value), live bot and the superseded
-# staging bot (public ids from two_bot_core::backup::guild_config).
 PRODUCT_APPLICATION_IDS = (
     fenced.STAGING_APPLICATION_ID,
     "1539711683898118154",
     "1537629682449649724",
 )
-# Reconciliation pages newest-first through the range newer than the
-# pre-post anchor. Reaching the anchor — or a short page at the start of
-# the channel — proves the whole range was inspected; a full page proves
-# nothing, so traversal continues with a `before` cursor and gives up
-# (no-retry exit 3) past this many pages.
 RECONCILE_PAGE_SIZE = 10
 RECONCILE_MAX_PAGES = 10
 
@@ -106,7 +54,7 @@ class UncertainOutcome(SmokeFail):
 @dataclass
 class Row:
     name: str
-    result: str  # pass | fail
+    result: str
     actual: str
     message_id: str | None = None
     duration_ms: int = 0
@@ -150,7 +98,6 @@ class Report:
 
 
 def load_payloads(path):
-    """Parse and fence the Rust-emitted payload file; fixed refusals only."""
     try:
         raw = Path(path).read_bytes()
     except OSError:
@@ -195,7 +142,6 @@ def load_payloads(path):
 
 
 def brand_fault(embed, expected):
-    """Fixed phrase for the first brand mismatch on one embed, or None."""
     if not isinstance(embed, dict):
         return "embed is not an object"
     color = embed.get("color")
@@ -216,10 +162,6 @@ def brand_fault(embed, expected):
 
 
 def make_transport(token):
-    """Build the only network function; the token never leaves this closure.
-
-    transport(method, path, payload=None) -> (status, body bytes).
-    """
 
     def transport(method, path, payload=None):
         data = None
@@ -248,7 +190,6 @@ def make_transport(token):
 
 
 def call_json(transport, method, path, payload=None, expect=(200,)):
-    """One authed call returning parsed JSON; fixed-vocabulary failures."""
     try:
         status, body = transport(method, path, payload)
     except (OSError, http.client.HTTPException) as error:
@@ -266,7 +207,6 @@ def call_json(transport, method, path, payload=None, expect=(200,)):
         raise fail(f"discord answered {status}, expected {'/'.join(map(str, expect))}")
     if not body:
         return None
-    # An unreadable POST answer hides whether the message committed.
     fail = UncertainOutcome if method == "POST" else SmokeFail
     if len(body) > BODY_CAP:
         raise fail("discord answered over the body cap")
@@ -278,14 +218,6 @@ def call_json(transport, method, path, payload=None, expect=(200,)):
 
 
 def check_identity(transport, guild_id):
-    """The token must be a dedicated staging-only test bot.
-
-    The test bot's own id is deliberately not pinned (it is not a repo
-    constant); instead the token must belong to a bot account that is
-    none of the product applications and whose only guild membership is
-    the fenced staging guild. A product-bot token, a user token, or a
-    bot that also lives elsewhere all fail before anything is posted.
-    """
     me = call_json(transport, "GET", "/users/@me")
     if not isinstance(me, dict) or not fenced.is_snowflake(me.get("id")):
         raise SmokeFail("token identity read answered without a valid bot id")
@@ -302,7 +234,6 @@ def check_identity(transport, guild_id):
 
 
 def check_channel(transport, channel_id, guild_id):
-    """The target must be a text channel of the fenced staging guild."""
     channel = call_json(transport, "GET", f"/channels/{channel_id}")
     if not isinstance(channel, dict):
         raise SmokeFail("channel read answered without an object")
@@ -314,7 +245,6 @@ def check_channel(transport, channel_id, guild_id):
 
 
 def rendered_text(embed):
-    """Project text and ordered fields, ignoring only outer Discord whitespace."""
     def trim(text):
         return text.strip() if isinstance(text, str) else None
 
@@ -327,7 +257,6 @@ def rendered_text(embed):
 
 
 def assert_message(message, embed, expected, application_id, channel_id, message_id):
-    """Bind one read-back message to the post and assert branding and layout."""
     if not isinstance(message, dict):
         raise SmokeFail("read-back answered without an object")
     if message.get("id") != message_id:
@@ -349,7 +278,6 @@ def assert_message(message, embed, expected, application_id, channel_id, message
 
 
 def latest_message_id(transport, channel_id):
-    """Newest message id in the channel (the pre-post anchor), or None."""
     messages = call_json(transport, "GET",
                          f"/channels/{channel_id}/messages?limit=1")
     if not isinstance(messages, list) or len(messages) > 1:
@@ -363,26 +291,13 @@ def latest_message_id(transport, channel_id):
 
 
 def reconcile_uncertain_post(transport, channel_id, application_id, anchor_id):
-    """Delete every test-bot message newer than the pre-post anchor.
-
-    Runs when a post's outcome is unknown: Discord may have committed it
-    without the row ever learning its id. The channel is a dedicated test
-    channel and the workflow's concurrency group serializes smokes, so
-    any newer test-bot message is this attempt's. History reads return
-    newest first, so a full first page can hide the committed post
-    behind newer messages from other authors; page backwards with a
-    `before` cursor until the anchor (or a short page at the start of
-    the channel) proves the whole range newer than the anchor was
-    inspected. Discord treats `before`/`after`/`around` as mutually
-    exclusive, so the anchor is a stop condition on the walk, never a
-    second cursor. Returns how many were removed; raises SmokeFail
-    when removal — or complete inspection — cannot be established.
-    """
     removed = 0
     before = None
     anchor = int(anchor_id) if anchor_id is not None else None
     for _ in range(RECONCILE_MAX_PAGES):
         path = f"/channels/{channel_id}/messages?limit={RECONCILE_PAGE_SIZE}"
+        # Discord treats `before`/`after`/`around` as mutually exclusive, so the
+        # anchor is a stop condition on the walk, never a second cursor.
         if before is not None:
             path += f"&before={before}"
         messages = call_json(transport, "GET", path)
@@ -422,7 +337,6 @@ def reconcile_uncertain_post(transport, channel_id, application_id, anchor_id):
 
 
 def smoke_one(transport, row_name, embed, expected, application_id, channel_id):
-    """Post one embed, assert on the read-back (never the POST echo), delete."""
     started = time.monotonic()
     message_id = None
     cleanup_failed = False
@@ -451,9 +365,6 @@ def smoke_one(transport, row_name, embed, expected, application_id, channel_id):
     except UncertainOutcome as error:
         failure = str(error)
         if message_id is None:
-            # The post may have committed unseen. Reconcile against the
-            # anchor before this row may fail retryably; if removal cannot
-            # be established, this is the no-retry cleanup class (exit 3).
             try:
                 removed = reconcile_uncertain_post(
                     transport, channel_id, application_id, anchor_id)
@@ -480,7 +391,6 @@ def smoke_one(transport, row_name, embed, expected, application_id, channel_id):
 
 
 def fences(guild_id, token, channel_id):
-    """Every no-request refusal; returns (guild, channel) once admitted."""
     try:
         guild = fenced.guild_fence(guild_id)
     except fenced.SmokeError as error:

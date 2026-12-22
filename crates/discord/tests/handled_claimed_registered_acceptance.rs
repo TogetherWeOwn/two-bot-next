@@ -53,6 +53,7 @@ const PERMS: u64 = u64::MAX;
 const CUSTOM_NAME: &str = "faq";
 
 #[derive(Debug)]
+#[allow(dead_code)]
 struct Stub(HandlerId);
 
 impl InteractionHandler for Stub {
@@ -74,6 +75,7 @@ impl InteractionHandler for Stub {
 ///   the `Lfg`/`LfgClose`/`LfgEdit` handlers.
 /// - Missing on the baseline: `Rsvp`, `RsvpAttendance`,
 ///   `ScorecardAttendance` — the RED this file pins.
+#[allow(dead_code)]
 trait ProductionRegistrations {
     fn production_router(gates: RouterGates, member_present: bool) -> InteractionRouter;
     fn intentional_registration_exceptions(member_present: bool) -> Vec<HandlerId>;
@@ -123,10 +125,6 @@ impl ProductionRegistrations for InteractionRouter {
         router.register(Box::new(Stub(HandlerId::Lfg)));
         router.register(Box::new(Stub(HandlerId::LfgClose)));
         router.register(Box::new(Stub(HandlerId::LfgEdit)));
-        // Next-only `/lfg-list`: name-based so the baseline still compiles
-        // before the production `HandlerId::LfgList` arm lands. Resolve the
-        // handler from the routing table when the builder lands it instead of
-        // naming the enum.
         if let SlashOutcome::Handled { handler } =
             InteractionRouter::new(gates).route_slash(&SlashContext {
                 name: "lfg-list",
@@ -141,9 +139,6 @@ impl ProductionRegistrations for InteractionRouter {
     }
 
     fn intentional_registration_exceptions(member_present: bool) -> Vec<HandlerId> {
-        // Member verbs and the private read register only with a consumer; without
-        // it the gap is intentional and the owner map drops them to the
-        // unavailable reply in the same shape.
         if member_present {
             Vec::new()
         } else {
@@ -302,8 +297,6 @@ fn routed_cases() -> Vec<(String, Option<bool>)> {
 fn every_routeable_handler_is_registered_or_intentionally_excepted() {
     let pure = InteractionRouter::new(all_gates_on());
     for member_present in [true, false] {
-        // Unqualified: the test-local trait now, the builder's inherent seam
-        // later.
         let router = InteractionRouter::production_router(all_gates_on(), member_present);
         let exceptions: HashSet<HandlerId> =
             InteractionRouter::intentional_registration_exceptions(member_present)
@@ -368,45 +361,4 @@ fn every_handled_outcome_is_claimed_by_exactly_one_surface() {
              two+ surfaces (name, handler, surfaces): {bad:?}"
         );
     }
-}
-
-/// CONTROL (green before and after): explicit qualified calls keep the
-/// [`ProductionRegistrations`] trait live after the builder's inherent seam
-/// lands (inherent methods would otherwise shadow every unqualified call and
-/// leave the trait unused, which fails `-D warnings`). These pin stable
-/// truths of the baseline mirror only; conformance goes through the seam.
-#[test]
-fn baseline_mirror_keeps_the_adapter_trait_live() {
-    let mirror =
-        <InteractionRouter as ProductionRegistrations>::production_router(all_gates_on(), true);
-    for id in [
-        HandlerId::Rank,
-        HandlerId::Help,
-        HandlerId::AutomationCustom,
-        HandlerId::Lfg,
-        HandlerId::FeedList,
-    ] {
-        assert!(
-            mirror.handler_for(&id).is_some(),
-            "baseline mirror registers {id:?}"
-        );
-    }
-    let no_member =
-        <InteractionRouter as ProductionRegistrations>::production_router(all_gates_on(), false);
-    assert!(
-        no_member
-            .handler_for(&HandlerId::Moderation(ModerationAction::Ban))
-            .is_none(),
-        "baseline mirror gates member verbs on the member consumer"
-    );
-    let exceptions =
-        <InteractionRouter as ProductionRegistrations>::intentional_registration_exceptions(false);
-    assert_eq!(
-        exceptions.len(),
-        6,
-        "five member verbs and one private read without a consumer"
-    );
-    let none =
-        <InteractionRouter as ProductionRegistrations>::intentional_registration_exceptions(true);
-    assert!(none.is_empty(), "no exceptions with a member consumer");
 }

@@ -77,9 +77,6 @@ impl SchemaFixture {
                 .unwrap();
             let mut builder = PgPoolOptions::new().max_connections(DB_POOL_MAX);
             if non_utc {
-                // Pin a non-UTC database session: every pooled connection
-                // lands in America/New_York, so `AT TIME ZONE 'UTC'` reads
-                // and microsecond round trips must hold under a foreign zone.
                 builder = builder.after_connect(|conn, _| {
                     Box::pin(async move {
                         sqlx::query("SET TIME ZONE 'America/New_York'")
@@ -132,7 +129,6 @@ impl SchemaFixture {
     fn finish(self) {
         self.runtime.block_on(async {
             self.pool.close().await;
-            // Only schemas created by this fixture; never shared tables.
             sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
                 "DROP SCHEMA IF EXISTS {}_web_v1 CASCADE; DROP SCHEMA {} CASCADE",
                 self.schema, self.schema
@@ -206,8 +202,6 @@ fn sqlx_membership_parallel_writer_cas() {
 
     let f = SchemaFixture::new(false);
     let s = f.make();
-    // Seed the contested row: the once-per-member join key is shared by every
-    // reconfirmation below, so both writers update the same events row.
     assert!(s.record_observed(join(), Some(SEED_HINT)).inserted);
 
     let barrier = std::sync::Barrier::new(2);
@@ -230,7 +224,6 @@ fn sqlx_membership_parallel_writer_cas() {
         "racing reconfirmations are duplicates, not inserts"
     );
 
-    // Newest hint wins; occurrence, source and identity stay with the seed.
     let rows = s.membership_rows(GUILD, MEMBER);
     assert_eq!(rows.len(), 1, "one join row, raced in place");
     assert_eq!(rows[0].event_type, EventType::MemberJoin);
@@ -246,11 +239,6 @@ fn sqlx_membership_parallel_writer_cas() {
         "parallel writers converge on the newest hint"
     );
 
-    // A stale duplicate through the store cannot overwrite the converged
-    // maximum: the reconfirmation takes the same `advance_duplicate` path as
-    // the racing writers (row lock plus the `IS NOT DISTINCT FROM` revision
-    // check), the older hint loses the maximum comparison, and the asserts
-    // fail loudly on a lost update.
     assert!(
         !s.record_observed(duplicate(), Some(STALE_HINT)).inserted,
         "stale reconfirmation is a duplicate, not an insert"

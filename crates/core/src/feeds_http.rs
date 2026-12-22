@@ -113,8 +113,6 @@ pub fn is_public_address(ip: IpAddr) -> bool {
         }
         IpAddr::V6(ip) => {
             let bits = u128::from(ip);
-            // Fail closed outside global unicast; includes mapped IPv4, NAT64,
-            // ULA, link-local, multicast and IPv4-compatible representations.
             if bits >> 125 != 1 {
                 return false;
             }

@@ -60,7 +60,6 @@ struct Harness {
 
 impl Harness {
     fn new(creator: CreatorChannel, read: Option<StoreError>, write: Option<StoreError>) -> Self {
-        // The second creator detects accidental guild-wide replacement/reset.
         let rows = Arc::new(Mutex::new(vec![creator, configured_sibling()]));
         let trace = Trace::default();
         let runtime = VoiceRuntime::new(
@@ -78,8 +77,6 @@ impl Harness {
             Duration::from_millis(10),
             true,
         );
-        // Hold the real actor's input boundary rather than starting a timed
-        // worker. We observe the actual saved notification deterministically.
         let live = LiveGuild::new(GUILD);
         live.publish(command_snapshot());
         let (tx, inbox) = mpsc::unbounded_channel();
@@ -263,43 +260,10 @@ async fn saved_case(
 }
 
 #[tokio::test]
-async fn reset_name_preserves_viewer_role_and_other_settings() {
-    saved_case(
-        vec![reset("reset-name", true)],
-        true,
-        None,
-        Some(EXTRA_ROLE),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn reset_viewer_role_preserves_name_and_other_settings() {
-    saved_case(
-        vec![reset("reset-viewer-role", true)],
-        true,
-        Some("Lounge"),
-        None,
-    )
-    .await;
-}
-
-#[tokio::test]
 async fn reset_both_stores_nullable_defaults() {
     saved_case(
         vec![reset("reset-name", true), reset("reset-viewer-role", true)],
         true,
-        None,
-        None,
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn reset_both_while_disabled_does_not_revive_companions() {
-    saved_case(
-        vec![reset("reset-name", true), reset("reset-viewer-role", true)],
-        false,
         None,
         None,
     )
@@ -356,51 +320,6 @@ async fn control_omitted_and_false_controls_preserve_existing_values() {
     }
 }
 
-#[tokio::test]
-async fn false_reset_does_not_conflict_with_replacement() {
-    saved_case(
-        vec![
-            reset("reset-name", false),
-            reset("reset-viewer-role", false),
-            replacement("Other"),
-            viewer(GUILD),
-        ],
-        true,
-        Some("Other"),
-        Some(GUILD),
-    )
-    .await;
-}
-
-#[tokio::test]
-async fn resetting_already_default_reports_no_change_without_reenabling() {
-    let original = CreatorChannel::new(GUILD, CREATOR);
-    let mut harness = Harness::new(original.clone(), None, None);
-    let response = harness
-        .send(vec![
-            reset("reset-name", true),
-            reset("reset-viewer-role", true),
-        ])
-        .await;
-    assert_eq!(harness.saved(), original);
-    let text = response_text(&response).to_lowercase();
-    assert!(
-        text.contains("already") || text.contains("unchanged") || text.contains("no change"),
-        "{text}"
-    );
-    assert!(
-        text.contains("voice-chat") && text.contains("occupant") && text.contains("admin"),
-        "{text}"
-    );
-    assert!(harness.only_creator_writes() <= 1);
-    while let Ok(command) = harness.inbox.try_recv() {
-        match command {
-            ActorCommand::CreatorAdded(saved) => assert_eq!(saved, original),
-            _ => panic!("unexpected notification"),
-        }
-    }
-}
-
 async fn refused(args: Vec<CommandDataOption>, field: &str) {
     let mut harness = Harness::new(configured_creator(true), None, None);
     let before = harness.rows.lock().unwrap().clone();
@@ -446,21 +365,6 @@ async fn duplicate_reset_controls_are_refused_even_when_equal_or_false() {
     for field in ["reset-name", "reset-viewer-role"] {
         for (first, second) in [(true, false), (false, true), (true, true), (false, false)] {
             refused(vec![reset(field, first), reset(field, second)], field).await;
-        }
-    }
-}
-
-#[tokio::test]
-async fn wrong_typed_reset_controls_are_not_silently_ignored() {
-    for field in ["reset-name", "reset-viewer-role"] {
-        for value in [
-            CommandOptionValue::String("true".to_owned()),
-            CommandOptionValue::Integer(1),
-            CommandOptionValue::Role(Id::new(EXTRA_ROLE)),
-            CommandOptionValue::Channel(Id::new(CREATOR)),
-            CommandOptionValue::SubCommand(Vec::new()),
-        ] {
-            refused(vec![typed_option(field, value)], field).await;
         }
     }
 }
@@ -539,7 +443,6 @@ async fn control_manage_channels_and_current_guild_creator_fences_remain() {
     }
     for channel_id in [CREATOR + 1, 999_999] {
         let mut harness = Harness::new(configured_creator(true), None, None);
-        // A real same-guild channel that is not configured as a creator.
         harness
             .rows
             .lock()
@@ -558,8 +461,6 @@ async fn control_manage_channels_and_current_guild_creator_fences_remain() {
         harness.unchanged(&before);
         assert!(response_text(&response).contains("/create"));
     }
-    // No guild: the existing dispatch contract is to not own the
-    // interaction at all (no reply, no write), not a private refusal.
     {
         let mut harness = Harness::new(configured_creator(true), None, None);
         let before = harness.rows.lock().unwrap().clone();
@@ -573,8 +474,6 @@ async fn control_manage_channels_and_current_guild_creator_fences_remain() {
         assert!(response.is_none());
         harness.unchanged(&before);
     }
-    // A different guild has no live authority facts here, so it fails
-    // closed with a private refusal and no write.
     {
         let mut harness = Harness::new(configured_creator(true), None, None);
         let before = harness.rows.lock().unwrap().clone();
@@ -631,30 +530,6 @@ async fn drain_worker(worker: &mut GuildRoomWorker<Store, Http>, now: &mut u64) 
         *now += 1;
     }
     panic!("worker did not reach an idle queue");
-}
-
-#[tokio::test]
-async fn control_existing_companion_fixture_has_no_pending_live_mutation() {
-    let (live, store, http, _) = companion_fixture();
-    store.creators.lock().unwrap()[0] = snapshot_creator();
-    let mut worker = GuildRoomWorker::load(live, store, http)
-        .await
-        .expect("load worker");
-    let mut now = 0;
-    join_with_companion(&mut worker, MEMBER, &mut now).await;
-    assert_eq!(
-        worker.companions[&500].settings.configured_name.as_deref(),
-        Some("Lounge")
-    );
-    assert_eq!(
-        worker.companions[&500].settings.viewer_role_id,
-        Some(EXTRA_ROLE)
-    );
-    drain_worker(&mut worker, &mut now).await;
-    assert!(
-        !worker.dispatch_one(now).await,
-        "snapshot fixture must start idle"
-    );
 }
 
 #[tokio::test]

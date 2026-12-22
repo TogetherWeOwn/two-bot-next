@@ -1,12 +1,3 @@
-"""Baseline domain follow-ups: `started` must be finite and positive, and
-file-based `receipt`/`verify` must refuse non-object JSON with the single
-baseline token instead of `invalid_api_schema`.
-
-Fresh file for the review round on top of the frozen receipt-validation
-acceptance suite; every case here is offline (stdlib only, no Cloudflare,
-Docker or waits).
-"""
-
 import argparse
 import contextlib
 import io
@@ -19,8 +10,6 @@ import unittest
 from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-# E402-safe by convention: every scripts/ test adds its own directory first,
-# then imports the sibling module under test (no linter runs on scripts/).
 import staging_rollout as rollout
 
 BASELINE_CODE = "invalid_baseline_receipt"
@@ -51,8 +40,6 @@ def valid_baseline():
     }
 
 
-# 2027-06-01 is past STARTED (1.8e9 = 2027-01-15T08:00:00Z), so the
-# timestamp floor passes whenever the baseline itself is in-domain.
 def new_row(row_id=NEW_ROLLOUT, created_at="2027-06-01T00:00:00Z"):
     return {
         "id": row_id,
@@ -123,18 +110,12 @@ class StartedDomainTests(OfflineTestCase):
                 self.assertFalse(Path(args.evidence).exists())
 
     def test_negative_started_no_longer_selects_a_pre_baseline_row(self):
-        # Regression shape: with started=-1 the timestamp floor accepted a
-        # rollout created before the real baseline as new.
         baseline = valid_baseline()
         baseline["started"] = -1
         row = new_row(created_at="1970-01-01T00:00:01Z")
         self.assert_baseline_gate(rollout.select_rollout, [row], baseline, IMAGE)
 
     def test_huge_positive_integer_started_does_not_crash(self):
-        # math.isfinite() raises OverflowError on ints beyond the float
-        # range, so only floats take the finiteness check: a huge positive
-        # int passes validation exactly as before, then loses the timestamp
-        # floor under the fixed stale token instead of a traceback.
         baseline = valid_baseline()
         baseline["started"] = 10 ** 400
         self.assertIs(rollout.validate_baseline(baseline), baseline)
@@ -171,8 +152,6 @@ class NonObjectBaselineFileTests(OfflineTestCase):
                 self.assertFalse(Path(self.args.evidence).exists())
 
     def test_verify_mode_non_object_json_refuses_with_baseline_token(self):
-        # The baseline is read before any deploy record or client use, so a
-        # bare client double suffices: refusal precedes every read.
         for raw in ["[1, 2]", "null", '"just-a-string"']:
             with self.subTest(raw=raw):
                 Path(self.args.receipt).write_text(raw)

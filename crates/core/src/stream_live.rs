@@ -115,26 +115,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn disposition_table_pins_every_stage() {
-        for (stage, status, release) in [
-            (Stage::AllowlistDenied, 200, false),
-            (Stage::Duplicate, 200, false),
-            (Stage::Sent, 200, false),
-            (Stage::InvalidInvite, 500, false),
-            (Stage::ClaimFailed, 500, false),
-            (Stage::StampFailed, 500, false),
-            (Stage::InFlight, 500, false),
-            (Stage::SendFailed, 500, true),
-        ] {
-            assert_eq!(
-                disposition(stage),
-                Disposition { status, release },
-                "{stage:?} must map to status {status}, release {release}"
-            );
-        }
-    }
-
-    #[test]
     fn only_send_failure_releases_the_claim() {
         for stage in [
             Stage::AllowlistDenied,

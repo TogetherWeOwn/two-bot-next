@@ -77,11 +77,9 @@ test("the Web session sends the member cookie only to the companion and move rou
   const moved = await session.move({ channelId: "3".repeat(18), signal });
   assert.deepEqual(moved, { status: 200, body: { ok: true, request_id: "r", result: { outcome: "moved" } } });
   assert.equal(sent[1].url, `${origin}/__probe/voice-move`);
-  // The move body is a one-shot stream, so Fetch cannot replay it.
   assert.ok(sent[1].init.body instanceof ReadableStream);
   assert.equal(await new Response(sent[1].init.body).text(), JSON.stringify({ channel_id: "3".repeat(18) }));
   for (const { init } of sent) {
-    // Never follow a redirect with the member's cookie, whatever the caller asked.
     assert.equal(init.redirect, "error");
     const headers = new Headers(init.headers);
     assert.equal(headers.get("cookie"), `__Host-two_session=${cookie}`);
@@ -227,7 +225,6 @@ function liveRun(t: TestContext, qualified = true, rolledOut = false) {
     if (url.startsWith("https://discord.com/")) return readDiscord(url, init);
     assert.equal(new Headers(init.headers).get("cookie"), `__Host-two_session=${cookie}`);
     if (url === `${origin}/__probe/voice-move/session`) {
-      // A rollout after preflight serves another Worker version to the per-move check.
       const served = rolledOut && ++companionReads > 1 ? { ...revision, version_id: "9".repeat(8) + revision.version_id.slice(8) } : revision;
       return withUrl(Response.json({ matched: true, revision: served, observed_at: new Date(now()).toISOString() },
         { headers: { "cache-control": "private, no-store" } }), url);
@@ -243,7 +240,6 @@ function liveRun(t: TestContext, qualified = true, rolledOut = false) {
     fetch, now, control: args.control,
     announce(checkpoint: string) {
       announced.push(checkpoint);
-      // The ordinary-member custodian leaves B when cued.
       if (checkpoint === "before:not_connected") {
         discordState.location = null;
         void args.observe({ checkpoint, channelId: destination, signal: new AbortController().signal });
@@ -255,7 +251,6 @@ function liveRun(t: TestContext, qualified = true, rolledOut = false) {
 
 test("the live provider drives A to B, the refused return and the disconnected move over injected transports", async (t) => {
   const { env, provider, signed, announced } = liveRun(t);
-  // Injected fetch and control are fakes, so the verdict stays mock.
   assert.equal(await runStagingVoiceMoveEntry(env, provider), "passed");
   assert.equal(signed.length, 3);
   assert.deepEqual(announced, ["before:moved", "after:moved", "before:not_permitted", "after:not_permitted",
@@ -280,7 +275,6 @@ test("the live provider refuses an unqualified Web revision and missing protecte
 
 test("only real transports and a pinned staging Worker mark the inputs live", (t) => {
   const run = liveRun(t);
-  // The real clock reads these records, so date the sample in the past.
   const sampled = new Date(Date.now() - 60_000).toISOString();
   const redate = (name: string) => {
     const record = JSON.parse(run.env[name as keyof typeof run.env]);

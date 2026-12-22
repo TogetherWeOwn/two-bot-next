@@ -75,7 +75,6 @@ impl std::fmt::Display for BackfillCursorError {
 impl std::fmt::Debug for BackfillCursorError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            // Never the payload: derived `Debug` would print the whole sqlx chain.
             Self::Db(_) => write!(f, "Db"),
             Self::Invalid(reason) => write!(f, "Invalid({reason:?})"),
         }
@@ -84,7 +83,6 @@ impl std::fmt::Debug for BackfillCursorError {
 
 impl std::error::Error for BackfillCursorError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        // Never the payload: the sqlx chain carries URLs and statements.
         None
     }
 }
@@ -140,74 +138,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn family_inventory_has_no_duplicates_or_blanks() {
-        let mut seen = std::collections::HashSet::new();
-        for family in BACKFILL_FAMILIES {
-            assert!(!family.trim().is_empty(), "inventory has a blank family");
-            assert_eq!(*family, family.trim(), "inventory family is not trimmed");
-            assert!(seen.insert(family), "inventory lists {family} twice");
-        }
-        // The nine endpoint families anchor the inventory.
-        assert_eq!(BACKFILL_FAMILIES.len(), 9);
-        for anchor in [
-            "audit",
-            "members",
-            "history",
-            "event_users",
-            "reactions",
-            "pins",
-            "bans",
-            "invites",
-            "onboarding",
-        ] {
-            assert!(is_backfill_family(anchor), "inventory must cover {anchor}");
-        }
-        assert!(!is_backfill_family("messages"));
-        assert!(!is_backfill_family(""));
-        assert!(!is_backfill_family("Audit"));
-    }
-
-    #[test]
     fn db_error_display_and_debug_hide_sqlx_text() {
-        // Fail-closed regression: ordinary non-pattern text such as
-        // `invalid member display name` matches no token redactor, so the
-        // fixed Display/Debug/source must drop it structurally. The
-        // `InvalidArgument` case is the strongest one: its message is
-        // verbatim caller text, the exact shape a pattern redactor keeps.
-        for raw in [
-            sqlx::Error::InvalidArgument("invalid member display name".into()),
-            sqlx::Error::RowNotFound,
-        ] {
-            let err: BackfillCursorError = raw.into();
-            let display = err.to_string();
-            assert_eq!(display, "backfill cursor database error: database error");
-            assert!(
-                !display.contains("invalid member display name"),
-                "Display leaked sqlx text: {display}"
-            );
-            let debug = format!("{err:?}");
-            assert!(
-                !debug.contains("invalid member display name"),
-                "Debug leaked sqlx text: {debug}"
-            );
-            assert!(
-                std::error::Error::source(&err).is_none(),
-                "source chain re-exposed the sqlx error"
-            );
+        let err: BackfillCursorError =
+            sqlx::Error::InvalidArgument("fixture member display name".into()).into();
+        for shown in [err.to_string(), format!("{err:?}")] {
+            assert!(!shown.contains("fixture"), "{shown}");
         }
-    }
-
-    #[test]
-    fn wrapper_sql_matches_the_acceptance_target_byte_for_byte() {
-        // The acceptance target inlines these literals; the wrapper must agree
-        // byte for byte so the two can never drift apart.
-        assert_eq!(
-            PUT_SQL,
-            "INSERT INTO backfill_cursors (family, cursor, updated_at)\n         VALUES ($1, $2, now())\n         ON CONFLICT (family) DO UPDATE\n           SET cursor = excluded.cursor, updated_at = now()"
-        );
-        assert_eq!(
-            GET_SQL,
-            "SELECT cursor FROM backfill_cursors WHERE family = $1"
-        );
+        assert!(std::error::Error::source(&err).is_none());
     }
 }

@@ -1,7 +1,6 @@
 import { boundRead } from "./internal-actions.ts";
 import { withSecurityHeaders } from "./security-headers.ts";
 
-/** Persisted singleton ownership. Missing/corrupt/unreadable state never grants ownership. */
 export const OWNER_KEY = "two-bot:owner:v1";
 export const AUDIT_PREFIX = "two-bot:ownership-audit:v1:";
 export const DEPLOYMENT_HEADER = "x-two-bot-deployment-id";
@@ -47,7 +46,6 @@ export function parseChange(value: unknown): OwnershipChange | null {
   const v = value as Record<string, unknown>;
   if (v.action !== "takeover" && v.action !== "fence" && v.action !== "takeover-exact" && v.action !== "fence-exact") return null;
   if (!Number.isSafeInteger(v.expectedEpoch) || (v.expectedEpoch as number) < 0) return null;
-  // Actor is the caller's audit label; authentication is the control token, not this label.
   if (typeof v.actor !== "string" || !/^[a-zA-Z0-9_.:@/-]{1,128}$/.test(v.actor)) return null;
   if (v.action === "takeover-exact" || v.action === "fence-exact") {
     if (!validId(v.expectedDeploymentId)) return null;
@@ -70,7 +68,6 @@ function validRecord(v: OwnerRecord): boolean {
 }
 
 /**
- * Call inside a DO concurrency gate, including the entire admitted operation.
  * Storage input gates alone don't serialize container I/O with a takeover.
  * https://developers.cloudflare.com/durable-objects/api/state/#blockconcurrencywhile
  */
@@ -118,19 +115,9 @@ export class OwnershipFence {
     return old;
   }
 
-  /**
-   * Persist revocation BEFORE destroying the old process. Only a confirmed
-   * teardown permits release. A crash/write/stop failure leaves durable denial.
-   * Record and audit are written atomically, with an optimistic epoch check.
-   */
   async change(id: string, change: OwnershipChange, destroy: () => Promise<void>, opts?: { force?: boolean }): Promise<OwnerRecord> {
     const old = await this.requireChange(id, change);
     const oldEpoch = old?.epoch ?? 0;
-    // Idempotent repeat: the deployment that already owns the active singleton,
-    // re-posting at its own epoch, gets the stored record back unchanged: no
-    // write, no audit row, no destroy. A fenced (crash-recovery) record and an
-    // explicit recovery pass (force) still commit, and any other deployment
-    // still takes over at the fresh epoch.
     if (!opts?.force && change.action === "takeover" && old?.phase === "active" && old.deploymentId === id) {
       return old;
     }
@@ -153,8 +140,7 @@ export class OwnershipFence {
 
   private async write(record: OwnerRecord): Promise<void> {
     try {
-      // KV multi-put is atomic; both the current record and its epoch receipt
-      // share the DO's storage output gate. Never clear SDK alarms/storage.
+      // KV multi-put is atomic.
       await this.storage.put({
         [OWNER_KEY]: record,
         [`${AUDIT_PREFIX}${record.epoch}:${record.phase}`]: record,
@@ -165,14 +151,12 @@ export class OwnershipFence {
   }
 }
 
-/** Whole-body deadline mirroring the receiver convention (internal-actions BODY_TIMEOUT_MS). */
 export const CONTROL_BODY_TIMEOUT_MS = 5_000;
 
 export async function readChange(request: Request): Promise<OwnershipChange | null> {
   return parseChange(await readControlBody(request));
 }
 
-/** Bound control input independently of the untrusted Content-Length header. */
 export async function readControlBody(request: Pick<Request, "body">,
   decode = (bytes: Uint8Array): unknown => JSON.parse(new TextDecoder().decode(bytes)),
   limit = 1024,
@@ -214,7 +198,6 @@ export async function readControlBody(request: Pick<Request, "body">,
   }
 }
 
-/** Fixed-size digest comparison; never log supplied or configured tokens. */
 export async function authenticated(request: Request, token: string | undefined): Promise<boolean> {
   if (!token || token.length < 32) return false;
   const header = request.headers.get("authorization");

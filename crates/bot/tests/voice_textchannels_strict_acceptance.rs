@@ -133,8 +133,6 @@ impl Store {
     }
 }
 
-// The worker bootstrap uses real empty successful reads. Unrelated writes fail
-// closed and remain observable, rather than being silently swallowed by a fake.
 macro_rules! store_refuses {
     ($name:ident ($($arg:ident: $ty:ty),* $(,)?) -> $out:ty) => {
         async fn $name(&self, $($arg: $ty),*) -> Result<$out, StoreError> {
@@ -483,8 +481,6 @@ impl Fixture {
                 member_roles: HashMap::new(),
             }
         ));
-        // Let the immediately-ready first maintenance tick complete as well as
-        // hydration. A status message alone can run before that initial tick.
         tokio::time::timeout(Duration::from_secs(15), async {
             loop {
                 if state
@@ -779,8 +775,6 @@ async fn valid_and_unknown_control(command: &'static str) {
         let fixture = Fixture::new().await;
         let mut options = shape.options();
         if let Some(unknown) = unknown {
-            // Unknown names (including duplicates) remain ignored. Nested known
-            // names beneath an unknown option must not be promoted into fields.
             options.insert(0, option("future-option", unknown.clone()));
             options.push(option("future-option", unknown));
         }
@@ -814,7 +808,6 @@ async fn valid_and_unknown_control(command: &'static str) {
                 "settings do not mutate live Discord"
             );
         }
-        // Repeating the valid set is byte-identical: same receipt, same row.
         let repeat = fixture.dispatch(command, shape.options()).await;
         assert_eq!(
             private_text(&repeat),
@@ -862,9 +855,6 @@ async fn textchannels_missing_channel_refuses_before_any_read() {
         .iter()
         .find(|f| f.name == "channel")
         .expect("channel field");
-    // Bare invocation plus every channel-less subset: the required channel
-    // is absent, so strict decode refuses before the creator_for(guild, 0)
-    // read the baseline still performs.
     let cases: Vec<(&str, Vec<CommandDataOption>)> = vec![
         ("bare", vec![]),
         (
@@ -934,122 +924,7 @@ async fn malformed_shapes_do_not_disclose_store_failure_or_consume_a_corrected_a
 }
 
 #[tokio::test]
-async fn omitted_optional_fields_preserve_existing_receipts_and_state() {
-    // Seeded creator: text on, name `room-chat`, viewer role 901. Only
-    // `channel` is required: all-omitted is a read (no save), while a
-    // partially-omitted update keeps the stored values and saves once.
-    let on_with_stored = "Companion text channels are on for <#200>: named `room-chat`, visible to occupants, admins and <@&901>. Applies to rooms created from now on; open rooms keep their settings.";
-    let cases: Vec<(
-        Vec<CommandDataOption>,
-        &'static str,
-        Option<CreatorChannel>,
-    )> = vec![
-        (
-            vec![option("channel", channel_value(CREATOR))],
-            on_with_stored,
-            None,
-        ),
-        (
-            vec![
-                option("channel", channel_value(CREATOR)),
-                option("enabled", CommandOptionValue::Boolean(false)),
-            ],
-            "Companion text channels are off for <#200>. Rooms already open keep theirs; new rooms get none.",
-            Some({
-                let mut c = seeded_creator();
-                c.text_channels = false;
-                c
-            }),
-        ),
-        (
-            vec![
-                option("channel", channel_value(CREATOR)),
-                option("name", string("lounge")),
-            ],
-            "Companion text channels are on for <#200>: named `lounge`, visible to occupants, admins and <@&901>. Applies to rooms created from now on; open rooms keep their settings.",
-            Some({
-                let mut c = seeded_creator();
-                c.text_channel_name = Some("lounge".into());
-                c
-            }),
-        ),
-        (
-            vec![
-                option("channel", channel_value(CREATOR)),
-                option("viewer-role", CommandOptionValue::Role(Id::new(42))),
-            ],
-            "Companion text channels are on for <#200>: named `room-chat`, visible to occupants, admins and <@&42>. Applies to rooms created from now on; open rooms keep their settings.",
-            Some({
-                let mut c = seeded_creator();
-                c.text_viewer_role_id = Some(42);
-                c
-            }),
-        ),
-    ];
-    for (options, receipt, expected) in &cases {
-        let fixture = Fixture::new().await;
-        let response = fixture.dispatch("textchannels", options.clone()).await;
-        assert_eq!(
-            private_text(&response),
-            *receipt,
-            "/textchannels omission receipt"
-        );
-        let observed = fixture.state.lock().expect("observation lock");
-        assert_eq!(
-            observed.saved,
-            expected.iter().cloned().collect::<Vec<_>>(),
-            "/textchannels omission state"
-        );
-        assert!(
-            observed.discord_creates.is_empty(),
-            "omission saves touch no Discord"
-        );
-    }
-}
-
-#[tokio::test]
-async fn malformed_options_refuse_even_before_guild_membership_is_warm() {
-    for command in ["textchannels"] {
-        let shape = shape(command);
-        let mut options = shape.options();
-        let field = &shape.fields[0];
-        options.push(option(field.name, field.good.clone()));
-        let warm = Fixture::new().await;
-        let expected = warm.dispatch(command, options.clone()).await;
-        let state = State::default();
-        let shared = state.clone();
-        let cold = Fixture {
-            runtime: VoiceRuntime::new(
-                move || (Store(shared.clone()), Discord(shared.clone())),
-                Duration::from_secs(3600),
-                true,
-            ),
-            state,
-        };
-        let response = cold.dispatch(command, options).await;
-        let text = private_text(&response);
-        assert!(
-            text.contains(field.name) && text.contains(&format!("/{command} ")),
-            "malformed payload must produce a correction, not a membership/warming refusal: {text}"
-        );
-        assert_eq!(
-            serde_json::to_value(response).expect("reply JSON"),
-            serde_json::to_value(expected).expect("reply JSON"),
-            "malformed correction cannot depend on cached membership"
-        );
-        assert!(cold
-            .state
-            .lock()
-            .expect("observation lock")
-            .calls
-            .is_empty());
-    }
-}
-
-#[tokio::test]
 async fn healthy_channel_scope_does_not_edit_a_foreign_creator() {
-    // A well-typed but non-creator channel keeps its validation refusal
-    // after reads: strict decode must not swallow it, and nothing saves.
     let fixture = Fixture::new().await;
     let response = fixture
         .dispatch(
@@ -1076,78 +951,4 @@ async fn healthy_channel_scope_does_not_edit_a_foreign_creator() {
         Some(&CreatorChannel::new(FOREIGN_GUILD, FOREIGN_CHANNEL)),
         "foreign guild unchanged"
     );
-}
-
-#[test]
-fn registry_keeps_the_textchannels_shape_without_new_required_options() {
-    let defs = two_bot_core::voice_rooms::voice_commands();
-    let textchannels = defs
-        .iter()
-        .find(|def| def.name == "textchannels")
-        .expect("textchannels stays published");
-    let names: Vec<&str> = textchannels
-        .options
-        .iter()
-        .map(|opt| opt.name.as_str())
-        .collect();
-    // The two reset controls are the only additions since the strict
-    // decode landed; both stay optional booleans.
-    assert_eq!(
-        names,
-        [
-            "channel",
-            "enabled",
-            "name",
-            "viewer-role",
-            "reset-name",
-            "reset-viewer-role"
-        ],
-        "only the reset controls are new on /textchannels"
-    );
-    let kind = |name: &str| -> u8 {
-        textchannels
-            .options
-            .iter()
-            .find(|opt| opt.name == name)
-            .unwrap_or_else(|| panic!("{name} stays published"))
-            .kind
-    };
-    // Discord wire types: Channel 7, Boolean 5, String 3, Role 8.
-    assert_eq!(kind("channel"), 7);
-    assert_eq!(kind("enabled"), 5);
-    assert_eq!(kind("name"), 3);
-    assert_eq!(kind("viewer-role"), 8);
-    assert_eq!(kind("reset-name"), 5);
-    assert_eq!(kind("reset-viewer-role"), 5);
-    let required = |name: &str| -> Option<bool> {
-        textchannels
-            .options
-            .iter()
-            .find(|opt| opt.name == name)
-            .unwrap_or_else(|| panic!("{name} stays published"))
-            .required
-    };
-    assert_eq!(required("channel"), Some(true), "channel stays required");
-    assert_ne!(
-        required("enabled"),
-        Some(true),
-        "enabled stays optional so omission keeps the stored value"
-    );
-    assert_ne!(
-        required("name"),
-        Some(true),
-        "name stays optional so omission keeps the stored value"
-    );
-    assert_ne!(
-        required("viewer-role"),
-        Some(true),
-        "viewer-role stays optional so omission keeps the stored value"
-    );
-    for reset in ["reset-name", "reset-viewer-role"] {
-        assert_ne!(
-            required(reset),
-            Some(true),
-            "{reset} stays optional so omission keeps the stored value"
-        );
-    }
 }

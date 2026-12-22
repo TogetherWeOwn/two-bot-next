@@ -11,7 +11,6 @@ type Launch = (
 ) => ChildProcessByStdio<Writable, Readable, Readable>;
 
 type VerifierOptions = {
-  /** Caller-supplied credential scoped to repository and Actions reads. */
   githubReadToken: string;
 };
 
@@ -21,7 +20,6 @@ const MAX_GITHUB_TOKEN_BYTES = 4_096;
 const MAX_OUTPUT_BYTES = 4_096;
 const active = new WeakMap<AbortSignal, Set<Promise<string>>>();
 
-/** Keep deadline races for provider calls and join any managed verifier on that action's signal. */
 export async function boundStagingAutomodInventoryRead<T>(work: Promise<T>, signal: AbortSignal): Promise<T> {
   try {
     return await boundRead(work, signal);
@@ -30,7 +28,6 @@ export async function boundStagingAutomodInventoryRead<T>(work: Promise<T>, sign
   }
 }
 
-/** The trusted launcher supplies piped stdio. The reader supplies validated pins. */
 export function bindStagingAutomodInventoryVerifier(
   launch: Launch = spawn,
   options?: VerifierOptions,
@@ -44,7 +41,6 @@ export function bindStagingAutomodInventoryVerifier(
         const env: { GH_TOKEN?: string } = {};
         if (options !== undefined) {
           const { githubReadToken } = options;
-          // Accept only visible ASCII, so the length bound also caps bytes.
           if (typeof githubReadToken !== "string" || githubReadToken.length === 0
             || githubReadToken.length > MAX_GITHUB_TOKEN_BYTES || /[^!-~]/.test(githubReadToken)) {
             return reject(refusal);
@@ -75,7 +71,6 @@ export function bindStagingAutomodInventoryVerifier(
       const cancel = () => {
         if (refused) return;
         refused = true;
-        // EOF wakes the supervisor even when cancellation precedes its startup.
         child.stdin.end();
       };
       child.stdin.on("error", cancel);

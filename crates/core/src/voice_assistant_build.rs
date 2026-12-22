@@ -160,8 +160,6 @@ where
             .post_chat_completions(config.endpoint(), &body)
             .await
             .map_err(BuildError::Transport)?;
-        // `parse_reply_each` guarantees a non-empty list, so a pass that
-        // validates nothing always leaves a refusal behind.
         let suggestions = parse_reply_each(&reply).map_err(BuildError::BadReply)?;
         let mut validated = None;
         for suggestion in &suggestions {
@@ -177,8 +175,6 @@ where
                     }
                     Err(denied) => refusal = Some(denied),
                 },
-                // Byte hygiene the strict parse rejects never reaches scenario
-                // validation; it regenerates as the matching refusal instead.
                 Err(issue) => refusal = Some(strict_refusal(*issue)),
             }
         }

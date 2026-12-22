@@ -130,7 +130,6 @@ impl BaselineJoin {
             voice: pending.voice.into_values().collect(),
             events,
         };
-        // The codec checks references and size at the longest cursor.
         let guild = wire::Id(self.guild_id.into_nonzero());
         wire::encode_snapshot(guild, wire::MAX_SEQ, at, &topics)
             .map(|_| Some(topics))
@@ -162,7 +161,6 @@ impl Pending {
             | "GUILD_SCHEDULED_EVENT_DELETE" => (false, Intake),
             _ => return Ok(Keep),
         };
-        // Typed headers reject duplicate scope keys before inspecting payloads.
         let raw = dispatch.d.ok_or(AmbiguousDispatch)?.get();
         let scope = if guild_row {
             object::<GuildRowScope>(raw)?.id

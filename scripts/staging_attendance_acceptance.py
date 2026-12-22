@@ -154,7 +154,6 @@ def validate_rehearsal(rollout, observations, plan):
         observed = observations[phase]
         identity = validate_configuration(phase, STAGING_ORIGIN, rollout, observed, recorded=True)
         validate_planned_fixture(observed, plan)
-        # Release can be recovered after expiry. Only ready records need probe admission.
         refusal = CLEANUP_REFUSAL if phase == "cleanup" else PROBE_LEASE_REFUSAL
         try:
             observed_ms = observation_ms(observed["lifecycle"], refusal)
@@ -197,7 +196,6 @@ def read_plan(path):
 
 
 def signing_headers(key_id, secret, timestamp, nonce, body):
-    # Same byte-for-byte request contract as core internal_actions::sign.
     digest = hashlib.sha256(body).hexdigest()
     canonical = f"POST\n{ACTION_PATH}\n{timestamp}\n{nonce}\n{digest}".encode("ascii")
     signature = hmac.digest(secret, canonical, "sha256").hex()
@@ -307,7 +305,6 @@ def main(argv=None, *, env=None, check=send):
                 old_handler = signal.signal(signal.SIGALRM, deadline)
                 try:
                     signal.alarm(RUN_BUDGET)
-                    # Use a wall-clock sample after arming to cover the whole alarm.
                     validate_probe_window(observed["lifecycle"])
                     probe(args.phase, STAGING_ORIGIN, identity, plan["event_key"], start, signer, check)
                 finally:

@@ -1,0 +1,18 @@
+{
+  "baseline": {
+    "commit": "03e755d9414252cf5b589f8fd18bae3b93050995",
+    "trees": {
+      "wrangler": "7a6fee319262f1369c879cda010097fe749efb83",
+      "crates/music-worker": "9fb2eabe5ab9e95040a8f59e1e8459ceb868199d",
+      "crates/bot/src/music_commands.rs": "926711163a3e17f11f789b84b51be76cd5f5f8f9"
+    }
+  },
+  "candidate": {
+    "commit": "1a1d252ed03e65bd84ee3996d4cf94fcc0778b01",
+    "trees": {
+      "wrangler": "d903a18ea5e80d0342e4c663df1b13e2d8dabcc7",
+      "crates/music-worker": "9fb2eabe5ab9e95040a8f59e1e8459ceb868199d",
+      "crates/bot/src/music_commands.rs": "ee4581513b75daa398e5fc5f639c7d38c7ba4dd3"
+    }
+  }
+}

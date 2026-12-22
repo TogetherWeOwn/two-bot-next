@@ -44,21 +44,19 @@ async fn attachment_failure(cleanup_status: u16) -> AttachmentFailure {
     let (runtime, mock) = db_runtime_script(
         &db,
         vec![
-            RestResponse::status(200), // ephemeral defer
+            RestResponse::status(200),
             RestResponse {
                 status: 200,
                 body: Some(format!(r#"{{"id":"{DELIVERED_ID}"}}"#)),
                 delay: Duration::ZERO,
-            }, // confirmed public message POST
-            RestResponse::status(cleanup_status), // governed cleanup, not rePOST
-            RestResponse::status(200), // ephemeral completion
+            },
+            RestResponse::status(cleanup_status),
+            RestResponse::status(200),
         ],
     )
     .await;
     let interaction = giveaway_create(74_001, CREATE_TOKEN, Permissions::MANAGE_GUILD, Vec::new());
     runtime.on_interaction(&interaction).await;
-    // Discord redelivery must not create a second message after a known receipt
-    // and failed attachment. This is not a new command from the administrator.
     runtime.on_interaction(&interaction).await;
 
     let evidence = AttachmentFailure {
@@ -117,7 +115,7 @@ fn assert_attachment_failure_reached(evidence: &AttachmentFailure) {
 
 fn assert_neutralizing_payload(request: &RestRequest, posted: &Value) {
     if request.method == "DELETE" {
-        return; // removing the known message also neutralizes its entry button
+        return;
     }
     let patch: Value = serde_json::from_slice(&request.body).expect("cleanup JSON");
     let rows = patch["components"]

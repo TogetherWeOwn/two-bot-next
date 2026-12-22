@@ -13,8 +13,6 @@ pub(super) fn render_active_list(rows: &[GiveawayRow]) -> String {
     if rows.len() > MAX_OPEN_GIVEAWAYS as usize || rows.iter().any(|row| !valid_id(&row.id)) {
         return FAILURE.into();
     }
-    // Divide the final UTF-16 budget, not bytes or unescaped prize characters.
-    // Only previews shrink: every ID, destination and deadline stays whole.
     let row_budget =
         (message_safety::CONTENT_LIMIT - message_safety::text_len(HEADER)) / rows.len();
     let mut text = HEADER.to_owned();
@@ -63,7 +61,6 @@ pub(super) fn list_prize(prize: &str, budget: usize) -> String {
         .chars()
         .filter(|c| !c.is_control() && !matches!(c, '\u{2028}' | '\u{2029}'))
         .collect();
-    // Invisible-only text carries no displayable prize, like control-only text.
     if !message_safety::has_message_text(&displayable) {
         return "?".into();
     }
@@ -80,6 +77,6 @@ pub(super) fn list_prize(prize: &str, budget: usize) -> String {
         if message_safety::text_len(&rendered) <= budget {
             return rendered;
         }
-        bound -= 1; // The caller reserves at least one unit for the ellipsis.
+        bound -= 1;
     }
 }

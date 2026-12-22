@@ -7,7 +7,7 @@ every query is read-only. When this file and a live rule disagree, the live
 rule wins and this file is the one to fix.
 
 Scope: Twitch `stream.online` webhook subscriptions only (transport decision:
-[stream funnel](stream-funnel.md#transport-webhook)). Message vocabulary is
+`crates/core/src/twitch_eventsub.rs`). Message vocabulary is
 pinned by [the observability catalog](observability-event-catalog.md) and the
 `eventsub_receiver_emissions_match_the_catalog` conformance test. Remediation
 (change the callback, re-provision secrets, restart the container) is Operator
@@ -35,12 +35,7 @@ with containers scope; the least-privilege agent token does not have it):
 npm --prefix wrangler run containers -- list --env staging
 ```
 
-At pack writing (2026-10-15) the staging id was
-`a038b0ad-a1f9-4966-bfb7-f992c602d938`, confirmed two ways: it booted
-(`listening`, `two_bot::server`) at 14:16:16Z inside the day's green staging
-deploy window, and it logged zero `durable gateway failed` lines in the
-15:45–16:15Z window where the production container logged 10. Re-check with
-`containers list` before trusting the id: ids change on re-provision. Check the
+Container ids change on re-provision, so resolve the id each time. Check the
 retention guidance below before relying on older telemetry.
 
 The `containers` queries below use
@@ -201,7 +196,7 @@ that the route served routine probe traffic.
 ## Q2 — last reconcile outcome
 
 The current implementation runs once at startup and on a bounded hourly
-interval when `TWO_EVENTSUB=1` ([stream funnel](stream-funnel.md#transport-webhook)).
+interval when `TWO_EVENTSUB=1`.
 A revocation is acknowledged by the receiver; the next reconcile pass heals it,
 not an immediate revocation-triggered pass. Confirm that the staging image
 contains the current implementation before using Q2; an older image will not

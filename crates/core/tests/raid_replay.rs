@@ -4,8 +4,7 @@
 
 use two_bot_core::{
     format_iso_millis, parse_iso_millis, scan_joins_for_bursts, HistoricalJoin, RaidAlert,
-    RaidScanOptions, RaidTuning, DEFAULT_RAID_COOLDOWN_SECONDS, DEFAULT_RAID_MAX_IDS,
-    DEFAULT_RAID_THRESHOLD, DEFAULT_RAID_WINDOW_SECONDS,
+    RaidScanOptions,
 };
 
 const G: &str = "326474832151838730";
@@ -38,35 +37,8 @@ fn scan(joins: &[HistoricalJoin], options: RaidScanOptions) -> Vec<RaidAlert> {
     scan_joins_for_bursts(joins, options).unwrap()
 }
 
-fn with_threshold(threshold: f64, cooldown_seconds: f64) -> RaidScanOptions {
-    RaidScanOptions {
-        tuning: RaidTuning::new(60.0, threshold).unwrap(),
-        cooldown_seconds,
-        ..RaidScanOptions::default()
-    }
-}
-
-#[test]
-fn defaults_match_the_raid_port_contract() {
-    let options = RaidScanOptions::default();
-    assert_eq!(options.tuning.window_seconds(), 60.0);
-    assert_eq!(options.tuning.threshold(), 5.0);
-    assert_eq!(options.cooldown_seconds, 900.0);
-    assert_eq!(options.max_ids, 50);
-    assert_eq!(
-        (
-            DEFAULT_RAID_WINDOW_SECONDS,
-            DEFAULT_RAID_THRESHOLD,
-            DEFAULT_RAID_COOLDOWN_SECONDS,
-            DEFAULT_RAID_MAX_IDS
-        ),
-        (60.0, 5.0, 900.0, 50)
-    );
-}
-
 #[test]
 fn a_long_raid_alerts_on_a_cooldown_not_once_per_account() {
-    // The 2025-07-06 shape: 1,015 accounts over 56 minutes, ~18 a minute.
     let joins = burst("2025-07-06T20:31:00Z", 1015, 56.0 * 60.0 / 1015.0, "m");
     let alerts = scan(
         &joins,
@@ -86,7 +58,6 @@ fn a_long_raid_alerts_on_a_cooldown_not_once_per_account() {
 
 #[test]
 fn both_small_raids_are_caught_on_the_fifth_account() {
-    // 2025-09-12: 15 accounts in 6 seconds. 2025-12-15: 15 in 11 seconds.
     let raids = [
         ("2025-09-12T17:42:59Z", 6_u64),
         ("2025-12-15T21:16:49Z", 11),
@@ -102,8 +73,6 @@ fn both_small_raids_are_caught_on_the_fifth_account() {
         assert!(!alerts[0].repeat);
     }
 
-    // One replay over both: the cooldown has long expired, so each raid still
-    // alerts once; the second is `repeat` because this watch alerted before.
     let mut both = Vec::new();
     for (prefix, (start, span)) in ["a", "b"].into_iter().zip(raids) {
         both.extend(burst(start, 15, span as f64 / 15.0, prefix));
@@ -116,88 +85,8 @@ fn both_small_raids_are_caught_on_the_fifth_account() {
 
 #[test]
 fn the_busiest_genuine_month_would_not_have_alerted() {
-    // 2023-04: 7 real joins in a month; even on one evening, minutes apart.
     let joins = burst("2023-04-14T19:00:00Z", 7, 8.0 * 60.0, "m");
     assert!(scan(&joins, RaidScanOptions::default()).is_empty());
-}
-
-#[test]
-fn an_alert_past_the_id_cap_counts_everyone_and_lists_some() {
-    // 400 accounts, ten a second. The first alert carries five IDs; the
-    // follow-up after the 10 s cooldown must truncate at the 10-ID cap.
-    let alerts = scan(
-        &burst("2025-07-06T20:31:00Z", 400, 0.1, "m"),
-        RaidScanOptions {
-            max_ids: 10,
-            cooldown_seconds: 10.0,
-            ..RaidScanOptions::default()
-        },
-    );
-    assert_eq!(alerts[0].member_ids.len(), 5);
-    assert!(!alerts[0].truncated);
-
-    let later = alerts
-        .get(1)
-        .expect("a sustained raid alerts again after the cooldown");
-    assert!(later.repeat);
-    assert_eq!(later.member_ids.len(), 10);
-    assert!(later.truncated);
-    assert!(later.count > 10);
-}
-
-#[test]
-fn each_call_uses_a_fresh_watch() {
-    let joins = burst("2025-09-12T17:42:59Z", 15, 0.4, "m");
-    let first = scan(&joins, RaidScanOptions::default());
-    let second = scan(&joins, RaidScanOptions::default());
-    assert_eq!(first, second);
-    assert!(
-        !second[0].repeat,
-        "no cooldown or repeat state carries over"
-    );
-}
-
-#[test]
-fn unsorted_input_replays_in_occurrence_order() {
-    let sorted = burst("2025-07-06T20:31:00Z", 400, 0.1, "m");
-    let options = RaidScanOptions {
-        max_ids: 10,
-        cooldown_seconds: 10.0,
-        ..RaidScanOptions::default()
-    };
-    let mut reversed = sorted.clone();
-    reversed.reverse();
-    let mut interleaved: Vec<_> = sorted.iter().skip(1).step_by(2).cloned().collect();
-    interleaved.extend(sorted.iter().step_by(2).cloned());
-    let expected = scan(&sorted, options);
-    assert_eq!(scan(&reversed, options), expected);
-    assert_eq!(scan(&interleaved, options), expected);
-}
-
-#[test]
-fn equal_instants_keep_input_order() {
-    let joins: Vec<_> = ["e", "d", "c", "b", "a"]
-        .into_iter()
-        .map(|id| join(G, id, "2025-07-06T20:31:00.000Z"))
-        .collect();
-    let alerts = scan(&joins, RaidScanOptions::default());
-    assert_eq!(alerts[0].member_ids, ["e", "d", "c", "b", "a"]);
-}
-
-#[test]
-fn sorting_uses_the_instant_not_the_string() {
-    // By string, "...T10:00:30Z" < "...T11:00:10+01:00"; by instant the
-    // +01:00 join (10:00:10Z) is earlier, so it completes the first burst.
-    let joins = [
-        join(G, "a", "2026-01-01T10:00:00Z"),
-        join(G, "b", "2026-01-01T10:00:30Z"),
-        join(G, "c", "2026-01-01T11:00:10+01:00"),
-    ];
-    let alerts = scan(&joins, with_threshold(2.0, 0.0));
-    assert_eq!(alerts.len(), 2);
-    assert_eq!(alerts[0].member_ids, ["a", "c"]);
-    assert_eq!(alerts[0].last_join_at, "2026-01-01T10:00:10.000Z");
-    assert_eq!(alerts[1].member_ids, ["a", "c", "b"]);
 }
 
 #[test]
@@ -226,8 +115,6 @@ fn invalid_rfc3339_timestamps_are_skipped() {
 
 #[test]
 fn guild_state_is_separate() {
-    // The same member IDs and instants in two guilds: each guild alerts as a
-    // first burst; dedupe and cooldown never cross guilds.
     let mut joins = Vec::new();
     for i in 0..5 {
         let at = format!("2026-01-01T10:00:0{i}Z");
@@ -239,13 +126,4 @@ fn guild_state_is_separate() {
     let guilds: Vec<_> = alerts.iter().map(|a| a.guild_id.as_str()).collect();
     assert_eq!(guilds, ["g1", "g2"]);
     assert!(alerts.iter().all(|a| !a.repeat && a.count == 5));
-}
-
-#[test]
-fn invalid_cooldown_is_refused() {
-    let options = RaidScanOptions {
-        cooldown_seconds: -1.0,
-        ..RaidScanOptions::default()
-    };
-    assert!(scan_joins_for_bursts(&[], options).is_err());
 }

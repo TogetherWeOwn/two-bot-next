@@ -80,7 +80,6 @@ test("mock observer refuses non-voice and out-of-window checkpoint readings", as
     const { args } = mockVoiceMoveWindow();
     const baseline = await runVoiceMoveAcceptance({
       ...args,
-      // Only the producer can reject these reads. The runner checks the normalized core fields.
       observe: async (request) => ({ ...await args.observe(request), ...change(args.now()) }),
     });
     assert.equal(baseline.verdict, "passed", fault);

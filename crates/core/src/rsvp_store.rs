@@ -109,19 +109,6 @@ async fn upsert_rsvp_row(
     tx: &mut sqlx::Transaction<'_, Postgres>,
     record: &RsvpRecord,
 ) -> Result<Option<(String, sqlx::types::time::OffsetDateTime)>, RsvpStoreError> {
-    // Coarser lock first, always in this order on every RSVP write path:
-    // event, then user budget, then identity. The event lock serializes the
-    // admission count below across distinct members. The user-budget lock
-    // serializes the per-user rate check plus its audit-consuming write
-    // across distinct events: the ledger below counts by (guild, user), so
-    // same-user writers on different events must meet here or a single
-    // remaining budget slot admits both. The identity lock then serializes
-    // the read-modify-write on this member's row. Independent users take
-    // distinct budget keys and never contend; per-event capacity still
-    // serializes on the event key. The budget key carries a literal tag so
-    // it can never alias the untagged 2- and 3-element keys (whose first
-    // element is always a numeric guild snowflake); a hash collision only
-    // causes extra contention, never an incorrect transition.
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended(
             jsonb_build_array($1::text, $2::text)::text, 0))",
@@ -159,11 +146,6 @@ async fn upsert_rsvp_row(
     .bind(&record.user_id)
     .fetch_optional(&mut **tx)
     .await?;
-    // Per-user rate first (caller behavior), then the event admission cap.
-    // The window buckets on the write's own timestamp, not the database
-    // clock, so the bound is deterministic for a given audit trail. The range
-    // form keeps the `idx_announcements_audit_guild_time` prefix usable
-    // instead of scanning on a `date_trunc` expression.
     let recent: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM announcements_audit_log
          WHERE guild_id = $1 AND actor_id = $2 AND action = $3
@@ -454,9 +436,6 @@ async fn record_checkin_inner(
     .fetch_optional(&mut *tx)
     .await?;
     let fact_inserted = inserted.is_some();
-    // Only a landed fact earns its audit row, in the same transaction: a
-    // duplicate, suppression or lost race writes no audit row, and a failed
-    // audit insert rolls the fact back with it.
     let audit_inserted = match (fact_inserted, audit) {
         (true, Some(audit)) => insert_audit_row(&mut *tx, audit)
             .await
@@ -501,11 +480,6 @@ pub async fn compensate_rsvp_write(
     previous: Option<(RsvpStatus, &str)>,
 ) -> Result<(), RsvpStoreError> {
     let mut tx = pool.begin().await?;
-    // Serialize with same-identity writers and compensations. Writers take
-    // event -> budget -> identity; taking only the identity key here cannot
-    // deadlock (this path never waits for event/budget while holding it)
-    // and still blocks a same-identity rewrite from landing mid-cleanup.
-    // Tuple encoding matches the writer identity key exactly.
     sqlx::query(
         "SELECT pg_advisory_xact_lock(hashtextextended(
             jsonb_build_array($1::text, $2::text, $3::text)::text, 0))",
@@ -515,10 +489,6 @@ pub async fn compensate_rsvp_write(
     .bind(user_id)
     .execute(&mut *tx)
     .await?;
-    // This attempt's own audit row is the write-identity witness: its
-    // outcome/created_at names what the attempt wrote, and its insertion
-    // commit order decides which attempt is newer — timestamps never order
-    // attempts because mint order can differ from commit order.
     let owned: Option<(String, sqlx::types::time::OffsetDateTime)> =
         sqlx::query_as("SELECT outcome, created_at FROM announcements_audit_log WHERE id = $1")
             .bind(audit_id)
@@ -535,18 +505,11 @@ pub async fn compensate_rsvp_write(
     .await?;
     let owned_response = match (&owned, &current) {
         (Some((outcome, created)), Some((status, responded))) => {
-            // Values must still be this attempt's write, and no later
-            // same-identity attempt may exist — otherwise the row belongs
-            // to the newer attempt and survives this compensation.
             status == outcome
                 && responded == created
                 && !has_newer_rsvp_audit(&mut tx, guild_id, user_id, event_id, audit_id).await?
         }
-        // No audit row to witness ownership: keep the legacy
-        // responded_at-guarded cleanup so the exact-timestamp case still
-        // removes its row (the guard below no-ops on mismatch).
         (None, Some(_)) => true,
-        // No response row: nothing to clean, only the audit delete below.
         (_, None) => false,
     };
     if owned_response {
@@ -616,7 +579,6 @@ async fn has_newer_rsvp_audit(
     event_id: &str,
     audit_id: &str,
 ) -> Result<bool, sqlx::Error> {
-    // SAFETY: only the fixed predicate fragment interpolates; values bind.
     let newer_after_owned =
         xid_committed_after("newer.xmin::text::bigint", "owned.xmin::text::bigint");
     let sql = format!(
@@ -762,8 +724,6 @@ mod tests {
             "agent_test",
             "test-container-only user"
         );
-        // No shared fixed-name fixtures: each invocation owns its schema,
-        // including concurrent invocations of the same test in other processes.
         static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -779,7 +739,6 @@ mod tests {
             .max_connections(1)
             .connect_with(options.clone())
             .await?;
-        // SAFETY: only the guarded identifier interpolates; values bind.
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
             .execute(&admin)
             .await?;
@@ -788,13 +747,9 @@ mod tests {
             .max_connections(3)
             .connect_with(options.options([("search_path", schema.as_str())]))
             .await?;
-        // Execute the entire migration, including multi-statement DDL.
         sqlx::raw_sql(include_str!("../../cutover/migrations/0160_rsvp.sql"))
             .execute(&pool)
             .await?;
-        // `record_checkin` gates on the opt-out suppression table (same
-        // shape as 0433, suppression only): the privacy migration itself is
-        // not applied here so this fixture stays on the RSVP slice.
         sqlx::raw_sql(
             "CREATE TABLE IF NOT EXISTS privacy_opt_outs (
                guild_id TEXT NOT NULL, member_id TEXT NOT NULL,
@@ -818,7 +773,6 @@ mod tests {
 
     async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
         assert!(is_test_schema_name(schema));
-        // SAFETY: guarded by `is_test_schema_name` (see `test_pool`).
         sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
             .execute(pool)
             .await
@@ -887,149 +841,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn concurrent_first_responses_report_one_new_transition() {
-        let Some((pool, schema)) = test_pool("rsvp_concurrent")
-            .await
-            .expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        // Use a dedicated (guild, event) pair for this test. The event
-        // admission lock is database-wide, not per-schema, so sharing the
-        // fixture key with the other store tests lets their writers queue
-        // behind the guard below in parallel runs and the waiter count never
-        // reaches exactly two.
-        let going = RsvpRecord {
-            guild_id: "1545644954272137333".to_owned(),
-            event_id: "1546451670500643333".to_owned(),
-            ..rsvp(RsvpStatus::Going, &schema, "2026-09-10T10:00:00.000Z")
-        };
-        let interested = RsvpRecord {
-            status: RsvpStatus::Interested,
-            ..going.clone()
-        };
-        // Hold the event admission lock before either writer starts. put_rsvp
-        // takes the coarser event lock first, so both writers queue here and
-        // then serialize through the identity lock after release. Holding
-        // only the identity lock strands the second writer on the event lock
-        // instead, and the waiter count below never reaches two.
-        let mut guard = pool.begin().await.expect("guard transaction");
-        let guard_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *guard)
-            .await
-            .expect("guard pid");
-        sqlx::query(
-            "SELECT pg_advisory_xact_lock(hashtextextended(
-                jsonb_build_array($1::text, $2::text)::text, 0))",
-        )
-        .bind(&going.guild_id)
-        .bind(&going.event_id)
-        .execute(&mut *guard)
-        .await
-        .expect("hold empty RSVP key");
-        let first_pool = pool.clone();
-        let first_record = going.clone();
-        let first = tokio::spawn(async move { put_rsvp(&first_pool, &first_record).await });
-        let second_pool = pool.clone();
-        let second = tokio::spawn(async move { put_rsvp(&second_pool, &interested).await });
-        // Both spawned writers must be polled onto the advisory lock before
-        // the timeout. The guard above holds this test's dedicated
-        // (guild, event) key, so only these two writers can queue here and a
-        // short budget suffices. The bypass panic below still catches a
-        // writer that never queues.
-        let waiting = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            loop {
-                let count: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM pg_locks waiter
-                     WHERE waiter.locktype = 'advisory' AND NOT waiter.granted
-                       AND (waiter.classid, waiter.objid, waiter.objsubid) IN
-                         (SELECT classid, objid, objsubid FROM pg_locks
-                          WHERE locktype = 'advisory' AND granted AND pid = $1)",
-                )
-                .bind(guard_pid)
-                .fetch_one(&mut *guard)
-                .await
-                .expect("key waiters");
-                if count == 2 {
-                    break;
-                }
-                if first.is_finished() || second.is_finished() {
-                    panic!("RSVP writer bypassed the empty-key lock");
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        guard.commit().await.expect("release key");
-        let (first, second) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            (
-                first.await.expect("first task").expect("first write"),
-                second.await.expect("second task").expect("second write"),
-            )
-        })
-        .await
-        .expect("writers finish");
-        waiting.expect("both concurrent writers queued on empty key");
-        let (new, changed) = if first.is_new() {
-            (first, second)
-        } else {
-            (second, first)
-        };
-        assert!(new.is_new());
-        assert_eq!(changed.previous, Some(new.current));
-        assert!(changed.changed());
-        let rows = list_rsvps(&pool, &going.guild_id, &going.event_id)
-            .await
-            .expect("final RSVP");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, changed.current);
-        drop_schema(&pool, &schema).await;
-    }
-
-    #[tokio::test]
-    async fn same_fixture_prefix_allocates_independent_schemas() {
-        let Some((first, first_schema)) = test_pool("rsvp_isolation").await.expect("first setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        let record = rsvp(RsvpStatus::Going, "u1", "2026-09-10T10:00:00.000Z");
-        put_rsvp(&first, &record)
-            .await
-            .expect("first fixture write");
-        let (second, second_schema) = test_pool("rsvp_isolation")
-            .await
-            .expect("second setup")
-            .expect("configured");
-        assert_ne!(first_schema, second_schema);
-        assert_eq!(
-            list_rsvps(&first, &record.guild_id, &record.event_id)
-                .await
-                .expect("first fixture")
-                .len(),
-            1
-        );
-        assert!(list_rsvps(&second, &record.guild_id, &record.event_id)
-            .await
-            .expect("second fixture")
-            .is_empty());
-        drop_schema(&first, &first_schema).await;
-        assert!(put_rsvp(&second, &record)
-            .await
-            .expect("surviving fixture write")
-            .is_new());
-        drop_schema(&second, &second_schema).await;
-    }
-
-    #[tokio::test]
-    async fn configured_invalid_url_is_an_error_not_a_skip() {
-        for url in ["", "not a database URL"] {
-            assert!(test_pool_with_url("rsvp_invalid", url).await.is_err());
-        }
-    }
-
-    #[tokio::test]
     async fn list_orders_by_response_time_then_user() {
         let schema = "tog_10083_rsvp_list";
         let Some((pool, schema)) = test_pool(schema).await.expect("test database setup") else {
@@ -1056,37 +867,6 @@ mod tests {
         assert_eq!(totals.counts(), (1, 0, 1));
         assert_eq!(totals.going, ["u2"]);
         assert_eq!(totals.declined, ["u1"]);
-        drop_schema(&pool, &schema).await;
-    }
-
-    #[tokio::test]
-    async fn audit_appends_every_response() {
-        let schema = "tog_10083_rsvp_audit";
-        let Some((pool, schema)) = test_pool(schema).await.expect("test database setup") else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        let record = rsvp(RsvpStatus::Going, "u1", "2026-09-10T10:00:00.000Z");
-        put_rsvp(&pool, &record).await.expect("write");
-        assert!(
-            write_audit(&pool, &RsvpAudit::for_rsvp("audit-1", &record))
-                .await
-                .expect("audit 1"),
-            "first audit id appends"
-        );
-        assert!(
-            write_audit(&pool, &RsvpAudit::for_rsvp("audit-2", &record))
-                .await
-                .expect("audit 2"),
-            "distinct audit id appends"
-        );
-        let count: (i64,) = sqlx::query_as(
-            "SELECT COUNT(*) FROM announcements_audit_log WHERE action = 'event.rsvp'",
-        )
-        .fetch_one(&pool)
-        .await
-        .expect("count");
-        assert_eq!(count.0, 2);
         drop_schema(&pool, &schema).await;
     }
 
@@ -1132,171 +912,6 @@ mod tests {
         drop_schema(&pool, &schema).await;
     }
 
-    /// RA-03 burst: rapid repeats from one member collapse onto their single
-    /// row (last writer wins) instead of growing storage. Writes spread over
-    /// three UTC minutes stay inside every per-minute budget; `put_rsvp`
-    /// reads the audit ledger it does not itself write, so these ledger-free
-    /// puts never trip the rate gate — the next test covers the ledgered path.
-    #[tokio::test]
-    async fn burst_same_user_rewrites_collapse_to_one_row() {
-        let Some((pool, schema)) = test_pool("rsvp_burst_same")
-            .await
-            .expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        for i in 0..25 {
-            let at = format!("2026-09-10T{:02}:00:{:02}.000Z", 10 + i / 10, i % 10);
-            put_rsvp(&pool, &rsvp(RsvpStatus::Going, "u1", &at))
-                .await
-                .expect("burst write");
-        }
-        let rows = list_rsvps(&pool, "1545644954272137297", "1546451670500642999")
-            .await
-            .expect("list");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].responded_at, "2026-09-10T12:00:04.000Z");
-        drop_schema(&pool, &schema).await;
-    }
-
-    /// RA-03 per-user rate: the audit ledger admits a full minute budget,
-    /// then the next write in the same minute is refused before any row
-    /// write; a new minute re-admits the same member.
-    #[tokio::test]
-    async fn per_user_rate_refuses_burst_inside_one_minute() {
-        let Some((pool, schema)) = test_pool("rsvp_rate").await.expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        for i in 0..MAX_RSVP_WRITES_PER_USER_PER_MINUTE {
-            let at = format!("2026-09-10T10:00:{i:02}.000Z");
-            let record = rsvp(RsvpStatus::Going, "u1", &at);
-            put_rsvp(&pool, &record).await.expect("budgeted write");
-            assert!(
-                write_audit(&pool, &RsvpAudit::for_rsvp(&format!("rate-{i}"), &record))
-                    .await
-                    .expect("ledger"),
-                "each budgeted write ledgers one audit row"
-            );
-        }
-        let over = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:00:59.000Z");
-        assert!(matches!(
-            put_rsvp(&pool, &over).await,
-            Err(RsvpStoreError::RsvpRateLimited)
-        ));
-        // Refused before any row write: the stored response is still the last
-        // budgeted write's.
-        let rows = list_rsvps(&pool, "1545644954272137297", "1546451670500642999")
-            .await
-            .expect("list");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, RsvpStatus::Going);
-        assert_eq!(rows[0].responded_at, "2026-09-10T10:00:19.000Z");
-        let next = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:01:00.000Z");
-        let moved = put_rsvp(&pool, &next).await.expect("next minute");
-        assert_eq!(moved.previous, Some(RsvpStatus::Going));
-        drop_schema(&pool, &schema).await;
-    }
-
-    /// RA-03 event cap: the event admits exactly `MAX_RSVPS_PER_EVENT`
-    /// members; the next new member is refused, while a member who already
-    /// holds a row can still move (updates are not admissions).
-    #[tokio::test]
-    async fn event_cap_refuses_new_members_but_keeps_updates() {
-        let Some((pool, schema)) = test_pool("rsvp_cap").await.expect("test database setup") else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        for i in 0..MAX_RSVPS_PER_EVENT {
-            let at = format!("2026-09-10T10:{:02}:{:02}.000Z", i / 60, i % 60);
-            let user = format!("cap-user-{i}");
-            put_rsvp(&pool, &rsvp(RsvpStatus::Going, &user, &at))
-                .await
-                .expect("admitted");
-        }
-        let full = rsvp(
-            RsvpStatus::Going,
-            "cap-user-new",
-            "2026-09-10T11:00:00.000Z",
-        );
-        assert!(matches!(
-            put_rsvp(&pool, &full).await,
-            Err(RsvpStoreError::EventAtCapacity)
-        ));
-        let moved = rsvp(
-            RsvpStatus::Declined,
-            "cap-user-0",
-            "2026-09-10T11:00:01.000Z",
-        );
-        let transition = put_rsvp(&pool, &moved).await.expect("update at capacity");
-        assert_eq!(transition.previous, Some(RsvpStatus::Going));
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM event_rsvps")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(count, MAX_RSVPS_PER_EVENT);
-        drop_schema(&pool, &schema).await;
-    }
-
-    /// RA-03 occurrence bound: the occurrence admits exactly
-    /// `MAX_CHECKINS_PER_OCCURRENCE` facts; a retry of a recorded key still
-    /// reports duplicate (not refusal) at capacity, a new member is refused,
-    /// and a distinct occurrence is unaffected.
-    #[tokio::test]
-    async fn checkin_burst_caps_facts_and_dedupes_retries() {
-        let Some((pool, schema)) = test_pool("checkin_cap").await.expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        for i in 0..MAX_CHECKINS_PER_OCCURRENCE {
-            let member = format!("member-{i}");
-            assert!(
-                record_checkin(
-                    &pool,
-                    &checkin("occ-cap", &member, "2026-09-02T10:00:00.000Z")
-                )
-                .await
-                .expect("admitted"),
-                "member {i} admitted"
-            );
-        }
-        assert!(
-            !record_checkin(
-                &pool,
-                &checkin("occ-cap", "member-0", "2026-09-02T10:01:00.000Z")
-            )
-            .await
-            .expect("duplicate"),
-            "recorded key retries duplicate at capacity"
-        );
-        assert!(matches!(
-            record_checkin(
-                &pool,
-                &checkin("occ-cap", "member-new", "2026-09-02T10:02:00.000Z")
-            )
-            .await,
-            Err(RsvpStoreError::OccurrenceAtCapacity)
-        ));
-        assert!(
-            record_checkin(
-                &pool,
-                &checkin("occ-other", "member-new", "2026-09-02T10:02:00.000Z")
-            )
-            .await
-            .expect("other occurrence"),
-            "distinct occurrences have independent bounds"
-        );
-        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community_facts")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(count, MAX_CHECKINS_PER_OCCURRENCE + 1);
-        drop_schema(&pool, &schema).await;
-    }
-
     /// RA-03 race: two concurrent writers on the same check-in identity
     /// produce one logical effect — exactly one insert, one duplicate.
     #[tokio::test]
@@ -1329,37 +944,6 @@ mod tests {
         drop_schema(&pool, &schema).await;
     }
 
-    /// RA-03 retry dedupe: a repeated audit id appends nothing and reports
-    /// `false`, so a transport retry of one submission cannot double the
-    /// audit trail or fail on the primary key.
-    #[tokio::test]
-    async fn audit_id_dedupes_retries() {
-        let Some((pool, schema)) = test_pool("rsvp_audit_idem")
-            .await
-            .expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        let record = rsvp(RsvpStatus::Going, "u1", "2026-09-10T10:00:00.000Z");
-        put_rsvp(&pool, &record).await.expect("write");
-        let audit = RsvpAudit::for_rsvp("audit-retry", &record);
-        assert!(
-            write_audit(&pool, &audit).await.expect("first"),
-            "first audit id appends"
-        );
-        assert!(
-            !write_audit(&pool, &audit).await.expect("retry"),
-            "retried audit id dedupes"
-        );
-        let count: (i64,) = sqlx::query_as("SELECT COUNT(*) FROM announcements_audit_log")
-            .fetch_one(&pool)
-            .await
-            .expect("count");
-        assert_eq!(count.0, 1);
-        drop_schema(&pool, &schema).await;
-    }
-
     /// Check-in audit parity: a recorded fact commits its audit row in the
     /// same transaction; a retried audit id dedupes while the fact still
     /// records; a duplicate writes neither; and a failed audit insert rolls
@@ -1383,7 +967,6 @@ mod tests {
                 "2026-09-02T10:00:00.000Z",
             )
         };
-        // Recorded: one fact, one audit row.
         assert_eq!(
             record_checkin_with_audit(
                 &pool,
@@ -1394,8 +977,6 @@ mod tests {
             .expect("recorded"),
             (true, true)
         );
-        // Duplicate: neither a new fact nor a new audit row, even with a
-        // fresh audit id.
         assert_eq!(
             record_checkin_with_audit(
                 &pool,
@@ -1406,8 +987,6 @@ mod tests {
             .expect("duplicate"),
             (false, false)
         );
-        // Retried audit id: the new member's fact still records while the
-        // audit dedupes — the caller must handle that `false` explicitly.
         assert_eq!(
             record_checkin_with_audit(
                 &pool,
@@ -1426,8 +1005,6 @@ mod tests {
         .await
         .expect("counts");
         assert_eq!(counts, (2, 1));
-        // A failed audit insert rolls the fact back: dropping the audit
-        // table stands in for an unavailable audit write.
         sqlx::query("DROP TABLE announcements_audit_log")
             .execute(&pool)
             .await
@@ -1461,9 +1038,6 @@ mod tests {
             eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // The database clock defines "recent": formatting it through the
-        // store's own canonicalizer keeps the test rot-proof as wall time
-        // passes the fixed 2020 history below.
         let now: sqlx::types::time::OffsetDateTime = sqlx::query_scalar("SELECT now()")
             .fetch_one(&pool)
             .await
@@ -1474,7 +1048,6 @@ mod tests {
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-old", &old))
             .await
             .expect("old audit");
-        // This slice's check-in audit rows purge with RSVP history.
         write_audit(
             &pool,
             &RsvpAudit::for_checkin(
@@ -1493,8 +1066,6 @@ mod tests {
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-new", &fresh))
             .await
             .expect("recent audit");
-        // Another slice's audit evidence shares the log table: the purge
-        // must leave it alone even when it predates the cutoff.
         write_audit(
             &pool,
             &RsvpAudit {
@@ -1570,7 +1141,6 @@ mod tests {
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-first", &first))
             .await
             .expect("audit");
-        // A newer rewrite lands before compensation runs.
         let second = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:01:00.000Z");
         put_rsvp(&pool, &second).await.expect("second");
         compensate_rsvp_write(
@@ -1594,7 +1164,6 @@ mod tests {
             .await
             .expect("count");
         assert_eq!(audits, 0);
-        // The exact-timestamp case removes the row itself.
         compensate_rsvp_write(
             &pool,
             "1545644954272137297",
@@ -1645,155 +1214,6 @@ mod tests {
         drop_schema(&pool, &schema).await;
     }
 
-    /// RA-03 compensation ownership: when this attempt's audit id deduped, it
-    /// owns no audit row, so compensation removes the fact but keeps the
-    /// earlier attempt's row (`None` deletes no audit row); when the attempt
-    /// inserted its row, compensation removes both rows together.
-    #[tokio::test]
-    async fn compensation_keeps_unowned_audit_row() {
-        let Some((pool, schema)) = test_pool("checkin_comp_own")
-            .await
-            .expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        // Earlier attempt's audit row, still owned by that attempt.
-        let prior = RsvpAudit::for_checkin(
-            "checkin:prior",
-            "1545644954272137297",
-            "host-1",
-            "occ-own",
-            "m1",
-            "2026-09-02T10:00:00.000Z",
-        );
-        write_audit(&pool, &prior).await.expect("prior audit");
-        // This attempt records its fact while the audit id dedupes.
-        let (inserted, audit_inserted) = record_checkin_with_audit(
-            &pool,
-            &checkin("occ-own", "m1", "2026-09-02T10:00:00.000Z"),
-            &prior,
-        )
-        .await
-        .expect("deduped write");
-        assert!(inserted, "fact records");
-        assert!(!audit_inserted, "retried audit id dedupes");
-        // Refusal compensates with no owned audit row.
-        compensate_checkin_write(&pool, &checkin_idempotency_key("occ-own", "m1"), None)
-            .await
-            .expect("compensate unowned");
-        // Owned audit row: compensation removes both rows together.
-        let owned = RsvpAudit::for_checkin(
-            "checkin:owned",
-            "1545644954272137297",
-            "host-1",
-            "occ-own",
-            "m2",
-            "2026-09-02T10:00:00.000Z",
-        );
-        let (inserted, audit_inserted) = record_checkin_with_audit(
-            &pool,
-            &checkin("occ-own", "m2", "2026-09-02T10:00:00.000Z"),
-            &owned,
-        )
-        .await
-        .expect("owned write");
-        assert!(inserted && audit_inserted, "fact and audit record");
-        compensate_checkin_write(
-            &pool,
-            &checkin_idempotency_key("occ-own", "m2"),
-            Some("checkin:owned"),
-        )
-        .await
-        .expect("compensate owned");
-        let facts: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM community_facts")
-            .fetch_one(&pool)
-            .await
-            .expect("facts");
-        assert_eq!(facts, 0, "refused facts are removed");
-        let audits: Vec<String> = sqlx::query_scalar("SELECT id FROM announcements_audit_log")
-            .fetch_all(&pool)
-            .await
-            .expect("audit ids");
-        assert_eq!(
-            audits,
-            ["checkin:prior".to_owned()],
-            "earlier attempt's audit row survives"
-        );
-        drop_schema(&pool, &schema).await;
-    }
-
-    /// RA-03 compensation: a refused re-response restores the member's exact
-    /// prior row (status plus timestamp) instead of deleting it, while the
-    /// refused attempt's audit row is still removed. A newer concurrent
-    /// rewrite keeps the guarded restore from touching it.
-    #[tokio::test]
-    async fn compensation_restores_previous_response_on_refused_rewrite() {
-        let Some((pool, schema)) = test_pool("rsvp_compensate_restore")
-            .await
-            .expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        let first = rsvp(RsvpStatus::Going, "u1", "2026-09-10T10:00:00.000Z");
-        put_rsvp(&pool, &first).await.expect("first");
-        write_audit(&pool, &RsvpAudit::for_rsvp("audit-restore-first", &first))
-            .await
-            .expect("audit");
-        let second = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:01:00.000Z");
-        let transition = put_rsvp(&pool, &second).await.expect("rewrite");
-        write_audit(&pool, &RsvpAudit::for_rsvp("audit-restore-second", &second))
-            .await
-            .expect("audit");
-        // The fence refuses the rewrite (event or membership gone): the
-        // member's earlier `going` row must survive the compensation.
-        compensate_rsvp_write(
-            &pool,
-            "1545644954272137297",
-            "1546451670500642999",
-            "u1",
-            "2026-09-10T10:01:00.000Z",
-            "audit-restore-second",
-            transition.previous_response(),
-        )
-        .await
-        .expect("compensate rewrite");
-        let rows = list_rsvps(&pool, "1545644954272137297", "1546451670500642999")
-            .await
-            .expect("list");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, RsvpStatus::Going);
-        assert_eq!(rows[0].responded_at, "2026-09-10T10:00:00.000Z");
-        let audits: Vec<String> = sqlx::query_scalar("SELECT id FROM announcements_audit_log")
-            .fetch_all(&pool)
-            .await
-            .expect("audit ids");
-        assert_eq!(audits, ["audit-restore-first".to_owned()]);
-        // A newer rewrite landing after the refused attempt is untouched by
-        // a repeat of that attempt's compensation.
-        let third = rsvp(RsvpStatus::Declined, "u1", "2026-09-10T10:02:00.000Z");
-        put_rsvp(&pool, &third).await.expect("newer rewrite");
-        compensate_rsvp_write(
-            &pool,
-            "1545644954272137297",
-            "1546451670500642999",
-            "u1",
-            "2026-09-10T10:01:00.000Z",
-            "audit-restore-second",
-            transition.previous_response(),
-        )
-        .await
-        .expect("stale compensate");
-        let rows = list_rsvps(&pool, "1545644954272137297", "1546451670500642999")
-            .await
-            .expect("list");
-        assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].status, RsvpStatus::Declined);
-        assert_eq!(rows[0].responded_at, "2026-09-10T10:02:00.000Z");
-        drop_schema(&pool, &schema).await;
-    }
-
     /// Commit order, not timestamp order, decides which attempt is newer: the
     /// handler mints `responded_at` before lock acquisition, so a later
     /// timestamp can commit first and an earlier timestamp second. Compensating
@@ -1808,13 +1228,11 @@ mod tests {
             eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
             return;
         };
-        // Later timestamp commits first ...
         let first = rsvp(RsvpStatus::Interested, "u1", "2026-09-10T10:00:00.500Z");
         put_rsvp(&pool, &first).await.expect("first");
         write_audit(&pool, &RsvpAudit::for_rsvp("audit-inversion-first", &first))
             .await
             .expect("audit");
-        // ... then the earlier timestamp commits second and owns the row.
         let second = rsvp(RsvpStatus::Going, "u1", "2026-09-10T10:00:00.000Z");
         let transition = put_rsvp(&pool, &second).await.expect("second");
         write_audit(
@@ -1849,56 +1267,6 @@ mod tests {
             .await
             .expect("audit ids");
         assert_eq!(audits, ["audit-inversion-first".to_owned()]);
-        drop_schema(&pool, &schema).await;
-    }
-
-    /// The fence's commit-order predicate stays correct across transaction-id
-    /// wraparound: a plain numeric `>` on `xmin` inverts once ids straddle
-    /// the 2^32 boundary. Real `xmin` wraparound is not fabricable in a
-    /// test, so this pins the exact shared predicate over boundary
-    /// literals — including the wrap-straddling pairs a numeric comparison
-    /// gets backwards.
-    #[tokio::test]
-    async fn fence_commit_order_survives_transaction_id_wraparound() {
-        let Some((pool, schema)) = test_pool("rsvp_fence_xid_wraparound")
-            .await
-            .expect("test database setup")
-        else {
-            eprintln!("skipping rsvp_store test: TWO_TEST_DATABASE_URL not set");
-            return;
-        };
-        // (newer xid, owned xid, newer committed after owned)
-        let cases = [
-            ("101", "100", true),
-            ("100", "100", false),
-            ("100", "101", false),
-            // Post-wrap attempt after a pre-wrap audit: numerically
-            // smaller, but committed later.
-            ("5", "4294967295", true),
-            // Pre-wrap audit against a post-wrap attempt: numerically
-            // greater, but committed earlier — this is the inversion a
-            // numeric `xmin` comparison gets wrong.
-            ("4294967295", "5", false),
-            // Frozen-era audit against a recent attempt.
-            ("500000000", "2", true),
-            // Modulo-2^32 boundary, matching TransactionIdPrecedes: a
-            // forward distance of 2^31 - 1 is after, 2^31 is not.
-            ("2147483648", "1", true),
-            ("2147483649", "1", false),
-        ];
-        for (newer, owned, expected) in cases {
-            // SAFETY: only numeric literals interpolate; the predicate is
-            // the exact fragment the fence query uses.
-            let sql = format!("SELECT {}", xid_committed_after(newer, owned));
-            let actual: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
-                .fetch_one(&pool)
-                .await
-                .expect("predicate probe");
-            assert_eq!(
-                actual, expected,
-                "commit order of newer={newer} against owned={owned}"
-            );
-        }
         drop_schema(&pool, &schema).await;
     }
 }

@@ -22,7 +22,6 @@ const GATEWAY = ["gateway", "ready"];
 const DATABASE = ["database", "ready"];
 const TOKEN = ["token_invalid", "ready"];
 
-// The bot's real /readyz bodies (crates/bot/src/server.rs), one per state the gate must classify.
 const FIXTURES = {
   ready: ["200", body(PROCESS, GATEWAY, DATABASE, TOKEN)],
   parked: ["503", body(PROCESS, ["gateway", "starting"], DATABASE, TOKEN)],

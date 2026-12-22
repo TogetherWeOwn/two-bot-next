@@ -28,13 +28,9 @@ pub async fn store_counters(
     captured_at: &str,
 ) -> Result<(), sqlx::Error> {
     let mut tx = pool.begin().await?;
-    // Serialize with concurrent opt-outs so the suppressed set below is
-    // fresh. Lock order matches `opt_out_member`'s sorted order.
     sqlx::query("LOCK TABLE invite_snapshots, privacy_opt_outs IN ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
         .await?;
-    // Suppressed inviters keep the aggregate `uses` count but lose the
-    // per-user attribution, like every other invite-snapshot seam.
     let suppressed: HashSet<String> =
         sqlx::query_scalar("SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1")
             .bind(guild_id)
@@ -66,7 +62,6 @@ pub async fn store_counters(
         )
         .bind(guild_id)
         .bind(&row.code)
-        // Clamped to INTEGER above; this cast cannot truncate.
         .bind(uses as i32)
         .bind(inviter)
         .bind(&row.channel_id)

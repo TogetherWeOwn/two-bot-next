@@ -33,9 +33,6 @@ pub(crate) fn register_fenced(
     if !activation.constrain_features(gates).announcements {
         return None;
     }
-    // Reuse the website pool and governed executor. Keep one maintenance
-    // service/identity per registration, never one connection pool per tick.
-    // Cross-runtime ordering uses the same DB advisory lock as interactions.
     let state = Arc::new(OnceCell::<(LfgInteractions, u64)>::new());
     Some(Job {
         name: NAME,

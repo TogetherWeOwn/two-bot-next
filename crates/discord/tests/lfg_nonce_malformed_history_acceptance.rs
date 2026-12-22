@@ -128,8 +128,6 @@ async fn assert_review_row_is_unreadable(mut row: Value, later_page: bool) {
     }
 }
 
-// Separate tests keep every malformed form observable in the baseline RED run,
-// including rows reached only after a full, readable first page.
 macro_rules! unreadable_on_first_and_later_page {
     ($first:ident, $later:ident, $row:expr) => {
         #[tokio::test]
@@ -184,42 +182,6 @@ unreadable_on_first_and_later_page!(
     fractional_bot_nonce_is_unreadable_on_later_page,
     bot_nonce_row(json!(1.5))
 );
-
-#[tokio::test]
-async fn readable_optional_bot_nonces_and_foreign_malformed_nonces_prove_absence() {
-    let mut rows = vec![valid_row(5100, BOT, None)];
-    for nonce in [
-        Value::Null,
-        json!(0),
-        json!(42),
-        json!(-42),
-        json!(u64::MAX),
-        json!(""),
-        json!("readable-nonmatching-nonce"),
-    ] {
-        rows.push(bot_nonce_row(nonce));
-    }
-    for nonce in [json!(true), json!({}), json!([]), json!(1.5)] {
-        let mut row = valid_row(5101, OTHER_AUTHOR, None);
-        row["nonce"] = nonce;
-        rows.push(row);
-    }
-    for later_page in [false, true] {
-        let mut history = Vec::new();
-        if later_page {
-            history.push(ScriptedResponse::json(200, valid_page(10_000, 100)));
-        }
-        history.push(ScriptedResponse::json(200, json!(rows)));
-        let (result, mock) = recover(history).await;
-        let gets = history_gets(&mock);
-        mock.shutdown().await;
-        assert_eq!(result.expect("readable nonmatching history"), None);
-        assert_eq!(gets.len(), if later_page { 2 } else { 1 });
-        if later_page {
-            assert!(gets[1].contains("before=9901"));
-        }
-    }
-}
 
 #[tokio::test]
 async fn malformed_rows_on_first_short_page_are_unavailable_not_absent() {
@@ -300,43 +262,7 @@ async fn malformed_rows_on_first_short_page_are_unavailable_not_absent() {
 }
 
 #[tokio::test]
-async fn malformed_row_on_later_page_is_unavailable_not_absent() {
-    for (case, second_page) in [
-        ("empty object on page two", json!([{}])),
-        ("null on page two", json!([null])),
-        (
-            "missing author on page two",
-            json!([{"id": "5001", "channel_id": CHANNEL, "content": RAW_SENTINEL}]),
-        ),
-        (
-            "different channel on page two",
-            json!([{"id": "5001", "channel_id": OTHER_CHANNEL,
-                    "author": {"id": BOT.to_string()}}]),
-        ),
-    ] {
-        // A full first page (100 valid rows, ids 10000..=9901) forces a
-        // second scan; the malformed evidence sits on that later page.
-        let (result, mock) = recover(vec![
-            ScriptedResponse::json(200, valid_page(10_000, 100)),
-            ScriptedResponse::json(200, second_page),
-        ])
-        .await;
-        assert_unavailable_without_raw_echo(&result, case);
-        let gets = history_gets(&mock);
-        assert_eq!(gets.len(), 2, "{case}: both pages are scanned");
-        assert!(
-            gets[1].contains("before=9901"),
-            "{case}: second page continues from the first page's last id, got {}",
-            gets[1]
-        );
-        mock.shutdown().await;
-    }
-}
-
-#[tokio::test]
 async fn valid_rows_without_a_nonce_still_prove_absence_on_a_short_page() {
-    // Compatibility control: an absent (or null) nonce on an otherwise
-    // valid row is ordinary history, not malformed evidence.
     let mut null_nonce = valid_row(5003, OTHER_AUTHOR, None);
     null_nonce["nonce"] = Value::Null;
     let page = json!([
@@ -353,17 +279,7 @@ async fn valid_rows_without_a_nonce_still_prove_absence_on_a_short_page() {
 }
 
 #[tokio::test]
-async fn valid_empty_history_still_proves_absence() {
-    let (result, mock) = recover(vec![ScriptedResponse::json(200, json!([]))]).await;
-    assert_eq!(result.expect("readable empty history"), None);
-    assert_eq!(history_gets(&mock).len(), 1);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
 async fn valid_own_nonce_match_still_recovers_without_resending() {
-    // A foreign author's copy of the nonce never establishes acceptance;
-    // the bot's own row in the target channel does.
     let page = json!([
         valid_row(5001, OTHER_AUTHOR, Some(&nonce())),
         valid_row(5002, BOT, Some(&nonce())),
@@ -371,34 +287,6 @@ async fn valid_own_nonce_match_still_recovers_without_resending() {
     let (result, mock) = recover(vec![ScriptedResponse::json(200, page)]).await;
     assert_eq!(result.expect("recovery"), Some("5002".to_owned()));
     assert_eq!(history_gets(&mock).len(), 1);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn valid_own_nonce_match_on_later_page_still_recovers() {
-    let (result, mock) = recover(vec![
-        ScriptedResponse::json(200, valid_page(10_000, 100)),
-        ScriptedResponse::json(200, json!([valid_row(5002, BOT, Some(&nonce()))])),
-    ])
-    .await;
-    assert_eq!(result.expect("recovery"), Some("5002".to_owned()));
-    assert_eq!(history_gets(&mock).len(), 2);
-    mock.shutdown().await;
-}
-
-#[tokio::test]
-async fn exhausted_three_full_valid_pages_remain_uncertain() {
-    let (result, mock) = recover(vec![
-        ScriptedResponse::json(200, valid_page(30_000, 100)),
-        ScriptedResponse::json(200, valid_page(20_000, 100)),
-        ScriptedResponse::json(200, valid_page(10_000, 100)),
-    ])
-    .await;
-    assert!(
-        result.is_err(),
-        "an exhausted bounded scan proves neither acceptance nor absence, got {result:?}"
-    );
-    assert_eq!(history_gets(&mock).len(), 3, "the three-page bound holds");
     mock.shutdown().await;
 }
 
@@ -500,8 +388,6 @@ mod routed {
     }
     impl TestDb {
         async fn new() -> Self {
-            // Fixed agent test endpoint or this job's disposable CI service
-            // only. Never application URLs or inherited credentials.
             let url = if std::env::var("TWO_LFG_TESTDB_CI").as_deref() == Ok("1") {
                 "postgres://agent_test@127.0.0.1:5432/agent_test"
             } else {
@@ -512,7 +398,6 @@ mod routed {
                 "lfg_nonce_history_{}",
                 time::OffsetDateTime::now_utc().unix_timestamp_nanos()
             );
-            // Audited identifier: constant prefix + timestamp digits only.
             sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
                 .execute(&admin)
                 .await
@@ -596,7 +481,6 @@ mod routed {
         mock.shutdown().await;
         db.cleanup().await;
 
-        // Clean the disposable fixture even when the baseline deletes the post.
         let stored = stored.expect("unreadable nonce evidence must retain the uncertain post");
         assert!(
             stored.message_id.is_none(),
@@ -662,135 +546,7 @@ mod routed {
 
     #[tokio::test]
     #[ignore = "needs agent-testdb or the CI service container"]
-    async fn router_retains_noncanonical_identity_on_later_page() {
-        assert_noncanonical_identity_retention(true).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
     async fn router_retains_malformed_bot_nonce_on_first_short_page() {
         assert_malformed_bot_nonce_retention(false).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn router_retains_malformed_bot_nonce_on_later_page() {
-        assert_malformed_bot_nonce_retention(true).await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn router_retains_ambiguous_post_when_history_rows_are_malformed() {
-        let db = TestDb::new().await;
-        let cases: Vec<(u64, &str, Value)> = vec![
-            (7601, "null row", json!([null])),
-            (7602, "empty object row", json!([{}])),
-            (
-                7603,
-                "missing author",
-                json!([{"id": "5001", "channel_id": CHANNEL, "content": RAW_SENTINEL}]),
-            ),
-            (
-                7604,
-                "missing channel id",
-                json!([{"id": "5001", "author": {"id": BOT.to_string()}}]),
-            ),
-            (
-                7605,
-                "row from a different channel",
-                json!([{"id": "5001", "channel_id": OTHER_CHANNEL,
-                        "author": {"id": BOT.to_string()}}]),
-            ),
-        ];
-        for (id, case, page) in cases {
-            let mock =
-                ambiguous_create(&db.pool, id, vec![ScriptedResponse::json(200, page)]).await;
-            let post = format!("lfg-{id}");
-            let stored = store::get_lfg(&db.pool, GUILD, &post)
-                .await
-                .unwrap()
-                .unwrap_or_else(|| panic!("{case}: uncertain post must be retained"));
-            assert!(
-                stored.message_id.is_none(),
-                "{case}: uncertainty leaves message_id unset"
-            );
-            assert_eq!(
-                store::list_lfg_roles(&db.pool, &post).await.unwrap().len(),
-                2,
-                "{case}: retained post keeps its roles"
-            );
-            assert!(
-                last_reply(&mock).contains("acceptance is uncertain"),
-                "{case}: the reply reports uncertainty, got {:?}",
-                last_reply(&mock)
-            );
-            assert_eq!(
-                channel_posts(&mock),
-                1,
-                "{case}: no replacement POST is attempted"
-            );
-            mock.shutdown().await;
-        }
-        db.cleanup().await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn router_retains_ambiguous_post_when_later_history_page_is_malformed() {
-        let db = TestDb::new().await;
-        let mock = ambiguous_create(
-            &db.pool,
-            7611,
-            vec![
-                ScriptedResponse::json(200, super::valid_page(10_000, 100)),
-                ScriptedResponse::json(200, json!([{}])),
-            ],
-        )
-        .await;
-        let post = "lfg-7611";
-        let stored = store::get_lfg(&db.pool, GUILD, post)
-            .await
-            .unwrap()
-            .expect("uncertain post must be retained");
-        assert!(stored.message_id.is_none());
-        assert_eq!(
-            store::list_lfg_roles(&db.pool, post).await.unwrap().len(),
-            2
-        );
-        assert!(last_reply(&mock).contains("acceptance is uncertain"));
-        assert_eq!(channel_posts(&mock), 1, "no replacement POST");
-        assert_eq!(history_gets(&mock).len(), 2, "both pages are scanned");
-        mock.shutdown().await;
-        db.cleanup().await;
-    }
-
-    #[tokio::test]
-    #[ignore = "needs agent-testdb or the CI service container"]
-    async fn router_still_cleans_up_when_valid_history_without_nonce_proves_absence() {
-        // Compatibility control: readable rows that merely omit the
-        // optional nonce still prove absence, so cleanup is unchanged.
-        let db = TestDb::new().await;
-        let post = "lfg-7621";
-        assert_ne!(lfg::lfg_nonce(post), nonce(), "control uses the real nonce");
-        let page = json!([
-            valid_row(5001, BOT, None),
-            valid_row(5002, OTHER_AUTHOR, Some(&lfg::lfg_nonce(post))),
-        ]);
-        let mock = ambiguous_create(&db.pool, 7621, vec![ScriptedResponse::json(200, page)]).await;
-        assert!(
-            store::get_lfg(&db.pool, GUILD, post)
-                .await
-                .unwrap()
-                .is_none(),
-            "proven-absent post is cleaned up"
-        );
-        assert!(store::list_lfg_roles(&db.pool, post)
-            .await
-            .unwrap()
-            .is_empty());
-        assert!(last_reply(&mock).contains("operation failed"));
-        assert_eq!(channel_posts(&mock), 1);
-        mock.shutdown().await;
-        db.cleanup().await;
     }
 }

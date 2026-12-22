@@ -152,8 +152,6 @@ pub async fn dispatch(args: &[String]) -> i32 {
             }
         },
     };
-    // The existing bounded connector enforces TLS and redacts connection errors.
-    // Skipping migrations prevents accidental DDL; inspect never performs DML.
     let database = match two_bot_cutover::connect(&url, 1, true).await {
         Ok(database) => database,
         Err(_) => {

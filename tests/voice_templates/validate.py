@@ -114,8 +114,6 @@ def validate_context(context):
             require(party["id"] not in parties or parties[party["id"]] == party,
                     "inconsistent snapshots of same party")
             parties[party["id"]] = party
-    # Empty standalone channels can remember their last owner. Temporary rooms
-    # can transiently have no members; the lifecycle is outside this corpus.
     require(not ids or context["owner_id"] in ids, "owner absent from populated snapshot")
     clock = context["clock"]
     fields(clock, ["weekday", "month", "hour", "timezone"])
@@ -138,13 +136,11 @@ def validate_context(context):
 
 
 def trimmed_output(value):
-    # Truncation follows trim, so a 100-character prefix may end in whitespace.
     return value.lstrip() == value and (len(value) == 100 or value.rstrip() == value)
 
 
 @lru_cache(maxsize=1)
 def casefold_expansions():
-    # Use Python's Unicode table, not an ASCII length cap or a hand-picked ß rule.
     expansions = {}
     for codepoint in range(sys.maxunicode + 1):
         folded = chr(codepoint).casefold()
@@ -154,7 +150,6 @@ def casefold_expansions():
 
 
 def folded_output_lengths(target):
-    """Possible preimage lengths up to 100 for an already-folded target."""
     expansions = casefold_expansions()
     if len(target) > 100 * max(expansions, default=1):
         return set()
@@ -162,9 +157,6 @@ def folded_output_lengths(target):
     lengths[0].add(0)
     for i in range(len(target)):
         next_lengths = {n + 1 for n in lengths[i] if n < 100}
-        # Identity characters and every multi-character fold each cost one
-        # source character. Track all lengths: a whitespace boundary needs 100,
-        # not merely a shortest preimage under the cap.
         lengths[i + 1].update(next_lengths)
         for width, folds in expansions.items():
             if target[i:i + width] in folds:
@@ -173,7 +165,6 @@ def folded_output_lengths(target):
 
 
 def spec_inventory(spec):
-    """Derive token/keyword/style inventory independently of coverage.json."""
     v5 = spec.split("## V5:", 1)[1].split("## V7:", 1)[0]
     tokens = set(re.findall(r"@@[a-z_]+@@", v5))
     tokens.update(["##", "$#", "$0#", "$00#", "+#"])
@@ -181,8 +172,6 @@ def spec_inventory(spec):
         "- `FULL` requires", 1)[0]
     keywords = set(re.findall(r"\b[A-Z][A-Z_]+(?::id)?\b", conditions))
     style_block = spec.split("- Case:", 1)[1].split("- **Accept when:** every mode", 1)[0]
-    # Parenthetical explanations can span lines; strip them before splitting
-    # the mode inventory, including upper/caps aliases and the <N>w family.
     style_block = re.sub(r"\([^)]*\)", "", style_block, flags=re.S)
     for prefix in ["- Words and spacing:", "- Novelty:", "- Unicode fonts:"]:
         style_block = style_block.replace(prefix, ",")
@@ -202,11 +191,6 @@ def feature_used(key, template):
     if key.startswith("token:"):
         return key[6:] in template
     if key.startswith(("condition:", "compare:")):
-        # Only condition headers count, never ordinary text or branch bodies.
-        # No closing delimiter is required: deferred malformed-block probes can
-        # still exercise a recognizable header without claiming parser validity.
-        # A single `?` is literal header text (game names may contain it); only
-        # the `??` pair closes a header.
         headers = re.findall(r"\{\{\s*((?:[^{}?]|\?(?!\?))+?)\s*\?\?", template)
         if key.startswith("condition:"):
             word = key[10:]
@@ -232,7 +216,7 @@ def feature_used(key, template):
         return "[[list:" in template
     if key == "state:resting":
         return "__" in template and "/" in template
-    return True  # Finalization and evaluation-order rules are narrative contracts.
+    return True
 
 
 def validate(corpus, coverage, spec_bytes):
@@ -306,8 +290,6 @@ def validate(corpus, coverage, spec_bytes):
                 target = expected["casefold_equals"]
                 text(target)
                 require(target.casefold() == target, "case-folded target required")
-                # Folding preserves edge whitespace but can expand characters.
-                # A truncated 100-character output has at least 100 folded chars.
                 require(target.lstrip() == target
                         and (len(target) >= 100 or target.rstrip() == target),
                         "untrimmed case-folded target")
@@ -330,7 +312,6 @@ def validate(corpus, coverage, spec_bytes):
             exact_signatures.add(signature)
         counts[kind] += 1
         case_map[case["id"]] = case
-    # Do not let unresolved, invariant or duplicated probes inflate the minimum.
     require(len(exact_signatures) >= 150, "fewer than 150 distinct exact golden cases")
     array(corpus["stability_groups"])
     require(bool(corpus["stability_groups"]), "missing cross-rename stability groups")

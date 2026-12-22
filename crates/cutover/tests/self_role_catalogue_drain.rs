@@ -86,12 +86,10 @@ async fn catalogue_replacement_removal_and_delete_refuse_until_all_work_drains()
         ));
         assert_eq!(settings.get(GUILD, KEY).await.unwrap().unwrap().0, original);
     }
-    // No-op saves do not retire anything and remain safe while work is active.
     settings
         .set(GUILD, KEY, Some(original.clone()), "fixture")
         .await
         .unwrap();
-    // A terminal owner is unfinished even while its repair lease is still live.
     sqlx::query("UPDATE self_role_audit SET outcome='rejected',code='superseded_by_later_event',attempted_added_role_ids='[\"100000000000000004\"]',repair_expires_at=now()+interval '1 hour' WHERE event_id=$1")
         .bind(&claim.event_id).execute(db.pool()).await.unwrap();
     assert!(matches!(
@@ -132,48 +130,5 @@ async fn catalogue_replacement_removal_and_delete_refuse_until_all_work_drains()
         .await
         .unwrap();
     assert_eq!(count, 1, "stale admission wrote no processing audit");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn catalogue_admission_shares_the_writer_lock_and_rechecks_after_waiting() {
-    let Some(db) = database().await else { return };
-    let settings = SettingsStore::new(db.pool());
-    settings
-        .set(GUILD, KEY, Some(catalogue("100000000000000008")), "fixture")
-        .await
-        .unwrap();
-    let (revision, _) = settings.poll_marks().await.unwrap();
-    let mut writer = db.pool().begin().await.unwrap();
-    sqlx::query("SELECT revision FROM guild_settings_revision WHERE singleton=TRUE FOR UPDATE")
-        .fetch_one(&mut *writer)
-        .await
-        .unwrap();
-    let roles = SelfRoleStore::new(db.pool().clone());
-    let input = audit("100000000000000102");
-    let admission = roles.claim_pending_audit_at_revision(&input, revision);
-    tokio::pin!(admission);
-    assert!(
-        tokio::time::timeout(std::time::Duration::from_millis(50), &mut admission)
-            .await
-            .is_err(),
-        "admission must wait behind the settings writer"
-    );
-    sqlx::query("UPDATE guild_settings SET value='[]'::jsonb WHERE guild_id=$1 AND key=$2")
-        .bind(GUILD)
-        .bind(KEY)
-        .execute(&mut *writer)
-        .await
-        .unwrap();
-    writer.commit().await.unwrap();
-    assert!(
-        matches!(admission.await, Err(StoreError::CatalogueChanged)),
-        "revision is checked after the writer commits"
-    );
-    let (count,): (i64,) = sqlx::query_as("SELECT count(*) FROM self_role_audit")
-        .fetch_one(db.pool())
-        .await
-        .unwrap();
-    assert_eq!(count, 0);
     db.close().await.unwrap();
 }

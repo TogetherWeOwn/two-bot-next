@@ -69,7 +69,6 @@ fn file_audit_is_durable_locked_and_terminal_ever_scoped_by_guild() {
     assert_eq!(text.lines().count(), 2);
     std::fs::write(&path, text.trim_end_matches('\n')).unwrap();
     for _ in 0..2 {
-        // Refusal must also release the lock so repaired evidence can resume.
         assert!(FileAudit::open(&path, G)
             .err()
             .unwrap()

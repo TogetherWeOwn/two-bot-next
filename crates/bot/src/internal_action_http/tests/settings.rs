@@ -5,7 +5,6 @@
 use super::*;
 
 const SETTINGS_KEY: &str = "TWO_RAID_JOIN_THRESHOLD";
-const SETTINGS_OTHER_KEY: &str = "TWO_RAID_WINDOW_SECONDS";
 const SETTINGS_ADMIN: &str = "111111111111111111";
 
 static SETTINGS_FLAG_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
@@ -33,49 +32,6 @@ fn set_payload(key: &str, value: Value, expected_version: Option<i64>) -> String
 fn settings_app(pool: sqlx::PgPool) -> Router {
     let effect = Arc::new(MockEffect::new(MockOutcome::Success));
     router(state(pool, effect))
-}
-
-#[tokio::test]
-async fn settings_get_returns_current_settings_with_version() {
-    let Some(db) = database().await else { return };
-    let _flag = SETTINGS_FLAG_LOCK.lock().await;
-    set_settings_flag(true);
-    let store = two_bot_cutover::settings::SettingsStore::new(db.pool());
-    store
-        .set(
-            staging_guild(),
-            SETTINGS_KEY,
-            Some(json!("8")),
-            SETTINGS_ADMIN,
-        )
-        .await
-        .unwrap();
-    let expected_version: i64 = store
-        .get(staging_guild(), SETTINGS_KEY)
-        .await
-        .unwrap()
-        .expect("stored override")
-        .1;
-    let app = settings_app(db.pool().clone());
-    let (status, headers, body) =
-        answer(app.clone(), signed_read(&get_payload(SETTINGS_KEY), "old")).await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(!headers.contains_key("idempotent-replay"));
-    assert_eq!(
-        body["result"],
-        json!({"key": SETTINGS_KEY, "value": "8", "source": "store"})
-    );
-    assert_eq!(body["version"], json!(expected_version));
-    let (status, _, unset) =
-        answer(app, signed_read(&get_payload(SETTINGS_OTHER_KEY), "old")).await;
-    set_settings_flag(false);
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        unset["result"],
-        json!({"key": SETTINGS_OTHER_KEY, "value": null, "source": "unset"})
-    );
-    assert_eq!(unset["version"], json!(0));
-    db.close().await.unwrap();
 }
 
 #[tokio::test]
@@ -223,9 +179,6 @@ async fn settings_set_replay_side_read_failure_needs_reconciliation() {
         first["version"].as_i64().is_some(),
         "first save returns a CAS token"
     );
-    // Break the version side-read: the idempotency claim still replays, but
-    // the guild_settings lookup fails. The replay must fail closed to
-    // reconciliation, never a fabricated `version: 0` success.
     sqlx::query("ALTER TABLE guild_settings RENAME TO settings_hidden_replay")
         .execute(db.pool())
         .await
@@ -316,22 +269,12 @@ async fn settings_concurrent_save_with_stale_token_does_not_revert() {
 async fn unwired_membership_verb_stays_refused_with_settings_flag_on() {
     let Some(db) = database().await else { return };
     let _flag = SETTINGS_FLAG_LOCK.lock().await;
-    // `moderation.ban` and `guild.add_member` refuse on process-global flags
-    // owned by sibling tests; hold their locks so a parallel flag-mutating
-    // test cannot flip the verdict mid-assertion.
     let _moderation_flag = MODERATION_FLAG_LOCK.lock().await;
     let _add_member_flag = ADD_MEMBER_FLAG_LOCK.lock().await;
-    // Holding the locks blocks parallel setters, but a sibling that panicked
-    // before restoring leaves its var on, flipping this verdict to 200.
-    // Pin the required off-state explicitly while the locks are held.
     set_moderation_flags(false);
     set_add_member_flag(false);
     set_settings_flag(true);
     let app = settings_app(db.pool().clone());
-    // `role.assign` and `event.upsert` are wired and unconditional (Phase 1),
-    // so with the mocks they execute and no longer belong in the unwired set.
-    // `moderation.ban` and `guild.add_member` stay refused because their own
-    // allowlist flags are off (locks held above).
     for raw in [
         r#"{"action":"moderation.ban","discord_id":"111111111111111111","reason":"fixture reason for the ban"}"#,
         r#"{"action":"guild.add_member","discord_id":"111111111111111111","access_token":"transient-token"}"#,

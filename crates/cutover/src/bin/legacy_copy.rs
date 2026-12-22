@@ -1,5 +1,4 @@
 //! Offline cutover only. Never migrates schemas or calls Discord.
-// Operator commands intentionally emit human-readable/JSON output to stdout.
 #![allow(clippy::print_stdout)]
 
 use sqlx::postgres::PgPoolOptions;

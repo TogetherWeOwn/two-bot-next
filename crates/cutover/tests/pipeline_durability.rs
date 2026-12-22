@@ -61,8 +61,6 @@ impl Drop for Writer {
 
 #[tokio::test]
 async fn kill_mid_batch_then_replay_and_drain() {
-    // Invoke the same test binary as a writer, rather than add a production hook
-    // or pretend cancelling a Rust future is a process crash.
     if let Ok(raw) = std::env::var(CHILD_DATABASE) {
         guard_database_url(&raw).unwrap();
         let db = two_bot_cutover::connect_with_tls(&raw, 1, true, TlsPolicy::LocalOnly)
@@ -93,9 +91,6 @@ async fn kill_mid_batch_then_replay_and_drain() {
         .await
         .unwrap();
 
-    // The second INSERT waits only after the first row and its journal have
-    // been written in the same transaction. An AFTER trigger makes the crash
-    // point deterministic without touching candidate code or relying on sleep.
     sqlx::raw_sql(
         "CREATE FUNCTION pipeline_crash_barrier() RETURNS trigger LANGUAGE plpgsql AS $$
          BEGIN PERFORM pg_advisory_xact_lock(28890001); RETURN NEW; END $$;
@@ -189,8 +184,6 @@ async fn kill_mid_batch_then_replay_and_drain() {
         .await
         .unwrap();
 
-    // A fresh pool/store simulates restart. Replay the entire unacknowledged
-    // dispatch, drain it, and prove every expected row plus journal is durable.
     let restarted_pool = db.independent_pool().await.unwrap();
     let restarted = GatewaySessionStore::new(restarted_pool.clone(), "2222".into(), 0);
     assert_eq!(
@@ -215,9 +208,6 @@ async fn kill_mid_batch_then_replay_and_drain() {
         .await
         .unwrap();
 
-    // Known-invalid durability candidates: losing a row can still preserve
-    // perfect journal coverage for all survivors; losing or duplicating a
-    // journal entry must also be rejected by the same executable oracle.
     sqlx::query("DELETE FROM rollback_journal WHERE table_name = 'events' AND row_identity = (SELECT id::text FROM events WHERE member_id = '203')")
         .execute(&restarted_pool).await.unwrap();
     assert!(
@@ -234,7 +224,6 @@ async fn kill_mid_batch_then_replay_and_drain() {
             .await
             .is_err()
     );
-    // Repair only the injected corruption with the real persistence seam.
     assert_eq!(
         restarted
             .commit_dispatch(&checkpoint(3), batch(&[203]))

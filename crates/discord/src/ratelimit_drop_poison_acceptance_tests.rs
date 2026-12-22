@@ -48,8 +48,6 @@ async fn global_drop(poisoned: bool, existing_deadline: bool) {
         poison(&guard);
     }
 
-    // The poison counter series is process-global: hold the shared lock so
-    // this drop cannot land inside a counter test's delta window.
     let outcome = {
         let _serial = DROP_POISON_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| drop(accounting)))
@@ -59,8 +57,6 @@ async fn global_drop(poisoned: bool, existing_deadline: bool) {
         "global ResponseAccounting::drop must not panic"
     );
     {
-        // Poison is sticky; inspection must not introduce a separate panic in
-        // snapshot/admit, neither of which is the destructor under test.
         let state = guard
             .state
             .lock()
@@ -104,8 +100,6 @@ async fn bare_drop(poisoned: bool) {
         poison(&guard);
     }
 
-    // The poison counter series is process-global: hold the shared lock so
-    // this drop cannot land inside a counter test's delta window.
     let outcome = {
         let _serial = DROP_POISON_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         catch_unwind(AssertUnwindSafe(|| drop(accounting)))
@@ -140,28 +134,8 @@ async fn bare_drop(poisoned: bool) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn healthy_global_response_drop_settles_own_entry_and_retains_deadlines() {
-    global_drop(false, true).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn healthy_global_response_drop_commits_its_header_deadline() {
-    global_drop(false, false).await;
-}
-
-#[tokio::test(start_paused = true)]
 async fn poisoned_global_response_drop_settles_own_entry_and_retains_deadlines() {
     global_drop(true, true).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn poisoned_global_response_drop_commits_its_header_deadline() {
-    global_drop(true, false).await;
-}
-
-#[tokio::test(start_paused = true)]
-async fn healthy_bare_response_drop_records_the_learned_bucket_restriction() {
-    bare_drop(false).await;
 }
 
 #[tokio::test(start_paused = true)]

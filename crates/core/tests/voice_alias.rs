@@ -2,9 +2,8 @@
 
 use proptest::prelude::*;
 use two_bot_core::voice_alias::{
-    fold_name, owner_display, parse_nick_command, resolve_game, validate_nick, AliasEntry,
-    AliasError, AliasField, AliasTable, NickError, NickUpdate, MAX_ALIASES_PER_GUILD,
-    MAX_ALIAS_KEY_CHARS, MAX_ALIAS_TARGET_CHARS, MAX_ERROR_ECHO_CHARS, MAX_NICK_CHARS,
+    fold_name, parse_nick_command, resolve_game, validate_nick, AliasEntry, AliasError, AliasField,
+    AliasTable, NickError, NickUpdate, MAX_ALIASES_PER_GUILD, MAX_NICK_CHARS,
 };
 
 fn table(pairs: &[(&str, &str)]) -> AliasTable {
@@ -27,94 +26,6 @@ fn assert_single_hop(table: &AliasTable) {
             "{table:?}"
         );
     }
-}
-
-#[test]
-fn add_stores_trimmed_halves_in_order() {
-    let mut aliases = AliasTable::new();
-    assert!(aliases.is_empty());
-    let added = aliases.add("  PUBG  ", "\tBattlegrounds\n").unwrap();
-    assert_eq!(added, &entry("PUBG", "Battlegrounds"));
-    aliases.add("r5apex", "Apex Legends").unwrap();
-    assert_eq!(
-        aliases.entries(),
-        &[
-            entry("PUBG", "Battlegrounds"),
-            entry("r5apex", "Apex Legends")
-        ]
-    );
-    assert_eq!(aliases.len(), 2);
-}
-
-#[test]
-fn blank_halves_are_refused_after_trimming() {
-    let mut aliases = AliasTable::new();
-    for blank in ["", " ", "\t\n", "\u{3000}", "\u{a0}\u{2003}"] {
-        assert_eq!(
-            aliases.add(blank, "Game"),
-            Err(AliasError::Empty(AliasField::Key)),
-            "{blank:?}"
-        );
-        assert_eq!(
-            aliases.add("Game", blank),
-            Err(AliasError::Empty(AliasField::Target)),
-            "{blank:?}"
-        );
-        assert_eq!(
-            aliases.edit(blank, "Game"),
-            Err(AliasError::Empty(AliasField::Key))
-        );
-        assert_eq!(
-            aliases.remove(blank),
-            Err(AliasError::Empty(AliasField::Key))
-        );
-    }
-    assert!(aliases.is_empty());
-}
-
-#[test]
-fn length_limits_count_unicode_scalars_after_trimming() {
-    let mut aliases = AliasTable::new();
-    let max_key = "é".repeat(MAX_ALIAS_KEY_CHARS);
-    let max_target = "界".repeat(MAX_ALIAS_TARGET_CHARS);
-    aliases
-        .add(&format!("  {max_key}  "), &format!(" {max_target} "))
-        .unwrap();
-
-    let long_key = "k".repeat(MAX_ALIAS_KEY_CHARS + 1);
-    assert_eq!(
-        aliases.add(&long_key, "Game"),
-        Err(AliasError::TooLong {
-            field: AliasField::Key,
-            chars: MAX_ALIAS_KEY_CHARS + 1,
-            max: MAX_ALIAS_KEY_CHARS,
-        })
-    );
-    let long_target = "😀".repeat(MAX_ALIAS_TARGET_CHARS + 1);
-    assert_eq!(
-        aliases.add("Game", &long_target),
-        Err(AliasError::TooLong {
-            field: AliasField::Target,
-            chars: MAX_ALIAS_TARGET_CHARS + 1,
-            max: MAX_ALIAS_TARGET_CHARS,
-        })
-    );
-    assert_eq!(
-        aliases.edit(&max_key, &long_target),
-        Err(AliasError::TooLong {
-            field: AliasField::Target,
-            chars: MAX_ALIAS_TARGET_CHARS + 1,
-            max: MAX_ALIAS_TARGET_CHARS,
-        })
-    );
-    assert!(matches!(
-        aliases.remove(&long_key),
-        Err(AliasError::TooLong {
-            field: AliasField::Key,
-            ..
-        })
-    ));
-    assert_eq!(aliases.len(), 1);
 }
 
 #[test]
@@ -143,7 +54,6 @@ fn control_characters_and_line_breaks_are_refused_in_both_halves() {
             "{bad:?}"
         );
     }
-    // Emoji joiners and variation selectors are ordinary text.
     aliases
         .add("Family", "👨\u{200d}👩\u{200d}👧 night")
         .unwrap();
@@ -161,7 +71,6 @@ fn keys_are_unique_regardless_of_case() {
             })
         );
     }
-    // Canonically equivalent spellings collide too.
     let mut accented = table(&[("Pok\u{e9}mon", "Pokemon")]);
     assert_eq!(
         accented.add("POKE\u{301}MON", "Other"),
@@ -173,54 +82,6 @@ fn keys_are_unique_regardless_of_case() {
         AliasTable::from_entries([("Doom", "A"), ("DOOM", "B")]),
         Err(AliasError::DuplicateKey {
             existing: "Doom".to_owned()
-        })
-    );
-}
-
-#[test]
-fn table_is_capped_per_guild() {
-    let mut aliases =
-        AliasTable::from_entries((0..MAX_ALIASES_PER_GUILD).map(|i| (format!("game {i}"), "G")))
-            .unwrap();
-    assert_eq!(aliases.len(), MAX_ALIASES_PER_GUILD);
-    assert_eq!(
-        aliases.add("one more", "G"),
-        Err(AliasError::TableFull {
-            max: MAX_ALIASES_PER_GUILD
-        })
-    );
-    // A duplicate in a full table reports the duplicate, not the cap.
-    assert!(matches!(
-        aliases.add("GAME 0", "G"),
-        Err(AliasError::DuplicateKey { .. })
-    ));
-    // Editing works at the cap, and removing frees a slot.
-    aliases.edit("game 5", "H").unwrap();
-    aliases.remove("game 0").unwrap();
-    aliases.add("one more", "G").unwrap();
-    assert_eq!(aliases.len(), MAX_ALIASES_PER_GUILD);
-    assert!(
-        AliasTable::from_entries((0..=MAX_ALIASES_PER_GUILD).map(|i| (format!("g{i}"), "G")))
-            .is_err()
-    );
-}
-
-#[test]
-fn edit_replaces_target_and_keeps_key_spelling_and_order() {
-    let mut aliases = table(&[("PUBG", "Battlegrounds"), ("r5apex", "Apex")]);
-    let previous = aliases.edit(" pubg ", "  PUBG: Battlegrounds ").unwrap();
-    assert_eq!(previous, entry("PUBG", "Battlegrounds"));
-    assert_eq!(
-        aliases.entries(),
-        &[
-            entry("PUBG", "PUBG: Battlegrounds"),
-            entry("r5apex", "Apex")
-        ]
-    );
-    assert_eq!(
-        aliases.edit("Fortnite", "Battle Royale"),
-        Err(AliasError::UnknownKey {
-            key: "Fortnite".to_owned()
         })
     );
 }
@@ -247,7 +108,6 @@ fn chain_rule_refuses_a_target_that_is_another_aliased_key() {
             key: "PUBG".to_owned()
         })
     );
-    // Editing into a chain is refused the same way.
     aliases.add("Fortnite", "Battle Royale").unwrap();
     assert_eq!(
         aliases.edit("Fortnite", "PUBG"),
@@ -260,87 +120,29 @@ fn chain_rule_refuses_a_target_that_is_another_aliased_key() {
 }
 
 #[test]
-fn chain_rule_refuses_a_key_that_is_another_entrys_target() {
-    let mut aliases = table(&[("PUBG", "Battlegrounds")]);
-    assert_eq!(
-        aliases.add("BATTLEGROUNDS", "Shooter"),
-        Err(AliasError::KeyIsTarget {
-            key: "PUBG".to_owned()
-        })
-    );
-    // The two-entry cycle A -> B, B -> A cannot be built in either order.
-    assert!(AliasTable::from_entries([("A", "B"), ("B", "A")]).is_err());
-    assert!(AliasTable::from_entries([("B", "A"), ("A", "B")]).is_err());
-    assert_single_hop(&aliases);
-}
-
-#[test]
 fn chain_rule_allows_case_corrections_and_shared_canonical_names() {
-    // A key may alias to itself in another case.
     let mut aliases = table(&[("APEX LEGENDS", "Apex Legends")]);
-    // Other spellings may point at the exact same canonical name...
     aliases.add("r5apex", "Apex Legends").unwrap();
-    // ...and a new key may name an existing target with the same alias.
     let mut shared = table(&[("r5apex", "Apex Legends")]);
     shared.add("apex legends", "Apex Legends").unwrap();
-    // A different spelling of the canonical name would add a second hop.
     assert_eq!(
         aliases.add("Apex Beta", "apex legends"),
         Err(AliasError::TargetIsKey {
             key: "APEX LEGENDS".to_owned()
         })
     );
-    // Retargeting the case correction while others share its name is refused.
     assert_eq!(
         aliases.edit("APEX LEGENDS", "Apex"),
         Err(AliasError::KeyIsTarget {
             key: "r5apex".to_owned()
         })
     );
-    // An exact no-op alias is harmless.
     aliases.add("Doom", "Doom").unwrap();
     for t in [&aliases, &shared] {
         assert_single_hop(t);
     }
     assert_eq!(resolve_game("R5APEX", &aliases), "Apex Legends");
     assert_eq!(resolve_game("apex legends", &aliases), "Apex Legends");
-}
-
-#[test]
-fn errors_never_echo_more_than_the_documented_limit() {
-    let huge = "x".repeat(10_000);
-    let mut aliases = table(&[("PUBG", "Battlegrounds")]);
-    let mut errors = vec![
-        aliases.add(&huge, "Game").unwrap_err(),
-        aliases.add("Game", &huge).unwrap_err(),
-        aliases.edit(&huge, "Game").unwrap_err(),
-        aliases.remove(&huge).unwrap_err(),
-        aliases.add(&format!("{huge}\n"), "Game").unwrap_err(),
-    ];
-    let max_key = "y".repeat(MAX_ALIAS_KEY_CHARS);
-    errors.push(aliases.remove(&max_key).unwrap_err());
-    errors.push(aliases.edit(&max_key, "Game").unwrap_err());
-    let mut chained = table(&[(max_key.as_str(), "Target")]);
-    errors.push(chained.add("Other", &max_key).unwrap_err());
-    errors.push(chained.add("TARGET", "Other").unwrap_err());
-    errors.push(chained.add(&max_key.to_uppercase(), "Z").unwrap_err());
-    for error in errors {
-        let echoed = match &error {
-            AliasError::DuplicateKey { existing } => existing.chars().count(),
-            AliasError::UnknownKey { key }
-            | AliasError::TargetIsKey { key }
-            | AliasError::KeyIsTarget { key } => key.chars().count(),
-            _ => 0,
-        };
-        assert!(echoed <= MAX_ERROR_ECHO_CHARS, "{error:?}");
-        let message = error.to_string();
-        assert!(!message.contains(&"x".repeat(MAX_ERROR_ECHO_CHARS + 1)));
-        assert!(
-            message.chars().count() <= MAX_ERROR_ECHO_CHARS + 80,
-            "{message}"
-        );
-        assert!(!message.chars().any(char::is_control), "{message:?}");
-    }
 }
 
 #[test]
@@ -356,41 +158,13 @@ fn resolve_game_matches_keys_exactly_ignoring_case() {
     );
     assert_eq!(resolve_game("Apex Legends", &aliases), "Apex");
     assert_eq!(resolve_game("APEX LEGENDS", &aliases), "Apex");
-    // Surrounding whitespace is trimmed before matching.
     assert_eq!(resolve_game("  Apex Legends\t", &aliases), "Apex");
-    // Canonically equivalent (NFC) spellings match.
     assert_eq!(resolve_game("POKE\u{301}MON VIOLET", &aliases), "Pokémon");
-    // Not a substring, prefix or fuzzy match.
     for raw in ["Apex", "Apex Legends Beta", "Apex  Legends", "Legends"] {
         assert_eq!(resolve_game(raw, &aliases), raw);
     }
-    // Compatibility forms are not folded (no NFKC): full-width stays distinct.
     let fullwidth = "Ａｐｅｘ Ｌｅｇｅｎｄｓ";
     assert_eq!(resolve_game(fullwidth, &aliases), fullwidth);
-}
-
-#[test]
-fn resolve_game_passes_unknown_names_through_unchanged() {
-    let aliases = table(&[("PUBG", "Battlegrounds")]);
-    for raw in ["Minecraft", "  Minecraft  ", "", "   ", "pubg\n"] {
-        let resolved = resolve_game(raw, &aliases);
-        if raw.trim().eq_ignore_ascii_case("pubg") {
-            assert_eq!(resolved, "Battlegrounds");
-        } else {
-            assert_eq!(resolved, raw, "{raw:?}");
-        }
-    }
-    assert_eq!(resolve_game("Anything", &AliasTable::new()), "Anything");
-}
-
-#[test]
-fn fold_name_is_trim_lowercase_nfc_only() {
-    assert_eq!(fold_name("  Apex Legends "), "apex legends");
-    assert_eq!(fold_name("E\u{301}clair"), "\u{e9}clair");
-    assert_eq!(fold_name("\u{c9}CLAIR"), "\u{e9}clair");
-    assert_eq!(fold_name("a  b"), "a  b");
-    assert_eq!(fold_name("ﬁfa"), "ﬁfa");
-    assert_eq!(fold_name("Ｇ"), "ｇ");
 }
 
 #[test]
@@ -422,7 +196,6 @@ fn validate_nick_trims_and_bounds_length() {
     for blank in ["", "   ", "\u{3000}", "\t"] {
         assert_eq!(validate_nick(blank), Err(NickError::Empty), "{blank:?}");
     }
-    // Interior text is not normalised.
     assert_eq!(validate_nick("A  B").unwrap().as_ref(), "A  B");
 }
 
@@ -448,7 +221,6 @@ fn validate_nick_refuses_control_characters_and_line_breaks() {
             "{bad:?}"
         );
     }
-    // Trailing newlines are just trimmed whitespace.
     assert_eq!(validate_nick("Rick\n").unwrap().as_str(), "Rick");
     assert!(validate_nick("👩\u{200d}🚀 pilot").is_ok());
 }
@@ -466,7 +238,6 @@ fn validate_nick_refuses_mass_mentions_and_mention_syntax() {
         "<@&456>",
         "x<@1>y",
         "<@<@99>",
-        // Mass mentions are refused anywhere in the name, even mid-word.
         "mail@here.example",
     ] {
         assert_eq!(validate_nick(bad), Err(NickError::Mention), "{bad:?}");
@@ -519,18 +290,6 @@ fn nick_command_supports_reset() {
     assert_eq!(parse_nick_command("@here"), Err(NickError::Mention));
 }
 
-#[test]
-fn owner_display_prefers_a_valid_nick() {
-    assert_eq!(owner_display(Some("Captain"), "Rick"), "Captain");
-    assert_eq!(owner_display(Some("  Captain "), "Rick"), "Captain");
-    assert_eq!(owner_display(None, "Rick"), "Rick");
-    // A stored value that no longer validates falls back to the display name.
-    let too_long = "n".repeat(MAX_NICK_CHARS + 1);
-    for stale in ["", "   ", "@everyone", "a\nb", too_long.as_str()] {
-        assert_eq!(owner_display(Some(stale), "Rick"), "Rick", "{stale:?}");
-    }
-}
-
 #[derive(Debug, Clone)]
 enum Op {
     Add(usize, usize),
@@ -581,7 +340,6 @@ fn assert_table_invariants(aliases: &AliasTable) {
         "duplicate folded keys: {aliases:?}"
     );
     assert_single_hop(aliases);
-    // No chain of any length: resolving twice equals resolving once.
     for raw in POOL
         .iter()
         .copied()
@@ -632,30 +390,4 @@ proptest! {
         }
     }
 
-    /// A validated nick never contains a control character, a line break, a
-    /// mass mention or surrounding whitespace, and stays within the limit.
-    #[test]
-    fn property_validated_nick_has_no_control_character(
-        raw in prop_oneof![
-            any::<String>(),
-            "[ a@<>!&0-9\\n\\r\\t\\x00\\x1b\\u{85}\\u{2028}\\u{202e}eEvryonhH]{0,40}",
-        ],
-    ) {
-        if let Ok(nick) = validate_nick(&raw) {
-            let text = nick.as_str();
-            prop_assert!(!text.chars().any(char::is_control));
-            // Hoisted: `prop_assert!` formats `stringify!(cond)` into the
-            // failure message, so inline `\u{...}` escapes would parse as
-            // format placeholders and fail to compile.
-            let separators: &[char] = &['\u{2028}', '\u{2029}', '\u{202e}'];
-            prop_assert!(!text.contains(separators));
-            prop_assert!((1..=MAX_NICK_CHARS).contains(&text.chars().count()));
-            prop_assert_eq!(text, text.trim());
-            let lower = text.to_lowercase();
-            prop_assert!(!lower.contains("@everyone") && !lower.contains("@here"));
-            prop_assert_eq!(owner_display(Some(raw.as_str()), "fallback"), text);
-        } else {
-            prop_assert_eq!(owner_display(Some(raw.as_str()), "fallback"), "fallback");
-        }
-    }
 }

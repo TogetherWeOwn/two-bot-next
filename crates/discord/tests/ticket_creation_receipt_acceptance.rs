@@ -36,7 +36,6 @@ fn receipt() -> Value {
 async fn refused(cases: Vec<(&str, ScriptedResponse)>) {
     let mut violations = Vec::new();
     for (name, response) in cases {
-        // A fetch is permitted, but cannot turn repeated unproven evidence into success.
         let mock = MockRest::start(vec![response.clone()], response).await;
         let executor =
             ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))

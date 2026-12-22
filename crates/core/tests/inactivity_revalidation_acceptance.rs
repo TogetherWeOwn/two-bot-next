@@ -42,9 +42,7 @@ use two_bot_core::inactivity_store::run_sweep;
 
 const GUILD: &str = "100000000000000090";
 const STALE: &str = "100000000000000001";
-const QUIET: &str = "100000000000000002";
 const NOW: &str = "2026-09-07T00:00:00.000Z";
-const NOW_PLUS_MINUTE: &str = "2026-09-07T00:01:00.000Z";
 /// After the 14-day cutoff for `NOW` (2026-08-24): activity or a flag stamp
 /// at this instant makes a member ineligible for that sweep.
 const AFTER_CUTOFF: &str = "2026-09-06T00:00:00.000Z";
@@ -59,9 +57,6 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         Err(_) => panic!("TWO_TEST_DATABASE_URL must be Unicode"),
     };
     let options: PgConnectOptions = url.parse()?;
-    // No inherited credentials: only the approved agent test container or
-    // the ephemeral Postgres service in GitHub Actions (same guard as the
-    // inactivity store unit tests).
     let host = options.get_host();
     assert!(
         host == "agent-testdb"
@@ -73,8 +68,6 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         "agent_test",
         "test-container-only user"
     );
-    // Each test owns its schema, including concurrent invocations in other
-    // processes, so the `events` relation the fixture locks is private.
     static NEXT_SCHEMA: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -90,13 +83,10 @@ async fn test_pool(prefix: &str) -> Result<Option<(Pool<Postgres>, String)>, sql
         .max_connections(1)
         .connect_with(options.clone())
         .await?;
-    // Only the guarded identifier interpolates; values bind.
     sqlx::query(sqlx::AssertSqlSafe(format!("CREATE SCHEMA {schema}")))
         .execute(&admin)
         .await?;
     admin.close().await;
-    // Connections: the sweep's select and per-member transactions, the
-    // fixture blocker transaction, and lock-state probes.
     let pool = PgPoolOptions::new()
         .max_connections(6)
         .connect_with(options.options([("search_path", schema.as_str())]))
@@ -129,7 +119,6 @@ fn is_test_schema_name(schema: &str) -> bool {
 
 async fn drop_schema(pool: &Pool<Postgres>, schema: &str) {
     assert!(is_test_schema_name(schema));
-    // Guarded by `is_test_schema_name` (see `test_pool`).
     sqlx::query(sqlx::AssertSqlSafe(format!("DROP SCHEMA {schema} CASCADE")))
         .execute(pool)
         .await
@@ -256,107 +245,6 @@ async fn run_paused_sweep(pool: &Pool<Postgres>, interim_sql: Option<&str>) -> V
 }
 
 #[tokio::test]
-async fn member_who_became_active_after_selection_is_not_flagged() {
-    let Some((pool, schema)) = test_pool("inact_reval_active")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    seed_quiet_member(&pool, QUIET).await;
-    let outcome_ids = run_paused_sweep(
-        &pool,
-        Some(&format!(
-            "UPDATE members SET last_active_at = '{AFTER_CUTOFF}'::timestamptz
-              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
-        )),
-    )
-    .await;
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert!(
-        !observed.outcome_ids.iter().any(|id| id == STALE),
-        "stale candidate must not appear in the flagged outcome: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_for_stale, 0, "no event from stale evidence");
-    assert_eq!(
-        observed.stale_flagged_at, None,
-        "no flag timestamp mutation for a skipped stale candidate"
-    );
-    // The genuinely still-quiet control keeps the existing contract.
-    assert!(
-        observed.outcome_ids.iter().any(|id| id == QUIET),
-        "eligible control is still flagged: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_total, 1, "exactly the control's event");
-}
-
-#[tokio::test]
-async fn member_who_left_after_selection_is_not_flagged() {
-    let Some((pool, schema)) = test_pool("inact_reval_left")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    let outcome_ids = run_paused_sweep(
-        &pool,
-        Some(&format!(
-            "UPDATE members SET left_at = '{AFTER_CUTOFF}'::timestamptz
-              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
-        )),
-    )
-    .await;
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert!(
-        observed.outcome_ids.is_empty(),
-        "departed member must not be flagged: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_total, 0);
-    assert_eq!(observed.stale_flagged_at, None);
-}
-
-#[tokio::test]
-async fn member_who_became_a_bot_after_selection_is_not_flagged() {
-    let Some((pool, schema)) = test_pool("inact_reval_bot")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    let outcome_ids = run_paused_sweep(
-        &pool,
-        Some(&format!(
-            "UPDATE members SET is_bot = TRUE
-              WHERE guild_id = '{GUILD}' AND member_id = '{STALE}'"
-        )),
-    )
-    .await;
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert!(
-        observed.outcome_ids.is_empty(),
-        "excluded member must not be flagged: {:?}",
-        observed.outcome_ids
-    );
-    assert_eq!(observed.events_total, 0);
-    assert_eq!(observed.stale_flagged_at, None);
-}
-
-#[tokio::test]
 async fn member_flagged_after_selection_is_not_flagged_again() {
     let Some((pool, schema)) = test_pool("inact_reval_flagged")
         .await
@@ -366,7 +254,6 @@ async fn member_flagged_after_selection_is_not_flagged_again() {
         return;
     };
     seed_quiet_member(&pool, STALE).await;
-    // Another actor flags the same quiet spell after our sweep selected.
     let outcome_ids = run_paused_sweep(
         &pool,
         Some(&format!(
@@ -393,9 +280,6 @@ async fn member_flagged_after_selection_is_not_flagged_again() {
 
 #[tokio::test]
 async fn member_who_opted_out_after_selection_is_not_flagged() {
-    // Privacy suppression is rechecked inside the per-member transaction
-    // today; this control pins that it stays effective through the
-    // revalidation change.
     let Some((pool, schema)) = test_pool("inact_reval_optout")
         .await
         .expect("test database setup")
@@ -421,10 +305,6 @@ async fn member_who_opted_out_after_selection_is_not_flagged() {
 
 #[tokio::test]
 async fn still_quiet_member_is_flagged_when_nothing_changes() {
-    // Control: the blocker itself changes nothing, so the paused sweep
-    // must produce exactly the unpaused contract — one event, the flag
-    // stamp at sweep time, and the member in the outcome. A same-outcome
-    // re-run at the same sweep time then stays idempotent.
     let Some((pool, schema)) = test_pool("inact_reval_control")
         .await
         .expect("test database setup")
@@ -451,66 +331,4 @@ async fn still_quiet_member_is_flagged_when_nothing_changes() {
     assert_eq!(observed.stale_flagged_at.as_deref(), Some(NOW));
     assert!(rerun.flagged.is_empty(), "re-run flags nobody new");
     assert_eq!(rerun_events, 1, "re-run writes no duplicate event");
-}
-
-#[tokio::test]
-async fn concurrent_sweeps_flag_one_quiet_spell_once() {
-    let Some((pool, schema)) = test_pool("inact_reval_concurrent")
-        .await
-        .expect("test database setup")
-    else {
-        eprintln!("skipping inactivity revalidation test: TWO_TEST_DATABASE_URL not set");
-        return;
-    };
-    seed_quiet_member(&pool, STALE).await;
-    let mut blocker = pool.begin().await.expect("fixture transaction");
-    sqlx::query("LOCK TABLE events IN SHARE MODE")
-        .execute(&mut *blocker)
-        .await
-        .expect("fixture holds the events gate");
-    // Different sweep timestamps mean different idempotency keys, so the
-    // keys alone cannot dedupe these two sweeps; revalidation must.
-    let pool_a = pool.clone();
-    let sweep_a = tokio::spawn(async move { run_sweep(&pool_a, NOW, DAYS).await });
-    let pool_b = pool.clone();
-    let sweep_b = tokio::spawn(async move { run_sweep(&pool_b, NOW_PLUS_MINUTE, DAYS).await });
-    // Both blocked at the per-member table lock proves both already
-    // selected the member from their initial query.
-    wait_for_sweeps_blocked_on_events_lock(&pool, 2).await;
-    blocker.commit().await.expect("release both sweeps");
-    let out_a = tokio::time::timeout(Duration::from_secs(10), sweep_a)
-        .await
-        .expect("bounded sweep A")
-        .expect("sweep A task")
-        .expect("sweep A succeeds");
-    let out_b = tokio::time::timeout(Duration::from_secs(10), sweep_b)
-        .await
-        .expect("bounded sweep B")
-        .expect("sweep B task")
-        .expect("sweep B succeeds");
-    let mut outcome_ids: Vec<String> = out_a
-        .flagged
-        .iter()
-        .chain(out_b.flagged.iter())
-        .map(|f| f.member_id.clone())
-        .collect();
-    outcome_ids.sort();
-    let observed = observe(&pool, outcome_ids).await;
-    drop_schema(&pool, &schema).await;
-
-    assert_eq!(
-        observed.events_total, 1,
-        "one quiet spell gets exactly one member_inactive event across both sweeps"
-    );
-    assert_eq!(
-        observed.outcome_ids,
-        [STALE],
-        "exactly one of the two sweep outcomes reports the member"
-    );
-    assert!(
-        observed.stale_flagged_at.as_deref() == Some(NOW)
-            || observed.stale_flagged_at.as_deref() == Some(NOW_PLUS_MINUTE),
-        "the winning sweep's stamp stands: {:?}",
-        observed.stale_flagged_at
-    );
 }

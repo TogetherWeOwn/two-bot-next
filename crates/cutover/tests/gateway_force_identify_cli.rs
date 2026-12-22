@@ -58,7 +58,6 @@ fn refusals_exit_2_before_connecting() {
         (Some(GUILD), &["--guild", GUILD, "--bogus"]),
         (Some(GUILD), &["--guild", GUILD, "--shard", "-1"]),
         (Some(GUILD), &["--guild", GUILD, "extra"]),
-        // Arming the live guild needs the explicit fence flag.
         (
             Some(LIVE_GUILD_ID),
             &["--guild", LIVE_GUILD_ID, "--apply", "--reason", "boot"],
@@ -91,7 +90,6 @@ impl TestDb {
             SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
         );
         let url = format!("postgres://agent_test:@agent-testdb:5432/{name}");
-        // Never read an application URL or substitute its credentials.
         let options = guarded_target(&url, false)?
             .ssl_mode(PgSslMode::Disable)
             .options([("timezone", "UTC"), ("statement_timeout", "10000")]);
@@ -103,7 +101,6 @@ impl TestDb {
         sqlx::query(database_sql("CREATE DATABASE", &name))
             .execute(&admin)
             .await?;
-        // Anything failing after CREATE DATABASE must not leak the database.
         match Self::provision(&admin, options, &name, url).await {
             Ok(db) => Ok(db),
             Err(error) => {
@@ -125,7 +122,6 @@ impl TestDb {
             .max_connections(1)
             .connect_with(options)
             .await?;
-        // Only the checkpoint slice the CLI reads; it never runs migrations.
         for sql in [
             include_str!("../migrations/0320_gateway_sessions.sql"),
             include_str!("../migrations/0321_gateway_boot_directives.sql"),
@@ -196,8 +192,6 @@ fn database_sql(operation: &str, name: &str) -> sqlx::AssertSqlSafe<String> {
     sqlx::AssertSqlSafe(format!("{operation} \"{name}\""))
 }
 
-// Dry run reports and writes nothing; a mismatched guild refuses even with
-// --apply; the matching --apply arms once and never touches the checkpoint.
 async fn dry_run_then_apply_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
     sqlx::query(
         "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
@@ -262,7 +256,6 @@ async fn dry_run_then_apply_scenario(db: std::sync::Arc<TestDb>) -> TestResult {
             .await?;
     assert_eq!((reason.as_str(), pending), ("first production boot", true));
 
-    // A repeat keeps the pending directive; the dry run now reports it.
     let again = db.run(GUILD, &["--guild", GUILD, "--apply", "--reason", "repeat"]);
     assert_eq!(again.status.code(), Some(0), "{}", stderr(&again));
     assert!(

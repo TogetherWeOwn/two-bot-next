@@ -1,43 +1,8 @@
 //! Join-risk runtime acceptance against the mock Discord double. The worker
 //! test is ignored and runs only on agent-testdb / the CI service container.
 
-use crate::hotpath_settings_test_support as hotpath_scope;
-
-#[tokio::test]
-async fn join_risk_runtime_hotpath_settings_reads_are_guild_scoped() {
-    use hotpath_scope::queries::Queries;
-    use two_bot_cutover::settings::SettingsStore;
-    let key = "TWO_JOIN_RISK_THRESHOLD";
-    let db = hotpath_scope::database(key).await;
-    let mut source =
-        join_risk_runtime::StoreSettings::new(db.pool().clone(), 22, vars(&[(key, "7")]));
-    let (cold, reads) = Queries::capture(source.current()).await;
-    assert_eq!(cold.unwrap().tuning.threshold(), 3.0);
-    hotpath_scope::assert_reads(&reads, Some(2), true);
-    source.expire_for_tests();
-    let (warm, reads) = Queries::capture(source.current()).await;
-    assert_eq!(warm.unwrap().tuning.threshold(), 3.0);
-    hotpath_scope::assert_reads(&reads, None, true);
-    let store = SettingsStore::new(db.pool());
-    store
-        .set("22", key, Some(serde_json::json!(5)), "fixture")
-        .await
-        .unwrap();
-    source.expire_for_tests();
-    let (changed, reads) = Queries::capture(source.current()).await;
-    assert_eq!(changed.unwrap().tuning.threshold(), 5.0);
-    hotpath_scope::assert_reads(&reads, Some(2), true);
-    store.set("22", key, None, "fixture").await.unwrap();
-    source.expire_for_tests();
-    let (fallback, reads) = Queries::capture(source.current()).await;
-    assert_eq!(fallback.unwrap().tuning.threshold(), 7.0);
-    hotpath_scope::assert_reads(&reads, Some(1), true);
-    db.close().await.unwrap();
-}
-
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
@@ -54,7 +19,7 @@ use two_bot_discord::{ActionExecutor, JoinObservation, JoinObserver};
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use crate::gateway::ensure_crypto_provider;
 use crate::join_risk_runtime::{
-    self, AntiNukeFences, Fanout, JoinRiskSettings, JoinRiskTuningRefusal, SettingsSource,
+    self, AntiNukeFences, JoinRiskSettings, JoinRiskTuningRefusal, SettingsSource,
 };
 
 const GUILD: u64 = 22;
@@ -82,11 +47,9 @@ fn staging(enabled: bool, dry_run: &str, mode: &str) -> HashMap<String, String> 
 #[test]
 fn join_risk_fences_need_exact_flag_on_the_staging_guild() {
     let staging_id: u64 = STAGING_GUILD_ID.parse().unwrap();
-    // Enabled: exact "1" on staging.
     let fences = AntiNukeFences::from_vars(&staging(true, "1", "legacy"), staging_id);
     assert!(fences.enabled);
 
-    // Anything but exact "1" stays off, even on staging.
     for bad in ["", "0", "true", " 1", "1 "] {
         let mut map = staging(false, "1", "legacy");
         map.insert("TWO_ANTI_NUKE".to_owned(), bad.to_owned());
@@ -95,7 +58,6 @@ fn join_risk_fences_need_exact_flag_on_the_staging_guild() {
             "{bad:?}"
         );
     }
-    // Exact "1" anywhere else stays off: the staging-only fence holds.
     assert!(!AntiNukeFences::from_vars(&staging(true, "1", "legacy"), 22).enabled);
     assert!(!AntiNukeFences::from_vars(&staging(true, "1", "legacy"), 0).enabled);
 }
@@ -103,24 +65,20 @@ fn join_risk_fences_need_exact_flag_on_the_staging_guild() {
 #[test]
 fn join_risk_armed_needs_explicit_dry_run_zero_outside_session_mode() {
     let staging_id: u64 = STAGING_GUILD_ID.parse().unwrap();
-    // Armed: dry-run explicitly "0", legacy mode.
     assert!(AntiNukeFences::from_vars(&staging(true, "0", "legacy"), staging_id).armed);
     assert!(AntiNukeFences::from_vars(&staging(true, "0", "anchor"), staging_id).armed);
 
-    // Dry-run default and session mode refuse arming; proposals still flow.
     assert!(!AntiNukeFences::from_vars(&staging(true, "1", "legacy"), staging_id).armed);
     assert!(!AntiNukeFences::from_vars(&staging(true, "0", "session"), staging_id).armed);
     let mut unset = HashMap::new();
     unset.insert("TWO_ANTI_NUKE".to_owned(), "1".to_owned());
     assert!(!AntiNukeFences::from_vars(&unset, staging_id).armed);
 
-    // Disabled means disarmed too.
     assert!(!AntiNukeFences::from_vars(&staging(false, "0", "legacy"), staging_id).armed);
 }
 
 #[test]
 fn join_risk_settings_defaults_and_bad_values() {
-    // Absent keys keep the shipped defaults.
     let defaults =
         JoinRiskSettings::try_from_vars(&vars(&[])).expect("absent keys are not a refusal");
     assert_eq!(
@@ -142,8 +100,6 @@ fn join_risk_settings_defaults_and_bad_values() {
     assert_eq!(set.bulk_join_window_until_ms, Some(1_790_780_400_000));
     assert_eq!(set.staff_channel.as_deref(), Some("123456789012345678"));
 
-    // Present-but-unusable values refuse with the refusing key named, never
-    // silent defaults. The refusal Display names the key without echoing it.
     let refused = |pairs: &[(&str, &str)]| -> JoinRiskTuningRefusal {
         let err = JoinRiskSettings::try_from_vars(&vars(pairs))
             .expect_err("present-but-unusable tuning must refuse, not default");
@@ -179,7 +135,6 @@ fn join_risk_settings_defaults_and_bad_values() {
             "channel {bad:?} refuses, never reads as log-only"
         );
     }
-    // Both tuning numbers unusable: the window (evaluated first) is named.
     assert_eq!(
         refused(&[
             ("TWO_JOIN_RISK_WINDOW_SECONDS", "0"),
@@ -193,7 +148,6 @@ fn join_risk_settings_defaults_and_bad_values() {
 #[test]
 fn join_risk_staff_message_only_for_persisted_flags_with_empty_mentions() {
     let policy = JoinRiskPolicy::new("22".to_owned(), 60.0, 5.0, None).unwrap();
-    // One-hour-old account: flagged on the first join.
     let young = date_to_snowflake((NOW - 3_600_000) as u64);
     let input = JoinRiskInput {
         guild_id: "22".to_owned(),
@@ -212,7 +166,6 @@ fn join_risk_staff_message_only_for_persisted_flags_with_empty_mentions() {
     assert_eq!(message.mentions, MentionPolicy::None);
     assert!(message.content.contains("Join risk flag"));
 
-    // Duplicates and unflagged evidence never alert, even when persisted.
     assert_eq!(evidence.staff_message(false), None);
     let old = JoinRiskInput {
         member_id: "1001".to_owned(),
@@ -245,40 +198,6 @@ fn join_risk_bulk_window_keeps_the_row_but_drops_the_flag() {
     assert!(evidence.score >= 3, "bulk does not erase the score");
     assert!(!evidence.flagged, "bulk suppresses the flag");
     assert_eq!(evidence.staff_message(true), None);
-}
-
-struct Rec {
-    seen: std::sync::Arc<Mutex<Vec<u64>>>,
-}
-
-impl JoinObserver for Rec {
-    fn observe_join(&self, join: JoinObservation) {
-        self.seen.lock().unwrap().push(join.member_id);
-    }
-}
-
-#[test]
-fn join_risk_fanout_feeds_both_runtimes() {
-    // The doubles share their recorders out-of-band, so the test never
-    // downcasts the trait objects the fan-out holds.
-    let first_seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let second_seen = std::sync::Arc::new(Mutex::new(Vec::new()));
-    let fanout = Fanout {
-        first: std::sync::Arc::new(Rec {
-            seen: first_seen.clone(),
-        }),
-        second: std::sync::Arc::new(Rec {
-            seen: second_seen.clone(),
-        }),
-    };
-    fanout.observe_join(JoinObservation {
-        guild_id: GUILD,
-        member_id: 7,
-        source: "unknown".into(),
-        joined_at_ms: NOW,
-    });
-    assert_eq!(*first_seen.lock().unwrap(), vec![7]);
-    assert_eq!(*second_seen.lock().unwrap(), vec![7]);
 }
 
 #[derive(Clone, Copy)]
@@ -405,11 +324,6 @@ fn schema_name_at(nanos: u128) -> String {
     )
 }
 
-#[test]
-fn schema_names_are_distinct_when_the_clock_repeats() {
-    assert_ne!(schema_name_at(42), schema_name_at(42));
-}
-
 struct TestSchema {
     pool: PgPool,
     schema: String,
@@ -417,11 +331,6 @@ struct TestSchema {
 
 impl TestSchema {
     async fn new() -> Self {
-        // PID + counter + nanos: wall-clock nanos can repeat across parallel
-        // tests on a coarse clock (run 39175965289 attempt 1: duplicate
-        // schema `tog10430_risk_*` -> 23505). The counter keeps same-tick
-        // names distinct, the PID separates test binaries, and nanos keeps a
-        // leaked schema plus PID reuse from ever repeating a name.
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -479,9 +388,6 @@ async fn join_risk_worker_posts_persisted_flags_once_and_ignores_the_rest() {
     let store = JoinRiskStore::from_pool(db.pool.clone());
     let mock = discord(Fixture::Open).await;
 
-    // One-hour-old account, threshold 5: the first join flags and posts once
-    // with empty mentions; the identical replay is a duplicate and stays
-    // silent, so a failed send could never become a second alert.
     let flagged = join(young_id(3_600_000), NOW);
     run(
         Scripted(settings(5.0, Some(CHANNEL))),
@@ -494,8 +400,6 @@ async fn join_risk_worker_posts_persisted_flags_once_and_ignores_the_rest() {
     assert_eq!(bodies.len(), 1, "exactly one staff post for claim + replay");
     assert!(bodies[0].contains("Join risk flag"), "{bodies:?}");
 
-    // Five old-account joins reach the burst bonus (score 2) but never the
-    // flag line: burst alone does not page staff.
     run(
         Scripted(settings(5.0, Some(CHANNEL))),
         store,

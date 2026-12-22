@@ -25,7 +25,6 @@ type Admission = {
 };
 
 type Observation = { lease: Window; running: boolean };
-// Reuse the protected absence adapter's 256 KiB cap and strict JSON decoding.
 type DiscordGet = (url: string, token: string, signal: AbortSignal) => Promise<unknown>;
 
 function moderationId(value: string): boolean {
@@ -43,9 +42,6 @@ function sameLease(a: Window, b: Window, now: number): boolean {
     && a.expiresAt - a.acquiredAt <= MAX_STAGING_USE_MS;
 }
 
-/** Dormant preflight. The protected DO must hold its ownership gate and supply
- * current authoritative lease/stopped reads and its bounded Discord GET adapter.
- * This result can be persisted as baseline evidence; it grants no boot or write. */
 export async function admitStagingAutomod(
   input: Admission, env: BootEnv, observe: () => Promise<Observation>, get: DiscordGet,
   now = Date.now,

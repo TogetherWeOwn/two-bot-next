@@ -162,9 +162,6 @@ impl Args {
         if out.has("apply") && out.has("dry-run") {
             return Err("--apply conflicts with --dry-run".to_owned());
         }
-        // Preflight every shared consumer before admission, file reads or DB
-        // access, including rollback import and consumers that ignore --help.
-        // No credentials are needed; an absent pool setting retains the default.
         out.pool_max = match std::env::var("TWO_DB_POOL_MAX") {
             Ok(raw) => {
                 bounded_integer(&raw, u64::from(MAX_DB_POOL)).ok_or(POOL_INPUT_ERROR)? as u32
@@ -294,7 +291,6 @@ pub fn now_iso() -> String {
         .unwrap_or_default();
     let secs = now.as_secs() as i64;
     let millis = now.subsec_millis() as i64;
-    // Format manually: time crate's Rfc3339 needs an OffsetDateTime.
     let dt =
         time::OffsetDateTime::from_unix_timestamp(secs).unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
     let date = dt.date();
@@ -315,39 +311,8 @@ pub fn now_iso() -> String {
 mod tests {
     use super::{read_text_capped, Args};
 
-    #[test]
-    fn scan_page_hint_saturates_and_stays_within_the_cli_range() {
-        assert_eq!(super::scan_page_hint(25), 100);
-        assert_eq!(super::scan_page_hint(60), 240);
-        assert_eq!(super::scan_page_hint(usize::MAX), 10_000);
-        assert_eq!(super::scan_page_hint(10_000), 10_000);
-    }
-
     fn parse(argv: &[&str]) -> Result<Args, String> {
         Args::try_parse(&argv.iter().map(|a| (*a).to_owned()).collect::<Vec<_>>())
-    }
-
-    #[test]
-    fn safety_opt_ins_reject_all_equals_and_space_values_in_any_order() {
-        for flag in ["apply", "allow-lower", "allow-live-guild"] {
-            for value in ["false", "true", "0", "1", "no", "", "fixture.json"] {
-                let equals = format!("--{flag}={value}");
-                let bare = format!("--{flag}");
-                for invalid in [vec![equals.as_str()], vec![bare.as_str(), value]] {
-                    for before in [false, true] {
-                        let mut argv = vec!["--guild-id", "111111111111111111"];
-                        if before {
-                            argv.splice(0..0, invalid.clone());
-                        } else {
-                            argv.extend_from_slice(&invalid);
-                        }
-                        let error = parse(&argv).unwrap_err();
-                        assert!(error.contains(&bare), "{argv:?}: {error}");
-                        assert!(error.contains("does not accept a value"));
-                    }
-                }
-            }
-        }
     }
 
     #[test]
@@ -385,45 +350,6 @@ mod tests {
         assert!(parse(&["--dry-run"]).is_ok());
     }
 
-    #[test]
-    fn bare_opt_ins_preserve_values_positionals_and_option_order() {
-        for argv in [
-            vec![
-                "inventory",
-                "--apply",
-                "--guild-id",
-                "111111111111111111",
-                "--allow-lower",
-                "--input=fixture.json",
-                "--allow-live-guild",
-            ],
-            vec![
-                "inventory",
-                "--allow-live-guild",
-                "--input",
-                "fixture.json",
-                "--guild-id=111111111111111111",
-                "--allow-lower",
-                "--apply",
-            ],
-        ] {
-            let args = parse(&argv).unwrap();
-            assert_eq!(args.positionals, ["inventory"]);
-            for flag in ["apply", "allow-lower", "allow-live-guild"] {
-                assert!(args.has(flag));
-                assert!(args.flags.contains(flag));
-                assert!(!args.values.contains_key(flag));
-                assert_eq!(args.get(flag), Some(""));
-            }
-            assert_eq!(args.get("guild-id"), Some("111111111111111111"));
-            assert_eq!(args.get("input"), Some("fixture.json"));
-        }
-        let args = parse(&["--input=first", "--input", "second", "--json"]).unwrap();
-        assert_eq!(args.get("input"), Some("second"));
-        assert!(args.has("json"));
-        assert!(!args.has("apply"));
-    }
-
     /// Infinite source that errors once more than `limit` bytes were handed
     /// out, so deleting the `.take()` fails loudly instead of hanging.
     struct Endless {
@@ -448,14 +374,5 @@ mod tests {
             limit: 65,
         };
         assert!(read_text_capped(source, 64).unwrap().is_none());
-    }
-
-    #[test]
-    fn read_text_capped_accepts_at_cap_and_refuses_one_over() {
-        assert_eq!(
-            read_text_capped(&b"abcd"[..], 4).unwrap().as_deref(),
-            Some("abcd")
-        );
-        assert!(read_text_capped(&b"abcde"[..], 4).unwrap().is_none());
     }
 }

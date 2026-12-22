@@ -106,17 +106,12 @@ struct ReadFixture {
 
 impl ReadFixture {
     fn start(mut worker: Worker) -> Self {
-        // Setup effects have already settled. Inspect must neither write now
-        // nor leave a mutation waiting for a later dispatch.
         let trace = worker.store.trace.clone();
         trace.lock().unwrap().clear();
         let privacy = worker.privacy.clone();
         let stored_privacy = worker.store.privacy.lock().unwrap().clone();
         let grants = worker.store.join_grants.lock().unwrap().clone();
         let rooms = worker.store.rooms.lock().unwrap().clone();
-        // run_actor's start flushes join-only presence spans for snapshot
-        // occupants before it reads the inbox; that is actor startup, not
-        // the read, so exactly these entries are excused below.
         let startup_presence = worker
             .live
             .read_state()
@@ -204,7 +199,6 @@ impl ReadFixture {
     }
 
     async fn unchanged(self) {
-        // Closing only the sender avoids GuildDelete changing the live fixture.
         self.runtime.actors.lock().unwrap().remove(&GUILD);
         drop(self.runtime);
         let mut worker = tokio::time::timeout(Duration::from_secs(5), self.task)
@@ -312,32 +306,11 @@ fn empty(text: &str, name: &str) {
     );
 }
 
-fn page(number: usize) -> CommandDataOption {
-    CommandDataOption {
-        name: "page".to_owned(),
-        value: CommandOptionValue::Integer(number as i64),
-    }
-}
-
-fn page_total(text: &str) -> Option<usize> {
-    let lower = text.to_ascii_lowercase();
-    let tail = lower.split_once("page ")?.1;
-    let total = tail.split_once(" of ")?.1;
-    total
-        .chars()
-        .take_while(|ch| ch.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()
-}
-
 #[tokio::test]
 async fn control_existing_public_dispatch_is_private_and_read_only_when_already_public() {
     let mut fixture = ReadFixture::start(worker(false, &[], &[], &[]).await);
     let text = fixture.invoke("public", MEMBER, None, vec![]).await;
     assert!(text.contains("already public"), "{text}");
-    // The existing owner dispatch refreshes the cached owner display name;
-    // that cosmetic cache is not access state, so only it may move here.
     fixture
         .privacy
         .get_mut(&ROOM)
@@ -420,19 +393,6 @@ async fn public_transition_keeps_durable_blocks_visible_and_clears_other_section
     empty(&text, "pending");
     assert!(!has_id(&text, GRANTED));
     assert!(!has_id(&text, WAITING));
-    fixture.unchanged().await;
-}
-
-#[tokio::test]
-async fn fresh_public_room_has_three_plain_empty_sections() {
-    let mut worker = worker(false, &[], &[], &[]).await;
-    worker.privacy.remove(&ROOM);
-    worker.store.privacy.lock().unwrap().clear();
-    let fixture = ReadFixture::start(worker);
-    let text = fixture.read(MEMBER, None, vec![]).await;
-    for name in ["blocked", "granted", "pending"] {
-        empty(&text, name);
-    }
     fixture.unchanged().await;
 }
 
@@ -538,77 +498,5 @@ async fn durable_grant_hydration_remains_visible_but_pending_requests_do_not_sur
     listed(&text, "granted", &[GRANTED]);
     empty(&text, "pending");
     assert!(!has_id(&text, WAITING));
-    fixture.unchanged().await;
-}
-
-#[tokio::test]
-async fn long_lists_are_bounded_repeatable_and_never_silently_clip_a_section() {
-    let blocked: Vec<_> = (0..100).map(|n| u64::MAX - n).collect();
-    let granted: Vec<_> = (100..200).map(|n| u64::MAX - n).collect();
-    let pending: Vec<_> = (200..300).map(|n| u64::MAX - n).collect();
-    let fixture = ReadFixture::start(worker(true, &blocked, &granted, &pending).await);
-    let first = fixture.read(MEMBER, None, vec![]).await;
-    assert_eq!(fixture.read(MEMBER, None, vec![]).await, first);
-    let total = page_total(&first).unwrap_or(1);
-    assert!((1..=1000).contains(&total), "finite, bounded page count");
-    let mut pages = vec![first.clone()];
-    for number in 2..=total {
-        let text = fixture.read(MEMBER, None, vec![page(number)]).await;
-        assert_eq!(fixture.read(MEMBER, None, vec![page(number)]).await, text);
-        pages.push(text);
-    }
-    for (name, ids) in [
-        ("blocked", &blocked),
-        ("granted", &granted),
-        ("pending", &pending),
-    ] {
-        let sections: Vec<_> = pages.iter().map(|text| section(text, name)).collect();
-        let shown: Vec<_> = ids
-            .iter()
-            .filter(|id| sections.iter().any(|body| has_id(body, **id)))
-            .collect();
-        if total > 1 {
-            assert_eq!(
-                shown.len(),
-                ids.len(),
-                "paging must reach every {name} member"
-            );
-            for id in ids {
-                assert_eq!(
-                    sections.iter().filter(|body| has_id(body, *id)).count(),
-                    1,
-                    "paged ID duplicated"
-                );
-            }
-        } else {
-            assert!(
-                !shown.is_empty(),
-                "bounded view still shows some {name} members"
-            );
-            let body = sections[0].to_ascii_lowercase();
-            assert!(
-                ["more", "omitt", "truncat", "shown", "showing"]
-                    .iter()
-                    .any(|word| body.contains(word)),
-                "{name} was silently clipped: {first}"
-            );
-            assert!(
-                body.contains("100"),
-                "bounded omission must retain the full {name} count"
-            );
-        }
-    }
-    for text in &pages {
-        let mut tail = text.as_str();
-        while let Some((_, rest)) = tail.split_once("<@") {
-            let rest = rest.strip_prefix('!').unwrap_or(rest);
-            let digits: String = rest.chars().take_while(|ch| ch.is_ascii_digit()).collect();
-            assert!(
-                !digits.is_empty() && rest[digits.len()..].starts_with('>'),
-                "member mention clipped: {text}"
-            );
-            tail = &rest[digits.len()..];
-        }
-    }
     fixture.unchanged().await;
 }

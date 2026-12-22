@@ -94,11 +94,6 @@ fn blocklist() -> HashSet<String> {
     ["222222222222222222".to_owned()].into()
 }
 
-// ── Lean loopback double ──────────────────────────────────────────────
-// Scripted HTTP server: replays a response queue (status + headers + body)
-// while recording every request's method and path. Same shape as the sibling
-// backfill suites; defined here because integration targets share no code.
-
 #[derive(Debug, Clone)]
 struct FakeResponse {
     status: u16,
@@ -280,11 +275,6 @@ async fn fetch_family_page(exec: &ActionExecutor, path: &str) -> serde_json::Val
     data
 }
 
-// ── Disposable-DB fixture ────────────────────────────────────────────
-// Same isolation shape as the sibling backfill suites: agent-testdb or a CI
-// service container only, agent_test identity, per-test schema,
-// DATABASE_URL never consulted.
-
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
 struct Fixture {
@@ -305,8 +295,6 @@ impl Fixture {
             "test containers only"
         );
         assert_eq!(options.get_username(), "agent_test", "test identity only");
-        // Threat-model F6: tests opt into `LocalOnly` explicitly rather than
-        // inheriting the process `TWO_DATABASE_TLS` value.
         let admin = two_bot_store::connect_pool_with_tls(
             &url,
             two_bot_core::database_tls::TlsPolicy::LocalOnly,
@@ -353,7 +341,6 @@ impl Fixture {
 
     async fn finish(self) {
         self.pool.close().await;
-        // Only schemas created by this fixture; never shared tables or roles.
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
             self.schema
@@ -439,10 +426,6 @@ async fn apply_ban_page(
     (stored, skipped)
 }
 
-// (1+2) Bans page through the observed client with an after-cursor — a route
-// 429 first, so the test also proves header-driven sleep-then-retry on the
-// family path — then blocklisted users skip per-user rows while aggregates
-// keep counting them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
 async fn bans_fetch_applies_blocklist_and_counts_everyone() {
@@ -510,8 +493,6 @@ async fn bans_fetch_applies_blocklist_and_counts_everyone() {
     f.finish().await;
 }
 
-// (1+3) Invite metadata through the observed client persists as
-// ids/timestamps/counts only: codes, snowflakes, uses caps and stamps.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
 async fn invite_rows_hold_metadata_only() {
@@ -597,9 +578,6 @@ async fn invite_rows_hold_metadata_only() {
     f.finish().await;
 }
 
-// (1+3) Onboarding through the observed client persists as ids/enums/counts
-// only: prompt ids, prompt types, toggles and option counts — never prompt
-// titles, descriptions or response text (privacy tripwire).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
 async fn onboarding_rows_hold_ids_enums_metadata_only() {
@@ -710,7 +688,6 @@ async fn onboarding_rows_hold_ids_enums_metadata_only() {
             "single_select",
         ]
     );
-    // Option counts survive; titles never touch the database.
     let options: Vec<(String, i64)> = sqlx::query_as(
         "SELECT prompt_id, options_count FROM backfill_onboarding_prompts ORDER BY 1",
     )
@@ -729,9 +706,6 @@ async fn onboarding_rows_hold_ids_enums_metadata_only() {
     f.finish().await;
 }
 
-// (4) Crash-restart resumes each family's catch-up from its persisted cursor:
-// the bans page after the restart starts from the persisted after-cursor
-// (never from zero) and re-ingesting never duplicates per-user rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
 async fn bans_invites_onboarding_resume_continues_from_persisted_cursors() {
@@ -751,7 +725,6 @@ async fn bans_invites_onboarding_resume_continues_from_persisted_cursors() {
     let exec = family_executor(&mock.origin());
 
     let f = Fixture::new().await;
-    // First window: fetch from the persisted cursor and checkpoint the floor.
     put_cursor(&f.pool, "bans", "111111111111111111").await;
     put_cursor(&f.pool, "invites", "abc123").await;
     put_cursor(&f.pool, "onboarding", "observed").await;
@@ -767,11 +740,9 @@ async fn bans_invites_onboarding_resume_continues_from_persisted_cursors() {
     apply_ban_page(&f.pool, GUILD, &entries1, &blocklist()).await;
     put_cursor(&f.pool, "bans", "222222222222222222").await;
 
-    // Crash: drop the pool; only durable state survives.
     let mut f = f;
     f.restart_pool().await;
 
-    // Resume: every family continues from its persisted cursor.
     assert_eq!(
         get_cursor(&f.pool, "bans").await,
         Some("222222222222222222".to_owned()),
@@ -799,7 +770,6 @@ async fn bans_invites_onboarding_resume_continues_from_persisted_cursors() {
     .await;
     let entries2: Vec<serde_json::Value> = page2.as_array().expect("ban page").clone();
     apply_ban_page(&f.pool, GUILD, &entries2, &blocklist()).await;
-    // Re-ingesting page 1 after the restart must not duplicate rows.
     apply_ban_page(&f.pool, GUILD, &entries1, &blocklist()).await;
 
     let seen = mock.requests();
@@ -821,9 +791,6 @@ async fn bans_invites_onboarding_resume_continues_from_persisted_cursors() {
     .fetch_one(&f.pool)
     .await
     .unwrap();
-    // Page 1 (2 seen, 1 skipped) + page 2 (1 seen) + page-1 replay (2 seen,
-    // 1 skipped): per-user rows stay deduplicated while aggregates count
-    // every observation.
     assert_eq!(counts, (5, 2));
 
     mock.shutdown().await;

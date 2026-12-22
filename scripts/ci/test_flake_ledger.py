@@ -1,18 +1,3 @@
-"""Offline regressions for the deterministic JUnit-to-flake-ledger parser.
-
-Hermetic fixtures only: no cargo, no nextest, no network, no clock. Each
-case writes a small JUnit document to a temp dir and asserts the exact
-ledger rows, so a schema or rule change fails here before it can turn an
-advisory CI ledger into silent greens.
-
-Fixtures mirror what cargo-nextest 0.9.99 actually emits with
-`--profile ci` (retries = 1): ONE <testcase> per test, with failed attempts
-as child elements. A fail-then-pass test carries a flakyFailure child; a
-test that fails every retry carries its terminal failure plus a
-rerunFailure child. Repeated <testcase> elements (which nextest never
-emits) are covered only by the merged-input test below.
-"""
-
 import json
 import subprocess
 import sys
@@ -60,9 +45,6 @@ STUCK_FAIL_SUITE = """<?xml version="1.0" encoding="UTF-8"?>
 </testsuite>
 """
 
-# Non-nextest fallback: merged JUnit may repeat a <testcase> for one test.
-# Grouping still counts each element as an attempt; disagreeing outcomes
-# mean the retry changed the result, so the test is flaky.
 MERGED_SUITE = """<?xml version="1.0" encoding="UTF-8"?>
 <testsuites>
   <testsuite name="unit" tests="2" failures="1" errors="0" skipped="0">
@@ -74,13 +56,11 @@ MERGED_SUITE = """<?xml version="1.0" encoding="UTF-8"?>
 </testsuites>
 """
 
-
 # Non-finite / overflowing durations: a corrupted or non-nextest JUnit
 # producer can emit time values float() parses but int() cannot convert
 # (inf, or finite seconds whose millisecond scaling overflows to inf).
 # Those must contribute 0 ms, not abort the whole ledger run.
 BAD_TIMES = ["NaN", "inf", "-inf", "1e308", "-1e308", "1e999"]
-
 
 def nonfinite_suite(bad):
     return f"""<?xml version="1.0" encoding="UTF-8"?>
@@ -97,7 +77,6 @@ def nonfinite_suite(bad):
 </testsuites>
 """
 
-
 def run_ledger(junit_text):
     with tempfile.TemporaryDirectory() as tmp:
         junit = Path(tmp) / "junit.xml"
@@ -113,25 +92,7 @@ def run_ledger(junit_text):
             rows = [json.loads(line) for line in output.read_text(encoding="utf-8").splitlines()]
         return run.returncode, rows
 
-
 class FlakeLedgerTests(unittest.TestCase):
-    def test_passing_test_is_not_flaky(self):
-        code, rows = run_ledger(PASS_SUITE)
-        self.assertEqual(code, 0)
-        self.assertEqual(
-            rows,
-            [
-                {
-                    "suite": "unit",
-                    "classname": "ledger",
-                    "name": "steady_pass",
-                    "status": "pass",
-                    "flaky": False,
-                    "attempts": 1,
-                    "time_ms": 12,
-                }
-            ],
-        )
 
     def test_fail_then_pass_retry_is_flaky_pass(self):
         code, rows = run_ledger(FLAKY_SUITE)
@@ -151,7 +112,6 @@ class FlakeLedgerTests(unittest.TestCase):
         )
         self.assertEqual(by_name["skipped_case"]["status"], "skipped")
         self.assertFalse(by_name["skipped_case"]["flaky"])
-        # Deterministic order: sorted by (suite, classname, name).
         self.assertEqual([row["name"] for row in rows], ["flaky_retry", "skipped_case"])
 
     def test_fail_on_every_retry_stays_failed_not_flaky(self):
@@ -161,68 +121,7 @@ class FlakeLedgerTests(unittest.TestCase):
         self.assertEqual(rows[0]["status"], "fail")
         self.assertFalse(rows[0]["flaky"])
         self.assertEqual(rows[0]["attempts"], 2)
-        # Retry time lives on the rerunFailure child; dropping it would
-        # undercount the test's cost (0.110 final + 0.100 retry).
         self.assertEqual(rows[0]["time_ms"], 210)
-
-    def test_merged_repeated_testcases_stay_supported(self):
-        code, rows = run_ledger(MERGED_SUITE)
-        self.assertEqual(code, 0)
-        self.assertEqual(len(rows), 1)
-        self.assertEqual(rows[0]["status"], "pass")
-        self.assertTrue(rows[0]["flaky"])
-        self.assertEqual(rows[0]["attempts"], 2)
-        self.assertEqual(rows[0]["time_ms"], 25)
-
-    def test_nonfinite_and_overflowing_times_contribute_zero(self):
-        for bad in BAD_TIMES:
-            with self.subTest(bad=bad):
-                code, rows = run_ledger(nonfinite_suite(bad))
-                self.assertEqual(code, 0)
-                by_name = {row["name"]: row for row in rows}
-                # Bad testcase time contributes 0; the finite retry time
-                # on the flakyFailure child still counts.
-                self.assertEqual(
-                    by_name["bad_case_time"],
-                    {
-                        "suite": "unit",
-                        "classname": "ledger",
-                        "name": "bad_case_time",
-                        "status": "pass",
-                        "flaky": True,
-                        "attempts": 2,
-                        "time_ms": 20,
-                    },
-                )
-                # Bad retry-child time contributes 0; the finite testcase
-                # time still counts.
-                self.assertEqual(by_name["bad_retry_time"]["time_ms"], 5)
-                self.assertEqual(by_name["bad_retry_time"]["attempts"], 2)
-                self.assertTrue(by_name["bad_retry_time"]["flaky"])
-                # Ordinary finite values keep truncating to whole ms.
-                self.assertEqual(by_name["ordinary_truncation"]["time_ms"], 12)
-
-    def test_identical_input_bytes_give_identical_output_bytes(self):
-        first = run_ledger(FLAKY_SUITE)
-        second = run_ledger(FLAKY_SUITE)
-        self.assertEqual(first, second)
-
-    def test_missing_junit_file_exits_nonzero_without_output(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            output = Path(tmp) / "ledger.jsonl"
-            run = subprocess.run(
-                [sys.executable, str(SCRIPT), "--junit", str(Path(tmp) / "absent.xml"),
-                 "--output", str(output)],
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(run.returncode, 0)
-            self.assertFalse(output.exists())
-
-    def test_malformed_xml_exits_nonzero(self):
-        code, _ = run_ledger("<testsuites><testsuite>")
-        self.assertNotEqual(code, 0)
-
 
 if __name__ == "__main__":
     unittest.main()

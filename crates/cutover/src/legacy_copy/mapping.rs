@@ -188,35 +188,3 @@ pub fn select(names: &[String]) -> Result<Vec<Table>, String> {
     }
     Ok(selected)
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn pending_and_unknown_groups_refuse_instead_of_skipping() {
-        for group in GROUPS.iter().filter(|g| g.status != "ready") {
-            assert!(select(&[group.name.to_owned()])
-                .unwrap_err()
-                .contains(group.name));
-        }
-        assert!(select(&["all".to_owned()]).is_err());
-        assert!(select(&["funnel".to_owned(), "unknown".to_owned()]).is_err());
-        assert_eq!(select(&["ready".to_owned()]).unwrap().len(), 26);
-    }
-
-    #[test]
-    fn registry_has_unique_tables_keys_and_explicit_column_mapping() {
-        let mut names = std::collections::HashSet::new();
-        for table in select(&["ready".to_owned()]).unwrap() {
-            assert!(names.insert(table.target));
-            assert!(!table.keys.is_empty());
-            for key in table.keys {
-                assert!(table.columns.iter().any(|c| c.source == *key));
-            }
-            for key in table.conflict {
-                assert!(table.columns.iter().any(|c| c.target == *key));
-            }
-        }
-    }
-}

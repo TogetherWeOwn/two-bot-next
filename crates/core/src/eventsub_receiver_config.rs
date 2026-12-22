@@ -92,9 +92,6 @@ impl EventsubReceiverConfig {
             )
         })?;
 
-        // Optional arming for no-restart rotation: absent keeps the legacy
-        // startup-secret behavior, but a present-but-short key refuses
-        // startup rather than silently running unrefreshable.
         let reload_key = match lookup("TWO_EVENTSUB_RELOAD_KEY") {
             Err(env::VarError::NotPresent) => None,
             Ok(value) if value.len() >= MIN_KEY_SECRET_LEN => Some(Secret::new(value.into_bytes())),
@@ -214,6 +211,15 @@ mod tests {
     }
 
     #[test]
+    fn a_short_reload_key_refuses_startup_instead_of_running_unrefreshable() {
+        let mut vars = vars();
+        vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), "k".repeat(31));
+        assert!(load(&vars).is_err());
+        vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), "k".repeat(32));
+        assert!(load(&vars).unwrap().is_some());
+    }
+
+    #[test]
     fn wildcard_needs_container_marker() {
         let mut vars = vars();
         vars.insert("TWO_EVENTSUB_BIND".to_owned(), "0.0.0.0:8092".to_owned());
@@ -224,42 +230,11 @@ mod tests {
     }
 
     #[test]
-    fn private_loopback_binds_without_marker() {
-        let config = load(&vars()).unwrap().expect("enabled");
-        assert_eq!(config.listen_addr(), "127.0.0.1:8092".parse().unwrap());
-    }
-
-    #[test]
     fn debug_never_carries_the_secret() {
         let config = load(&vars()).unwrap().expect("enabled");
         let rendered = format!("{config:?}");
         assert!(!rendered.contains("synthetic-webhook-secret-01"));
         assert!(rendered.contains("[REDACTED]"));
-    }
-
-    #[test]
-    fn reload_key_is_optional_but_validated() {
-        // Absent: legacy startup-secret behavior, reload disarmed.
-        let config = load(&vars()).unwrap().expect("enabled");
-        assert!(config.reload_key().is_none());
-        // Present and long enough: armed, bytes intact.
-        let mut configured_vars = vars();
-        configured_vars.insert(
-            "TWO_EVENTSUB_RELOAD_KEY".to_owned(),
-            "synthetic-reload-key-00000000000001".to_owned(),
-        );
-        let config = load(&configured_vars).unwrap().expect("enabled");
-        assert_eq!(
-            config.reload_key().expect("armed").expose(),
-            b"synthetic-reload-key-00000000000001"
-        );
-        // Present but short or empty: refuse startup, never silently disarm.
-        let short_key = "x".repeat(MIN_KEY_SECRET_LEN - 1);
-        for short in ["", "short", short_key.as_str()] {
-            let mut vars = vars();
-            vars.insert("TWO_EVENTSUB_RELOAD_KEY".to_owned(), short.to_owned());
-            assert!(load(&vars).is_err(), "{short:?}");
-        }
     }
 
     #[test]

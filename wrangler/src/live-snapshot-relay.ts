@@ -17,11 +17,10 @@ let inFlight = 0;
 export type SnapshotScope = { keyId: string; guildId: string };
 
 interface OwnedReceiver {
-  // TwoBotContainer.owned also checks staging use.
   whileOwned<T>(operation: () => Promise<T>): Promise<T>;
   fence: Pick<OwnershipFence, "require">;
   deploymentId: string;
-  stampedDeploymentId: string; // Trusted dispatch metadata, never taken from the HTTPS request.
+  stampedDeploymentId: string;
   running(): boolean;
   fetch(request: Request, port: number): Promise<Response>;
 }
@@ -34,7 +33,6 @@ function decode(bytes: Uint8Array): unknown {
   }
 }
 
-/** The scope and receiver come from server state. The Bot owns HMAC, replay and read authorization. */
 export async function handleLiveSnapshotRelay(
   request: Request,
   clientKey: string,
@@ -96,14 +94,12 @@ export async function handleLiveSnapshotRelay(
       const snapshot = bytes === null ? null : decode(bytes);
       if (!isSnapshot(snapshot, scope.guildId)) return unavailable();
 
-      // Re-encode validated fields so ambiguous raw JSON never crosses the boundary.
       const encoded = new TextEncoder().encode(JSON.stringify(snapshot));
       if (encoded.byteLength > LIVE_SNAPSHOT_BYTES || signal.aborted) return unavailable();
       return new Response(encoded, {
         headers: withSecurityHeaders({ "content-type": "application/json", "cache-control": "no-store" }),
       });
     });
-    // Keep admission charged until the owned operation settles, even if the caller times out first.
     void pending.then(() => { inFlight--; }, () => { inFlight--; });
     const result = await boundRead(pending, signal);
     return signal.aborted ? unavailable() : result;

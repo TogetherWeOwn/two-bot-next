@@ -42,8 +42,6 @@ async function rehearsal(t: TestContext, acknowledgeStartup?: () => Promise<void
     expiresAt: Date.now() + 30_000, deploymentId, sha, expectedEpoch: epoch }, identity,
   async () => {}, async () => {}, Date.now(), AUTOMOD_STAGING_PURPOSE);
 
-  // Publication precedes the rehearsal. Seed its verified receipt through the
-  // same journal API used by the existing protected caller fixtures.
   const publishBefore = issuedLease.expiresAt - 5_000;
   const published = { ...intent, lease: issuedLease, publishBefore };
   await journal.persistIntent(published, async () => ({ lease: issuedLease, publishBefore, baselineAbsent: true }));
@@ -59,7 +57,6 @@ async function rehearsal(t: TestContext, acknowledgeStartup?: () => Promise<void
   const env = { ...publication.env, STAGING_RUNTIME_POLICY: "bounded", CONTAINER_RELEASE: sha,
     CF_VERSION_METADATA: { id: deploymentId }, OWNERSHIP_CONTROL_TOKEN: "synthetic".repeat(4) };
   const authority = { storage, env, staging, identity: async () => identity,
-    // All callee actions in the fixture are awaited serially.
     exclusive: <T>(operation: () => Promise<T>) => operation() };
   const effects: ProtectedAutomodEffects = {
     enabled: true,
@@ -170,14 +167,12 @@ test("startup approved before expiry cannot reach the private invoker at expiry"
   });
   const run = h.run(true, readInventory);
   try {
-    // The authority adapter and Worker have admitted startup before this read.
     const signal = await Promise.race([queued.promise, run.then(() => undefined)]);
     assert.ok(signal, "startup must reach the inventory read before expiry");
     assert.equal(h.invoke.mock.callCount(), 0);
     t.mock.timers.setTime(expiresAt);
     assert.equal(signal.aborted, false);
   } finally {
-    // Supply a fresh observation for the exact original pin.
     pending.resolve(h.observe());
   }
 
@@ -219,8 +214,6 @@ test("a replacement Worker version cannot recover after the private startup resu
   await h.loseStartupAndHold(readInventory);
   assert.equal(readInventory.mock.callCount(), 1);
 
-  // A fresh recovery-only caller has no cached pin. Its independent recovery
-  // approval still names the original lease.
   assert.deepEqual(await h.run(false, readInventory), { verdict: "failed", start: false, recover: false });
   assert.equal(readInventory.mock.callCount(), 2);
   assert.equal(h.invoke.mock.callCount(), 0);
@@ -242,15 +235,12 @@ test("a deployment observation arriving after the recovery deadline cannot relea
     assert.deepEqual(await run, { verdict: "failed", start: false, recover: false });
     assert.equal(signal.aborted, true);
   } finally {
-    // The late observation is otherwise fresh and matches the original pin.
     pending.resolve(h.observe());
     await setImmediate();
   }
   assert.equal(h.invoke.mock.callCount(), 0);
   await h.assertHeld();
 
-  // A fresh recovery-only caller with timely evidence for the same pin can
-  // reconcile the hold that the timed-out caller left behind.
   assert.deepEqual(await h.run(false), { verdict: "failed", start: false, recover: true });
   assert.deepEqual(h.invoke.mock.calls.map(({ arguments: [pin, call] }) => ({ pin, call })), [
     { pin: h.pin, call: { action: "recover", issuedLease: h.issuedLease } },
@@ -263,8 +253,6 @@ test("the original deployment reconciles and releases the original lease after s
   const readInventory = t.mock.fn<Providers["readInventory"]>(async () => {
     const original = h.observe();
     if (Date.now() < h.issuedLease.expiresAt) return original;
-    // A new Container rollout can keep the same Worker version. Within this
-    // caller the recovery still uses the pin frozen before startup.
     return { ...original, container: { ...original.container, rollout_id: "66666666-6666-6666-6666-666666666666" } };
   });
 
@@ -285,8 +273,6 @@ test("protected AutoMod requires terminal readback of the exact rehearsed comman
       const originalRequest = h.effects.request;
       const terminalReads: string[] = [];
       const request = t.mock.method(h.effects, "request", async (url: string, init: RequestInit) => {
-        // The delete and its own verification have already succeeded. Vary
-        // only the journal's separate terminal read of the scoped registry.
         if (init.method === "GET" && h.effectsTaken.includes("absent")) {
           if (url === list) {
             terminalReads.push(url);
