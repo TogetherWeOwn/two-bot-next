@@ -450,9 +450,10 @@ def terminal_record(row: object, actor: str, application: str) -> tuple[str, dat
 
 
 def verify_player_exits_once_settled(namespace: str, application: str, attempts: int = 3) -> None:
+    known: set[str] = set()
     for attempt in range(attempts):
         try:
-            return verify_player_exits(namespace, application)
+            return verify_player_exits(namespace, application, known)
         except Settling as settling:
             wait = (settling.ready_at - datetime.now(timezone.utc)).total_seconds()
             if attempt == attempts - 1 or wait > INACTIVE_SETTLED.total_seconds():
@@ -461,9 +462,13 @@ def verify_player_exits_once_settled(namespace: str, application: str, attempts:
             time.sleep(max(wait, 0) + 1)
 
 
-def verify_player_exits(namespace: str, application: str) -> None:
+def verify_player_exits(namespace: str, application: str, known: set[str] | None = None) -> None:
+    """Require a current exit record for every player that Cloudflare stores or lists, and for every player already in `known`.
+
+    New players join `known`, so none is forgotten when it leaves Cloudflare's lists while the caller waits for another one."""
+    known = set() if known is None else known
+    present = set()
     objects = inventory(f"/workers/durable_objects/namespaces/{namespace}/objects", "cursor", "cursor", "limit")
-    known = set()
     seen = set()
     for obj in objects:
         actor = obj.get("id")
@@ -472,7 +477,7 @@ def verify_player_exits(namespace: str, application: str) -> None:
             raise Refused("Cloudflare staging MusicBot namespace inventory is malformed")
         seen.add(actor)
         if stored:
-            known.add(actor)
+            present.add(actor)
 
     path = f"/containers/applications/{application}"
     listed = {}
@@ -480,19 +485,27 @@ def verify_player_exits(namespace: str, application: str) -> None:
         actor = row.get("id")
         if not isinstance(actor, str) or not OBJECT_ID.fullmatch(actor) or actor in listed:
             raise Refused("Cloudflare staging player instance inventory is malformed")
-        listed[actor] = terminal_record(row, actor, application)
-    known.update(listed)
-    if not known:
+        listed[actor] = row
+    present.update(listed)
+    if not present:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
+    known.update(present)
+    exits = {actor: terminal_record(row, actor, application) for actor, row in listed.items()}
     missing = 0
     for actor in sorted(known):
         try:
-            latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
+            current = terminal_record(cloudflare_evidence(f"{path}/instances/{actor}").get("result"), actor, application)
         except NotFound:
             missing += 1
             continue
-        current = terminal_record(latest, actor, application)
-        previous = listed.get(actor)
+        except Settling as settling:
+            # A wait cannot supply the record that another player lacks, or put this one back in Cloudflare's lists.
+            if missing:
+                continue
+            if actor not in present:
+                raise Refused(str(settling)) from None
+            raise
+        previous = exits.get(actor)
         if (current[0] == "inactive" or (previous and previous[0] == "inactive")) and current != previous:
             raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
         if previous and current[1] < previous[1]:
