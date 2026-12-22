@@ -179,6 +179,15 @@ def discord_says(*headers, body=b'{"id":"%s"}' % PLAYER_APP.encode(), status=200
     return {"discord": {PLAYER: says(body, *headers, status=status)}}
 
 
+def discord_chunks(*headers, sizes=(b"1b",), end=b"\r\n", last=b"0\r\n\r\n"):
+    """The same change with a chunked answer. By default its one chunk of 27 bytes and its ending are complete."""
+    whole, body = b'{"id":"%s"}' % PLAYER_APP.encode(), b""
+    for size in sizes:
+        part, whole = whole[:int(size, 16)], whole[int(size, 16):]
+        body += size + b"\r\n" + part + end
+    return discord_says("Transfer-Encoding: chunked", *headers, body=body + last)
+
+
 def app(app_id, slot=1, kind="plain_text"):
     return {"name": f"MUSIC_BOT_APP_{slot}", "type": kind, "text": app_id}
 
@@ -252,6 +261,19 @@ QUALIFICATIONS = {
     "Discord's answer is a list": (discord_says(body=b'[["id","%s"]]' % PLAYER_APP.encode()), "Discord did not say"),
     "Discord's answer does not declare its length": (discord_says("X-Other: canary"), "Discord did not say"),
     "Discord's answer declares two lengths": (discord_says("Content-Length: 27", "Content-Length: 28"), "Discord did not say"),
+    "Discord's answer repeats its length": (discord_says("Content-Length: 27", "Content-Length: 27"), "Discord did not say"),
+    "Discord's answer has a length and another coding": (
+        discord_says("Content-Length: 27", "Transfer-Encoding: identity"), "Discord did not say"),
+    "Discord's answer has a length and a broken chunked header": (
+        discord_says("Content-Length: 27", "Transfer-Encoding : chunked"), "Discord did not say"),
+    "Discord's answer comes in two chunks": (discord_chunks(sizes=(b"9", b"12")), None),
+    "Discord's chunks lack the final blank line": (discord_chunks(last=b"0\r\n"), "Discord did not say"),
+    "Discord's chunks stop inside a trailer": (discord_chunks(last=b"0\r\nX-Other: canary\r\n"), "Discord did not say"),
+    "Discord's chunks come with a length": (discord_chunks("Content-Length: 27"), "Discord did not say"),
+    "Discord's chunks come with a broken length header": (discord_chunks("Content-Length : 5"), "Discord did not say"),
+    "Discord's chunks are declared twice": (discord_chunks("Transfer-Encoding: chunked"), "Discord did not say"),
+    "Discord's chunk size is not plain hex": (discord_chunks(sizes=(b"0x1b",)), "Discord did not say"),
+    "Discord's chunk lacks its line end": (discord_chunks(end=b"##"), "Discord did not say"),
     "Discord's answer is partial": (discord_says(status=206), "Discord did not say"),
     "Discord's answer names two apps": (
         discord_says(body=b'{"id":"%s","id":"%s"}' % (PRODUCTION_APP.encode(), PLAYER_APP.encode())), "Discord did not say"),
