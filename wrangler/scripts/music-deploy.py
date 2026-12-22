@@ -72,11 +72,16 @@ PRODUCTION_TITLE = re.compile(r"music (release|production|drain) ([0-9a-f]{40})"
 # with no start time and no location, and the staging rollout that follows every
 # qualification run leaves exactly that.
 INACTIVE_SETTLED = timedelta(minutes=10)
-REFUSED_EXIT_EVIDENCE = "a staging music player is active or lacks current exit evidence"
+# Every state Cloudflare documents for a container instance.
+INSTANCE_STATES = ("provisioning", "running", "failed", "stopping", "stopped", "unhealthy", "inactive", "unknown")
 
 
 class Refused(Exception):
     pass
+
+
+class NotFound(Refused):
+    """Cloudflare answered 404. For a player that is a missing record, never an exit."""
 
 
 class Settling(Refused):
@@ -307,21 +312,24 @@ def settings_request(name: str) -> urllib.request.Request:
 
 def cloudflare_evidence(path: str) -> dict:
     limit = 2 << 20
-    failure = "Cloudflare staging player readback is unavailable or malformed"
+    unavailable = "Cloudflare staging player readback is unavailable"
+    malformed = "Cloudflare staging player readback is malformed"
     try:
         with _open(cloudflare_request(path)) as response:
             body = response.read(limit + 1)
             if response.status != 200 or len(body) > limit:
-                raise Refused(failure)
+                raise Refused(malformed)
         evidence = json.loads(body)
     except urllib.error.HTTPError as error:
         error.close()
-        raise Refused(failure) from None
-    except (OSError, ValueError, RecursionError, HTTPException):
-        raise Refused(failure) from None
+        raise (NotFound if error.code == 404 else Refused)(f"{unavailable} (HTTP {error.code})") from None
+    except (OSError, HTTPException):
+        raise Refused(f"{unavailable} (no answer)") from None
+    except (ValueError, RecursionError):
+        raise Refused(malformed) from None
     # The Durable Object roster can omit errors or return null on success.
     if not isinstance(evidence, dict) or evidence.get("success") is not True or evidence.get("errors") not in (None, []):
-        raise Refused(failure)
+        raise Refused(malformed)
     return evidence
 
 
@@ -391,36 +399,37 @@ def evidence_time(value: object) -> datetime:
     raise Refused("Cloudflare staging player evidence has an invalid timestamp")
 
 
-def record_summary(row: object) -> str:
-    """The record fields behind a refusal, so the log says why without Cloudflare access."""
-    status = row.get("status") if isinstance(row, dict) else None
+def record_summary(row: dict) -> str:
+    """Why a record is refused. CI logs are public, so this never repeats a value Cloudflare sent."""
+    status = row.get("status")
     status = status if isinstance(status, dict) else {}
-    updated = status.get("updated_at")
+    state = status.get("state")
     try:
-        age = f"{(datetime.now(timezone.utc) - evidence_time(updated)).total_seconds():.0f}s"
+        age = f"{(datetime.now(timezone.utc) - evidence_time(status.get('updated_at'))).total_seconds():.0f}s ago"
     except Refused:
-        age = "unknown"
-    row = row if isinstance(row, dict) else {}
-    fields = {"state": status.get("state"), "started_at": row.get("started_at"), "location": row.get("location")}
-    return ", ".join(f"{name} {json.dumps(value)[:40]}" for name, value in fields.items()) + f", age {age}"
+        age = "at an unknown time"
+    return (f"state {state if state in INSTANCE_STATES else 'unrecognized'}, "
+            f"{'not started' if row.get('started_at') is None else 'started'}, "
+            f"{'not placed' if row.get('location') is None else 'placed'}, updated {age}")
 
 
 def terminal_record(row: object, actor: str, application: str) -> tuple[str, datetime]:
-    refusal = f"{REFUSED_EXIT_EVIDENCE} (player {actor}: {record_summary(row)})"
-    if isinstance(row, dict) and row.get("id") == actor and row.get("application_id") == application:
-        status = row.get("status")
-        state = status.get("state") if isinstance(status, dict) else None
-        if state in ("stopped", "inactive"):
-            updated = evidence_time(status.get("updated_at"))
-            started = row.get("started_at")
-            now = datetime.now(timezone.utc)
-            if updated <= now:
-                if state == "stopped" and (started is None or evidence_time(started) <= updated):
+    if not isinstance(row, dict) or row.get("id") != actor or row.get("application_id") != application:
+        raise Refused("Cloudflare's answer for a staging music player is not that player's record")
+    refusal = f"a staging music player is active or lacks current exit evidence ({record_summary(row)})"
+    status = row.get("status")
+    state = status.get("state") if isinstance(status, dict) else None
+    if state in ("stopped", "inactive"):
+        updated = evidence_time(status.get("updated_at"))
+        started = row.get("started_at")
+        now = datetime.now(timezone.utc)
+        if updated <= now:
+            if state == "stopped" and (started is None or evidence_time(started) <= updated):
+                return state, updated
+            if state == "inactive" and started is None and row.get("location") is None:
+                if now - updated > INACTIVE_SETTLED:
                     return state, updated
-                if state == "inactive" and started is None and row.get("location") is None:
-                    if now - updated > INACTIVE_SETTLED:
-                        return state, updated
-                    raise Settling(refusal, updated + INACTIVE_SETTLED)
+                raise Settling(refusal, updated + INACTIVE_SETTLED)
     raise Refused(refusal)
 
 
@@ -459,14 +468,22 @@ def verify_player_exits(namespace: str, application: str) -> None:
     known.update(listed)
     if not known:
         raise Refused("Cloudflare is missing exit evidence for staging music players")
+    missing = 0
     for actor in sorted(known):
-        latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
+        try:
+            latest = cloudflare_evidence(f"{path}/instances/{actor}").get("result")
+        except NotFound:
+            missing += 1
+            continue
         current = terminal_record(latest, actor, application)
         previous = listed.get(actor)
         if (current[0] == "inactive" or (previous and previous[0] == "inactive")) and current != previous:
             raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
         if previous and current[1] < previous[1]:
             raise Refused("Cloudflare returned stale staging player exit evidence")
+    if missing:
+        raise Refused(f"Cloudflare has no instance record (HTTP 404) for {missing} of {len(known)} known staging music players, "
+                      "which does not show that they exited; see TWO Music in docs/production-deploy.md")
 
 
 def production_absent() -> bool:

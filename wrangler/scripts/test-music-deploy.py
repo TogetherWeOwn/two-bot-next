@@ -326,10 +326,10 @@ class MusicDeployTest(unittest.TestCase):
             (INSTANCES, envelope([player(S1), player(S2, state="running")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="stopping")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="inactive", stopped=MINUTE_AGO)]), "active"),
-            (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "not that player's record"),
             (INSTANCES, envelope([player(S1), player(S2, started_at="2026-01-03T00:00:00Z")]), "current"),
-            (f"{APP_PATH}/instances/{S2}", envelope(None), "current"),
-            (f"{APP_PATH}/instances/{S2}", envelope(player(S1)), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(None), "not that player's record"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S1)), "not that player's record"),
             (f"{APP_PATH}/instances/{S2}", envelope(player(S2, state="running")), "current"),
             (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2026-01-01T00:00:00Z")), "stale"),
             (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2999-01-01T00:00:00Z")), "current"),
@@ -345,15 +345,16 @@ class MusicDeployTest(unittest.TestCase):
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
 
-    def test_a_refusal_names_the_record_state_start_location_and_age(self):
+    def test_a_refusal_describes_the_record_without_its_values(self):
         began = (datetime.now(timezone.utc) - timedelta(seconds=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for row, expected in (
                 (player(S1, state="running", stopped=began, started_at=began, location="ENAM"),
-                 rf'state "running", started_at "{began}", location "ENAM", age 2\ds'),
+                 r"\(state running, started, placed, updated 2\ds ago\)"),
                 (player(S1, state="inactive", stopped=began),
-                 r'state "inactive", started_at null, location null, age 2\ds'),
-                (None, r"state null, started_at null, location null, age unknown")):
-            with self.subTest(row=row), self.assertRaisesRegex(music.Refused, re.escape(S1) + ".*" + expected):
+                 r"\(state inactive, not started, not placed, updated 2\ds ago\)"),
+                (player(S1, status=None),
+                 r"\(state unrecognized, not started, not placed, updated at an unknown time\)")):
+            with self.subTest(row=row), self.assertRaisesRegex(music.Refused, expected):
                 music.terminal_record(row, S1, APP)
 
     def test_a_fresh_inactive_record_is_waited_for_until_it_settles_and_nothing_else_is(self):
@@ -405,7 +406,7 @@ class MusicDeployTest(unittest.TestCase):
         with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
             music.verify_player_exits(NS, APP)
             evidence[f"{APP_PATH}/instances/{S2}"] = envelope(None)
-            with self.assertRaisesRegex(music.Refused, "current exit evidence"):
+            with self.assertRaisesRegex(music.Refused, "not that player's record"):
                 music.verify_player_exits(NS, APP)
             evidence[INSTANCES], evidence[OBJECTS] = envelope([]), envelope([])
             with self.assertRaisesRegex(music.Refused, "missing exit evidence"):
@@ -451,10 +452,10 @@ class MusicDeployTest(unittest.TestCase):
                 reply = io.BytesIO(body)
                 reply.status = 200
                 open_response.return_value = reply
-                with self.assertRaisesRegex(music.Refused, "readback is unavailable or malformed"):
+                with self.assertRaisesRegex(music.Refused, "readback is malformed"):
                     music.cloudflare_evidence(INSTANCES)
             open_response.side_effect = urllib.error.HTTPError("https://api.cloudflare.com", 404, "missing", {}, None)
-            with self.assertRaisesRegex(music.Refused, "readback is unavailable or malformed"):
+            with self.assertRaisesRegex(music.NotFound, r"readback is unavailable \(HTTP 404\)"):
                 music.cloudflare_evidence(INSTANCES)
 
     def test_cli_refuses_a_short_sha_before_reading_cloudflare(self):
