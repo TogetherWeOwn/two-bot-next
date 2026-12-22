@@ -166,6 +166,9 @@ def promote(changes, later=None):
 
 
 PRODUCTION_APP, PLAYER_APP, LISTENER_APP = "1" * 18, "2" * 18, "3" * 18
+# Discord IDs are unsigned 64-bit integers. The last impossible one is production's app plus 2^64.
+LARGEST_ID = str(2 ** 64 - 1)
+IMPOSSIBLE_IDS = str(2 ** 64), "9" * 20, str(2 ** 64 + int(PRODUCTION_APP))
 PLAYER, LISTENER = "cGxheWVy.synthetic.player", "bGlzdGVu.synthetic.listener"
 
 
@@ -383,8 +386,24 @@ QUALIFICATIONS = {
     "production's settings give one variable two apps": (
         {"served": [says(SETTINGS.replace(b'"text": "111', b'"text": "%s", "text": "111' % PLAYER_APP.encode()))]}, UNREAD),
     "production's settings have two results": ({"served": [says(b'{"result":{"bindings":[]},' + SETTINGS[1:])]}, UNREAD),
+    "production's app is blank": ({"served": [production(pool("1"), app(""))]}, NO_APP),
+    "the player's app is the largest ID": ({"discord": {PLAYER: {"id": LARGEST_ID}}}, None),
+    "production's app is the largest ID": ({"served": [production(pool("1"), app(LARGEST_ID))]}, None),
+    "the player is production's app, the largest ID": (
+        {"served": [production(pool("1"), app(LARGEST_ID))], "discord": {PLAYER: {"id": LARGEST_ID}}}, SHARED),
     "production is not a music Worker": ({"served": [{"success": True, "result": {"bindings": [pool("1"), app(PRODUCTION_APP)]}}]}, HELD),
 }
+
+
+for impossible in IMPOSSIBLE_IDS:
+    QUALIFICATIONS |= {
+        f"the player's app is {impossible}": ({"discord": {PLAYER: {"id": impossible}}}, "Discord did not say"),
+        f"the listener's app is {impossible}": ({"discord": {LISTENER: {"id": impossible}}}, "Discord did not say"),
+        f"the player's app is {impossible}, production never uploaded": (
+            {"served": [NEVER_UPLOADED], "holds": "0", "committed": 0, "discord": {PLAYER: {"id": impossible}}}, "Discord did not say"),
+        f"production's app is {impossible}": ({"served": [production(pool("1"), app(impossible))]}, NO_APP),
+        f"production's app becomes {impossible} during the check": ({"served": [LIVE, LIVE, production(pool("1"), app(impossible))]}, NO_APP),
+    }
 
 
 def qualify(served=(LIVE,), discord=None, account=ACCOUNT, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
@@ -785,7 +804,7 @@ class MusicDeployTest(unittest.TestCase):
                 code, output = qualify(**changes)
                 self.assertEqual(code, 0 if refusal is None else 1, output)
                 self.assertIn(refusal or "on other Discord apps than staging's", output)
-                for private in (PRODUCTION_APP, PLAYER_APP, LISTENER_APP, PLAYER, LISTENER, "canary"):
+                for private in (PRODUCTION_APP, PLAYER_APP, LISTENER_APP, LARGEST_ID, *IMPOSSIBLE_IDS, PLAYER, LISTENER, "canary"):
                     self.assertNotIn(private, output)
 
     def test_only_a_structured_404_10007_proves_production_absent(self):
