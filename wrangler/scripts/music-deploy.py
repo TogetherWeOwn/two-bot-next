@@ -562,6 +562,32 @@ def production_apps(holds: int) -> tuple[int, list[str]] | None:
     return pool, apps
 
 
+def whole_body(response) -> bytes:
+    """The body of a reply that says once where it ends and arrived up to there.
+
+    http.client is more lenient. It returns a body that is shorter than declared, or chunks without their ending.
+    It also skips every header after a broken one, and only `defects` tells."""
+    lengths = response.headers.get_all("Content-Length", [])
+    codings = [coding.lower() for coding in response.headers.get_all("Transfer-Encoding", [])]
+    if response.headers.defects or codings != ([] if lengths else ["chunked"]):
+        raise IncompleteRead(b"")
+    if lengths:
+        body = response.read(65536)
+        if lengths != [str(len(body))]:
+            raise IncompleteRead(body)
+        return body
+    body = b""
+    while True:
+        # A chunk is its size in hex, a line end, that many bytes and a line end. The last one has size 0.
+        size = re.fullmatch(rb"([0-9a-fA-F]{1,5})\r\n", response.fp.readline(7))
+        part = response.fp.read(int(size[1], 16)) if size else b""
+        body += part
+        if not size or response.fp.read(2) != b"\r\n" or len(body) > 65536:
+            raise IncompleteRead(body)
+        if not part:
+            return body
+
+
 def discord_app(token: str) -> str:
     """The Discord app that `token` logs in as, as Discord reports it."""
     # A malformed token could echo into a header error.
@@ -571,12 +597,9 @@ def discord_app(token: str) -> str:
         "Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)"})
     try:
         with _response(request) as response:
-            body = response.read(65537)
-            # http.client raises for a chunked body that was cut short, but returns any other as if it were whole.
-            lengths = set(response.headers.get_all("Content-Length", []))
-            if response.status != 200 or len(body) > 65536 or lengths != (set() if response.chunked else {str(len(body))}):
-                raise ValueError("not one whole answer")
-        app = json.loads(body, object_pairs_hook=tuple)
+            if response.status != 200:
+                raise ValueError("not a full answer")
+            app = json.loads(whole_body(response), object_pairs_hook=tuple)
     except (OSError, ValueError, RecursionError, HTTPException):
         app = None
     # An object is a tuple of its pairs here, because a dict would keep only the last of two IDs.
