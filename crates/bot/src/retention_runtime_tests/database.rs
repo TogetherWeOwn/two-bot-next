@@ -605,6 +605,35 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
     db.close().await.unwrap();
 }
 
+/// The purge and the request are settled before raw expiry starts, so its failure
+/// must not hide what they reported.
+#[tokio::test]
+async fn runtime_reports_committed_work_when_raw_expiry_fails() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = now() - interval '73 hours';
+         UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours';
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key,
+                                  presence_status, activity_type)
+         VALUES ('PRESENCE_UPDATE', '999999999999999999', '888888888888888888',
+                 now() - interval '31 days', 'raw-expiry-fails', 'online', 0);
+         CREATE TABLE raw_expiry_wedge (id BIGINT PRIMARY KEY REFERENCES event_store(id));
+         INSERT INTO raw_expiry_wedge SELECT id FROM event_store;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    two_bot_core::metrics::global().set_retention_backlog(Default::default());
+    let (result, logs) = tick_unconfirmed(pool, RetentionMode::Execute).await;
+    assert_eq!(result, Err(ErrorClass::Database));
+    assert!(logs.contains("retention_raw_expiry_failed"));
+    assert_eq!(backlog_gauges(), ["1", "1", "1"]);
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_repair() {
     let _serial = RUNTIME_LOCK.lock().await;

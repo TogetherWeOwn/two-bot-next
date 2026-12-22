@@ -16,6 +16,9 @@
 #[path = "support/raw_expiry.rs"]
 mod support;
 
+use std::collections::HashSet;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use sqlx::PgPool;
 use support::{insert_capture, snapshot, with_database, GUILD_A, GUILD_B, MEMBER};
 use time::{Duration, OffsetDateTime};
@@ -24,7 +27,8 @@ use two_bot_core::funnel::EventType;
 use two_bot_core::member_moderation::{ClaimState, MemberModerationStore};
 use two_bot_core::member_moderation_store::PgMemberModerationStore;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
+    handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
+    RetentionMode, V12Cutover,
 };
 
 async fn now(pool: &PgPool) -> OffsetDateTime {
@@ -359,6 +363,42 @@ async fn raw_failure_rolls_back_without_false_success_and_retry_is_idempotent() 
         assert_eq!((retried.presence_raw_deleted, retried.voice_raw_deleted), (1, 1));
         let repeated = run_retention(&pool, RetentionMode::Execute).await.expect("repeat successful expiry");
         assert_eq!(repeated.total_deleted(), 0);
+    })
+    .await;
+}
+
+/// A dry run counts in two steps. The bot returns, or is confirmed gone, in between.
+#[tokio::test]
+async fn a_dry_run_counts_each_capture_once_when_membership_changes_during_it() {
+    with_database(|pool| async move {
+        let received = now(&pool).await;
+        insert_capture(
+            &pool,
+            Dispatch::PresenceUpdate,
+            GUILD_A,
+            "counted-once",
+            received - Duration::days(31),
+            received,
+        )
+        .await;
+        handle_guild_delete(&pool, GUILD_A, None).await.unwrap();
+        for out_at_first in [true, false] {
+            let looks = AtomicUsize::new(0);
+            let look = |guilds: &[String]| -> HashSet<String> {
+                let first = looks.fetch_add(1, Ordering::SeqCst) == 0;
+                let out = first == out_at_first;
+                guilds.iter().filter(|_| out).cloned().collect()
+            };
+            let report = run_retention_with_cutover(
+                &pool,
+                RetentionMode::DryRun,
+                V12Cutover::default(),
+                look,
+            )
+            .await
+            .unwrap();
+            assert_eq!(report.total_deleted(), 1, "out at first: {out_at_first}");
+        }
     })
     .await;
 }

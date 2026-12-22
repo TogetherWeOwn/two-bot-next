@@ -165,3 +165,31 @@ async fn a_member_request_that_finishes_late_is_reported_and_one_on_time_is_not(
     assert_eq!(report.deletions_overdue, 1, "no later run can see it");
     db.close().await.unwrap();
 }
+
+/// The last DELETE waits for a cancellation that fails in the end. That wait passes
+/// once. Counted twice, it would make this purge late.
+#[tokio::test]
+async fn a_purge_on_time_after_a_lock_wait_raises_no_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    removed(pool, ON_TIME).await;
+    let due = due_in(pool, PURGE_DUE_IN, ON_TIME, Duration::from_secs(5)).await;
+    let mut cancellation = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM retention_guild_purge_queue FOR UPDATE")
+        .execute(&mut *cancellation)
+        .await
+        .unwrap();
+    let wait = async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        cancellation.rollback().await.unwrap();
+    };
+    let out = |guilds: &[String]| guilds.iter().cloned().collect();
+    let run = run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out);
+    let (report, ()) = tokio::join!(run, wait);
+    assert!(Instant::now() < due.0, "the run ended on time");
+    let report = report.unwrap();
+    assert_eq!(report.guild_rows_purged, 1);
+    assert_eq!(report.guild_purges_overdue, 0);
+    assert_eq!(alerts(pool).await, []);
+    db.close().await.unwrap();
+}
