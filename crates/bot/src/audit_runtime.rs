@@ -5,7 +5,7 @@
 //! for the gateway and moderation recorders (reached through [`handle`]).
 //!
 //! `audit_retry` runs every 30 s (legacy `audit.retryPending()` sweep): one
-//! `drain_pending` call, which surfaces at most `MAX_PENDING_ROWS` (25) rows.
+//! `drain_pending_until` call, which surfaces at most `MAX_PENDING_ROWS` (25) rows.
 //! While the persistent halt is engaged the sweep claims nothing; a halt that
 //! lands mid-sweep is honored per row by the service, which releases held
 //! claims unattempted. Every readable halt also sets the label-free

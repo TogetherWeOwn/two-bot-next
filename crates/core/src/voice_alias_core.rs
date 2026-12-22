@@ -90,19 +90,3 @@ pub fn resolve_alias<'a>(normalized: &str, rows: &[AliasRow<'a>]) -> Option<&'a 
     }
     best.map(|(target, _)| target)
 }
-
-/// Whether a template token or condition head is alias-subject.
-///
-/// Returns `true` for the `@@game_name@@` token name (`game_name`, matched
-/// case-insensitively — the naming engine lowercases token names at parse)
-/// and for the `GAME` condition head (`game`, matched case-insensitively).
-/// Every other token (`@@owner@@`, `PLAYERS`, `COUNT`, …) returns `false` and
-/// is never rewritten by alias resolution.
-///
-/// `token` is the parsed token name or the condition head word, without
-/// `@@` markers; surrounding whitespace is tolerated.
-#[must_use]
-pub fn applies_to(token: &str) -> bool {
-    let folded = token.trim().to_lowercase();
-    folded == "game_name" || folded == "game"
-}

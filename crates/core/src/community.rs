@@ -149,20 +149,6 @@ pub const ABUSE_VOICE_AFK_MIN_SECONDS: f64 = 600.0;
 /// observe-only: never an intervention on its own).
 pub const SPAM_TO_EARN_WATCH: &str = "SPAM_TO_EARN_WATCH";
 
-/// Intervention codes (legacy `COMMUNITY_INTERVENTION_CODES`, kept verbatim —
-/// the runs-table CHECK and legacy fixtures name all seven). `EVENT_AT_RISK`
-/// and `CORE_DECLINE` are reserved: the selector below never emits them, same
-/// as legacy `selectIntervention`.
-pub const COMMUNITY_INTERVENTION_CODES: [&str; 7] = [
-    "INGESTION_INCOMPLETE",
-    "BOT_NOISE_HIGH",
-    "FIRST_REPLY_BREACH",
-    "EVENT_AT_RISK",
-    "CORE_DECLINE",
-    "HOLD",
-    "none_insufficient_evidence",
-];
-
 /// Classifier tuning (legacy `CommunityClassifierConfig`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ClassifierConfig {

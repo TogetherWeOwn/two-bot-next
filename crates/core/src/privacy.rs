@@ -128,15 +128,6 @@ pub fn scrubbed_member_join_metadata(metadata: Option<&str>, inviter: &str) -> O
     }
 }
 
-/// [`category_disabled_in`] over a pool for call sites with no open transaction.
-pub async fn category_disabled(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    event_type: &str,
-) -> Result<bool, sqlx::Error> {
-    category_disabled_in(&mut *pool.acquire().await?, guild_id, event_type).await
-}
-
 /// True when a per-user write for this pair must be dropped: the member is
 /// suppressed, or the event's analytics family is disabled for the guild.
 /// `None` members (anonymous counters) are never blocked.

@@ -737,12 +737,6 @@ impl InteractionRuntime {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Test-only lazy bot-user resolution: proves a READY-stored identity is
-    /// retained without HTTP even when the identity lookup would fail.
-    pub async fn test_resolved_bot_user_id(&self) -> u64 {
-        self.bot_user_id().await
-    }
-
     /// A read-only lookup has a one-second budget, leaving time for the
     /// immediate ephemeral callback within Discord's three-second window.
     async fn handle_lfg_list(

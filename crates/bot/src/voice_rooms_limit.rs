@@ -390,22 +390,6 @@ where
     S: RoomPersistence + Send + 'static,
     H: RoomWrites + Send + 'static,
 {
-    /// Run one V3 limit command on the live worker and return the ephemeral
-    /// reply text. The reply waits briefly for the queued Discord write so a
-    /// refusal is reported as one; a write still pending is reported as
-    /// queued. `None` when the guild has no live actor yet.
-    pub async fn run_limit(
-        &self,
-        guild: Snowflake,
-        actor_id: Snowflake,
-        is_admin: bool,
-        command: LimitCommand,
-    ) -> Option<String> {
-        self.run_limit_classified(guild, actor_id, is_admin, command)
-            .await
-            .map(|(text, _)| text)
-    }
-
     async fn run_limit_classified(
         &self,
         guild: Snowflake,

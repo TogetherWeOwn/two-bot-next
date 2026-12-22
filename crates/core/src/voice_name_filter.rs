@@ -27,10 +27,6 @@ use unicode_normalization::UnicodeNormalization;
 use crate::automod::{match_automod, AutomodFilter, AutomodMessage, AutomodPolicy, RepeatTracker};
 use crate::voice_naming::join_emoji_separator;
 
-/// Discord's channel-name length bounds, in Unicode scalar values. Legacy
-/// measures UTF-16 code units; astral characters (emoji) count one here where
-/// legacy counts two, so this core is marginally more permissive for them.
-pub const MIN_CHANNEL_NAME_CHARS: usize = 1;
 /// Discord's channel-name length ceiling, in Unicode scalar values.
 pub const MAX_CHANNEL_NAME_CHARS: usize = 100;
 /// Legacy `renderNameTemplate` fallback when the sanitized render is empty.

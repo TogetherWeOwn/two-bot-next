@@ -32,10 +32,9 @@ use std::collections::{HashMap, HashSet};
 
 use super::commands::{
     CommandDefinition, CommandOption, CommandOptionType, PERM_BAN_MEMBERS, PERM_KICK_MEMBERS,
-    PERM_MANAGE_CHANNELS, PERM_MANAGE_MESSAGES, PERM_MODERATE_MEMBERS, SCHEDULE_EVERY_MINUTES_MAX,
-    SCHEDULE_EVERY_MINUTES_MIN, SCHEDULE_IN_MINUTES_MAX, SCHEDULE_IN_MINUTES_MIN,
-    STICKY_DEBOUNCE_MAX_SECONDS, STICKY_DEBOUNCE_MIN_SECONDS, TEMPBAN_DURATION_MAX_SECONDS,
-    TEMPBAN_DURATION_MIN_SECONDS, TIMEOUT_DURATION_MAX_SECONDS, TIMEOUT_DURATION_MIN_SECONDS,
+    PERM_MANAGE_CHANNELS, PERM_MANAGE_MESSAGES, PERM_MODERATE_MEMBERS, STICKY_DEBOUNCE_MAX_SECONDS,
+    STICKY_DEBOUNCE_MIN_SECONDS, TEMPBAN_DURATION_MAX_SECONDS, TEMPBAN_DURATION_MIN_SECONDS,
+    TIMEOUT_DURATION_MAX_SECONDS, TIMEOUT_DURATION_MIN_SECONDS,
 };
 
 /// A moderation verb (parity §1 #3–#11, legacy `MODERATION_COMMANDS` order).
@@ -432,19 +431,6 @@ fn cap_between(
     }
 }
 
-/// Validate `tempban` `duration_seconds` wire JSON: required integer
-/// 60–31,536,000 (365 days). Missing and non-integer inputs refuse.
-pub fn validate_tempban_duration(
-    value: Option<&serde_json::Value>,
-) -> Result<i64, ModerationCapError> {
-    cap_between(
-        value,
-        "duration_seconds",
-        TEMPBAN_DURATION_MIN_SECONDS,
-        TEMPBAN_DURATION_MAX_SECONDS,
-    )
-}
-
 /// Validate `timeout` `duration_seconds` wire JSON: required integer
 /// 60–2,419,200 (28 days, Discord's own ceiling). Missing and non-integer
 /// inputs refuse.
@@ -456,30 +442,6 @@ pub fn validate_timeout_duration(
         "duration_seconds",
         TIMEOUT_DURATION_MIN_SECONDS,
         TIMEOUT_DURATION_MAX_SECONDS,
-    )
-}
-
-/// Validate `/schedule` `in-minutes` wire JSON: required integer 1–525,600.
-pub fn validate_schedule_in_minutes(
-    value: Option<&serde_json::Value>,
-) -> Result<i64, ModerationCapError> {
-    cap_between(
-        value,
-        "in-minutes",
-        SCHEDULE_IN_MINUTES_MIN,
-        SCHEDULE_IN_MINUTES_MAX,
-    )
-}
-
-/// Validate `/schedule` `every-minutes` wire JSON: required integer 60–525,600.
-pub fn validate_schedule_every_minutes(
-    value: Option<&serde_json::Value>,
-) -> Result<i64, ModerationCapError> {
-    cap_between(
-        value,
-        "every-minutes",
-        SCHEDULE_EVERY_MINUTES_MIN,
-        SCHEDULE_EVERY_MINUTES_MAX,
     )
 }
 

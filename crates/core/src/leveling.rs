@@ -220,16 +220,6 @@ pub fn voice_xp_for_duration(duration_seconds: u64) -> u64 {
     (voice_minutes(duration_seconds) * VOICE_XP_PER_MINUTE).min(VOICE_DAILY_CAP_XP)
 }
 
-/// Seasonal XP after inactivity decay (AC2): no decay within the 28-day
-/// grace window, then 10 % per overdue week, multiplicative
-/// (`value = value * 9 / 10` per week, integer floor). Lifetime XP is never
-/// decayed — decay applies to the seasonal projection only, written by a
-/// batch job alongside `source='decay'` audit rows.
-#[must_use]
-pub fn seasonal_xp_after_decay(seasonal_xp: u64, days_inactive: u64) -> u64 {
-    seasonal_xp_after_decay_weeks(seasonal_xp, seasonal_decay_total_weeks(days_inactive))
-}
-
 /// Overdue weeks for `days_inactive` under the seasonal-decay grace: 0 inside
 /// the 28-day grace, then one per full 7-day week past it. One definition for
 /// the pure curve above and the runtime tick, so the grace math cannot drift.
