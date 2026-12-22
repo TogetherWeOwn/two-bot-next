@@ -31,6 +31,20 @@ test("job stale fires only past two intervals and ignores never-succeeded", () =
   assert.deepEqual(ev([`two_bot_job_last_success_timestamp_seconds{job="rank"} 0`]).firing, []);
 });
 
+test("a missed retention pass is found even if the bot restarts before every first pass", () => {
+  const scrape = (passed: number, now: number, prev: MetricsAlertState = EMPTY_STATE) =>
+    evaluateMetrics(parseExposition(body([`two_bot_job_last_success_timestamp_seconds{job="retention"} ${passed}`])), prev, now);
+  const missed = ["job_unknown_stale:retention"];
+  for (const [passed, last] of [[NOW, NOW], [0, NOW + 60]] as const) {
+    let bot = scrape(passed, NOW + 60);
+    for (const [after, firing] of [[7200, []], [7201, missed], [9000, missed]] as const) {
+      bot = scrape(0, last + after, bot.state);
+      assert.deepEqual(bot.firing, firing);
+    }
+    assert.deepEqual(scrape(last + 9000, last + 9060, bot.state).firing, [], "a pass clears it");
+  }
+});
+
 test("creator-map staleness fires past two refresh intervals once a merge landed", () => {
   const map = (generation: number, age: number) => [
     `two_bot_voice_creator_map_generation ${generation}`,

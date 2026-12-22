@@ -434,3 +434,102 @@ async fn an_alert_is_not_repeated_when_a_later_one_cannot_be_stored() {
     assert_eq!(after_clean_runs(pool).await, []);
     db.close().await.unwrap();
 }
+
+/// The bot was removed from [`HELD`]. A run looked at it or not, and then nothing did
+/// until it had `left` to its deadline.
+async fn unseen_since(pool: &PgPool, looked: bool, left: &str) {
+    removed(pool, HELD, "71 hours").await;
+    if looked {
+        assert_eq!(raised(pool).await, [(1, 0)]);
+    }
+    sqlx::query(
+        "WITH queued AS (
+             UPDATE retention_guild_purge_queue
+             SET enqueued_at = enqueued_at - interval '71 hours' + $1::interval)
+         UPDATE retention_purge_checks SET due_at = due_at - interval '71 hours' + $1::interval",
+    )
+    .bind(left)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+/// The return takes away the purge, which was all that showed the breach.
+#[tokio::test]
+async fn a_return_that_no_run_saw_is_late_only_after_the_deadline() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    execute(
+        pool,
+        "INSERT INTO members (guild_id, member_id)
+         VALUES ('111111111111111111', '444444444444444444')",
+    )
+    .await;
+    let mut reported = Vec::new();
+    for looked in [true, false] {
+        for left in ["10 seconds", "-1 second"] {
+            unseen_since(pool, looked, left).await;
+            assert!(cancel_guild_purge(pool, HELD).await.unwrap());
+            execute(
+                pool,
+                "UPDATE retention_purge_checks SET due_at = due_at - interval '1 minute'",
+            )
+            .await;
+            reported.push(after_clean_runs(pool).await);
+        }
+    }
+    assert_eq!(reported, [vec![], vec![(0, 1)], vec![], vec![(0, 1)]]);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM members")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 1);
+    db.close().await.unwrap();
+}
+
+/// A return goes through if nothing can be written about it. An earlier run then still
+/// leaves enough for the alert. Without one the gauge says that an alert may be missing.
+#[tokio::test]
+async fn a_return_does_not_wait_for_the_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let gauge = || {
+        let text = two_bot_core::metrics::global().render(None);
+        text.contains("two_bot_retention_alert_unrecorded 1")
+    };
+    for (looked, alerts) in [(true, vec![(0, 1)]), (false, vec![])] {
+        for locked in [true, false] {
+            unseen_since(pool, looked, "-1 second").await;
+            two_bot_core::metrics::global().set_retention_alert_unrecorded(false);
+            let mut other = pool.begin().await.unwrap();
+            if locked {
+                sqlx::query("LOCK TABLE retention_purge_checks")
+                    .execute(&mut *other)
+                    .await
+                    .unwrap();
+            } else {
+                execute(
+                    pool,
+                    "ALTER TABLE retention_purge_checks RENAME TO missing;
+                     ALTER TABLE retention_guild_purge_queue RENAME removal_id TO missing",
+                )
+                .await;
+            }
+            // The gateway gives a return five seconds.
+            let back = tokio::time::timeout(Duration::from_secs(3), cancel_guild_purge(pool, HELD));
+            assert!(back.await.expect("the return does not wait").unwrap());
+            assert!(gauge());
+            other.rollback().await.unwrap();
+            if !locked {
+                execute(
+                    pool,
+                    "ALTER TABLE missing RENAME TO retention_purge_checks;
+                     ALTER TABLE retention_guild_purge_queue RENAME missing TO removal_id",
+                )
+                .await;
+            }
+            assert_eq!(after_clean_runs(pool).await, alerts);
+        }
+    }
+    db.close().await.unwrap();
+}
