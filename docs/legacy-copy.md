@@ -186,7 +186,8 @@ These commands describe hosted-CI coverage, not a local checklist. Push the PR
 branch and use exact-head Actions run/job links as evidence. Local execution is
 only for one failing test or crate under the
 [focused reproduction policy](operations/00_development.md#verification-github-actions-first);
-heavy focused builds use guarded Boat, never heavy raw-host fallback.
+run heavy focused builds with the official `boat run --push . -- <command>`
+from a clean source-only checkout. Never fall back to a heavy host build.
 
 ```sh
 # Ephemeral hosted CI only.
