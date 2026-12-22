@@ -36,9 +36,9 @@ def reply(body, *fields, status=200):
     return "\r\n".join((f"HTTP/1.1 {status} canary", *fields, "", "")).encode() + body
 
 
-def chunked(body, size=16, end=b"0\r\n\r\n"):
+def chunked(body, size=16, end=b"0\r\n\r\n", fields=("Transfer-Encoding: chunked",)):
     pieces = (body[at:at + size] for at in range(0, len(body), size))
-    return reply(b"".join(b"%x\r\n%b\r\n" % (len(piece), piece) for piece in pieces) + end, "Transfer-Encoding: chunked")
+    return reply(b"".join(b"%x\r\n%b\r\n" % (len(piece), piece) for piece in pieces) + end, *fields)
 
 
 def named(app_id):
@@ -160,6 +160,27 @@ class MusicAppCheckTests(unittest.TestCase):
                 with self.subTest(name, missing=len(answer) - cut):
                     self.assertEqual(run({"S1": answer[:cut]})[:2], (1, lines(*WITHOUT["S1"])))
 
+    def test_a_reply_whose_headers_disagree_about_its_end_is_unknown_even_when_its_json_is_whole(self):
+        whole = named(ONE)
+        length, wrong, chunks, gzip = f"Content-Length: {len(whole)}", "Content-Length: 999", "Transfer-Encoding: chunked", "Transfer-Encoding: gzip"
+        # http.client stops reading headers at a line that is not one, which hides the headers below it.
+        in_chunks = ((chunks, wrong), (wrong, chunks), (chunks, length), (length, chunks), (chunks, length, length), (chunks, "content-length: 0"),
+                     (chunks, "Content-Length:"), (chunks, chunks), (chunks, gzip), (gzip, chunks), (chunks, "canary", wrong), (chunks, "Content-Length : 999"))
+        with_length = ((length, length), (length, wrong), (wrong, length), (length, gzip), (length, "Transfer-Encoding: gzip, chunked"),
+                       (length, "Transfer-Encoding:"), (length, "canary", wrong), (length, "Content-Length : 999"))
+        for fields, answer in [(fields, chunked(whole, fields=fields)) for fields in in_chunks] + [(fields, reply(whole, *fields)) for fields in with_length]:
+            for slot, outcomes in WITHOUT.items():
+                with self.subTest(fields, slot=slot):
+                    self.assertEqual(run({slot: answer})[:2], (1, lines(*outcomes)))
+
+    def test_a_chunk_that_does_not_fit_its_size_is_unknown_even_when_its_json_is_whole(self):
+        whole = named(ONE)
+        size = b"%x" % len(whole)
+        for first, after in ((size, b"!!"), (size, b""), (size, b"\n"), (size, b"\n\r"), (b"+" + size, b"\r\n"), (b"0x" + size, b"\r\n"), (b" " + size, b"\r\n"),
+                             (b"%x" % (len(whole) + 2), b"\r\n"), (b"%x" % (len(whole) - 1), b"\r\n"), (b"-1", b"\r\n"), (b"", b"\r\n")):
+            with self.subTest(first, after=after):
+                self.assertEqual(run({"S1": reply(first + b"\r\n" + whole + after + b"0\r\n\r\n", "Transfer-Encoding: chunked")})[:2], (1, lines(*WITHOUT["S1"])))
+
     def test_a_cut_reply_never_hides_or_shows_a_shared_app(self):
         for app_id in (PRODUCTION, TWO):
             for answer in (reply(named(app_id) + b"\n"), chunked(named(app_id))):
@@ -184,6 +205,7 @@ class MusicAppCheckTests(unittest.TestCase):
             "a chunk that is longer than its size": reply(b"%x\r\n%b  canary\r\n0\r\n\r\n" % (len(whole), whole), "Transfer-Encoding: chunked"),
             "not HTTP": b"canary", "an empty reply": reply(b""), "HTML": reply(b"<html>canary"), "half the JSON": reply(whole[:-1]), "two replies": reply(whole * 2),
             "text that is not UTF-8": reply(b"\xff" + whole), "one byte too much": reply(whole + b" " * (65537 - len(whole))), "too much text": reply(whole + b" " * 65536), "too much text in chunks": chunked(whole + b" " * 65536, 5000),
+            "a long header after the last chunk but no end": chunked(whole, end=b"0\r\n" + b"X" * 65536 + b"\r\n"),
             "deep nesting": reply(b"[" * 60000),
             **{f"the JSON {body}": reply(body.encode()) for body in ("null", "[]", "{}", '"canary"', "3", '{"name": "canary"}')},
             "the ID twice": reply(f'{{"id": "{ONE}", "id": "{TWO}"}}'.encode()),
