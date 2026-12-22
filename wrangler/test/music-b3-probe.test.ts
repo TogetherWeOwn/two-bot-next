@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
 import fs, { existsSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -137,7 +141,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
     return response.json();
   };
   const fixture = { guild: GUILD, room: ROOM, other: OTHER, member: MEMBER, absent: ABSENT };
-  return { env, call, probe, control, sessions, discord, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
+  return { env, call, probe, control, sessions, discord, unrecorded, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
 }
 
 // The player a cut-off run started, released after its room's settings are restored.
@@ -693,7 +697,7 @@ test("receipts carry no ID or answer text, whatever a failed call, parse or Disc
   }
   const quoted = staging(t);
   const discord = { ...quoted.discord, put: async () => { throw Error(`overwrite refused for ${ROOM}`); } };
-  const receipts = await runCases({ ...quoted, discord, revision: REVISION });
+  const receipts = await runCases({ ...quoted, discord, revision: REVISION, wait: async () => {} });
   assert.ok(receipts.some((receipt) => receipt.error === "the call failed"));
   for (const id of IDS) assert.ok(!JSON.stringify(receipts).includes(id), "a Discord double's error stays out of the receipts");
 });
@@ -768,8 +772,10 @@ test("the cleanup command restores only the listener the workflow names, and kee
     assert.deepEqual([refused.code, refused.writes, refused.kept], [1, [], true], `${label}: failure, no write, journal kept`);
     assert.equal(refused.other?.deny, String(1n << 20n), `${label}: the other member's overwrite is untouched`);
   }
-  const nothing = await cleanup(null, undefined);
-  assert.deepEqual([nothing.code, nothing.writes], [0, []], "no journal: nothing to restore, even without the listener");
+  for (const [label, member] of [["the listener, who is denied", MEMBER], ["nobody, so the room proves nothing", undefined]] as const) {
+    const unproven = await cleanup(null, member);
+    assert.deepEqual([unproven.code, unproven.writes], [1, []], `no journal and ${label}: failure, no write`);
+  }
 });
 
 test("a journal that exists but cannot be read or holds no snapshot fails the restore without writing", async (t) => {
@@ -1547,4 +1553,241 @@ test("a run touches nothing while an earlier run's record remains, and a journal
   t.after(() => { cut.mock.restore(); syncBuiltinESMExports(); });
   await assert.rejects(kept.write({ room: OTHER }), /cut off/);
   assert.deepEqual(await kept.read(), { room: ROOM });
+});
+
+/** One request the case runner made in `step`. `serve` has it answered, and `gone` settles once its process has died. */
+type Asked = { step: string; method: string; path: string; serve: () => Promise<Response>; gone: () => Promise<unknown> };
+// Stands in for the commands that would leave this machine. `real` runs the program the stub shadows.
+const STUB = `#!/bin/bash
+real() { PATH=\${PATH#*:} exec "$@"; }
+case \${0##*/} in
+  sleep) real sleep 0.01 ;;
+  curl) case $* in *users/@me*) [[ $(cat) == *listener* ]] && echo '{"id":"${MEMBER}"}' || echo '{"id":"${ABSENT}"}' ;; *) printf 401 ;; esac ;;
+  git) case $* in *archive*) real tar -c -C "$RUNNER_TEMP/source" wrangler ;; esac ;;
+  python3) case $1 in ../scripts/ci/music_candidate.py) real jq -r --arg name "$2" '.[$name].commit' staging/b3-candidates.json ;; esac ;;
+  docker) case $1 in logs) echo '"music listener ready"' ;; esac ;;
+  npx) case $* in *MUSIC_POOL_SIZE:0*) echo disarmed ;; *) echo armed
+    echo '{"type":"deploy","worker_name":"two-music-staging","targets":["https://two-music-staging.synthetic.workers.dev"]}' > "$WRANGLER_OUTPUT_FILE_PATH" ;; esac >> "$RUNNER_TEMP/deploys" ;;
+esac
+`;
+
+/**
+ * The workflow's own armed and cleanup steps over `run`, started as the Actions runner starts them, with the real case runner
+ * in its own process. `asked` sees each request the case runner makes and answers it, at once or when it likes.
+ */
+async function workflow(t: TestContext, run: ReturnType<typeof staging>, asked: (request: Asked) => Promise<Response>) {
+  const dir = await mkdtemp(join(tmpdir(), "b3-steps-")), bin = join(dir, "bin"), started: ChildProcess[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const [, step, path] = /^\/(\w+)(\/.*)$/.exec(request.url!)!, method = request.method!;
+    const serve = () => path === "/b3-probe" ? run.call(JSON.parse(body), { headers: { "x-b3-run": request.headers["x-b3-run"] } })
+      : run.unrecorded(`https://discord.com${path}`, { method, headers: { authorization: request.headers.authorization! }, ...(body ? { body } : {}) });
+    const answer = await asked({ step: step!, method, path: path!, serve, gone: () => once(request.socket, "close") });
+    response.writeHead(answer.status).end(await answer.text());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const child of started) child.kill("SIGKILL");
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.mkdirSync(join(dir, "source/wrangler"), { recursive: true });
+  fs.mkdirSync(bin);
+  for (const name of ["sleep", "curl", "git", "python3", "docker", "npm", "npx"]) fs.writeFileSync(join(bin, name), STUB, { mode: 0o755 });
+  const source = fs.readFileSync(new URL("../../.github/workflows/music-staging-b3-probe.yml", import.meta.url), "utf8").split(/^      - (?=name: )/m);
+  const values: Record<string, string> = { ADMIN_TOKEN: RUNNER, PLAYER_TOKEN: "player-one", LISTENER_TOKEN: "listener", MUSIC_GUILD_ID: GUILD, REVISION, ROOM, OTHER };
+  /** Starts a step's script with the environment the workflow gives it. `over` settles with its shell, `closed` with everything it started. */
+  const start = (step: "armed" | "cleanup") => {
+    const [settings, script] = source[step === "armed" ? 1 : 2]!.split("        run: |\n");
+    const given = [...settings!.matchAll(/^          (\w+): (.*)$/gm)].map(([, name, value]) => [name!, values[name!] ?? value!.replace("${{ runner.temp }}", dir)]);
+    fs.writeFileSync(join(dir, `${step}.sh`), script!.replace(/^ {10}/gm, ""));
+    const route = `const real = fetch; globalThis.fetch = (url, init) => real("http://127.0.0.1:${(server.address() as AddressInfo).port}/${step}" + new URL(url).pathname, init);`;
+    const child = spawn("bash", ["-e", join(dir, `${step}.sh`)], { cwd: new URL("..", import.meta.url), stdio: ["ignore", "pipe", "pipe"], env: {
+      PATH: `${bin}:${process.env.PATH}`, HOME: dir, TMPDIR: dir, RUNNER_TEMP: dir, GITHUB_SHA: "a".repeat(40), GITHUB_RUN_ID: "1", GITHUB_OUTPUT: join(dir, "output"),
+      GITHUB_STEP_SUMMARY: join(dir, "summary"), NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(route)}`, ...Object.fromEntries(given) } });
+    started.push(child);
+    let said = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { said += chunk; });
+    const closed = once(child, "close");
+    return { child, closed, over: once(child, "exit").then(([code]) => ({ code: code as number | null, said })) };
+  };
+  /** Cancels a step as the Actions runner does: it signals the step's shell and nothing that shell started. */
+  const cancel = async ({ child, over }: ReturnType<typeof start>) => {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) child.kill(signal);
+    await over;
+  };
+  return { dir, start, cancel, deploys: () => fs.readFileSync(join(dir, "deploys"), "utf8").trim().split("\n") };
+}
+
+/** A promise to wait on and the function that settles it. */
+const signal = () => {
+  let settle = () => {};
+  return { reached: new Promise<void>((resolve) => { settle = resolve; }), settle: () => settle() };
+};
+const LOOKS = `/api/v10/channels/${ROOM}`;
+const listener = (run: ReturnType<typeof staging>) => run.overwrites.get(`${ROOM}:${MEMBER}`);
+
+for (const [label, sends] of [["still to be sent", true], ["already on its way", false]] as const) {
+  test(`a cancelled run's case runner outlives its step, and its denial ${label} does not outlive cleanup`, { timeout: 60_000 }, async (t) => {
+    const run = staging(t), held = signal(), read = signal(), denied = signal(), cleaned = signal();
+    let calls = 0, survivor: Promise<unknown> | undefined;
+    const hold = async (gone: () => Promise<unknown>) => {
+      survivor = gone();
+      held.settle();
+      await read.reached;
+    };
+    const { dir, start, cancel, deploys } = await workflow(t, run, async ({ step, method, path, serve, gone }) => {
+      if (step === "armed" && path === "/b3-probe") calls++;
+      // The run's last look at the room before its first denial, which is after its ninth probe call, or that denial itself.
+      if (step === "armed" && !survivor && (sends ? path === LOOKS && calls === 9 : method === "PUT")) await hold(gone);
+      const answer = await serve();
+      if (step === "armed" && method === "PUT") {
+        denied.settle();
+        await cleaned.reached;
+      }
+      // Cleanup is told what the room held when it asked. If the run can still change the room, it does so before cleanup hears back.
+      if (step === "cleanup" && path === LOOKS) {
+        read.settle();
+        await Promise.race([denied.reached, ...(sends ? [survivor] : [])]);
+      }
+      return answer;
+    });
+    const bystanders = [{ B3_JOURNAL: join(dir, "b3-journal.json.other") }, {}].map((env) =>
+      spawn(process.execPath, ["-e", "setTimeout(() => {}, 60_000)", "staging/b3-run.mjs", "run"], { env, stdio: "ignore" }));
+    t.after(() => bystanders.forEach((child) => child.kill("SIGKILL")));
+    const armed = start("armed");
+    await held.reached;
+    await cancel(armed);
+    const { code, said } = await start("cleanup").over;
+    cleaned.settle();
+    await armed.closed;
+    assert.deepEqual([code, listener(run)], [0, EXISTING], said);
+    assert.deepEqual([deploys(), (await seen(run)).rooms], [["armed", "disarmed"], [null, null, null]]);
+    assert.deepEqual(bystanders.map(({ exitCode, signalCode }) => [exitCode, signalCode]), [[null, null], [null, null]], "no one else's process is stopped");
+    for (const step of ["armed", "cleanup"] as const) assert.equal((await start(step).over).code, 0, `the next run's ${step} step`);
+    existing(run);
+  });
+}
+
+test("a cleanup cut off again and again is safe to repeat, and its own leftover runner cannot undo a later change", { timeout: 60_000 }, async (t) => {
+  const run = staging(t);
+  let reached = signal(), cut = 0;
+  const { start, cancel, deploys } = await workflow(t, run, async ({ step, method, path, serve, gone }) => {
+    const answer = await serve();
+    // The run is cut off with its first denial in place, then two cleanups are, each with the denial just read and not yet undone.
+    if (step === "armed" ? method === "PUT" : path === LOOKS && cut < 3) {
+      cut++;
+      reached.settle();
+      await gone();
+    }
+    return answer;
+  });
+  for (const step of ["armed", "cleanup", "cleanup"] as const) {
+    const running = start(step);
+    await reached.reached;
+    reached = signal();
+    await cancel(running);
+    assert.notDeepEqual(listener(run), EXISTING, `cut off in ${step}`);
+  }
+  const { code, said } = await start("cleanup").over;
+  assert.deepEqual([code, listener(run), deploys()], [0, EXISTING, ["armed", "disarmed"]], said);
+  assert.deepEqual(run.writes, ["put", "put"], "one denial and one undo, whoever was left running");
+});
+
+test("a change Discord never answered is undone if it arrives, and is not reported as restored while it still could", async (t) => {
+  const original = { allow: EXISTING.allow, deny: EXISTING.deny }, applied = { allow: EXISTING.allow, deny: String(APP) };
+  const saved = (sent: unknown) => ({ room: ROOM, member: MEMBER, original, applied, sent });
+  const late = /never answered .* follow docs\/staging-music-b3-probe\.md$/;
+  const watch = async (run: ReturnType<typeof staging>, arrives: number) => {
+    let waited = 0;
+    const result = await restore({ ...run, wait: async () => { if (++waited === arrives) run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, ...applied }); } });
+    return { ...result, waited };
+  };
+  for (const arrives of [1, 15]) {
+    const run = staging(t);
+    await run.journal.write(saved(Date.now()));
+    assert.deepEqual(await watch(run, arrives), { restored: true, waited: arrives });
+    assert.deepEqual([run.writes, run.saved()], [["put"], null]);
+    existing(run);
+  }
+  const run = staging(t);
+  await run.journal.write(saved(Date.now()));
+  const gaveUp = await watch(run, 0);
+  assert.deepEqual([gaveUp.restored, gaveUp.waited, run.writes], [false, 15, []]);
+  assert.match(gaveUp.error!, late);
+  assert.notEqual(run.saved(), null, "the journal stays, so cleanup can be repeated");
+  run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, ...applied });
+  assert.deepEqual(await watch(run, 0), { restored: true, waited: 0 }, "it arrived after all, and the retry undoes it");
+  existing(run);
+  run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, ...applied });
+  await run.journal.write(saved(Date.now()));
+  const cut = (act: typeof run.discord.put | typeof run.discord.move) => async (...change: unknown[]) => { await (act as (...given: unknown[]) => Promise<void>)(...change); throw new Error("cut off"); };
+  const cutOff = { ...run.discord, put: cut(run.discord.put), move: cut(run.discord.move) };
+  assert.equal((await restore({ ...run, discord: cutOff })).restored, false);
+  assert.deepEqual(await watch(run, 0), { restored: true, waited: 0 }, "the retry knows that the change arrived and was undone");
+  existing(run);
+  run.voice[MEMBER] = OTHER;
+  await run.journal.write({ ...saved(Date.now()), applied: null, moved: OTHER });
+  assert.equal((await restore({ ...run, discord: cutOff })).restored, false);
+  assert.deepEqual(await watch(run, 0), { restored: true, waited: 0 }, "and so for a move");
+  assert.equal(run.voice[MEMBER], ROOM);
+  // Someone else's change shows first and is put back. It is not the run's, which can still arrive.
+  for (const [journal, change, back] of [
+    [saved(Date.now()), () => { run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(CONNECT) }); }, () => { run.overwrites.set(`${ROOM}:${MEMBER}`, EXISTING); }],
+    [{ ...saved(Date.now()), applied: null, moved: OTHER }, () => { run.voice[MEMBER] = THIRD; }, () => { run.voice[MEMBER] = ROOM; }],
+  ] as const) {
+    await run.journal.write(journal);
+    change();
+    const read = <T extends unknown[], R>(call: (...given: T) => Promise<R>) => async (...given: T) => { const answer = await call(...given); back(); return answer; };
+    const brief = { ...run.discord, channel: read(run.discord.channel), voice: read(run.discord.voice) };
+    const result = await restore({ ...run, discord: brief, wait: async () => {} });
+    assert.equal(result.restored, false);
+    assert.match(result.error!, late);
+    assert.notEqual(run.saved(), null);
+    existing(run);
+  }
+  await run.journal.write(saved(Date.now() - 5 * 60_000));
+  assert.deepEqual([await watch(run, 0), run.saved()], [{ restored: true, waited: 0 }, null], "too old to arrive");
+  for (const sent of [-1, "0", Number.NaN]) {
+    await run.journal.write(saved(sent));
+    assert.equal((await watch(run, 0)).error, "the journal is not a snapshot of the fixture room's listener", `sent ${sent}`);
+  }
+  // Only an answer from Discord itself settles a write: a refusal does, an error on the way does not.
+  for (const [status, settled] of [[403, true], [503, false]] as const) {
+    const refused = staging(t);
+    const discord = discordClient(RUNNER, GUILD, async (url, init) => init?.method === "PUT" ? new Response(null, { status }) : refused.unrecorded(url, init));
+    const receipts = await runCases({ ...refused, discord, revision: REVISION, wait: async () => {} });
+    const failed = receipts.find(({ ok }) => ok === false);
+    assert.deepEqual([failed?.error, failed?.restored, refused.saved() === null], [`overwrite refused (${status})`, settled, settled]);
+    if (!settled) assert.match(String(failed?.restore_error), late);
+    existing(refused);
+  }
+});
+
+test("a listener already denied stops a run before it changes or plays anything, and stays denied until someone who knows the setting undoes it", async (t) => {
+  const says = /the listener is already denied what the cases deny.*follow docs\/staging-music-b3-probe\.md/;
+  assert.ok(existsSync(new URL("../../docs/staging-music-b3-probe.md", import.meta.url)), "the guidance every such failure names");
+  for (const mode of ["run", "move"]) for (const bit of [1n << 10n, CONNECT, APP]) {
+    const run = staging(t), { command, order, printed, journal } = await commands(t, run), denied = { type: 1, allow: "0", deny: String(bit | 1n << 13n) };
+    run.overwrites.set(`${ROOM}:${MEMBER}`, denied);
+    assert.deepEqual([await command(mode), await command("restore")], [1, 1], `${mode}, bit ${bit}`);
+    assert.deepEqual(JSON.parse(printed[0]!).receipts.map(({ case: name }: Receipt) => name), ["preflight", "final sessions"], "no case ran");
+    for (const line of [printed[0]!, printed.at(-1)!]) assert.match(line, says);
+    assert.deepEqual([run.writes, order, listener(run), existsSync(journal)], [[], ["end"], denied, false], "nothing is changed");
+    noIds(printed);
+  }
+  // The runner is lost with the journal and the denial in place. What the room was is known only from the line the run printed.
+  const run = staging(t), { command, cutOff, printed, journal } = await commands(t, run), noted = t.mock.method(console, "error", () => {});
+  const { "x-b3-run": lost } = await cutOff("run", "play", 2, false) as Record<string, string>;
+  for (const path of [journal, `${journal}.run`]) fs.rmSync(path);
+  await run.call({ action: "end", run: lost, nonce: "ad".repeat(16) });
+  const [, allow, deny] = /before the run: allow (\d+), deny (\d+)$/.exec(String(noted.mock.calls[0]!.arguments[0]))!;
+  assert.equal(await command("run"), 1);
+  assert.match(printed.at(-1)!, says);
+  const { type: _, ...applied } = listener(run)!;
+  await writeFile(journal, JSON.stringify({ room: ROOM, member: MEMBER, original: { allow, deny }, applied }));
+  assert.deepEqual([await command("restore"), listener(run)], [0, EXISTING]);
+  assert.equal(await command("run"), 0, "the next run is clean");
 });

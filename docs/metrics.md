@@ -222,11 +222,7 @@ fallback: every registered producer has its own label.
 independent counters, timestamps and streaks: success in any one cannot clear
 failures or change last-success in another or in `other`. The Worker also accepts a
 scrape without any `voice_heat` or `retention_alerts` series, so its other alerts keep
-working beside an older container. Add new scheduled
-names to the compile-time allowlist, never to a dynamic label map. The
-supervisor fixture checks the current website/community, audit,
-scheduled-message, feed, self-role recovery, unban-sweep, automod-expiry and
-LFG lifecycle names against that allowlist.
+working beside an older container.
 
 No scheduler or registration gate changes are implied by these labels. Feed
 supervisor cadence follows the live interval (boot default 300 s, range
@@ -963,8 +959,8 @@ three completed failures; `feeds` does the same subject to the skipped-tick cave
 above. A sweep with no completions is covered only by the coarse 2-hour
 fallback, not a precise cadence.
 `wrangler/test/alert-job-catalog.test.ts` checks website/community cadence
-catalogs and direct feed/self-role/unban-sweep/automod-expiry job producers.
-It fails when a registered producer is absent from `JOBS` or a `JOBS` label
+catalogs and reads every other supervised job name from `crates/bot/src`.
+It fails when a supervised job is absent from `JOBS` or a `JOBS` label
 has neither a matching cadence, ticker_stale coverage, nor a reasoned
 unknown-stale entry. Only a cadence, ticker coverage, or event-driven exclusion
 in `wrangler/src/alert-rules.ts` retires the fallback; a reasoned note alone does

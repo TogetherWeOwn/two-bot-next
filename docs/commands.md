@@ -33,8 +33,9 @@ on GitHub Actions under the
 
 Local execution is allowed only to reproduce one failing test or crate under
 the [focused failure policy](operations/00_development.md#verification-github-actions-first).
-Any heavy focused build uses the guarded `boat` PATH wrapper, sizing/budget/security
-controls, `--no-env`, a source-only export and verified cleanup. A permitted
+For a heavy focused build, use the official `boat run --push . -- <command>`
+from a clean source-only checkout. Keep secrets out of the export, check
+resource limits and verify cleanup. A permitted
 non-heavy controller reproduction/fallback uses the
 [bounded Cargo cache wrapper](operations/00_development.md#verification-github-actions-first); the generator's `--controller`
 option enforces that admission, not permission to mirror CI. Never disable
