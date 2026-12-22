@@ -81,7 +81,113 @@ def player_evidence():
             f"{APP_PATH}/instances/{S2}": envelope(player(S2))}
 
 
+def direct(actor):
+    return f"{APP_PATH}/instances/{actor}"
+
+
+def settled(actor, **overrides):
+    return player(actor, state="inactive", **overrides)
+
+
+REPLACED = "the serving version changes before the final read"
+NO_RECORD = "Cloudflare has no instance record (HTTP 404) for {} of {} known staging music players"
+# What Cloudflare answers, on top of two stopped players, and what promote must say about it.
+# An answer is a JSON envelope, raw bytes, an HTTP error status or a transport error.
+HANDOFFS = {
+    "both stopped": ({}, None),
+    "both reviewed inactive": ({INSTANCES: envelope([settled(S1), settled(S2)]),
+                                direct(S1): envelope(settled(S1)), direct(S2): envelope(settled(S2))}, None),
+    "one stopped, one reviewed inactive": ({INSTANCES: envelope([player(S1), settled(S2)]),
+                                            direct(S2): envelope(settled(S2))}, None),
+    "unlisted, but its own record is stopped": ({INSTANCES: envelope([player(S1)])}, None),
+    "one stopped, one without a record": ({INSTANCES: envelope([player(S1)]), direct(S2): 404}, NO_RECORD.format(1, 2)),
+    "the only player without a record": ({OBJECTS: envelope([{"id": S1, "hasStoredData": True}]), INSTANCES: envelope([]),
+                                          direct(S1): 404}, NO_RECORD.format(1, 1)),
+    "no player has a record": ({INSTANCES: envelope([]), direct(S1): 404, direct(S2): 404}, NO_RECORD.format(2, 2)),
+    "listed as stopped, then no record": ({direct(S2): 404}, NO_RECORD.format(1, 2)),
+    "one without a record, one running": ({INSTANCES: envelope([]), direct(S1): 404,
+                                           direct(S2): envelope(player(S2, state="running", started_at=STOP, location="canary"))},
+                                          "active or lacks current exit evidence (state running, started, placed, updated "),
+    "unknown state text": ({INSTANCES: envelope([player(S1), player(S2, state="canary")])},
+                           "active or lacks current exit evidence (state unrecognized, not started, not placed, updated "),
+    "player lookup unavailable": ({direct(S2): 503}, "readback is unavailable (HTTP 503)"),
+    "player lookup refused": ({direct(S2): 403}, "readback is unavailable (HTTP 403)"),
+    "player lookup unanswered": ({direct(S2): urllib.error.URLError("canary")}, "readback is unavailable (no answer)"),
+    "player lookup is not JSON": ({direct(S2): b"<html>canary"}, "readback is malformed"),
+    "player lookup reports failure": ({direct(S2): {"success": False, "errors": [{"code": 1000, "message": "canary"}]}},
+                                      "readback is malformed"),
+    "player lookup without a record": ({direct(S2): envelope(None)}, "is not that player's record"),
+    "player lookup answers for another player": ({direct(S2): envelope(player(S1))}, "is not that player's record"),
+    "player record of another application": ({direct(S2): envelope(player(S2, application_id="canary"))},
+                                            "is not that player's record"),
+    "older direct record": ({direct(S2): envelope(player(S2, stopped="2026-01-01T00:00:00Z"))}, "stale"),
+    "undated record": ({direct(S2): envelope(player(S2, stopped="canary"))}, "invalid timestamp"),
+    "endless player list": ({INSTANCES: envelope([player(S1)], next_page_token="canary"),
+                             f"{INSTANCES}&page_token=canary": envelope([player(S2)], page_token="canary", next_page_token="canary")},
+                            "inventory is incomplete"),
+    "endless stored player list": ({OBJECTS: envelope([], cursor="canary"), f"{OBJECTS}&cursor=canary": envelope([], cursor="canary")},
+                                   "inventory is incomplete"),
+    "player list unavailable": ({INSTANCES: 404}, "readback is unavailable (HTTP 404)"),
+    "stored player list unavailable": ({OBJECTS: 500}, "readback is unavailable (HTTP 500)"),
+    "nothing listed anywhere": ({OBJECTS: envelope([]), INSTANCES: envelope([])}, "missing exit evidence"),
+    "replaced staging version": ({REPLACED: True}, "serving staging version changed"),
+}
+
+
+def promote(changes):
+    """Run the real promote command against synthetic Cloudflare answers. Returns its exit code and output."""
+    env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "CLOUDFLARE_API_TOKEN": "token-" + "t" * 40}
+    root = f"https://api.cloudflare.com/client/v4/accounts/{env['CLOUDFLARE_ACCOUNT_ID']}"
+    answers = player_evidence() | changes
+
+    def read(request):
+        answer = answers[request.full_url.removeprefix(root)]
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(request.full_url, answer, "canary", {}, io.BytesIO(b"canary"))
+        if isinstance(answer, Exception):
+            raise answer
+        response = io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+        response.status = 200
+        return response
+
+    serving = staging(pool("0"))
+    final = serving | {"id": APP} if REPLACED in changes else serving
+    output = io.StringIO()
+    with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=read), \
+            mock.patch.object(music, "served", side_effect=[serving, final]), \
+            mock.patch.object(music, "proven", return_value="42"), mock.patch.object(music, "verify_followups"), \
+            mock.patch.object(music, "committed_pool", return_value=1), mock.patch.object(music.time, "sleep"), \
+            mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")), \
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        code = music.main(["promote", "--sha", SHA, "--repo", REPO])
+    return code, output.getvalue()
+
+
 class MusicDeployTest(unittest.TestCase):
+    def test_promote_says_what_exit_proof_is_missing_and_prints_no_provider_detail(self):
+        for name, (changes, refusal) in HANDOFFS.items():
+            with self.subTest(name):
+                code, output = promote(changes)
+                self.assertEqual(code, 0 if refusal is None else 1, output)
+                self.assertIn(refusal or "handoff verified", output)
+                for private in (S1, S2, APP, NS, STOP, "canary", "ac" * 16, "token-"):
+                    self.assertNotIn(private, output)
+
+    def test_a_player_without_a_record_promotes_only_on_its_own_new_exit_record(self):
+        lost = {INSTANCES: envelope([player(S1)]), direct(S2): 404}
+        running = player(S2, state="running", started_at=STOP)
+        other = "3" * 64
+        for name, changes, promoted in (
+                ("no record", {}, False),
+                ("a new run of this player is still up", {INSTANCES: envelope([player(S1), running]), direct(S2): envelope(running)}, False),
+                ("a new run of a different player stopped", {INSTANCES: envelope([player(S1), player(other)]),
+                                                              direct(other): envelope(player(other))}, False),
+                ("a new run of this player stopped", {INSTANCES: envelope([player(S1), player(S2)]), direct(S2): envelope(player(S2))}, True),
+                ("a new run of this player was drained", {INSTANCES: envelope([player(S1), settled(S2)]),
+                                                          direct(S2): envelope(settled(S2))}, True)):
+            with self.subTest(name):
+                self.assertEqual(promote(lost | changes)[0] == 0, promoted)
+
     def test_catalogue_evidence_refuses_equal_count_mismatches_and_wrong_versions(self):
         version_id = "00000000-0000-4000-8000-000000000001"
         intended = {"count": 2, "sha256": "a" * 64}
