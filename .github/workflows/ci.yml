@@ -393,6 +393,15 @@ jobs:
       - name: Generate command reference and verify isolated lifecycle
         run: python3 scripts/generate_command_reference.py --verify-lifecycle
 
+      - name: Setup Node for the music Worker playback test
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
+
+      - name: Install the music Worker's runtime dependencies
+        run: npm ci --prefix wrangler --omit=dev --ignore-scripts --no-audit --no-fund
+
       - name: cargo test (unit and binary, including RSVP store)
         env:
           TWO_TEST_DATABASE_URL: postgres://agent_test:@agent-testdb:5432/two_bot_test_ci
