@@ -1303,7 +1303,7 @@ mod returns {
         stop_runner(gateway.stop, gateway.task).await;
         peer.close().await;
 
-        let (process, gateway, mut peer) = restart(pool, &[guild]).await;
+        let (process, gateway, peer) = restart(pool, &[guild]).await;
         peer.send(at(create(2, false), guild)).await;
         wait_sequence(&gateway.store, 2).await;
         process.retention(pool).await;
