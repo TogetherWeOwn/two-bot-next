@@ -1,0 +1,338 @@
+//! The sender against a receiver that keeps the contract (#3310). All synthetic.
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Mutex,
+};
+
+use hmac::{Hmac, KeyInit, Mac};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpListener,
+};
+use two_bot_core::{internal_actions::body_hash, Secret};
+use two_bot_cutover::retention::{
+    handle_guild_delete, run_retention_with_cutover, RetentionMode, V12Cutover,
+};
+use two_bot_testsupport::TestDatabase;
+
+use super::*;
+
+const SERVER: &str = "555555555555555555";
+const HOURS: u64 = 3600;
+
+fn key() -> String {
+    "synthetic-key-".repeat(3)
+}
+
+#[derive(Clone, Copy)]
+enum Answer {
+    /// Store the alert, then confirm it.
+    Confirm,
+    /// Fail before the alert is stored.
+    Fail,
+    /// Store the alert, then drop the connection.
+    Vanish,
+}
+
+/// Stores each ID once and starts one review for it.
+struct Receiver {
+    pool: PgPool,
+    url: String,
+    answer: Mutex<Answer>,
+    inbox: Mutex<BTreeMap<String, String>>,
+    reviews: Mutex<Vec<String>>,
+    requests: Mutex<Vec<String>>,
+}
+
+impl Receiver {
+    async fn start(pool: &PgPool) -> Arc<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let receiver = Arc::new(Self {
+            pool: pool.clone(),
+            url: format!("http://{}/hook", listener.local_addr().unwrap()),
+            answer: Mutex::new(Answer::Confirm),
+            inbox: Mutex::default(),
+            reviews: Mutex::default(),
+            requests: Mutex::default(),
+        });
+        let served = Arc::clone(&receiver);
+        tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let mut request = Vec::new();
+                let (head, body) = loop {
+                    assert_ne!(stream.read_buf(&mut request).await.unwrap(), 0);
+                    let text = String::from_utf8(request.clone()).unwrap();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = header(head, "content-length").parse::<usize>().unwrap();
+                        if body.len() == length {
+                            break (head.to_owned(), body.to_owned());
+                        }
+                    }
+                };
+                if let Some(status) = served.receive(&head, &body).await {
+                    let reply = format!(
+                        "HTTP/1.1 {status} \r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
+                    );
+                    stream.write_all(reply.as_bytes()).await.unwrap();
+                }
+            }
+        });
+        receiver
+    }
+
+    async fn receive(&self, head: &str, body: &str) -> Option<u16> {
+        self.requests
+            .lock()
+            .unwrap()
+            .push(format!("{head}\n{body}"));
+        self.no_lock_is_held().await;
+        let id = header(head, "idempotency-key");
+        let at = header(head, "x-two-timestamp");
+        let canonical = format!(
+            "POST\n/retention-alert/v1\n{at}\n{id}\n{}",
+            body_hash(body.as_bytes())
+        );
+        let tag = header(head, "x-two-signature")
+            .strip_prefix("sha256=")
+            .unwrap();
+        Hmac::<sha2::Sha256>::new_from_slice(key().as_bytes())
+            .unwrap()
+            .chain_update(canonical)
+            .verify_slice(&hex::decode(tag).unwrap())
+            .unwrap();
+        let age = OffsetDateTime::now_utc().unix_timestamp() - at.parse::<i64>().unwrap();
+        assert!((0..300).contains(&age));
+        let answer = *self.answer.lock().unwrap();
+        if matches!(answer, Answer::Fail) {
+            return Some(503);
+        }
+        let known = self.inbox.lock().unwrap().insert(id.into(), body.into());
+        match known {
+            None => self.reviews.lock().unwrap().push(body.into()),
+            Some(known) => assert_eq!(known, body, "an ID never changes its body"),
+        }
+        matches!(answer, Answer::Confirm).then_some(202)
+    }
+
+    /// The sender waits for this answer now. Deletions must be able to go on.
+    async fn no_lock_is_held(&self) {
+        let mut tx = self.pool.begin().await.unwrap();
+        sqlx::query(
+            "LOCK TABLE retention_alerts, retention_guild_purge_queue, members
+             IN ACCESS EXCLUSIVE MODE NOWAIT",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.rollback().await.unwrap();
+    }
+
+    fn answer(&self, answer: Answer) {
+        *self.answer.lock().unwrap() = answer;
+    }
+
+    /// The delivery job of a bot process that has just started.
+    fn sender(&self) -> Job {
+        let https = hyper_rustls::HttpsConnectorBuilder::new()
+            .with_webpki_roots()
+            .https_or_http()
+            .enable_http1()
+            .build();
+        let client =
+            hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+                .build(https);
+        let mut target = Destination::parse("https://example.test/hook", key()).unwrap();
+        target.url = Secret::new(self.url.parse().unwrap());
+        delivery_job(self.pool.clone(), client, target)
+    }
+}
+
+fn header<'a>(head: &'a str, name: &str) -> &'a str {
+    let mut fields = head.lines().filter_map(|line| line.split_once(": "));
+    fields.find(|(field, _)| *field == name).unwrap().1
+}
+
+async fn database() -> Option<TestDatabase> {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert_ne!(std::env::var("GITHUB_ACTIONS").as_deref(), Ok("true"));
+        eprintln!("SKIP retention alert delivery: TWO_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let migrator = sqlx::migrate!("../cutover/migrations");
+    Some(TestDatabase::create(&url, &migrator).await.unwrap())
+}
+
+/// Queue the purge of [`SERVER`], removed `hours` ago, and run retention once.
+async fn retention(pool: &PgPool, hours: i32, bot_is_out: bool) {
+    handle_guild_delete(pool, SERVER, None).await.unwrap();
+    sqlx::query(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = now() - make_interval(hours => $1)",
+    )
+    .bind(hours)
+    .execute(pool)
+    .await
+    .unwrap();
+    let out = |guilds: &[String]| -> HashSet<String> {
+        guilds.iter().filter(|_| bot_is_out).cloned().collect()
+    };
+    run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out)
+        .await
+        .unwrap();
+}
+
+/// The next pass of the job is due.
+async fn a_minute_passes(pool: &PgPool) {
+    sqlx::query(
+        "UPDATE retention_alerts SET next_attempt_at = next_attempt_at - interval '1 minute'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn undelivered(pool: &PgPool) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM retention_alerts")
+        .fetch_one(pool)
+        .await
+        .unwrap()
+}
+
+fn body(unconfirmed: u64, overdue: u64) -> String {
+    format!(r#"{{"guild_purges_unconfirmed":{unconfirmed},"guild_purges_overdue":{overdue}}}"#)
+}
+
+#[test]
+fn delivery_is_off_without_both_settings() {
+    let settings = |url: Option<&str>, secret: Option<String>| {
+        destination(|name| match name {
+            "TWO_RETENTION_ALERT_WEBHOOK_URL" => url.map(str::to_owned),
+            "TWO_RETENTION_ALERT_WEBHOOK_SECRET" => secret.clone(),
+            _ => None,
+        })
+    };
+    let url = Some("https://example.test/hook");
+    assert!(settings(None, None).is_none());
+    assert!(settings(url, None).is_none());
+    assert!(settings(None, Some(key())).is_none());
+    assert!(settings(Some("http://example.test/hook"), Some(key())).is_none());
+    assert!(settings(url, Some(key())).is_some());
+}
+
+#[tokio::test]
+async fn the_first_pass_after_a_run_delivers_its_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let receiver = Receiver::start(pool).await;
+    let sender = receiver.sender();
+
+    retention(pool, 1, true).await;
+    assert_eq!((sender.action)().await, Ok(()));
+    assert!(receiver.requests.lock().unwrap().is_empty(), "no news");
+
+    for (hours, bot_is_out) in [(1, false), (73, true), (73, false)] {
+        retention(pool, hours, bot_is_out).await;
+        assert_eq!((sender.action)().await, Ok(()));
+        assert_eq!(undelivered(pool).await, 0);
+        sqlx::query("DELETE FROM retention_guild_purge_queue")
+            .execute(pool)
+            .await
+            .unwrap();
+    }
+    assert_eq!((sender.action)().await, Ok(()));
+    let reviews = receiver.reviews.lock().unwrap().clone();
+    assert_eq!(reviews, [body(1, 0), body(0, 1), body(1, 1)]);
+
+    let requests = receiver.requests.lock().unwrap().clone();
+    assert_eq!(requests.len(), 3);
+    for request in requests {
+        assert!(!request.contains(SERVER) && !request.contains(&key()));
+        let (head, body) = request.rsplit_once('\n').unwrap();
+        let mut names: Vec<_> = head
+            .lines()
+            .skip(1)
+            .map(|line| line.split(": ").next())
+            .collect();
+        names.sort_unstable();
+        let expected = [
+            "content-length",
+            "content-type",
+            "host",
+            "idempotency-key",
+            "x-two-signature",
+            "x-two-timestamp",
+        ];
+        assert_eq!(names, expected.map(Some));
+        let fields: BTreeMap<String, u64> = serde_json::from_str(body).unwrap();
+        assert!(fields
+            .keys()
+            .eq(["guild_purges_overdue", "guild_purges_unconfirmed"]));
+        let id = header(head, "idempotency-key").as_bytes();
+        assert!(id.len() == 36 && id[14] == b'4' && b"89ab".contains(&id[19]));
+        assert!(!id.iter().any(u8::is_ascii_uppercase));
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_alert_survives_failures_and_restarts_and_is_reviewed_once() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let receiver = Receiver::start(pool).await;
+    retention(pool, 73, false).await;
+    for (answer, result) in [
+        (Answer::Fail, Err(ErrorClass::Rest)),
+        (Answer::Vanish, Err(ErrorClass::Rest)),
+        (Answer::Confirm, Ok(())),
+    ] {
+        receiver.answer(answer);
+        assert_eq!((receiver.sender().action)().await, result);
+        assert_eq!(undelivered(pool).await, i64::from(result.is_err()));
+        a_minute_passes(pool).await;
+    }
+    assert_eq!((receiver.sender().action)().await, Ok(()));
+    assert_eq!(receiver.requests.lock().unwrap().len(), 3);
+    assert_eq!(*receiver.reviews.lock().unwrap(), [body(1, 1)]);
+    db.close().await.unwrap();
+}
+
+/// No limit is in use. This shows what one would do.
+#[tokio::test]
+async fn past_a_limit_an_alert_waits_for_a_person() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    retention(pool, 73, false).await;
+    let state = "SELECT concat_ws(' ', id, created_at, enqueued_at)
+                 FROM retention_alerts, retention_guild_purge_queue";
+    let before: String = sqlx::query_scalar(state).fetch_one(pool).await.unwrap();
+    let created: OffsetDateTime = sqlx::query_scalar("SELECT created_at FROM retention_alerts")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let limit = Duration::from_secs(72 * HOURS);
+    let sent = Mutex::new(Vec::new());
+    let send = |_, _, at| {
+        sent.lock().unwrap().push(at);
+        std::future::ready(false)
+    };
+    let last = created + limit - Duration::from_micros(1);
+    for (now, result) in [
+        (last, ErrorClass::Rest),
+        (created + limit, ErrorClass::RecoveryRequired),
+        (created + limit * 100, ErrorClass::RecoveryRequired),
+    ] {
+        assert_eq!(drain(pool, Some(limit), || now, send).await, Err(result));
+        a_minute_passes(pool).await;
+    }
+    assert_eq!(*sent.lock().unwrap(), [last]);
+    let after: String = sqlx::query_scalar(state).fetch_one(pool).await.unwrap();
+    assert_eq!(after, before);
+
+    assert_eq!(
+        drain(pool, None, || created + limit * 100, send).await,
+        Err(ErrorClass::Rest)
+    );
+    assert_eq!(sent.lock().unwrap().len(), 2, "no limit, no end");
+    db.close().await.unwrap();
+}

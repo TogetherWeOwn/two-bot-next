@@ -1847,17 +1847,34 @@ Escalate at once. Never change `requested_at`.
 
 #### Who gets the retention alerts
 
-The Worker logs each alert once, as `metrics_alert`, when it starts and when it
-clears. It tries to send it to Discord once and only while `OPS_ALERT_FORWARDING`
-is `on`. It is `off` in every environment, so today nobody is told. A failed send
-is not repeated, and turning forwarding on does not send alerts that already fired.
-Until delivery is set up, check the Worker log for `metrics_alert` at least daily.
+Two routes exist, and neither reaches a person today.
+
+- **The Worker** logs each alert once, as `metrics_alert`, when it starts and when
+  it clears. It tries to send it to Discord once and only while
+  `OPS_ALERT_FORWARDING` is `on`. It is `off` in every environment. A failed send is
+  not repeated, and turning forwarding on does not send alerts that already fired.
+- **[The retention alert webhook](#retention-alert-webhook)** covers held and overdue
+  server purges, but not member deletions. It repeats a send until its receiver has
+  the alert. It is off until both of its settings exist.
+
+Until one of them reaches a person, check the Worker log for `metrics_alert` at least
+daily.
+
+The routes share only the bot, so each shows when the other fails:
+
+| What is down | What still shows it |
+| --- | --- |
+| The webhook receiver | The alert stays in `retention_alerts`. After three failed passes the Worker raises `job_consecutive_failures:retention_alerts`. |
+| Everyone behind the receiver | The bot cannot see this. The Worker alert for the purge stays active until the purge is settled. An active alert without a review means that nobody was reached. |
+| The bot or its database | `metrics_scrape_lost`, or `job_consecutive_failures:retention`. |
+| The receiver and Discord | Only the Worker log. A separate alarm must watch it, and none exists. |
 
 A bot that is down sends no new retention alert, but it loses none that still
 needs work. The queues keep their original times, and the first run after the start
-reports what is held or overdue. One case can be missed: a run finishes work late,
-and the bot restarts before the Worker reads the count, about a minute later. Only
-the `retention_run` log line shows it then.
+reports what is held or overdue. The Worker can miss one case: a run finishes work
+late, and the bot restarts before the Worker reads the count, about a minute later.
+The webhook still sends that alert for a server purge. For a member deletion, only
+the `retention_run` log line shows it.
 
 #### Recovery after missed Discord events
 
@@ -3259,6 +3276,68 @@ Set `GAME_NIGHT_WEBHOOK_ENABLED=1` at boot for one event in the bot's guild. Uns
 Verify `X-Two-Signature` with a constant-time comparison against `sha256=` plus lowercase HMAC-SHA256 hex. Sign `POST\n/game-night/v1\n{X-Two-Timestamp}\n{Idempotency-Key}\n{lowercase SHA-256 hex of raw body}` without a trailing newline. Require Unix seconds within 300 seconds of the receiver clock and require `Idempotency-Key` to match the authenticated JSON `id`. Deduplicate atomically by `id` for at least 25 hours before running downstream actions.
 
 The `game_night.v1` envelope carries `id`, `type`, `occurred_at`, `event` (guild ID, event ID, title), and `data`. `rsvp.changed` carries the saved status and aggregate counts. RSVP notices use one delivery attempt and the bounded queue can drop notices. `event.recap` carries the finalized time window and voice attendee and spark counts, which can be null when capture is unavailable. Voice attendees have positive human, non-AFK time within the attendance window including its grace period. Sparks count during the event itself. Recaps retry for up to 24 hours after the event ends.
+
+### Retention alert webhook
+
+Set `TWO_RETENTION_ALERT_WEBHOOK_URL` (private HTTPS destination) and
+`TWO_RETENTION_ALERT_WEBHOOK_SECRET` (its own 32–256 byte signing key). Without both,
+the `retention_alerts` job does not exist and nothing is sent. Alerts are kept either
+way.
+
+A retention run raises an alert when a server purge is newly held or newly past its
+72 hours. It stores the alert in `retention_alerts` in the same transaction, so a
+restart cannot lose it. The job looks for alerts every minute. It repeats each one
+every minute until the receiver returns 2xx, and then deletes the row. It holds no
+database lock while it waits for the receiver.
+
+```json
+{"guild_purges_unconfirmed":1,"guild_purges_overdue":2}
+```
+
+Both counts are for the whole run, and at least one is above 0. Use the Game Night
+headers and signing rules above with `/retention-alert/v1` as the signing scope.
+`Idempotency-Key` is a random UUIDv4 and is not in the body. An alert keeps its ID and
+its exact body on every attempt. The receiver must store it before it returns 2xx,
+start one review for each ID, and refuse a known ID with another body.
+
+**Turn it on** only after Privacy and the Release Reviewer approve. Store both values
+as Worker secrets and restart the bot. `/readyz` then lists `retention_alerts`. Alerts
+that collected before are sent at once.
+
+**Turn it off** by removing both values and restarting the bot. Alerts keep collecting.
+A build from before this feature ignores them and raises none. The first run of a
+newer build raises what is missing.
+
+**There is no time limit on repeats.** An alert can reach the receiver for the first
+time, or again, after any outage, rollback or restored database. So the receiver must
+keep every ID that it completed. `RESEND_LIMIT` in `retention_alerts.rs` can end the
+repeats, but no limit is approved. With a limit:
+
+- The age counts from `created_at`, which a restart or a restored database keeps.
+- The job fails with `recovery_required` while an older alert waits. It never deletes
+  one.
+- The receiver may forget an ID once the limit, the five minutes for which a request
+  is valid and the largest clock error have passed since it first got the ID.
+
+**Settle an alert by hand** only if the job cannot deliver it, or it is past a limit.
+
+```sql
+SELECT id, created_at, guild_purges_unconfirmed, guild_purges_overdue
+FROM retention_alerts ORDER BY created_at;
+```
+
+1. Look for the ID at the receiver. If it has the ID, the review exists.
+2. If not, have the responsible person review the held and overdue purges now, as in
+   [retention purge overdue](#alert-retention-purge-overdue).
+3. The Operator then deletes that one row, after the usual approval for a production
+   write: `DELETE FROM retention_alerts WHERE id = '<id>';`
+
+Never change an ID, a count or `created_at`, and never change `enqueued_at` in the
+purge queue. The deadline stays 72 hours after the removal.
+
+An archive restore keeps the `retention_alerts` rows of the target. The restored
+purges raise their alerts again under new IDs, because their data is back and must be
+purged again.
 
 ### Published-event promotion webhook
 

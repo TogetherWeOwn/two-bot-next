@@ -210,9 +210,9 @@ test("remediation-drill switches never reach the Container: Worker-only trigger 
   }
 });
 
-test("event promotion forwards the destination and signing secret together", () => {
-  const url = "TWO_EVENT_SOCIAL_WEBHOOK_URL";
-  const key = "TWO_EVENT_SOCIAL_WEBHOOK_SECRET";
+for (const webhook of ["TWO_EVENT_SOCIAL_WEBHOOK", "TWO_RETENTION_ALERT_WEBHOOK"]) test(`${webhook} forwards the destination and signing secret together`, () => {
+  const url = `${webhook}_URL`;
+  const key = `${webhook}_SECRET`;
   const env = { [url]: "https://hooks.example.test/publish", [key]: "fixture".repeat(5) };
   for (const incomplete of [{}, { [url]: env[url] }, { [key]: env[key] }]) {
     const vars = containerEnv(incomplete);

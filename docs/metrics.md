@@ -60,7 +60,7 @@ DB reachability; size/idle can change between reads under concurrent traffic.
 | `two_bot_job_runs_total{job,outcome}` | Completed attempts; outcome is `success` or `failure` (including returned errors, timeouts and isolated panics) |
 | `two_bot_job_last_success_timestamp_seconds{job}` | Last successful completion time in Unix seconds; zero means no success recorded |
 | `two_bot_job_consecutive_failures{job}` | Failed completions since the last success; resets to zero on success |
-| `two_bot_job_last_error_class{job,class}` | One-hot class of the last failed completion; clears on success; fixed 22 × 7 = 154 series |
+| `two_bot_job_last_error_class{job,class}` | One-hot class of the last failed completion; clears on success; fixed 23 × 7 = 161 series |
 | `two_bot_voice_operations_total{op,outcome}` | Finished room create/move/delete outcomes; `op` is `create`, `move` or `delete`, `outcome` is `success`, `category_full`, `discord`, `persistence`, `cancelled` or `refused` (create admission refused: cap or rolling burst); retries and 429 backoffs are not outcomes |
 | `two_bot_voice_reconcile_actions_total{action}` | Reconcile changes: newly queued deletes/ownership handoffs and actual access-state transitions; `action` is `delete_enqueued`, `suspended`, `resumed` or `succession_enqueued`. Repeated unchanged passes do not increment these counters |
 | `two_bot_voice_dead_letters_total{action}` | Queue writes that exhausted `QUEUE_MAX_ATTEMPTS` (10); `action` is `create`, `move`, `delete`, `companion`, `ownership`, `kick`, `rename`, `limit` or `other` |
@@ -191,7 +191,7 @@ attempt. Individual periodic jobs need no instrumentation. The current scheduled
 labels are `counter`, `rank`, `scheduled_events`, `presence_probe`,
 `community_scorecard`, `inactivity`, `audit_retry`, `self_role_recovery`, `feeds`,
 `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
-`event_social`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
+`event_social`, `retention_alerts`, `giveaway_countdown`, `giveaway_draw`, `settings` and `scheduled_messages`
 (the two 15 s tickers). The community, audit, recovery, feed, unban-sweep,
 automod-expiry, LFG lifecycle and ticker names may be parked by configuration.
 All allowlisted series are exposed from process startup at zero, even before the
@@ -218,9 +218,11 @@ job names share the `other` counters, timestamp and failure streak; an unknown
 success resets that shared streak, and `other` is now an unknown-name-only
 fallback: every registered producer has its own label.
 `feeds`, `self_role_recovery`, `member_unban_sweep`, `automod_expiry`, `lfg_sweep`,
-`retention`, `event_social`, `giveaway_countdown` and `giveaway_draw` have
+`retention`, `event_social`, `retention_alerts`, `giveaway_countdown` and `giveaway_draw` have
 independent counters, timestamps and streaks: success in any one cannot clear
-failures or change last-success in another or in `other`. Add new scheduled
+failures or change last-success in another or in `other`. The Worker also accepts a
+scrape without any `voice_heat` or `retention_alerts` series, so its other alerts keep
+working beside an older container. Add new scheduled
 names to the compile-time allowlist, never to a dynamic label map. The
 supervisor fixture checks the current website/community, audit,
 scheduled-message, feed, self-role recovery, unban-sweep, automod-expiry and
@@ -361,7 +363,7 @@ as dynamic labels.
   `scheduled_events`, `settings`, `presence_probe`, `community_scorecard`,
   `inactivity`, `audit_retry`, `scheduled_messages`, `feeds`, `self_role_recovery`,
   `member_unban_sweep`, `automod_expiry`, `lfg_sweep`, `voice_heat`, `retention`,
-  `event_social`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
+  `event_social`, `retention_alerts`, `giveaway_countdown`, `giveaway_draw`, `other`; `outcome` is `success` or `failure`.
   `session_checkpoint` records successful durable gateway commits; zero means
   never run. `audit_retry` is the audit supervisor's 30 s retry sweep.
   `member_unban_sweep` is the 30 s unban sweep. `automod_expiry` is the 60 s
@@ -373,7 +375,7 @@ as dynamic labels.
 - `two_bot_job_last_error_class{job,class}` — `job` uses the list above;
   `class` is one of `database`, `rest`, `configuration`, `timeout`, `panic`,
   `feed` or `recovery_required` (the fixed `ErrorClass` variants). Each of the
-  22 jobs has one series per class (154 total); exactly the latest failure's class
+  23 jobs has one series per class (161 total); exactly the latest failure's class
   is `1`, and every class is `0` before a failure or after success. Unknown job
   names fold into `other`; class labels are fixed enum names, never error text.
 - `two_bot_voice_operations_total{op,outcome}` — `op` is `create`, `move`

@@ -7,6 +7,7 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
+use time::OffsetDateTime;
 use tracing::instrument::WithSubscriber;
 use two_bot_core::Secret;
 
@@ -68,7 +69,21 @@ impl Destination {
     }
 
     pub async fn deliver(&self, client: &ClientType, sign: Signer, id: &str, body: String) -> bool {
-        let at = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
+        self.deliver_at(client, sign, id, body, OffsetDateTime::now_utc())
+            .await
+    }
+
+    /// Like [`Self::deliver`], signed for `at`. Receivers refuse a request that is
+    /// more than five minutes from its signed time.
+    pub async fn deliver_at(
+        &self,
+        client: &ClientType,
+        sign: Signer,
+        id: &str,
+        body: String,
+        at: OffsetDateTime,
+    ) -> bool {
+        let at = at.unix_timestamp().to_string();
         let Some(request) = self.request(sign, id, body, &at) else {
             return false;
         };
@@ -89,9 +104,10 @@ mod tests {
         let key = "synthetic-test-key-".repeat(2);
         let target = Destination::parse("https://example.test/hook", key.clone())
             .ok_or("fixture destination is invalid")?;
-        let signers: [(&str, Signer); 2] = [
+        let signers: [(&str, Signer); 3] = [
             ("/game-night/v1", two_bot_core::game_night::sign),
             ("/event-published/v1", two_bot_core::event_social::sign),
+            ("/retention-alert/v1", two_bot_core::retention_alert::sign),
         ];
         for (scope, sign) in signers {
             let request = target

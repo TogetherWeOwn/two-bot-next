@@ -160,6 +160,7 @@ pub const JOBS: &[&str] = &[
     "voice_heat",
     "retention",
     "event_social",
+    "retention_alerts",
     "giveaway_countdown",
     "giveaway_draw",
     "other",
@@ -193,7 +194,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 154 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 161 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -3628,7 +3629,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 22);
+            assert_eq!(JOBS.len(), 23);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3677,7 +3678,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 22);
+            assert_eq!(JOBS.len(), 23);
             assert!(!text.contains("unknown_job"));
         }
     }

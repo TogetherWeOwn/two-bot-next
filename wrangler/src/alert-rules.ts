@@ -103,7 +103,9 @@ export const HANDLER_SATURATED_MIN_SLOW = 2;
 export const HANDLER_SATURATED_SHARE = 0.01;
 export const HANDLER_SATURATED_SAMPLES = 3;
 export const VOICE_HEAT_JOB = "voice_heat";
-export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "giveaway_countdown", "giveaway_draw", "other"];
+/** An older container does not report these, so a scrape without them is valid. */
+export const OPTIONAL_JOBS: readonly string[] = [VOICE_HEAT_JOB, "retention_alerts"];
+export const JOB_RUNS_JOBS: readonly string[] = ["invite_snapshot", "session_checkpoint", "counter", "rank", "scheduled_events", "settings", "presence_probe", "community_scorecard", "inactivity", "audit_retry", "scheduled_messages", "feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", VOICE_HEAT_JOB, "retention", "event_social", "retention_alerts", "giveaway_countdown", "giveaway_draw", "other"];
 export const JOB_RUNS_OUTCOMES: readonly string[] = ["success", "failure"];
 export const JOB_FAILURE_SHARE_RATIO = 0.1;
 export const JOB_FAILURE_SHARE_MIN_RUNS = 10;
@@ -682,8 +684,9 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     }
   }
 
-  if (!samples.some((s) => s.name === "two_bot_job_consecutive_failures" && s.labels.job === VOICE_HEAT_JOB)) {
-    firing.push(...prev.firing.filter((key) => key === `job_consecutive_failures:${VOICE_HEAT_JOB}` || key === `job_unknown_stale:${VOICE_HEAT_JOB}`));
+  for (const job of OPTIONAL_JOBS) {
+    if (samples.some((s) => s.name === "two_bot_job_consecutive_failures" && s.labels.job === job)) continue;
+    firing.push(...prev.firing.filter((key) => key === `job_consecutive_failures:${job}` || key === `job_unknown_stale:${job}`));
   }
 
   const haltRows = gauge("two_bot_audit_delivery_halt");
@@ -1445,7 +1448,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
   const jobRunsNow: Record<string, { failure: number; total: number }> | undefined = (() => {
     const acc: Record<string, { failure: number; total: number }> = Object.create(null);
     for (const job of JOB_RUNS_JOBS) {
-      if (job === VOICE_HEAT_JOB && !jobRunsRows.some((row) => row.labels.job === job)) continue;
+      if (OPTIONAL_JOBS.includes(job) && !jobRunsRows.some((row) => row.labels.job === job)) continue;
       const success = exactSeries(jobRunsRows, { job, outcome: "success" });
       const failure = exactSeries(jobRunsRows, { job, outcome: "failure" });
       if (success === undefined || failure === undefined || !Number.isSafeInteger(success + failure)) return undefined;

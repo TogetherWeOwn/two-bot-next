@@ -124,6 +124,7 @@ mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
 mod restore_drill;
+mod retention_alerts;
 #[cfg(test)]
 mod retention_error_chain_acceptance_tests;
 mod retention_jobs;

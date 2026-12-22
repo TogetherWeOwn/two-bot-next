@@ -145,6 +145,7 @@ pub mod realtime_signing;
 pub mod realtime_wire;
 pub mod reference;
 pub mod rejection_telemetry;
+pub mod retention_alert;
 pub mod router;
 pub mod rsvp;
 #[cfg(feature = "db")]

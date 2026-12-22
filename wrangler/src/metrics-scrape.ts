@@ -1,4 +1,4 @@
-import { JOB_RUNS_JOBS, VOICE_HEAT_JOB, processIncarnation, type Sample } from "./alert-rules.ts";
+import { JOB_RUNS_JOBS, OPTIONAL_JOBS, processIncarnation, type Sample } from "./alert-rules.ts";
 
 export const ALERT_INPUT_LABELS: Record<string, Record<string, readonly string[]>> = {
   two_bot_job_last_success_timestamp_seconds: { job: JOB_RUNS_JOBS },
@@ -98,7 +98,7 @@ function combinations(axes: Record<string, readonly string[]>): Record<string, s
 
 const REQUIRED_INPUTS = new Set(Object.entries(ALERT_INPUT_LABELS).flatMap(([name, axes]) =>
   combinations(axes)
-    .filter((labels) => labels.job !== VOICE_HEAT_JOB
+    .filter((labels) => !OPTIONAL_JOBS.includes(labels.job ?? "")
       && !(name === "two_bot_internal_actions_total" && labels["family"] === "voice"))
     .map((labels) => identity(name, labels))));
 
@@ -107,9 +107,8 @@ const VOICE_INTERNAL_ACTIONS_INPUTS = new Set(
     .filter((labels) => labels["family"] === "voice")
     .map((labels) => identity("two_bot_internal_actions_total", labels)));
 
-const HEAT_INPUTS = Object.entries(VALIDATED_INPUT_LABELS).flatMap(([name, axes]) =>
-  axes.job?.includes(VOICE_HEAT_JOB)
-    ? combinations({ ...axes, job: [VOICE_HEAT_JOB] }).map((labels) => identity(name, labels)) : []);
+const OPTIONAL_JOB_INPUTS = OPTIONAL_JOBS.map((job) => Object.entries(VALIDATED_INPUT_LABELS).flatMap(([name, axes]) =>
+  axes.job?.includes(job) ? combinations({ ...axes, job: [job] }).map((labels) => identity(name, labels)) : []));
 
 const NUMBER = "(?:[+-]?(?:[0-9]+(?:\\.[0-9]*)?|\\.[0-9]+)(?:[eE][+-]?[0-9]+)?|NaN|[+-]?Inf)";
 const SAMPLE = new RegExp(`^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\\{(.*)\\})?[ \\t]+(${NUMBER})(?:[ \\t]+[+-]?[0-9]+)?[ \\t]*$`);
@@ -178,7 +177,6 @@ export function parseAlertScrape(text: string): Sample[] | null {
   if (incarnation.length > 0 && processIncarnation(incarnation) === undefined) return null;
   const voiceSeen = [...VOICE_INTERNAL_ACTIONS_INPUTS].some((key) => seen.has(key));
   const voiceComplete = !voiceSeen || [...VOICE_INTERNAL_ACTIONS_INPUTS].every((key) => seen.has(key));
-  if (samples.some(({ name, labels }) => labels.job === VOICE_HEAT_JOB && Object.hasOwn(VALIDATED_INPUT_LABELS, name))
-    && !HEAT_INPUTS.every((key) => seen.has(key))) return null;
+  if (OPTIONAL_JOB_INPUTS.some((keys) => keys.some((key) => seen.has(key)) && !keys.every((key) => seen.has(key)))) return null;
   return [...REQUIRED_INPUTS].every((key) => seen.has(key)) && voiceComplete ? samples : null;
 }

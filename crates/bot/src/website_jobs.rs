@@ -523,6 +523,7 @@ pub async fn serve(
         registered.push(service.recovery_job());
     }
     registered.extend(crate::event_social::register(config));
+    registered.extend(crate::retention_alerts::register(config));
     registered.extend(crate::steam_jobs::register(config, |key| {
         std::env::var(key).ok()
     }));
@@ -652,11 +653,10 @@ async fn registered_statuses(
                 .filter(|&name| name == crate::steam_jobs::NAME),
         )
         .collect();
-    if registered
-        .iter()
-        .any(|job| job.name == crate::event_social::NAME)
-    {
-        names.push(crate::event_social::NAME);
+    for name in [crate::event_social::NAME, crate::retention_alerts::NAME] {
+        if registered.iter().any(|job| job.name == name) {
+            names.push(name);
+        }
     }
     if crate::automod_gateway::enabled() {
         names.push(crate::automod_gateway::JOB_NAME);
