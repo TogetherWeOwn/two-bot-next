@@ -416,11 +416,9 @@ async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
     bench.finish(result).await;
 }
 
-/// The lane frees up when the drain has seconds left, fewer than a message may
-/// take. Nothing may leave then: the cut would hide whether it arrived.
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
+/// A welcome is ready to leave when the drain has seconds left, fewer than it
+/// may take. The cut would hide whether it arrived, so the next start sends it.
+async fn late_message_waits_for_the_next_start(lane_free_at: u64, row_free_at: u64) {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(60), async {
         for n in 0..QUEUE_LIMIT {
@@ -433,8 +431,17 @@ async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
         lane.held.store(true, Ordering::SeqCst);
         let (ws, runner) = bench.start_with(runtime).await;
         ws.send(join(next, MEMBER + QUEUE_LIMIT, JOINED_AT)).await;
-        tokio::time::sleep(Duration::from_secs(26)).await;
+        let began = tokio::time::Instant::now();
+        tokio::time::sleep_until(began + Duration::from_secs(5)).await;
+        let mut row = bench.db.pool().begin().await.unwrap();
+        sqlx::query("SELECT FROM gateway_onboarding_jobs WHERE seq = 2 FOR UPDATE")
+            .execute(&mut *row)
+            .await
+            .unwrap();
+        tokio::time::sleep_until(began + Duration::from_secs(lane_free_at)).await;
         lane.held.store(false, Ordering::SeqCst);
+        tokio::time::sleep_until(began + Duration::from_secs(row_free_at)).await;
+        row.commit().await.unwrap();
         let reason = failure(runner).await;
         assert!(reason.contains("queue capacity exceeded"), "{reason}");
         assert!(bench.welcomed().is_empty(), "too late to see it through");
@@ -454,6 +461,19 @@ async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
     })
     .await;
     bench.finish(result).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
+    late_message_waits_for_the_next_start(26, 26).await;
+}
+
+/// The database holds up the write that has to come before the message.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_drain_starts_no_message_after_a_slow_mark() {
+    late_message_waits_for_the_next_start(21, 25).await;
 }
 
 /// The token-wide send lane. Another request (a member list read, the other

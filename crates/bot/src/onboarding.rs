@@ -800,13 +800,18 @@ impl OnboardingRuntime {
     /// erased with its member.
     async fn may_send(&self, row: Option<&QueueRow>) -> Result<bool, RuntimeError> {
         let Some(row) = row else { return Ok(true) };
+        let marked = mark_onboarding_send(&self.pool, row.id)
+            .await
+            .map_err(|_| RuntimeError::Store)?;
+        // Last, because the mark may have waited for the database.
         let drain_began = row.drain_began.get();
         if drain_began.is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX) {
+            unmark_onboarding_send(&self.pool, row.id)
+                .await
+                .map_err(|_| RuntimeError::Store)?;
             return Err(RuntimeError::DrainOver);
         }
-        mark_onboarding_send(&self.pool, row.id)
-            .await
-            .map_err(|_| RuntimeError::Store)
+        Ok(marked)
     }
 
     /// `Ok` once a busy lane may be tried again. The mark of [`Self::may_send`]
