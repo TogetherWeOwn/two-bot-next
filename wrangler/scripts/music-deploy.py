@@ -552,11 +552,21 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
                       "which does not show that they exited; see TWO Music in docs/production-deploy.md")
 
 
+def script_settings(response) -> dict:
+    """A Worker's settings, shaped like a version, if the whole answer says that Cloudflare served them; otherwise empty."""
+    payload = complete_json(response)
+    succeeded = isinstance(payload, dict) and payload.get("success") is True and payload.get("errors") in (None, [])
+    return {"resources": payload.get("result")} if succeeded else {}
+
+
 def production_absent() -> bool:
-    """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
+    """True only on Cloudflare's structured 404/10007 for the production music Worker script, from the account that serves production.
+
+    False if Cloudflare serves the script. A 404 that contradicts itself is neither, so it raises."""
     try:
         with _response(settings_request("two-bot-next-production")) as response:
-            complete_json(response)
+            if not version_bindings(script_settings(response)):
+                raise ValueError("no settings")
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
@@ -567,12 +577,16 @@ def production_absent() -> bool:
             if error.code != 404:
                 raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
             try:
-                errors = complete_json(error.fp, 404).get("errors")
+                answer = complete_json(error.fp, 404)
             except (OSError, HTTPException) as lost:
                 raise Refused("Cloudflare's 404 for the production music Worker did not arrive in full") from lost
-            except (ValueError, AttributeError, RecursionError) as bad:
+            except (ValueError, RecursionError) as bad:
                 raise Refused("Cloudflare's 404 carried no structured error") from bad
-        return isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict) and errors[0].get("code") == 10007
+        match answer:
+            # int() keeps out 10007.0, which Python takes as equal to 10007.
+            case {"success": False, "errors": [{"code": int(code)}]} if code == 10007 and answer.get("result") is None:
+                return True
+        raise Refused("Cloudflare's 404 does not prove that the production music Worker was never uploaded")
     except (OSError, HTTPException) as error:
         raise Refused("could not reach Cloudflare to prove production absent") from error
 
@@ -581,11 +595,9 @@ def production_version() -> dict:
     """The bindings the production music Worker serves, from its read-only script settings; empty if they are not a music Worker's."""
     try:
         with _response(settings_request("two-music-production")) as response:
-            payload = complete_json(response)
+            version = script_settings(response)
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("could not read the production music pool") from error
-    succeeded = isinstance(payload, dict) and payload.get("success") is True and payload.get("errors") in (None, [])
-    version = {"resources": payload.get("result")} if succeeded else {}
     return version if any(b.get("name") == "MUSIC_BOT" for b in version_bindings(version) or []) else {}
 
 
