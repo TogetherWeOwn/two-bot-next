@@ -190,6 +190,12 @@ pub struct RetentionReport {
     /// Their rows are kept. A purge this run had already deferred or failed
     /// keeps that count. Always zero in a dry run.
     pub guild_purges_fenced: u64,
+    /// Queued guild purges that this run held because the bot was not known to
+    /// be out of the guild. They stay queued with their original time.
+    pub guild_purges_unconfirmed: u64,
+    /// Guild purges queued for longer than [`DELETION_SLA_HOURS`] when this run
+    /// started, whatever kept them. A nonzero value is a missed deadline.
+    pub guild_purges_overdue: u64,
     /// User-deletion requests completed by this run.
     pub deletions_completed: u64,
     /// Pending deletion requests refused by a replay guard or by schema
@@ -228,8 +234,9 @@ impl RetentionReport {
     /// counts, and are reported separately in `deletions_completed`;
     /// deferred and overdue requests are pending-work signals, not
     /// deletions, and are excluded, as are guild purges that failed, were
-    /// guard-deferred or were cancelled by a rejoin (`guild_purges_failed`,
-    /// `guild_purges_deferred`, `guild_purges_fenced`).
+    /// guard-deferred, were cancelled by a rejoin or were held
+    /// (`guild_purges_failed`, `guild_purges_deferred`, `guild_purges_fenced`,
+    /// `guild_purges_unconfirmed`).
     #[must_use]
     pub fn total_deleted(&self) -> u64 {
         self.presence_raw_deleted
@@ -340,38 +347,44 @@ impl RetentionFailure {
 /// each guild purge runs in its own savepoint so one bad guild stays queued
 /// without rolling back the rest of the run. A rejoin can dequeue its guild
 /// until the run's last statement; that guild keeps its rows and is counted in
-/// `guild_purges_fenced`. Pending deletions drain before
-/// guild purges so a departed guild's pending receipts complete against
-/// pre-purge rows, and purges leave the deletion ledger to the receipt path.
-/// Guard- or schema-refused requests are counted in `deletions_deferred`
-/// (and logged at warn level) and SLA-breaching pendings in
-/// `deletions_overdue`, in both modes. Guard-deferred guild purges are
+/// `guild_purges_fenced`. `confirmed_absent` answers whether the bot is known
+/// to be out of a guild right now. It is asked before a guild is purged and
+/// again right before the commit. A guild it does not confirm keeps its rows
+/// and its place in the queue, and is counted in `guild_purges_unconfirmed`.
+/// Pending deletions drain before guild purges so a departed guild's pending
+/// receipts complete against pre-purge rows, and purges leave the deletion
+/// ledger to the receipt path. Guard- or schema-refused requests are counted in
+/// `deletions_deferred` (and logged at warn level) and SLA-breaching pendings
+/// in `deletions_overdue`, in both modes. Guard-deferred guild purges are
 /// counted in `guild_purges_deferred` with the longest wait in
-/// `guild_purges_deferred_oldest_secs`, in both modes, so the dry run
-/// previews exactly what the live run will defer. Schema gaps are computed
-/// once per run: gap-deferred deletions are counted separately in
-/// `schema_gap_deferrals` with the gap list in the warn log, and every queued
-/// guild stays queued (counted in `guild_purges_failed`) while gaps exist.
-pub async fn run_retention(
-    pool: &PgPool,
-    mode: RetentionMode,
-) -> Result<RetentionReport, RetentionFailure> {
-    run_retention_with_cutover(pool, mode, V12Cutover::from_env()).await
-}
-
-/// Run with an explicit policy timestamp.
+/// `guild_purges_deferred_oldest_secs`, in both modes, so the dry run previews
+/// exactly what the live run will defer. Schema gaps are computed once per run:
+/// gap-deferred deletions are counted separately in `schema_gap_deferrals` with
+/// the gap list in the warn log, and every queued guild stays queued (counted
+/// in `guild_purges_failed`) while gaps exist.
 pub async fn run_retention_with_cutover(
     pool: &PgPool,
     mode: RetentionMode,
     cutover: V12Cutover,
+    confirmed_absent: impl Fn(&str) -> bool + Send + Sync,
 ) -> Result<RetentionReport, RetentionFailure> {
     let mut step = match mode {
         RetentionMode::DryRun => RetentionStep::DryRun,
         RetentionMode::Execute => RetentionStep::Expiry,
     };
-    run_retention_inner(pool, mode, &mut step, cutover)
+    run_retention_inner(pool, mode, &mut step, cutover, &confirmed_absent)
         .await
         .map_err(|error| RetentionFailure::from_sqlx(step, &error))
+}
+
+/// [`run_retention_with_cutover`] for a caller without a gateway. It takes the
+/// queue's word that the bot is out of every queued guild, so the supervised job
+/// must not use it.
+pub async fn run_retention(
+    pool: &PgPool,
+    mode: RetentionMode,
+) -> Result<RetentionReport, RetentionFailure> {
+    run_retention_with_cutover(pool, mode, V12Cutover::from_env(), |_| true).await
 }
 
 async fn run_retention_inner(
@@ -379,16 +392,19 @@ async fn run_retention_inner(
     mode: RetentionMode,
     active_step: &mut RetentionStep,
     cutover: V12Cutover,
+    confirmed_absent: ConfirmedAbsent<'_>,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
     let at = OffsetDateTime::now_utc();
     let effective = cutover.active_at(at);
     let next_sweep_deadline = at + Duration::seconds(RETENTION_CADENCE_SECONDS as i64);
-    let core = run_retention_core(pool, mode, active_step, effective);
+    let core = run_retention_core(pool, mode, active_step, effective, confirmed_absent);
     let cutoffs = RawCutoffs::new(effective, at, next_sweep_deadline);
     let raw_expiry = async {
         match mode {
-            RetentionMode::DryRun => count_raw_expiry_candidates(pool, cutoffs).await,
+            RetentionMode::DryRun => {
+                count_raw_expiry_candidates(pool, cutoffs, confirmed_absent).await
+            }
             RetentionMode::Execute => drain_raw_expiry(pool, cutoffs).await,
         }
     };
@@ -421,6 +437,8 @@ async fn run_retention_inner(
                 guild_purges_deferred = report.guild_purges_deferred,
                 guild_purges_deferred_oldest_secs = report.guild_purges_deferred_oldest_secs,
                 guild_purges_fenced = report.guild_purges_fenced,
+                guild_purges_unconfirmed = report.guild_purges_unconfirmed,
+                guild_purges_overdue = report.guild_purges_overdue,
                 deletions_completed = report.deletions_completed,
                 deletions_deferred = report.deletions_deferred,
                 schema_gap_deferrals = report.schema_gap_deferrals,
@@ -552,6 +570,7 @@ async fn run_retention_core(
     mode: RetentionMode,
     active_step: &mut RetentionStep,
     effective: Option<OffsetDateTime>,
+    confirmed_absent: ConfirmedAbsent<'_>,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
     let effective = effective.map(windows::pg_cutoff);
@@ -581,20 +600,22 @@ async fn run_retention_core(
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
             let overdue = count_overdue_deletions(&mut tx).await?;
+            let guild_overdue = count_overdue_guild_purges(&mut tx).await?;
             let gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gap = !gaps.is_empty();
             let selected = select_pending(&mut tx, schema_gap).await?;
             let deferred = selected.deferred;
-            let (guild_rows, guild_failed, guild_deferred, guild_deferred_oldest) = if schema_gap {
+            let (guild_failed, purges) = if schema_gap {
                 let queued: i64 =
                     sqlx::query_scalar("SELECT count(*) FROM retention_guild_purge_queue")
                         .fetch_one(&mut *tx)
                         .await?;
-                (0, queued as u64, 0, 0)
+                (queued as u64, GuildPurges::default())
             } else {
-                let (rows, deferred_guilds, deferred_oldest) =
-                    count_queued_guild_rows(&mut tx, &selected.eligible, effective).await?;
-                (rows, 0, deferred_guilds, deferred_oldest)
+                let eligible = &selected.eligible;
+                let counted =
+                    count_queued_guild_rows(&mut tx, eligible, effective, confirmed_absent);
+                (0, counted.await?)
             };
             tx.commit().await?;
             RetentionReport {
@@ -605,11 +626,13 @@ async fn run_retention_core(
                 audit_cache_deleted: audit,
                 analytics_raw_deleted: 0,
                 stream_live_delivered_expired: live_expired,
-                guild_rows_purged: guild_rows,
+                guild_rows_purged: purges.rows,
                 guild_purges_failed: guild_failed,
-                guild_purges_deferred: guild_deferred,
-                guild_purges_deferred_oldest_secs: guild_deferred_oldest,
+                guild_purges_deferred: purges.deferred,
+                guild_purges_deferred_oldest_secs: purges.deferred_oldest,
                 guild_purges_fenced: 0,
+                guild_purges_unconfirmed: purges.unconfirmed,
+                guild_purges_overdue: guild_overdue,
                 deletions_completed: selected.eligible.len() as u64,
                 deletions_deferred: deferred,
                 schema_gap_deferrals: if schema_gap { deferred } else { 0 },
@@ -688,6 +711,7 @@ async fn run_retention_core(
             let live_expired =
                 expire_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
             let overdue = count_overdue_deletions(&mut tx).await?;
+            let guild_overdue = count_overdue_guild_purges(&mut tx).await?;
             *active_step = RetentionStep::DeletionIntake;
             let schema_gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gapped = !schema_gaps.is_empty();
@@ -739,8 +763,8 @@ async fn run_retention_core(
                     "retention user deletions deferred by unresolved replay guard or schema coverage"
                 );
             }
-            let mut guilds: Vec<(String, i64, OffsetDateTime)> = sqlx::query_as(
-                "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT, enqueued_at
+            let mut guilds: Vec<QueuedPurge> = sqlx::query_as(
+                "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT AS waited_secs, xmin::text AS version
                  FROM retention_guild_purge_queue ORDER BY enqueued_at, guild_id",
             )
             .fetch_all(&mut *tx)
@@ -759,39 +783,54 @@ async fn run_retention_core(
                 );
                 guilds.clear();
             }
+            let mut unconfirmed = 0u64;
+            guilds.retain(|purge| purge.confirmed(confirmed_absent, &mut unconfirmed));
             sqlx::query("SAVEPOINT retention_guilds")
                 .execute(&mut *tx)
                 .await?;
             // Dequeue last. A listed row that is gone by then was deleted by a
-            // rejoin, so undo the purges and repeat them without that guild. If
-            // the guild left again, its new row waits for the next run.
-            let listed: Vec<OffsetDateTime> = guilds.iter().map(|guild| guild.2).collect();
+            // rejoin. A rejoin that finds its row locked by this statement can
+            // only show in `confirmed_absent`. Either way undo the purges and
+            // repeat them without that guild. If the guild left again, its new
+            // row waits for the next run.
             let purges = loop {
                 *active_step = RetentionStep::DeletionIntake;
                 let purges = purge_queued_guilds(&mut tx, &guilds).await?;
                 *active_step = RetentionStep::Expiry;
                 crate::music_history::expire(&mut tx).await?;
                 *active_step = RetentionStep::DeletionIntake;
+                let (purged, versions): (Vec<&str>, Vec<&str>) = guilds
+                    .iter()
+                    .filter(|purge| purges.purged.contains(&purge.guild_id))
+                    .map(|purge| (purge.guild_id.as_str(), purge.version.as_str()))
+                    .unzip();
                 let dequeued: Vec<String> = sqlx::query_scalar(
-                    "DELETE FROM retention_guild_purge_queue
-                     WHERE guild_id = ANY($1) AND enqueued_at = ANY($2) RETURNING guild_id",
+                    "DELETE FROM retention_guild_purge_queue AS queue
+                     USING unnest($1::text[], $2::text[]) AS purged(guild_id, version)
+                     WHERE queue.guild_id = purged.guild_id AND queue.xmin::text = purged.version
+                     RETURNING queue.guild_id",
                 )
-                .bind(&purges.purged)
-                .bind(&listed)
+                .bind(&purged)
+                .bind(&versions)
                 .fetch_all(&mut *tx)
                 .await?;
-                if dequeued.len() == purges.purged.len() {
+                // Nothing may be awaited between this check and the commit.
+                let listed = guilds.len();
+                guilds.retain(|purge| {
+                    !purges.purged.contains(&purge.guild_id)
+                        || (dequeued.contains(&purge.guild_id)
+                            && purge.confirmed(confirmed_absent, &mut unconfirmed))
+                });
+                if guilds.len() == listed {
                     break purges;
                 }
                 sqlx::query("ROLLBACK TO SAVEPOINT retention_guilds")
                     .execute(&mut *tx)
                     .await?;
-                guilds.retain(|(guild, ..)| {
-                    !purges.purged.contains(guild) || dequeued.contains(guild)
-                });
             };
             let guild_failed = gap_failed + purges.failed;
-            let guild_fenced = queued - guild_failed - purges.deferred - purges.purged.len() as u64;
+            let guild_fenced =
+                queued - guild_failed - purges.deferred - unconfirmed - purges.purged.len() as u64;
             *active_step = RetentionStep::Expiry;
             tx.commit().await?;
             RetentionReport {
@@ -807,6 +846,8 @@ async fn run_retention_core(
                 guild_purges_deferred: purges.deferred,
                 guild_purges_deferred_oldest_secs: purges.deferred_oldest,
                 guild_purges_fenced: guild_fenced,
+                guild_purges_unconfirmed: unconfirmed,
+                guild_purges_overdue: guild_overdue,
                 deletions_completed: completed,
                 deletions_deferred: deferred,
                 schema_gap_deferrals: gap_deferred,
@@ -819,6 +860,33 @@ async fn run_retention_core(
     Ok(report)
 }
 
+type ConfirmedAbsent<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+
+/// A queued guild purge as this run listed it.
+#[derive(Debug, sqlx::FromRow)]
+struct QueuedPurge {
+    guild_id: String,
+    waited_secs: i64,
+    /// The row's `xmin`. A guild that was removed again has a new one.
+    version: String,
+}
+
+impl QueuedPurge {
+    /// Count and report a guild that the bot may still be in.
+    fn confirmed(&self, confirmed_absent: ConfirmedAbsent<'_>, unconfirmed: &mut u64) -> bool {
+        let confirmed = confirmed_absent(&self.guild_id);
+        if !confirmed {
+            *unconfirmed += 1;
+            tracing::warn!(
+                guild_id = %self.guild_id,
+                waited_secs = self.waited_secs.max(0),
+                "retention guild purge held: the bot may be in this server, kept queued"
+            );
+        }
+        confirmed
+    }
+}
+
 #[derive(Default)]
 struct GuildPurges {
     rows: u64,
@@ -827,15 +895,22 @@ struct GuildPurges {
     failed: u64,
     deferred: u64,
     deferred_oldest: u64,
+    /// Only the dry run counts these here.
+    unconfirmed: u64,
 }
 
 /// Purge each guild in its own savepoint. The caller dequeues the purged ones.
 async fn purge_queued_guilds(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    guilds: &[(String, i64, OffsetDateTime)],
+    guilds: &[QueuedPurge],
 ) -> Result<GuildPurges, sqlx::Error> {
     let mut purges = GuildPurges::default();
-    for (guild, waited_secs, _) in guilds {
+    for QueuedPurge {
+        guild_id: guild,
+        waited_secs,
+        ..
+    } in guilds
+    {
         sqlx::query("SAVEPOINT retention_guild")
             .execute(&mut **tx)
             .await?;
@@ -943,6 +1018,7 @@ impl RawCutoffs {
 async fn count_raw_expiry_candidates(
     pool: &PgPool,
     cutoffs: RawCutoffs,
+    confirmed_absent: ConfirmedAbsent<'_>,
 ) -> Result<RetentionReport, sqlx::Error> {
     let started = std::time::Instant::now();
     let mut tx = pool.begin().await?;
@@ -973,7 +1049,8 @@ async fn count_raw_expiry_candidates(
                 .iter()
                 .filter(|(guild, _)| guild == guild_id)
                 .count();
-            if !crate::member_erasure::has_unresolved_guild_guards(&mut tx, guild_id).await?
+            if confirmed_absent(guild_id)
+                && !crate::member_erasure::has_unresolved_guild_guards(&mut tx, guild_id).await?
                 && !guild_purge_waits_for_deletions(&mut tx, guild_id, completing).await?
             {
                 queued_unguarded.push(guild_id.clone());
@@ -1055,6 +1132,8 @@ async fn count_raw_expiry_candidates(
         guild_purges_deferred: 0,
         guild_purges_deferred_oldest_secs: 0,
         guild_purges_fenced: 0,
+        guild_purges_unconfirmed: 0,
+        guild_purges_overdue: 0,
         deletions_completed: 0,
         deletions_deferred: 0,
         schema_gap_deferrals: 0,
@@ -1262,11 +1341,11 @@ const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 /// queued purge was removed; the guild's rows are left untouched. Wire this to
 /// the gateway rejoin path alongside [`handle_guild_delete`].
 ///
-/// The queue row is the only record that a guild may be purged. An Execute run
-/// never makes this wait except between its last statement, which dequeues the
-/// guilds it purged, and its commit. A rejoin that commits before that
-/// statement keeps every row, even if the run already deleted them. A later one
-/// removes nothing, because the purge is committed.
+/// An Execute run never makes this wait except between its last statement, which
+/// dequeues the guilds it purged, and its commit. A rejoin that commits before
+/// that statement keeps every row, even if the run already deleted them. One
+/// that waits keeps them if the run's `confirmed_absent` already knows of the
+/// rejoin. After the commit this removes nothing.
 pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
     let removed = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
@@ -1700,6 +1779,19 @@ async fn count_overdue_deletions(
     Ok(overdue as u64)
 }
 
+/// Guild purges queued for longer than [`DELETION_SLA_HOURS`].
+async fn count_overdue_guild_purges(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+) -> Result<u64, sqlx::Error> {
+    let overdue: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retention_guild_purge_queue WHERE enqueued_at < now() - make_interval(hours => $1::int)",
+    )
+    .bind(DELETION_SLA_HOURS)
+    .fetch_one(&mut **tx)
+    .await?;
+    Ok(overdue as u64)
+}
+
 const GUILD_PENDING_DELETIONS: &str = "guild has pending deletion requests";
 
 async fn guild_purge_waits_for_deletions(
@@ -1917,17 +2009,23 @@ async fn count_queued_guild_rows(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     eligible_deletions: &[(String, String, String)],
     effective: Option<OffsetDateTime>,
-) -> Result<(u64, u64, u64), sqlx::Error> {
-    let queued: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT FROM retention_guild_purge_queue",
+    confirmed_absent: ConfirmedAbsent<'_>,
+) -> Result<GuildPurges, sqlx::Error> {
+    let mut purges = GuildPurges::default();
+    let mut queued: Vec<QueuedPurge> = sqlx::query_as(
+        "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT AS waited_secs, xmin::text AS version
+         FROM retention_guild_purge_queue",
     )
     .fetch_all(&mut **tx)
     .await?;
     let erasure = crate::member_erasure::plan();
-    let mut total = 0u64;
-    let mut deferred_guilds = 0u64;
-    let mut deferred_oldest = 0u64;
-    for (guild, waited_secs) in &queued {
+    queued.retain(|purge| purge.confirmed(confirmed_absent, &mut purges.unconfirmed));
+    for QueuedPurge {
+        guild_id: guild,
+        waited_secs,
+        ..
+    } in &queued
+    {
         let mut eligible_users: Vec<&str> = eligible_deletions
             .iter()
             .filter(|(_, pending_guild, _)| pending_guild == guild)
@@ -1936,8 +2034,8 @@ async fn count_queued_guild_rows(
         if crate::member_erasure::has_unresolved_guild_guards(&mut *tx, guild).await?
             || guild_purge_waits_for_deletions(tx, guild, eligible_users.len()).await?
         {
-            deferred_guilds += 1;
-            deferred_oldest = deferred_oldest.max((*waited_secs).max(0) as u64);
+            purges.deferred += 1;
+            purges.deferred_oldest = purges.deferred_oldest.max((*waited_secs).max(0) as u64);
             continue;
         }
         eligible_users.sort_unstable();
@@ -1954,7 +2052,7 @@ async fn count_queued_guild_rows(
         .bind(&eligible_users[..])
         .fetch_one(&mut **tx)
         .await?;
-        total += fences as u64;
+        purges.rows += fences as u64;
         let probe_expiry = window_predicate("presence_probe", "$2", "$3");
         let count: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "SELECT count(*) FROM presence_probe WHERE guild_id = $1 AND ({probe_expiry}) IS NOT TRUE"
@@ -1964,7 +2062,7 @@ async fn count_queued_guild_rows(
         .bind(effective)
         .fetch_one(&mut **tx)
         .await?;
-        total += count as u64;
+        purges.rows += count as u64;
         for table in EVENT_GUILD_PURGE_TABLES {
             let sql = format!(
                 "SELECT count(*) FROM {table} WHERE {}",
@@ -1974,7 +2072,7 @@ async fn count_queued_guild_rows(
                 .bind(guild)
                 .fetch_one(&mut **tx)
                 .await?;
-            total += count as u64;
+            purges.rows += count as u64;
         }
         for entry in &erasure.tables {
             if entry.table == "retention_deletion_requests" {
@@ -2036,10 +2134,10 @@ async fn count_queued_guild_rows(
                 };
             }
             let count: i64 = query.fetch_one(&mut **tx).await?;
-            total += count as u64;
+            purges.rows += count as u64;
         }
     }
-    Ok((total, deferred_guilds, deferred_oldest))
+    Ok(purges)
 }
 
 #[cfg(test)]

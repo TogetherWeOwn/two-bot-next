@@ -100,7 +100,13 @@ async fn tick(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, St
 
 /// A run beside a gateway that has not connected.
 async fn tick_unconfirmed(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, String) {
-    tick_with_cutover(pool, mode, V12Cutover::default()).await
+    let job = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        mode,
+        V12Cutover::default(),
+        Arc::default(),
+    );
+    tick_job(job).await
 }
 
 async fn tick_with_cutover(
@@ -108,7 +114,8 @@ async fn tick_with_cutover(
     mode: RetentionMode,
     cutover: V12Cutover,
 ) -> (Result<(), ErrorClass>, String) {
-    let job = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover);
+    let membership = Arc::new(Membership::outside_every_server());
+    let job = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover, membership);
     tick_job(job).await
 }
 

@@ -16,6 +16,7 @@ use two_bot_cutover::retention::RetentionMode;
 
 use crate::{
     jobs::{self, ErrorClass, Job, JobAction},
+    membership::Membership,
     retention_jobs::{job, mode_from_setting},
     server, website_jobs,
 };
@@ -56,7 +57,7 @@ fn fixture_job() -> Job {
             .password("")
             .database("two_bot_test_unused"),
     );
-    let mut registered = job(pool, RetentionMode::DryRun);
+    let mut registered = job(pool, RetentionMode::DryRun, Arc::default());
     assert_eq!(registered.name, "retention");
     assert!(registered.cadence >= Duration::from_secs(60));
     assert!(registered.cadence <= Duration::from_secs(3600));

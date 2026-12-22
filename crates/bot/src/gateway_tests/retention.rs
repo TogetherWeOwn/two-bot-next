@@ -5,6 +5,7 @@
 //! no-network RoomWrites fixture without modifying any prior assertions.
 use super::*;
 use crate::gateway::ShardState;
+use crate::membership::Membership;
 use tokio::sync::watch;
 use two_bot_cutover::retention::{
     handle_guild_delete, request_user_deletion, run_retention, RetentionMode, V12Cutover,
@@ -770,16 +771,18 @@ mod returns {
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
-    struct Process;
+    #[derive(Default)]
+    struct Process(Arc<Membership>);
 
     impl Process {
         fn new() -> Self {
-            Self
+            Self::default()
         }
 
         async fn connect(&self, pool: &PgPool, peer: &Peer) -> RunningGateway {
-            let state = Arc::new(RwLock::new(GatewayState::Armed));
-            start_runner_with(pool, peer, None, state.into()).await
+            let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
+            state.membership = Some(Arc::clone(&self.0));
+            start_runner_with(pool, peer, None, state).await
         }
 
         async fn retention(&self, pool: &PgPool) {
@@ -787,6 +790,7 @@ mod returns {
                 pool.clone(),
                 RetentionMode::Execute,
                 V12Cutover::default(),
+                Arc::clone(&self.0),
             );
             (job.action)().await.unwrap();
         }

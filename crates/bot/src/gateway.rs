@@ -18,6 +18,7 @@ use std::sync::{
 };
 
 use crate::community_classifier::classifier_config_from_live;
+use crate::membership::{is_foreign_return, Membership};
 use crate::onboarding::OnboardingJob;
 
 use futures_util::StreamExt as _;
@@ -1106,6 +1107,9 @@ enum ReceivedWork {
     VoiceSeedingCheckpoint(tokio::time::Instant, u64),
     Dispatch {
         dispatch: Option<Box<ReceivedDispatch>>,
+        /// A return to another server, with nothing in `dispatch`. It only
+        /// cancels that server's purge.
+        foreign_return: Option<Box<Event>>,
         /// A MESSAGE_UPDATE decoded from its raw dispatch before Twilight's
         /// parse, with its receipt stamp. Only set while automod is active.
         edit: Option<Box<(two_bot_core::automod_runtime::MessageDelivery, String)>>,
@@ -1115,7 +1119,7 @@ enum ReceivedWork {
         deadline: std::time::Duration,
         generation: u64,
         acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
-        /// Cold voice RESUME: reception waits for this commit before IDENTIFY.
+        /// Cold RESUME: reception waits for this commit before IDENTIFY.
         committed: Option<tokio::sync::oneshot::Sender<()>>,
         restart_replay: Option<crate::gateway_restart::RestartReplay>,
     },
@@ -1874,6 +1878,7 @@ pub struct ShardState {
     pub(crate) lifecycle_guild: Option<Id<GuildMarker>>,
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
     pub(crate) guild_dispatch_capture: DispatchCapture,
+    pub(crate) membership: Option<Arc<Membership>>,
 }
 
 impl ShardState {
@@ -1910,6 +1915,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             lifecycle_guild: None,
             channel_activity: None,
             guild_dispatch_capture: DispatchCapture::default(),
+            membership: None,
         }
     }
 }
@@ -1953,6 +1959,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         lifecycle_guild,
         channel_activity,
         guild_dispatch_capture,
+        membership,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -2066,7 +2073,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let reconnect_seed = two_bot_core::jitter_seed();
     let resume_policy = store.resume_policy();
     let channel_activity = channel_activity.as_ref();
-    let restart = crate::gateway_restart::RestartObserver::for_startup(saved.as_ref(), &shard);
+    let restart = crate::gateway_restart::RestartObserver::for_startup(
+        saved.as_ref(),
+        &shard,
+        membership.clone(),
+    );
     let events = futures_util::stream::unfold(
         (
             shard,
@@ -2108,12 +2119,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
             let opening_tx = opening_tx.clone();
             let liveness = Arc::clone(&receive_liveness);
             let refresh_store = receive_refresh_store.clone();
+            let membership = membership.clone();
             async move {
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
                     if let Some(committed) = bootstrap.take() {
                         // A cold RESUME replayed missed dispatches but cannot
-                        // populate a fresh cache. IDENTIFY only once RESUMED has
-                        // committed; READY + GuildCreate then rebuild voice state.
+                        // populate a fresh cache or list the servers. IDENTIFY
+                        // only once RESUMED has committed; READY + GuildCreate
+                        // then rebuild both.
                         if committed.await.is_err() {
                             return Ok(None);
                         }
@@ -2277,6 +2290,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             pipeline.shared_cache().break_voice_continuity();
                             liveness.gapped.store(true, Ordering::Release);
                             two_bot_core::metrics::global().gateway_missed_events(missed);
+                            if let Some(membership) = &membership {
+                                membership.lost_dispatches();
+                            }
                         }
                         let same_session = received.as_ref().is_some_and(|prev| prev.session_id == checkpoint.session_id);
                         let restart_replay = restart.dispatch(
@@ -2353,7 +2369,17 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             live.write().await.receive(&packet, at, |request| sender.command(request).is_ok()).await;
                         }
                         received = Some(checkpoint.clone());
-                        let event = parsed.map(Event::from).filter(|event| {
+                        let parsed = parsed.map(Event::from);
+                        if let (Some(membership), Some(event)) = (&membership, &parsed) {
+                            membership.observe(event);
+                        }
+                        let (parsed, foreign_return) = match parsed {
+                            Some(event) if is_foreign_return(&event, refresh_store.guild_id()) => {
+                                (None, Some(Box::new(event)))
+                            }
+                            parsed => (parsed, None),
+                        };
+                        let event = parsed.filter(|event| {
                             let (dispatch_kind, guild, member) = match event {
                                 Event::MemberAdd(member) => ("GUILD_MEMBER_ADD", member.guild_id, true),
                                 Event::MemberUpdate(member) => ("GUILD_MEMBER_UPDATE", member.guild_id, true),
@@ -2367,12 +2393,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                                     None => return true,
                                 },
                                 Event::InviteCreate(invite) => ("INVITE_CREATE", invite.guild_id, false),
-                                Event::GuildCreate(created) => match created.as_ref() {
-                                    twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) => {
-                                        ("GUILD_CREATE", guild.id, false)
-                                    }
-                                    _ => return true,
-                                },
                                 _ => return true,
                             };
                             if guild.get().to_string() == refresh_store.guild_id() {
@@ -2498,6 +2518,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let mut committed = None;
                         if let Some(dispatch) = dispatch.as_ref() {
                             if matches!(dispatch.event, Event::Resumed) && (live.is_some() ||
+                                membership.as_ref().is_some_and(|membership| !membership.known()) ||
                                 voice.as_ref().is_some_and(|voice| voice.needs_bootstrap(pipeline.cache()))) {
                                 let (sender, receiver) = tokio::sync::oneshot::channel();
                                 committed = Some(sender);
@@ -2513,7 +2534,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         } else {
                             liveness.covered();
                         }
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, foreign_return, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
                     }
                     Ok(None)
                 }.await;
@@ -2654,6 +2675,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 }
                 ReceivedWork::Dispatch {
                     dispatch,
+                    foreign_return,
                     edit,
                     lifecycle_message,
                     extra_capture,
@@ -2664,6 +2686,24 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     committed,
                     restart_replay,
                 } => {
+                    if let Some(event) = foreign_return {
+                        handle
+                            .block_on(checkpoint_io(
+                                &worker_state,
+                                &generation,
+                                &checkpoint_failures,
+                                deadline,
+                                async {
+                                    match retention_lifecycle(&store, &event).await {
+                                        Some(error) => Err(error),
+                                        None => Ok(()),
+                                    }
+                                },
+                            ))
+                            .inspect_err(|_| {
+                                two_bot_core::metrics::global().checkpoint_failure("pre_commit");
+                            })?;
+                    }
                     let rebuild_snapshot = committed.is_some();
                     let replay_cursor = restart_replay.as_ref().map(|_| checkpoint.clone());
                     let result = apply_dispatch(
