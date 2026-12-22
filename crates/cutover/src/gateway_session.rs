@@ -7,7 +7,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool};
 use twilight_model::id::{
     marker::{ChannelMarker, GuildMarker, MessageMarker, UserMarker},
     Id,
@@ -15,6 +15,7 @@ use twilight_model::id::{
 use two_bot_core::analytics_family::{category_of_event, AnalyticsCategory};
 use two_bot_core::gateway_funnel::{FunnelBatch, SnapshotWrite};
 use two_bot_core::gateway_session::{BootDirective, DispatchAction, GatewaySession, ResumePolicy};
+use two_bot_core::onboarding_store::record_unconfirmed;
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
@@ -86,7 +87,7 @@ pub struct QueuedMember {
 }
 
 pub async fn queued_member(
-    pool: &PgPool,
+    executor: impl PgExecutor<'_>,
     job_id: i64,
     guild_id: &str,
     member_id: &str,
@@ -112,7 +113,7 @@ pub async fn queued_member(
     .bind(job_id)
     .bind(guild_id)
     .bind(member_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
 }
 
@@ -1100,8 +1101,32 @@ impl GatewaySessionStore {
 
     /// A single shard owner calls this once at boot, never while its workers run.
     /// Running rows survived a process interruption; retry at most three times.
-    /// A message that was on its way may have arrived, so it is closed instead.
+    /// A message that was on its way may have arrived, so it is closed instead,
+    /// and a welcome counts as sent for the rest of that stay.
     pub async fn recover_onboarding_jobs(&self) -> Result<(), sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        // Before the queue, in the order a deletion takes them.
+        sqlx::query("LOCK TABLE events, privacy_opt_outs IN ROW EXCLUSIVE MODE")
+            .execute(&mut *tx)
+            .await?;
+        let uncertain: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT id, substring(payload FROM '\"member_id\":([0-9]+)'), occurred_at_ms
+             FROM gateway_onboarding_jobs
+             WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'
+               AND starts_with(payload, $3 || '\"Welcome\":')",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .bind(SENDING)
+        .fetch_all(&mut *tx)
+        .await?;
+        for (job_id, member, at) in uncertain {
+            let known = queued_member(&mut *tx, job_id, &self.guild_id, &member).await?;
+            if known.on_record {
+                let at = format_iso_millis(at);
+                record_unconfirmed(&mut tx, &self.guild_id, &member, &at).await?;
+            }
+        }
         let recovered: Vec<(i64, String)> = sqlx::query_as(
             "UPDATE gateway_onboarding_jobs SET
              state = CASE WHEN starts_with(payload, $3) THEN 'interrupted'
@@ -1113,8 +1138,9 @@ impl GatewaySessionStore {
         .bind(&self.guild_id)
         .bind(self.shard_id)
         .bind(SENDING)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
+        tx.commit().await?;
         for (job_id, state) in recovered {
             if state == "interrupted" {
                 tracing::warn!(job_id, "onboarding message outcome unknown; not sent again");

@@ -5,9 +5,9 @@
 //! Use [`begin_prompt`] before executing a welcome. The transaction-scoped
 //! member lock serializes join/gate-clear redeliveries, then checks the durable
 //! marker. Record only after a successful send; a failed send drops the guard
-//! and leaves the member eligible for retry. Like the legacy send-then-record
-//! path, a process crash after Discord accepted the message but before commit
-//! is not an exactly-once delivery guarantee across those two systems.
+//! and leaves the member eligible for retry. A crash after Discord accepted the
+//! message but before the commit leaves no marker. The queue knows that the send
+//! had begun, and its recovery calls [`record_unconfirmed`].
 
 use sqlx::{PgConnection, Pool, Postgres, Transaction};
 
@@ -199,6 +199,22 @@ pub async fn clear_onboarding_prompt(
     .await?
     .rows_affected();
     Ok(removed > 0)
+}
+
+/// Record a welcome that nobody can say arrived, in the transaction that gives
+/// up on it, so that another event of the same stay sends no second one. The
+/// caller holds the table locks of [`begin_prompt`]. A suppressed pair gets no row.
+pub async fn record_unconfirmed(
+    transaction: &mut Transaction<'_, Postgres>,
+    guild_id: &str,
+    member_id: &str,
+    occurred_at: &str,
+) -> Result<bool, sqlx::Error> {
+    if crate::privacy::suppressed_in(transaction, guild_id, member_id).await? {
+        return Ok(false);
+    }
+    let row = prompted_row(guild_id, member_id, "unconfirmed", occurred_at);
+    insert_row(transaction, &row).await
 }
 
 /// Idempotently import/record a welcome that has already been sent. Runtime
