@@ -211,7 +211,9 @@ Before a staging run uploads or starts anything, `music-deploy.py qualify` asks
 Discord which app each of the run's tokens logs in as. It reads production's app
 from the `MUSIC_BOT_APP_1` variable that the production Worker serves. It refuses
 when an app is unknown, when two are the same, or when production changes during
-the check. A `release` uploads staging at pool 0, starts no player and skips it.
+the check. An answer from Discord or Cloudflare that is cut short, does not say
+once where it ends, or gives one value twice counts as no answer. A `release`
+uploads staging at pool 0, starts no player and skips it.
 
 `Refusing music qualify: production does not serve one readable Discord app ID`
 means that this variable is missing, repeated, or stored as a secret, whose value

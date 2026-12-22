@@ -217,6 +217,49 @@ def _response(request: urllib.request.Request):
         raise
 
 
+def whole_body(response) -> bytes:
+    """The body of a reply that says once where it ends and arrived up to there.
+
+    http.client is more lenient. It returns a body that is shorter than declared, or chunks without their ending."""
+    headers = response.headers
+    # It also ignores a header that follows a broken line or is folded into the header above it.
+    hidden = headers.defects or headers.get_payload() or re.search(r"[\r\n]", "".join(headers.values()))
+    lengths = headers.get_all("Content-Length", [])
+    codings = [coding.lower() for coding in headers.get_all("Transfer-Encoding", [])]
+    if hidden or codings != ([] if lengths else ["chunked"]):
+        raise IncompleteRead(b"")
+    if lengths:
+        body = response.read(65536)
+        if lengths != [str(len(body))]:
+            raise IncompleteRead(body)
+        return body
+    body = b""
+    while True:
+        # A chunk is its size in hex, a line end, that many bytes and a line end. The last one has size 0.
+        size = re.fullmatch(rb"([0-9a-fA-F]{1,5})\r\n", response.fp.readline(7))
+        part = response.fp.read(int(size[1], 16)) if size else b""
+        body += part
+        if not size or response.fp.read(2) != b"\r\n" or len(body) > 65536:
+            raise IncompleteRead(body)
+        if not part:
+            return body
+
+
+def unique(pairs: list[tuple[str, object]]) -> dict:
+    """A JSON object that names every key once. json.loads alone would keep only the last value of a repeated key."""
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+def complete_json(response, status: int = 200) -> object:
+    """The JSON of a reply that proves something about production or a Discord app. Anything partial or ambiguous raises."""
+    if response.status != status:
+        raise ValueError("unexpected status")
+    return json.loads(whole_body(response), object_pairs_hook=unique)
+
+
 def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Request:
     body = str(after).encode("ascii")
     stamp = int(time.time())
@@ -233,12 +276,6 @@ def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Req
 
 
 def catalogue_receipt(raw: bytes) -> dict:
-    def unique(pairs):
-        result = dict(pairs)
-        if len(result) != len(pairs):
-            raise ValueError("duplicate key")
-        return result
-
     try:
         evidence = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
         if len(raw) > 1024 or not isinstance(evidence, dict) or set(evidence) != {"account", "search"}:
@@ -518,9 +555,9 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
 def production_absent() -> bool:
     """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
     try:
-        with _response(settings_request("two-bot-next-production")):
-            pass
-    except (OSError, HTTPException) as error:
+        with _response(settings_request("two-bot-next-production")) as response:
+            complete_json(response)
+    except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
     try:
         with _open(settings_request("two-music-production")):
@@ -530,11 +567,7 @@ def production_absent() -> bool:
             if error.code != 404:
                 raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
             try:
-                body = error.read(65537)
-                # http.client returns a body that ends short of its declared length as if it were whole.
-                if len(body) > 65536 or len(body) != int(error.headers.get("Content-Length", len(body))):
-                    raise IncompleteRead(body)
-                errors = json.loads(body).get("errors")
+                errors = complete_json(error.fp, 404).get("errors")
             except (OSError, HTTPException) as lost:
                 raise Refused("Cloudflare's 404 for the production music Worker did not arrive in full") from lost
             except (ValueError, AttributeError, RecursionError) as bad:
@@ -548,11 +581,11 @@ def production_version() -> dict:
     """The bindings the production music Worker serves, from its read-only script settings; empty if they are not a music Worker's."""
     try:
         with _response(settings_request("two-music-production")) as response:
-            body = response.read(65537)
-        payload = json.loads(body) if len(body) <= 65536 else None
+            payload = complete_json(response)
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("could not read the production music pool") from error
-    version = {"resources": payload.get("result")} if isinstance(payload, dict) and payload.get("success") is True else {}
+    succeeded = isinstance(payload, dict) and payload.get("success") is True and payload.get("errors") in (None, [])
+    version = {"resources": payload.get("result")} if succeeded else {}
     return version if any(b.get("name") == "MUSIC_BOT" for b in version_bindings(version) or []) else {}
 
 
@@ -575,32 +608,6 @@ def production_apps(holds: int) -> tuple[int, list[str]] | None:
     return pool, apps
 
 
-def whole_body(response) -> bytes:
-    """The body of a reply that says once where it ends and arrived up to there.
-
-    http.client is more lenient. It returns a body that is shorter than declared, or chunks without their ending.
-    It also skips every header after a broken one, and only `defects` tells."""
-    lengths = response.headers.get_all("Content-Length", [])
-    codings = [coding.lower() for coding in response.headers.get_all("Transfer-Encoding", [])]
-    if response.headers.defects or codings != ([] if lengths else ["chunked"]):
-        raise IncompleteRead(b"")
-    if lengths:
-        body = response.read(65536)
-        if lengths != [str(len(body))]:
-            raise IncompleteRead(body)
-        return body
-    body = b""
-    while True:
-        # A chunk is its size in hex, a line end, that many bytes and a line end. The last one has size 0.
-        size = re.fullmatch(rb"([0-9a-fA-F]{1,5})\r\n", response.fp.readline(7))
-        part = response.fp.read(int(size[1], 16)) if size else b""
-        body += part
-        if not size or response.fp.read(2) != b"\r\n" or len(body) > 65536:
-            raise IncompleteRead(body)
-        if not part:
-            return body
-
-
 def discord_app(token: str) -> str:
     """The Discord app that `token` logs in as, as Discord reports it."""
     # A malformed token could echo into a header error.
@@ -610,16 +617,12 @@ def discord_app(token: str) -> str:
         "Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)"})
     try:
         with _response(request) as response:
-            if response.status != 200:
-                raise ValueError("not a full answer")
-            app = json.loads(whole_body(response), object_pairs_hook=tuple)
-    except (OSError, ValueError, RecursionError, HTTPException):
+            app = complete_json(response).get("id")
+    except (OSError, ValueError, AttributeError, RecursionError, HTTPException):
         app = None
-    # An object is a tuple of its pairs here, because a dict would keep only the last of two IDs.
-    ids = [value for key, value in app if key == "id"] if isinstance(app, tuple) else []
-    if len(ids) != 1 or not isinstance(ids[0], str) or not DISCORD_ID.fullmatch(ids[0]):
+    if not isinstance(app, str) or not DISCORD_ID.fullmatch(app):
         raise Refused("Discord did not say which app a staging music token belongs to")
-    return ids[0]
+    return app
 
 
 def require_separate_apps(tokens: list[str], holds: int) -> None:
