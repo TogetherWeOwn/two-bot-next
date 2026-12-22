@@ -572,13 +572,18 @@ def discord_app(token: str) -> str:
     try:
         with _response(request) as response:
             body = response.read(65537)
-        app = json.loads(body) if len(body) <= 65536 else None
+            # http.client raises for a chunked body that was cut short, but returns any other as if it were whole.
+            lengths = set(response.headers.get_all("Content-Length", []))
+            if response.status != 200 or len(body) > 65536 or lengths != (set() if response.chunked else {str(len(body))}):
+                raise ValueError("not one whole answer")
+        app = json.loads(body, object_pairs_hook=tuple)
     except (OSError, ValueError, RecursionError, HTTPException):
         app = None
-    app_id = app.get("id") if isinstance(app, dict) else None
-    if not isinstance(app_id, str) or not DISCORD_ID.fullmatch(app_id):
+    # An object is a tuple of its pairs here, because a dict would keep only the last of two IDs.
+    ids = [value for key, value in app if key == "id"] if isinstance(app, tuple) else []
+    if len(ids) != 1 or not isinstance(ids[0], str) or not DISCORD_ID.fullmatch(ids[0]):
         raise Refused("Discord did not say which app a staging music token belongs to")
-    return app_id
+    return ids[0]
 
 
 def require_separate_apps(tokens: list[str], holds: int) -> None:
