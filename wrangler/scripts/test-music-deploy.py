@@ -4,7 +4,7 @@
 import contextlib
 from datetime import datetime, timedelta, timezone
 import hmac
-from http.client import BadStatusLine, IncompleteRead
+from http.client import BadStatusLine, HTTPResponse, IncompleteRead
 import importlib.util
 import io
 import json
@@ -168,6 +168,17 @@ PRODUCTION_APP, PLAYER_APP, LISTENER_APP = "1" * 18, "2" * 18, "3" * 18
 PLAYER, LISTENER = "cGxheWVy.synthetic.player", "bGlzdGVu.synthetic.listener"
 
 
+def says(body, *headers, status=200):
+    """The bytes of a Discord answer. It declares its true length unless `headers` says otherwise."""
+    headers = headers or (f"Content-Length: {len(body)}",)
+    return "\r\n".join((f"HTTP/1.1 {status} canary", *headers, "", "")).encode() + body
+
+
+def discord_says(*headers, body=b'{"id":"%s"}' % PLAYER_APP.encode(), status=200):
+    """A change to QUALIFICATIONS in which Discord answers for the player with exactly these bytes."""
+    return {"discord": {PLAYER: says(body, *headers, status=status)}}
+
+
 def app(app_id, slot=1, kind="plain_text"):
     return {"name": f"MUSIC_BOT_APP_{slot}", "type": kind, "text": app_id}
 
@@ -229,7 +240,21 @@ QUALIFICATIONS = {
     "Discord refuses a token": ({"discord": {PLAYER: 401}}, "Discord did not say"),
     "Discord is unavailable": ({"discord": {LISTENER: urllib.error.URLError("canary")}}, "Discord did not say"),
     "Discord's answer has no ID": ({"discord": {PLAYER: {"name": "canary"}}}, "Discord did not say"),
-    "Discord's answer is not JSON": ({"discord": {PLAYER: b"<html>canary"}}, "Discord did not say"),
+    "Discord's answer is not JSON": (discord_says(body=b"<html>canary"), "Discord did not say"),
+    "Discord's answer is chunked": (discord_says("Transfer-Encoding: chunked", body=b'1b\r\n{"id":"%s"}\r\n0\r\n\r\n' % PLAYER_APP.encode()), None),
+    "Discord's answer names other things' IDs too": (
+        discord_says(body=b'{"owner":{"id":"%s"},"id":"%s"}' % (PRODUCTION_APP.encode(), PLAYER_APP.encode())), None),
+    "Discord's answer is one byte short": (discord_says("Content-Length: 28"), "Discord did not say"),
+    "Discord's chunked answer has no end": (
+        discord_says("Transfer-Encoding: chunked", body=b'1b\r\n{"id":"%s"}\r\n' % PLAYER_APP.encode()), "Discord did not say"),
+    "Discord's chunked answer passes the read limit": (
+        discord_says("Transfer-Encoding: chunked", body=b'2001b\r\n{"id":"%s"}%s\r\n0\r\n\r\n' % (PLAYER_APP.encode(), b" " * 131072)), "Discord did not say"),
+    "Discord's answer is a list": (discord_says(body=b'[["id","%s"]]' % PLAYER_APP.encode()), "Discord did not say"),
+    "Discord's answer does not declare its length": (discord_says("X-Other: canary"), "Discord did not say"),
+    "Discord's answer declares two lengths": (discord_says("Content-Length: 27", "Content-Length: 28"), "Discord did not say"),
+    "Discord's answer is partial": (discord_says(status=206), "Discord did not say"),
+    "Discord's answer names two apps": (
+        discord_says(body=b'{"id":"%s","id":"%s"}' % (PRODUCTION_APP.encode(), PLAYER_APP.encode())), "Discord did not say"),
     "production's app changes during the check": ({"served": [LIVE, LIVE, production(pool("1"), app(PLAYER_APP))]}, CHANGED),
     "production's pool changes during the check": ({"served": [LIVE, LIVE, production(pool("0"), app(PRODUCTION_APP))]}, CHANGED),
     "production is uploaded during the check": ({"served": [NEVER_UPLOADED, LIVE], "holds": "0", "committed": 0}, HELD),
@@ -260,6 +285,12 @@ def qualify(served=(LIVE,), discord=None, tokens=f"{PLAYER},{LISTENER}", holds="
         url = request.full_url
         if url == "https://discord.com/api/v10/applications/@me":
             answer = discord[request.get_header("Authorization").removeprefix("Bot ")]
+            if isinstance(answer, dict):
+                answer = says(json.dumps(answer).encode())
+            if isinstance(answer, bytes):
+                response = HTTPResponse(mock.Mock(makefile=lambda _: io.BytesIO(answer)))
+                response.begin()
+                return response
         elif url.endswith("/workers/scripts/two-bot-next-production/settings"):
             answer = {}
         else:
@@ -272,7 +303,7 @@ def qualify(served=(LIVE,), discord=None, tokens=f"{PLAYER},{LISTENER}", holds="
             raise answer()
         if isinstance(answer, Exception):
             raise answer
-        return io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+        return io.BytesIO(json.dumps(answer).encode())
 
     env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
     output = io.StringIO()
