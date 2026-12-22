@@ -1510,7 +1510,7 @@ pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, s
          )
          SELECT removal_id, due_at, due_at < statement_timestamp() AS late,
                 set_config('statement_timeout', '1s', true),
-                set_config('idle_in_transaction_session_timeout', '5s', true)
+                set_config('idle_in_transaction_session_timeout', '2s', true)
          FROM returned",
     )
     .bind(guild_id)
