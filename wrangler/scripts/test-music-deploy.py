@@ -465,6 +465,7 @@ class MusicDeployTest(unittest.TestCase):
         settling = lambda actor: player(actor, state="inactive", stopped=MINUTE_AGO)
         for known, late in ((S1, S2), (S2, S1)):  # promote reads S1 first.
             after = {OBJECTS: stored(late), INSTANCES: envelope([settled(late)]), direct(late): envelope(settled(late))}
+            recovered = after | {INSTANCES: envelope([player(known), settled(late)]), direct(known): envelope(player(known))}
             for name, is_stored, listed, record in (
                     ("it is only listed and has no record", False, player(known), 404),
                     ("it is only stored and has no record", True, None, 404),
@@ -473,10 +474,14 @@ class MusicDeployTest(unittest.TestCase):
                 for late_is_listed in (True, False):
                     before = {OBJECTS: stored(late, *[known] * is_stored), direct(known): record, direct(late): envelope(settling(late)),
                               INSTANCES: envelope([settling(late)] * late_is_listed + [listed] * bool(listed))}
-                    with self.subTest(name, known=known[0], late_is_listed=late_is_listed):
-                        code, output = promote(before, after | {direct(known): 404})
-                        self.assertEqual(code, 1, output)
-                        self.assertIn(NO_RECORD.format(1, 2), output)
+                    for then, later in {"has none": after | {direct(known): 404}, "has one again": recovered}.items():
+                        if later is recovered and record != 404:
+                            continue
+                        with self.subTest(name, known=known[0], late_is_listed=late_is_listed, after_a_wait_it=then):
+                            code, output = promote(before, later)
+                            self.assertEqual(code, 1, output)
+                            self.assertIn(NO_RECORD.format(1, 2), output)
+                            self.assertEqual(output.count("waiting"), 0 if record == 404 else 1)
             with self.subTest("it leaves the lists but keeps its exit record", known=known[0]):
                 stopped = {INSTANCES: envelope([player(known), settling(late)]), direct(late): envelope(settling(late))}
                 code, output = promote(stopped, after)
@@ -490,11 +495,17 @@ class MusicDeployTest(unittest.TestCase):
                     self.assertEqual(code, 1, output)
                     self.assertIn(refusal, output)
                     self.assertEqual(output.count("waiting"), 1)
-        with self.subTest("a record that turns up later does not undo a 404"):
-            code, output = promote({INSTANCES: envelope([]), direct(S1): 404, direct(S2): envelope(settling(S2))},
-                                   {INSTANCES: envelope([player(S1), settled(S2)]), direct(S1): envelope(player(S1)), direct(S2): envelope(settled(S2))})
-            self.assertEqual(code, 1, output)
-            self.assertNotIn("waiting", output)
+
+    def test_a_settling_player_is_still_waited_for_when_no_record_is_missing(self):
+        settling = player(S1, state="inactive", stopped=MINUTE_AGO)
+        running = envelope(player(S2, state="running", started_at=STOP))
+        after = {INSTANCES: envelope([settled(S1), player(S2)]), direct(S1): envelope(settled(S1)), direct(S2): envelope(player(S2))}
+        for name, other in {"stopped": envelope(player(S2)), "still running": running, "not readable yet": 503}.items():
+            for listed in ([settling, player(S2)], [player(S2)]):
+                with self.subTest(name, settling_is_listed=len(listed) == 2):
+                    code, output = promote({INSTANCES: envelope(listed), direct(S1): envelope(settling), direct(S2): other}, after)
+                    self.assertEqual(code, 0, output)
+                    self.assertEqual(output.count("waiting"), 1)
 
     def test_a_repeated_404_reads_the_same_whichever_player_ran(self):
         known, other = S1, S2
