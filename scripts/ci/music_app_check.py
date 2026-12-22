@@ -27,12 +27,14 @@ READ_LIMIT = 65536
 HEADER_LIMIT = 100
 STATUS = re.compile(rb"HTTP/(1\.[01]) 200(?: [\t -~]*)?\r\n")
 HEADER = re.compile(rb"(?:([!#$%&'*+.^_`|~0-9A-Za-z-]+):([\t -~\x80-\xff]*))?\r\n")
-CHUNK = re.compile(rb"([0-9A-Fa-f]+)(?:;[\t -~]*)?\r\n")
+# A chunk extension is refused, broken or not, because nothing here needs one.
+CHUNK = re.compile(rb"([0-9A-Fa-f]+)\r\n")
 FRAMING = (b"content-length", b"transfer-encoding")
 
 
 def app_id(value):
-    return value if isinstance(value, str) and ID.fullmatch(value) else None
+    """`value` if it can be the ID of a Discord app, which is an unsigned 64-bit number, else None."""
+    return value if isinstance(value, str) and ID.fullmatch(value) and int(value) < 2 ** 64 else None
 
 
 def next_line(stream, pattern):
