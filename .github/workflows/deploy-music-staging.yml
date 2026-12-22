@@ -80,6 +80,8 @@ jobs:
             echo "::error::soak_seconds must be 0 to 900, with joins 1 and no saturation"; exit 1
           fi
           if ! [[ "$INSTANCE_TYPE" =~ ^(|lite|basic|standard-1)$ ]]; then echo "::error::instance_type must be lite, basic or standard-1"; exit 1; fi
+          tokens=$MUSIC_BOT_TOKEN_2,$MUSIC_BOT_TOKEN_3
+          if [[ -n "$SATURATION_CHANNELS" ]]; then tokens=$MUSIC_BOT_TOKEN_1,$tokens; fi
           if ! [[ "$MUSIC_GUILD_ID" =~ ^[1-9][0-9]{16,19}$ && "$MUSIC_SMOKE_CHANNEL_ID" =~ ^[1-9][0-9]{16,19}$ ]]; then exit 1; fi
           if [[ -z "$MUSIC_BOT_TOKEN_2" || -z "$MUSIC_BOT_TOKEN_3" ]]; then exit 1; fi
           player_1=$MUSIC_BOT_TOKEN_1 player_2=$MUSIC_BOT_TOKEN_2 player_3=$MUSIC_BOT_TOKEN_3
@@ -99,7 +101,7 @@ jobs:
             player_1=$player_2 player_2=disarmed player_3=disarmed
             holds=1
           fi
-          python3 scripts/music-deploy.py qualify --production-holds "$holds"
+          STAGING_APP_TOKENS=$tokens python3 scripts/music-deploy.py qualify --production-holds "$holds"
           python3 scripts/music-deploy.py deploy-followups --env staging --sha "$GITHUB_SHA" --run "music qualify run $GITHUB_RUN_ID"
           umask 077
           scratch=$(mktemp -d)

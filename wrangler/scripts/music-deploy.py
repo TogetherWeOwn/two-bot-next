@@ -18,7 +18,9 @@ local claim:
             structured 404/10007 for two-music-production (never uploaded), and
             main commits production pool 0; with --production-holds N, production
             may be live but must serve (and main commit) a pool of at most N, so
-            staging arms only the identities above it
+            staging arms only the identities above it. Every token in
+            STAGING_APP_TOKENS (comma-separated: all that the run starts or seats)
+            must belong to its own Discord app, none of them production's
   deploy-followups  upload and verify the private Discord delivery Worker
   catalogue    compare intended, account and published search fingerprints
   needed    deploy-music-auto: does production still lack a main commit's Music inputs
@@ -56,6 +58,7 @@ RUN_MESSAGE = re.compile(r"music (staging|production|drain) run ([1-9][0-9]{0,19
 NAMESPACE_ID = re.compile(r"[0-9a-f]{32}")
 OBJECT_ID = re.compile(r"[0-9a-f]{64}")
 UUID_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+DISCORD_ID = re.compile(r"[1-9][0-9]{16,19}")
 CATALOGUE_ROUTE = "/release/catalogue"
 MAX_CATALOGUE_IDS = 1_000_000
 RELEASE_INPUTS = (
@@ -508,19 +511,63 @@ def production_absent() -> bool:
         raise Refused("could not reach Cloudflare to prove production absent") from error
 
 
-def production_pool() -> int | None:
-    """The MUSIC_POOL_SIZE the production music Worker serves, from its read-only script settings; None if not 0 to 3."""
+def production_version() -> dict:
+    """The bindings the production music Worker serves, from its read-only script settings; empty if they are not a music Worker's."""
     try:
         with _open(settings_request("two-music-production")) as response:
             body = response.read(65537)
         payload = json.loads(body) if len(body) <= 65536 else None
     except (OSError, ValueError, RecursionError, HTTPException) as error:
         raise Refused("could not read the production music pool") from error
-    result = payload.get("result") if isinstance(payload, dict) and payload.get("success") is True else None
-    bindings = result.get("bindings") if isinstance(result, dict) else None
-    if not isinstance(bindings, list) or not any(isinstance(b, dict) and b.get("name") == "MUSIC_BOT" for b in bindings):
+    version = {"resources": payload.get("result")} if isinstance(payload, dict) and payload.get("success") is True else {}
+    return version if any(b.get("name") == "MUSIC_BOT" for b in version_bindings(version) or []) else {}
+
+
+def production_apps(holds: int) -> tuple[int, list[str]] | None:
+    """The pool production serves and the Discord app of every slot it may hold; None if it was never uploaded."""
+    if production_absent():
         return None
-    return live_pool({"resources": {"bindings": bindings}})
+    version = production_version() if holds else {}
+    pool = live_pool(version)
+    if pool is None or pool > holds:
+        raise Refused("two-music-production exists, so it may hold the shared music apps")
+    apps = []
+    # A drained slot still counts: its player can be stopping, and the next release arms it again.
+    for slot in range(1, holds + 1):
+        found = [b for b in version_bindings(version) or [] if b.get("name") == f"MUSIC_BOT_APP_{slot}"]
+        app = found[0].get("text") if len(found) == 1 and found[0].get("type") == "plain_text" else None
+        if not isinstance(app, str) or not DISCORD_ID.fullmatch(app):
+            raise Refused(f"production does not serve one readable Discord app ID for music slot {slot}")
+        apps.append(app)
+    return pool, apps
+
+
+def discord_app(token: str) -> str:
+    """The Discord app that `token` logs in as, as Discord reports it."""
+    # A malformed token could echo into a header error.
+    if not re.fullmatch(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}", token):
+        raise Refused("a staging music token is missing or disarmed, so its Discord app is unknown")
+    request = urllib.request.Request("https://discord.com/api/v10/applications/@me", headers={
+        "Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)"})
+    try:
+        with _open(request) as response:
+            body = response.read(65537)
+        app = json.loads(body) if len(body) <= 65536 else None
+    except (OSError, ValueError, RecursionError, HTTPException):
+        app = None
+    app_id = app.get("id") if isinstance(app, dict) else None
+    if not isinstance(app_id, str) or not DISCORD_ID.fullmatch(app_id):
+        raise Refused("Discord did not say which app a staging music token belongs to")
+    return app_id
+
+
+def require_separate_apps(tokens: list[str], holds: int) -> None:
+    production = production_apps(holds)
+    apps = [discord_app(token) for token in tokens] + (production[1] if production else [])
+    if len(set(apps)) != len(apps):
+        raise Refused("a staging music token shares its Discord app with production or with another staging token")
+    if production_apps(holds) != production:
+        raise Refused("production changed while the Discord apps were compared")
 
 
 def served(env: str, config: str = CONFIG) -> dict:
@@ -658,11 +705,8 @@ def main(argv: list[str]) -> int:
         if args.check == "qualify":
             if committed_pool(tomllib.loads(Path(CONFIG).read_text()), "production") > args.production_holds:
                 raise Refused(f"main commits a production pool above {args.production_holds}")
-            if not production_absent():
-                pool = production_pool() if args.production_holds else None
-                if pool is None or pool > args.production_holds:
-                    raise Refused("two-music-production exists, so it may hold the shared music apps")
-            print(f"production holds at most {args.production_holds} music identities; staging may arm the rest")
+            require_separate_apps(os.environ.get("STAGING_APP_TOKENS", "").split(","), args.production_holds)
+            print(f"production holds at most {args.production_holds} music identities, on other Discord apps than staging's")
             return 0
         if not re.fullmatch(r"[0-9a-f]{40}", args.sha):
             raise Refused("--sha must be a full 40-hex commit")
