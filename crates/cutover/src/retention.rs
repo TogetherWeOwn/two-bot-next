@@ -706,8 +706,9 @@ async fn run_retention_core(
                 .execute(&mut *tx)
                 .await?;
             // A commit that the network keeps back must not go through later, because
-            // the bot may be back in a guild by then.
-            sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '5s'")
+            // the bot may be back in a guild by then. The gateway stops if it cannot
+            // record a return within 5 seconds, so give up before that.
+            sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '3s'")
                 .execute(&mut *tx)
                 .await?;
             sqlx::query("SET LOCAL statement_timeout = '15s'")

@@ -194,7 +194,8 @@ async fn an_alert_that_could_not_be_stored_is_raised_later_without_the_purges_on
 }
 
 /// The network keeps the COMMIT back, and the server returns in the meantime. The
-/// purge can still be undone then, so the return must win.
+/// purge can still be undone then, so the return must win. The gateway gives it 5
+/// seconds.
 #[tokio::test]
 async fn a_return_wins_over_a_commit_that_has_not_arrived() {
     let Some(db) = database().await else { return };
@@ -237,7 +238,7 @@ async fn a_return_wins_over_a_commit_that_has_not_arrived() {
     });
     commit_is_held.await.unwrap();
     let returned = cancel_guild_purge(db.pool(), ON_TIME);
-    let returned = tokio::time::timeout(Duration::from_secs(10), returned).await;
+    let returned = tokio::time::timeout(Duration::from_secs(5), returned).await;
     let_go.send(()).unwrap();
     let finished = task.await.unwrap().is_ok();
     assert_eq!(count(db.pool(), "SELECT count(*) FROM members").await, 1);
