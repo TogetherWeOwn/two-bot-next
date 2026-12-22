@@ -186,8 +186,9 @@ pub struct RetentionReport {
     /// `guild_purges_deferred`: a growing age means a departed guild's rows
     /// wait on a guard or a pending receipt.
     pub guild_purges_deferred_oldest_secs: u64,
-    /// Guilds queued when the purge stage began and dequeued by a rejoin before
-    /// this run committed. Their rows are kept. Always zero in a dry run.
+    /// Guild purges that a rejoin cancelled after this run listed the queue.
+    /// Their rows are kept. A purge this run had already deferred or failed
+    /// keeps that count. Always zero in a dry run.
     pub guild_purges_fenced: u64,
     /// User-deletion requests completed by this run.
     pub deletions_completed: u64,
@@ -738,8 +739,9 @@ async fn run_retention_core(
                     "retention user deletions deferred by unresolved replay guard or schema coverage"
                 );
             }
-            let mut guilds: Vec<(String, i64)> = sqlx::query_as(
-                "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT FROM retention_guild_purge_queue",
+            let mut guilds: Vec<(String, i64, OffsetDateTime)> = sqlx::query_as(
+                "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT, enqueued_at
+                 FROM retention_guild_purge_queue ORDER BY enqueued_at, guild_id",
             )
             .fetch_all(&mut *tx)
             .await?;
@@ -760,8 +762,10 @@ async fn run_retention_core(
             sqlx::query("SAVEPOINT retention_guilds")
                 .execute(&mut *tx)
                 .await?;
-            // Dequeue last. A queue row that is gone by then was deleted by a
-            // rejoin, so undo the purges and repeat them without that guild.
+            // Dequeue last. A listed row that is gone by then was deleted by a
+            // rejoin, so undo the purges and repeat them without that guild. If
+            // the guild left again, its new row waits for the next run.
+            let listed: Vec<OffsetDateTime> = guilds.iter().map(|guild| guild.2).collect();
             let purges = loop {
                 *active_step = RetentionStep::DeletionIntake;
                 let purges = purge_queued_guilds(&mut tx, &guilds).await?;
@@ -769,9 +773,11 @@ async fn run_retention_core(
                 crate::music_history::expire(&mut tx).await?;
                 *active_step = RetentionStep::DeletionIntake;
                 let dequeued: Vec<String> = sqlx::query_scalar(
-                    "DELETE FROM retention_guild_purge_queue WHERE guild_id = ANY($1) RETURNING guild_id",
+                    "DELETE FROM retention_guild_purge_queue
+                     WHERE guild_id = ANY($1) AND enqueued_at = ANY($2) RETURNING guild_id",
                 )
                 .bind(&purges.purged)
+                .bind(&listed)
                 .fetch_all(&mut *tx)
                 .await?;
                 if dequeued.len() == purges.purged.len() {
@@ -780,7 +786,7 @@ async fn run_retention_core(
                 sqlx::query("ROLLBACK TO SAVEPOINT retention_guilds")
                     .execute(&mut *tx)
                     .await?;
-                guilds.retain(|(guild, _)| {
+                guilds.retain(|(guild, ..)| {
                     !purges.purged.contains(guild) || dequeued.contains(guild)
                 });
             };
@@ -826,10 +832,10 @@ struct GuildPurges {
 /// Purge each guild in its own savepoint. The caller dequeues the purged ones.
 async fn purge_queued_guilds(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    guilds: &[(String, i64)],
+    guilds: &[(String, i64, OffsetDateTime)],
 ) -> Result<GuildPurges, sqlx::Error> {
     let mut purges = GuildPurges::default();
-    for (guild, waited_secs) in guilds {
+    for (guild, waited_secs, _) in guilds {
         sqlx::query("SAVEPOINT retention_guild")
             .execute(&mut **tx)
             .await?;
