@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
 import { timingSafeEqual } from "node:crypto";
+import { once } from "node:events";
 import fs, { existsSync } from "node:fs";
 import { mkdtemp, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
 import { syncBuiltinESMExports } from "node:module";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -137,7 +141,7 @@ function staging(t: TestContext, { expires = Date.now() + 60_000, name = "TWO St
     return response.json();
   };
   const fixture = { guild: GUILD, room: ROOM, other: OTHER, member: MEMBER, absent: ABSENT };
-  return { env, call, probe, control, sessions, discord, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
+  return { env, call, probe, control, sessions, discord, unrecorded, journal, overwrites, voice, origins, writes, fixture, faults, saved: () => saved };
 }
 
 // The player a cut-off run started, released after its room's settings are restored.
@@ -1547,4 +1551,110 @@ test("a run touches nothing while an earlier run's record remains, and a journal
   t.after(() => { cut.mock.restore(); syncBuiltinESMExports(); });
   await assert.rejects(kept.write({ room: OTHER }), /cut off/);
   assert.deepEqual(await kept.read(), { room: ROOM });
+});
+
+/** One request the case runner made in `step`. `serve` has it answered, and `gone` settles once its process has died. */
+type Asked = { step: string; method: string; path: string; serve: () => Promise<Response>; gone: Promise<unknown> };
+// Stands in for the commands that would leave this machine. `real` runs the program the stub shadows.
+const STUB = `#!/bin/bash
+real() { PATH=\${PATH#*:} exec "$@"; }
+case \${0##*/} in
+  sleep) real sleep 0.01 ;;
+  curl) case $* in *users/@me*) [[ $(cat) == *listener* ]] && echo '{"id":"${MEMBER}"}' || echo '{"id":"${ABSENT}"}' ;; *) printf 401 ;; esac ;;
+  git) case $* in *archive*) real tar -c -C "$RUNNER_TEMP/source" wrangler ;; esac ;;
+  python3) case $1 in ../scripts/ci/music_candidate.py) real jq -r --arg name "$2" '.[$name].commit' staging/b3-candidates.json ;; esac ;;
+  docker) case $1 in logs) echo '"music listener ready"' ;; esac ;;
+  npx) case $* in *MUSIC_POOL_SIZE:0*) echo disarmed ;; *) echo armed
+    echo '{"type":"deploy","worker_name":"two-music-staging","targets":["https://two-music-staging.synthetic.workers.dev"]}' >> "$WRANGLER_OUTPUT_FILE_PATH" ;; esac >> "$RUNNER_TEMP/deploys" ;;
+esac
+`;
+
+/**
+ * The workflow's own armed and cleanup steps over `run`, started as the Actions runner starts them, with the real case runner
+ * in its own process. `asked` sees each request the case runner makes and answers it, at once or when it likes.
+ */
+async function workflow(t: TestContext, run: ReturnType<typeof staging>, asked: (request: Asked) => Promise<Response>) {
+  const dir = await mkdtemp(join(tmpdir(), "b3-steps-")), bin = join(dir, "bin"), started: ChildProcess[] = [];
+  const server = createServer(async (request, response) => {
+    let body = "";
+    for await (const chunk of request) body += chunk;
+    const [, step, path] = /^\/(\w+)(\/.*)$/.exec(request.url!)!, method = request.method!;
+    const serve = () => path === "/b3-probe" ? run.call(JSON.parse(body), { headers: { "x-b3-run": request.headers["x-b3-run"] } })
+      : run.unrecorded(`https://discord.com${path}`, { method, headers: { authorization: request.headers.authorization! }, ...(body ? { body } : {}) });
+    const answer = await asked({ step: step!, method, path: path!, serve, gone: once(request.socket, "close") });
+    response.writeHead(answer.status).end(await answer.text());
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  t.after(async () => {
+    for (const child of started) child.kill("SIGKILL");
+    server.closeAllConnections();
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  fs.mkdirSync(join(dir, "source/wrangler"), { recursive: true });
+  fs.mkdirSync(bin);
+  for (const name of ["sleep", "curl", "git", "python3", "docker", "npm", "npx"]) fs.writeFileSync(join(bin, name), STUB, { mode: 0o755 });
+  const source = fs.readFileSync(new URL("../../.github/workflows/music-staging-b3-probe.yml", import.meta.url), "utf8").split(/^      - (?=name: )/m);
+  const values: Record<string, string> = { ADMIN_TOKEN: RUNNER, PLAYER_TOKEN: "player-one", LISTENER_TOKEN: "listener", MUSIC_GUILD_ID: GUILD, REVISION, ROOM, OTHER };
+  /** Starts a step's script with the environment the workflow gives it. `over` settles with its shell, `closed` with everything it started. */
+  const start = (step: "armed" | "cleanup") => {
+    const [settings, script] = source[step === "armed" ? 1 : 2]!.split("        run: |\n");
+    const given = [...settings!.matchAll(/^          (\w+): (.*)$/gm)].map(([, name, value]) => [name!, values[name!] ?? value!.replace("${{ runner.temp }}", dir)]);
+    fs.writeFileSync(join(dir, `${step}.sh`), script!.replace(/^ {10}/gm, ""));
+    const route = `const real = fetch; globalThis.fetch = (url, init) => real("http://127.0.0.1:${(server.address() as AddressInfo).port}/${step}" + new URL(url).pathname, init);`;
+    const child = spawn("bash", ["-e", join(dir, `${step}.sh`)], { cwd: new URL("..", import.meta.url), stdio: ["ignore", "pipe", "pipe"], env: {
+      PATH: `${bin}:${process.env.PATH}`, HOME: dir, TMPDIR: dir, RUNNER_TEMP: dir, GITHUB_SHA: "a".repeat(40), GITHUB_RUN_ID: "1", GITHUB_OUTPUT: join(dir, "output"),
+      GITHUB_STEP_SUMMARY: join(dir, "summary"), NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(route)}`, ...Object.fromEntries(given) } });
+    started.push(child);
+    let said = "";
+    for (const stream of [child.stdout, child.stderr]) stream.on("data", (chunk) => { said += chunk; });
+    const closed = once(child, "close");
+    return { child, closed, over: once(child, "exit").then(([code]) => ({ code: code as number | null, said })) };
+  };
+  /** Cancels a step as the Actions runner does: it signals the step's shell and nothing that shell started. */
+  const cancel = async ({ child, over }: ReturnType<typeof start>) => {
+    for (const signal of ["SIGINT", "SIGTERM"] as const) child.kill(signal);
+    await over;
+  };
+  return { dir, start, cancel, deploys: () => fs.readFileSync(join(dir, "deploys"), "utf8").trim().split("\n") };
+}
+
+/** A promise to wait on and the function that settles it. */
+const signal = () => {
+  let settle = () => {};
+  return { reached: new Promise<void>((resolve) => { settle = resolve; }), settle: () => settle() };
+};
+const LOOKS = `/api/v10/channels/${ROOM}`;
+
+test("a cancelled run's case runner outlives its step but never denies the listener after cleanup has read the room", { timeout: 60_000 }, async (t) => {
+  const run = staging(t), held = signal(), read = signal(), denied = signal(), cleaned = signal();
+  let calls = 0, survivor: Promise<unknown> | undefined;
+  const { start, cancel, deploys } = await workflow(t, run, async ({ step, method, path, serve, gone }) => {
+    if (step === "armed" && path === "/b3-probe") calls++;
+    // The run's last look at the room before its first denial, which is after its ninth probe call.
+    if (step === "armed" && path === LOOKS && calls === 9 && !survivor) {
+      survivor = gone;
+      held.settle();
+      await read.reached;
+    }
+    const answer = await serve();
+    if (step === "armed" && method === "PUT") {
+      denied.settle();
+      await cleaned.reached;
+    }
+    // Cleanup is told what the room held when it asked. If the run can still send its denial, that lands before cleanup hears back.
+    if (step === "cleanup" && path === LOOKS) {
+      read.settle();
+      await Promise.race([denied.reached, survivor]);
+    }
+    return answer;
+  });
+  const armed = start("armed");
+  await held.reached;
+  await cancel(armed);
+  const { code, said } = await start("cleanup").over;
+  cleaned.settle();
+  await armed.closed;
+  assert.deepEqual([code, run.overwrites.get(`${ROOM}:${MEMBER}`)], [0, EXISTING], said);
+  assert.deepEqual([deploys(), (await seen(run)).rooms], [["armed", "disarmed"], [null, null, null]]);
 });
