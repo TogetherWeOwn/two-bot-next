@@ -3326,8 +3326,9 @@ SELECT id, created_at, guild_purges_unconfirmed, guild_purges_overdue
 FROM retention_alerts ORDER BY created_at;
 ```
 
-1. Look for the ID at the receiver. If it has the ID, the review exists.
-2. If not, have the responsible person review the held and overdue purges now, as in
+1. Look for the ID at the receiver. An ID there shows only that the alert arrived.
+   Check that the responsible person finished the review.
+2. If nobody did, have that person review the held and overdue purges now, as in
    [retention purge overdue](#alert-retention-purge-overdue).
 3. The Operator then deletes that one row, after the usual approval for a production
    write: `DELETE FROM retention_alerts WHERE id = '<id>';`
