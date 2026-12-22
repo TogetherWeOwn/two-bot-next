@@ -32,6 +32,7 @@ Run from wrangler/ with Cloudflare credentials in the environment.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import hashlib
 import hmac
 import json
@@ -204,6 +205,18 @@ def _open(request: urllib.request.Request):
     return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect).open(request, timeout=30)
 
 
+@contextlib.contextmanager
+def _response(request: urllib.request.Request):
+    """The answer to `request`, closed on leaving. An HTTPError is an open response too, and Python
+    can print the provider's text when it has to clean one up."""
+    try:
+        with _open(request) as response:
+            yield response
+    except urllib.error.HTTPError as error:
+        error.close()
+        raise
+
+
 def catalogue_request(origin: str, key: bytes, after: int) -> urllib.request.Request:
     body = str(after).encode("ascii")
     stamp = int(time.time())
@@ -264,7 +277,7 @@ def verify_catalogue(env: str, sha: str, repo: str) -> None:
     while time.monotonic() < deadline:
         try:
             request = catalogue_request(origin, signing_key, after)
-            with _open(request) as response:
+            with _response(request) as response:
                 if response.status == 200 and response.headers.get("x-music-version-id") == version_id:
                     raw = response.read(1025)
                     nonce = request.get_header("X-music-nonce")
@@ -492,7 +505,7 @@ def verify_player_exits(namespace: str, application: str) -> None:
 def production_absent() -> bool:
     """True only on Cloudflare's structured 404/10007 for the production music Worker script."""
     try:
-        with _open(settings_request("two-bot-next-production")):
+        with _response(settings_request("two-bot-next-production")):
             pass
     except OSError as error:
         raise Refused("the Cloudflare account does not serve two-bot-next-production") from error
@@ -500,12 +513,13 @@ def production_absent() -> bool:
         with _open(settings_request("two-music-production")):
             return False
     except urllib.error.HTTPError as error:
-        if error.code != 404:
-            raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
-        try:
-            errors = json.loads(error.read(65536)).get("errors")
-        except (ValueError, AttributeError) as bad:
-            raise Refused("Cloudflare's 404 carried no structured error") from bad
+        with error:
+            if error.code != 404:
+                raise Refused(f"Cloudflare answered {error.code} for the production music Worker") from error
+            try:
+                errors = json.loads(error.read(65536)).get("errors")
+            except (ValueError, AttributeError) as bad:
+                raise Refused("Cloudflare's 404 carried no structured error") from bad
         return isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict) and errors[0].get("code") == 10007
     except OSError as error:
         raise Refused("could not reach Cloudflare to prove production absent") from error
@@ -514,7 +528,7 @@ def production_absent() -> bool:
 def production_version() -> dict:
     """The bindings the production music Worker serves, from its read-only script settings; empty if they are not a music Worker's."""
     try:
-        with _open(settings_request("two-music-production")) as response:
+        with _response(settings_request("two-music-production")) as response:
             body = response.read(65537)
         payload = json.loads(body) if len(body) <= 65536 else None
     except (OSError, ValueError, RecursionError, HTTPException) as error:
@@ -550,7 +564,7 @@ def discord_app(token: str) -> str:
     request = urllib.request.Request("https://discord.com/api/v10/applications/@me", headers={
         "Authorization": f"Bot {token}", "User-Agent": "DiscordBot (https://github.com/TogetherWeOwn/two-bot-next, 1)"})
     try:
-        with _open(request) as response:
+        with _response(request) as response:
             body = response.read(65537)
         app = json.loads(body) if len(body) <= 65536 else None
     except (OSError, ValueError, RecursionError, HTTPException):
@@ -596,7 +610,7 @@ def require_disabled_observability(observability: object) -> None:
 
 def followups_settings(path: str) -> dict:
     try:
-        with _open(cloudflare_request(path)) as response:
+        with _response(cloudflare_request(path)) as response:
             body = response.read(65537)
             if len(body) > 65536:
                 raise Refused("Discord delivery script settings exceed the readback limit")
