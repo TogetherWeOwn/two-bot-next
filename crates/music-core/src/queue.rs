@@ -19,24 +19,24 @@ pub struct Track {
 /// What the card shows for a track NNTune is still fetching and cannot describe yet.
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct LiveHint {
-    pub title: String,
-    pub artist: String,
-    pub release: Option<String>,
-    pub art_url: Option<String>,
+    pub title: HintText,
+    pub artist: HintText,
+    pub release: Option<HintText>,
+    pub art_url: Option<HintText>,
 }
 
-impl LiveHint {
-    pub fn fits(&self) -> bool {
-        const MAX_CHARS: usize = 1024;
-        [
-            Some(&self.title),
-            Some(&self.artist),
-            self.release.as_ref(),
-            self.art_url.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .all(|text| text.chars().count() <= MAX_CHARS)
+/// At most 1,024 characters.
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(try_from = "String")]
+pub struct HintText(String);
+
+impl TryFrom<String> for HintText {
+    type Error = &'static str;
+
+    fn try_from(text: String) -> Result<Self, Self::Error> {
+        (text.chars().count() <= 1024)
+            .then_some(Self(text))
+            .ok_or("a live hint is too long")
     }
 }
 
@@ -126,8 +126,8 @@ impl TryFrom<SavedFields> for SavedQueue {
                 return Err("the position is past the end of the playing song");
             }
             Some(entry) => Some(Playing { entry, position }),
-            None if !position.is_zero() => return Err("a position needs a playing song"),
             None if saved.upcoming.is_empty() => return Err("a saved queue needs a song"),
+            // An older release can leave the last song's position beside the waiting songs.
             None => None,
         };
         Ok(Self {
@@ -162,9 +162,6 @@ impl TryFrom<SavedEntry> for Entry {
     type Error = &'static str;
 
     fn try_from(saved: SavedEntry) -> Result<Self, Self::Error> {
-        if saved.live.as_ref().is_some_and(|live| !live.fits()) {
-            return Err("a live hint is too long");
-        }
         let request = match saved.requester {
             Some(member) => Some(Request {
                 member: member
@@ -304,7 +301,8 @@ impl Queue {
     }
 
     pub(crate) fn check_length(&self, track: &Track) -> Result<(), AddError> {
-        (!track.duration.is_zero() && track.duration <= self.limits.max_track_length)
+        // A save holds whole milliseconds, so a shorter song would not come back.
+        (millis(track.duration) > 0 && track.duration <= self.limits.max_track_length)
             .then_some(())
             .ok_or(AddError::TrackLength)
     }

@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::queue::{AddError, Limits, LiveHint, LoopMode, Queue, SavedQueue, Track};
+use music_core::queue::{AddError, HintText, Limits, LiveHint, LoopMode, Queue, SavedQueue, Track};
 use music_core::{
     card::Status,
     card_message::Action,
@@ -80,21 +80,20 @@ struct Pick {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveTrack {
-    title: String,
-    artist: String,
-    release: Option<String>,
-    art_url: Option<String>,
+    title: HintText,
+    artist: HintText,
+    release: Option<HintText>,
+    art_url: Option<HintText>,
 }
 
-impl LiveTrack {
-    fn hint(self) -> Result<LiveHint, StatusCode> {
-        let hint = LiveHint {
-            title: self.title,
-            artist: self.artist,
-            release: self.release,
-            art_url: self.art_url,
-        };
-        hint.fits().then_some(hint).ok_or(StatusCode::BAD_REQUEST)
+impl From<LiveTrack> for LiveHint {
+    fn from(live: LiveTrack) -> Self {
+        Self {
+            title: live.title,
+            artist: live.artist,
+            release: live.release,
+            art_url: live.art_url,
+        }
     }
 }
 
@@ -486,7 +485,7 @@ impl Session {
                 play_next,
                 live,
             } => {
-                let live = live.map(LiveTrack::hint).transpose()?;
+                let live = live.map(LiveHint::from);
                 let requester = requester
                     .parse::<NonZeroU64>()
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
