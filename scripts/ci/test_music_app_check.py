@@ -1,18 +1,15 @@
 from contextlib import redirect_stderr, redirect_stdout
-from email.message import Message
 import http.client
 import io
 import json
 from pathlib import Path
 import shutil
+import ssl
 import subprocess
 import tempfile
 import tomllib
 import unittest
 from unittest import mock
-import urllib.error
-import urllib.request
-import urllib.response
 
 import yaml
 
@@ -27,40 +24,91 @@ PAIRS = ("production and S1", "production and S2", "production and S3", "S1 and 
 DIFFERENT, MATCH, UNKNOWN = "different", "match", "unknown"
 
 
-class Broken(io.BytesIO):
-    def read(self, *_):
-        raise http.client.IncompleteRead(b"canary")
+# The outcomes when only this app is unknown and the other three are different.
+WITHOUT = {"S1": (UNKNOWN, DIFFERENT, DIFFERENT, UNKNOWN, UNKNOWN, DIFFERENT),
+           "S2": (DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN),
+           "S3": (DIFFERENT, DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN, UNKNOWN)}
 
 
-def app(app_id, **more):
-    return 200, json.dumps({"id": app_id, "name": "canary", **more}).encode()
+def reply(body, *fields, status=200):
+    """A whole HTTP reply as bytes. It declares its true length unless `fields` replaces the headers."""
+    fields = fields or (f"Content-Length: {len(body)}",)
+    return "\r\n".join((f"HTTP/1.1 {status} canary", *fields, "", "")).encode() + body
+
+
+def chunked(body, size=16, end=b"0\r\n\r\n"):
+    pieces = (body[at:at + size] for at in range(0, len(body), size))
+    return reply(b"".join(b"%x\r\n%b\r\n" % (len(piece), piece) for piece in pieces) + end, "Transfer-Encoding: chunked")
+
+
+def named(app_id):
+    return json.dumps({"id": app_id, "name": "canary"}).encode()
+
+
+def app(app_id):
+    return reply(named(app_id))
 
 
 APPS = {"S1": app(ONE), "S2": app(TWO), "S3": app(THREE)}
 
 
+class Stream(io.RawIOBase):
+    """A reply that arrives in small pieces, then ends or fails."""
+
+    def __init__(self, data, failure):
+        self.data, self.failure = data, failure
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        size = min(len(buffer), len(self.data), 1000)
+        if not size and self.failure:
+            raise self.failure
+        buffer[:size], self.data = self.data[:size], self.data[size:]
+        return size
+
+
+class Wire:
+    """The socket of one connection to a synthetic Discord. As with a real one, closing it leaves the reply readable."""
+
+    def __init__(self, host, answers, received):
+        self.host, self.answers, self.received = host, answers, received
+
+    def sendall(self, data):
+        head, body = data.split(b"\r\n\r\n", 1)
+        request, *fields = head.decode().split("\r\n")
+        sent = dict(field.split(": ", 1) for field in fields)["Authorization"]
+        self.received.append((self.host, request, sent, body))
+        answer = self.answers[sent]
+        self.data, self.failure = answer if isinstance(answer, tuple) else (answer, None)
+        if not self.data and self.failure:
+            raise self.failure
+
+    def makefile(self, _):
+        return io.BufferedReader(Stream(self.data, self.failure))
+
+    def close(self):
+        pass
+
+
 def run(discord=None, production=PRODUCTION, tokens=None):
-    """One real run against synthetic Discord answers: its exit code, everything it printed and what Discord received."""
+    """One real run against synthetic Discord answers: its exit code, everything it printed and what Discord received.
+
+    Only the connection is replaced, so urllib and http.client read each answer as they would from Discord.
+    """
     answers = {f"Bot {TOKENS[name]}": answer for name, answer in (APPS | (discord or {})).items()}
     received = []
 
-    def https_open(_, request):
-        received.append((request.get_method(), request.full_url, request.get_header("Authorization"), request.data))
-        answer = answers[request.get_header("Authorization")]
-        if isinstance(answer, Exception):
-            raise answer
-        status, body, *location = answer
-        headers = Message()
-        for value in location:
-            headers["Location"] = value
-        response = urllib.response.addinfourl(io.BytesIO(body) if isinstance(body, bytes) else body(), headers, request.full_url, status)
-        response.msg = "canary"
-        return response
+    def connect(connection):
+        connection.sock = Wire(connection.host, answers, received)
 
     env = {f"MUSIC_STAGING_{name}_TOKEN": token for name, token in (TOKENS | (tokens or {})).items() if token is not None}
     printed = io.StringIO()
-    with mock.patch.object(urllib.request.HTTPSHandler, "https_open", https_open), mock.patch.object(check, "PRODUCTION_APP", production), \
-            mock.patch.dict("os.environ", env, clear=True), redirect_stdout(printed), redirect_stderr(printed):
+    # Loading the system's certificates takes most of a run, and nothing here uses TLS.
+    with mock.patch.object(http.client.HTTPSConnection, "connect", connect), mock.patch.object(ssl.SSLContext, "load_default_certs"), \
+            mock.patch.object(check, "PRODUCTION_APP", production), mock.patch.dict("os.environ", env, clear=True), \
+            redirect_stdout(printed), redirect_stderr(printed):
         code = check.main()
     return code, printed.getvalue(), received
 
@@ -73,7 +121,7 @@ class MusicAppCheckTests(unittest.TestCase):
     def test_four_different_apps_pass_and_discord_only_gets_one_read_per_token(self):
         code, printed, received = run()
         self.assertEqual((code, printed), (0, lines(*[DIFFERENT] * 6)))
-        self.assertEqual(received, [("GET", "https://discord.com/api/v10/applications/@me", f"Bot {token}", None) for token in TOKENS.values()])
+        self.assertEqual(received, [("discord.com", "GET /api/v10/applications/@me HTTP/1.1", f"Bot {token}", b"") for token in TOKENS.values()])
 
     def test_every_shared_app_is_a_match_and_fails(self):
         d, m = DIFFERENT, MATCH
@@ -91,32 +139,65 @@ class MusicAppCheckTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(run(discord)[:2], (1, lines(*outcomes)))
 
-    def test_an_app_that_discord_does_not_name_is_unknown_and_fails(self):
-        whole = app(TWO)[1]
+    def test_a_whole_reply_counts_however_discord_frames_it(self):
+        whole = named(ONE)
+        padded = whole + b" " * (65536 - len(whole))
         for name, answer in {
-            **{f"HTTP {status}": (status, whole) for status in (201, 204, 400, 401, 403, 404, 429, 500, 502, 503)},
-            "a redirect": (302, whole, "https://elsewhere.example/canary"),
-            "a permanent redirect to Discord": (308, whole, "https://discord.com/api/v10/users/@me"),
-            "no connection": urllib.error.URLError("canary"), "a timeout": TimeoutError("canary"),
-            "a dropped connection": http.client.RemoteDisconnected("canary"), "a reply that breaks off": (200, Broken),
-            "an error reply that breaks off": (500, Broken),
-            "an empty reply": (200, b""), "HTML": (200, b"<html>canary"), "half a reply": (200, whole[:-1]), "two replies": (200, whole * 2),
-            "text that is not UTF-8": (200, b"\xff" + whole), "too much text": (200, whole + b" " * 65536), "deep nesting": (200, b"[" * 60000),
-            **{f"the JSON {body}": (200, body.encode()) for body in ("null", "[]", "{}", '"canary"', "3", '{"name": "canary"}')},
-            "the ID twice": (200, f'{{"id": "{ONE}", "id": "{TWO}"}}'.encode()),
+            "one chunk": chunked(whole, 1000), "one byte per chunk": chunked(whole, 1), "a chunked end with a trailer": chunked(whole, end=b"0\r\nX: canary\r\n\r\n"),
+            "a chunk extension": chunked(whole, end=b"0;canary\r\n\r\n"), "HTTP/1.0": app(ONE).replace(b"HTTP/1.1", b"HTTP/1.0"),
+            "lower case headers": app(ONE).replace(b"Content-Length", b"content-length"),
+            "the largest reply": reply(padded), "the largest reply in chunks": chunked(padded, 5000),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(run({"S1": answer})[:2], (0, lines(*[DIFFERENT] * 6)))
+                self.assertEqual(run({"S1": answer}, production=ONE)[:2], (1, lines(MATCH, *[DIFFERENT] * 5)))
+
+    def test_a_reply_cut_at_any_byte_is_unknown_even_when_its_json_is_whole(self):
+        for name, answer in {"declared length": app(ONE), "longer declared length": reply(named(ONE) + b"\n"), "chunks": chunked(named(ONE)),
+                             "chunks with a trailer": chunked(named(ONE), end=b"0\r\nX: canary\r\n\r\n")}.items():
+            self.assertEqual(run({"S1": answer})[0], 0, name)
+            for cut in range(len(answer)):
+                with self.subTest(name, missing=len(answer) - cut):
+                    self.assertEqual(run({"S1": answer[:cut]})[:2], (1, lines(*WITHOUT["S1"])))
+
+    def test_a_cut_reply_never_hides_or_shows_a_shared_app(self):
+        for app_id in (PRODUCTION, TWO):
+            for answer in (reply(named(app_id) + b"\n"), chunked(named(app_id))):
+                with self.subTest(app_id, answer=answer):
+                    self.assertIn("match", run({"S1": answer})[1])
+                    self.assertEqual(run({"S1": answer[:-1]})[:2], (1, lines(*WITHOUT["S1"])))
+
+    def test_an_app_that_discord_does_not_name_is_unknown_and_fails(self):
+        whole, reset = named(TWO), ConnectionResetError("canary")
+        length = f"Content-Length: {len(whole)}"
+        for name, answer in {
+            **{f"HTTP {status}": reply(whole, status=status) for status in (201, 204, 400, 401, 403, 404, 429, 500, 502, 503)},
+            "a redirect": reply(whole, length, "Location: https://elsewhere.example/canary", status=302),
+            "a permanent redirect to Discord": reply(whole, length, "Location: https://discord.com/api/v10/users/@me", status=308),
+            "no connection": (b"", OSError("canary")), "a timeout": (b"", TimeoutError("canary")), "a bad certificate": (b"", ssl.SSLError("canary")),
+            "a closed connection": b"", "a reset before the length is reached": (reply(whole, f"Content-Length: {len(whole) + 1}"), reset),
+            "a timeout before the last chunk": (chunked(whole, end=b""), TimeoutError("canary")), "an error reply that breaks off": (reply(whole, "Content-Length: 999", status=500), reset),
+            "no length and no chunks": reply(whole, "X: canary"), "a length that cuts the JSON": reply(whole, f"Content-Length: {len(whole) - 1}"),
+            **{f"the length {value}": reply(whole, f"Content-Length: {value}") for value in ("", "canary", "-1", f"+{len(whole)}", f"{len(whole)}, {len(whole)}")},
+            "two lengths": reply(whole, length, "Content-Length: 999"), "an unknown encoding": reply(whole, "Transfer-Encoding: gzip, chunked"),
+            "a chunk size that is not a number": reply(b"canary\r\n" + whole, "Transfer-Encoding: chunked"),
+            "a chunk that is longer than its size": reply(b"%x\r\n%b  canary\r\n0\r\n\r\n" % (len(whole), whole), "Transfer-Encoding: chunked"),
+            "not HTTP": b"canary", "an empty reply": reply(b""), "HTML": reply(b"<html>canary"), "half the JSON": reply(whole[:-1]), "two replies": reply(whole * 2),
+            "text that is not UTF-8": reply(b"\xff" + whole), "one byte too much": reply(whole + b" " * (65537 - len(whole))), "too much text": reply(whole + b" " * 65536), "too much text in chunks": chunked(whole + b" " * 65536, 5000),
+            "deep nesting": reply(b"[" * 60000),
+            **{f"the JSON {body}": reply(body.encode()) for body in ("null", "[]", "{}", '"canary"', "3", '{"name": "canary"}')},
+            "the ID twice": reply(f'{{"id": "{ONE}", "id": "{TWO}"}}'.encode()),
             **{f"the ID {value!r}": app(value) for value in (
                 None, True, int(TWO), [TWO], {"id": TWO}, "", "canary", TWO[:16], TWO + "333", "0" + TWO[1:], f" {TWO}", f"{TWO}\n", "٣" * 18)},
         }.items():
-            for slot, outcomes in (("S1", (UNKNOWN, DIFFERENT, DIFFERENT, UNKNOWN, UNKNOWN, DIFFERENT)),
-                                   ("S2", (DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN)),
-                                   ("S3", (DIFFERENT, DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN, UNKNOWN))):
+            for slot, outcomes in WITHOUT.items():
                 with self.subTest(name, slot=slot):
                     code, printed, received = run({slot: answer})
                     self.assertEqual((code, printed), (1, lines(*outcomes)))
                     self.assertEqual(len(received), 3, "no retry, and no token follows a redirect")
 
     def test_two_unknown_apps_never_count_as_a_match_or_as_different(self):
-        self.assertEqual(run({"S1": (503, b"canary"), "S2": (503, b"canary")})[:2],
+        self.assertEqual(run({"S1": reply(b"canary", status=503), "S2": app(TWO)[:-1]})[:2],
                          (1, lines(UNKNOWN, UNKNOWN, DIFFERENT, UNKNOWN, UNKNOWN, UNKNOWN)))
 
     def test_a_missing_or_malformed_token_is_unknown_and_never_sent(self):
@@ -124,7 +205,7 @@ class MusicAppCheckTests(unittest.TestCase):
                       f"{TOKENS['S2']}\r\nX: canary", "a.b.é"):
             with self.subTest(token):
                 code, printed, received = run(tokens={"S2": token})
-                self.assertEqual((code, printed), (1, lines(DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN, DIFFERENT, UNKNOWN)))
+                self.assertEqual((code, printed), (1, lines(*WITHOUT["S2"])))
                 self.assertEqual([sent for _, _, sent, _ in received], [f"Bot {TOKENS[name]}" for name in ("S1", "S3")])
 
     def test_without_a_usable_production_id_everything_is_unknown_and_discord_is_not_asked(self):
