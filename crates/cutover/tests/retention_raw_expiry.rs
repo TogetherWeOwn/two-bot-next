@@ -22,13 +22,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use sqlx::PgPool;
 use support::{insert_capture, snapshot, with_database, GUILD_A, GUILD_B, MEMBER};
 use time::{Duration, OffsetDateTime};
+use tokio::runtime::Handle;
 use twilight_model::gateway::event::EventType as Dispatch;
 use two_bot_core::funnel::EventType;
 use two_bot_core::member_moderation::{ClaimState, MemberModerationStore};
 use two_bot_core::member_moderation_store::PgMemberModerationStore;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
-    RetentionMode, V12Cutover,
+    cancel_guild_purge, handle_guild_delete, request_user_deletion, run_retention,
+    run_retention_with_cutover, RetentionMode, V12Cutover,
 };
 
 async fn now(pool: &PgPool) -> OffsetDateTime {
@@ -399,6 +400,35 @@ async fn a_dry_run_counts_each_capture_once_when_membership_changes_during_it() 
             .unwrap();
             assert_eq!(report.total_deleted(), 1, "out at first: {out_at_first}");
         }
+    })
+    .await;
+}
+
+/// The gateway records a return between the two steps, so the queue row goes away.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_dry_run_counts_each_capture_once_when_a_return_is_recorded_during_it() {
+    with_database(|pool| async move {
+        let received = now(&pool).await;
+        insert_capture(
+            &pool,
+            Dispatch::PresenceUpdate,
+            GUILD_A,
+            "counted-once",
+            received - Duration::days(31),
+            received,
+        )
+        .await;
+        handle_guild_delete(&pool, GUILD_A, None).await.unwrap();
+        let look = |guilds: &[String]| -> HashSet<String> {
+            let cancel = cancel_guild_purge(&pool, GUILD_A);
+            tokio::task::block_in_place(|| Handle::current().block_on(cancel)).unwrap();
+            guilds.iter().cloned().collect()
+        };
+        let report =
+            run_retention_with_cutover(&pool, RetentionMode::DryRun, V12Cutover::default(), look)
+                .await
+                .unwrap();
+        assert_eq!(report.total_deleted(), 1);
     })
     .await;
 }
