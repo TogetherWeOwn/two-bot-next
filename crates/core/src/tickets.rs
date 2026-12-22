@@ -748,7 +748,18 @@ mod tests {
     fn a_notice_is_chosen_before_the_channel_and_proven_before_a_transcript() {
         use TranscriptNotice::{NinetyDays, TwoYears};
         let mut t = ticket();
-        t.choose_notice(TwoYears).unwrap();
+        for (notice, topic) in [
+            (NinetyDays, "two-ticket:reservation"),
+            (TwoYears, "two-ticket:v2:reservation"),
+        ] {
+            t.choose_notice(notice).unwrap();
+            assert_eq!(
+                recovery_action(&t, INTERRUPTED_AFTER_MS, false),
+                RecoveryAction::FindCreatingChannel {
+                    topic: topic.into()
+                }
+            );
+        }
         t.record_channel("channel").unwrap();
         let late = Err(TicketError::InvalidTransition);
         assert_eq!(t.choose_notice(NinetyDays), late);

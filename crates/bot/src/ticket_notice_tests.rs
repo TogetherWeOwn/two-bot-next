@@ -362,6 +362,7 @@ async fn a_notice_lost_before_discord_received_it_is_not_a_promise_yet() {
     assert_close_refused(&db, &mock).await;
     restart_and_recover(&db, &mock).await;
     assert_eq!(channel.notices(), [TwoYears]);
+    assert_eq!(promised(&db).await, "2 years");
     assert_closes_with(&db, &mock, TwoYears).await;
     mock.shutdown().await;
     db.close().await.unwrap();
