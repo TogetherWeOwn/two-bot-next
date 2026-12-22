@@ -31,8 +31,35 @@ def app_id(value):
     return value if isinstance(value, str) and ID.fullmatch(value) else None
 
 
+class LastLine:
+    """Passes a stream through and keeps the last line read from it."""
+
+    def __init__(self, stream):
+        self.stream, self.line = stream, None
+
+    def __getattr__(self, name):
+        return getattr(self.stream, name)
+
+    def readline(self, limit):
+        self.line = self.stream.readline(limit)
+        return self.line
+
+
+def whole_body(response):
+    """The body of `response`, or None unless all of it arrived. http.client returns a short one without an error."""
+    stream = response.fp = LastLine(response.fp)
+    body = read_with_overflow(response, READ_LIMIT)
+    if response.chunked:
+        # http.client also accepts chunks that stop before the empty line that ends them.
+        whole = stream.line == b"\r\n"
+    else:
+        # With no length or an unclear one, a cut reply looks like a whole one.
+        whole = response.headers.get_all("Content-Length") == [str(len(body))]
+    return body if whole and len(body) <= READ_LIMIT else None
+
+
 def discord_app(opener, token):
-    """The ID of the app that `token` belongs to, or None unless Discord gives exactly one."""
+    """The ID of the app that `token` belongs to, or None unless a whole reply from Discord gives exactly one."""
     if not TOKEN.fullmatch(token):
         return None
     request = urllib.request.Request("https://discord.com/api/v10/applications/@me", headers={
@@ -40,8 +67,8 @@ def discord_app(opener, token):
     with suppress(Exception):
         try:
             with opener.open(request, timeout=10) as response:
-                body = read_with_overflow(response, READ_LIMIT)
-                if response.status == 200 and len(body) <= READ_LIMIT:
+                body = whole_body(response)
+                if response.status == 200 and body is not None:
                     return app_id(decode_json(body.decode())["id"])
         except urllib.error.HTTPError as error:
             # An open one holds Discord's reply, and Python can print that when it cleans up.
