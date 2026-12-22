@@ -4,6 +4,7 @@
 // no code that starts, stops or calls one, and it writes nothing. Only a service binding reaches PlayerExit.
 import { DurableObject, WorkerEntrypoint } from "cloudflare:workers";
 import { SNOWFLAKE } from "../src/music/guild.ts";
+import { SLOTS } from "./player-exit-check.ts";
 
 export { Catalogue, ContainerProxy, GuildMusic, MusicControl } from "../src/music/index.ts";
 
@@ -20,9 +21,6 @@ export type PlayerState = {
 };
 /** `slot` is null, and no object was woken, when the player is none of the guild's slots. */
 export type Reading = { nonce: string; version: string | null; pool: string | null; slot: number | null; state: PlayerState | null };
-
-/** The slots of the largest staging pool, the saturation rehearsal's. */
-const SLOTS = [1, 2, 3];
 
 export class MusicBot extends DurableObject<ReaderEnv> {
   async state(): Promise<PlayerState> {

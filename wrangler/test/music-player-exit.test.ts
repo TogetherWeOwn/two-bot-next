@@ -107,8 +107,9 @@ function staging(t: TestContext) {
       db.close();
       return [file, Object.fromEntries(rows) as Record<string, string>];
     }));
-  const seed = (values: object, alarm?: number) =>
-    serve("seed", ({ call }) => call("MUSIC_BOT", `${GUILD}:1`, "seed", values, alarm));
+  const seed = (values: object, alarm?: number, slots = [1]) => serve("seed", async ({ call }) => {
+    for (const slot of slots) await call("MUSIC_BOT", `${GUILD}:${slot}`, "seed", values, alarm);
+  });
   const read = (vars?: Record<string, unknown>) => serve("reader", async ({ id, exit, used }) => {
     const player = await id(`${GUILD}:1`);
     return { verdict: await playerExit(exit, { player, version: VERSION, known: [player] }), used: await used() };
@@ -177,14 +178,16 @@ test("the reader refuses a player that is up, unsettled or without a runtime, an
 
 test("the reader compares the player with the guild's slots before it wakes anything", { timeout: 60_000 }, async (t) => {
   const { serve, seed, stored } = staging(t);
-  await seed(SETTLED);
+  await seed(SETTLED, undefined, [1, 2, 3]);
   const before = stored();
   await serve("reader", async ({ id, exit }) => {
-    for (const [name, slot] of [[`${GUILD}:1`, 1], [`${GUILD}:4`, null], ["100000000000000002:1", null], [GUILD, null]] as const) {
-      const { slot: found, state } = await exit.read(await id(name), "nonce");
-      assert.deepEqual([found, state?.player ?? null], [slot, slot && await id(name)], name);
-    }
-    assert.equal((await exit.read("not an ID", "nonce")).slot, null);
+    const ask = async (player: string) => {
+      const verdict = await playerExit(exit, { player, version: VERSION, known: [player] });
+      return verdict.exited ? verdict.slot : verdict.reason;
+    };
+    for (const slot of [1, 2, 3]) assert.equal(await ask(await id(`${GUILD}:${slot}`)), slot);
+    for (const name of [`${GUILD}:4`, "100000000000000002:1", GUILD]) assert.equal(await ask(await id(name)), "wrong player", name);
+    assert.equal(await ask("not an ID"), "wrong player");
   });
   assert.deepEqual(stored(), before, "an unmatched player keeps no new object");
 });
