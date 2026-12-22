@@ -1509,7 +1509,7 @@ const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 /// knew of the rejoin. After that answer this removes nothing.
 ///
 /// The one statement that cancels the purge leaves a row that says whether the deadline
-/// had passed, for [`Checks::settle`]. The row names no server. A server counts as back
+/// had passed, for `Checks::settle`. The row names no server. A server counts as back
 /// since `joined_at`, which is Discord's own time: the bot may hear of it much later.
 /// Without `joined_at`, or if it is older than the removal, it counts as back now.
 pub async fn cancel_guild_purge(
