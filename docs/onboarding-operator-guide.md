@@ -158,8 +158,9 @@ The executor acquires the store prompt guard (`begin_prompt`) before
 sending and records only after Discord accepts; a failed send drops the
 guard without a marker, so the next event retries. `has_onboarding_prompt`
 is a read fast path, not a send claim. The guard serializes
-join/gate-clear sends but is not exactly-once across a crash between
-Discord acceptance and the Postgres commit (inherited from legacy).
+join/gate-clear sends. A crash between Discord acceptance and the Postgres
+commit leaves a welcome without a marker. Its queue row records that a send
+had started, so the next start closes the row and does not send again.
 
 ## Game-picker selection
 
@@ -272,10 +273,19 @@ most two onboarding workers; worker errors stop the essential runner and
 restart reclaims interrupted workers (at most three attempts per job).
 Exhaustion fails closed until an authorized correction resets that job —
 never substitute credentials or restart-loop to hide a
-permissions/configuration failure. Interaction callbacks are never replayed
-after a process restart (`interrupted` receipt); the member re-submits from
-a fresh menu. `completed` means worker handling ended, not that a message
-was sent.
+permissions/configuration failure.
+
+A join or leave that finds the queue full is refused and its checkpoint stays
+put. The runner works off accepted jobs for up to 30 seconds, takes no new one
+after 20, then stops, and the next start receives the refused event again. A
+long backlog takes several such starts, and a ready gateway does not mean the
+backlog is done.
+
+A row whose message may already have arrived is closed as `interrupted`, with
+the warning `onboarding message outcome unknown; not sent again` and its job
+id. Interaction callbacks are never replayed after a process restart
+(`interrupted` receipt); the member re-submits from a fresh menu.
+`completed` means worker handling ended, not that a message was sent.
 
 ## Operator commands
 

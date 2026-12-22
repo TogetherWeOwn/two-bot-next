@@ -2496,7 +2496,17 @@ impl ActionExecutor {
     /// Shares the backfill evidence-read wait policy with
     /// [`Self::get_json_observed`] (unclamped, 5 min ceiling).
     pub async fn get_json_checked(&self, path: &str) -> Result<Option<serde_json::Value>, String> {
-        self.read_json(path, true, true).await
+        self.get_json_checked_by(path, Instant::now()).await
+    }
+
+    /// [`Self::get_json_checked`] that waits until `lane_deadline` while another
+    /// request holds the send lane. A refused attempt never reached the wire.
+    pub async fn get_json_checked_by(
+        &self,
+        path: &str,
+        lane_deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, String> {
+        self.read_json(path, true, true, lane_deadline).await
     }
 
     /// Membership evidence is bounded by the successful attempt's request
@@ -2628,6 +2638,7 @@ impl ActionExecutor {
         path: &str,
         checked: bool,
         backfill_wait: bool,
+        lane_deadline: Instant,
     ) -> Result<Option<serde_json::Value>, String> {
         let route = raw_get_route(path)?;
         let mut attempt: u32 = 0;
@@ -2646,6 +2657,10 @@ impl ActionExecutor {
             admitted_retry = false;
             let (res, global) = match self.send_admitted(&request).await {
                 Ok(r) => r,
+                Err(detail) if detail.is_admission_blocked() && Instant::now() < lane_deadline => {
+                    tokio::time::sleep(Duration::from_millis(BLOCKED_RETRY_SLEEP_MS)).await;
+                    continue;
+                }
                 Err(detail) => {
                     if attempt >= MAX_HTTP_TRIES - 1 {
                         return Err(detail.to_string());

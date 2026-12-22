@@ -34,8 +34,8 @@ use two_bot_core::gateway_session::{
 };
 use two_bot_core::{AutomodPolicy, ComponentStatus, Config, InviteState, Snowflake};
 use two_bot_cutover::gateway_session::{
-    FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore, LifecycleCapture,
-    MusicDeparture,
+    is_onboarding_queue_full, FunnelDispatch, GatewayCapture, GatewayJob, GatewaySessionStore,
+    LifecycleCapture, MusicDeparture,
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
@@ -264,6 +264,9 @@ pub const GATEWAY_POOL_MAX: u32 = 1;
 #[cfg(test)]
 pub const FEATURE_POOL_MAX: u32 = two_bot_cutover::DB_POOL_MAX_DEFAULT - GATEWAY_POOL_MAX;
 const ONBOARDING_WORKER_LIMIT: usize = 2;
+/// A drain is cut off after `DISPATCH_DRAIN_MAX`. Jobs claimed before this point
+/// have time to end, so the cut does not hit a message on its way to Discord.
+const DRAIN_CLAIM_MAX: std::time::Duration = std::time::Duration::from_secs(20);
 const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -1451,6 +1454,7 @@ fn apply_dispatch<I: InviteSource>(
     let timer = crate::gateway_metrics::DispatchTimer::start();
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
+    let mut joined_at = None;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
             (Some(edit), _) => *edit,
@@ -1505,6 +1509,11 @@ fn apply_dispatch<I: InviteSource>(
         onboarding_job = writer_onboarding
             .as_ref()
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
+        joined_at = match &dispatch.event {
+            Event::MemberAdd(member) => member.joined_at,
+            Event::MemberUpdate(member) => member.joined_at,
+            _ => None,
+        };
         audit_events = crate::audit_gateway::translate(
             &dispatch.event,
             pipeline.cache(),
@@ -1659,10 +1668,11 @@ fn apply_dispatch<I: InviteSource>(
     let durable_job = match onboarding_job
         .as_ref()
         .map(|job| {
-            job.durable_payload().map(|payload| GatewayJob {
-                payload,
-                occurred_at_ms: checkpoint.updated_at_ms,
-            })
+            job.durable_payload_since(joined_at)
+                .map(|payload| GatewayJob {
+                    payload,
+                    occurred_at_ms: checkpoint.updated_at_ms,
+                })
         })
         .transpose()
     {
@@ -2802,16 +2812,26 @@ pub async fn run_shard<I: InviteSource + 'static>(
             tokio::select! {
                 result = dispatch => {
                     let result = result.map_err(bounded_runner_reason);
-                    if result.is_ok() && error.lock().expect("gateway error lock").is_none() {
+                    let queue_full = {
+                        let failure = error.lock().expect("gateway error lock");
+                        writer_drained_cleanly = result.is_ok() && failure.is_none();
+                        failure.as_ref().is_some_and(is_onboarding_queue_full)
+                    };
+                    if writer_drained_cleanly || queue_full {
                         writer_drained.store(true, Ordering::Release);
                         drain_signal.notify_one();
-                        writer_drained_cleanly = true;
-                        match tokio::time::timeout(
+                        let drained = tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
                             &mut queue_worker,
                         )
-                        .await
-                        {
+                        .await;
+                        match drained {
+                            // A full queue already failed this start. The drain only
+                            // makes room, so the next one can accept the refused event.
+                            Ok(Err(worker_error)) if queue_full => {
+                                warn!(error = %worker_error, "onboarding queue drain stopped early");
+                                result
+                            }
                             Ok(Err(worker_error)) => {
                                 *state.write().await = GatewayState::Draining;
                                 Err(worker_error)
@@ -2951,6 +2971,10 @@ async fn onboarding_queue(
     }
     let deadline = CHECKPOINT_IO_MAX;
     let mut feature_jobs = tokio::task::JoinSet::new();
+    // One welcome or goodbye at a time, in order. Discord takes one request at a
+    // time, so a second would only starve on the send lane.
+    let mut delivery = None;
+    let mut claim_until = None;
     let mut queue_dirty = true;
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2965,16 +2989,20 @@ async fn onboarding_queue(
     loop {
         let draining = signals.writer_drained.load(Ordering::Acquire);
         if draining {
-            queue_dirty = true;
+            let now = tokio::time::Instant::now();
+            queue_dirty = now < *claim_until.get_or_insert(now + DRAIN_CLAIM_MAX);
+            if !queue_dirty && feature_jobs.is_empty() {
+                return Ok(());
+            }
         }
         if queue_dirty && feature_jobs.len() < ONBOARDING_WORKER_LIMIT {
-            if let Some(saved) = checkpoint_io(
-                &state,
-                &generation,
-                &failures,
-                deadline,
-                store.claim_onboarding_job(),
-            )
+            if let Some(saved) = checkpoint_io(&state, &generation, &failures, deadline, async {
+                if delivery.is_some() {
+                    store.claim_onboarding_interaction().await
+                } else {
+                    store.claim_onboarding_job().await
+                }
+            })
             .await?
             {
                 let live = live_interactions
@@ -2989,6 +3017,9 @@ async fn onboarding_queue(
                     })?
                 };
                 if let Some(job) = job {
+                    if live.is_none() {
+                        delivery = Some(saved.id);
+                    }
                     let runtime = Arc::clone(&runtime);
                     let generation = Arc::clone(&generation);
                     let generation_wake = Arc::clone(&signals.generation_wake);
@@ -3008,7 +3039,7 @@ async fn onboarding_queue(
                                         } => result?,
                                     }
                                 } else {
-                                    runtime.handle(job, saved.occurred_at_ms).await?;
+                                    runtime.deliver(job, &saved).await?;
                                 }
                                 Ok::<_, crate::onboarding::RuntimeError>(false)
                             })
@@ -3055,6 +3086,7 @@ async fn onboarding_queue(
                     store.finish_onboarding_job(id, interrupted),
                 )
                 .await?;
+                delivery = delivery.filter(|running| *running != id);
                 queue_dirty = true;
             }
         }

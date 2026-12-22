@@ -33,6 +33,44 @@ pub struct GatewayJob {
     pub occurred_at_ms: i64,
 }
 
+const QUEUE_FULL: &str = "onboarding durable queue capacity exceeded; checkpoint unchanged";
+
+/// The refused dispatch stays with Discord until accepted jobs make room.
+pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
+    matches!(error, sqlx::Error::InvalidArgument(reason) if reason == QUEUE_FULL)
+}
+
+/// Opens the payload of a job whose message is on its way to Discord. Every
+/// version treats a payload with this key as interrupted and never runs it.
+const SENDING: &str = r#"{"interrupted_interaction":"send","#;
+
+/// Record that the message of a running job is about to leave. False when the
+/// job is gone, because its member was erased: send nothing.
+pub async fn mark_onboarding_send(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
+    let marked = sqlx::query(
+        "UPDATE gateway_onboarding_jobs SET payload = $2 || substr(payload, 2)
+         WHERE id = $1 AND state = 'running'",
+    )
+    .bind(id)
+    .bind(SENDING)
+    .execute(pool)
+    .await?;
+    Ok(marked.rows_affected() == 1)
+}
+
+/// Take the mark back after proof that Discord did not act on the message.
+pub async fn unmark_onboarding_send(pool: &PgPool, id: i64) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "UPDATE gateway_onboarding_jobs SET payload = '{' || substr(payload, length($2) + 1)
+         WHERE id = $1 AND state = 'running' AND starts_with(payload, $2)",
+    )
+    .bind(id)
+    .bind(SENDING)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
 /// Music cleanup carried by a human member's gateway removal dispatch.
 pub struct MusicDeparture {
     pub guild: Id<GuildMarker>,
@@ -714,9 +752,7 @@ impl GatewaySessionStore {
             .fetch_one(&mut *tx)
             .await?;
             if queued >= 32 {
-                return Err(sqlx::Error::InvalidArgument(
-                    "onboarding durable queue capacity exceeded; checkpoint unchanged".into(),
-                ));
+                return Err(sqlx::Error::InvalidArgument(QUEUE_FULL.into()));
             }
             Some(
                 sqlx::query_scalar::<_, i64>(
@@ -1019,16 +1055,26 @@ impl GatewaySessionStore {
 
     /// A single shard owner calls this once at boot, never while its workers run.
     /// Running rows survived a process interruption; retry at most three times.
+    /// A message that was on its way may have arrived, so it is closed instead.
     pub async fn recover_onboarding_jobs(&self) -> Result<(), sqlx::Error> {
-        sqlx::query(
+        let recovered: Vec<(i64, String)> = sqlx::query_as(
             "UPDATE gateway_onboarding_jobs SET
-             state = CASE WHEN attempts >= 3 THEN 'failed' ELSE 'pending' END
-             WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'",
+             state = CASE WHEN starts_with(payload, $3) THEN 'interrupted'
+                 WHEN attempts >= 3 THEN 'failed' ELSE 'pending' END,
+             payload = CASE WHEN NOT starts_with(payload, $3) THEN payload END
+             WHERE guild_id = $1 AND shard_id = $2 AND state = 'running'
+             RETURNING id, state",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
-        .execute(&self.pool)
+        .bind(SENDING)
+        .fetch_all(&self.pool)
         .await?;
+        for (job_id, state) in recovered {
+            if state == "interrupted" {
+                tracing::warn!(job_id, "onboarding message outcome unknown; not sent again");
+            }
+        }
         let failed: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM gateway_onboarding_jobs
              WHERE guild_id = $1 AND shard_id = $2 AND state = 'failed')",
@@ -1047,15 +1093,31 @@ impl GatewaySessionStore {
     }
 
     pub async fn claim_onboarding_job(&self) -> Result<Option<ClaimedGatewayJob>, sqlx::Error> {
+        self.claim_onboarding(false).await
+    }
+
+    /// Like [`Self::claim_onboarding_job`], but leaves welcomes and goodbyes.
+    pub async fn claim_onboarding_interaction(
+        &self,
+    ) -> Result<Option<ClaimedGatewayJob>, sqlx::Error> {
+        self.claim_onboarding(true).await
+    }
+
+    async fn claim_onboarding(
+        &self,
+        interactions_only: bool,
+    ) -> Result<Option<ClaimedGatewayJob>, sqlx::Error> {
         let row: Option<(i64, String, i64)> = sqlx::query_as(
             "UPDATE gateway_onboarding_jobs SET state = 'running', attempts = attempts + 1
              WHERE id = (SELECT id FROM gateway_onboarding_jobs
                  WHERE guild_id = $1 AND shard_id = $2 AND state = 'pending' AND attempts < 3
+                 AND (NOT $3 OR starts_with(payload, '{\"interrupted_interaction\":'))
                  ORDER BY id LIMIT 1 FOR UPDATE SKIP LOCKED)
              RETURNING id, payload, occurred_at_ms",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
+        .bind(interactions_only)
         .fetch_optional(&self.pool)
         .await?;
         Ok(row.map(|(id, payload, occurred_at_ms)| ClaimedGatewayJob {
@@ -1067,6 +1129,7 @@ impl GatewaySessionStore {
 
     /// Retain only a delivery receipt on terminal outcomes. In particular, a
     /// token-free interrupted-interaction receipt is not a successful reply.
+    /// A row that is gone was erased with its member and needs no receipt.
     pub async fn finish_onboarding_job(
         &self,
         id: i64,
@@ -1086,7 +1149,14 @@ impl GatewaySessionStore {
         })
         .execute(&self.pool)
         .await?;
-        if result.rows_affected() != 1 {
+        let kept = result.rows_affected() == 0
+            && sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM gateway_onboarding_jobs WHERE id = $1)",
+            )
+            .bind(id)
+            .fetch_one(&self.pool)
+            .await?;
+        if kept {
             return Err(sqlx::Error::InvalidArgument(
                 "onboarding delivery receipt missing".into(),
             ));

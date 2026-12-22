@@ -547,7 +547,9 @@ music rows and require the same erasure reconciliation before use.
 2. Pause the guild's ingestion, command/internal-action workers and replay queues
    through the existing operational procedure. Erasure is not a suppression or
    opt-out tombstone: live activity/backfills/replays can recreate data after
-   commit. Resolve matching pending/unknown action intents through their existing
+   commit. Stored onboarding deliveries of the member are erased with the rest, so
+   a restart cannot send their welcome; a join that Discord has yet to redeliver is
+   new data. Resolve matching pending/unknown action intents through their existing
    reconciliation path first; never relabel them completed just to run erasure.
 3. Dry run with the authorized database binding already supplied securely:
 
