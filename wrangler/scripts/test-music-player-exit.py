@@ -14,6 +14,7 @@ import time
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.parse import parse_qs, urlsplit
 
 HERE = Path(__file__).resolve().parent
 spec = importlib.util.spec_from_file_location("music_player_exit", HERE / "music-player-exit.py")
@@ -25,6 +26,11 @@ PLAYER, NAMESPACE, FIRST = "a" * 64, "b" * 32, "d0000000-0000-4000-8000-00000000
 EXITED = {"exited": True, "slot": 1, "read_at": "2026-12-22T12:00:00.000Z"}
 
 
+def idle(workflow, count):
+    """A workflow's finished runs, newest first as GitHub lists them."""
+    return [{"id": 1000 * workflow + n, "workflow_id": workflow, "run_attempt": 1, "status": "completed"} for n in range(count, 0, -1)]
+
+
 class Killed(BaseException):
     """The operator's process is gone: no handler runs and nothing it calls answers."""
 
@@ -32,10 +38,13 @@ class Killed(BaseException):
 class Staging:
     """What Cloudflare and GitHub answer. `fault` happens at call number `at`."""
 
-    def __init__(self, at=None, fault=None, verdict=EXITED, pools=None, workflows=None, runs=None, stored=(PLAYER,)):
+    def __init__(self, at=None, fault=None, verdict=EXITED, pools=None, stored=(PLAYER,)):
         self.at, self.fault, self.verdict, self.stored = at, fault, verdict, stored
         self.pools = {SAVED: "0", OTHER: "1"} | (pools or {})
-        self.workflows, self.runs = workflows or {}, runs or {}
+        self.workflows = {name: {"id": n, "path": f".github/workflows/{name}", "state": "disabled_manually", "updated_at": "2026-12-22T10:00:00Z"}
+                          for n, name in enumerate(tool.UPLOADERS, 1)}
+        self.runs = {name: idle(workflow["id"], 3) for name, workflow in self.workflows.items()}
+        self.tamper = lambda name, page, answer: answer
         self.deployed, self.messages = [(FIRST, SAVED)], [""]
         self.calls, self.landing = [], []
         self.meanwhile = {}
@@ -89,10 +98,13 @@ class Staging:
     def answer(self, command, stdin, env):
         match command:
             case ("gh", "api", path):
-                name = path.split("/")[5].split("?")[0]
-                if "/runs" in path:
-                    return {"workflow_runs": [{"status": self.runs.get(name, "completed")}]}
-                return {"state": self.workflows.get(name, "disabled_manually")}
+                url = urlsplit(path)
+                name, query = url.path.split("/")[5], parse_qs(url.query)
+                if not url.path.endswith("/runs"):
+                    return self.tamper(name, 0, dict(self.workflows[name]))
+                page, size = int(query.get("page", ["1"])[0]), int(query["per_page"][0])
+                rows = self.runs[name][(page - 1) * size:page * size]
+                return self.tamper(name, page, {"total_count": len(self.runs[name]), "workflow_runs": [dict(row) for row in rows]})
             case ("node", "staging/player-exit-read.mjs"):
                 asked = json.loads(stdin)
                 said = self.verdict if asked["version"] == self.serving else {"exited": False, "reason": "wrong version"}
@@ -157,8 +169,6 @@ class PlayerExitTest(unittest.TestCase):
 
     def test_nothing_is_uploaded_unless_staging_is_exclusive_saved_and_drained(self):
         for name, staging, env in (
-                *((f"{name} enabled", Staging(workflows={name: "active"}), {}) for name in tool.UPLOADERS),
-                *((f"{name} still running", Staging(runs={name: "queued"}), {}) for name in tool.UPLOADERS),
                 ("another version serves", Staging(pools={OTHER: "0"}), {"SAVED_VERSION": OTHER}),
                 ("the saved version is armed", Staging(pools={SAVED: "1"}), {}),
                 ("the player is not stored", Staging(stored=("e" * 64,)), {}),
@@ -168,6 +178,99 @@ class PlayerExitTest(unittest.TestCase):
                 self.assertNotIn("uploading the reader", staging.calls)
                 self.assertEqual(staging.deployed, [(FIRST, SAVED)])
                 self.assertFalse(self.journal.exists())
+
+    def refuses(self, staging, served=(SAVED,)):
+        code, output = self.operate(staging)
+        self.assertEqual((code, [version for _, version in staging.deployed]), (1, list(served)), output)
+        self.assertFalse(self.journal.exists())
+        return output
+
+    def test_a_workflow_that_is_on_or_has_an_unfinished_run_on_any_page_stops_the_upload(self):
+        for name in tool.UPLOADERS:
+            for state in ("active", "disabled_inactivity", "disabled_fork", "deleted"):
+                staging = Staging()
+                staging.workflows[name]["state"] = state
+                self.refuses(staging)
+                self.assertNotIn("uploading the reader", staging.calls)
+            for status in ("queued", "in_progress", "waiting", "pending", "requested", "action_required"):
+                for count, position in ((1, 0), (100, 99), (101, 100), (250, 137), (250, 249)):
+                    with self.subTest(name, status=status, count=count, position=position):
+                        staging = Staging()
+                        staging.runs[name] = idle(staging.workflows[name]["id"], count)
+                        staging.runs[name][position]["status"] = status
+                        self.assertIn("not finished", self.refuses(staging))
+                        self.assertNotIn("uploading the reader", staging.calls)
+
+    def test_a_complete_idle_history_of_any_length_is_allowed(self):
+        for count in (0, 1, 99, 100, 101, 200, 250):
+            with self.subTest(count=count):
+                staging = Staging()
+                staging.runs = {name: idle(workflow["id"], count) for name, workflow in staging.workflows.items()}
+                self.assertEqual(self.operate(staging)[0], 0)
+
+    def test_an_incomplete_or_malformed_answer_about_a_workflow_stops_the_upload(self):
+        def change(at, **fields):
+            return lambda page, answer: {**answer, **fields} if page == at else answer
+
+        def row(at, **fields):
+            return lambda page, answer: {**answer, "workflow_runs": [{**answer["workflow_runs"][0], **fields}, *answer["workflow_runs"][1:]]} if page == at else answer
+
+        def without(at, field):
+            return lambda page, answer: {key: value for key, value in answer.items() if key != field} if page == at else answer
+
+        def fails(page, answer):
+            if page == 2:
+                raise tool.Refused("reading a Music workflow failed")
+            return answer
+
+        answers = {
+            "the second page is empty": change(2, workflow_runs=[]), "the second page fails": fails, "the second page is not JSON": lambda page, answer: "<html>" if page == 2 else answer,
+            "the second page repeats a run": lambda page, answer: row(2, id=1000 * answer["workflow_runs"][0]["workflow_id"] + 150)(page, answer) if page == 2 else answer, "the second page is a list": lambda page, answer: [answer] if page == 2 else answer,
+            "the count is too low": change(1, total_count=100), "the count is zero": lambda page, answer: {**answer, "total_count": 0} if page else answer,
+            "the count grows between pages": change(2, total_count=151), "the count shrinks between pages": change(2, total_count=149),
+            **{f"the count is {bad!r}": change(1, total_count=bad) for bad in ("150", None, True, -1, 150.0)}, "there is no count": without(1, "total_count"),
+            "there are no runs": without(1, "workflow_runs"), **{f"the runs are {bad!r}": change(1, workflow_runs=bad) for bad in (None, {}, "", [None], ["completed"])},
+            **{f"a status is {bad!r}": row(1, status=bad) for bad in (None, "", 1, "Completed", "success")},
+            **{f"a run ID is {bad!r}": row(1, id=bad) for bad in (None, "1150", True)}, "an attempt is missing": row(1, run_attempt=None),
+            "a run belongs to another workflow": row(2, workflow_id=9),
+            "the workflow is another one": change(0, path=".github/workflows/ci.yml"), "the workflow has no ID": without(0, "id"), "the workflow has no state": without(0, "state"),
+        }
+        for name in tool.UPLOADERS:
+            for what, answer in answers.items():
+                with self.subTest(name, what=what):
+                    staging = Staging()
+                    staging.runs[name] = idle(staging.workflows[name]["id"], 150)
+                    staging.tamper = lambda asked, page, said: answer(page, said) if asked == name else said
+                    self.refuses(staging)
+                    self.assertNotIn("uploading the reader", staging.calls)
+
+    def test_a_workflow_that_changes_after_the_first_check_stops_the_reader_from_serving(self):
+        def ran(staging, name):
+            staging.runs[name].insert(0, {**staging.runs[name][0], "id": 9999})
+
+        def reran(staging, name):
+            staging.runs[name][120]["run_attempt"] = 2
+
+        def runs(staging, name):
+            staging.runs[name][120]["status"] = "in_progress"
+
+        def deleted(staging, name):
+            del staging.runs[name][120]
+
+        def on(staging, name):
+            staging.workflows[name]["state"] = "active"
+
+        def switched_on_and_off(staging, name):
+            staging.workflows[name]["updated_at"] = "2026-12-22T10:05:00Z"
+
+        for name in tool.UPLOADERS:
+            for change in (ran, reran, runs, deleted, on, switched_on_and_off):
+                with self.subTest(name, change=change.__name__):
+                    staging = Staging()
+                    staging.runs[name] = idle(staging.workflows[name]["id"], 150)
+                    staging.meanwhile["uploading the reader"] = lambda: change(staging, name)
+                    self.refuses(staging)
+                    self.assertIn("uploading the reader", staging.calls)
 
     def test_inputs_that_are_not_ids_are_refused_before_any_call(self):
         for env in ({"PLAYER": "slot 1"}, {"PLAYER": ""}, {"SAVED_VERSION": "latest"}, {"SAVED_VERSION": ""}):
