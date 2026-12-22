@@ -219,6 +219,11 @@ guild purges, because 0511 renames `member_leaderboard_opt_outs` to
 [Roll back past migration 0511](runbook.md#roll-back-past-migration-0511).
 Archives made before 0511 still restore, with each row as a Discord hide.
 
+**Whole database copies:** A provider backup or another copy of the whole database
+keeps the old leaderboard confirmation, which this archive leaves out. Close the copy
+before either service reads it: see
+[Close a copy of the whole database](runbook.md#close-a-copy-of-the-whole-database).
+
 The manifest carries per-table `{name, columns, column_types, count}` taken
 inside one `REPEATABLE READ` transaction, the `events` high-water mark, the
 source's applied migrations and `sequenceMarks`: for every serial, identity and

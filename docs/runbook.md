@@ -2789,14 +2789,59 @@ again. Never remove that gate. See "Leaderboard gate" in the website's runbook.
 
 ### Restore a backup
 
-A restore clears the website's list time and the support coverage, so both
-services withhold until the website sends its list and staff
-[confirm coverage](#confirm-support-coverage) again. Discord, support and analytics choices return only as
-they were when the backup was made. Stop the bot first, so nobody saves a choice
-that the copy misses. Then copy the current `leaderboard_hides` and
-`privacy_opt_outs` rows from the old database and compare both sides before the
-bot or the website uses the restored one. If the old database cannot be read, keep the
-website's Jobs Worker stopped, leave coverage unconfirmed and ask the Privacy owner.
+Every backup returns Discord, support and analytics choices only as they were when it
+was made. A choice saved later is missing, and nothing in the restored database says so.
+What closes the boards depends on the kind of backup:
+
+- **The bot's own archive**, restored with `two-bot restore`. The restore clears the
+  website's list time and the support coverage, so both services withhold their boards.
+  Go to [Reconcile and reopen](#reconcile-and-reopen).
+- **A copy of the whole database**, such as a provider backup, a point-in-time recovery, a
+  restored branch or a `pg_dump`. It keeps the list time and the old confirmation. The
+  website opens its boards as soon as it reads the copy. The boards here open too, at once
+  or after the website's next list. Close the copy first.
+
+#### Close a copy of the whole database
+
+1. Restore into a new database that no setting of the bot or the website names. Never
+   restore over the database in use: the boards would open before you can close them.
+2. Withdraw the old confirmation on the copy. `TWO_DATABASE_URL` must be the copy's. Run
+   it first without and then with `--apply` (the live guild also needs `--allow-live-guild`):
+
+   ```sh
+   TWO_DATABASE_URL="$COPY_DATABASE_URL" cargo run -p two-bot-cutover \
+     --bin leaderboard-support-hide --locked -- --guild "$GUILD_ID" --withdraw-coverage
+   ```
+
+   If it asks whether migration 0511 is applied, the copy may be older than 0511. Apply the
+   migrations, `sql/web_v1.sql` and the role plan to the copy, then run it again.
+3. Check the copy with the website's login. Both services withhold only while this
+   returns one row with `f`. With any other answer, keep the copy isolated.
+
+   ```sql
+   SELECT support_hides_confirmed FROM web_v1.leaderboard_visibility;
+   ```
+
+#### Reconcile and reopen
+
+1. Stop the bot before you read the old database, and let no staff record a hide. A choice
+   saved after that read would be lost.
+2. Replace the restored `leaderboard_hides` and `privacy_opt_outs` rows with the current
+   rows from the old database. Compare both sides before the bot or the website uses the
+   restored one. They must be the same, so a choice that a member cleared is gone too.
+3. Start the bot and the website on the restored database. `/leaderboard`, `/rank` and the
+   website's member board must all answer "unavailable".
+4. Wait for the website's next 10-minute list. `web_list` in `web_v1.leaderboard_visibility`
+   must be later than the start in step 3, and the website's `/leaderboards/discord-sync`
+   must answer that same time.
+5. Do all of [Confirm support coverage](#confirm-support-coverage) again, last. Two members
+   of staff read the sources again and the Privacy owner agrees again. A confirmation, list
+   or count from before the restore does not count. The boards open when you apply it.
+
+**If the old database cannot be read, the boards stay closed.** Keep the website's Jobs
+Worker stopped, leave coverage unconfirmed and ask the Privacy owner. Do not confirm
+coverage to reopen them. It speaks for support requests only, and the boards would show
+members whose later Discord or analytics choice is lost.
 
 On staging, hides the website mirrored before migration 0511 count as Discord
 hides. A tester stuck behind one clears it with `/privacy leaderboard-opt-in`.
