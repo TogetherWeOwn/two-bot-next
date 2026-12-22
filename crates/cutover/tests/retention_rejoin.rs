@@ -270,6 +270,53 @@ async fn a_server_removed_again_during_the_pass_waits_for_the_next_pass() {
     db.close().await.unwrap();
 }
 
+/// Another server in the same pass left at the exact time of the second removal.
+#[tokio::test]
+async fn a_second_removal_at_another_listed_servers_time_waits_for_the_next_pass() {
+    second_removal_at_the_time_of(1).await;
+}
+
+/// The clock went back to the time of the first removal.
+#[tokio::test]
+async fn a_second_removal_at_its_own_earlier_time_waits_for_the_next_pass() {
+    second_removal_at_the_time_of(0).await;
+}
+
+async fn second_removal_at_the_time_of(listed: usize) {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let guilds = queue_batch(pool).await;
+    let returning = &guilds[0];
+    let time: String = sqlx::query_scalar(
+        "SELECT enqueued_at::text FROM retention_guild_purge_queue WHERE guild_id = $1",
+    )
+    .bind(&guilds[listed])
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let held = hold_in_last_purge(pool, &guilds).await;
+    let pass = start_pass(pool);
+    parked(pool, "DELETE FROM members").await;
+
+    assert!(cancel_guild_purge(pool, returning).await.unwrap());
+    sqlx::query(
+        "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+         VALUES ($1, $2::timestamptz)",
+    )
+    .bind(returning)
+    .bind(&time)
+    .execute(pool)
+    .await
+    .unwrap();
+    held.rollback().await.unwrap();
+    let report = pass.await.unwrap().unwrap();
+
+    assert_eq!(rows(pool, returning).await, ROWS_PER_GUILD);
+    assert_eq!(queued(pool).await, [returning.as_str()]);
+    assert_eq!(report.guild_rows_purged, (BATCH - 1) * ROWS_PER_GUILD);
+    db.close().await.unwrap();
+}
+
 /// The next pass can start before the gateway replays a failed rejoin.
 #[tokio::test]
 async fn a_rejoin_survives_a_pass_that_dies_and_restarts() {

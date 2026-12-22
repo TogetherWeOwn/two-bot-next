@@ -4,8 +4,11 @@
 //! substitutes for queue/cancel assertions. Nested under voice to reuse its
 //! no-network RoomWrites fixture without modifying any prior assertions.
 use super::*;
+use crate::gateway::ShardState;
 use tokio::sync::watch;
-use two_bot_cutover::retention::{handle_guild_delete, run_retention, RetentionMode};
+use two_bot_cutover::retention::{
+    handle_guild_delete, request_user_deletion, run_retention, RetentionMode, V12Cutover,
+};
 use two_bot_testsupport::TestDatabase;
 
 const RETENTION_GUILD: &str = "111111111111111111";
@@ -51,38 +54,41 @@ impl Peer {
         let (auth_tx, auth) = mpsc::channel(2);
         let (heartbeat_tx, heartbeat_sequence) = watch::channel(None);
         let task = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await.unwrap();
-            let (_, mut ws) = ServerBuilder::new().accept(stream).await.unwrap();
-            ws.send(Message::text(
-                json!({"op":10,"d":{"heartbeat_interval":heartbeat_interval_ms}}).to_string(),
-            ))
-            .await
-            .unwrap();
+            // A closed connection is followed by the next one, as after a reconnect.
             loop {
-                tokio::select! {
-                    packet = input.recv() => match packet {
-                        Some(packet) => { if ws.send(Message::text(packet.to_string())).await.is_err() { break; } }
-                        None => break,
-                    },
-                    message = ws.next() => {
-                        let Some(Ok(message)) = message else { break };
-                        if message.is_close() { break; }
-                        if !message.is_text() { continue; }
-                        let packet: Value = serde_json::from_str(message.as_text().unwrap()).unwrap();
-                        let op = packet["op"].as_u64();
-                        if op == Some(1) {
-                            let _ = heartbeat_tx.send_replace(packet["d"].as_u64());
-                        }
-                        if op == Some(1)
-                            && ws
-                                .send(Message::text("{\"op\":11,\"d\":null}".to_owned()))
-                                .await
-                                .is_err()
-                        {
-                            break;
-                        }
-                        if matches!(op, Some(2 | 6)) && auth_tx.send(packet).await.is_err() {
-                            break;
+                let (stream, _) = listener.accept().await.unwrap();
+                let (_, mut ws) = ServerBuilder::new().accept(stream).await.unwrap();
+                ws.send(Message::text(
+                    json!({"op":10,"d":{"heartbeat_interval":heartbeat_interval_ms}}).to_string(),
+                ))
+                .await
+                .unwrap();
+                loop {
+                    tokio::select! {
+                        packet = input.recv() => match packet {
+                            Some(packet) => { if ws.send(Message::text(packet.to_string())).await.is_err() { break; } }
+                            None => return,
+                        },
+                        message = ws.next() => {
+                            let Some(Ok(message)) = message else { break };
+                            if message.is_close() { break; }
+                            if !message.is_text() { continue; }
+                            let packet: Value = serde_json::from_str(message.as_text().unwrap()).unwrap();
+                            let op = packet["op"].as_u64();
+                            if op == Some(1) {
+                                let _ = heartbeat_tx.send_replace(packet["d"].as_u64());
+                            }
+                            if op == Some(1)
+                                && ws
+                                    .send(Message::text("{\"op\":11,\"d\":null}".to_owned()))
+                                    .await
+                                    .is_err()
+                            {
+                                break;
+                            }
+                            if matches!(op, Some(2 | 6)) && auth_tx.send(packet).await.is_err() {
+                                return;
+                            }
                         }
                     }
                 }
@@ -146,6 +152,16 @@ async fn start_runner(
     peer: &Peer,
     voice: Option<Arc<dyn VoiceEventSink>>,
 ) -> RunningGateway {
+    let state = Arc::new(RwLock::new(GatewayState::Armed));
+    start_runner_with(pool, peer, voice, state.into()).await
+}
+
+async fn start_runner_with(
+    pool: &PgPool,
+    peer: &Peer,
+    voice: Option<Arc<dyn VoiceEventSink>>,
+    shard_state: ShardState,
+) -> RunningGateway {
     ensure_crypto_provider();
     let store = GatewaySessionStore::new(pool.clone(), RETENTION_GUILD.to_owned(), 0)
         .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
@@ -160,12 +176,12 @@ async fn start_runner(
     let shard = transport::test_shard(saved.as_ref(), &peer.url, None)
         .expect("retention fixture uses a loopback gateway");
     let pipeline = Arc::new(build_pipeline(store.milestones().await.unwrap(), None));
-    let state = Arc::new(RwLock::new(GatewayState::Armed));
+    let state = Arc::clone(&shard_state.readiness);
     let (stop, rx) = watch::channel(false);
     let task = tokio::spawn(run_shard(
         shard,
         pipeline,
-        state.clone(),
+        shard_state,
         store.clone(),
         None,
         None,
@@ -706,4 +722,458 @@ async fn failed_checkpoint_after_delete_or_create_replays_without_losing_retenti
 fn replay_needed_serial() -> &'static tokio::sync::Mutex<()> {
     static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+/// Returns before a purge commits, on both roles a server can have: the one this
+/// bot is configured for, and a second one that the same bot is also in.
+///
+/// Every scenario runs the real gateway loop and the real retention action.
+/// Beside the returning server it queues [`GONE`], which never comes back, and
+/// seeds work that no server purge may hold up.
+mod returns {
+    use super::*;
+    use crate::retention_runtime_tests::database::RUNTIME_LOCK;
+
+    const SECOND_GUILD: &str = "555555555555555555";
+    const GONE: &str = "666666666666666666";
+    const BYSTANDER: &str = "777777777777777777";
+    const DEQUEUE: &str = "DELETE FROM retention_guild_purge_queue";
+
+    // The lock is for the runtime tests, which count the job's log lines in one
+    // capture that every test writes to.
+    macro_rules! both_roles {
+        ($($scenario:ident)*) => {
+            mod configured_server {
+                $(#[tokio::test]
+                async fn $scenario() {
+                    let _serial = super::RUNTIME_LOCK.lock().await;
+                    super::$scenario(super::RETENTION_GUILD).await;
+                })*
+            }
+            mod second_server {
+                $(#[tokio::test]
+                async fn $scenario() {
+                    let _serial = super::RUNTIME_LOCK.lock().await;
+                    super::$scenario(super::SECOND_GUILD).await;
+                })*
+            }
+        };
+    }
+    both_roles! {
+        a_removed_server_is_purged_and_an_outage_removes_nothing
+        a_return_before_the_run_is_kept
+        a_return_while_the_bot_was_down_is_kept
+        a_return_whose_cancellation_failed_is_kept_until_its_replay
+        a_return_during_the_run_is_kept
+        a_return_after_the_last_statement_is_kept
+        a_server_the_bot_cannot_vouch_for_stays_queued
+    }
+
+    /// One bot process: a gateway, and the retention job that runs beside it.
+    struct Process;
+
+    impl Process {
+        fn new() -> Self {
+            Self
+        }
+
+        async fn connect(&self, pool: &PgPool, peer: &Peer) -> RunningGateway {
+            let state = Arc::new(RwLock::new(GatewayState::Armed));
+            start_runner_with(pool, peer, None, state.into()).await
+        }
+
+        async fn retention(&self, pool: &PgPool) {
+            let job = crate::retention_jobs::job_with_cutover(
+                pool.clone(),
+                RetentionMode::Execute,
+                V12Cutover::default(),
+            );
+            (job.action)().await.unwrap();
+        }
+    }
+
+    fn at(packet: Value, guild: &str) -> Value {
+        serde_json::from_str(&packet.to_string().replace(RETENTION_GUILD, guild)).unwrap()
+    }
+
+    /// READY names every server the bot is in, each still loading.
+    fn ready_in(peer: &Peer, session: &str, guilds: &[&str]) -> Value {
+        let mut packet = ready(&peer.url, session);
+        packet["d"]["guilds"] = guilds
+            .iter()
+            .map(|id| json!({"id":id,"unavailable":true}))
+            .collect();
+        packet
+    }
+
+    async fn seed(pool: &PgPool, guild: &str) {
+        for sql in [
+            "INSERT INTO members (guild_id, member_id) VALUES ($1, $2)",
+            "INSERT INTO member_levels (guild_id, member_id, xp, message_xp, updated_at)
+             VALUES ($1, $2, 150, 150, now())",
+            "INSERT INTO member_ranks (guild_id, member_id, updated_at) VALUES ($1, $2, now())",
+        ] {
+            sqlx::query(sql)
+                .bind(guild)
+                .bind(RETENTION_MEMBER)
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn rows(pool: &PgPool, guild: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM members WHERE guild_id = $1)
+                  + (SELECT count(*) FROM member_levels WHERE guild_id = $1)
+                  + (SELECT count(*) FROM member_ranks WHERE guild_id = $1)",
+        )
+        .bind(guild)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// Each queued server with the time of its removal.
+    async fn queue(pool: &PgPool) -> Vec<(String, String)> {
+        sqlx::query_as(
+            "SELECT guild_id, enqueued_at::text FROM retention_guild_purge_queue ORDER BY guild_id",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn queued_ids(pool: &PgPool) -> Vec<String> {
+        queue(pool).await.into_iter().map(|(id, _)| id).collect()
+    }
+
+    /// Queue `guild` and [`GONE`] in that order, and seed the unrelated work.
+    async fn two_removals(guild: &str) -> Option<TestDatabase> {
+        let db = database().await?;
+        let pool = db.pool();
+        for removed in [guild, GONE] {
+            seed(pool, removed).await;
+            handle_guild_delete(pool, removed, None).await.unwrap();
+        }
+        seed(pool, BYSTANDER).await;
+        request_user_deletion(pool, BYSTANDER, RETENTION_MEMBER)
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO presence_probe (guild_id, observed_at, approximate_presence_count) VALUES ($1, to_char(now() - interval '40 days', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), 12)")
+            .bind(BYSTANDER)
+            .execute(pool)
+            .await
+            .unwrap();
+        Some(db)
+    }
+
+    /// The member deletion finished and the old record expired in the same run.
+    async fn assert_unrelated_work_ran(pool: &PgPool) {
+        let pending: i64 = sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM retention_deletion_requests WHERE status = 'pending')
+                  + (SELECT count(*) FROM presence_probe)",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!((pending, rows(pool, BYSTANDER).await), (0, 0));
+    }
+
+    /// Statements that start like this and wait on a lock.
+    async fn parked(pool: &PgPool, statement: &str) -> i64 {
+        sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND starts_with(query, $1)",
+        )
+        .bind(statement)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+    }
+
+    /// The gateway waits behind the parked run: with a cancellation, or with the
+    /// checkpoint that follows once the return is dealt with.
+    async fn gateway_waits(pool: &PgPool) -> bool {
+        parked(pool, "").await == 2
+    }
+
+    async fn until(what: &str, mut done: impl AsyncFnMut() -> bool) {
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !done().await {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+    }
+
+    async fn sequence(gateway: &RunningGateway) -> u64 {
+        gateway.store.load().await.unwrap().unwrap().sequence
+    }
+
+    async fn stop(gateway: RunningGateway, peer: Peer, db: TestDatabase) {
+        stop_runner(gateway.stop, gateway.task).await;
+        peer.close().await;
+        db.close().await.unwrap();
+    }
+
+    /// Control. Nothing here may stop a purge of a server the bot really left.
+    async fn a_removed_server_is_purged_and_an_outage_removes_nothing(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        seed(pool, guild).await;
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        peer.send(ready_in(&peer, "session", &[guild])).await;
+        peer.send(at(create(2, false), guild)).await;
+        peer.send(at(delete(3, Some(true)), guild)).await;
+        wait_sequence(&gateway.store, 3).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+
+        peer.send(at(delete(4, None), guild)).await;
+        wait_sequence(&gateway.store, 4).await;
+        assert_eq!(queued_ids(pool).await, [guild]);
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        stop(gateway, peer, db).await;
+    }
+
+    async fn a_return_before_the_run_is_kept(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!(queued_ids(pool).await, [GONE]);
+
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_unrelated_work_ran(pool).await;
+        stop(gateway, peer, db).await;
+    }
+
+    /// The job starts within seconds of a boot, before the gateway has said
+    /// anything about who came back.
+    async fn a_return_while_the_bot_was_down_is_kept(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let removals = queue(pool).await;
+        process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3);
+        assert_eq!(
+            queue(pool).await,
+            removals,
+            "both keep their place and time"
+        );
+        assert_unrelated_work_ran(pool).await;
+
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild])).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await.len(), 0);
+        stop(gateway, peer, db).await;
+    }
+
+    /// The queue row stays locked past the write deadline, so the gateway stops
+    /// with the return unwritten. The job outlives it, and then a new process
+    /// starts its own job before Discord replays the return.
+    async fn a_return_whose_cancellation_failed_is_kept_until_its_replay(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let process = Process::new();
+        let mut peer = Peer::with_heartbeat_interval(2_000).await;
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        wait_sequence(&gateway.store, 1).await;
+        let removals = queue(pool).await;
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT FROM retention_guild_purge_queue WHERE guild_id = $1 FOR UPDATE")
+            .bind(guild)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        peer.send(at(create(2, false), guild)).await;
+        until("the return to fail or be passed over", async || {
+            gateway.task.is_finished() || sequence(&gateway).await == 2
+        })
+        .await;
+        // The statement outlives the gateway's deadline. Its connection does not.
+        sqlx::query(
+            "SELECT pg_terminate_backend(pid, 5000) FROM pg_stat_activity
+             WHERE datname = current_database() AND wait_event_type = 'Lock'
+               AND starts_with(query, $1)",
+        )
+        .bind(DEQUEUE)
+        .execute(pool)
+        .await
+        .unwrap();
+        held.rollback().await.unwrap();
+
+        process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "the gateway stopped");
+        assert!(gateway.task.await.unwrap().is_err());
+        assert_eq!(gateway.store.load().await.unwrap().unwrap().sequence, 1);
+        peer.close().await;
+
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "restarted, not connected");
+        let gateway = process.connect(pool, &peer).await;
+        let auth = peer.authentication().await;
+        assert_eq!((&auth["op"], &auth["d"]["seq"]), (&json!(6), &json!(1)));
+        process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "connected, not replayed");
+        assert_eq!(
+            queue(pool).await,
+            removals,
+            "both keep their place and time"
+        );
+        assert_unrelated_work_ran(pool).await;
+
+        peer.send(at(create(2, false), guild)).await;
+        peer.send(json!({"op":0,"s":3,"t":"RESUMED","d":{}})).await;
+        // A replay names only what changed, so the bot asks for the full list.
+        assert_eq!(peer.authentication().await["op"], 2);
+        assert_eq!(queued_ids(pool).await, [GONE], "the replay cancelled it");
+        process.retention(pool).await;
+        assert_eq!(queued_ids(pool).await, [GONE], "no full list yet");
+        peer.send(ready_in(&peer, "next-session", &[guild])).await;
+        wait_sequence(&gateway.store, 1).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await.len(), 0);
+        stop(gateway, peer, db).await;
+    }
+
+    /// The run already deleted the server's rows and is busy with the next one.
+    async fn a_return_during_the_run_is_kept(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        wait_sequence(&gateway.store, 1).await;
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT FROM members WHERE guild_id = $1 FOR UPDATE")
+            .bind(GONE)
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let returns = async {
+            until("the run to reach the next server", async || {
+                parked(pool, "DELETE FROM members").await == 1
+            })
+            .await;
+            peer.send(at(create(2, false), guild)).await;
+            until("the gateway to handle the return", async || {
+                gateway_waits(pool).await
+            })
+            .await;
+            held.rollback().await.unwrap();
+        };
+        tokio::join!(process.retention(pool), returns);
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await.len(), 0);
+        assert_unrelated_work_ran(pool).await;
+        stop(gateway, peer, db).await;
+    }
+
+    /// The run's last statement already deleted the queue rows, so the return
+    /// cannot be written until the run commits or gives the row back.
+    async fn a_return_after_the_last_statement_is_kept(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        sqlx::raw_sql(
+            "CREATE FUNCTION pause_after_delete() RETURNS trigger LANGUAGE plpgsql AS
+             $$ BEGIN PERFORM pg_advisory_xact_lock_shared(3310); RETURN NULL; END $$;
+             CREATE TRIGGER pause_after_delete AFTER DELETE ON retention_guild_purge_queue
+             FOR EACH STATEMENT EXECUTE FUNCTION pause_after_delete()",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        wait_sequence(&gateway.store, 1).await;
+        let mut held = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(3310)")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let returns = async {
+            until("the run to finish its last statement", async || {
+                parked(pool, DEQUEUE).await == 1
+            })
+            .await;
+            peer.send(at(create(2, false), guild)).await;
+            until("the gateway to handle the return", async || {
+                gateway_waits(pool).await
+            })
+            .await;
+            held.rollback().await.unwrap();
+        };
+        tokio::join!(process.retention(pool), returns);
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await.len(), 0);
+        assert_unrelated_work_ran(pool).await;
+        stop(gateway, peer, db).await;
+    }
+
+    /// Discord lists the server but has not said that it is available, and later
+    /// the connection is gone. Neither says that the bot is out of a server.
+    async fn a_server_the_bot_cannot_vouch_for_stays_queued(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let removal = queue(pool).await.into_iter().find(|(id, _)| id == guild);
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild])).await;
+        peer.send(at(create(2, true), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await, Vec::from_iter(removal));
+        assert_unrelated_work_ran(pool).await;
+
+        peer.send(at(delete(3, None), guild)).await;
+        wait_sequence(&gateway.store, 3).await;
+        let removals = queue(pool).await;
+        stop_runner(gateway.stop, gateway.task).await;
+        process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "the gateway stopped");
+        assert_eq!(queue(pool).await, removals);
+        peer.close().await;
+        db.close().await.unwrap();
+    }
 }

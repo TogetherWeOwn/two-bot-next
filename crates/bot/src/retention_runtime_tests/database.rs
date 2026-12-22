@@ -7,7 +7,7 @@ use tokio::sync::{mpsc, Mutex};
 use two_bot_cutover::retention::{handle_guild_delete, request_user_deletion, V12Cutover};
 use two_bot_testsupport::TestDatabase;
 
-pub(super) static RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
+pub(crate) static RUNTIME_LOCK: Mutex<()> = Mutex::const_new(());
 pub(super) const GUILD: &str = "111111111111111111";
 const DEPARTED: &str = "222222222222222222";
 const MEMBER: &str = "333333333333333333";
@@ -98,14 +98,23 @@ async fn tick(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, St
     tick_with_cutover(pool, mode, V12Cutover::default()).await
 }
 
+/// A run beside a gateway that has not connected.
+async fn tick_unconfirmed(pool: &PgPool, mode: RetentionMode) -> (Result<(), ErrorClass>, String) {
+    tick_with_cutover(pool, mode, V12Cutover::default()).await
+}
+
 async fn tick_with_cutover(
     pool: &PgPool,
     mode: RetentionMode,
     cutover: V12Cutover,
 ) -> (Result<(), ErrorClass>, String) {
+    let job = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover);
+    tick_job(job).await
+}
+
+async fn tick_job(mut registered: crate::jobs::Job) -> (Result<(), ErrorClass>, String) {
     let capture = crate::tracing_capture::global();
     let offset = capture.text().len();
-    let mut registered = crate::retention_jobs::job_with_cutover(pool.clone(), mode, cutover);
     registered.startup_jitter = Duration::ZERO;
     let actual = registered.action.clone();
     let (tx, mut rx) = mpsc::unbounded_channel();
@@ -520,6 +529,52 @@ async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
     field(report, "guild_purges_fenced", 1);
     field(report, "guild_purges_failed", 0);
     field(report, "guild_purges_deferred", 0);
+    db.close().await.unwrap();
+}
+
+/// Without the gateway nothing shows that the bot is out of a server. Its purge
+/// waits past the deadline, keeps its original time and says so in every run.
+#[tokio::test]
+async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadline() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    const REMOVED: &str = "SELECT enqueued_at::text FROM retention_guild_purge_queue";
+    sqlx::query("UPDATE retention_guild_purge_queue SET enqueued_at = now() - interval '73 hours'")
+        .execute(pool)
+        .await
+        .unwrap();
+    let removed: String = sqlx::query_scalar(REMOVED).fetch_one(pool).await.unwrap();
+    for (mode, deleted) in [(RetentionMode::DryRun, 0), (RetentionMode::Execute, 1)] {
+        let (result, logs) = tick_unconfirmed(pool, mode).await;
+        result.unwrap();
+        assert!(logs.lines().any(|line| line.starts_with("WARN ")
+            && line.contains(DEPARTED)
+            && line.contains("the bot may be in this server")));
+        let report = report_line(&logs);
+        assert!(report.starts_with("WARN "));
+        field(report, "guild_purges_unconfirmed", 1);
+        field(report, "guild_purges_overdue", 1);
+        field(report, "guild_rows_purged", 0);
+        field(report, "guild_purges_failed", 0);
+        field(report, "guild_purges_deferred", 0);
+        field(report, "guild_purges_fenced", 0);
+        field(report, "deletions_completed", 1);
+        field(report, "presence_raw_deleted", 1);
+        let expired: i64 = sqlx::query_scalar("SELECT 1 - count(*) FROM presence_probe")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(expired, deleted);
+        let still: String = sqlx::query_scalar(REMOVED).fetch_one(pool).await.unwrap();
+        assert_eq!(still, removed);
+    }
+    let (result, logs) = tick(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    let report = report_line(&logs);
+    field(report, "guild_purges_unconfirmed", 0);
+    field(report, "guild_rows_purged", 3);
     db.close().await.unwrap();
 }
 

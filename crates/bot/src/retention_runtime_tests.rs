@@ -22,7 +22,7 @@ use crate::{
 
 mod aggregate_paging;
 mod boot;
-mod database;
+pub(crate) mod database;
 
 #[test]
 fn missing_configuration_is_dry_run_and_only_exact_execute_opts_in() {
