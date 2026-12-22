@@ -132,6 +132,49 @@ deletes saves, which hold requester IDs, so reverting it first can strand them. 
 hand dispatch of a commit older than the Worker change rolls both back at once
 and leaves saves stored until a release with it returns, so keep that short.
 
+### Recover a release that cannot prove the staging players exited
+
+Staging and production share the Discord player apps, so `promote` stops before
+it touches production unless Cloudflare returns a current exit record for every
+known staging player. A player is known when its object holds stored data or
+Cloudflare lists an instance for it. The stored data stays after a player's first
+run. Cloudflare does not document how long it keeps an instance record, so a
+known player can have none.
+
+The error names what is missing:
+
+| `Refusing music promote` says | Meaning | Action |
+| --- | --- | --- |
+| `no instance record (HTTP 404) for N of M known staging music players`, or `missing exit evidence` | Nothing current shows whether those players exited. | Follow the steps below. |
+| `is active or lacks current exit evidence (state ...)` | The player runs, or its record does not show an exit. | Find what started the player and let it stop. Then dispatch a new release. |
+| `readback is unavailable (HTTP ...)` or `(no answer)` | Cloudflare failed, or refused the token (401 or 403). | For 401 or 403, check that the production token can read Durable Objects and Containers. Then dispatch a new release. |
+| `readback is malformed`, `not that player's record`, `inventory is malformed`, `inventory is incomplete`, or `invalid timestamp` | The answer does not match Cloudflare's API reference. | Compare the two and correct `music-deploy.py`. |
+| `stale staging player exit evidence` or `serving staging version changed` | Cloudflare's answers changed during the check. | Dispatch a new release. |
+
+A 404, an empty list, a staging pool of 0, the receipt of an earlier run, and
+elapsed time do not prove an exit. Do not change the check to accept one.
+
+To give a player without a record a current one:
+
+1. Get approval from the owner of staging playback. The next step plays a test
+   track in a TWO Staging voice room.
+2. Dispatch `deploy-music-staging` from `main` with `joins` set to `1` and
+   `channel_id` set to that room. The run starts the player in staging's first
+   slot. It passes only if the runtime reports that this player's container
+   stopped.
+3. Check that the whole run passed. Its last step sets the staging pool back to 0.
+4. Check the release holds. The next step ships every Music change that `main`
+   gained since production's last release.
+5. Dispatch `release` for the current `main` commit. Do not rerun the failed
+   release, because the workflow refuses reruns. `promote` reads the new record
+   and waits up to 10 minutes for it to settle.
+
+If the new release reports `no instance record` again, the known player is not
+the one that `deploy-music-staging` starts. Leave production as it is. The
+remaining proof is `ctx.container.running` inside that player's own object, and
+no route reads it without starting a player. A route that does needs a reviewed
+Worker change.
+
 ## Migration rules
 
 Migrations must be expand/contract and rollback-safe: the previous release
