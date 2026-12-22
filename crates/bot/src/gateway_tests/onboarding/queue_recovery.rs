@@ -17,6 +17,9 @@ use two_bot_testsupport::TestDatabase;
 
 use super::*;
 
+mod deletion;
+mod stays;
+
 const SERVER: u64 = 200_000_000_000_000_022;
 const MEMBER: u64 = 300_000_000_000_000_000;
 const JOINED_AT: i64 = RECEIPT_AT;
@@ -32,6 +35,7 @@ struct World {
     read_delay: Duration,
     post_delay: Duration,
     refuse_posts: bool,
+    hide_join_times: bool,
 }
 
 fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
@@ -64,11 +68,14 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
         _ => {
             let id = guild.strip_prefix("/members/").unwrap();
             match world.here.get(&id.parse().unwrap()) {
-                Some(joined_at) => ScriptedResponse::json(
-                    200,
-                    json!({"user":{"id":id,"bot":false},"roles":[],"pending":false,
-                        "joined_at":joined_at_wire(*joined_at)}),
-                ),
+                Some(joined_at) => {
+                    let joined_at = (!world.hide_join_times).then(|| joined_at_wire(*joined_at));
+                    ScriptedResponse::json(
+                        200,
+                        json!({"user":{"id":id,"bot":false},"roles":[],"pending":false,
+                            "joined_at":joined_at}),
+                    )
+                }
                 None => {
                     ScriptedResponse::json(404, json!({"code":10007,"message":"Unknown Member"}))
                 }
@@ -105,6 +112,26 @@ fn left(seq: u64, member: u64) -> Value {
     }})
 }
 
+fn goodbye(member: u64) -> OnboardingJob {
+    OnboardingJob::Goodbye {
+        guild_id: SERVER,
+        username: "mock-member".into(),
+        bot: false,
+        joined_at_ms: Some(JOINED_AT),
+        member_id: Some(member),
+    }
+}
+
+/// What the gateway records about a join or leave beside the job.
+fn fact(event_type: EventType, member: u64, at: i64) -> FunnelEvent {
+    FunnelEvent {
+        guild_id: SERVER,
+        member_id: Some(member),
+        occurred_at: two_bot_core::funnel::format_iso_millis(at),
+        ..event(event_type, "")
+    }
+}
+
 struct Bench {
     db: TestDatabase,
     mock: MockRest,
@@ -124,7 +151,7 @@ impl Bench {
         let mock =
             MockRest::with_responder(move |request| answer(&seen.lock().unwrap(), request)).await;
         let bench = Self { db, mock, world };
-        bench.commit(1, None).await;
+        bench.store_dispatch(1, vec![], None).await;
         bench
     }
 
@@ -138,19 +165,43 @@ impl Bench {
         )
     }
 
-    async fn commit(&self, seq: u64, job: Option<OnboardingJob>) {
-        let job = job.map(|job| GatewayJob {
-            payload: job.durable_payload().unwrap(),
-            occurred_at_ms: RECEIPT_AT,
-        });
+    async fn store_dispatch(&self, seq: u64, events: Vec<FunnelEvent>, job: Option<GatewayJob>) {
+        let facts = FunnelBatch {
+            events,
+            ..Default::default()
+        };
         self.store()
-            .commit_dispatch_with_job(
-                &checkpoint(SESSION, seq, "ws://127.0.0.1:1"),
-                FunnelBatch::default(),
-                job,
-            )
+            .commit_dispatch_with_job(&checkpoint(SESSION, seq, "ws://127.0.0.1:1"), facts, job)
             .await
             .unwrap();
+    }
+
+    /// A join as versions before stored join times wrote it: the job does not
+    /// say which stay it is for.
+    async fn store_join(&self, seq: u64, member: u64, joined_at: i64, received_at: i64) {
+        let job = GatewayJob {
+            payload: welcome(member).durable_payload().unwrap(),
+            occurred_at_ms: received_at,
+        };
+        self.store_dispatch(
+            seq,
+            vec![fact(EventType::MemberJoin, member, joined_at)],
+            Some(job),
+        )
+        .await;
+    }
+
+    async fn store_leave(&self, seq: u64, member: u64, received_at: i64) {
+        let job = GatewayJob {
+            payload: goodbye(member).durable_payload().unwrap(),
+            occurred_at_ms: received_at,
+        };
+        self.store_dispatch(
+            seq,
+            vec![fact(EventType::MemberLeave, member, received_at)],
+            Some(job),
+        )
+        .await;
     }
 
     fn runtime(&self, executor: ActionExecutor) -> OnboardingRuntime {
@@ -260,6 +311,13 @@ impl Bench {
         }
     }
 
+    fn goodbyes(&self) -> usize {
+        posts(&self.mock)
+            .iter()
+            .filter(|post| post.path == GOODBYES)
+            .count()
+    }
+
     /// Every member a welcome request named, in the order Discord got them.
     fn welcomed(&self) -> Vec<u64> {
         posts(&self.mock)
@@ -309,7 +367,9 @@ async fn full_queue_accepts_the_replayed_event(leaves: bool) {
     // Five paced reads for each of 32 welcomes take about 18 seconds.
     let result = bounded_by(Duration::from_secs(60), async {
         for n in 0..QUEUE_LIMIT {
-            bench.commit(n + 2, Some(welcome(MEMBER + n))).await;
+            bench
+                .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
+                .await;
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
         let next = QUEUE_LIMIT + 2;
@@ -332,7 +392,7 @@ async fn full_queue_accepts_the_replayed_event(leaves: bool) {
             next - 1,
             "nothing refused is acknowledged"
         );
-        assert!(bench.recorded(kind).await.is_empty());
+        assert!(!bench.recorded(kind).await.contains(&member));
         assert_eq!(
             bench.open_jobs().await,
             0,
@@ -353,12 +413,10 @@ async fn full_queue_accepts_the_replayed_event(leaves: bool) {
         welcomed.sort_unstable();
         assert_eq!(welcomed, here, "one welcome for everybody who is here");
         assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, here);
-        assert_eq!(bench.recorded(kind).await, [member]);
-        let goodbyes = posts(&bench.mock)
-            .iter()
-            .filter(|post| post.path == GOODBYES)
-            .count();
-        assert_eq!(goodbyes, usize::from(leaves));
+        let mut recorded = bench.recorded(kind).await;
+        recorded.retain(|id| *id == member);
+        assert_eq!(recorded, [member]);
+        assert_eq!(bench.goodbyes(), usize::from(leaves));
     })
     .await;
     bench.finish(result).await;
@@ -384,7 +442,9 @@ async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(60), async {
         for n in 0..QUEUE_LIMIT {
-            bench.commit(n + 2, Some(welcome(MEMBER + n))).await;
+            bench
+                .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
+                .await;
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
         bench.world().post_delay = Duration::from_secs(4);
@@ -417,41 +477,53 @@ async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
 }
 
 /// A welcome is ready to leave when the drain has seconds left, fewer than it
-/// may take. The cut would hide whether it arrived, so the next start sends it.
-async fn late_message_waits_for_the_next_start(lane_free_at: u64, row_free_at: u64) {
+/// may take. The cut would hide whether it arrived, so a later start sends it.
+/// Waiting is not failing: however often it happens, the attempts stay.
+async fn late_message_waits_for_a_later_start(starts: u64, lane_free_at: u64, row_free_at: u64) {
     let bench = Bench::new().await;
-    let result = bounded_by(Duration::from_secs(60), async {
+    let result = bounded_by(Duration::from_secs(120), async {
         for n in 0..QUEUE_LIMIT {
-            bench.commit(n + 2, Some(welcome(MEMBER + n))).await;
+            bench
+                .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
+                .await;
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
-        bench.world().post_delay = Duration::from_secs(4);
-        let next = QUEUE_LIMIT + 2;
-        let (runtime, lane) = shared_lane(&bench, 0..0);
-        lane.held.store(true, Ordering::SeqCst);
-        let (ws, runner) = bench.start_with(runtime).await;
-        ws.send(join(next, MEMBER + QUEUE_LIMIT, JOINED_AT)).await;
-        let began = tokio::time::Instant::now();
-        tokio::time::sleep_until(began + Duration::from_secs(5)).await;
-        let mut row = bench.db.pool().begin().await.unwrap();
-        sqlx::query("SELECT FROM gateway_onboarding_jobs WHERE seq = 2 FOR UPDATE")
-            .execute(&mut *row)
+        sqlx::query("UPDATE gateway_onboarding_jobs SET attempts = 1 WHERE seq = 2")
+            .execute(bench.db.pool())
             .await
             .unwrap();
-        tokio::time::sleep_until(began + Duration::from_secs(lane_free_at)).await;
-        lane.held.store(false, Ordering::SeqCst);
-        tokio::time::sleep_until(began + Duration::from_secs(row_free_at)).await;
-        row.commit().await.unwrap();
-        let reason = failure(runner).await;
-        assert!(reason.contains("queue capacity exceeded"), "{reason}");
-        assert!(bench.welcomed().is_empty(), "too late to see it through");
-        assert_eq!(bench.open_jobs().await, QUEUE_LIMIT as i64);
-        drop(ws);
+        bench.world().post_delay = Duration::from_secs(4);
+        let next = QUEUE_LIMIT + 2;
+        for start in 1..=starts {
+            let (runtime, lane) = shared_lane(&bench, 0..0);
+            lane.held.store(true, Ordering::SeqCst);
+            let (ws, runner) = bench.start_with(runtime).await;
+            ws.send(join(next, MEMBER + QUEUE_LIMIT, JOINED_AT)).await;
+            let began = tokio::time::Instant::now();
+            tokio::time::sleep_until(began + Duration::from_secs(5)).await;
+            let mut row = bench.db.pool().begin().await.unwrap();
+            sqlx::query("SELECT FROM gateway_onboarding_jobs WHERE seq = 2 FOR UPDATE")
+                .execute(&mut *row)
+                .await
+                .unwrap();
+            tokio::time::sleep_until(began + Duration::from_secs(lane_free_at)).await;
+            lane.held.store(false, Ordering::SeqCst);
+            tokio::time::sleep_until(began + Duration::from_secs(row_free_at)).await;
+            row.commit().await.unwrap();
+            let reason = failure(runner).await;
+            assert!(
+                reason.contains("queue capacity exceeded"),
+                "start {start}: {reason}"
+            );
+            assert!(bench.welcomed().is_empty(), "too late to see it through");
+            assert_eq!(bench.open_jobs().await, QUEUE_LIMIT as i64);
+            drop(ws);
+        }
 
         bench.world().post_delay = Duration::ZERO;
         let (ws, runner) = bench.start().await;
         ws.send(resumed(next)).await;
-        assert_eq!(bench.settled(2).await.0, "completed");
+        assert_eq!(bench.settled(2).await, ("completed".into(), 2));
         assert_eq!(bench.welcomed()[0], MEMBER, "the next start sends it");
         assert!(bench
             .recorded(EVENT_ONBOARDING_PROMPTED)
@@ -466,14 +538,14 @@ async fn late_message_waits_for_the_next_start(lane_free_at: u64, row_free_at: u
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
-    late_message_waits_for_the_next_start(26, 26).await;
+    late_message_waits_for_a_later_start(3, 24, 24).await;
 }
 
 /// The database holds up the write that has to come before the message.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_drain_starts_no_message_after_a_slow_mark() {
-    late_message_waits_for_the_next_start(21, 25).await;
+    late_message_waits_for_a_later_start(1, 21, 25).await;
 }
 
 /// The token-wide send lane. Another request (a member list read, the other
@@ -484,6 +556,10 @@ struct SharedLane {
     attempts: AtomicUsize,
     busy: Range<usize>,
     held: AtomicBool,
+    /// The attempt that waits for `resume`, once it said so with `reached`.
+    pause_at: usize,
+    reached: tokio::sync::Notify,
+    resume: tokio::sync::Notify,
 }
 
 struct Released;
@@ -506,6 +582,10 @@ impl SendAdmission for SharedLane {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
         let busy = self.held.load(Ordering::SeqCst) || self.busy.contains(&attempt);
         Box::pin(async move {
+            if attempt == self.pause_at {
+                self.reached.notify_one();
+                self.resume.notified().await;
+            }
             if busy {
                 Err(AdmissionError::Blocked)
             } else {
@@ -516,11 +596,22 @@ impl SendAdmission for SharedLane {
 }
 
 fn shared_lane(bench: &Bench, busy: Range<usize>) -> (OnboardingRuntime, Arc<SharedLane>) {
+    lane_with(bench, busy, usize::MAX)
+}
+
+fn lane_with(
+    bench: &Bench,
+    busy: Range<usize>,
+    pause_at: usize,
+) -> (OnboardingRuntime, Arc<SharedLane>) {
     let lane = Arc::new(SharedLane {
         key: TokenKey::for_bot_token(TOKEN).unwrap(),
         attempts: AtomicUsize::new(0),
         busy,
         held: AtomicBool::new(false),
+        pause_at,
+        reached: tokio::sync::Notify::new(),
+        resume: tokio::sync::Notify::new(),
     });
     ensure_crypto_provider();
     let executor =
@@ -591,7 +682,9 @@ async fn erased_member_is_left_alone(running: bool) {
     let bench = Bench::new().await;
     let result = bounded(async {
         for n in 0..2 {
-            bench.commit(n + 2, Some(welcome(MEMBER + n))).await;
+            bench
+                .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
+                .await;
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
         if !running {
@@ -645,40 +738,13 @@ async fn onboarding_queue_erasure_stops_a_welcome_that_is_not_sent_yet() {
     erased_member_is_left_alone(true).await;
 }
 
-/// Versions before this one erased the member and left the queued welcome.
-#[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_welcome_that_outlived_its_members_erasure_is_not_sent() {
-    let bench = Bench::new().await;
-    let result = bounded(async {
-        bench.world().here.insert(MEMBER, JOINED_AT);
-        bench.erase(MEMBER).await;
-        bench.commit(2, Some(welcome(MEMBER))).await;
-        let (ws, runner) = bench.start().await;
-        ws.send(resumed(3)).await;
-        assert_eq!(bench.settled(2).await, ("completed".into(), 1));
-        assert!(bench.welcomed().is_empty(), "the welcome is older");
-        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
-
-        bench.world().here.insert(MEMBER, REJOINED_AT);
-        ws.send(left(4, MEMBER)).await;
-        ws.send(join(5, MEMBER, REJOINED_AT)).await;
-        assert_eq!(bench.settled(5).await, ("completed".into(), 1));
-        assert_eq!(bench.welcomed(), [MEMBER], "a new stay is welcomed");
-        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
-        runner.stop().await;
-    })
-    .await;
-    bench.finish(result).await;
-}
-
 /// Discord got the welcome and no answer came back: the process ended, or the
 /// request timed out. Nobody can tell whether it was posted, so no later start
 /// may send it again, and a last attempt that ends this way may not block it.
 async fn uncertain_welcome_is_closed(killed: bool, earlier_attempts: i32) {
     let bench = Bench::new().await;
     let result = bounded(async {
-        bench.commit(2, Some(welcome(MEMBER))).await;
+        bench.store_join(2, MEMBER, JOINED_AT, RECEIPT_AT).await;
         sqlx::query("UPDATE gateway_onboarding_jobs SET attempts = $1")
             .bind(earlier_attempts)
             .execute(bench.db.pool())
@@ -740,7 +806,7 @@ async fn onboarding_queue_welcome_that_timed_out_is_not_sent_again() {
 async fn onboarding_queue_refused_welcome_is_sent_by_the_next_start() {
     let bench = Bench::new().await;
     let result = bounded(async {
-        bench.commit(2, Some(welcome(MEMBER))).await;
+        bench.store_join(2, MEMBER, JOINED_AT, RECEIPT_AT).await;
         bench.world().here.insert(MEMBER, JOINED_AT);
         bench.world().refuse_posts = true;
         let (ws, runner) = bench.start().await;
@@ -764,6 +830,36 @@ async fn onboarding_queue_refused_welcome_is_sent_by_the_next_start() {
         );
         assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
         runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// Failures still count. The third one keeps the job for an operator.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_third_failure_stops_the_queue() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        bench.store_join(2, MEMBER, JOINED_AT, RECEIPT_AT).await;
+        bench.world().here.insert(MEMBER, JOINED_AT);
+        bench.world().refuse_posts = true;
+        for start in 0..3 {
+            let (ws, runner) = bench.start().await;
+            ws.send(resumed(start + 3)).await;
+            let reason = failure(runner).await;
+            assert!(
+                reason.contains("onboarding worker failed (discord)"),
+                "{reason}"
+            );
+        }
+        bench.world().refuse_posts = false;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(6)).await;
+        failure(runner).await;
+        assert_eq!(bench.settled(2).await, ("failed".into(), 3));
+        assert_eq!(bench.welcomed(), [MEMBER; 3], "no fourth attempt");
+        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
     })
     .await;
     bench.finish(result).await;
