@@ -5,7 +5,7 @@
 //! no `transcript_notice`, so they stand in for that release before the rollout,
 //! during a rolling upgrade and after a rollback.
 
-use sqlx::PgPool;
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
 use two_bot_core::tickets::{
     format_transcript, TicketStatus, TranscriptMessage, TranscriptNotice, TranscriptSnapshot,
@@ -126,14 +126,17 @@ async fn a_ticket_told_90_days_expires_90_days_after_close() {
 async fn each_notice_sets_its_own_boundary_in_any_session_time_zone() {
     let Some(db) = database().await else { return };
     for zone in ["UTC", "America/New_York", "Asia/Tokyo"] {
-        sqlx::query(sqlx::AssertSqlSafe(format!(
-            "ALTER DATABASE {} SET TimeZone = '{zone}'",
-            db.name()
-        )))
-        .execute(db.pool())
-        .await
-        .unwrap();
-        let pool = db.independent_pool().await.unwrap();
+        // sqlx asks for UTC when it connects, so change the one connection after.
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(db.pool().connect_options().as_ref().clone())
+            .await
+            .unwrap();
+        sqlx::query("SELECT set_config('TimeZone', $1, false)")
+            .bind(zone)
+            .execute(&pool)
+            .await
+            .unwrap();
         let tickets = store(&pool, GUILD);
         for (id, notice, closed, last) in [
             // The 90 days cross a daylight-saving change.
