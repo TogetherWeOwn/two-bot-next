@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import fcntl
 import importlib.util
 import json
 import os
@@ -25,6 +26,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from pathlib import Path
 
 spec = importlib.util.spec_from_file_location("music_deploy", Path(__file__).with_name("music-deploy.py"))
@@ -35,6 +37,7 @@ Refused = music.Refused
 REPO = "TogetherWeOwn/two-bot-next"
 # Every workflow that uploads staging Music, or dispatches one that does.
 UPLOADERS = ("deploy-music-auto.yml", "deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml")
+MESSAGE = "music player exit read"
 SETTLE_SECONDS = 15
 RESTORE_LOOKS = 12
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -44,10 +47,40 @@ class NotRestored(Exception):
     """Staging may not serve the saved version, or something else was served during the run."""
 
 
-def run(step: str, *command: str, timeout: int, stdin: str = "", env: dict[str, str] | None = None) -> str:
+class Journal:
+    """
+    A private file that says what has to be put back. Only one run can create it. The lock goes to that run and to every
+    deploy it started, so a deploy that outlives a killed run keeps `restore` out until it has ended.
+    """
+
+    def __init__(self, path: Path, new: bool = False):
+        self.path = path
+        try:
+            self.file = open(os.open(path, os.O_RDWR | os.O_APPEND | (os.O_CREAT | os.O_EXCL if new else 0), 0o600), "r+")
+        except FileExistsError:
+            raise NotRestored("an earlier read left its journal") from None
+        try:
+            fcntl.flock(self.file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            self.file.close()
+            raise NotRestored("the read, or a deploy that it started, is still running. Try again when it has ended") from None
+
+    def note(self, **fact: str) -> None:
+        self.file.write(json.dumps(fact) + "\n")
+        self.file.flush()
+        os.fsync(self.file.fileno())
+
+    def facts(self, name: str) -> list[str]:
+        self.file.seek(0)
+        # Every line but one that a kill cut short. Nothing was done yet on the strength of that one.
+        lines = self.file.read().split("\n")[:-1]
+        return [fact[name] for fact in map(json.loads, lines) if name in fact]
+
+
+def run(step: str, *command: str, timeout: int, stdin: str = "", env: dict[str, str] | None = None, hold: tuple[int, ...] = ()) -> str:
     """The command's output. It has its own process group, so none of it outlives a timeout or an interruption."""
     with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
-                          start_new_session=True, env=os.environ | (env or {})) as child:
+                          start_new_session=True, env=os.environ | (env or {}), pass_fds=hold) as child:
         try:
             out, _ = child.communicate(stdin, timeout)
         except subprocess.TimeoutExpired:
@@ -60,8 +93,23 @@ def run(step: str, *command: str, timeout: int, stdin: str = "", env: dict[str, 
     return out
 
 
-def wrangler(step: str, *args: str, env: dict[str, str] | None = None) -> str:
-    return run(step, "npx", "--no-install", "wrangler", *args, "--config", music.CONFIG, "--env", "staging", timeout=120, env=env)
+def wrangler(step: str, *args: str, **how) -> str:
+    return run(step, "npx", "--no-install", "wrangler", *args, "--config", music.CONFIG, "--env", "staging", timeout=120, **how)
+
+
+@contextlib.contextmanager
+def records():
+    """Where Wrangler writes its own records, and a function that reads one kind of them."""
+    with tempfile.TemporaryDirectory() as scratch:
+        path = Path(scratch) / "wrangler.jsonl"
+
+        def of(kind: str) -> list[dict]:
+            try:
+                return [one for one in map(json.loads, path.read_text().splitlines()) if one["type"] == kind]
+            except (OSError, KeyError, TypeError, ValueError):
+                return []
+
+        yield {"WRANGLER_OUTPUT_FILE_PATH": str(path)}, of
 
 
 def reply(step: str, *args: str):
@@ -111,22 +159,28 @@ def stored_players(version: dict) -> list[str]:
 
 def upload() -> str:
     """Upload the reader without serving it, so its version ID is on record before anything changes."""
-    with tempfile.TemporaryDirectory() as scratch:
-        records = Path(scratch) / "wrangler.jsonl"
+    with records() as (env, of):
         wrangler("uploading the reader", "versions", "upload", "staging/player-exit.ts", "--keep-vars", "--var", f"{music.POOL}:0",
-                 "--var", "MUSIC_SMOKE_EXPIRES_AT:0", "--message", "music player exit read", env={"WRANGLER_OUTPUT_FILE_PATH": str(records)})
-        try:
-            found = [one for one in map(json.loads, records.read_text().splitlines()) if one["type"] == "version-upload"]
-            version_id = found[0]["version_id"]
-        except (OSError, KeyError, IndexError, TypeError, ValueError):
-            version_id = None
+                 "--var", "MUSIC_SMOKE_EXPIRES_AT:0", "--message", MESSAGE, env=env)
+        version_id = next((one.get("version_id") for one in of("version-upload")), None)
     if not isinstance(version_id, str) or not music.UUID_ID.fullmatch(version_id):
         raise Refused("uploading the reader gave no version ID")
     return version_id
 
 
-def serve(version_id: str) -> None:
-    wrangler("deploying a staging version", "versions", "deploy", f"{version_id}@100%", "--yes", "--message", "music player exit read")
+def serve(version_id: str, journal: Journal) -> None:
+    """Deploy under a message of its own, because a deploy that Cloudflare never answered can still land and has to be found."""
+    message = f"{MESSAGE} {uuid.uuid4()}"
+    journal.note(deploy=message)
+    with records() as (env, of):
+        try:
+            wrangler("deploying a staging version", "versions", "deploy", f"{version_id}@100%", "--yes", "--message", message,
+                     env=env, hold=(journal.file.fileno(),))
+        except Refused:
+            # Only Cloudflare's own error has a number. After a lost connection the deploy may still be under way.
+            if any(type(one.get("code")) is int for one in of("command-failed")):
+                journal.note(refused=message)
+            raise
 
 
 def ask(player: str, version: str, known: list[str]) -> dict:
@@ -143,49 +197,40 @@ def ask(player: str, version: str, known: list[str]) -> dict:
     raise Refused("reading the player gave no usable verdict")
 
 
-def write(journal: Path, record: dict) -> None:
-    partial = journal.with_name(journal.name + ".partial")
-    with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
-        json.dump(record, out)
-        out.flush()
-        os.fsync(out.fileno())
-    partial.replace(journal)
-
-
-def restore(journal: Path) -> None:
-    """
-    Put the saved version back from whatever staging serves now. Only the reader is ever replaced. Two looks a while apart
-    must find the saved version, because a deploy that was cut off can still land.
-    """
+def restore(journal: Journal) -> None:
+    """Put the saved version back from whatever staging serves now. Only the reader is ever replaced."""
     for one in SIGNALS:
         signal.signal(one, signal.SIG_IGN)
     try:
-        record = json.loads(journal.read_text())
-        saved, reader, before = record["saved"], record["reader"], record["deployment"]
-    except (OSError, KeyError, TypeError, ValueError):
+        (saved,), (before,), reader = journal.facts("saved"), journal.facts("before"), journal.facts("reader")
+    except (OSError, TypeError, ValueError):
         raise NotRestored("the journal cannot be read") from None
-    looks = 0
+    unproven = "staging could not be proven to serve the saved version"
     for _ in range(RESTORE_LOOKS):
         try:
             _, serving = deployment()
-            if serving not in (saved, reader):
+            if serving not in (saved, *reader):
                 raise NotRestored("staging serves a version that this run did not upload. It was left alone")
-            looks = looks + 1 if serving == saved else 0
-            if serving == reader:
-                serve(saved)
-            elif looks == 2:
+            if serving != saved:
+                serve(saved, journal)
+            else:
                 drained_version(saved)
-                require_only_ours(before, {saved, reader})
-                journal.unlink()
-                return
+                landed = deployed_since(before, {saved, *reader})
+                if set(journal.facts("deploy")) - set(journal.facts("refused")) <= landed:
+                    journal.path.unlink()
+                    return
+                unproven = "a deploy of this run was cut off. It is not in the deployment history, so it can still land"
         except Refused:
-            looks = 0
+            pass
         time.sleep(SETTLE_SECONDS)
-    raise NotRestored("staging could not be proven to serve the saved version")
+    raise NotRestored(unproven)
 
 
-def require_only_ours(before: str, ours: set[str | None]) -> None:
-    """The history has to show that nothing else was served, and overwritten, between a check and a deploy."""
+def deployed_since(before: str, ours: set[str]) -> set[str]:
+    """
+    The messages of the deployments since this run began. Refuses to go on if one of them served anything else, which a deploy
+    of this run may have overwritten between its check and its landing.
+    """
     history = reply("reading the staging deployments", "deployments", "list")
     if not isinstance(history, list) or before not in [one.get("id") for one in history]:
         raise Refused("reading the staging deployments gave no usable answer")
@@ -193,14 +238,13 @@ def require_only_ours(before: str, ours: set[str | None]) -> None:
     since = history[[one["id"] for one in history].index(before) + 1:]
     if any(version.get("version_id") not in ours for one in since for version in one["versions"]):
         raise NotRestored("another version was served during this run, and may have been overwritten")
+    return {(one.get("annotations") or {}).get("workers/message") for one in since}
 
 
-def read(journal: Path) -> dict:
+def read(path: Path) -> dict:
     player, saved = os.environ.get("PLAYER", ""), os.environ.get("SAVED_VERSION", "")
     if not music.OBJECT_ID.fullmatch(player) or not music.UUID_ID.fullmatch(saved):
         raise Refused("PLAYER must be an object ID and SAVED_VERSION a version ID")
-    if journal.exists():
-        raise NotRestored("an earlier read left its journal")
     require_exclusive()
     before, serving = deployment()
     if serving != saved:
@@ -209,21 +253,22 @@ def read(journal: Path) -> dict:
     known = stored_players(version)
     if player not in known:
         raise Refused("Cloudflare does not list this player as stored")
-    record = {"saved": saved, "reader": None, "deployment": before}
-    write(journal, record)
-    try:
-        reader = upload()
-        if music.staging_player_namespace(drained_version(reader)) != music.staging_player_namespace(version):
-            raise Refused("the reader is not bound to the saved version's players")
-        write(journal, record | {"reader": reader})
-        require_exclusive()
-        # The last call before serving, because Cloudflare has no conditional deploy.
-        if deployment() != (before, saved):
-            raise Refused("staging was deployed again since this read began")
-        serve(reader)
-        return ask(player, reader, known)
-    finally:
-        restore(journal)
+    journal = Journal(path, new=True)
+    with journal.file:
+        journal.note(saved=saved, before=before)
+        try:
+            reader = upload()
+            if music.staging_player_namespace(drained_version(reader)) != music.staging_player_namespace(version):
+                raise Refused("the reader is not bound to the saved version's players")
+            journal.note(reader=reader)
+            require_exclusive()
+            # The last call before serving, because Cloudflare has no conditional deploy.
+            if deployment() != (before, saved):
+                raise Refused("staging was deployed again since this read began")
+            serve(reader, journal)
+            return ask(player, reader, known)
+        finally:
+            restore(journal)
 
 
 def interrupted(*_) -> None:
@@ -243,7 +288,9 @@ def main(argv: list[str]) -> int:
         if args.action == "restore":
             if not args.journal.exists():
                 raise Refused("no journal at that path. A finished read removes it, so check the path")
-            restore(args.journal)
+            journal = Journal(args.journal)
+            with journal.file:
+                restore(journal)
             print("staging serves the saved version at pool 0")
             return 0
         verdict = read(args.journal)

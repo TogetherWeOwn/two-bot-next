@@ -2,6 +2,7 @@
 """Rehearse music-player-exit.py against a model of staging, with a fault at every call it makes. No network."""
 
 import contextlib
+import fcntl
 import importlib.util
 import io
 import json
@@ -35,34 +36,53 @@ class Staging:
         self.at, self.fault, self.verdict, self.stored = at, fault, verdict, stored
         self.pools = {SAVED: "0", OTHER: "1"} | (pools or {})
         self.workflows, self.runs = workflows or {}, runs or {}
-        self.deployed = [(FIRST, SAVED)]
+        self.deployed, self.messages = [(FIRST, SAVED)], [""]
         self.calls, self.landing = [], []
+        self.meanwhile = {}
 
     @property
     def serving(self):
         return self.deployed[-1][1]
 
-    def deploy(self, version):
+    def deploy(self, version, message=""):
         self.deployed.append((f"d{len(self.deployed)}", version))
+        self.messages.append(message)
+
+    def land(self):
+        while self.landing:
+            self.deploy(*self.landing.pop())
 
     def sleep(self, _):
-        while self.landing:
-            self.deploy(self.landing.pop())
+        if self.fault != "lands after the run":
+            self.land()
 
-    def run(self, step, *command, timeout, stdin="", env=None):
+    def run(self, step, *command, timeout, stdin="", env=None, hold=()):
         n, self.calls = len(self.calls), [*self.calls, step]
+        self.meanwhile.pop(step, lambda: None)()
         hit = self.at is not None and (n >= self.at if self.fault in ("killed", "down") else n == self.at)
+        cut_off = None
+        if "deploy" in command:
+            cut_off = command[command.index("deploy") + 1].removesuffix("@100%"), command[command.index("--message") + 1]
+            with open(self.journal) as other, self.case.assertRaises(BlockingIOError, msg="a deploy must hold the journal's lock"):
+                self.case.assertEqual(os.fstat(hold[0]).st_ino, os.fstat(other.fileno()).st_ino)
+                fcntl.flock(other, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if hit and self.fault == "killed":
+            # What it started goes on without it.
+            self.landing += [cut_off] if cut_off else []
             raise Killed
         if hit and self.fault in ("fails", "down"):
             raise tool.Refused(f"{step} failed")
         if hit and self.fault == "intruder":
             self.deploy(OTHER)
-        if hit and self.fault == "lands later" and "deploy" in command:
-            self.landing.append(command[command.index("deploy") + 1].removesuffix("@100%"))
+        if hit and self.fault == "refused":
+            if env:
+                Path(env["WRANGLER_OUTPUT_FILE_PATH"]).write_text(json.dumps({"type": "command-failed", "code": 10000}) + "\n")
+            raise tool.Refused(f"{step} failed")
+        if hit and self.fault in ("lands later", "lands after the run") and cut_off:
+            self.landing.append(cut_off)
             raise tool.Refused(f"{step} timed out")
         out = self.answer(command, stdin, env)
-        if hit and self.fault in ("answer lost", "lands later"):
+        if hit and self.fault in ("answer lost", "lands later", "lands after the run"):
             raise tool.Refused(f"{step} timed out")
         return out if isinstance(out, str) else json.dumps(out)
 
@@ -82,7 +102,8 @@ class Staging:
                     current, version = self.deployed[-1]
                     return {"id": current, "versions": [{"version_id": version, "percentage": 100}]}
                 if (group, action) == ("deployments", "list"):
-                    return [{"id": one, "created_on": f"{n:03}", "versions": [{"version_id": version}]} for n, (one, version) in enumerate(self.deployed)][-10:]
+                    return [{"id": one, "created_on": f"{n:03}", "versions": [{"version_id": version}], "annotations": {"workers/message": message}}
+                            for n, ((one, version), message) in enumerate(zip(self.deployed, self.messages))][-10:]
                 if (group, action) == ("versions", "view"):
                     return {"id": rest[0], "resources": {"bindings": [
                         {"name": "MUSIC_POOL_SIZE", "type": "plain_text", "text": self.pools[rest[0]]},
@@ -92,7 +113,7 @@ class Staging:
                     Path(env["WRANGLER_OUTPUT_FILE_PATH"]).write_text(json.dumps({"type": "version-upload", "version_id": READER}) + "\n")
                     return ""
                 if (group, action) == ("versions", "deploy"):
-                    self.deploy(rest[0].removesuffix("@100%"))
+                    self.deploy(rest[0].removesuffix("@100%"), rest[rest.index("--message") + 1])
                     return ""
         raise AssertionError(command)
 
@@ -112,6 +133,7 @@ class PlayerExitTest(unittest.TestCase):
             response.status = 200
             return response
 
+        staging.case, staging.journal = self, self.journal
         output = io.StringIO()
         known = {"PLAYER": PLAYER, "SAVED_VERSION": SAVED, "CLOUDFLARE_ACCOUNT_ID": "c" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
         with mock.patch.dict("os.environ", known | env), mock.patch.object(tool, "run", staging.run), \
@@ -121,7 +143,6 @@ class PlayerExitTest(unittest.TestCase):
                 code = tool.main([action, "--journal", str(self.journal)])
             except Killed:
                 code = None
-        staging.sleep(0)
         for private in (PLAYER, SAVED, READER, OTHER, NAMESPACE, FIRST, "c" * 32, "t" * 40):
             self.assertNotIn(private, output.getvalue())
         return code, output.getvalue()
@@ -167,18 +188,55 @@ class PlayerExitTest(unittest.TestCase):
             self.assertEqual(staging.serving, SAVED)
 
     def test_one_fault_at_any_call_still_restores_the_saved_version(self):
-        for fault in ("fails", "answer lost", "lands later"):
+        for fault in ("refused", "answer lost", "lands later"):
             for at in range(len(self.calls())):
                 with self.subTest(fault=fault, at=at):
                     staging = Staging(at, fault)
                     code, output = self.operate(staging)
                     self.assertIn(code, (0, 1), output)
-                    self.assertEqual(staging.serving, SAVED)
+                    self.assertEqual((staging.serving, staging.landing), (SAVED, []))
                     self.assertFalse(self.journal.exists())
+
+    def test_a_deploy_that_was_cut_off_is_never_called_restored_before_it_has_landed(self):
+        for at in self.deploys():
+            with self.subTest(at=at):
+                staging = Staging(at, "lands after the run")
+                code, output = self.operate(staging)
+                self.assertEqual(code, 3)
+                self.assertIn("can still land", output)
+                self.assertEqual(self.operate(staging, "restore")[0], 3, "it still has not landed")
+                staging.land()
+                self.assertEqual(self.operate(staging, "restore")[0], 0)
+                self.assertEqual(staging.serving, SAVED)
+                self.assertFalse(self.journal.exists())
+
+    def test_a_deploy_without_an_answer_is_not_taken_for_a_refusal(self):
+        for at in self.deploys():
+            staging = Staging(at, "fails")
+            code, output = self.operate(staging)
+            self.assertEqual((code, staging.serving), (3, SAVED))
+            self.assertIn("can still land", output)
+            self.journal.unlink()
+
+    def test_a_second_read_cannot_take_over_the_journal(self):
+        for step in ("uploading the reader", "deploying a staging version", "reading the player"):
+            with self.subTest(step):
+                staging, second = Staging(), []
+                staging.meanwhile[step] = lambda: second.append(self.operate(staging))
+                self.assertEqual(self.operate(staging)[0], 0)
+                self.assertEqual([version for _, version in staging.deployed], [SAVED, READER, SAVED])
+                self.assertEqual([code for code, _ in second], [3])
+        staging = Staging()
+        staging.meanwhile["reading a staging version"] = lambda: self.journal.write_text("the other run's")
+        self.assertEqual(self.operate(staging)[0], 3)
+        self.assertNotIn("uploading the reader", staging.calls)
+        self.assertEqual(self.journal.read_text(), "the other run's")
 
     def test_a_killed_run_or_a_lost_connection_is_finished_by_the_restore_action(self):
         for fault in ("killed", "down"):
             for at in range(len(self.calls())):
+                if fault == "down" and at in self.deploys():
+                    continue  # a deploy without an answer, which has its own test
                 with self.subTest(fault=fault, at=at):
                     staging = Staging(at, fault)
                     code, output = self.operate(staging)
@@ -189,13 +247,17 @@ class PlayerExitTest(unittest.TestCase):
                     self.assertIn(code, (None, 3), output)
                     self.assertEqual(self.operate(Staging(), "read")[0], 3, "a second read waits for the first")
                     staging.at = None
+                    with open(self.journal) as running:
+                        fcntl.flock(running, fcntl.LOCK_EX)
+                        before = len(staging.calls)
+                        self.assertEqual((self.operate(staging, "restore")[0], len(staging.calls)), (3, before))
                     self.assertEqual(self.operate(staging, "restore")[0], 0)
                     self.assertEqual(staging.serving, SAVED)
                     self.assertFalse(self.journal.exists())
 
     def test_a_version_of_someone_else_is_left_alone_or_its_loss_is_reported(self):
         calls = self.calls()
-        deploys = [at for at, step in enumerate(calls) if step == "deploying a staging version"]
+        deploys = self.deploys()
         for at in range(len(calls)):
             with self.subTest(at=at, step=calls[at]):
                 self.journal.unlink(missing_ok=True)
@@ -234,6 +296,9 @@ class PlayerExitTest(unittest.TestCase):
         staging = Staging()
         self.assertEqual(self.operate(staging)[0], 0)
         return staging.calls
+
+    def deploys(self):
+        return [at for at, step in enumerate(self.calls()) if step == "deploying a staging version"]
 
     def test_a_command_that_times_out_leaves_no_process_behind(self):
         note = self.journal.with_name("pid")
