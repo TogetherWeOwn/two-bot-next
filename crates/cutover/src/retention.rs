@@ -75,7 +75,7 @@ use two_bot_core::stream_live_store::{
     count_expired_delivered_live, expire_delivered_live, DELIVERED_DEDUP_RETENTION_DAYS,
 };
 
-use crate::retention_alerts::Checks;
+use crate::retention_alerts::{Checks, Returned};
 
 /// Raw presence/voice rows older than this roll off.
 pub const PRESENCE_RAW_RETENTION_DAYS: i32 = 30;
@@ -1495,14 +1495,34 @@ const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 /// statement keeps every row, even if the run already deleted them.
 /// One that waits keeps them if the run's last `confirmed_absent` answer already
 /// knew of the rejoin. After that answer this removes nothing.
+///
+/// The same transaction notes whether the deadline had passed. The rejoin goes through
+/// if that note cannot be written, and holds no lock for long if this process hangs.
 pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
-    let removed = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
-        .bind(guild_id)
-        .execute(pool)
-        .await?
-        .rows_affected();
-    Ok(removed > 0)
+    let mut tx = pool.begin().await?;
+    // By way of JSON, an older table without `removal_id` is no error.
+    let returned: Option<Returned> = sqlx::query_as(
+        "WITH returned AS (
+             DELETE FROM retention_guild_purge_queue AS purge WHERE guild_id = $1
+             RETURNING to_jsonb(purge) ->> 'removal_id' AS removal_id,
+                       enqueued_at + make_interval(hours => $2::int) AS due_at
+         )
+         SELECT removal_id, due_at, due_at < statement_timestamp() AS late,
+                set_config('statement_timeout', '1s', true),
+                set_config('idle_in_transaction_session_timeout', '5s', true)
+         FROM returned",
+    )
+    .bind(guild_id)
+    .bind(DELETION_SLA_HOURS)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(returned) = returned else {
+        return Ok(false);
+    };
+    returned.note(&mut tx).await;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Queue a user deletion request. Returns the request id.
