@@ -18,7 +18,7 @@ use two_bot_testsupport::TestDatabase;
 const LATE: &str = "111111111111111111";
 const ON_TIME: &str = "555555555555555555";
 const MEMBER: &str = "444444444444444444";
-const SOON: Duration = Duration::from_secs(2);
+const SOON: Duration = Duration::from_secs(5);
 
 async fn database() -> Option<TestDatabase> {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
@@ -76,6 +76,9 @@ async fn run_across(pool: &PgPool, due: Due, bot_is_out: bool) -> RetentionRepor
     let look = |guilds: &[String]| -> HashSet<String> {
         if looks.fetch_add(1, Ordering::SeqCst) == 0 {
             assert!(Instant::now() < due.0, "the run started on time");
+            // A run gives up three seconds after its last look, so most of the wait is here.
+            let spare = due.0 - Duration::from_secs(2);
+            std::thread::sleep(spare.saturating_duration_since(Instant::now()));
         } else {
             std::thread::sleep(due.1.saturating_duration_since(Instant::now()));
         }

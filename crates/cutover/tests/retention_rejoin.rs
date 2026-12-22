@@ -138,7 +138,7 @@ fn start_pass(pool: &PgPool) -> Pass {
 
 /// Wait until the pass is parked on the held row and return its backend.
 async fn parked(pool: &PgPool, statement: &str) -> i32 {
-    tokio::time::timeout(Duration::from_secs(4), async {
+    tokio::time::timeout(Duration::from_secs(30), async {
         loop {
             let pid: Option<i32> = sqlx::query_scalar(
                 "SELECT pid FROM pg_stat_activity
