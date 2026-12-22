@@ -8,7 +8,7 @@ use std::{
 use hmac::{Hmac, KeyInit, Mac};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::TcpListener,
+    net::{TcpListener, TcpStream},
 };
 use two_bot_core::{internal_actions::body_hash, Secret};
 use two_bot_cutover::retention::{
@@ -25,14 +25,30 @@ fn key() -> String {
     "synthetic-key-".repeat(3)
 }
 
-#[derive(Clone, Copy)]
+const ACCEPTED: &str = r#"{"accepted":true}"#;
+
+#[derive(Clone)]
 enum Answer {
     /// Store the alert, then confirm it.
     Confirm,
-    /// Fail before the alert is stored.
-    Fail,
     /// Store the alert, then drop the connection.
     Vanish,
+    /// Something else sends these bytes. The alert is not stored.
+    Other(String),
+    /// The same, but the last byte comes after the sender's time is over.
+    Late(String),
+}
+
+fn reply(status: u16, body: &str) -> String {
+    let length = body.len();
+    format!("HTTP/1.1 {status} \r\ncontent-length: {length}\r\nconnection: close\r\n\r\n{body}")
+}
+
+fn chunked(status: u16, body: &str) -> String {
+    let length = body.len();
+    format!(
+        "HTTP/1.1 {status} \r\ntransfer-encoding: chunked\r\nconnection: close\r\n\r\n{length:x}\r\n{body}\r\n0\r\n\r\n"
+    )
 }
 
 /// Stores each ID once and starts one review for it.
@@ -71,18 +87,27 @@ impl Receiver {
                         }
                     }
                 };
-                if let Some(status) = served.receive(&head, &body).await {
-                    let reply = format!(
-                        "HTTP/1.1 {status} \r\ncontent-length: 0\r\nconnection: close\r\n\r\n"
-                    );
-                    stream.write_all(reply.as_bytes()).await.unwrap();
+                served.receive(&head, &body).await;
+                let known = !served.store(&head, &body);
+                let answer = served.answer.lock().unwrap().clone();
+                match answer {
+                    Answer::Vanish => {}
+                    Answer::Confirm if known => send(&mut stream, &reply(200, ACCEPTED)).await,
+                    Answer::Confirm => send(&mut stream, &chunked(202, ACCEPTED)).await,
+                    Answer::Other(bytes) => send(&mut stream, &bytes).await,
+                    Answer::Late(bytes) => {
+                        let (first, last) = bytes.split_at(bytes.len() - 1);
+                        send(&mut stream, first).await;
+                        tokio::time::sleep(n8n_webhook::TIMEOUT + Duration::from_secs(1)).await;
+                        send(&mut stream, last).await;
+                    }
                 }
             }
         });
         receiver
     }
 
-    async fn receive(&self, head: &str, body: &str) -> Option<u16> {
+    async fn receive(&self, head: &str, body: &str) {
         self.requests
             .lock()
             .unwrap()
@@ -104,16 +129,23 @@ impl Receiver {
             .unwrap();
         let age = OffsetDateTime::now_utc().unix_timestamp() - at.parse::<i64>().unwrap();
         assert!((0..300).contains(&age));
-        let answer = *self.answer.lock().unwrap();
-        if matches!(answer, Answer::Fail) {
-            return Some(503);
+    }
+
+    /// Whether the alert is stored now and was not before.
+    fn store(&self, head: &str, body: &str) -> bool {
+        if matches!(
+            *self.answer.lock().unwrap(),
+            Answer::Other(_) | Answer::Late(_)
+        ) {
+            return false;
         }
-        let known = self.inbox.lock().unwrap().insert(id.into(), body.into());
-        match known {
+        let id = header(head, "idempotency-key").to_owned();
+        let known = self.inbox.lock().unwrap().insert(id, body.into());
+        match &known {
             None => self.reviews.lock().unwrap().push(body.into()),
             Some(known) => assert_eq!(known, body, "an ID never changes its body"),
         }
-        matches!(answer, Answer::Confirm).then_some(202)
+        known.is_none()
     }
 
     /// The sender waits for this answer now. Deletions must be able to go on.
@@ -147,6 +179,11 @@ impl Receiver {
         target.url = Secret::new(self.url.parse().unwrap());
         delivery_job(self.pool.clone(), client, target)
     }
+}
+
+/// The sender may have hung up already.
+async fn send(stream: &mut TcpStream, bytes: &str) {
+    let _ = stream.write_all(bytes.as_bytes()).await;
 }
 
 fn header<'a>(head: &'a str, name: &str) -> &'a str {
@@ -282,7 +319,7 @@ async fn an_alert_survives_failures_and_restarts_and_is_reviewed_once() {
     let receiver = Receiver::start(pool).await;
     retention(pool, 73, false).await;
     for (answer, result) in [
-        (Answer::Fail, Err(ErrorClass::Rest)),
+        (Answer::Other(reply(503, "")), Err(ErrorClass::Rest)),
         (Answer::Vanish, Err(ErrorClass::Rest)),
         (Answer::Confirm, Ok(())),
     ] {
@@ -294,6 +331,65 @@ async fn an_alert_survives_failures_and_restarts_and_is_reviewed_once() {
     assert_eq!((receiver.sender().action)().await, Ok(()));
     assert_eq!(receiver.requests.lock().unwrap().len(), 3);
     assert_eq!(*receiver.reviews.lock().unwrap(), [body(1, 1)]);
+    db.close().await.unwrap();
+}
+
+/// Anything in front of the receiver can answer with success. Only the receiver's own
+/// words, whole and in time, mean that it stored the alert.
+#[tokio::test]
+async fn an_alert_stays_until_the_receiver_says_that_it_accepted_it() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let receiver = Receiver::start(pool).await;
+    retention(pool, 73, false).await;
+    let one_byte_short = reply(202, ACCEPTED).replace("content-length: 17", "content-length: 18");
+    let mut answers = vec![
+        ("no body", reply(204, "")),
+        ("no body", reply(202, "")),
+        ("a web page", reply(200, "<!doctype html><title>OK</title>")),
+        ("not accepted", reply(202, r#"{"accepted":false}"#)),
+        ("nothing about it", reply(202, "{}")),
+        ("not a boolean", reply(202, r#"{"accepted":"true"}"#)),
+        ("not an object", reply(202, "[true]")),
+        ("twice", reply(202, r#"{"accepted":false,"accepted":true}"#)),
+        (
+            "more than that",
+            reply(202, r#"{"accepted":true,"error":"full"}"#),
+        ),
+        ("two answers", reply(202, &ACCEPTED.repeat(2))),
+        (
+            "too long",
+            reply(202, &format!("{ACCEPTED}{}", " ".repeat(9_000))),
+        ),
+        ("cut off", one_byte_short),
+        ("cut off", chunked(202, ACCEPTED).replace("0\r\n\r\n", "")),
+        ("another status", reply(201, ACCEPTED)),
+        ("another status", reply(503, ACCEPTED)),
+    ]
+    .into_iter()
+    .map(|(what, bytes)| (what, Answer::Other(bytes)))
+    .collect::<Vec<_>>();
+    answers.push(("late", Answer::Late(reply(202, ACCEPTED))));
+
+    for (what, answer) in answers {
+        receiver.answer(answer);
+        let result = (receiver.sender().action)().await;
+        assert_eq!(result, Err(ErrorClass::Rest), "{what}");
+        assert_eq!(undelivered(pool).await, 1, "{what}");
+        a_minute_passes(pool).await;
+    }
+    assert!(receiver.reviews.lock().unwrap().is_empty());
+    receiver.answer(Answer::Confirm);
+    assert_eq!((receiver.sender().action)().await, Ok(()));
+    assert_eq!(undelivered(pool).await, 0);
+    assert_eq!(*receiver.reviews.lock().unwrap(), [body(1, 1)]);
+
+    let requests = receiver.requests.lock().unwrap().clone();
+    let sent = requests.iter().map(|request| {
+        let (head, body) = request.rsplit_once('\n').unwrap();
+        (header(head, "idempotency-key"), body)
+    });
+    assert_eq!(sent.collect::<HashSet<_>>().len(), 1, "same ID and bytes");
     db.close().await.unwrap();
 }
 
