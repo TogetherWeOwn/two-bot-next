@@ -15,14 +15,14 @@ const SETTLED = { fence: 7, __CF_CONTAINER_STATE: { status: "stopped", lastChang
 const ORPHAN = { fence: 1, __CF_CONTAINER_STATE: { status: "healthy", lastChange: 1 },
   session: { guild: GUILD, channel: ROOM, identity: 1, epoch: 1, key: KEY, phase: "running" } };
 
-/** `music` serves the real source, `reader` the exit reader. `seed` only writes a player's storage. */
+/** `music` serves the real source, `reader` the exit reader. `seed` only writes a player's storage, and keeps a due alarm due. */
 const ENTRIES = {
   music: `export { Catalogue, GuildMusic } from "../src/music/index.ts"; import { MusicBot as Player } from "../src/music/index.ts";`,
   reader: `export { Catalogue, GuildMusic, PlayerExit } from "../staging/player-exit.ts"; import { MusicBot as Player } from "../staging/player-exit.ts";`,
   seed: `export { Catalogue, GuildMusic } from "../src/music/index.ts"; import { DurableObject } from "cloudflare:workers";
     class Player extends DurableObject {
       async seed(values, alarm) { await this.ctx.storage.put(values); if (alarm) await this.ctx.storage.setAlarm(alarm); }
-      alarm() {}
+      async alarm() { await this.ctx.storage.setAlarm(Date.now() + 1); }
     }`,
 };
 type Entry = keyof typeof ENTRIES;
