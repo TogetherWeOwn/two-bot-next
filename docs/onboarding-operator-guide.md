@@ -312,6 +312,8 @@ bot checks that the gateway is paused.
 - Versions before this one leave the member's queue rows in place. Run the command
   again with this version to delete them. If its gateway starts first, it completes
   them without a message, because the member's record is gone.
+- `erase-member` cannot find a goodbye that does not say who left. The row keeps the
+  username until the running gateway gets to it, sends nothing and clears it.
 - Discord can deliver a join or leave late. After `erase-member`, nothing tells one
   from before the erasure from a new one: it is recorded and can bring a message.
   After a completed `/privacy delete` request the bot compares the time of the join
