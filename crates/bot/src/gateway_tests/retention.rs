@@ -8,7 +8,8 @@ use crate::gateway::ShardState;
 use crate::membership::Membership;
 use tokio::sync::watch;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention, RetentionMode, V12Cutover,
+    handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
+    RetentionMode, V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -734,6 +735,8 @@ fn replay_needed_serial() -> &'static tokio::sync::Mutex<()> {
 mod returns {
     use super::*;
     use crate::retention_runtime_tests::database::RUNTIME_LOCK;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::runtime::Handle;
 
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
@@ -745,14 +748,14 @@ mod returns {
     macro_rules! both_roles {
         ($($scenario:ident)*) => {
             mod configured_server {
-                $(#[tokio::test]
+                $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
                 async fn $scenario() {
                     let _serial = super::RUNTIME_LOCK.lock().await;
                     super::$scenario(super::RETENTION_GUILD).await;
                 })*
             }
             mod second_server {
-                $(#[tokio::test]
+                $(#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
                 async fn $scenario() {
                     let _serial = super::RUNTIME_LOCK.lock().await;
                     super::$scenario(super::SECOND_GUILD).await;
@@ -767,6 +770,8 @@ mod returns {
         a_return_whose_cancellation_failed_is_kept_until_its_replay
         a_return_during_the_run_is_kept
         a_return_after_the_last_statement_is_kept
+        a_return_during_the_last_check_is_kept
+        a_connection_lost_during_the_last_check_keeps_every_server
         a_server_the_bot_cannot_vouch_for_stays_queued
     }
 
@@ -793,6 +798,27 @@ mod returns {
                 Arc::clone(&self.0),
             );
             (job.action)().await.unwrap();
+        }
+
+        /// The job's retention, with `change` on the gateway connection while the
+        /// last check before the commit is under way: right before the look that
+        /// covers [`GONE`], the last server in the queue.
+        async fn retention_while(&self, pool: &PgPool, change: impl AsyncFn() + Send + Sync) {
+            let looks = AtomicUsize::new(0);
+            let look = |guild: &str| {
+                if guild == GONE && looks.fetch_add(1, Ordering::SeqCst) == 1 {
+                    tokio::task::block_in_place(|| Handle::current().block_on(change()));
+                }
+                self.0.confirmed_absent(guild)
+            };
+            run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), look)
+                .await
+                .unwrap();
+            assert!(looks.into_inner() > 1, "the run reached its last check");
+        }
+
+        fn confirms(&self, guild: &str) -> bool {
+            self.0.confirmed_absent(guild)
         }
     }
 
@@ -1148,6 +1174,62 @@ mod returns {
         wait_sequence(&gateway.store, 2).await;
         assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
         assert_eq!(queue(pool).await.len(), 0);
+        assert_unrelated_work_ran(pool).await;
+        stop(gateway, peer, db).await;
+    }
+
+    /// The run holds both queue rows and checks the servers. The first one is back
+    /// before the check is over, and its cancellation waits behind the run.
+    async fn a_return_during_the_last_check_is_kept(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        wait_sequence(&gateway.store, 1).await;
+        let returns = async || {
+            peer.send(at(create(2, false), guild)).await;
+            until("the gateway to see the return", async || {
+                !process.confirms(guild)
+            })
+            .await;
+        };
+        process.retention_while(pool, returns).await;
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await.len(), 0);
+        assert_unrelated_work_ran(pool).await;
+        stop(gateway, peer, db).await;
+    }
+
+    async fn a_connection_lost_during_the_last_check_keeps_every_server(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let removals = queue(pool).await;
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        wait_sequence(&gateway.store, 1).await;
+        let reconnects = async || {
+            peer.send(json!({"op":7,"d":null})).await;
+            until("the gateway to lose its connection", async || {
+                !process.confirms(guild) && !process.confirms(GONE)
+            })
+            .await;
+        };
+        process.retention_while(pool, reconnects).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 3));
+        assert_eq!(
+            queue(pool).await,
+            removals,
+            "both keep their place and time"
+        );
         assert_unrelated_work_ran(pool).await;
         stop(gateway, peer, db).await;
     }
