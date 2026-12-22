@@ -97,8 +97,8 @@ impl TranscriptNotice {
             .find(|notice| notice.period() == period)
     }
 
-    /// The ticket controls' text after the opener mention. Cleanup looks for the
-    /// 90-day text in transcripts that older releases saved, so it is fixed.
+    /// The ticket controls' text after the opener mention. Migration 0514 looks
+    /// for the 90-day sentence in transcripts from older releases.
     #[must_use]
     pub fn opening_text(self) -> String {
         format!(
@@ -151,8 +151,8 @@ pub struct Ticket {
     pub created_at: i64,
     pub closing_started_at: Option<i64>,
     pub closed_at: Option<i64>,
-    /// The shortest notice this ticket is known to have received. `None` is a
-    /// ticket whose notice no release recorded, which means 90 days.
+    /// The shortest notice this ticket was given. `None` is a ticket from a
+    /// release that recorded none, and those all said 90 days.
     pub notice: Option<TranscriptNotice>,
 }
 
@@ -255,7 +255,7 @@ impl Ticket {
         Ok(())
     }
 
-    /// Record a notice Discord accepted. A longer one never replaces a shorter.
+    /// Record a notice. A longer one never replaces a shorter one.
     pub fn record_notice(&mut self, posted: TranscriptNotice) {
         self.notice = Some(self.notice.map_or(posted, |known| known.min(posted)));
     }

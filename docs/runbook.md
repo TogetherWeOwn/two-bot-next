@@ -2640,11 +2640,12 @@ Unsetting the variable or rolling back to the legacy bot after activation restor
 
 Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect, and `tickets.transcript_notice` records it. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
 
-Releases before migration `0514` do not read that column. If you roll back to one:
+Releases before migration `0514` do not read that column, and can post their own 90-day notice in a two-year ticket. If you roll back to one:
 
-- Keep `V12_EFFECTIVE_AT` set. Without it, that release deletes at 90 days the two-year transcripts it captured itself.
+- Keep `V12_EFFECTIVE_AT` set. Tickets no longer depend on it, but every other cohort does.
+- Expect some two-year tickets to refuse to close. The database refuses a close that could break a promise: the transcript shows a 90-day notice, or it was cut short at 1,000 messages or 200,000 characters. That release reopens the ticket after 15 to 20 minutes. Close it after you roll forward. Do not delete the channel by hand, because it holds the only proof of the period.
 - Roll forward before `2027-03-02T10:21:42Z`. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
-- Do not go back to the legacy bot while two-year tickets exist. It deletes its own captures at 90 days.
+- Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
 
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 

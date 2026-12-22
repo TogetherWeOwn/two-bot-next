@@ -428,10 +428,13 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::raw_sql("DROP TABLE ticket_transcripts; DROP TABLE tickets;")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE ticket_transcripts; DROP TABLE tickets;
+             DROP FUNCTION ticket_transcript_keep_promise();",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::raw_sql(include_str!("fixtures/legacy_migrations/0013_tickets.sql"))
             .execute(&mut *tx)
             .await

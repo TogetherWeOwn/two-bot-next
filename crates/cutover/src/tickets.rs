@@ -165,7 +165,7 @@ impl TicketStore {
             .await
     }
 
-    /// Call only with a notice Discord accepted for this ticket.
+    /// Record a notice before it is posted, or once the channel shows it.
     pub async fn record_notice(
         &self,
         id: &str,
@@ -341,29 +341,23 @@ impl TicketStore {
 
     /// Delete each transcript once the period its ticket was promised has passed
     /// since the ticket closed. A ticket without a recorded notice was told 90 days.
-    ///
-    /// Releases before `transcript_notice` store a 90-day `purge_after` for every
-    /// capture, and can repost the 90-day notice in a ticket that was told two
-    /// years. The transcript they save then contains that message, and it wins.
     pub async fn purge_expired(&self, now: i64) -> Result<u64, StoreError> {
         let now = format_iso_millis(now);
         let mut tx = self.pool.begin().await?;
         let expired: Vec<String> = sqlx::query_scalar(
-            "SELECT t.id FROM tickets AS t JOIN ticket_transcripts AS tt ON tt.ticket_id = t.id,
-                 LATERAL (SELECT COALESCE(t.closed_at, tt.created_at)::timestamptz AS closed,
-                     tt.purge_after::timestamptz AS stored) AS w
+            "SELECT t.id FROM tickets AS t JOIN ticket_transcripts AS tt ON tt.ticket_id = t.id
              WHERE tt.guild_id = $1 AND CASE
                  WHEN t.transcript_notice = $3
-                     AND NOT (w.stored <= w.closed + interval '2160 hours' AND position($4 IN tt.content) > 0)
-                 THEN w.closed < (($2::timestamptz AT TIME ZONE 'UTC' - interval '2 years') AT TIME ZONE 'UTC')
-                 ELSE COALESCE(t.closed_at::timestamptz + interval '2160 hours', w.stored) <= $2::timestamptz
+                 THEN COALESCE(t.closed_at, tt.created_at)::timestamptz
+                     < (($2::timestamptz AT TIME ZONE 'UTC' - interval '2 years') AT TIME ZONE 'UTC')
+                 ELSE COALESCE(t.closed_at::timestamptz + interval '2160 hours', tt.purge_after::timestamptz)
+                     <= $2::timestamptz
              END
              ORDER BY t.id FOR UPDATE OF t",
         )
         .bind(&self.guild_id)
         .bind(&now)
         .bind(TranscriptNotice::TwoYears.period())
-        .bind(TranscriptNotice::NinetyDays.opening_text())
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(

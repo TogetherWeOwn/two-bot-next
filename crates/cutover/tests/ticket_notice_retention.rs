@@ -82,14 +82,21 @@ async fn old_release_open(pool: &PgPool, id: &str, created: i64) {
         .bind(id).bind(GUILD).execute(pool).await.unwrap();
 }
 
-async fn old_release_close(pool: &PgPool, id: &str, closed: i64, snapshot: TranscriptSnapshot) {
+async fn old_release_close(
+    pool: &PgPool,
+    id: &str,
+    closed: i64,
+    snapshot: TranscriptSnapshot,
+) -> Result<(), sqlx::Error> {
+    let mut tx = pool.begin().await?;
     sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, claimed_by, content, message_count, created_at, purge_after) VALUES ($1, $2, $1, $1, NULL, $3, $4, $5, $6)")
         .bind(id).bind(GUILD).bind(snapshot.content).bind(snapshot.message_count)
         .bind(format_iso_millis(closed)).bind(format_iso_millis(closed + 90 * DAY))
-        .execute(pool).await.unwrap();
+        .execute(&mut *tx).await?;
     sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = NULL, status = 'closed', closing_started_at = $3, closed_at = $4 WHERE guild_id = $2 AND id = $1")
         .bind(id).bind(GUILD).bind(format_iso_millis(closed - 1)).bind(format_iso_millis(closed))
-        .execute(pool).await.unwrap();
+        .execute(&mut *tx).await?;
+    tx.commit().await
 }
 
 /// `v12` is that release's `V12_EFFECTIVE_AT`.
@@ -215,9 +222,13 @@ async fn a_rollback_neither_removes_two_year_transcripts_early_nor_rewrites_a_pr
     open(&tickets, "ours", Some(TwoYears)).await;
     close(&tickets, "ours", closed, said("hello")).await;
     open(&tickets, "theirs", Some(TwoYears)).await;
-    old_release_close(db.pool(), "theirs", closed, said("hello")).await;
+    old_release_close(db.pool(), "theirs", closed, said("hello"))
+        .await
+        .unwrap();
     open(&tickets, "told-90", None).await;
-    old_release_close(db.pool(), "told-90", closed, said(OLD_NOTICE)).await;
+    old_release_close(db.pool(), "told-90", closed, said(OLD_NOTICE))
+        .await
+        .unwrap();
 
     let overdue = closed + 100 * DAY;
     assert_eq!(old_release_purge(db.pool(), overdue, Some(V12)).await, 0);
@@ -227,32 +238,82 @@ async fn a_rollback_neither_removes_two_year_transcripts_early_nor_rewrites_a_pr
     let last = at("2029-01-10T00:00:00.000Z");
     assert_eq!(old_release_purge(db.pool(), last, Some(V12)).await, 0);
     assert_eq!(tickets.purge_expired(last).await.unwrap(), 0);
-    // Without V12_EFFECTIVE_AT the old release trusts `purge_after` alone, so it
-    // honors only what this release captured.
-    assert_eq!(old_release_purge(db.pool(), last - 1, None).await, 1);
-    assert!(tickets.transcript_exists("ours").await.unwrap());
+    // Without V12_EFFECTIVE_AT the old release trusts `purge_after` alone.
+    assert_eq!(old_release_purge(db.pool(), last - 1, None).await, 0);
+    assert_eq!(tickets.purge_expired(last + 1).await.unwrap(), 2);
     db.close().await.unwrap();
 }
 
 /// After a restart the old release posts its 90-day controls again when the
-/// first ones are out of its view.
+/// first ones are out of its view. Its close then deletes the channel, so a
+/// transcript that shows that notice, or that was cut short, must not settle a
+/// two-year ticket. Refusing it keeps the ticket for the next release.
 #[tokio::test]
-async fn a_90_day_notice_reposted_during_a_rollback_wins_over_the_two_year_one() {
+async fn an_old_release_cannot_close_a_two_year_ticket_it_may_have_told_90_days() {
     let Some(db) = database().await else { return };
     let tickets = store(db.pool(), GUILD);
     let closed = at("2027-01-10T00:00:00.000Z");
-    open(&tickets, "reposted", Some(TwoYears)).await;
-    old_release_close(db.pool(), "reposted", closed, said(OLD_NOTICE)).await;
-    // A quoted notice is not a posted one. This release also checks the author at
-    // close, so there even an exact copy changes nothing.
-    open(&tickets, "quoted", Some(TwoYears)).await;
-    let quote = OLD_NOTICE.replace('\n', "\n> ");
-    old_release_close(db.pool(), "quoted", closed, said(&format!("> {quote}"))).await;
-    open(&tickets, "copied", Some(TwoYears)).await;
-    close(&tickets, "copied", closed + DAY, said(OLD_NOTICE)).await;
-    expires_right_after(&tickets, "reposted", closed + 90 * DAY - 1).await;
-    expires_right_after(&tickets, "quoted", at("2029-01-10T00:00:00.000Z")).await;
-    expires_right_after(&tickets, "copied", at("2029-01-11T00:00:00.000Z")).await;
+    let cut = TranscriptSnapshot {
+        content: "hello\n[transcript truncated]".into(),
+        message_count: 1000,
+    };
+    for (id, snapshot, notice) in [
+        ("reposted", said(OLD_NOTICE), NinetyDays),
+        ("cut", cut.clone(), NinetyDays),
+        ("cut-2y", cut.clone(), TwoYears),
+    ] {
+        open(&tickets, id, Some(TwoYears)).await;
+        let begun = tickets.begin_close(id, closed - 1).await.unwrap();
+        let refused = old_release_close(db.pool(), id, closed, snapshot.clone()).await;
+        let code = refused.unwrap_err().into_database_error().unwrap();
+        assert_eq!(code.code().as_deref(), Some("55000"), "{id}");
+        assert_eq!(tickets.get(id).await.unwrap().unwrap(), begun);
+
+        // That release reopens the ticket. The next one reads the channel.
+        tickets.reopen_interrupted(id, closed - 1).await.unwrap();
+        tickets.record_notice(id, notice).await.unwrap();
+        close(&tickets, id, closed + DAY, snapshot).await;
+        let last = match notice {
+            NinetyDays => closed + 91 * DAY - 1,
+            TwoYears => at("2029-01-11T00:00:00.000Z"),
+        };
+        expires_right_after(&tickets, id, last).await;
+    }
+    // The old release still closes every other ticket.
+    for (id, notice) in [("none", None), ("told-90", Some(NinetyDays))] {
+        open(&tickets, id, notice).await;
+        old_release_close(db.pool(), id, closed, cut.clone())
+            .await
+            .unwrap();
+        expires_right_after(&tickets, id, closed + 90 * DAY - 1).await;
+    }
+    db.close().await.unwrap();
+}
+
+/// The database and this release compute one two-year deadline.
+#[tokio::test]
+async fn an_old_release_saves_a_two_year_transcript_with_its_real_deadline() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    for closed in [
+        "2026-12-22T01:02:03.004Z",
+        "2027-03-01T00:00:00.000Z",
+        "2028-02-28T23:59:59.999Z",
+        "2028-02-29T00:00:00.000Z",
+        "2028-02-29T23:59:59.999Z",
+    ] {
+        open(&tickets, closed, Some(TwoYears)).await;
+        old_release_close(db.pool(), closed, at(closed), said("hello"))
+            .await
+            .unwrap();
+        let purge_after: String =
+            sqlx::query_scalar("SELECT purge_after FROM ticket_transcripts WHERE ticket_id = $1")
+                .bind(closed)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(at(&purge_after), TwoYears.deadline(at(closed)), "{closed}");
+    }
     db.close().await.unwrap();
 }
 
@@ -275,7 +336,9 @@ async fn the_recorded_close_wins_over_the_capture_time_when_both_exist() {
     }
     for (id, notice) in [("crashed-90", None), ("crashed-2y", Some(TwoYears))] {
         open(&tickets, id, notice).await;
-        old_release_close(db.pool(), id, captured, said("hello")).await;
+        old_release_close(db.pool(), id, captured, said("hello"))
+            .await
+            .unwrap();
         sqlx::query("UPDATE tickets SET status = 'closing', closed_at = NULL WHERE id = $1")
             .bind(id)
             .execute(db.pool())

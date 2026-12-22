@@ -1130,11 +1130,13 @@ impl TicketRuntime {
             }
         };
         self.store.record_channel(&ticket.id, &channel).await?;
-        self.store.activate(&ticket.id, &channel).await?;
         let notice = match self.cutover.active_at(OffsetDateTime::now_utc()) {
             Some(_) => TranscriptNotice::TwoYears,
             None => TranscriptNotice::NinetyDays,
         };
+        // Before the post, so a crash never leaves a posted notice unrecorded.
+        self.store.record_notice(&ticket.id, notice).await?;
+        self.store.activate(&ticket.id, &channel).await?;
         let controls = TicketMessage::Controls {
             opener_id: opener,
             notice,
@@ -1145,10 +1147,6 @@ impl TicketRuntime {
                 .await?;
             self.cleanup(&ticket.id, &channel).await?;
             return Err(error.into());
-        }
-        if let Err(error) = self.store.record_notice(&ticket.id, notice).await {
-            let error_class = Failure::from(error).class();
-            tracing::warn!(ticket_id = %ticket.id, ?error_class, "ticket notice not recorded; recovery reads it from the channel");
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
     }
@@ -1181,20 +1179,46 @@ impl TicketRuntime {
         }
     }
 
-    /// Record the notice the ticket channel shows, unless it adds nothing.
-    async fn reconcile_notice(
-        &self,
-        mut ticket: Ticket,
-        stated: Option<TranscriptNotice>,
-    ) -> Result<Ticket> {
-        let recorded = ticket.notice;
-        if let Some(stated) = stated {
-            ticket.record_notice(stated);
-            if ticket.notice != recorded {
-                return Ok(self.store.record_notice(&ticket.id, stated).await?);
-            }
+    /// Return the period this ticket was promised, after reading its channel.
+    /// After a rollback, an older release can post its own 90-day controls in a
+    /// ticket that was told two years, and records nothing. This release reads
+    /// the channel before it states two years again, so the newest controls
+    /// settle the period, however many messages follow them.
+    async fn settle_notice(&self, ticket: &Ticket, channel: &str) -> Result<TranscriptNotice> {
+        if ticket.promised() == TranscriptNotice::NinetyDays {
+            return Ok(TranscriptNotice::NinetyDays);
         }
-        Ok(ticket)
+        let bot = self.bot_id()?;
+        let mut before = None;
+        loop {
+            let page = self
+                .executor
+                .fetch_channel_messages(
+                    channel,
+                    before.map(|id: u64| id.to_string()).as_deref(),
+                    100,
+                )
+                .await?;
+            match stated_notice(&bot, &page)? {
+                Some(TranscriptNotice::NinetyDays) => {
+                    let shorter = TranscriptNotice::NinetyDays;
+                    self.store.record_notice(&ticket.id, shorter).await?;
+                    return Ok(shorter);
+                }
+                Some(TranscriptNotice::TwoYears) => return Ok(TranscriptNotice::TwoYears),
+                None if page.len() < 100 => return Ok(TranscriptNotice::TwoYears),
+                None => {}
+            }
+            let mut oldest = u64::MAX;
+            for message in &page {
+                let id = message["id"].as_str().ok_or(Failure::InvalidEvidence)?;
+                oldest = oldest.min(valid_id(id)?);
+            }
+            if before.is_some_and(|cursor| oldest >= cursor) {
+                return Err(Failure::InvalidEvidence);
+            }
+            before = Some(oldest);
+        }
     }
 
     /// Runs the full close workflow and returns the transcript truncation
@@ -1219,6 +1243,7 @@ impl TicketRuntime {
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingHistoryAccess)))?;
         member_overwrite(&doc, &ticket.opener_id)
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingOpenerAccess)))?;
+        let notice = self.settle_notice(ticket, channel).await?;
         let ticket = self
             .store
             .begin_close(&ticket.id, now_millis_for_test())
@@ -1230,11 +1255,7 @@ impl TicketRuntime {
             .ok_or(Failure::InvalidEvidence)?;
         self.set_writes(&doc, channel, &ticket.opener_id, false)
             .await?;
-        let (snapshot, truncated, stated) = self.capture_history(channel).await?;
-        let notice = self
-            .reconcile_notice(ticket.clone(), stated)
-            .await?
-            .promised();
+        let (snapshot, truncated) = self.capture_history(channel).await?;
         self.store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
@@ -1345,14 +1366,10 @@ impl TicketRuntime {
         Ok(())
     }
 
-    /// Returns the snapshot, whether it was truncated, and the notice that the
-    /// captured messages show.
     pub(crate) async fn capture_history(
         &self,
         channel: &str,
-    ) -> Result<(TranscriptSnapshot, bool, Option<TranscriptNotice>)> {
-        let bot = self.bot_id()?;
-        let mut stated = None;
+    ) -> Result<(TranscriptSnapshot, bool)> {
         let mut before: Option<String> = None;
         let mut capture = history::HistoryCapture::default();
         let mut pages = 0;
@@ -1365,7 +1382,6 @@ impl TicketRuntime {
             if page.len() > 100 {
                 return Err(Failure::InvalidEvidence);
             }
-            stated = stated.into_iter().chain(stated_notice(&bot, &page)).min();
             let count = page.len();
             let mut page = page
                 .into_iter()
@@ -1408,8 +1424,7 @@ impl TicketRuntime {
             }
             before = Some(floor.ok_or(Failure::InvalidEvidence)?.to_string());
         }
-        let (snapshot, truncated) = capture.finish();
-        Ok((snapshot, truncated, stated))
+        Ok(capture.finish())
     }
 
     async fn cleanup(&self, id: &str, channel: &str) -> Result<()> {
@@ -1745,14 +1760,14 @@ impl TicketRuntime {
         {
             return Err(Failure::InvalidEvidence);
         }
+        let notice = self.settle_notice(ticket, channel).await?;
         let messages = self
             .executor
             .fetch_channel_messages(channel, None, 50)
             .await?;
-        let stated = stated_notice(&self.bot_id()?, &messages);
-        let (_, isolated) = panels_with_isolation(messages)?;
-        if stated.is_some() {
-            self.reconcile_notice(ticket.clone(), stated).await?;
+        let (panels, isolated) = panels_with_isolation(messages)?;
+        let bot = self.bot_id()?;
+        if panels.iter().any(|message| is_controls(&bot, message)) {
             return Ok(());
         }
         if isolated > 0 {
@@ -1763,11 +1778,9 @@ impl TicketRuntime {
                 channel,
                 TicketMessage::Controls {
                     opener_id: &ticket.opener_id,
-                    notice: ticket.promised(),
+                    notice,
                 },
             )
-            .await?;
-        self.reconcile_notice(ticket.clone(), Some(ticket.promised()))
             .await?;
         Ok(())
     }
@@ -1933,21 +1946,25 @@ fn panels_with_isolation(messages: Vec<Value>) -> Result<(Vec<PanelMessage>, u64
     Ok((out, skipped))
 }
 
-/// The shortest period that the ticket controls this bot posted state. Members
-/// cannot post controls, so quoting a notice changes nothing.
-fn stated_notice(bot: &str, messages: &[Value]) -> Option<TranscriptNotice> {
-    messages
+/// Members cannot post controls, so quoting a notice changes nothing.
+fn is_controls(bot: &str, message: &PanelMessage) -> bool {
+    message.author_id == bot
+        && [TICKET_CLAIM_ID, TICKET_CLOSE_ID]
+            .iter()
+            .all(|control| message.custom_ids.iter().any(|id| id == control))
+}
+
+/// The shortest period that this bot's controls on one page state.
+fn stated_notice(bot: &str, page: &[Value]) -> Result<Option<TranscriptNotice>> {
+    let stated = page
         .iter()
         .filter(|message| {
-            parse_panel_message(message).is_some_and(|(panel, _)| {
-                panel.author_id == bot
-                    && [TICKET_CLAIM_ID, TICKET_CLOSE_ID]
-                        .iter()
-                        .all(|control| panel.custom_ids.iter().any(|id| id == control))
-            })
+            parse_panel_message(message).is_some_and(|(panel, _)| is_controls(bot, &panel))
         })
-        .map(|message| TranscriptNotice::read(message["content"].as_str().unwrap_or_default()))
-        .min()
+        .map(|message| message["content"].as_str().map(TranscriptNotice::read))
+        .collect::<Option<Vec<_>>>()
+        .ok_or(Failure::InvalidEvidence)?;
+    Ok(stated.into_iter().min())
 }
 
 fn boot_deployment(
