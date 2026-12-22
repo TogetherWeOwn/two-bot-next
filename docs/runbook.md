@@ -1821,7 +1821,8 @@ that is above 0:
 
 - `guild_purges_unconfirmed`: see [retention purge unconfirmed](#alert-retention-purge-unconfirmed).
 - `guild_purges_deferred`: member deletions or a hold must finish first.
-- `guild_purges_failed`: the purge hit an error or a schema gap.
+- `guild_purges_failed`: the purge hit an error or a schema gap, or the run
+  [could not write it down](#alert-retention-alert-unrecorded) and did not try it.
 
 If all three are 0, the run finished the purge late or a return cancelled it. That
 purge has no queue row any more. A row for the same server belongs to a newer
@@ -1850,6 +1851,29 @@ First response: read the `retention_run` log line of that run:
 
 Escalate at once. Never change `requested_at`.
 
+#### Alert: retention alert unrecorded
+
+`two_bot_retention_alert_unrecorded` is 1. The last retention run could not store what
+needs a review, so the webhook has nothing to send. The purge alerts above can clear
+before anyone has looked. This alert fires on the first sample above 0. It clears after
+a run that stored everything, also what earlier runs left behind.
+
+First response:
+
+1. Read every `retention_run` line since the last run without this problem, also from
+   before a restart. If `guild_purges_unconfirmed` or `guild_purges_overdue` was above
+   0, the responsible person reviews it now, even if both are 0 by now.
+2. Find the cause in the line `retention alert not recorded`. If it is missing, the job
+   ran into its timeout. Look for a missing table or grant, a lock, or a database that
+   is out of reach.
+3. Repair that. The next run raises the missing alert by itself.
+
+Never delete rows from `retention_purge_checks`. They are what the next run needs. If
+the run cannot write to that table either, it purges no server until it can. Member
+deletions and expiry go on.
+
+Escalate when the alert is still active after an hour.
+
 #### Who gets the retention alerts
 
 Two routes exist, and neither reaches a person today.
@@ -1869,6 +1893,7 @@ The routes share only the bot, so each shows when the other fails:
 
 | What is down | What still shows it |
 | --- | --- |
+| The tables of the webhook alerts | The Worker raises `retention_alert_unrecorded` within about a minute of the run, from the bot's memory. |
 | The webhook receiver | The alert stays in `retention_alerts`. After three failed passes the Worker raises `job_consecutive_failures:retention_alerts`. |
 | Everyone behind the receiver | The bot cannot see this. The Worker alert for the purge stays active until the purge is settled. An active alert without a review means that nobody was reached. |
 | The bot or its database | `metrics_scrape_lost`, or `job_consecutive_failures:retention`. |
@@ -3295,12 +3320,28 @@ the `retention_alerts` job does not exist and nothing is sent. Alerts are kept e
 way.
 
 A retention run raises an alert when a server purge is newly held or newly past its
-72 hours. It does this right after it commits, from what is still stored: the purge
-queue, and the deadlines of finished purges in `retention_finished_purges`. A row
-there has no server and goes away as soon as it is judged. If the bot stops first, or
-the alert cannot be stored, the next run raises it. Nothing then shows when the purge
-finished, so it counts as late if its 72 hours are over by that run. If a deadline
-cannot be stored, the purge is undone and stays queued with its original time.
+72 hours.
+
+1. Before the run asks whether the bot is gone, it writes down every queued purge in
+   `retention_purge_checks`. A row has a random name for the removal and no server.
+2. Right after the commit, or after a failure, one statement stores the alert and
+   updates those rows. A row goes away once its purge has left the queue and its alert
+   is stored.
+3. If the bot stops in between, or the alert cannot be stored, the rows stay. The next
+   run raises the alert, even if the bot is back or the purge is finished by then.
+
+If the first step fails, the run asks nothing and purges no server. If it cannot note
+that a purge finished, it undoes that purge. Both stay queued with their original time.
+[Retention alert unrecorded](#alert-retention-alert-unrecorded) shows the first case
+and every alert that could not be stored.
+
+An alert can be one too many. An answer that was lost counts as unconfirmed. A purge
+that finished right before the bot stopped counts as late if its 72 hours are over by
+the next run. Two runs at the same time can both raise an alert.
+
+Two cases raise none. In the first, the run could not write the purge down and the bot
+returned before a later run could. Only the Worker alerts and the log show it. In the
+second, the 72 hours passed and the bot returned before the next run looked.
 
 The job looks for alerts every minute. It repeats each one every minute until the
 receiver accepts it, and then deletes the row. A pass sends at most four, the longest
@@ -3377,9 +3418,9 @@ Never send an alert by hand or put a deleted row back. Never change an ID, a cou
 `created_at`, and never change `enqueued_at` in the purge queue. The deadline stays 72
 hours after the removal.
 
-An archive restore keeps the `retention_alerts` rows of the target. The restored
-purges raise their alerts again under new IDs, because their data is back and must be
-purged again.
+An archive restore keeps the `retention_alerts` and `retention_purge_checks` rows of the
+target. The restored purges raise their alerts again under new IDs, because their data
+is back and must be purged again.
 
 ### Published-event promotion webhook
 

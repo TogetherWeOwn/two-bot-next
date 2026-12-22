@@ -176,6 +176,7 @@ export const RULES: readonly RuleDef[] = [
   { id: "retention_purge_unconfirmed", summary: `server purge held because the bot may be in the server`, runbook: "runbook.md#alert-retention-purge-unconfirmed" },
   { id: "retention_purge_overdue", summary: `server purge past its 72 h deadline`, runbook: "runbook.md#alert-retention-purge-overdue" },
   { id: "retention_deletion_overdue", summary: `member deletion request past its 72 h deadline`, runbook: "runbook.md#alert-retention-deletion-overdue" },
+  { id: "retention_alert_unrecorded", summary: `retention run could not store its alert`, runbook: "runbook.md#alert-retention-alert-unrecorded" },
 ];
 
 export const RUNBOOK_BASE_URL = "https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/";
@@ -1244,6 +1245,7 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     ["retention_purge_unconfirmed", gauge("two_bot_retention_guild_purges_unconfirmed")],
     ["retention_purge_overdue", gauge("two_bot_retention_guild_purges_overdue")],
     ["retention_deletion_overdue", gauge("two_bot_retention_deletions_overdue")],
+    ["retention_alert_unrecorded", gauge("two_bot_retention_alert_unrecorded")],
   ] as const) {
     const count = exactSeries(rows, {});
     if (count === undefined ? prev.firing.includes(rule) : count > 0) firing.push(rule);

@@ -9,15 +9,22 @@ CREATE TABLE retention_alerts (
     CHECK (guild_purges_unconfirmed > 0 OR guild_purges_overdue > 0)
 );
 
--- The deadline of each server purge that a run finished, without the server. Only a
--- look after the commit can tell whether the purge was late. That look deletes the
--- row, and adds the alert first if it was.
-CREATE TABLE retention_finished_purges (
-    due_at TIMESTAMPTZ NOT NULL
-);
-
--- Which alert already covers a queued purge.
--- Rollback: older builds ignore both tables and both columns.
+-- A random name for each removal, so that the table below needs no server.
+-- Rollback: older builds ignore this column and both tables.
 ALTER TABLE retention_guild_purge_queue
-    ADD COLUMN alerted_unconfirmed BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN alerted_overdue BOOLEAN NOT NULL DEFAULT FALSE;
+    ADD COLUMN removal_id UUID NOT NULL DEFAULT gen_random_uuid();
+
+-- What the retention runs found out about each removal. A run adds the row before it
+-- asks whether the bot is gone, so an answer that is lost leaves a trace. The row
+-- outlives the queued purge until every alert that it calls for is stored.
+CREATE TABLE retention_purge_checks (
+    removal_id UUID PRIMARY KEY,
+    -- Infinity once the purge finished on time.
+    due_at TIMESTAMPTZ NOT NULL,
+    finished BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Could the bot still have been in the server? 'asked' until the run stores its
+    -- answer. 'yes' calls for an alert.
+    unconfirmed TEXT NOT NULL CHECK (unconfirmed IN ('no', 'asked', 'yes', 'alerted')),
+    -- Did the 72 hours pass? 'yes' calls for an alert.
+    overdue TEXT NOT NULL CHECK (overdue IN ('no', 'yes', 'alerted'))
+);

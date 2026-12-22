@@ -983,6 +983,8 @@ struct Values {
     retention_replay_needed: u64,
     /// `None` until the first retention run, so a restart cannot read as recovered.
     retention_backlog: Option<RetentionBacklog>,
+    /// `None` until the first run that may raise an alert has ended.
+    retention_alert_unrecorded: Option<bool>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1839,6 +1841,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_backlog = Some(backlog);
+    }
+
+    /// Could the last retention run not store its alert? The database keeps no trace of
+    /// that, so this must not depend on it.
+    pub fn set_retention_alert_unrecorded(&self, unrecorded: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_alert_unrecorded = Some(unrecorded);
     }
 
     /// One auxiliary leveling drain skipped for a missing table or grant.
@@ -3064,6 +3076,10 @@ impl Metrics {
             ] {
                 scalar(&mut out, name, "gauge", count);
             }
+        }
+        if let Some(unrecorded) = values.retention_alert_unrecorded {
+            let name = "two_bot_retention_alert_unrecorded";
+            scalar(&mut out, name, "gauge", u64::from(unrecorded));
         }
         scalar(
             &mut out,
@@ -4482,7 +4498,7 @@ mod tests {
         let gauges = |metrics: &Metrics| -> Vec<String> {
             let text = metrics.render(None);
             let gauge = |line: &&str| {
-                ["guild_purges", "deletions"]
+                ["guild_purges", "deletions", "alert"]
                     .iter()
                     .any(|name| line.starts_with(&format!("two_bot_retention_{name}_")))
             };
@@ -4495,12 +4511,15 @@ mod tests {
             guild_purges_overdue: 2,
             deletions_overdue: 1,
         });
+        assert_eq!(gauges(&metrics).len(), 3);
+        metrics.set_retention_alert_unrecorded(true);
         assert_eq!(
             gauges(&metrics),
             [
                 "two_bot_retention_guild_purges_unconfirmed 3",
                 "two_bot_retention_guild_purges_overdue 2",
                 "two_bot_retention_deletions_overdue 1",
+                "two_bot_retention_alert_unrecorded 1",
             ]
         );
     }

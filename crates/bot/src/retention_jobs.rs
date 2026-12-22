@@ -138,6 +138,16 @@ pub(crate) fn pool_from_url(url: &str) -> Result<PgPool, ErrorClass> {
         .map_err(|_| ErrorClass::Configuration)
 }
 
+/// Whether a run could not store its alert. Reported when the run ends, and also when
+/// the job's timeout or a panic ends it.
+struct AlertUnrecorded(bool);
+
+impl Drop for AlertUnrecorded {
+    fn drop(&mut self) {
+        metrics::global().set_retention_alert_unrecorded(self.0);
+    }
+}
+
 /// The supervised retention job: fixed-phase [`CADENCE`], jittered start,
 /// per-attempt [`TIMEOUT`], panic-isolated by the supervisor like every job.
 /// The real action calls the existing cutover retention operation; every
@@ -184,7 +194,16 @@ pub(crate) fn job_with_cutover(
                         deletions_overdue: report.deletions_overdue,
                     });
                 };
-                let report = retention.await.map_err(|err| {
+                // A dry run raises no alert, so it has nothing to say here.
+                let unrecorded = (mode == RetentionMode::Execute).then_some(AlertUnrecorded(true));
+                let retention = retention.await;
+                if let Some(mut unrecorded) = unrecorded {
+                    unrecorded.0 = match &retention {
+                        Ok(report) => report.alert_unrecorded,
+                        Err(err) => err.alert_unrecorded(),
+                    };
+                }
+                let report = retention.map_err(|err| {
                     // No later run can count what this one finished late.
                     if let Some(report) = err.settled() {
                         publish(report);

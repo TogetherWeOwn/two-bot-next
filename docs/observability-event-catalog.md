@@ -333,6 +333,7 @@ re-baseline, missing family is no window). Full semantics live in
 | `two_bot_retention_guild_purges_unconfirmed` | Queued server purges that the last retention run held because the bot may be in the server. Gauge set by `crates/bot/src/retention_jobs.rs`; absent until the first completed run |
 | `two_bot_retention_guild_purges_overdue` | Server purges that passed their 72 hours before the last retention run committed its deletions, even if it finished them. Gauge, set and absent like its sibling |
 | `two_bot_retention_deletions_overdue` | Member deletion requests that passed their 72 hours before the last retention run committed its deletions, even if it completed them. Gauge, set and absent like its siblings |
+| `two_bot_retention_alert_unrecorded` | `1` if the last execute run could not store what needs a review, also when it failed or timed out. Gauge set by `crates/bot/src/retention_jobs.rs`; absent until the first execute run |
 
 ## Containment store error series
 
@@ -424,6 +425,7 @@ is the single shared spelling also pinned in `evidence.rs`
 | `retention_purge_unconfirmed` | `two_bot_retention_guild_purges_unconfirmed` (optional scrape input) | Pages while a retention run holds a server purge because the bot may be in the server; a valid 0 clears, missing/invalid holds |
 | `retention_purge_overdue` | `two_bot_retention_guild_purges_overdue` (optional scrape input) | Pages while a server purge is past its 72-hour deadline; a valid 0 clears, missing/invalid holds |
 | `retention_deletion_overdue` | `two_bot_retention_deletions_overdue` (optional scrape input) | Pages while a member deletion request is past its 72-hour deadline; a valid 0 clears, missing/invalid holds |
+| `retention_alert_unrecorded` | `two_bot_retention_alert_unrecorded` (optional scrape input) | Pages while the last retention run could not store its alert, even if nothing is held or overdue any more; a valid 0 clears, missing/invalid holds |
 | `voice_dispatch_timeouts` | `two_bot_voice_dispatch_timeouts_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per over-budget turn); the turn ran to completion and the queue keeps its retries; baseline, restart and gap semantics mirror `retention_replay_needed` |
 | `voice_watchdog_stucks` | `two_bot_voice_watchdog_stucks_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per 120 s stuck window); baseline, restart and gap semantics mirror `retention_replay_needed` |
 | `voice_halt_recoveries` | `two_bot_voice_halt_recoveries_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per covered store halt, including brief halt/recover cycles the sampled halt latch never shows; Discord-401 halts never count); baseline, restart and gap semantics mirror `retention_replay_needed` |

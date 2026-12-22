@@ -605,6 +605,78 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
     db.close().await.unwrap();
 }
 
+/// The database keeps no trace of an alert that it cannot store. The gauge does, also
+/// when the next run finds nothing wrong, until a run stores it.
+#[tokio::test]
+async fn runtime_reports_an_alert_that_it_could_not_store() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let sql = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let unrecorded = || {
+        let text = two_bot_core::metrics::global().render(None);
+        let gauge = |line: &str| {
+            line.strip_prefix("two_bot_retention_alert_unrecorded ")?
+                .parse()
+                .ok()
+        };
+        text.lines().find_map(gauge)
+    };
+    let alerts = async || -> Vec<(i64, i64)> {
+        sqlx::query_as(
+            "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    sql("ALTER TABLE retention_alerts RENAME TO missing").await;
+    let (result, logs) = tick_unconfirmed(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    assert!(logs.contains("retention alert not recorded"));
+    assert_eq!(
+        (backlog_gauges(), unrecorded()),
+        (["1", "0", "0"].map(String::from), Some(1))
+    );
+
+    sql("DELETE FROM retention_guild_purge_queue").await;
+    for mode in [RetentionMode::Execute, RetentionMode::DryRun] {
+        tick(pool, mode).await.0.unwrap();
+        assert_eq!(
+            (backlog_gauges(), unrecorded()),
+            (["0", "0", "0"].map(String::from), Some(1))
+        );
+    }
+    sql("ALTER TABLE missing RENAME TO retention_alerts").await;
+    for _ in 0..2 {
+        tick(pool, RetentionMode::Execute).await.0.unwrap();
+        assert_eq!((alerts().await, unrecorded()), (vec![(1, 0)], Some(0)));
+    }
+
+    // The job's timeout stops a run that waits for the table.
+    let mut lock = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE retention_purge_checks")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let job = crate::retention_jobs::job(pool.clone(), RetentionMode::Execute, Arc::default());
+    let run = tokio::time::timeout(Duration::from_millis(300), (job.action)());
+    run.await.unwrap_err();
+    assert_eq!(unrecorded(), Some(1));
+    lock.rollback().await.unwrap();
+    tick(pool, RetentionMode::Execute).await.0.unwrap();
+    assert_eq!(unrecorded(), Some(0));
+
+    // The database is out of reach.
+    let gone = PgPool::connect_lazy_with(pool.connect_options().as_ref().clone());
+    gone.close().await;
+    tick(&gone, RetentionMode::Execute).await.0.unwrap_err();
+    assert_eq!(unrecorded(), Some(1));
+    assert_eq!(alerts().await, [(1, 0)], "still one alert");
+    db.close().await.unwrap();
+}
+
 /// The purge and the request are settled before raw expiry starts, so its failure
 /// must not hide what they reported.
 #[tokio::test]

@@ -132,6 +132,7 @@ async fn deletions_go_on_when_no_alert_can_be_recorded() {
     let report = run(pool).await;
     assert_eq!(report.deletions_completed, 1);
     assert_eq!(report.guild_purges_unconfirmed, 1);
+    assert!(report.alert_unrecorded);
     let queued: Vec<String> =
         sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue")
             .fetch_all(pool)
@@ -147,35 +148,80 @@ async fn deletions_go_on_when_no_alert_can_be_recorded() {
     db.close().await.unwrap();
 }
 
-/// A purge without a trace of its deadline could never be found late.
+/// A purge that nobody wrote down could end late, or be held, without a trace.
 #[tokio::test]
-async fn a_purge_waits_while_its_deadline_cannot_be_stored() {
+async fn a_purge_waits_while_nothing_can_be_written_about_it() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    const QUEUED: &str = "SELECT enqueued_at::text FROM retention_guild_purge_queue";
-    removed(pool, LEFT, "-1 minute").await;
-    request_user_deletion(pool, HELD, "444444444444444444")
-        .await
-        .unwrap();
-    let since: String = sqlx::query_scalar(QUEUED).fetch_one(pool).await.unwrap();
-    sqlx::query("ALTER TABLE retention_finished_purges RENAME TO missing")
-        .execute(pool)
-        .await
-        .unwrap();
-    let report = run(pool).await;
-    assert_eq!(report.deletions_completed, 1);
-    assert_eq!(report.guild_purges_failed, 1);
-    assert_eq!(report.guild_purges_overdue, 1);
-    let still: String = sqlx::query_scalar(QUEUED).fetch_one(pool).await.unwrap();
-    assert_eq!(still, since, "the original time is kept");
+    const QUEUED: &str = "SELECT array_agg(enqueued_at::text ORDER BY guild_id)
+                          FROM retention_guild_purge_queue";
+    execute(
+        pool,
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN RAISE EXCEPTION ''refused''; END'",
+    )
+    .await;
+    // Refuse to say that the run asks, and then only that the purge finished.
+    for (refuse, asks) in [
+        ("BEFORE INSERT ON retention_purge_checks", false),
+        ("BEFORE UPDATE OF finished ON retention_purge_checks", true),
+    ] {
+        removed(pool, HELD, "71 hours").await;
+        removed(pool, LEFT, "-1 minute").await;
+        request_user_deletion(pool, HELD, "444444444444444444")
+            .await
+            .unwrap();
+        let since: Vec<String> = sqlx::query_scalar(QUEUED).fetch_one(pool).await.unwrap();
+        let refuse =
+            format!("CREATE TRIGGER refuse {refuse} FOR EACH STATEMENT EXECUTE FUNCTION refuse()");
+        sqlx::raw_sql(sqlx::AssertSqlSafe(refuse))
+            .execute(pool)
+            .await
+            .unwrap();
+        let report = run(pool).await;
+        assert_eq!(report.deletions_completed, 1);
+        assert_eq!(report.guild_purges_unconfirmed, u64::from(asks));
+        assert_eq!(report.guild_purges_failed, 2 - u64::from(asks));
+        assert_eq!(report.guild_purges_overdue, 1);
+        assert_eq!(report.alert_unrecorded, !asks);
+        let still: Vec<String> = sqlx::query_scalar(QUEUED).fetch_one(pool).await.unwrap();
+        assert_eq!(still, since, "the original times are kept");
 
-    sqlx::query("ALTER TABLE missing RENAME TO retention_finished_purges")
-        .execute(pool)
-        .await
-        .unwrap();
-    assert_eq!(raised(pool).await, [(0, 1)], "the next run finishes it");
-    let queued = sqlx::query_scalar::<_, String>(QUEUED).fetch_optional(pool);
-    assert_eq!(queued.await.unwrap(), None);
+        execute(pool, "DROP TRIGGER refuse ON retention_purge_checks").await;
+        assert!(!run(pool).await.alert_unrecorded);
+        assert_eq!(after_clean_runs(pool).await, [(1, 1)]);
+    }
+    db.close().await.unwrap();
+}
+
+/// The run wrote down what it asks about before this server was removed.
+#[tokio::test]
+async fn a_removal_during_a_run_waits_for_the_next_one() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    removed(pool, LEFT, "71 hours").await;
+    execute(
+        pool,
+        "CREATE FUNCTION remove_another() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN INSERT INTO retention_guild_purge_queue (guild_id)
+                    VALUES (''111111111111111111''); RETURN NULL; END';
+         CREATE TRIGGER remove_another AFTER INSERT ON retention_purge_checks
+             FOR EACH STATEMENT EXECUTE FUNCTION remove_another()",
+    )
+    .await;
+    assert_eq!(run(pool).await.guild_purges_unconfirmed, 0);
+    let queued: Vec<String> =
+        sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue")
+            .fetch_all(pool)
+            .await
+            .unwrap();
+    assert_eq!(queued, [HELD]);
+    execute(
+        pool,
+        "DROP TRIGGER remove_another ON retention_purge_checks",
+    )
+    .await;
+    assert_eq!(raised(pool).await, [(1, 0)]);
     db.close().await.unwrap();
 }
 
@@ -252,7 +298,7 @@ async fn an_alert_that_could_not_be_stored_outlives_its_cause() {
     for (left, then) in CASES {
         removed(pool, HELD, left).await;
         execute(pool, "ALTER TABLE retention_alerts RENAME TO missing").await;
-        run(pool).await;
+        assert!(run(pool).await.alert_unrecorded);
         execute(pool, "ALTER TABLE missing RENAME TO retention_alerts").await;
         settle(pool, then).await;
         run_retention(pool, RetentionMode::DryRun).await.unwrap();
@@ -277,7 +323,8 @@ async fn a_lock_on_the_queue_hides_no_alert_and_holds_up_no_run() {
             .unwrap();
         // A run gives up on a lock after five seconds, so a run that waits takes longer.
         let run = tokio::time::timeout(Duration::from_secs(4), run(pool)).await;
-        run.expect("the run does not wait");
+        let report = run.expect("the run does not wait");
+        assert!(!report.alert_unrecorded);
         match then {
             Then::TheBotReturned => other.commit().await.unwrap(),
             Then::TheBotWasGone => other.rollback().await.unwrap(),
@@ -310,9 +357,9 @@ async fn a_run_that_loses_its_connection_leaves_its_alert() {
         )
         .await;
         let out = |guilds: &[String]| guilds.iter().filter(|id| *id != HELD).cloned().collect();
-        run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out)
-            .await
-            .unwrap_err();
+        let run =
+            run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out);
+        assert!(!run.await.unwrap_err().alert_unrecorded());
         at_once.push(waiting(pool).await);
         execute(pool, "DROP TRIGGER lose_connection ON members").await;
         settle(pool, then).await;

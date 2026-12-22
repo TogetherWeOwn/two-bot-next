@@ -40,7 +40,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'scheduled_events', 'table'),
     ('public', 'event_social_deliveries', 'admission'),
     ('public', 'retention_alerts', 'table'),
-    ('public', 'retention_finished_purges', 'table'),
+    ('public', 'retention_purge_checks', 'table'),
     ('public', 'counter_snapshots', 'table'),
     ('public', 'member_exclusions', 'table'),
     ('public', 'presence_probe', 'table'),
