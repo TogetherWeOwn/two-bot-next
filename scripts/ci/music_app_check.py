@@ -25,37 +25,42 @@ STAGING = ("S1", "S2", "S3")
 ID = re.compile(r"[1-9][0-9]{16,19}")
 TOKEN = re.compile(r"[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+){2}")
 READ_LIMIT = 65536
+FRAMING = ("content-length", "transfer-encoding")
+CHUNK = re.compile(rb"([0-9A-Fa-f]+)(?:;.*)?\r\n")
 
 
 def app_id(value):
     return value if isinstance(value, str) and ID.fullmatch(value) else None
 
 
-class LastLine:
-    """Passes a stream through and keeps the last line read from it."""
-
-    def __init__(self, stream):
-        self.stream, self.line = stream, None
-
-    def __getattr__(self, name):
-        return getattr(self.stream, name)
-
-    def readline(self, limit):
-        self.line = self.stream.readline(limit)
-        return self.line
-
-
 def whole_body(response):
-    """The body of `response`, or None unless all of it arrived. http.client returns a short one without an error."""
-    stream = response.fp = LastLine(response.fp)
-    body = read_with_overflow(response, READ_LIMIT)
-    if response.chunked:
-        # http.client also accepts chunks that stop before the empty line that ends them.
-        whole = stream.line == b"\r\n"
-    else:
-        # With no length or an unclear one, a cut reply looks like a whole one.
-        whole = response.headers.get_all("Content-Length") == [str(len(body))]
-    return body if whole and len(body) <= READ_LIMIT else None
+    """The body of `response`, or None unless exactly one header says where it ends and it ends there.
+
+    http.client does not check that. It returns a short body, ignores a length beside chunks, drops all headers below a
+    broken line and accepts chunks with a wrong or missing end, each without an error.
+    """
+    if response.headers.defects:
+        return None
+    framing = [(name.lower(), value.lower()) for name, value in response.headers.items() if name.lower() in FRAMING]
+    if framing != [("transfer-encoding", "chunked")]:
+        body = read_with_overflow(response, READ_LIMIT)
+        return body if framing == [("content-length", str(len(body)))] and len(body) <= READ_LIMIT else None
+    body = b""
+    while start := CHUNK.fullmatch(response.fp.readline(READ_LIMIT)):
+        size = int(start[1], 16)
+        if not size:
+            # More headers can follow the last chunk. Only an empty line ends the reply.
+            while (line := response.fp.readline(READ_LIMIT)) != b"\r\n":
+                if not line.endswith(b"\r\n"):
+                    return None
+            return body
+        if len(body) + size > READ_LIMIT:
+            return None
+        chunk = response.fp.read(size + 2)
+        if chunk[size:] != b"\r\n":
+            return None
+        body += chunk[:size]
+    return None
 
 
 def discord_app(opener, token):
