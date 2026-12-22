@@ -313,7 +313,8 @@ export async function restore({ discord, journal, fixture, wait = sleep }) {
       return { restored: false, error: KEPT.journal };
     }
     if (sent !== null && Date.now() - sent < ARRIVES_MS) {
-      const arrived = async () => moved ? await discord.voice(member) !== room : !same(await now(), original);
+      // Only the change itself: someone else's, put back a moment later, would pass for it while it is still on its way.
+      const arrived = async () => moved ? await discord.voice(member) === moved : same(await now(), applied);
       const until = Date.now() + SETTLE_MS;
       for (let polls = SETTLE_MS / POLL_MS; !await arrived(); polls--) {
         if (polls <= 0 || Date.now() >= until) return { restored: false, error: KEPT.late };

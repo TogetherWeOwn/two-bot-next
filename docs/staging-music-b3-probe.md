@@ -13,9 +13,12 @@ Do not delete the listener's overwrite only because it is there. It may be the r
 
 ## Steps
 
-1. Wait until nothing of the old run can write. Its cases stop by themselves within 20 minutes of the armed upload, even on a
-   runner that GitHub has lost. A change already sent can take five minutes more to arrive.
-2. Find what the overwrite was before the run. The log of the step that runs the cases has this line, with permission bits or
+1. Disarm staging first, whatever the room holds. If the cleanup step does not end with `staging serves … tagged …`, dispatch
+   `deploy-music-staging` with `joins` set to `0`, which only disarms staging, and check that it passes.
+2. Wait until nothing of the old run can write. Its cases stop by themselves within 20 minutes of the armed upload, even on a
+   runner that GitHub has lost. Then wait five minutes more for a change already sent. Discord gives no limit for that. If a
+   change arrives even later, the next run's preflight finds it, and these steps apply again.
+3. Find what the overwrite was before the run. The log of the step that runs the cases has this line, with permission bits or
    `none`:
 
    ```text
@@ -25,7 +28,7 @@ Do not delete the listener's overwrite only because it is there. It may be the r
    If the log is gone, open **Server Settings > Audit Log** in TWO Staging. Discord keeps entries for 45 days. The run's have the
    reason `TWO Staging B3 music permission probe`, and the oldest entry of that run shows the change from the original setting.
    If neither names it, stop and ask the owner of the fixture room.
-3. Read what the overwrite is now. Run this from `wrangler/` with the IDs of the guild, both rooms and the listener. The token is
+4. Read what the overwrite is now. Run this from `wrangler/` with the IDs of the guild, both rooms and the listener. The token is
    the `MUSIC_STAGING_RESERVED01_TOKEN` identity's.
 
    ```sh
@@ -37,8 +40,9 @@ Do not delete the listener's overwrite only because it is there. It may be the r
    echo "$applied"
    ```
 
-4. Compare the two. The run adds one of the bits below to `deny` and takes the same bit out of `allow`. If they are equal, go to
-   step 6. If anything else differs, someone else changed the overwrite: leave it and ask them.
+5. Compare the two. If they are equal, the room is already reset. The run adds one of the bits below to `deny` and takes the same
+   bit out of `allow`. If anything else differs, someone else changed the overwrite: leave it and ask them. Do the same if the
+   listener's latest entry in the audit log does not have the run's reason, since someone may have set the same denial on purpose.
 
    | Permission | Bit |
    | --- | --- |
@@ -46,8 +50,8 @@ Do not delete the listener's overwrite only because it is there. It may be the r
    | Connect | 1048576 |
    | Use Application Commands | 2147483648 |
 
-5. Undo the run's change with the runner's own restore. It writes only while the room still holds exactly `applied`, and reads the
-   room back. `original` is what you found in step 2, or `null` for `none`.
+6. Undo the run's change with the runner's own restore. It writes only while the room still holds exactly `applied`, and reads the
+   room back. `original` is what you found in step 3, or `null` for `none`.
 
    ```sh
    original='{"allow":"2048","deny":"0"}'
@@ -58,8 +62,6 @@ Do not delete the listener's overwrite only because it is there. It may be the r
      '{$guild, $room, $other, $member}') node staging/b3-run.mjs restore
    ```
 
-   Go on only if it prints `{"case":"cleanup restore","restored":true}`.
-6. If the cleanup step did not get as far as `music b3 probe run … disarmed`, dispatch `deploy-music-staging` with `joins` set to
-   `0`, which only disarms staging.
+   The room is reset only if this prints `{"case":"cleanup restore","restored":true}`.
 
 The next run checks the overwrite again before it changes anything.

@@ -1733,6 +1733,21 @@ test("a change Discord never answered is undone if it arrives, and is not report
   assert.equal((await restore({ ...run, discord: cutOff })).restored, false);
   assert.deepEqual(await watch(run, 0), { restored: true, waited: 0 }, "and so for a move");
   assert.equal(run.voice[MEMBER], ROOM);
+  // Someone else's change shows first and is put back. It is not the run's, which can still arrive.
+  for (const [journal, change, back] of [
+    [saved(Date.now()), () => { run.overwrites.set(`${ROOM}:${MEMBER}`, { type: 1, allow: EXISTING.allow, deny: String(CONNECT) }); }, () => { run.overwrites.set(`${ROOM}:${MEMBER}`, EXISTING); }],
+    [{ ...saved(Date.now()), applied: null, moved: OTHER }, () => { run.voice[MEMBER] = THIRD; }, () => { run.voice[MEMBER] = ROOM; }],
+  ] as const) {
+    await run.journal.write(journal);
+    change();
+    const read = <T extends unknown[], R>(call: (...given: T) => Promise<R>) => async (...given: T) => { const answer = await call(...given); back(); return answer; };
+    const brief = { ...run.discord, channel: read(run.discord.channel), voice: read(run.discord.voice) };
+    const result = await restore({ ...run, discord: brief, wait: async () => {} });
+    assert.equal(result.restored, false);
+    assert.match(result.error!, late);
+    assert.notEqual(run.saved(), null);
+    existing(run);
+  }
   await run.journal.write(saved(Date.now() - 5 * 60_000));
   assert.deepEqual([await watch(run, 0), run.saved()], [{ restored: true, waited: 0 }, null], "too old to arrive");
   for (const sent of [-1, "0", Number.NaN]) {
