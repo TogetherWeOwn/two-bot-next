@@ -20,6 +20,7 @@ mod retention_deferral_dry_run_acceptance;
 mod retention_dry_run_projection;
 mod retention_fk_fences;
 mod retention_guild_purge_guard;
+mod retention_rejoin;
 mod retention_schema_gap_acceptance;
 mod retention_windows;
 mod role_rewards_cli;

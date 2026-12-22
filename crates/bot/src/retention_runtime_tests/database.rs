@@ -480,6 +480,46 @@ async fn runtime_surfaces_failed_guild_purge_and_retries_the_queued_work() {
 }
 
 #[tokio::test]
+async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT guild_id FROM members WHERE guild_id = $1 FOR UPDATE")
+        .bind(DEPARTED)
+        .fetch_one(&mut *held)
+        .await
+        .unwrap();
+    let rejoin = async {
+        loop {
+            let parked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND starts_with(query, 'DELETE FROM members'))")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            if parked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            two_bot_cutover::retention::cancel_guild_purge(pool, DEPARTED),
+        )
+        .await;
+        held.rollback().await.unwrap();
+    };
+    let ((result, logs), ()) = tokio::join!(tick(pool, RetentionMode::Execute), rejoin);
+    result.unwrap();
+    let report = report_line(&logs);
+    field(report, "guild_rows_purged", 0);
+    field(report, "guild_purges_fenced", 1);
+    field(report, "guild_purges_failed", 0);
+    field(report, "guild_purges_deferred", 0);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_repair() {
     let _serial = RUNTIME_LOCK.lock().await;
     let Some(db) = database().await else { return };
