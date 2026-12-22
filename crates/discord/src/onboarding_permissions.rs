@@ -34,6 +34,13 @@ pub struct MemberAccess {
     pub role_ids: Vec<String>,
 }
 
+/// The end of one group of reads: `secs` after now, or after the last moment
+/// that they may wait for the send lane.
+fn read_limit(lane_deadline: Option<Instant>, secs: u64) -> Instant {
+    let now = Instant::now();
+    lane_deadline.map_or(now, |deadline| deadline.max(now)) + Duration::from_secs(secs)
+}
+
 impl MemberAccess {
     /// Unioned guild permissions for role-manageability checks. The preview
     /// path uses this to refuse unmanageable proposals without writing.
@@ -91,18 +98,17 @@ impl MemberAccess {
         guild_id: u64,
         user_id: u64,
     ) -> Result<Option<Self>, AccessUnavailable> {
-        Self::load_by(executor, guild_id, user_id, Instant::now()).await
+        Self::load_by(executor, guild_id, user_id, None).await
     }
 
-    /// [`Self::load`] that waits until `lane_deadline` for a busy send lane.
+    /// [`Self::load`] that waits for a busy send lane until `lane_deadline`.
     pub async fn load_by(
         executor: &ActionExecutor,
         guild_id: u64,
         user_id: u64,
-        lane_deadline: Instant,
+        lane_deadline: Option<Instant>,
     ) -> Result<Option<Self>, AccessUnavailable> {
-        let limit = lane_deadline.max(Instant::now()) + Duration::from_secs(10);
-        tokio::time::timeout_at(limit, async {
+        tokio::time::timeout_at(read_limit(lane_deadline, 10), async {
             let mut evidence = Vec::new();
             for path in [
                 format!("/guilds/{guild_id}"),
@@ -188,17 +194,16 @@ impl MemberAccess {
         channel_id: &str,
         post: bool,
     ) -> Result<bool, AccessUnavailable> {
-        self.permits_by(executor, channel_id, post, Instant::now())
-            .await
+        self.permits_by(executor, channel_id, post, None).await
     }
 
-    /// [`Self::permits`] that waits until `lane_deadline` for a busy send lane.
+    /// [`Self::permits`] that waits for a busy send lane until `lane_deadline`.
     pub async fn permits_by(
         &self,
         executor: &ActionExecutor,
         channel_id: &str,
         post: bool,
-        lane_deadline: Instant,
+        lane_deadline: Option<Instant>,
     ) -> Result<bool, AccessUnavailable> {
         let Some(expected) = channel_id.parse::<u64>().ok().filter(|id| *id != 0) else {
             return Ok(false);
@@ -212,10 +217,10 @@ impl MemberAccess {
     async fn fetch_channel(
         executor: &ActionExecutor,
         expected: u64,
-        lane_deadline: Instant,
+        lane_deadline: Option<Instant>,
     ) -> Result<Option<Value>, AccessUnavailable> {
         tokio::time::timeout_at(
-            lane_deadline.max(Instant::now()) + Duration::from_secs(5),
+            read_limit(lane_deadline, 5),
             executor.get_json_checked_by(&format!("/channels/{expected}"), lane_deadline),
         )
         .await
@@ -233,7 +238,7 @@ impl MemberAccess {
         if !self.voice_eligible || !matches!(kind, 2 | 13) {
             return Ok(false);
         }
-        let Some(channel) = Self::fetch_channel(executor, channel_id, Instant::now()).await? else {
+        let Some(channel) = Self::fetch_channel(executor, channel_id, None).await? else {
             return Ok(false);
         };
         Ok(channel["type"].as_u64() == Some(kind)

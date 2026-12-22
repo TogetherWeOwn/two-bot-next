@@ -549,7 +549,9 @@ music rows and require the same erasure reconciliation before use.
    opt-out tombstone: live activity/backfills/replays can recreate data after
    commit. Stored onboarding deliveries of the member are erased with the rest, so
    a restart cannot send their welcome; a join that Discord has yet to redeliver is
-   new data. Resolve matching pending/unknown action intents through their existing
+   new data. A goodbye queued by a version from before 21 October 2026 holds the
+   username but no member ID, so erasure cannot find it: let that queue empty first.
+   Resolve matching pending/unknown action intents through their existing
    reconciliation path first; never relabel them completed just to run erasure.
 3. Dry run with the authorized database binding already supplied securely:
 

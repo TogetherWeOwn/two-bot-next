@@ -276,16 +276,22 @@ never substitute credentials or restart-loop to hide a
 permissions/configuration failure.
 
 A join or leave that finds the queue full is refused and its checkpoint stays
-put. The runner works off accepted jobs for up to 30 seconds, takes no new one
-after 20, then stops, and the next start receives the refused event again. A
-long backlog takes several such starts, and a ready gateway does not mean the
-backlog is done.
+put. The runner works off accepted jobs for up to 30 seconds, then stops, and the
+next start receives the refused event again. It takes no new job after 20 seconds
+and starts no message after 23, so the stop does not cut one off. A long backlog
+takes several such starts, and a ready gateway does not mean the backlog is done.
 
 A row whose message may already have arrived is closed as `interrupted`, with
 the warning `onboarding message outcome unknown; not sent again` and its job
 id. Interaction callbacks are never replayed after a process restart
 (`interrupted` receipt); the member re-submits from a fresh menu.
 `completed` means worker handling ended, not that a message was sent.
+
+Before you roll back to a version that does not write this warning, check for
+`running` rows whose payload starts with `{"interrupted_interaction":"send"`. On
+its third attempt the older version marks such a row `failed` and stops, and so
+does every later start. Its message may already have arrived, so the authorized
+correction sets it to `interrupted`, never back to `pending`.
 
 ## Operator commands
 

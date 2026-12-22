@@ -29,7 +29,7 @@ use two_bot_discord::onboarding_messages::{
 use two_bot_discord::onboarding_permissions::MemberAccess;
 use two_bot_discord::{route_interaction, ActionExecutor, DiscordError, RoutedInteraction};
 
-use crate::gateway::GatewayPipeline;
+use crate::gateway::{DrainBegan, GatewayPipeline, DRAIN_SEND_MAX};
 
 #[path = "welcome_preview.rs"]
 mod welcome_preview;
@@ -149,6 +149,8 @@ pub enum RuntimeError {
     Role,
     Discord,
     Store,
+    /// The runner is ending, with too little time left to send a message.
+    DrainOver,
 }
 
 enum FreshRecipient {
@@ -160,27 +162,29 @@ enum FreshRecipient {
 struct QueueRow {
     id: i64,
     joined_at_ms: Option<i64>,
+    drain_began: DrainBegan,
 }
 
 impl QueueRow {
+    fn new(job: &ClaimedGatewayJob, drain_began: DrainBegan) -> Self {
+        let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
+        Self {
+            id: job.id,
+            joined_at_ms: payload["Welcome"]["joined_at_ms"].as_i64(),
+            drain_began,
+        }
+    }
+
     /// Proof that the member left and came back after this row was written.
-    /// Their new stay has a row of its own.
+    /// Their new stay has a row of its own. Discord has sent join times about
+    /// 400 ms apart for one join (discord-api-docs issue 3377), so a difference
+    /// of up to a second proves nothing.
     fn is_for_an_earlier_stay(&self, member: &serde_json::Value) -> bool {
         let current = member["joined_at"]
             .as_str()
             .and_then(|at| Timestamp::parse(at).ok())
             .map(|at| at.as_micros() / 1000);
         matches!((self.joined_at_ms, current), (Some(then), Some(now)) if now - then > 1000)
-    }
-}
-
-impl From<&ClaimedGatewayJob> for QueueRow {
-    fn from(job: &ClaimedGatewayJob) -> Self {
-        let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
-        Self {
-            id: job.id,
-            joined_at_ms: payload["Welcome"]["joined_at_ms"].as_i64(),
-        }
     }
 }
 
@@ -630,9 +634,10 @@ impl OnboardingRuntime {
         &self,
         job: OnboardingJob,
         claimed: &ClaimedGatewayJob,
+        drain_began: DrainBegan,
     ) -> Result<(), RuntimeError> {
-        self.run(job, claimed.occurred_at_ms, Some(claimed.into()))
-            .await
+        let row = QueueRow::new(claimed, drain_began);
+        self.run(job, claimed.occurred_at_ms, Some(row)).await
     }
 
     async fn run(
@@ -705,7 +710,7 @@ impl OnboardingRuntime {
                     return Ok(());
                 }
                 let channel = self
-                    .first_postable(&config, &config.goodbye_channel_ids, lane_deadline)
+                    .first_postable(&config, &config.goodbye_channel_ids, Some(lane_deadline))
                     .await?;
                 if let Some(GoodbyeEffect::Post {
                     channel_id,
@@ -740,7 +745,7 @@ impl OnboardingRuntime {
         &self,
         config: &OnboardingConfig,
         channels: &[u64],
-        lane_deadline: Instant,
+        lane_deadline: Option<Instant>,
     ) -> Result<Option<String>, RuntimeError> {
         if channels.is_empty() {
             return Ok(None);
@@ -795,6 +800,10 @@ impl OnboardingRuntime {
     /// erased with its member.
     async fn may_send(&self, row: Option<&QueueRow>) -> Result<bool, RuntimeError> {
         let Some(row) = row else { return Ok(true) };
+        let drain_began = row.drain_began.get();
+        if drain_began.is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX) {
+            return Err(RuntimeError::DrainOver);
+        }
         mark_onboarding_send(&self.pool, row.id)
             .await
             .map_err(|_| RuntimeError::Store)
@@ -844,7 +853,7 @@ impl OnboardingRuntime {
             return Ok(());
         }
         let Some(channel) = self
-            .first_postable(config, welcome_channels(config), lane_deadline)
+            .first_postable(config, welcome_channels(config), Some(lane_deadline))
             .await?
         else {
             return Ok(());
@@ -1695,6 +1704,27 @@ mod tests {
             replace_anchor_channel(&content, SUNDAY_SQUAD.channel_id),
             content
         );
+    }
+
+    #[test]
+    fn only_a_clearly_later_join_time_is_another_stay() {
+        let row = |joined_at_ms| QueueRow {
+            id: 1,
+            joined_at_ms,
+            drain_began: DrainBegan::default(),
+        };
+        let joined = |at: &str| serde_json::json!({ "joined_at": at });
+        let stored = row(Some(1_798_000_000_000));
+        for (at, earlier) in [
+            ("2026-12-23T04:26:40.000000+00:00", false),
+            ("2026-12-23T04:26:40.400000+00:00", false),
+            ("2026-12-23T04:26:39.600000+00:00", false),
+            ("2026-12-23T04:26:42.000000+00:00", true),
+        ] {
+            assert_eq!(stored.is_for_an_earlier_stay(&joined(at)), earlier, "{at}");
+        }
+        assert!(!stored.is_for_an_earlier_stay(&serde_json::json!({})));
+        assert!(!row(None).is_for_an_earlier_stay(&joined("2026-12-23T04:26:42+00:00")));
     }
 
     /// Goodbye payloads captured before the clearing path existed carry no

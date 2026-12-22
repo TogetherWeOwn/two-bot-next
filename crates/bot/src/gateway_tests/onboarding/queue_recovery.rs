@@ -3,7 +3,10 @@
 //! that knows who is in the server and since when.
 
 use std::ops::Range;
-use std::sync::{atomic::AtomicUsize, Mutex};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize},
+    Mutex,
+};
 
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
@@ -174,6 +177,11 @@ impl Bench {
 
     /// One process: resume the saved session on a fresh socket.
     async fn start(&self) -> (GatewayFixture, Runner) {
+        let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(self.mock.origin())).unwrap();
+        self.start_with(self.runtime(executor)).await
+    }
+
+    async fn start_with(&self, runtime: OnboardingRuntime) -> (GatewayFixture, Runner) {
         let mut ws = gateway(true).await;
         sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
             .bind(&ws.mock.url)
@@ -185,14 +193,13 @@ impl Bench {
         let shard = transport::test_shard(saved.as_ref(), &ws.mock.url, None).unwrap();
         let pipeline = Arc::new(build_pipeline(store.milestones().await.unwrap(), None));
         let state = Arc::new(RwLock::new(GatewayState::Armed));
-        let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(self.mock.origin())).unwrap();
         let task = tokio::spawn(run_shard(
             shard,
             pipeline.clone(),
             state.clone(),
             store,
             None,
-            Some(Arc::new(self.runtime(executor))),
+            Some(Arc::new(runtime)),
             None,
             None,
             None,
@@ -409,13 +416,54 @@ async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
     bench.finish(result).await;
 }
 
-/// The token-wide send lane, held by another request (a member list read, the
-/// other onboarding job) whenever the attempts in `busy` come by.
+/// The lane frees up when the drain has seconds left, fewer than a message may
+/// take. Nothing may leave then: the cut would hide whether it arrived.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
+    let bench = Bench::new().await;
+    let result = bounded_by(Duration::from_secs(60), async {
+        for n in 0..QUEUE_LIMIT {
+            bench.commit(n + 2, Some(welcome(MEMBER + n))).await;
+            bench.world().here.insert(MEMBER + n, JOINED_AT);
+        }
+        bench.world().post_delay = Duration::from_secs(4);
+        let next = QUEUE_LIMIT + 2;
+        let (runtime, lane) = shared_lane(&bench, 0..0);
+        lane.held.store(true, Ordering::SeqCst);
+        let (ws, runner) = bench.start_with(runtime).await;
+        ws.send(join(next, MEMBER + QUEUE_LIMIT, JOINED_AT)).await;
+        tokio::time::sleep(Duration::from_secs(26)).await;
+        lane.held.store(false, Ordering::SeqCst);
+        let reason = failure(runner).await;
+        assert!(reason.contains("queue capacity exceeded"), "{reason}");
+        assert!(bench.welcomed().is_empty(), "too late to see it through");
+        assert_eq!(bench.open_jobs().await, QUEUE_LIMIT as i64);
+        drop(ws);
+
+        bench.world().post_delay = Duration::ZERO;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(next)).await;
+        assert_eq!(bench.settled(2).await.0, "completed");
+        assert_eq!(bench.welcomed()[0], MEMBER, "the next start sends it");
+        assert!(bench
+            .recorded(EVENT_ONBOARDING_PROMPTED)
+            .await
+            .contains(&MEMBER));
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// The token-wide send lane. Another request (a member list read, the other
+/// onboarding job) has it while `held`, or when the attempts in `busy` come by.
 #[derive(Debug)]
 struct SharedLane {
     key: TokenKey,
     attempts: AtomicUsize,
     busy: Range<usize>,
+    held: AtomicBool,
 }
 
 struct Released;
@@ -436,7 +484,7 @@ impl SendAdmission for SharedLane {
 
     fn admit(&self) -> AdmissionFuture<'_, Result<AdmissionPermit, AdmissionError>> {
         let attempt = self.attempts.fetch_add(1, Ordering::SeqCst);
-        let busy = self.busy.contains(&attempt);
+        let busy = self.held.load(Ordering::SeqCst) || self.busy.contains(&attempt);
         Box::pin(async move {
             if busy {
                 Err(AdmissionError::Blocked)
@@ -452,6 +500,7 @@ fn shared_lane(bench: &Bench, busy: Range<usize>) -> (OnboardingRuntime, Arc<Sha
         key: TokenKey::for_bot_token(TOKEN).unwrap(),
         attempts: AtomicUsize::new(0),
         busy,
+        held: AtomicBool::new(false),
     });
     ensure_crypto_provider();
     let executor =
@@ -495,9 +544,20 @@ async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(60), async {
         bench.world().here.insert(MEMBER, JOINED_AT);
-        let (runtime, _) = shared_lane(&bench, WELCOME_REQUESTS - 1..usize::MAX);
-        let outcome = runtime.handle(welcome(MEMBER), RECEIPT_AT).await;
-        assert!(outcome.is_err(), "the job stays queued for the next start");
+        let began = std::time::Instant::now();
+        let wait_from = |request| {
+            let (runtime, _) = shared_lane(&bench, request..usize::MAX);
+            async move { runtime.handle(welcome(MEMBER), RECEIPT_AT).await }
+        };
+        let (read, message) = tokio::join!(wait_from(0), wait_from(WELCOME_REQUESTS - 1));
+        assert!(
+            read.is_err() && message.is_err(),
+            "the job stays queued for the next start"
+        );
+        assert!(
+            began.elapsed() < Duration::from_secs(33),
+            "a read waits no longer than a message"
+        );
         assert!(bench.welcomed().is_empty());
         assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
     })

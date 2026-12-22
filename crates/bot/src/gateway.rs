@@ -264,9 +264,14 @@ pub const GATEWAY_POOL_MAX: u32 = 1;
 #[cfg(test)]
 pub const FEATURE_POOL_MAX: u32 = two_bot_cutover::DB_POOL_MAX_DEFAULT - GATEWAY_POOL_MAX;
 const ONBOARDING_WORKER_LIMIT: usize = 2;
-/// A drain is cut off after `DISPATCH_DRAIN_MAX`. Jobs claimed before this point
-/// have time to end, so the cut does not hit a message on its way to Discord.
+/// A drain is cut off after `DISPATCH_DRAIN_MAX`. It claims no job after this
+/// point, so the last one usually has time to end.
 const DRAIN_CLAIM_MAX: std::time::Duration = std::time::Duration::from_secs(20);
+/// A drain starts no message after this point. One takes at most five seconds
+/// and its database writes, so the cut does not hit a message on its way.
+pub(crate) const DRAIN_SEND_MAX: std::time::Duration = std::time::Duration::from_secs(23);
+/// Set once, when a drain begins.
+pub(crate) type DrainBegan = Arc<std::sync::OnceLock<tokio::time::Instant>>;
 const ACK_LIMIT: usize = 32;
 
 const CHECKPOINT_IO_MAX: std::time::Duration = std::time::Duration::from_secs(5);
@@ -611,6 +616,9 @@ pub(crate) fn onboarding_worker_failure(cause: OnboardingWorkerFailure) -> sqlx:
         }
         OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::Store) => {
             "onboarding worker failed (store); durable job retained for bounded restart recovery"
+        }
+        OnboardingWorkerFailure::Runtime(crate::onboarding::RuntimeError::DrainOver) => {
+            "onboarding worker failed (drain over); durable job retained for bounded restart recovery"
         }
         OnboardingWorkerFailure::Timeout => {
             "onboarding worker failed (timeout); durable job retained for bounded restart recovery"
@@ -2562,7 +2570,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let writer_live = Arc::clone(&live_interactions);
     let writer_signal = Arc::clone(&queue_signal);
     let writer_onboarding = onboarding.clone();
-    let writer_drained = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let drain_began = DrainBegan::default();
     let drain_signal = Arc::clone(&queue_signal);
     let queue_worker = onboarding.clone().map(|runtime| {
         onboarding_queue(
@@ -2575,7 +2583,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             OnboardingQueueSignals {
                 signal: Arc::clone(&queue_signal),
                 generation_wake: Arc::clone(&generation_wake),
-                writer_drained: Arc::clone(&writer_drained),
+                drain_began: Arc::clone(&drain_began),
                 opening_confirmed: opening_rx,
             },
         )
@@ -2818,7 +2826,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         failure.as_ref().is_some_and(is_onboarding_queue_full)
                     };
                     if writer_drained_cleanly || queue_full {
-                        writer_drained.store(true, Ordering::Release);
+                        let _ = drain_began.set(tokio::time::Instant::now());
                         drain_signal.notify_one();
                         let drained = tokio::time::timeout(
                             crate::dispatch::DISPATCH_DRAIN_MAX,
@@ -2918,7 +2926,7 @@ async fn commit_shutdown_cursor(store: &GatewaySessionStore, liveness: &Checkpoi
 struct OnboardingQueueSignals {
     signal: Arc<tokio::sync::Notify>,
     generation_wake: Arc<tokio::sync::Notify>,
-    writer_drained: Arc<std::sync::atomic::AtomicBool>,
+    drain_began: DrainBegan,
     opening_confirmed: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -2941,7 +2949,7 @@ async fn onboarding_queue(
         if *signals.opening_confirmed.borrow() {
             break;
         }
-        if signals.writer_drained.load(Ordering::Acquire) {
+        if signals.drain_began.get().is_some() {
             return Ok(());
         }
         tokio::select! {
@@ -2958,7 +2966,7 @@ async fn onboarding_queue(
                     // raced this await safe; recheck the flag each wake.
                     loop {
                         let drained = signals.signal.notified();
-                        if signals.writer_drained.load(Ordering::Acquire) {
+                        if signals.drain_began.get().is_some() {
                             return Ok(());
                         }
                         drained.await;
@@ -2974,7 +2982,6 @@ async fn onboarding_queue(
     // One welcome or goodbye at a time, in order. Discord takes one request at a
     // time, so a second would only starve on the send lane.
     let mut delivery = None;
-    let mut claim_until = None;
     let mut queue_dirty = true;
     let mut queue_tick = tokio::time::interval(std::time::Duration::from_millis(50));
     queue_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -2987,10 +2994,9 @@ async fn onboarding_queue(
     )
     .await?;
     loop {
-        let draining = signals.writer_drained.load(Ordering::Acquire);
-        if draining {
-            let now = tokio::time::Instant::now();
-            queue_dirty = now < *claim_until.get_or_insert(now + DRAIN_CLAIM_MAX);
+        let drain_began = signals.drain_began.get();
+        if let Some(began) = drain_began {
+            queue_dirty = began.elapsed() < DRAIN_CLAIM_MAX;
             if !queue_dirty && feature_jobs.is_empty() {
                 return Ok(());
             }
@@ -3023,6 +3029,7 @@ async fn onboarding_queue(
                     let runtime = Arc::clone(&runtime);
                     let generation = Arc::clone(&generation);
                     let generation_wake = Arc::clone(&signals.generation_wake);
+                    let drain_began = Arc::clone(&signals.drain_began);
                     feature_jobs.spawn(async move {
                         let interrupted =
                             tokio::time::timeout(std::time::Duration::from_secs(90), async {
@@ -3039,7 +3046,7 @@ async fn onboarding_queue(
                                         } => result?,
                                     }
                                 } else {
-                                    runtime.deliver(job, &saved).await?;
+                                    runtime.deliver(job, &saved, drain_began).await?;
                                 }
                                 Ok::<_, crate::onboarding::RuntimeError>(false)
                             })
@@ -3064,7 +3071,7 @@ async fn onboarding_queue(
                 }
             } else {
                 queue_dirty = false;
-                if draining && feature_jobs.is_empty() {
+                if drain_began.is_some() && feature_jobs.is_empty() {
                     return Ok(());
                 }
             }
@@ -3075,6 +3082,10 @@ async fn onboarding_queue(
             result = feature_jobs.join_next(), if !feature_jobs.is_empty() => {
                 let (id, interrupted) = match result {
                     Some(Ok(Ok(finished))) => finished,
+                    // Nothing left. The row stays as it is for the next start.
+                    Some(Ok(Err(OnboardingWorkerFailure::Runtime(
+                        crate::onboarding::RuntimeError::DrainOver,
+                    )))) => continue,
                     Some(Ok(Err(cause))) => return Err(onboarding_worker_failure(cause)),
                     _ => return Err(onboarding_worker_failure(OnboardingWorkerFailure::Join)),
                 };
