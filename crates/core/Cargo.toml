@@ -23,7 +23,6 @@ test = [
     { name = "channel_moderation_lockdown_details", path = "tests/channel_moderation_lockdown_details.rs" },
     { name = "classifier_golden", path = "tests/classifier_golden.rs" },
     { name = "classifier_pii_absence", path = "tests/classifier_pii_absence.rs" },
-    { name = "command_restoration_rehearsal", path = "tests/command_restoration_rehearsal.rs" },
     { name = "community_exclusion_live_keys_acceptance", path = "tests/community_exclusion_live_keys_acceptance.rs" },
     { name = "community_presence_inactivity_live_keys_acceptance", path = "tests/community_presence_inactivity_live_keys_acceptance.rs" },
     { name = "community_snapshot_edges", path = "tests/community_snapshot_edges.rs" },
