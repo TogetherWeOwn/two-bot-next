@@ -30,6 +30,7 @@ mod self_role_ack_acceptance;
 mod self_role_catalogue_drain;
 mod self_role_settlement_acceptance;
 mod staging_manifest_cap_acceptance;
+mod ticket_notice_retention;
 mod tombstone_import_timestamp_acceptance;
 mod untrusted_file_intake_cap_acceptance;
 mod voice_heat_schema_acceptance;
