@@ -94,8 +94,9 @@ public.privacy_opt_out_audit r: actor text not null, guild_id text not null #2, 
 public.privacy_opt_outs r: guild_id text not null #1, member_id text not null, opted_out_at timestamp with time zone not null
 public.rank_ladder r: rank_key text not null, rank_label text not null, rank_order integer not null, role_id text
 public.rank_snapshots r: guild_id text not null #1, holders_count integer, member_count integer, rank_key text not null, snapshot_at text not null
+public.retention_alerts r: created_at timestamp with time zone not null, guild_purges_overdue bigint not null, guild_purges_unconfirmed bigint not null, id uuid not null, next_attempt_at timestamp with time zone not null
 public.retention_deletion_requests r: completed_at timestamp with time zone, guild_id text not null #2, receipt_id text, request_id text not null, requested_at timestamp with time zone not null, status text not null, user_id text not null
-public.retention_guild_purge_queue r: enqueued_at timestamp with time zone not null, guild_id text not null #1
+public.retention_guild_purge_queue r: alerted_overdue boolean not null, alerted_unconfirmed boolean not null, enqueued_at timestamp with time zone not null, guild_id text not null #1
 public.rollback_journal r: id bigint not null #1, op text not null, pre_image text, recorded_at timestamp with time zone not null, row_identity text not null, table_name text not null
 public.rollback_watermarks r: last_journal_id bigint not null, table_name text not null, updated_at timestamp with time zone not null
 public.scheduled_events r: channel_id text, description text, event_id text not null #2, guild_id text not null #1, name text not null, starts_at text not null, status text not null, updated_at text not null

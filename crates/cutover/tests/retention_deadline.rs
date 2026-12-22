@@ -99,6 +99,17 @@ async fn left(pool: &PgPool) -> (i64, i64) {
     .unwrap()
 }
 
+/// The counts of every alert, oldest first, and whether it can go out now.
+async fn alerts(pool: &PgPool) -> Vec<(i64, i64, bool)> {
+    sqlx::query_as(
+        "SELECT guild_purges_unconfirmed, guild_purges_overdue, next_attempt_at <= clock_timestamp()
+         FROM retention_alerts ORDER BY created_at",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
 #[tokio::test]
 async fn a_purge_that_finishes_late_is_reported_and_one_on_time_is_not() {
     let Some(db) = database().await else { return };
@@ -111,6 +122,7 @@ async fn a_purge_that_finishes_late_is_reported_and_one_on_time_is_not() {
     assert_eq!(report.guild_rows_purged, 2);
     assert_eq!(left(pool).await, (0, 0));
     assert_eq!(report.guild_purges_overdue, 1, "no later run can see it");
+    assert_eq!(alerts(pool).await, [(0, 1, true)]);
     db.close().await.unwrap();
 }
 
@@ -128,6 +140,12 @@ async fn a_held_purge_is_reported_by_the_run_in_which_its_deadline_passes() {
     let still: String = sqlx::query_scalar(SINCE).fetch_one(pool).await.unwrap();
     assert_eq!(still, since, "the original time is kept");
     assert_eq!(report.guild_purges_overdue, 1);
+    assert_eq!(alerts(pool).await, [(1, 0, true)]);
+    let held = |_: &[String]| HashSet::new();
+    run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), held)
+        .await
+        .unwrap();
+    assert_eq!(alerts(pool).await, [(1, 0, true), (1, 1, true)]);
     db.close().await.unwrap();
 }
 
