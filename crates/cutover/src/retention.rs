@@ -434,6 +434,7 @@ async fn run_retention_inner(
     let at = OffsetDateTime::now_utc();
     let effective = cutover.active_at(at);
     let next_sweep_deadline = at + Duration::seconds(RETENTION_CADENCE_SECONDS as i64);
+    let cutoffs = RawCutoffs::new(effective, at, next_sweep_deadline);
     let core = async {
         let mut conn = pool.acquire().await?;
         let mut held = Vec::new();
@@ -442,6 +443,7 @@ async fn run_retention_inner(
             mode,
             active_step,
             effective,
+            cutoffs,
             confirmed_absent,
             &mut held,
         );
@@ -455,12 +457,10 @@ async fn run_retention_inner(
         }
         report
     };
-    let cutoffs = RawCutoffs::new(effective, at, next_sweep_deadline);
     let raw_expiry = async {
         match mode {
-            RetentionMode::DryRun => {
-                count_raw_expiry_candidates(pool, cutoffs, confirmed_absent).await
-            }
+            // The core has counted it.
+            RetentionMode::DryRun => Ok(RetentionReport::default()),
             RetentionMode::Execute => drain_raw_expiry(pool, cutoffs).await,
         }
     };
@@ -469,10 +469,8 @@ async fn run_retention_inner(
     match raw_result {
         Ok(raw_expiry) => report.add_raw_expiry(raw_expiry),
         Err(error) => {
-            if mode == RetentionMode::Execute {
-                *active_step = RetentionStep::Expiry;
-            }
-            let step = *active_step;
+            let step = RetentionStep::Expiry;
+            *active_step = step;
             let failure = render_retention_failure(STORE_UNAVAILABLE_CLASS, step, db_cause(&error));
             tracing::warn!(
                 message = "retention_raw_expiry_failed",
@@ -628,6 +626,7 @@ async fn run_retention_core(
     mode: RetentionMode,
     active_step: &mut RetentionStep,
     effective: Option<OffsetDateTime>,
+    cutoffs: RawCutoffs,
     confirmed_absent: ConfirmedAbsent<'_>,
     held: &mut Vec<String>,
 ) -> Result<RetentionReport, sqlx::Error> {
@@ -676,8 +675,7 @@ async fn run_retention_core(
                     count_queued_guild_rows(&mut tx, eligible, effective, confirmed_absent);
                 (0, counted.await?)
             };
-            tx.commit().await?;
-            RetentionReport {
+            let mut report = RetentionReport {
                 presence_raw_deleted: presence,
                 voice_raw_deleted: voice,
                 attendance_raw_deleted: attendance as u64,
@@ -698,7 +696,13 @@ async fn run_retention_core(
                 deletions_overdue: requests_due.missed(),
                 pending_truncated: selected.truncated,
                 duration_ms: started.elapsed().as_millis() as u64,
-            }
+            };
+            // From the same snapshot, or a row whose guild leaves the queue in between
+            // is counted twice.
+            let raw = count_raw_expiry_candidates(&mut tx, cutoffs, confirmed_absent);
+            report.add_raw_expiry(raw.await?);
+            tx.commit().await?;
+            report
         }
         RetentionMode::Execute => {
             *active_step = RetentionStep::Expiry;
@@ -1142,25 +1146,17 @@ impl RawCutoffs {
 /// pending, so the independent raw age policy still removes those captures
 /// and they remain counted here.
 async fn count_raw_expiry_candidates(
-    pool: &PgPool,
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     cutoffs: RawCutoffs,
     confirmed_absent: ConfirmedAbsent<'_>,
 ) -> Result<RetentionReport, sqlx::Error> {
-    let started = std::time::Instant::now();
-    let mut tx = pool.begin().await?;
-    sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("SET LOCAL statement_timeout = '15s'")
-        .execute(&mut *tx)
-        .await?;
-    let schema_gapped = !retention_coverage_gaps(&mut tx, RetentionMode::DryRun)
+    let schema_gapped = !retention_coverage_gaps(tx, RetentionMode::DryRun)
         .await?
         .is_empty();
     let mut eligible_pairs: Vec<(String, String)> = Vec::new();
     let mut queued_unguarded: Vec<String> = Vec::new();
     if !schema_gapped {
-        eligible_pairs = select_pending(&mut tx, false)
+        eligible_pairs = select_pending(tx, false)
             .await?
             .eligible
             .into_iter()
@@ -1168,7 +1164,7 @@ async fn count_raw_expiry_candidates(
             .collect();
         let queued: Vec<String> =
             sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue")
-                .fetch_all(&mut *tx)
+                .fetch_all(&mut **tx)
                 .await?;
         let absent = confirmed_absent(&queued);
         for guild_id in &queued {
@@ -1177,8 +1173,8 @@ async fn count_raw_expiry_candidates(
                 .filter(|(guild, _)| guild == guild_id)
                 .count();
             if absent.contains(guild_id)
-                && !crate::member_erasure::has_unresolved_guild_guards(&mut tx, guild_id).await?
-                && !guild_purge_waits_for_deletions(&mut tx, guild_id, completing).await?
+                && !crate::member_erasure::has_unresolved_guild_guards(tx, guild_id).await?
+                && !guild_purge_waits_for_deletions(tx, guild_id, completing).await?
             {
                 queued_unguarded.push(guild_id.clone());
             }
@@ -1193,7 +1189,7 @@ async fn count_raw_expiry_candidates(
         .map(|(_, user_id)| user_id.clone())
         .collect();
     let presence = count_raw_expiry_class(
-        &mut tx,
+        tx,
         &[CAPTURE_PRESENCE],
         false,
         cutoffs.raw,
@@ -1203,7 +1199,7 @@ async fn count_raw_expiry_candidates(
     )
     .await?;
     let voice = count_raw_expiry_class(
-        &mut tx,
+        tx,
         &CAPTURE_VOICE,
         false,
         cutoffs.raw,
@@ -1213,7 +1209,7 @@ async fn count_raw_expiry_candidates(
     )
     .await?;
     let audit = count_raw_expiry_class(
-        &mut tx,
+        tx,
         &CAPTURE_AUDIT_TYPES,
         false,
         cutoffs.audit,
@@ -1223,7 +1219,7 @@ async fn count_raw_expiry_candidates(
     )
     .await?;
     let details = count_raw_expiry_class(
-        &mut tx,
+        tx,
         &CAPTURE_DETAIL,
         false,
         cutoffs.detail,
@@ -1236,7 +1232,7 @@ async fn count_raw_expiry_candidates(
     other_classes.extend(CAPTURE_AUDIT_TYPES.into_iter().chain([CAPTURE_PRESENCE]));
     other_classes.extend(CAPTURE_DETAIL);
     let analytics = count_raw_expiry_class(
-        &mut tx,
+        tx,
         &other_classes,
         true,
         cutoffs.raw,
@@ -1245,28 +1241,12 @@ async fn count_raw_expiry_candidates(
         &eligible_users,
     )
     .await?;
-    tx.commit().await?;
     Ok(RetentionReport {
         presence_raw_deleted: presence as u64,
         voice_raw_deleted: voice as u64,
-        attendance_raw_deleted: 0,
-        voice_seeding_detail_expired: 0,
         audit_cache_deleted: audit as u64,
         analytics_raw_deleted: (analytics + details) as u64,
-        stream_live_delivered_expired: 0,
-        guild_rows_purged: 0,
-        guild_purges_failed: 0,
-        guild_purges_deferred: 0,
-        guild_purges_deferred_oldest_secs: 0,
-        guild_purges_fenced: 0,
-        guild_purges_unconfirmed: 0,
-        guild_purges_overdue: 0,
-        deletions_completed: 0,
-        deletions_deferred: 0,
-        schema_gap_deferrals: 0,
-        deletions_overdue: 0,
-        pending_truncated: false,
-        duration_ms: started.elapsed().as_millis() as u64,
+        ..RetentionReport::default()
     })
 }
 
