@@ -261,7 +261,7 @@ export interface MetricsAlertState {
   reconcileSeen?: boolean;
   retentionReplayNeeded?: number;
   retentionReplayNeededSeen?: boolean;
-  retentionPassedAt?: number;
+  retentionPassedAt?: number | undefined;
   gatewayDrainSkips?: number;
   gatewayDrainSkipsSeen?: boolean;
   voiceDispatchTimeouts?: number;
