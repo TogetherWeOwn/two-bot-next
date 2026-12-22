@@ -8,12 +8,16 @@ use super::*;
 
 mod opening_acceptance;
 
+/// The join and its welcome, in one transaction as the gateway stores them.
 async fn seed(case: &Case, url: &str, seq: u64) {
     let (action, id) = case
         .store()
         .commit_dispatch_with_job(
             &checkpoint(SESSION, seq, url),
-            FunnelBatch::default(),
+            FunnelBatch {
+                events: vec![event(EventType::MemberJoin, "2026-09-29T12:00:00.000Z")],
+                ..Default::default()
+            },
             Some(GatewayJob {
                 payload: queued_welcome().durable_payload().unwrap(),
                 occurred_at_ms: RECEIPT_AT,
