@@ -210,7 +210,10 @@ impl QueueRow {
             (Some(own), _) => member.on_record && current - own <= SAME_STAY_MS,
             (None, _) if member.left => false,
             (None, Some(recorded)) => (current - recorded).abs() <= SAME_STAY_MS,
-            (None, None) => current <= self.received_at_ms + SAME_STAY_MS,
+            (None, None) => {
+                (member.on_record || !member.keeps_records)
+                    && current <= self.received_at_ms + SAME_STAY_MS
+            }
         }
     }
 
@@ -1820,10 +1823,15 @@ mod tests {
         const T: i64 = 1_000_000;
         let known = QueuedMember {
             on_record: true,
+            keeps_records: true,
             joined_at_ms: Some(T),
             ..Default::default()
         };
-        let none = QueuedMember::default();
+        let deleted = QueuedMember {
+            keeps_records: true,
+            ..Default::default()
+        };
+        let no_records = QueuedMember::default();
         let left = QueuedMember {
             left: true,
             ..known
@@ -1837,7 +1845,7 @@ mod tests {
             ("dated, 0.4 s apart", Some(T), T, Some(T + 400), known, true),
             ("dated, rejoined", Some(T), T, Some(T + 2000), known, false),
             ("dated, live date missing", Some(T), T, None, known, true),
-            ("dated, record deleted", Some(T), T, Some(T), none, false),
+            ("dated, deleted", Some(T), T, Some(T), deleted, false),
             (
                 "dated, join never seen",
                 Some(T),
@@ -1874,16 +1882,25 @@ mod tests {
             ),
             ("undated, left", None, T + 9000, Some(T), left, false),
             ("undated, live date missing", None, T, None, known, true),
-            ("undated, no record", None, T, Some(T - 9000), none, true),
+            ("undated, deleted", None, T, Some(T), deleted, false),
             (
-                "undated, no record, rejoined",
+                "undated, joined before the bot recorded joins",
+                None,
+                T,
+                Some(T - 9000),
+                undated_record,
+                true,
+            ),
+            ("undated, no records", None, T, Some(T), no_records, true),
+            (
+                "undated, no records, rejoined",
                 None,
                 T,
                 Some(T + 2000),
-                none,
+                no_records,
                 false,
             ),
-            ("no date anywhere", None, T, None, none, false),
+            ("no date anywhere", None, T, None, no_records, false),
         ] {
             let row = QueueRow {
                 id: 1,
@@ -1897,16 +1914,16 @@ mod tests {
                 ..member
             };
             assert!(!row.is_for_the_current_stay(live, &leaving), "{case}");
-            let deleted = |at| QueuedMember {
+            let deleted_at = |at| QueuedMember {
                 deleted_at_ms: Some(at),
                 ..member
             };
             assert!(
-                !row.is_for_the_current_stay(live, &deleted(T + 9000)),
+                !row.is_for_the_current_stay(live, &deleted_at(T + 9000)),
                 "{case}"
             );
             assert_eq!(
-                row.is_for_the_current_stay(live, &deleted(T - 9001)),
+                row.is_for_the_current_stay(live, &deleted_at(T - 9001)),
                 sends && live.or(own).is_some(),
                 "{case}: the stay began after the deletion"
             );

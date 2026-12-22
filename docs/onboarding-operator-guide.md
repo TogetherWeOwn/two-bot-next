@@ -295,8 +295,8 @@ id. Interaction callbacks are never replayed after a process restart
 without its message. Do not reset the row. Its `reason` is one of:
 
 - `no proof that it is for the current stay`: the member left or rejoined since,
-  the stay began before a deletion the member asked for, or nothing stored shows
-  when it began. A rejoin has a row of its own.
+  their record was deleted since, the stay began before a deletion they asked for,
+  or nothing stored shows when it began. A rejoin has a row of its own.
 - `it does not say who left`: a goodbye from a version before 21 October 2026.
 - `the member may have been deleted since`: the leave is no longer on record, or
   the stay began before a deletion the member asked for.
@@ -309,10 +309,9 @@ bot checks that the gateway is paused.
 - An erasure waits for a message that is on its way. If that takes longer than its
   5-second lock timeout, the erasure fails and changes nothing. Run it again. The
   scheduled job for `/privacy delete` requests tries again on its next run.
-- Versions before this one leave the member's queue rows in place. If one of them
-  ran `erase-member` while jobs were open, run the command again with this version
-  before its gateway starts. A welcome stored without a join time cannot otherwise
-  be told from one that is still due.
+- Versions before this one leave the member's queue rows in place. Run the command
+  again with this version to delete them. If its gateway starts first, it completes
+  them without a message, because the member's record is gone.
 - Discord can deliver a join or leave late. After `erase-member`, nothing tells one
   from before the erasure from a new one: it is recorded and can bring a message.
   After a completed `/privacy delete` request the bot compares the time of the join

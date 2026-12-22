@@ -179,31 +179,37 @@ async fn onboarding_queue_late_events_from_before_a_requested_deletion_send_noth
 }
 
 /// Versions before this one delete the member and leave the queue. The facts
-/// stored with each job are gone, and that shows.
+/// stored with each job are gone, and that shows. Somebody else's older welcome
+/// is still due.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_jobs_that_outlived_a_deletion_send_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
+        let undated = welcome(MEMBER).durable_payload().unwrap();
         let mut dated: Value =
-            serde_json::from_str(&welcome(MEMBER).durable_payload().unwrap()).unwrap();
+            serde_json::from_str(&welcome(MEMBER + 1).durable_payload().unwrap()).unwrap();
         dated["Welcome"]["joined_at_ms"] = JOINED_AT.into();
-        let left = goodbye(MEMBER + 1).durable_payload().unwrap();
-        for (seq, payload) in (2..).zip([dated.to_string(), left]) {
+        let left = goodbye(MEMBER + 2).durable_payload().unwrap();
+        for (seq, payload) in (2..).zip([undated, dated.to_string(), left]) {
             let job = GatewayJob {
                 payload,
                 occurred_at_ms: RECEIPT_AT,
             };
             bench.store_dispatch(seq, vec![], Some(job)).await;
         }
-        bench.world().here.insert(MEMBER, JOINED_AT);
+        let kept = MEMBER + 3;
+        bench.store_join(5, kept, JOINED_AT, RECEIPT_AT).await;
+        for member in [MEMBER, MEMBER + 1, kept] {
+            bench.world().here.insert(member, JOINED_AT);
+        }
         let (ws, runner) = bench.start().await;
-        ws.send(resumed(4)).await;
-        for seq in 2..=3 {
+        ws.send(resumed(6)).await;
+        for seq in 2..=5 {
             assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
         }
-        assert_eq!((bench.welcomed().len(), bench.goodbyes()), (0, 0));
-        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
+        assert_eq!((bench.welcomed(), bench.goodbyes()), (vec![kept], 0));
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [kept]);
         runner.stop().await;
     })
     .await;

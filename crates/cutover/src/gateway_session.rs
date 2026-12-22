@@ -77,6 +77,9 @@ pub struct QueuedMember {
     /// The join or leave stored in the job's own transaction is still there.
     /// An opted-out member never has one.
     pub on_record: bool,
+    /// The server has member records at all. Without any, a missing one shows
+    /// nothing.
+    pub keeps_records: bool,
     pub joined_at_ms: Option<i64>,
     pub left: bool,
     /// A goodbye for the same member waits behind the job.
@@ -95,6 +98,7 @@ pub async fn queued_member(
         "SELECT num_nonnulls(joined_at, gate_cleared_at, left_at) > 0 OR EXISTS (
                     SELECT FROM privacy_opt_outs WHERE guild_id = $2 AND member_id = $3
                 ) AS on_record,
+                EXISTS (SELECT FROM members WHERE guild_id = $2) AS keeps_records,
                 (extract(epoch FROM joined_at) * 1000)::bigint AS joined_at_ms,
                 left_at IS NOT NULL AS left,
                 EXISTS (
