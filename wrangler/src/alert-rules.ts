@@ -171,6 +171,8 @@ export const RULES: readonly RuleDef[] = [
   { id: "voice_rest_stuck", summary: `voice REST attempt in flight past ${VOICE_REST_STUCK_SECONDS} s for ${VOICE_REST_STUCK_SAMPLES} consecutive samples`, runbook: "runbook.md#alert-voice-rest-stuck", severity: "ticket" },
   { id: "voice_global_backoff_capped", summary: `voice global-backoff caps increased between samples`, runbook: "runbook.md#alert-voice-global-backoff-capped", severity: "ticket" },
   { id: "gateway_drain_skips", summary: `gateway auxiliary drains skipped for schema gaps increased between samples`, runbook: "runbook.md#alert-gateway-drain-skips", severity: "ticket" },
+  { id: "retention_purge_unconfirmed", summary: `server purge held because the bot may be in the server`, runbook: "runbook.md#alert-retention-purge-unconfirmed" },
+  { id: "retention_purge_overdue", summary: `server purge past its 72 h deadline`, runbook: "runbook.md#alert-retention-purge-overdue" },
 ];
 
 export const RUNBOOK_BASE_URL = "https://github.com/TogetherWeOwn/two-bot-next/blob/main/docs/";
@@ -1232,6 +1234,14 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     retentionReplayNeeded = retentionNow;
     retentionReplayNeededSeen = true;
     if (retentionSeen && retentionNow > prevRetention) firing.push(RETENTION_REPLAY_RULE);
+  }
+
+  for (const [rule, rows] of [
+    ["retention_purge_unconfirmed", gauge("two_bot_retention_guild_purges_unconfirmed")],
+    ["retention_purge_overdue", gauge("two_bot_retention_guild_purges_overdue")],
+  ] as const) {
+    const count = exactSeries(rows, {});
+    if (count === undefined ? prev.firing.includes(rule) : count > 0) firing.push(rule);
   }
 
   const drainSkipsNow = exactSeries(gauge("two_bot_gateway_drain_skips_total"), {});

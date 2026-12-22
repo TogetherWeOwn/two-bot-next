@@ -317,7 +317,7 @@ live in `docs/metrics.md` and `crates/core/src/metrics.rs`.
 | --- | --- |
 | `two_bot_ticket_lifecycle_total{event,outcome}` | Terminal ticket lifecycle events by bounded event (`retire`, `abandon`, `purge`, `claim`, `close`) and outcome (success outcomes plus `db_cause` classes) |
 
-## Retention replay series
+## Retention series
 
 Label-free counter emitted by the retention purge-skip path in
 `crates/bot/src/gateway.rs` (`retention_lifecycle`) and rendered by
@@ -330,6 +330,8 @@ re-baseline, missing family is no window). Full semantics live in
 | Series | Meaning |
 | --- | --- |
 | `two_bot_retention_replay_needed_total` | Skipped retention purges needing Operator replay: one per real guild removal whose purge-queue write hit the schema gap; successful queue writes and rejoin-cancel skips never increment it |
+| `two_bot_retention_guild_purges_unconfirmed` | Queued server purges that the last retention run held because the bot may be in the server. Gauge set by `crates/bot/src/retention_jobs.rs`; absent until the first completed run |
+| `two_bot_retention_guild_purges_overdue` | Server purges that the last retention run found queued for over 72 hours. Gauge, set and absent like its sibling |
 
 ## Containment store error series
 
@@ -417,6 +419,8 @@ is the single shared spelling also pinned in `evidence.rs`
 | `voice_queue_stall` | `two_bot_voice_queue_oldest_age_seconds` | Ticket, not page: oldest-wait past 120 s (matches the in-process stuck horizon; the sibling keeps the age climbing through a hang); at or below clears, missing/invalid holds |
 | `gateway_drain_skips` | `two_bot_gateway_drain_skips_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples; each skip represents one auxiliary leveling drain with SQLSTATE `42P01` or `42501`. First samples and resets establish a baseline silently. Missing or invalid samples preserve prior state and baseline without judging a window; a flat valid sample resolves. See the [bounded response](runbook.md#alert-gateway-drain-skips); rule code only, no deployment claimed |
 | `retention_replay_needed` | `two_bot_retention_replay_needed_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per skipped purge); the first valid sample only stores the baseline, restarts re-baseline, and a missing or malformed family is no window |
+| `retention_purge_unconfirmed` | `two_bot_retention_guild_purges_unconfirmed` (optional scrape input) | Pages while a retention run holds a server purge because the bot may be in the server; a valid 0 clears, missing/invalid holds |
+| `retention_purge_overdue` | `two_bot_retention_guild_purges_overdue` (optional scrape input) | Pages while a server purge is past its 72-hour deadline; a valid 0 clears, missing/invalid holds |
 | `voice_dispatch_timeouts` | `two_bot_voice_dispatch_timeouts_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per over-budget turn); the turn ran to completion and the queue keeps its retries; baseline, restart and gap semantics mirror `retention_replay_needed` |
 | `voice_watchdog_stucks` | `two_bot_voice_watchdog_stucks_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per 120 s stuck window); baseline, restart and gap semantics mirror `retention_replay_needed` |
 | `voice_halt_recoveries` | `two_bot_voice_halt_recoveries_total` (label-free counter; optional scrape input, so older containers without it hold the previous state) | Ticket, not page: any increase between valid samples (one ticket per covered store halt, including brief halt/recover cycles the sampled halt latch never shows; Discord-401 halts never count); baseline, restart and gap semantics mirror `retention_replay_needed` |

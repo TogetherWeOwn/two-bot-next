@@ -63,6 +63,8 @@
 - [EventSub tampered](#alert-eventsub-tampered)
 - [gateway drain skips](#alert-gateway-drain-skips)
 - [retention replay needed](#alert-retention-replay-needed)
+- [retention purge unconfirmed](#alert-retention-purge-unconfirmed)
+- [retention purge overdue](#alert-retention-purge-overdue)
 - [voice dispatch timeouts](#alert-voice-dispatch-timeouts)
 - [voice watchdog stucks](#alert-voice-watchdog-stucks)
 - [voice halt recoveries](#alert-voice-halt-recoveries)
@@ -1780,6 +1782,48 @@ Escalate when skips repeat across windows after the migration lands (the gap
 is not the schema), when the error lines name `42501` on rejoins (the ACL
 plan is still unapplied and the cursor stays held), or when a skip coincides
 with DB-error or pool-saturation alerts suggesting a wider database incident.
+
+#### Alert: retention purge unconfirmed
+
+`two_bot_retention_guild_purges_unconfirmed` is above 0. The last retention run
+held at least one queued server purge because the bot may be in that server. The
+rows and the queue entry keep their original time, so the 72-hour deadline keeps
+running. The alert fires on the first sample above 0 and clears at 0.
+
+The run repeats every 15 minutes. One alert soon after a start or a reconnect
+clears at the next run, once READY has listed the servers the bot is in.
+
+First response: find the log line `retention guild purge held: the bot may be in
+this server, kept queued`. It names the server and how long it has waited. Then
+check whether the bot is in that server:
+
+- It is: the return should cancel the purge. Look for a failed cancellation or a
+  gateway that is not connected.
+- It is not: check that the gateway is connected and that READY arrived since the
+  last start. The next run after that purges the server.
+
+Never delete the queue row or the server's data by hand to clear the alert.
+
+Escalate when the same server is still held after an hour with a healthy gateway.
+
+#### Alert: retention purge overdue
+
+`two_bot_retention_guild_purges_overdue` is above 0. The last retention run found
+at least one server purge that has been queued for over 72 hours, so the deadline
+is missed. The alert clears after the run that finishes the last one.
+
+First response: read `retention_run` for the same run and follow the count that is
+above 0:
+
+- `guild_purges_unconfirmed`: see [retention purge unconfirmed](#alert-retention-purge-unconfirmed).
+- `guild_purges_deferred`: member deletions or a hold must finish first.
+- `guild_purges_failed`: the purge hit an error or a schema gap.
+
+If all three are 0, this run purged the overdue servers. Then find out why no
+earlier run did.
+
+Escalate at once. Tell the Operator which deadline was missed and keep the queue
+rows as evidence.
 
 #### Scheduled retention drain deferrals
 

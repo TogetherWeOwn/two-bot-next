@@ -539,6 +539,16 @@ async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
     db.close().await.unwrap();
 }
 
+/// The held and the overdue server purges, as the alert rules read them.
+fn purge_gauges() -> [String; 2] {
+    let text = two_bot_core::metrics::global().render(None);
+    ["unconfirmed ", "overdue "].map(|count| {
+        let gauge = format!("two_bot_retention_guild_purges_{count}");
+        let value = text.lines().find_map(|line| line.strip_prefix(&gauge));
+        value.expect("a run reports the gauge").to_owned()
+    })
+}
+
 /// Without the gateway nothing shows that the bot is out of a server. Its purge
 /// waits past the deadline, keeps its original time and says so in every run.
 #[tokio::test]
@@ -563,6 +573,7 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
         assert!(report.starts_with("WARN "));
         field(report, "guild_purges_unconfirmed", 1);
         field(report, "guild_purges_overdue", 1);
+        assert_eq!(purge_gauges(), ["1", "1"]);
         field(report, "guild_rows_purged", 0);
         field(report, "guild_purges_failed", 0);
         field(report, "guild_purges_deferred", 0);
@@ -582,6 +593,9 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
     let report = report_line(&logs);
     field(report, "guild_purges_unconfirmed", 0);
     field(report, "guild_rows_purged", 3);
+    assert_eq!(purge_gauges(), ["0", "1"], "purged, but too late");
+    tick(pool, RetentionMode::Execute).await.0.unwrap();
+    assert_eq!(purge_gauges(), ["0", "0"]);
     db.close().await.unwrap();
 }
 

@@ -189,6 +189,10 @@ pub(crate) fn job_with_cutover(
                     );
                     ErrorClass::Database
                 })?;
+                two_bot_core::metrics::global().set_retention_guild_purges(
+                    report.guild_purges_unconfirmed,
+                    report.guild_purges_overdue,
+                );
                 let game_expiry = expire_stale_game_aggregates(&pool, mode).await;
                 let heat_expiry = expire_stale_voice_heat(&pool, mode).await;
                 let failure = match (game_expiry.is_err(), heat_expiry.is_err()) {

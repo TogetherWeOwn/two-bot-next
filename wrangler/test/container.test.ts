@@ -3740,6 +3740,39 @@ for (const failure of ["http", "fetch", "body", "missing", "invalid"] as const) 
   });
 }
 
+for (const forwarding of ["on", "off"] as const) {
+  test(`DO held and overdue server purges page on the first sample with forwarding ${forwarding}`, async (t) => {
+    const h = await alertHarness(t, { ...ALERT_ENV, OPS_ALERT_FORWARDING: forwarding });
+    const [held, overdue] = ["two_bot_retention_guild_purges_unconfirmed", "two_bot_retention_guild_purges_overdue"];
+    let rows = "";
+    t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
+      const path = new URL(typeof input === "string" ? input : input.url).pathname;
+      if (path !== "/metrics") return new Response(null, { status: 200 });
+      if (rows === "unreachable") throw new Error("synthetic scrape failure");
+      return new Response(liveMetricsBody().replace(`${held} 0\n${overdue} 0\n`, rows));
+    });
+    const alerts = () => h.events().filter((event) => event.event === "metrics_alert").map((event) => event.content);
+    const steps = [
+      { rows: "", alert: undefined },
+      { rows: `${held} 1\n${overdue} 0\n`, alert: /ALERT retention_purge_unconfirmed: .*#alert-retention-purge-unconfirmed/ },
+      { rows: `${held} 1\n${overdue} 1\n`, alert: /ALERT retention_purge_overdue: .*#alert-retention-purge-overdue/ },
+      { rows: "unreachable", alert: undefined },
+      { rows: "", alert: undefined },
+      { rows: `${held} 0\n${overdue} 1\n`, alert: /RESOLVED retention_purge_unconfirmed\./ },
+      { rows: `${held} 0\n${overdue} 0\n`, alert: /RESOLVED retention_purge_overdue\./ },
+    ];
+    for (const step of steps) {
+      const before = alerts().length;
+      rows = step.rows;
+      await h.tick();
+      const sent = alerts().slice(before);
+      assert.equal(sent.length, step.alert ? 1 : 0, `${JSON.stringify(rows)}: ${sent}`);
+      if (step.alert) assert.match(sent[0], step.alert);
+    }
+    assert.equal(h.posts.length, forwarding === "on" ? 4 : 0);
+  });
+}
+
 for (const failure of ["missing", "invalid", "fetch"] as const) {
   for (const forwarding of ["on", "off"] as const) {
     test(`DO breaker ticket interrupts ${failure} samples with forwarding ${forwarding}`, async (t) => {

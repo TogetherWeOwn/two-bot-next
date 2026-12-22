@@ -969,6 +969,10 @@ struct Values {
     /// process restart, so the runbook pairs it with the error log line. No
     /// guild id, SQLSTATE or error text ever becomes a label.
     retention_replay_needed: u64,
+    /// Queued server purges that the last retention run held because the bot may
+    /// be in the server, and those it found past their deadline. `None` until the
+    /// first run, so a restart cannot read as recovered.
+    retention_guild_purges: Option<(u64, u64)>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1816,6 +1820,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_replay_needed = values.retention_replay_needed.saturating_add(1);
+    }
+
+    /// Replace both counts after every retention run: the server purges it held
+    /// as unconfirmed, and those it found past their deadline.
+    pub fn set_retention_guild_purges(&self, unconfirmed: u64, overdue: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_guild_purges = Some((unconfirmed, overdue));
     }
 
     /// One auxiliary leveling drain skipped for a missing table or grant.
@@ -3024,6 +3038,14 @@ impl Metrics {
             "counter",
             values.retention_replay_needed,
         );
+        if let Some((unconfirmed, overdue)) = values.retention_guild_purges {
+            for (name, count) in [
+                ("two_bot_retention_guild_purges_unconfirmed", unconfirmed),
+                ("two_bot_retention_guild_purges_overdue", overdue),
+            ] {
+                scalar(&mut out, name, "gauge", count);
+            }
+        }
         scalar(
             &mut out,
             "two_bot_ticket_component_drops_total",
@@ -4433,6 +4455,23 @@ mod tests {
         assert_eq!(series.len(), 1);
         let (_, value) = series[0].rsplit_once(' ').unwrap();
         assert!(value.parse::<f64>().is_ok(), "bad sample: {}", series[0]);
+    }
+
+    #[test]
+    fn retention_guild_purge_gauges_are_absent_until_a_run_reports() {
+        let metrics = Metrics::default();
+        assert!(!metrics
+            .render(None)
+            .contains("two_bot_retention_guild_purges"));
+        metrics.set_retention_guild_purges(2, 1);
+        metrics.set_retention_guild_purges(1, 0);
+        let text = metrics.render(None);
+        for sample in [
+            "# TYPE two_bot_retention_guild_purges_unconfirmed gauge\ntwo_bot_retention_guild_purges_unconfirmed 1\n",
+            "# TYPE two_bot_retention_guild_purges_overdue gauge\ntwo_bot_retention_guild_purges_overdue 0\n",
+        ] {
+            assert_eq!(text.matches(sample).count(), 1, "{sample}");
+        }
     }
 
     #[test]
