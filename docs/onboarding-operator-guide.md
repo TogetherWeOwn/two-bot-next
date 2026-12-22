@@ -158,9 +158,11 @@ The executor acquires the store prompt guard (`begin_prompt`) before
 sending and records only after Discord accepts; a failed send drops the
 guard without a marker, so the next event retries. `has_onboarding_prompt`
 is a read fast path, not a send claim. The guard serializes
-join/gate-clear sends. A crash between Discord acceptance and the Postgres
-commit leaves a welcome without a marker. Its queue row records that a send
-had started, so the next start closes the row and does not send again.
+join/gate-clear sends but is not exactly-once across a crash between
+Discord acceptance and the Postgres commit. Such a welcome has no marker.
+The next start closes its queue row as `interrupted` instead of sending it
+again, but another join or gate clear in the same stay can still bring a second
+welcome.
 
 ## Game-picker selection
 
@@ -277,8 +279,10 @@ permissions/configuration failure.
 
 A join or leave that finds the queue full is refused and its checkpoint stays
 put. The runner works off accepted jobs for up to 30 seconds, then stops, and the
-next start receives the refused event again. It takes no new job after 20 seconds
-and starts no message after 23, so the stop does not cut one off. A long backlog
+next start receives the refused event again if Discord still resumes the session.
+It takes no new job after 20 seconds and starts no message after 23. A message put
+off this way goes back to `pending` and the attempt does not count. A failure, a
+crash or a job still running when the 30 seconds end does count. A long backlog
 takes several such starts, and a ready gateway does not mean the backlog is done.
 
 A row whose message may already have arrived is closed as `interrupted`, with
@@ -287,11 +291,45 @@ id. Interaction callbacks are never replayed after a process restart
 (`interrupted` receipt); the member re-submits from a fresh menu.
 `completed` means worker handling ended, not that a message was sent.
 
-Before you roll back to a version that does not write this warning, check for
-`running` rows whose payload starts with `{"interrupted_interaction":"send"`. On
-its third attempt the older version marks such a row `failed` and stops, and so
-does every later start. Its message may already have arrived, so the authorized
-correction sets it to `interrupted`, never back to `pending`.
+`queued onboarding message not sent` (warn) names a job that was completed
+without its message. Do not reset the row. Its `reason` is one of:
+
+- `no proof that it is for the current stay`: the member left or rejoined since,
+  the stay began before a deletion the member asked for, or nothing stored shows
+  when it began. A rejoin has a row of its own.
+- `it does not say who left`: a goodbye from a version before 21 October 2026.
+- `the member may have been deleted since`: the leave is no longer on record, or
+  the stay began before a deletion the member asked for.
+
+### Queued messages and `erase-member`
+
+Follow [the erasure procedure](privacy.md#procedure). Neither the command nor the
+bot checks that the gateway is paused.
+
+- An erasure waits for a message that is on its way. If that takes longer than its
+  5-second lock timeout, the erasure fails and changes nothing. Run it again. The
+  scheduled job for `/privacy delete` requests tries again on its next run.
+- Versions before this one leave the member's queue rows in place. If one of them
+  ran `erase-member` while jobs were open, run the command again with this version
+  before its gateway starts. A welcome stored without a join time cannot otherwise
+  be told from one that is still due.
+- Discord can deliver a join or leave late. After `erase-member`, nothing tells one
+  from before the erasure from a new one: it is recorded and can bring a message.
+  After a completed `/privacy delete` request the bot compares the time of the join
+  with the time of the deletion and sends nothing for an older stay.
+
+### Rollback
+
+Older versions make none of these checks. They can send a queued welcome into a
+later stay, send a message after a deletion and send an uncertain message again.
+Let the queue empty before you roll back.
+
+If it cannot, check for `running` rows whose payload starts with
+`{"interrupted_interaction":"send"`. A version that does not write the
+`onboarding message outcome unknown; not sent again` warning marks such a row
+`failed` on its third attempt and stops, and so does every later start. Its
+message may already have arrived, so the authorized correction sets it to
+`interrupted`, never back to `pending`.
 
 ## Operator commands
 
