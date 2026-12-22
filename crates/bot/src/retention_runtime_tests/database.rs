@@ -609,6 +609,7 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
 /// when the next run finds nothing wrong, until a run stores it.
 #[tokio::test]
 async fn runtime_reports_an_alert_that_it_could_not_store() {
+    use RetentionMode::{DryRun, Execute};
     let _serial = RUNTIME_LOCK.lock().await;
     let Some(db) = database().await else { return };
     let pool = db.pool();
@@ -641,7 +642,7 @@ async fn runtime_reports_an_alert_that_it_could_not_store() {
     );
 
     sql("DELETE FROM retention_guild_purge_queue").await;
-    for mode in [RetentionMode::Execute, RetentionMode::DryRun] {
+    for mode in [Execute, DryRun] {
         tick(pool, mode).await.0.unwrap();
         assert_eq!(
             (backlog_gauges(), unrecorded()),
@@ -649,8 +650,8 @@ async fn runtime_reports_an_alert_that_it_could_not_store() {
         );
     }
     sql("ALTER TABLE missing RENAME TO retention_alerts").await;
-    for _ in 0..2 {
-        tick(pool, RetentionMode::Execute).await.0.unwrap();
+    for mode in [Execute, Execute, DryRun] {
+        tick(pool, mode).await.0.unwrap();
         assert_eq!((alerts().await, unrecorded()), (vec![(1, 0)], Some(0)));
     }
 
