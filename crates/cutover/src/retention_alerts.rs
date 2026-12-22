@@ -17,7 +17,7 @@ const COMMIT_SECS: f64 = 120.0;
 #[derive(sqlx::FromRow)]
 pub(crate) struct FinishedPurge {
     pub(crate) guild_id: String,
-    /// Until its deadline, when the run asked.
+    /// Until its deadline, when the database got the query.
     secs_left: f64,
     alerted_overdue: bool,
 }

@@ -1,5 +1,7 @@
 //! When a retention run raises an alert (#3310).
 
+use std::time::Duration;
+
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
     handle_guild_delete, request_user_deletion, run_retention_with_cutover, RetentionMode,
@@ -104,7 +106,9 @@ async fn a_return_that_is_being_recorded_neither_waits_nor_raises_an_alert() {
         .execute(&mut *cancellation)
         .await
         .unwrap();
-    assert_eq!(raised(pool).await, []);
+    // A run gives up on a lock after five seconds, so a run that waits takes longer.
+    let run = tokio::time::timeout(Duration::from_secs(4), raised(pool)).await;
+    assert_eq!(run.expect("the run does not wait"), []);
     cancellation.rollback().await.unwrap();
     assert_eq!(raised(pool).await, [(1, 0)], "the cancellation failed");
     db.close().await.unwrap();

@@ -24,7 +24,8 @@ use two_bot_core::{
     voice_heat_store::{self, VoiceHeatStoreError},
 };
 use two_bot_cutover::retention::{
-    run_retention_with_cutover, RetentionMode, V12Cutover, RETENTION_CADENCE_SECONDS,
+    run_retention_with_cutover, RetentionMode, RetentionReport, V12Cutover,
+    RETENTION_CADENCE_SECONDS,
 };
 
 use crate::backfill_retention_chains::render_retention_failure;
@@ -176,7 +177,18 @@ pub(crate) fn job_with_cutover(
                 let retention = run_retention_with_cutover(&pool, mode, cutover, |guilds| {
                     membership.confirmed_absent(guilds)
                 });
+                let publish = |report: RetentionReport| {
+                    metrics::global().set_retention_backlog(RetentionBacklog {
+                        guild_purges_unconfirmed: report.guild_purges_unconfirmed,
+                        guild_purges_overdue: report.guild_purges_overdue,
+                        deletions_overdue: report.deletions_overdue,
+                    });
+                };
                 let report = retention.await.map_err(|err| {
+                    // No later run can count what this one finished late.
+                    if let Some(report) = err.settled() {
+                        publish(report);
+                    }
                     let step = err.step();
                     let failure =
                         render_retention_failure(FailureClass::StoreUnavailable, step, err.cause());
@@ -190,11 +202,7 @@ pub(crate) fn job_with_cutover(
                     );
                     ErrorClass::Database
                 })?;
-                metrics::global().set_retention_backlog(RetentionBacklog {
-                    guild_purges_unconfirmed: report.guild_purges_unconfirmed,
-                    guild_purges_overdue: report.guild_purges_overdue,
-                    deletions_overdue: report.deletions_overdue,
-                });
+                publish(report);
                 let game_expiry = expire_stale_game_aggregates(&pool, mode).await;
                 let heat_expiry = expire_stale_voice_heat(&pool, mode).await;
                 let failure = match (game_expiry.is_err(), heat_expiry.is_err()) {

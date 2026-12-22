@@ -331,8 +331,8 @@ re-baseline, missing family is no window). Full semantics live in
 | --- | --- |
 | `two_bot_retention_replay_needed_total` | Skipped retention purges needing Operator replay: one per real guild removal whose purge-queue write hit the schema gap; successful queue writes and rejoin-cancel skips never increment it |
 | `two_bot_retention_guild_purges_unconfirmed` | Queued server purges that the last retention run held because the bot may be in the server. Gauge set by `crates/bot/src/retention_jobs.rs`; absent until the first completed run |
-| `two_bot_retention_guild_purges_overdue` | Server purges that passed their 72 hours before the last retention run was over, even if it finished them. Gauge, set and absent like its sibling |
-| `two_bot_retention_deletions_overdue` | Member deletion requests that passed their 72 hours before the last retention run was over, even if it completed them. Gauge, set and absent like its siblings |
+| `two_bot_retention_guild_purges_overdue` | Server purges that passed their 72 hours before the last retention run committed its deletions, even if it finished them. Gauge, set and absent like its sibling |
+| `two_bot_retention_deletions_overdue` | Member deletion requests that passed their 72 hours before the last retention run committed its deletions, even if it completed them. Gauge, set and absent like its siblings |
 
 ## Containment store error series
 

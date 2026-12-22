@@ -196,7 +196,7 @@ pub struct RetentionReport {
     /// Queued guild purges that this run held because the bot was not known to
     /// be out of the guild. They stay queued with their original time.
     pub guild_purges_unconfirmed: u64,
-    /// Guild purges that passed [`DELETION_SLA_HOURS`] before this run was over,
+    /// Guild purges that passed [`DELETION_SLA_HOURS`] before this run committed,
     /// whatever kept them, and even if it finished them or a rejoin cancelled
     /// them. A nonzero value is a missed deadline.
     pub guild_purges_overdue: u64,
@@ -213,9 +213,9 @@ pub struct RetentionReport {
     /// replay-guard deferrals; the warn log's `schema_gaps` field lists the
     /// exact gaps for this run.
     pub schema_gap_deferrals: u64,
-    /// Deletion requests that passed [`DELETION_SLA_HOURS`] before this run was
-    /// over, whether deferred, waiting or completed by it. A nonzero value is the
-    /// signal that the under-72-hour wording does not hold for every request.
+    /// Deletion requests that passed [`DELETION_SLA_HOURS`] before this run
+    /// committed, whether deferred, waiting or completed by it. A nonzero value is
+    /// the signal that the under-72-hour wording does not hold for every request.
     pub deletions_overdue: u64,
     /// More pending requests remain beyond this run's probed prefix. Pending
     /// rows are read in TOP-25 keyset pages and at most 25 eligible requests
@@ -313,6 +313,7 @@ fn deletion_intake_failure(chain: &str) -> String {
 pub struct RetentionFailure {
     step: RetentionStep,
     cause: &'static str,
+    settled: Option<RetentionReport>,
 }
 
 impl RetentionFailure {
@@ -320,6 +321,7 @@ impl RetentionFailure {
         Self {
             step,
             cause: db_cause(error),
+            settled: None,
         }
     }
 
@@ -333,6 +335,12 @@ impl RetentionFailure {
     #[must_use]
     pub const fn cause(self) -> &'static str {
         self.cause
+    }
+
+    /// What the run had settled when only raw expiry failed.
+    #[must_use]
+    pub const fn settled(self) -> Option<RetentionReport> {
+        self.settled
     }
 }
 
@@ -377,9 +385,20 @@ pub async fn run_retention_with_cutover(
         RetentionMode::DryRun => RetentionStep::DryRun,
         RetentionMode::Execute => RetentionStep::Expiry,
     };
-    run_retention_inner(pool, mode, &mut step, cutover, &confirmed_absent)
-        .await
-        .map_err(|error| RetentionFailure::from_sqlx(step, &error))
+    let mut settled = None;
+    run_retention_inner(
+        pool,
+        mode,
+        &mut step,
+        &mut settled,
+        cutover,
+        &confirmed_absent,
+    )
+    .await
+    .map_err(|error| RetentionFailure {
+        settled,
+        ..RetentionFailure::from_sqlx(step, &error)
+    })
 }
 
 /// [`run_retention_with_cutover`] for a caller without a gateway. It takes the
@@ -397,9 +416,20 @@ async fn run_retention_inner(
     pool: &PgPool,
     mode: RetentionMode,
     active_step: &mut RetentionStep,
+    settled: &mut Option<RetentionReport>,
     cutover: V12Cutover,
     confirmed_absent: ConfirmedAbsent<'_>,
 ) -> Result<RetentionReport, sqlx::Error> {
+    // A dry run asks once for each of its two counts. Both must use one answer, or a
+    // guild that moves in between is counted twice or not at all.
+    let answer = std::sync::OnceLock::new();
+    let one_answer = |guilds: &[String]| -> HashSet<String> {
+        answer.get_or_init(|| confirmed_absent(guilds)).clone()
+    };
+    let confirmed_absent: ConfirmedAbsent<'_> = match mode {
+        RetentionMode::DryRun => &one_answer,
+        RetentionMode::Execute => confirmed_absent,
+    };
     let started = std::time::Instant::now();
     let at = OffsetDateTime::now_utc();
     let effective = cutover.active_at(at);
@@ -453,6 +483,7 @@ async fn run_retention_inner(
                 duration_ms = started.elapsed().as_millis() as u64,
                 "core retention completed; raw expiry failed and will retry on the next cadence",
             );
+            *settled = Some(report);
             return Err(error);
         }
     }
@@ -819,7 +850,7 @@ async fn run_retention_core(
                      USING unnest($1::text[], $2::text[]) AS purged(guild_id, version)
                      WHERE queue.guild_id = purged.guild_id AND queue.xmin::text = purged.version
                      RETURNING queue.guild_id, alerted_overdue, EXTRACT(EPOCH FROM
-                         enqueued_at + make_interval(hours => $3::int) - clock_timestamp())::float8 AS secs_left",
+                         enqueued_at + make_interval(hours => $3::int) - statement_timestamp())::float8 AS secs_left",
                 )
                 .bind(&purged)
                 .bind(&versions)
@@ -1822,10 +1853,11 @@ impl Deadlines {
         tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
         waiting: &'static str,
     ) -> Result<Self, sqlx::Error> {
-        // Before the query, so its own time counts against the deadline.
+        // `statement_timestamp()` is when the query arrived. Together they count the
+        // time that the query takes once.
         let asked = std::time::Instant::now();
         let secs_left = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
-            "SELECT EXTRACT(EPOCH FROM since + make_interval(hours => $1::int) - clock_timestamp())::float8
+            "SELECT EXTRACT(EPOCH FROM since + make_interval(hours => $1::int) - statement_timestamp())::float8
              FROM ({waiting}) AS waiting(since)"
         )))
         .bind(DELETION_SLA_HOURS)

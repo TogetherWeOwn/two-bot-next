@@ -1771,8 +1771,8 @@ guild id and SQLSTATE (`42P01` missing table, `42501` missing grant) and stays
 the source of truth for which guilds to replay. Confirm the migration or ACL
 plan is now applied, then replay per the
 [retention procedure](privacy.md#retention-and-explicit-exceptions): run the
-same `retention_guild_purge_queue` insert the live path runs, with the time of
-the error line as `enqueued_at` (see
+same `retention_guild_purge_queue` insert the live path runs, with the original
+removal time as `enqueued_at` (see
 [a removal that never arrived](#recovery-after-missed-discord-events)), but only when no
 `GUILD_CREATE` for that guild was acked after the error line — a later
 `retention lifecycle skipped; schema gap, nothing to cancel` warn means the
@@ -1812,8 +1812,9 @@ Escalate when the same server is still held after an hour with a healthy gateway
 #### Alert: retention purge overdue
 
 `two_bot_retention_guild_purges_overdue` is above 0. At least one server purge
-passed its 72 hours before the last retention run was over. That includes a purge
-which the run finished late. The alert clears after the first run without one.
+passed its 72 hours before the last retention run committed its deletions. That
+includes a purge which the run finished late. The alert clears after the first run
+without one.
 
 First response: read the `retention_run` log line of that run and follow the count
 that is above 0:
@@ -1822,9 +1823,12 @@ that is above 0:
 - `guild_purges_deferred`: member deletions or a hold must finish first.
 - `guild_purges_failed`: the purge hit an error or a schema gap.
 
-If all three are 0, the run finished the purge late or a return cancelled it. No
-queue row is left, so that log line is the only record. Save it, then find out why
-no earlier run finished the purge.
+If all three are 0, the run finished the purge late or a return cancelled it. That
+purge has no queue row any more, so the log line is its only record. A row for the
+same server belongs to a newer removal. Save the line, then find out why no earlier
+run finished the purge.
+
+If the run ended in `retention_raw_expiry_failed`, that line has the counts instead.
 
 Escalate at once. Report the count, the time of the run and the cause. Keep any
 queue rows as evidence, with their original time.
@@ -1832,8 +1836,8 @@ queue rows as evidence, with their original time.
 #### Alert: retention deletion overdue
 
 `two_bot_retention_deletions_overdue` is above 0. At least one member deletion
-request passed its 72 hours before the last retention run was over, even if that
-run completed it. The alert clears after the first run without one.
+request passed its 72 hours before the last retention run committed its deletions,
+even if that run completed it. The alert clears after the first run without one.
 
 First response: read the `retention_run` log line of that run:
 
@@ -1887,8 +1891,11 @@ downtime are gone.
 
 1. Check in Discord that the bot is in the server.
 2. Have the Operator restart the bot once. A start always asks Discord for the full
-   server list, and the return in it cancels the purge.
-3. Check that the held line for that server stops and that its queue row is gone.
+   server list, which holds the purge. Discord then sends the server itself, and that
+   cancels the purge.
+3. Check that the held line for that server stops and that its queue row is gone. If
+   Discord reports the server as unavailable, the purge stays held until the server
+   is back. Escalate if it is still held after an hour.
 
 Do this at once if the bot is connected and does not hold the purge. The next run
 deletes the data in that case. If the 72 hours pass first, the overdue alert fires.
@@ -1903,7 +1910,9 @@ Production has no approved check.
 1. Confirm that the bot is out. It must be connected and have logged `READY` since
    the removal, and Discord must not list the server for it. An outage is not a
    removal. If you cannot confirm it, change nothing and escalate.
-2. Find the original removal time. An `operator replay required` log line has it.
+2. Find the original removal time. A log line does not have it. The time of an
+   `operator replay required` line is when the bot handled the removal. That can be
+   long after it, for example after a restart.
 3. If the time is unknown, treat the 72 hours as over and escalate at once. Use the
    last moment at which the bot is known to have been in the server, such as the
    start of the outage that hid the removal. A time that is too early only makes the
