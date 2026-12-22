@@ -35,10 +35,25 @@ const OUT_OF_VIEW: usize = 50;
 /// More messages than one transcript holds.
 const BEYOND_TRANSCRIPT: usize = 1100;
 
+/// How Discord lets this bot down.
+#[derive(Clone, Copy, PartialEq)]
+enum Fault {
+    None,
+    /// The post never reaches Discord, and no answer comes.
+    LosesPosts,
+    /// Discord accepts the post, and its answer never arrives.
+    LosesReplies,
+    /// Messages older than this id cannot be read.
+    HidesBefore(u64),
+}
+
 impl Channel {
     fn post(&self, author: &str, content: &str, components: Value) -> String {
         let mut messages = self.0.lock().unwrap();
-        let id = (1000 + messages.len()).to_string();
+        let id = messages.last().map_or(1000, |last| {
+            last["id"].as_str().unwrap().parse::<u64>().unwrap() + 1
+        });
+        let id = id.to_string();
         messages.push(json!({
             "id": id, "timestamp": "2026-12-22T00:00:00.000Z", "content": content,
             "author": {"id": author, "username": "synthetic", "discriminator": "0"},
@@ -59,6 +74,15 @@ impl Channel {
         }
     }
 
+    fn delete_bot_messages(&self) {
+        let mut messages = self.0.lock().unwrap();
+        messages.retain(|message| message["author"]["id"] != BOT);
+    }
+
+    fn topic(&self) -> String {
+        self.1.lock().unwrap().clone()
+    }
+
     /// The periods the bot's own messages state, oldest first.
     fn notices(&self) -> Vec<TranscriptNotice> {
         let messages = self.0.lock().unwrap();
@@ -72,12 +96,10 @@ impl Channel {
     }
 
     async fn discord(&self) -> MockRest {
-        self.discord_with(Duration::ZERO, 0).await
+        self.discord_with(Fault::None).await
     }
 
-    /// Discord answers each post after `delay` and cannot read messages older
-    /// than `unreadable`.
-    async fn discord_with(&self, delay: Duration, unreadable: u64) -> MockRest {
+    async fn discord_with(&self, fault: Fault) -> MockRest {
         let channel = self.clone();
         MockRest::with_responder(move |request| {
             let path = request.path.strip_prefix("/api/v10").unwrap();
@@ -94,6 +116,13 @@ impl Channel {
                     ScriptedResponse::json(200, channel_document(&channel.1.lock().unwrap()))
                 }
                 ("POST", "/channels/600/messages") => {
+                    let delay = match fault {
+                        Fault::LosesPosts | Fault::LosesReplies => Duration::from_secs(60),
+                        Fault::None | Fault::HidesBefore(_) => Duration::ZERO,
+                    };
+                    if fault == Fault::LosesPosts {
+                        return ScriptedResponse::status(500).delayed(delay);
+                    }
                     let message = body();
                     let id = channel.post(
                         BOT,
@@ -108,7 +137,7 @@ impl Channel {
                             .find_map(|pair| pair.strip_prefix(key)?.parse::<u64>().ok())
                     };
                     let before = query("before=").unwrap_or(u64::MAX);
-                    if before <= unreadable {
+                    if matches!(fault, Fault::HidesBefore(oldest) if before <= oldest) {
                         return ScriptedResponse::status(403);
                     }
                     let page: Vec<Value> = (channel.0.lock().unwrap().iter().rev())
@@ -160,6 +189,8 @@ fn runtime(db: &TestDatabase, mock: &MockRest, v12: Option<&str>) -> TicketRunti
 }
 
 const V12: Option<&str> = Some("2026-12-02T10:21:42Z");
+/// The stored record of a two-year notice whose delivery is unproven.
+const UNCONFIRMED: &str = "2 years unconfirmed";
 
 async fn press(runtime: &TicketRuntime, action: TicketAction) -> String {
     let (custom_id, actor) = match action {
@@ -283,29 +314,139 @@ async fn unrecorded_tickets_with_another_wording_or_no_notice_keep_90_days() {
     }
 }
 
-/// Discord has the message, but the process dies before it hears so.
-#[tokio::test]
-async fn a_crash_while_posting_the_notice_keeps_the_promise() {
-    let Some(db) = database().await else { return };
-    let channel = Channel::default();
-    let mock = channel.discord_with(Duration::from_secs(60), 0).await;
-    let opening = runtime(&db, &mock, V12);
+/// The process dies while it waits for Discord to answer the opening notice.
+async fn crash_while_opening(db: &TestDatabase, channel: &Channel, fault: Fault) {
+    let mock = channel.discord_with(fault).await;
+    let opening = runtime(db, &mock, V12);
+    let sent = || {
+        let mut requests = mock.requests().into_iter();
+        requests.any(|request| request.method == "POST" && request.path.ends_with("/messages"))
+    };
     tokio::select! {
         reply = press(&opening, TicketAction::Open) => panic!("{reply}"),
         () = async {
-            while channel.notices().is_empty() {
+            while !sent() || (fault == Fault::LosesReplies && channel.notices().is_empty()) {
                 tokio::time::sleep(Duration::from_millis(5)).await;
             }
         } => {}
     }
     mock.shutdown().await;
-    channel.chat(OUT_OF_VIEW);
+}
+
+/// Closing now must change nothing, because nothing proves what was promised.
+async fn assert_close_refused(db: &TestDatabase, mock: &MockRest) {
+    let runtime = runtime(db, mock, V12);
+    let ticket = runtime.store.recoverable().await.unwrap().remove(0);
+    let before = mock.requests().len();
+    assert!(runtime.close(&ticket).await.is_err());
+    let kept = runtime.store.recoverable().await.unwrap();
+    assert_eq!(kept, std::slice::from_ref(&ticket));
+    assert!(!runtime.store.transcript_exists(&ticket.id).await.unwrap());
+    let after = mock.requests();
+    assert!(after[before..]
+        .iter()
+        .all(|request| request.method == "GET"));
+}
+
+/// The notice was chosen and never reached Discord. It becomes a promise only
+/// when a later post is accepted.
+#[tokio::test]
+async fn a_notice_lost_before_discord_received_it_is_not_a_promise_yet() {
+    let Some(db) = database().await else { return };
+    let channel = Channel::default();
+    crash_while_opening(&db, &channel, Fault::LosesPosts).await;
+    assert!(channel.notices().is_empty());
+    assert_eq!(promised(&db).await, UNCONFIRMED);
+
     let mock = channel.discord().await;
+    assert_close_refused(&db, &mock).await;
     restart_and_recover(&db, &mock).await;
-    assert_eq!(channel.notices(), [TwoYears, TwoYears]);
+    assert_eq!(channel.notices(), [TwoYears]);
     assert_closes_with(&db, &mock, TwoYears).await;
     mock.shutdown().await;
     db.close().await.unwrap();
+}
+
+/// Discord has the notice and its answer was lost. The channel proves the
+/// delivery, so nothing is posted twice.
+#[tokio::test]
+async fn a_lost_acknowledgement_is_settled_from_the_channel() {
+    for (later, recovered) in [(0, true), (OUT_OF_VIEW, true), (0, false)] {
+        let Some(db) = database().await else { return };
+        let channel = Channel::default();
+        crash_while_opening(&db, &channel, Fault::LosesReplies).await;
+        assert_eq!(promised(&db).await, UNCONFIRMED);
+
+        channel.chat(later);
+        let mock = channel.discord().await;
+        if recovered {
+            restart_and_recover(&db, &mock).await;
+            assert_eq!(promised(&db).await, "2 years");
+        }
+        let reposted = usize::from(later > 0);
+        assert_eq!(channel.notices(), vec![TwoYears; 1 + reposted]);
+        assert_closes_with(&db, &mock, TwoYears).await;
+        mock.shutdown().await;
+        db.close().await.unwrap();
+    }
+}
+
+/// An empty channel means different things. A delivered notice was deleted and
+/// still holds. An unconfirmed one may never have arrived, so it is posted again.
+#[tokio::test]
+async fn a_deleted_notice_keeps_its_promise_only_once_delivery_was_recorded() {
+    for confirmed in [true, false] {
+        for restarted in [true, false] {
+            let Some(db) = database().await else { return };
+            let channel = Channel::default();
+            if confirmed {
+                let mock = channel.discord().await;
+                press(&runtime(&db, &mock, V12), TicketAction::Open).await;
+                mock.shutdown().await;
+            } else {
+                crash_while_opening(&db, &channel, Fault::LosesReplies).await;
+            }
+            channel.delete_bot_messages();
+            let mock = channel.discord().await;
+            if !confirmed {
+                assert_close_refused(&db, &mock).await;
+            }
+            if restarted || !confirmed {
+                restart_and_recover(&db, &mock).await;
+                assert_eq!(channel.notices(), [TwoYears]);
+            }
+            assert_closes_with(&db, &mock, TwoYears).await;
+            mock.shutdown().await;
+            db.close().await.unwrap();
+        }
+    }
+}
+
+/// Every release since October 2026 posts its own 90-day controls in an open
+/// ticket only when the channel topic is exactly `two-ticket:<id>`. Another
+/// topic therefore keeps them out of a two-year ticket after a rollback, with
+/// nothing to detect later.
+#[tokio::test]
+async fn only_a_90_day_ticket_has_the_topic_older_releases_post_under() {
+    for (v12, older_release_posts) in [(V12, false), (None, true)] {
+        let Some(db) = database().await else { return };
+        let channel = Channel::default();
+        let mock = channel.discord().await;
+        press(&runtime(&db, &mock, v12), TicketAction::Open).await;
+        let id: String = sqlx::query_scalar("SELECT id FROM tickets")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            channel.topic() == format!("two-ticket:{id}"),
+            older_release_posts
+        );
+        // Message backfill skips every channel whose topic starts like this.
+        assert!(channel.topic().starts_with("two-ticket:"));
+        assert!(channel.topic().ends_with(&id));
+        mock.shutdown().await;
+        db.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
@@ -322,8 +463,8 @@ async fn reposted_controls_repeat_the_notice_the_ticket_received() {
     db.close().await.unwrap();
 }
 
-/// A rolled-back release reposts its own 90-day controls. That promise holds
-/// however many messages follow it, and the next controls repeat it.
+/// The topic keeps an older release out, unless someone edits it. A 90-day
+/// notice in the channel still wins then, however many messages follow it.
 #[tokio::test]
 async fn a_90_day_notice_posted_during_a_rollback_wins() {
     for later in [0, OUT_OF_VIEW, BEYOND_TRANSCRIPT] {
@@ -349,33 +490,38 @@ async fn a_90_day_notice_posted_during_a_rollback_wins() {
     }
 }
 
-/// Discord fails before the page that holds the 90-day notice. The ticket stays
+/// Discord fails before the page that holds the oldest notice. The ticket stays
 /// open and nobody is told a period until the channel can be read.
 #[tokio::test]
 async fn an_unreadable_history_settles_nothing() {
-    let Some(db) = database().await else { return };
-    let channel = Channel::default();
-    let mock = channel.discord().await;
-    press(&runtime(&db, &mock, V12), TicketAction::Open).await;
-    channel.post_controls(&NinetyDays.opening_text());
-    channel.chat(BEYOND_TRANSCRIPT);
-    mock.shutdown().await;
+    for (fault, notice) in [(Fault::None, NinetyDays), (Fault::LosesReplies, TwoYears)] {
+        let Some(db) = database().await else { return };
+        let channel = Channel::default();
+        if fault == Fault::None {
+            let mock = channel.discord().await;
+            press(&runtime(&db, &mock, V12), TicketAction::Open).await;
+            channel.post_controls(&NinetyDays.opening_text());
+            mock.shutdown().await;
+        } else {
+            crash_while_opening(&db, &channel, fault).await;
+        }
+        channel.chat(BEYOND_TRANSCRIPT);
+        let (recorded, notices) = (promised(&db).await, channel.notices());
 
-    let mock = channel.discord_with(Duration::ZERO, 1050).await;
-    let runtime = runtime(&db, &mock, V12);
-    let ticket = runtime.store.recoverable().await.unwrap().remove(0);
-    assert!(runtime.recover_ticket(&ticket).await.is_err());
-    assert_eq!(channel.notices(), [TwoYears, NinetyDays]);
-    assert!(runtime.close(&ticket).await.is_err());
-    let saved = runtime.store.recoverable().await.unwrap();
-    assert_eq!(saved, std::slice::from_ref(&ticket));
-    assert!(!runtime.store.transcript_exists(&ticket.id).await.unwrap());
-    mock.shutdown().await;
+        let mock = channel.discord_with(Fault::HidesBefore(1050)).await;
+        let blind = runtime(&db, &mock, V12);
+        let ticket = blind.store.recoverable().await.unwrap().remove(0);
+        assert!(blind.recover_ticket(&ticket).await.is_err());
+        assert_close_refused(&db, &mock).await;
+        assert_eq!(promised(&db).await, recorded);
+        assert_eq!(channel.notices(), notices);
+        mock.shutdown().await;
 
-    let mock = channel.discord().await;
-    assert_closes_with(&db, &mock, NinetyDays).await;
-    mock.shutdown().await;
-    db.close().await.unwrap();
+        let mock = channel.discord().await;
+        assert_closes_with(&db, &mock, notice).await;
+        mock.shutdown().await;
+        db.close().await.unwrap();
+    }
 }
 
 #[tokio::test]
