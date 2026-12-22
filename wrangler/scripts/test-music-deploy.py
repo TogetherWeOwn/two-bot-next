@@ -135,8 +135,8 @@ HANDOFFS = {
 }
 
 
-def promote(changes):
-    """Run the real promote command against synthetic Cloudflare answers. Returns its exit code and output."""
+def promote(changes, later=None):
+    """Run the real promote command against synthetic Cloudflare answers, which become `later` once it waits. Returns its exit code and output."""
     env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "CLOUDFLARE_API_TOKEN": "token-" + "t" * 40}
     root = f"https://api.cloudflare.com/client/v4/accounts/{env['CLOUDFLARE_ACCOUNT_ID']}"
     answers = player_evidence() | changes
@@ -157,7 +157,8 @@ def promote(changes):
     with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=read), \
             mock.patch.object(music, "served", side_effect=[serving, final]), \
             mock.patch.object(music, "proven", return_value="42"), mock.patch.object(music, "verify_followups"), \
-            mock.patch.object(music, "committed_pool", return_value=1), mock.patch.object(music.time, "sleep"), \
+            mock.patch.object(music, "committed_pool", return_value=1), \
+            mock.patch.object(music.time, "sleep", side_effect=lambda _: answers.update(later or {})), \
             mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")), \
             contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
         code = music.main(["promote", "--sha", SHA, "--repo", REPO])
@@ -169,7 +170,7 @@ PLAYER, LISTENER = "cGxheWVy.synthetic.player", "bGlzdGVu.synthetic.listener"
 
 
 def says(body, *headers, status=200):
-    """The bytes of a Discord answer. It declares its true length unless `headers` says otherwise."""
+    """The bytes of an answer. It declares its true length unless `headers` says otherwise."""
     headers = headers or (f"Content-Length: {len(body)}",)
     return "\r\n".join((f"HTTP/1.1 {status} canary", *headers, "", "")).encode() + body
 
@@ -179,13 +180,18 @@ def discord_says(*headers, body=b'{"id":"%s"}' % PLAYER_APP.encode(), status=200
     return {"discord": {PLAYER: says(body, *headers, status=status)}}
 
 
-def discord_chunks(*headers, sizes=(b"1b",), end=b"\r\n", last=b"0\r\n\r\n"):
-    """The same change with a chunked answer. By default its one chunk of 27 bytes and its ending are complete."""
-    whole, body = b'{"id":"%s"}' % PLAYER_APP.encode(), b""
-    for size in sizes:
+def in_chunks(whole, *headers, sizes=None, end=b"\r\n", last=b"0\r\n\r\n", status=200):
+    """The bytes of a chunked answer. By default it is one chunk, and that chunk and its ending are complete."""
+    body = b""
+    for size in sizes or (b"%x" % len(whole),):
         part, whole = whole[:int(size, 16)], whole[int(size, 16):]
         body += size + b"\r\n" + part + end
-    return discord_says("Transfer-Encoding: chunked", *headers, body=body + last)
+    return says(body + last, "Transfer-Encoding: chunked", *headers, status=status)
+
+
+def discord_chunks(*headers, **parts):
+    """A change to QUALIFICATIONS in which Discord answers for the player with 27 bytes in chunks."""
+    return {"discord": {PLAYER: in_chunks(b'{"id":"%s"}' % PLAYER_APP.encode(), *headers, **parts)}}
 
 
 def app(app_id, slot=1, kind="plain_text"):
@@ -206,21 +212,42 @@ CUT_SHORT = "404 for the production music Worker did not arrive in full"
 ABSENT = b'{"errors":[{"code":10007,"message":"canary"}]}'
 
 
-class Broken(io.BytesIO):
-    """A response body that fails with `failure` when it is read."""
+GONE = says(ABSENT, status=404)
+SETTINGS = json.dumps(LIVE).encode()
+UNREAD = "could not read the production music pool"
+UNSTRUCTURED = "404 carried no structured error"
+# http.client takes this line for the end of the headers and skips the ones after it, because `says` ends it with CR CR LF.
+HIDES = "X-Other: canary\r"
 
-    def __init__(self, failure):
-        super().__init__()
+
+class Lost(io.BytesIO):
+    """The bytes of an answer whose connection then fails with `failure`."""
+
+    def __init__(self, data, failure):
+        super().__init__(data)
         self.failure = failure
 
-    def read(self, *_):
-        raise self.failure
+    def read(self, size):
+        data = super().read(size)
+        if len(data) < size:
+            raise self.failure
+        return data
 
 
-def absent(body=ABSENT, declared=None):
-    """Cloudflare's 404 for production's music Worker, with this body, or this failure while its body is read."""
-    return urllib.error.HTTPError("https://api.cloudflare.com", 404, "canary", {} if declared is None else {"Content-Length": str(declared)},
-                                  io.BytesIO(body) if isinstance(body, bytes) else Broken(body))
+def reply(answer):
+    """What _open returns or raises for `answer`: JSON, an HTTP error status, an answer's bytes, those bytes and a failure after them, or a failure."""
+    if isinstance(answer, Exception):
+        return answer
+    if isinstance(answer, int):
+        answer = says(json.dumps({"errors": [{"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}]}).encode(), status=answer)
+    if isinstance(answer, dict):
+        answer = says(json.dumps(answer).encode())
+    source = Lost(*answer) if isinstance(answer, tuple) else io.BytesIO(answer)
+    response = HTTPResponse(mock.Mock(makefile=lambda _: source))
+    response.begin()
+    if response.status < 300:
+        return response
+    return urllib.error.HTTPError("https://api.cloudflare.com", response.status, response.reason, response.headers, response)
 
 
 # What differs from a live one-player production beside a staging player and listener on their own apps, and what
@@ -266,6 +293,14 @@ QUALIFICATIONS = {
         discord_says("Content-Length: 27", "Transfer-Encoding: identity"), "Discord did not say"),
     "Discord's answer has a length and a broken chunked header": (
         discord_says("Content-Length: 27", "Transfer-Encoding : chunked"), "Discord did not say"),
+    "Discord's answer hides that it is chunked": (
+        discord_says("Content-Length: 27", HIDES, "Transfer-Encoding: chunked"), "Discord did not say"),
+    "Discord's answer hides a second length": (discord_says("Content-Length: 27", HIDES, "Content-Length: 28"), "Discord did not say"),
+    "Discord's answer starts its headers with a folded length": (
+        discord_says(" Content-Length: 28", "Content-Length: 27"), "Discord did not say"),
+    "Discord's answer folds a second length into another header": (
+        discord_says("X-Other: canary\r\n Content-Length: 28", "Content-Length: 27"), "Discord did not say"),
+    "Discord's chunks hide a length": (discord_chunks(HIDES, "Content-Length: 28"), "Discord did not say"),
     "Discord's answer comes in two chunks": (discord_chunks(sizes=(b"9", b"12")), None),
     "Discord's chunks lack the final blank line": (discord_chunks(last=b"0\r\n"), "Discord did not say"),
     "Discord's chunks stop inside a trailer": (discord_chunks(last=b"0\r\nX-Other: canary\r\n"), "Discord did not say"),
@@ -281,24 +316,46 @@ QUALIFICATIONS = {
     "production's pool changes during the check": ({"served": [LIVE, LIVE, production(pool("0"), app(PRODUCTION_APP))]}, CHANGED),
     "production is uploaded during the check": ({"served": [NEVER_UPLOADED, LIVE], "holds": "0", "committed": 0}, HELD),
     "production becomes unreadable during the check": ({"served": [LIVE, LIVE, LIVE, 503]}, "could not read the production music pool"),
-    "production's 404 has its declared length": ({"served": [lambda: absent(declared=len(ABSENT))]}, None),
-    "production's 404 is one byte short": ({"served": [lambda: absent(declared=len(ABSENT) + 1)]}, CUT_SHORT),
-    "production's second 404 is one byte short": ({"served": [absent, lambda: absent(declared=len(ABSENT) + 1)]}, CUT_SHORT),
-    "production's 404 is longer than the read limit": ({"served": [lambda: absent(ABSENT + b" " * 65536)]}, CUT_SHORT),
-    "production's 404 is reset": ({"served": [lambda: absent(ConnectionResetError("canary"))]}, CUT_SHORT),
-    "production's 404 is interrupted": ({"served": [lambda: absent(IncompleteRead(b"canary"))]}, CUT_SHORT),
-    "production's 404 is nested too deeply": ({"served": [lambda: absent(b"[" * 60000)]}, "404 carried no structured error"),
+    "production's 404 has its declared length": ({"served": [GONE]}, None),
+    "production's 404 is one byte short": ({"served": [says(ABSENT, f"Content-Length: {len(ABSENT) + 1}", status=404)]}, CUT_SHORT),
+    "production's second 404 is one byte short": ({"served": [GONE, says(ABSENT, f"Content-Length: {len(ABSENT) + 1}", status=404)]}, CUT_SHORT),
+    "production's 404 is longer than the read limit": ({"served": [says(ABSENT + b" " * 65536, status=404)]}, CUT_SHORT),
+    "production's 404 is reset": ({"served": [(says(b"", "Content-Length: 40", status=404), ConnectionResetError("canary"))]}, CUT_SHORT),
+    "production's 404 is interrupted": ({"served": [(says(b"", "Content-Length: 40", status=404), IncompleteRead(b"canary"))]}, CUT_SHORT),
+    "production's 404 is nested too deeply": ({"served": [says(b"[" * 60000, status=404)]}, UNSTRUCTURED),
+    "production's 404 comes in chunks": ({"served": [in_chunks(ABSENT, status=404)]}, None),
+    "production's 404 lacks the final blank line": ({"served": [in_chunks(ABSENT, last=b"0\r\n", status=404)]}, CUT_SHORT),
+    "production's 404 repeats its length": ({"served": [says(ABSENT, *[f"Content-Length: {len(ABSENT)}"] * 2, status=404)]}, CUT_SHORT),
+    "production's 404 does not declare its length": ({"served": [says(ABSENT, "X-Other: canary", status=404)]}, CUT_SHORT),
+    "production's 404 hides that it is chunked": (
+        {"served": [says(ABSENT, f"Content-Length: {len(ABSENT)}", HIDES, "Transfer-Encoding: chunked", status=404)]}, CUT_SHORT),
+    "production's 404 gives one error two codes": ({"served": [says(b'{"errors":[{"code":10000,"code":10007}]}', status=404)]}, UNSTRUCTURED),
+    "production's 404 has two error lists": ({"served": [says(b'{"errors":[],' + ABSENT[1:], status=404)]}, UNSTRUCTURED),
+    "the account's answer is one byte short": ({"account": says(b"{}", "Content-Length: 3")}, "does not serve two-bot-next-production"),
+    "the account's answer is partial": ({"account": says(b"{}", status=206)}, "does not serve two-bot-next-production"),
     "production's status line is cut": ({"served": [BadStatusLine("canary")]}, "could not reach Cloudflare"),
     "production serves two players": ({"served": [production(pool("2"), app(PRODUCTION_APP))]}, HELD),
     "main commits two players": ({"committed": 2}, "main commits a production pool above 1"),
     "main commits a player and staging needs every app": ({"served": [NEVER_UPLOADED], "holds": "0"}, "main commits a production pool above 0"),
     "production exists and staging needs every app": ({"holds": "0", "committed": 0}, HELD),
     "production's settings report failure": ({"served": [production(pool("1"), app(PRODUCTION_APP), success=False)]}, HELD),
+    "production's settings report success and an error": ({"served": [LIVE | {"errors": [{"code": 10000, "message": "canary"}]}]}, HELD),
+    "production's settings come in chunks": ({"served": [in_chunks(SETTINGS)]}, None),
+    "production's settings are one byte short": ({"served": [says(SETTINGS, f"Content-Length: {len(SETTINGS) + 1}")]}, UNREAD),
+    "production's settings lack the final blank line": ({"served": [in_chunks(SETTINGS, last=b"0\r\n")]}, UNREAD),
+    "production's last settings lack the final blank line": ({"served": [LIVE, LIVE, LIVE, in_chunks(SETTINGS, last=b"0\r\n")]}, UNREAD),
+    "production's settings repeat their length": ({"served": [says(SETTINGS, *[f"Content-Length: {len(SETTINGS)}"] * 2)]}, UNREAD),
+    "production's settings hide a second length": (
+        {"served": [says(SETTINGS, f"Content-Length: {len(SETTINGS)}", HIDES, "Content-Length: 9")]}, UNREAD),
+    "production's settings are partial": ({"served": [says(SETTINGS, status=206)]}, UNREAD),
+    "production's settings give one variable two apps": (
+        {"served": [says(SETTINGS.replace(b'"text": "111', b'"text": "%s", "text": "111' % PLAYER_APP.encode()))]}, UNREAD),
+    "production's settings have two results": ({"served": [says(b'{"result":{"bindings":[]},' + SETTINGS[1:])]}, UNREAD),
     "production is not a music Worker": ({"served": [{"success": True, "result": {"bindings": [pool("1"), app(PRODUCTION_APP)]}}]}, HELD),
 }
 
 
-def qualify(served=(LIVE,), discord=None, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
+def qualify(served=(LIVE,), discord=None, account={}, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
     """Run the real qualify command against synthetic Cloudflare and Discord answers. Returns its exit code and output."""
     served = list(served)
     discord = {PLAYER: {"id": PLAYER_APP}, LISTENER: {"id": LISTENER_APP}} | (discord or {})
@@ -307,25 +364,15 @@ def qualify(served=(LIVE,), discord=None, tokens=f"{PLAYER},{LISTENER}", holds="
         url = request.full_url
         if url == "https://discord.com/api/v10/applications/@me":
             answer = discord[request.get_header("Authorization").removeprefix("Bot ")]
-            if isinstance(answer, dict):
-                answer = says(json.dumps(answer).encode())
-            if isinstance(answer, bytes):
-                response = HTTPResponse(mock.Mock(makefile=lambda _: io.BytesIO(answer)))
-                response.begin()
-                return response
         elif url.endswith("/workers/scripts/two-bot-next-production/settings"):
-            answer = {}
+            answer = account
         else:
             assert url.endswith("/workers/scripts/two-music-production/settings"), url
             answer = served.pop(0) if len(served) > 1 else served[0]
-        if isinstance(answer, int):
-            body = json.dumps({"errors": [{"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}]})
-            raise urllib.error.HTTPError(url, answer, "canary", {}, io.BytesIO(body.encode()))
-        if callable(answer):
-            raise answer()
+        answer = reply(answer)
         if isinstance(answer, Exception):
             raise answer
-        return io.BytesIO(json.dumps(answer).encode())
+        return answer
 
     env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
     output = io.StringIO()
@@ -361,6 +408,42 @@ class MusicDeployTest(unittest.TestCase):
                                                           direct(S2): envelope(settled(S2))}, True)):
             with self.subTest(name):
                 self.assertEqual(promote(lost | changes)[0] == 0, promoted)
+
+    def test_a_player_seen_before_a_wait_must_still_have_an_exit_record_after_it(self):
+        stored = lambda *actors: envelope([{"id": actor, "hasStoredData": True} for actor in actors])
+        settling = lambda actor: player(actor, state="inactive", stopped=MINUTE_AGO)
+        for known, late in ((S1, S2), (S2, S1)):  # promote reads S1 first.
+            after = {OBJECTS: stored(late), INSTANCES: envelope([settled(late)]), direct(late): envelope(settled(late))}
+            for name, is_stored, listed, record in (
+                    ("it is only listed and has no record", False, player(known), 404),
+                    ("it is only stored and has no record", True, None, 404),
+                    ("it is only listed and stopped", False, player(known), envelope(player(known))),
+                    ("it is only listed and settling too", False, settling(known), envelope(settling(known)))):
+                for late_is_listed in (True, False):
+                    before = {OBJECTS: stored(late, *[known] * is_stored), direct(known): record, direct(late): envelope(settling(late)),
+                              INSTANCES: envelope([settling(late)] * late_is_listed + [listed] * bool(listed))}
+                    with self.subTest(name, known=known[0], late_is_listed=late_is_listed):
+                        code, output = promote(before, after | {direct(known): 404})
+                        self.assertEqual(code, 1, output)
+                        self.assertIn(NO_RECORD.format(1, 2), output)
+            with self.subTest("it leaves the lists but keeps its exit record", known=known[0]):
+                stopped = {INSTANCES: envelope([player(known), settling(late)]), direct(late): envelope(settling(late))}
+                code, output = promote(stopped, after)
+                self.assertEqual(code, 0, output)
+                self.assertIn("a staging player record settles in", output)
+            for name, changes, refusal in (
+                    ("nobody is stored or listed any more", {OBJECTS: envelope([]), INSTANCES: envelope([])}, "missing exit evidence"),
+                    ("it leaves the lists and settles again", {direct(known): envelope(settling(known))}, "state inactive")):
+                with self.subTest(name, known=known[0]):
+                    code, output = promote(stopped, after | changes)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn(refusal, output)
+                    self.assertEqual(output.count("waiting"), 1)
+        with self.subTest("a record that turns up later does not undo a 404"):
+            code, output = promote({INSTANCES: envelope([]), direct(S1): 404, direct(S2): envelope(settling(S2))},
+                                   {INSTANCES: envelope([player(S1), settled(S2)]), direct(S1): envelope(player(S1)), direct(S2): envelope(settled(S2))})
+            self.assertEqual(code, 1, output)
+            self.assertNotIn("waiting", output)
 
     def test_a_repeated_404_reads_the_same_whichever_player_ran(self):
         known, other = S1, S2
@@ -677,11 +760,11 @@ class MusicDeployTest(unittest.TestCase):
         def answer(status, body):
             def urlopen(request):
                 if request.full_url.endswith("/workers/scripts/two-bot-next-production/settings"):
-                    return contextlib.nullcontext()
+                    return reply({})
                 self.assertIn("/workers/scripts/two-music-production/settings", request.full_url)
                 if status == 200:
-                    return contextlib.nullcontext()
-                raise urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body.encode()))
+                    return reply({})
+                raise reply(says(body.encode(), status=status))
             return urlopen
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
                "CLOUDFLARE_API_TOKEN": "t" * 40}
@@ -696,7 +779,7 @@ class MusicDeployTest(unittest.TestCase):
                     mock.patch.object(music, "_open", answer(status, body)), self.assertRaises(music.Refused):
                 music.production_absent()
         def other_account(request):
-            raise urllib.error.HTTPError(request.full_url, 404, "x", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
+            raise reply(NEVER_UPLOADED)
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", other_account), \
                 self.assertRaises(music.Refused):
             music.production_absent()
@@ -713,7 +796,7 @@ class MusicDeployTest(unittest.TestCase):
         seen = []
         def record(request):
             seen.append(request.get_header("Authorization"))
-            return contextlib.nullcontext()
+            return reply({})
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", record):
             music.production_absent()
         self.assertEqual(seen, ["Bearer " + "p" * 40] * 2)
@@ -725,26 +808,27 @@ class MusicDeployTest(unittest.TestCase):
         # Python 3.14 prints the provider's text when it has to clean up a response. Each error is held here, so only the check can close it.
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
                "EXPECTED_CATALOGUE": "1:" + "a" * 64, "MUSIC_CATALOGUE_HMAC": "a" * 64, "MUSIC_CATALOGUE_ORIGIN": "https://music.example.com"}
-        reached = contextlib.nullcontext()
         for name, check, earlier, status, refused in (
                 ("Discord rejects a token", lambda: music.discord_app(PLAYER), [], 401, True),
                 ("the account has no production bot", music.production_absent, [], 404, True),
-                ("production music was never uploaded", music.production_absent, [reached], 404, False),
-                ("production music is forbidden", music.production_absent, [reached], 403, True),
+                ("production music was never uploaded", music.production_absent, [{}], 404, False),
+                ("production music is forbidden", music.production_absent, [{}], 403, True),
                 ("production music is unavailable", music.production_version, [], 503, True),
                 ("the delivery settings are forbidden", lambda: music.followups_settings("/settings"), [], 403, True),
                 ("a player has no record", lambda: music.cloudflare_evidence(INSTANCES), [], 404, True),
                 ("the catalogue probe fails", lambda: music.verify_catalogue("staging", SHA, REPO), [], 500, True)):
-            error = urllib.error.HTTPError("https://api.cloudflare.com", status, "canary", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
+            error = reply(status)
             with self.subTest(name), mock.patch.dict("os.environ", env), mock.patch.object(music, "proven"), \
                     mock.patch.object(music, "served", return_value={"id": VERSION}), \
-                    mock.patch.object(music, "_open", side_effect=[*earlier, error]):
+                    mock.patch.object(music, "_open", side_effect=[*map(reply, earlier), error]):
                 with self.assertRaises(music.Refused) if refused else contextlib.nullcontext():
                     check()
                 self.assertTrue(error.fp.closed)
-        for error in (absent(ConnectionResetError("canary")), absent(IncompleteRead(b"canary")), absent(declared=len(ABSENT) + 1)):
-            with self.subTest(body=error.fp), mock.patch.dict("os.environ", env), \
-                    mock.patch.object(music, "_open", side_effect=[reached, error]):
+        short = says(b"", "Content-Length: 40", status=404)
+        for answer in ((short, ConnectionResetError("canary")), (short, IncompleteRead(b"canary")), short, in_chunks(ABSENT, last=b"", status=404)):
+            error = reply(answer)
+            with self.subTest(answer=answer), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "_open", side_effect=[reply({}), error]):
                 self.assertRaises(music.Refused, music.production_absent)
                 self.assertTrue(error.fp.closed)
 
