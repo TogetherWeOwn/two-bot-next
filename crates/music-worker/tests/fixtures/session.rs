@@ -367,16 +367,7 @@ fn a_live_track_carries_its_hint() {
     .unwrap();
     session.apply(enqueue).unwrap();
     let view = session.card_view();
-    assert_eq!(
-        view.live.as_ref().map(|hint| hint.title.as_str()),
-        Some("Fresh")
-    );
-    let oversized = json!({
-        "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 30_000,
-        "requester": REQUESTER, "live": {"title": "x".repeat(1025), "artist": "Band"},
-    });
-    let enqueue: Control = serde_json::from_value(oversized).unwrap();
-    assert_eq!(Session::new().apply(enqueue), Err(StatusCode::BAD_REQUEST));
+    assert_eq!(json!(view.live)["title"], "Fresh");
 }
 
 /// A song NNTune lacks, as the Worker enqueues it: over the signed control route with a live
@@ -388,7 +379,7 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
     let live = Arc::new(shared(Session::new(), String::new()));
     let app = app(live.clone());
     let track = nntune::track();
-    let body = json!({
+    let mut body = json!({
         "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 1000,
         "requester": REQUESTER, "requested_at_ms": 1420070400000_u64,
         "live": {"title": "Fresh", "artist": "Band", "release": "Album"},
@@ -397,6 +388,14 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
         post(&app, KEY, &body.to_string()).await.unwrap().status(),
         StatusCode::NO_CONTENT
     );
+    let queued = || json!(live.lock().unwrap().resume_point());
+    let before = queued();
+    body["live"]["title"] = json!("x".repeat(1025));
+    assert_eq!(
+        post(&app, KEY, &body.to_string()).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(queued(), before);
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
@@ -574,7 +573,7 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
     );
     let live = launches.try_recv().expect("the player launched");
     let view = live.lock().unwrap().card_view();
-    assert_eq!(view.live.map(|hint| hint.title), Some("Fresh".into()));
+    assert_eq!(json!(view.live)["title"], "Fresh");
 
     let (client, _, _, plays) = nntune::refusing(nntune::Audio::new(None), None, None);
     let runtime = tokio::runtime::Handle::current();

@@ -217,8 +217,8 @@ fn a_live_hint_belongs_to_the_first_play_only() {
     let mut queue = queue(true);
     queue.set_loop(LoopMode::Track);
     let hint = LiveHint {
-        title: "Title".into(),
-        artist: "Artist".into(),
+        title: "Title".to_owned().try_into().unwrap(),
+        artist: "Artist".to_owned().try_into().unwrap(),
         release: None,
         art_url: None,
     };
@@ -258,11 +258,13 @@ fn a_saved_queue_is_restored_whole_or_refused() {
 
     let asked = Some((987654321098765432, Some(5)));
     let waiting_only = with(&[("/current", Value::Null), ("/position_ms", json!(0))]);
+    let leftover_position = with(&[("/current", Value::Null)]);
     let longest_hint = with(&[(live, hint("x".repeat(1024)))]);
     for (valid, playing, position) in [
         (saved.clone(), asked, Some(LENGTH)),
         (with(&autoplay), None, Some(LENGTH)),
         (waiting_only, None, None),
+        (leftover_position, None, None),
         (longest_hint, asked, Some(LENGTH)),
     ] {
         let mut queue = queue(false);
@@ -303,10 +305,6 @@ fn a_saved_queue_is_restored_whole_or_refused() {
             with(&[(live, hint("x".repeat(1025)))]),
         ),
         (
-            "position without a playing song",
-            with(&[("/current", Value::Null)]),
-        ),
-        (
             "position past the end",
             with(&[("/position_ms", json!(60_001))]),
         ),
@@ -324,6 +322,42 @@ fn a_saved_queue_is_restored_whole_or_refused() {
             "{state}"
         );
     }
+}
+
+#[test]
+fn a_queue_takes_only_what_its_save_brings_back() {
+    let mut queue = queue(false);
+    queue.add(by(9), track("first"), false).unwrap();
+    let mut short = track("short");
+    short.duration = Duration::from_micros(999);
+    let _ = queue.add(by(9), short, false);
+    let fields = ["title", "artist", "release", "art_url"];
+    for (member, field) in (1..).zip(fields) {
+        for length in [1024, 1025] {
+            let mut hint = json!({"title": "", "artist": "", "release": null, "art_url": null});
+            hint[field] = json!("é".repeat(length));
+            if let Ok(hint) = serde_json::from_value::<LiveHint>(hint) {
+                let song = track(format!("{field} {length}"));
+                queue
+                    .add_requested(by(member), song, false, None, Some(hint))
+                    .unwrap();
+            }
+        }
+    }
+    let saved = serde_json::to_value(queue.save()).unwrap();
+    let mut restored = self::queue(false);
+    restored.restore(serde_json::from_value(saved.clone()).unwrap(), 100);
+    assert_eq!(serde_json::to_value(restored.save()).unwrap(), saved);
+    assert_eq!(
+        order(&restored),
+        [
+            "first",
+            "title 1024",
+            "artist 1024",
+            "release 1024",
+            "art_url 1024"
+        ]
+    );
 }
 
 #[test]
