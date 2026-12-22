@@ -88,26 +88,13 @@ struct LiveTrack {
 
 impl LiveTrack {
     fn hint(self) -> Result<LiveHint, StatusCode> {
-        const MAX_CHARS: usize = 1024;
-        let fields = [
-            Some(&self.title),
-            Some(&self.artist),
-            self.release.as_ref(),
-            self.art_url.as_ref(),
-        ];
-        if fields
-            .into_iter()
-            .flatten()
-            .any(|text| text.chars().count() > MAX_CHARS)
-        {
-            return Err(StatusCode::BAD_REQUEST);
-        }
-        Ok(LiveHint {
+        let hint = LiveHint {
             title: self.title,
             artist: self.artist,
             release: self.release,
             art_url: self.art_url,
-        })
+        };
+        hint.fits().then_some(hint).ok_or(StatusCode::BAD_REQUEST)
     }
 }
 
@@ -511,17 +498,14 @@ impl Session {
                 if self.queue.upcoming().len() >= MAX_UPCOMING
                     && !self
                         .queue
-                        .has_pending_request(requester.get(), &track.recording_mbid)
+                        .has_pending_request(requester, &track.recording_mbid)
                 {
                     return Err(StatusCode::CONFLICT);
                 }
-                match self.queue.add_requested(
-                    requester.get(),
-                    track,
-                    play_next,
-                    requested_at_ms,
-                    live,
-                ) {
+                match self
+                    .queue
+                    .add_requested(requester, track, play_next, requested_at_ms, live)
+                {
                     Ok(()) => {}
                     Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
                     Err(AddError::TrackLength | AddError::MemberCap) => {
@@ -579,7 +563,7 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
-                self.queue.remove_requester(requester.get());
+                self.queue.remove_requester(requester);
             }
             Control::Move { from, to } => {
                 self.queue
@@ -904,7 +888,7 @@ async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeu
         session
             .queue
             .add(
-                1,
+                NonZeroU64::MIN,
                 Track {
                     recording_mbid: recording_mbid.to_owned(),
                     duration: Duration::from_secs(30),

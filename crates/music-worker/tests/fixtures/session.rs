@@ -214,7 +214,10 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         session.published_card = Some((42, session.play));
         let track = session.queue.current().unwrap().clone();
         for requester in 2..(MAX_UPCOMING as u64 + 2) {
-            session.queue.add(requester, track.clone(), false).unwrap();
+            session
+                .queue
+                .add(NonZeroU64::new(requester).unwrap(), track.clone(), false)
+                .unwrap();
         }
     }
     assert_eq!(press("previous", "42").await.unwrap().status(), 409);
@@ -906,7 +909,7 @@ async fn similar_uses_the_first_tier_with_an_eligible_recording_and_tolerates_ab
             recording_mbid: seed.clone(),
             duration: Duration::from_secs(1),
         };
-        session.queue.add(1, track, false).unwrap();
+        session.queue.add(NonZeroU64::MIN, track, false).unwrap();
         session.queue.start_next();
         session.queue.finish();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1046,7 +1049,10 @@ pub(super) async fn next_frame(session: &mut Session, client: &Arc<Client>) -> F
 
 pub(super) fn player() -> (Session, Arc<Client>, Arc<std::sync::atomic::AtomicUsize>) {
     let mut session = Session::new();
-    session.queue.add(7, nntune::track(), false).unwrap();
+    session
+        .queue
+        .add(NonZeroU64::new(7).unwrap(), nntune::track(), false)
+        .unwrap();
     session.queue.start_next();
     let (client, _, ended) = nntune::playback(nntune::Audio::new(None));
     (session, client, ended)
@@ -1191,7 +1197,10 @@ async fn control_bounds_body_size_and_read_time() {
 #[tokio::test]
 async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     let (mut session, client, ended) = player();
-    session.queue.add(7, nntune::track(), false).unwrap();
+    session
+        .queue
+        .add(NonZeroU64::new(7).unwrap(), nntune::track(), false)
+        .unwrap();
     let (send, frames) = mpsc::channel(1);
     let (release, cleaning) = tokio::sync::oneshot::channel();
     session.job = Some(Job {
