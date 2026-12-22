@@ -33,7 +33,10 @@ export class MusicBot extends DurableObject<ReaderEnv> {
     };
   }
 
-  /** An alarm the real MusicBot left is not this entry's to run. A throw makes the runtime keep and retry it. */
+  /**
+   * An alarm the real MusicBot left is not this entry's to run, and arming it again would be a write. A throw makes the runtime
+   * retry it six times, about two minutes in all. The real MusicBot arms a new one when it next wakes.
+   */
   override alarm(): never {
     throw Error("the player exit reader runs no alarm");
   }

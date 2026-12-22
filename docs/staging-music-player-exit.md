@@ -78,7 +78,11 @@ nothing was deployed since. It puts the saved version back after a verdict, a re
 ## When staging is not proven restored
 
 - **The run was killed, or Cloudflare could not be reached.** Run
-  `python3 scripts/music-player-exit.py restore --journal ~/music-player-exit.json`. It is safe to repeat.
+  `python3 scripts/music-player-exit.py restore --journal ~/music-player-exit.json`. It is safe to repeat. It refuses while the
+  read, or a deploy that it started, is still running.
+- **A deploy was cut off and can still land.** Staging serves the saved version, but Cloudflare never answered one of the script's
+  deploys and the deployment history does not show it. Run `restore` again later. It succeeds once the deploy has landed and the
+  saved version is back. If the deploy never appears, let Engineering decide, and delete the journal afterwards.
 - **Staging serves a version that this run did not upload.** The script left it alone. Find out who deployed it and let
   Engineering decide what staging should serve. Keep the journal until then, and delete it afterwards.
 - **Another version may have been overwritten.** The saved version serves, but someone else's deployment was replaced. Tell its
@@ -90,6 +94,10 @@ nothing was deployed since. It puts the saved version back after a verdict, a re
   the workflows must be off. The script then finds the other version in the deployment history and reports it.
 - `running` follows Cloudflare's documentation. It was checked with local workerd and Docker, not on Cloudflare.
 - The verdict holds for the time of the read. Any later upload with a pool above 0 ends it.
-- Serving the reader restarts staging's Music objects. `GuildMusic` is unchanged, so its own pending alarms still run. A pending
-  player alarm fails and is retried once the saved version is back.
+- Serving the reader restarts staging's Music objects. `GuildMusic` is unchanged, so its own pending alarms still run. If one of
+  them has to end an expired lease, the reader cannot confirm the stop. `GuildMusic` keeps the lease and tries again a minute later,
+  until the saved version is back.
+- The reader runs no player alarm. Cloudflare retries a failed alarm six times, which takes about two minutes, and then drops it.
+  The real player arms a new one the next time anything wakes it, so after a longer read its cleanup is late. Exit code 0 or 1 says
+  that the version is restored, not that such a cleanup has run.
 - Wrangler reaches the private entrypoint through a temporary preview session of its own on the same account.
