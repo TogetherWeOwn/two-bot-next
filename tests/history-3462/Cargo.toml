@@ -1,0 +1,59 @@
+[package]
+name = "history-3462"
+version = "0.0.0"
+edition = "2021"
+license = "BUSL-1.1"
+publish = false
+autotests = false
+
+# Separate workspace, like fuzz/: the root manifest, lock file and CI never see this crate.
+[workspace]
+members = ["."]
+resolver = "2"
+
+[lints.cargo]
+# Each dependency serves one case, so no single target uses them all.
+unused_dependencies = "allow"
+
+# One feature per case. replay.py keeps only the case it needs on an old revision, where the
+# crates the other cases use may not exist yet.
+[features]
+c151749199 = ["dep:two-bot-cutover"]
+c36641d9df = ["dep:sqlx", "dep:tokio", "dep:two-bot-cutover", "dep:two-bot-testsupport"]
+c71032927a = ["dep:two-bot-core"]
+c8189cc410 = ["dep:two-bot-core"]
+ce3a30b7d1 = ["dep:tokio", "dep:two-bot-discord"]
+
+[dependencies]
+proptest = { version = "1.11", default-features = false, features = ["std"] }
+sqlx = { package = "two-bot-sqlx", path = "../../crates/sqlx", optional = true }
+tokio = { version = "1", features = ["macros", "rt", "test-util", "time"], optional = true }
+two-bot-core = { path = "../../crates/core", optional = true }
+two-bot-cutover = { path = "../../crates/cutover", optional = true }
+two-bot-discord = { path = "../../crates/discord", optional = true }
+two-bot-testsupport = { path = "../../crates/testsupport", optional = true }
+
+[[test]]
+name = "c151749199"
+path = "cases/channel_name_words.rs"
+required-features = ["c151749199"]
+
+[[test]]
+name = "c36641d9df"
+path = "cases/voice_audit_retention.rs"
+required-features = ["c36641d9df"]
+
+[[test]]
+name = "c71032927a"
+path = "cases/music_command_owner.rs"
+required-features = ["c71032927a"]
+
+[[test]]
+name = "c8189cc410"
+path = "cases/audit_reason_limit.rs"
+required-features = ["c8189cc410"]
+
+[[test]]
+name = "ce3a30b7d1"
+path = "cases/late_pacing_waiters.rs"
+required-features = ["ce3a30b7d1"]
