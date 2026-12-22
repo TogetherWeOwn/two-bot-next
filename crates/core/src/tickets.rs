@@ -2,6 +2,8 @@
 //! The interaction router owns acknowledgement; the shared REST executor owns
 //! channel/permission/message calls. A transcript must be durable before delete.
 
+use time::{Date, Month, OffsetDateTime};
+
 use crate::commands::PERM_MANAGE_CHANNELS;
 use crate::funnel::format_iso_millis;
 
@@ -70,6 +72,74 @@ impl TicketStatus {
     }
 }
 
+/// How long a ticket's opening notice says its transcript is kept after close.
+/// The shorter period orders first, because it wins when a ticket was told both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum TranscriptNotice {
+    NinetyDays,
+    TwoYears,
+}
+
+impl TranscriptNotice {
+    /// The period in the notice, the close reply and `tickets.transcript_notice`.
+    #[must_use]
+    pub fn period(self) -> &'static str {
+        match self {
+            Self::NinetyDays => "90 days",
+            Self::TwoYears => "2 years",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(period: &str) -> Option<Self> {
+        [Self::NinetyDays, Self::TwoYears]
+            .into_iter()
+            .find(|notice| notice.period() == period)
+    }
+
+    /// The ticket controls' text after the opener mention. Cleanup looks for the
+    /// 90-day text in transcripts that older releases saved, so it is fixed.
+    #[must_use]
+    pub fn opening_text(self) -> String {
+        format!(
+            "A staff member will help you.\nTranscripts are retained for {} after closing.",
+            self.period()
+        )
+    }
+
+    /// Read a posted notice. Every wording before the two-year one promised
+    /// 90 days.
+    #[must_use]
+    pub fn read(content: &str) -> Self {
+        if content.contains(&Self::TwoYears.opening_text()) {
+            Self::TwoYears
+        } else {
+            Self::NinetyDays
+        }
+    }
+
+    /// When the promised period ends. Two years are UTC calendar years, and a
+    /// close on 29 February ends as 1 March begins.
+    #[must_use]
+    pub fn deadline(self, closed_at: i64) -> i64 {
+        match self {
+            Self::NinetyDays => closed_at.saturating_add(TRANSCRIPT_RETENTION_MS),
+            Self::TwoYears => two_years_after(closed_at)
+                .unwrap_or_else(|| closed_at.saturating_add(731 * 24 * 60 * 60 * 1000)),
+        }
+    }
+}
+
+fn two_years_after(millis: i64) -> Option<i64> {
+    let from = OffsetDateTime::from_unix_timestamp_nanos(i128::from(millis) * 1_000_000).ok()?;
+    let year = from.year() + 2;
+    let end = from.replace_year(year).ok().or_else(|| {
+        let march = Date::from_calendar_date(year, Month::March, 1).ok()?;
+        Some(march.midnight().assume_utc())
+    })?;
+    i64::try_from(end.unix_timestamp_nanos().div_euclid(1_000_000)).ok()
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ticket {
     pub id: String,
@@ -81,6 +151,9 @@ pub struct Ticket {
     pub created_at: i64,
     pub closing_started_at: Option<i64>,
     pub closed_at: Option<i64>,
+    /// The shortest notice this ticket is known to have received. `None` is a
+    /// ticket whose notice no release recorded, which means 90 days.
+    pub notice: Option<TranscriptNotice>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -182,6 +255,17 @@ impl Ticket {
         Ok(())
     }
 
+    /// Record a notice Discord accepted. A longer one never replaces a shorter.
+    pub fn record_notice(&mut self, posted: TranscriptNotice) {
+        self.notice = Some(self.notice.map_or(posted, |known| known.min(posted)));
+    }
+
+    /// The period this ticket's opener was promised.
+    #[must_use]
+    pub fn promised(&self) -> TranscriptNotice {
+        self.notice.unwrap_or(TranscriptNotice::NinetyDays)
+    }
+
     pub fn claim(&mut self, staff_id: &str) -> Result<(), TicketError> {
         if self.status != TicketStatus::Open || self.claimed_by.is_some() || staff_id.is_empty() {
             return Err(TicketError::AlreadyClaimed);
@@ -230,7 +314,7 @@ impl Ticket {
             content: snapshot.content,
             message_count: snapshot.message_count,
             created_at: captured_at,
-            purge_after: captured_at.saturating_add(TRANSCRIPT_RETENTION_MS),
+            purge_after: self.promised().deadline(captured_at),
         };
         self.status = TicketStatus::CleanupPending;
         self.closed_at = Some(captured_at);
@@ -527,6 +611,7 @@ mod tests {
             created_at: 0,
             closing_started_at: None,
             closed_at: None,
+            notice: None,
         }
     }
 
@@ -548,6 +633,39 @@ mod tests {
         t.finish_cleanup(30).unwrap();
         assert_eq!(t.closed_at, Some(20));
         assert_eq!(t.begin_close(40), Err(TicketError::InvalidTransition));
+    }
+
+    #[test]
+    fn the_shortest_notice_a_ticket_received_sets_its_deadline() {
+        use TranscriptNotice::{NinetyDays, TwoYears};
+        for notice in [NinetyDays, TwoYears] {
+            assert_eq!(TranscriptNotice::parse(notice.period()), Some(notice));
+            assert_eq!(TranscriptNotice::read(&notice.opening_text()), notice);
+        }
+        assert_eq!(TranscriptNotice::parse("3 years"), None);
+        assert_eq!(TranscriptNotice::read("no period"), NinetyDays);
+
+        let mut t = ticket();
+        assert_eq!(t.promised(), NinetyDays);
+        t.record_notice(TwoYears);
+        assert_eq!(t.promised(), TwoYears);
+        t.record_notice(NinetyDays);
+        t.record_notice(TwoYears);
+        assert_eq!(t.promised(), NinetyDays);
+    }
+
+    #[test]
+    fn two_years_are_calendar_years_that_never_end_early() {
+        use crate::funnel::parse_iso_millis;
+        for (closed, end) in [
+            ("2026-12-22T01:02:03.004Z", "2028-12-22T01:02:03.004Z"),
+            ("2027-03-01T00:00:00.000Z", "2029-03-01T00:00:00.000Z"),
+            ("2028-02-29T00:00:00.000Z", "2030-03-01T00:00:00.000Z"),
+            ("2028-02-29T23:59:59.999Z", "2030-03-01T00:00:00.000Z"),
+        ] {
+            let deadline = TranscriptNotice::TwoYears.deadline(parse_iso_millis(closed).unwrap());
+            assert_eq!(format_iso_millis(deadline), end);
+        }
     }
 
     #[test]

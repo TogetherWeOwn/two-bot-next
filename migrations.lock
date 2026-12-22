@@ -233,6 +233,10 @@
       "justification": "Correct unmerged TOG-10088 ticket migration to clamp populated legacy expiry to 2160 elapsed UTC hours without extending shorter deadlines; transcript bodies remain unchanged.",
       "sha256": "950da1329b8943173ef0472681fd104049a622d2bacaf88d7afd31d242ca1a08"
     },
+    "crates/cutover/migrations/0514_ticket_transcript_notice.sql": {
+      "sha256": "5a92ffc987692960ffa4b79e8e1e28f85e0bdb7245b3fdd7cc2b6cf9550335af",
+      "justification": "Record which retention period each ticket's opening notice stated so cleanup honors it (#3487); additive nullable column, existing rows stay NULL and mean the 90 days they were told."
+    },
     "crates/cutover/migrations/0220_automod.sql": {
       "sha256": "c06f98968464e589f937436cf208830efeee2685fcc76a312a70935d1730d2cb",
       "justification": "Add reserved automod legacy-compatible ledger migration for TOG-10089; no change to historical SQL."

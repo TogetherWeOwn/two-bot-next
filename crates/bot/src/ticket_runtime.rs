@@ -13,6 +13,7 @@ use std::{
 
 use serde_json::Value;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::{
     sync::{watch, Mutex},
     task::{JoinHandle, JoinSet},
@@ -20,7 +21,10 @@ use tokio::{
 };
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
 use two_bot_core::{funnel::now_millis_for_test, metrics, settings::LiveSettings, tickets::*};
-use two_bot_cutover::tickets::{OpenResult, StoreError, TicketStore};
+use two_bot_cutover::{
+    retention::V12Cutover,
+    tickets::{OpenResult, StoreError, TicketStore},
+};
 use two_bot_discord::{
     executor::{ChannelPresence, TicketChannelRequest, TicketMessage},
     ActionExecutor, DiscordError,
@@ -421,6 +425,9 @@ pub(crate) struct TicketRuntime {
     /// Boot deployment values for the three destinations and the cooldown; the
     /// live snapshot layers over these on every refresh.
     deployment: HashMap<String, String>,
+    /// When the two-year policy took effect. Only tickets opened from then on
+    /// are told two years.
+    cutover: V12Cutover,
     /// Last effective input, including ops. Suppress repeated parsing/logging
     /// without conflating the guild revision with an effective publication.
     live_vars: TaskMutex<Option<HashMap<String, String>>>,
@@ -673,6 +680,7 @@ impl TicketRuntime {
             store: TicketStore::new(pool, config.guild_id.clone())?,
             executor,
             config: TaskMutex::new(config),
+            cutover: V12Cutover::from_env(),
             live_vars: TaskMutex::new(None),
             deployment,
             bot_id: AtomicU64::new(0),
@@ -1016,10 +1024,9 @@ impl TicketRuntime {
                     },
                     TicketAction::Close => {
                         let prior = ticket.status.as_str();
-                        let (truncated, captured_at) = self.close(&ticket).await?;
+                        let (truncated, notice) = self.close(&ticket).await?;
                         emit_lifecycle("close", "closed", &ticket.id, prior, "staff_close");
-                        let period =
-                            two_bot_cutover::tickets::transcript_retention_label(captured_at);
+                        let period = notice.period();
                         Ok(if truncated {
                             format!("Ticket closed; transcript was truncated, saved for up to {period}.")
                         } else {
@@ -1124,16 +1131,24 @@ impl TicketRuntime {
         };
         self.store.record_channel(&ticket.id, &channel).await?;
         self.store.activate(&ticket.id, &channel).await?;
-        if let Err(error) = self
-            .executor
-            .post_ticket_message(&channel, TicketMessage::Controls { opener_id: opener })
-            .await
-        {
+        let notice = match self.cutover.active_at(OffsetDateTime::now_utc()) {
+            Some(_) => TranscriptNotice::TwoYears,
+            None => TranscriptNotice::NinetyDays,
+        };
+        let controls = TicketMessage::Controls {
+            opener_id: opener,
+            notice,
+        };
+        if let Err(error) = self.executor.post_ticket_message(&channel, controls).await {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
             self.cleanup(&ticket.id, &channel).await?;
             return Err(error.into());
+        }
+        if let Err(error) = self.store.record_notice(&ticket.id, notice).await {
+            let error_class = Failure::from(error).class();
+            tracing::warn!(ticket_id = %ticket.id, ?error_class, "ticket notice not recorded; recovery reads it from the channel");
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
     }
@@ -1166,9 +1181,25 @@ impl TicketRuntime {
         }
     }
 
+    /// Record the notice the ticket channel shows, unless it adds nothing.
+    async fn reconcile_notice(
+        &self,
+        mut ticket: Ticket,
+        stated: Option<TranscriptNotice>,
+    ) -> Result<Ticket> {
+        let recorded = ticket.notice;
+        if let Some(stated) = stated {
+            ticket.record_notice(stated);
+            if ticket.notice != recorded {
+                return Ok(self.store.record_notice(&ticket.id, stated).await?);
+            }
+        }
+        Ok(ticket)
+    }
+
     /// Runs the full close workflow and returns the transcript truncation
-    /// flag and capture timestamp for the member-visible reply.
-    async fn close(&self, ticket: &Ticket) -> Result<(bool, i64)> {
+    /// flag and the promised period for the member-visible reply.
+    async fn close(&self, ticket: &Ticket) -> Result<(bool, TranscriptNotice)> {
         {
             let mut probe = ticket.clone();
             probe
@@ -1199,13 +1230,16 @@ impl TicketRuntime {
             .ok_or(Failure::InvalidEvidence)?;
         self.set_writes(&doc, channel, &ticket.opener_id, false)
             .await?;
-        let (snapshot, truncated) = self.capture_history(channel).await?;
-        let transcript = self
-            .store
+        let (snapshot, truncated, stated) = self.capture_history(channel).await?;
+        let notice = self
+            .reconcile_notice(ticket.clone(), stated)
+            .await?
+            .promised();
+        self.store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
         self.cleanup(&ticket.id, channel).await?;
-        Ok((truncated, transcript.created_at))
+        Ok((truncated, notice))
     }
 
     async fn channel_document(&self, channel: &str) -> Result<Value> {
@@ -1311,10 +1345,14 @@ impl TicketRuntime {
         Ok(())
     }
 
+    /// Returns the snapshot, whether it was truncated, and the notice that the
+    /// captured messages show.
     pub(crate) async fn capture_history(
         &self,
         channel: &str,
-    ) -> Result<(TranscriptSnapshot, bool)> {
+    ) -> Result<(TranscriptSnapshot, bool, Option<TranscriptNotice>)> {
+        let bot = self.bot_id()?;
+        let mut stated = None;
         let mut before: Option<String> = None;
         let mut capture = history::HistoryCapture::default();
         let mut pages = 0;
@@ -1327,6 +1365,7 @@ impl TicketRuntime {
             if page.len() > 100 {
                 return Err(Failure::InvalidEvidence);
             }
+            stated = stated.into_iter().chain(stated_notice(&bot, &page)).min();
             let count = page.len();
             let mut page = page
                 .into_iter()
@@ -1369,7 +1408,8 @@ impl TicketRuntime {
             }
             before = Some(floor.ok_or(Failure::InvalidEvidence)?.to_string());
         }
-        Ok(capture.finish())
+        let (snapshot, truncated) = capture.finish();
+        Ok((snapshot, truncated, stated))
     }
 
     async fn cleanup(&self, id: &str, channel: &str) -> Result<()> {
@@ -1709,14 +1749,10 @@ impl TicketRuntime {
             .executor
             .fetch_channel_messages(channel, None, 50)
             .await?;
-        let (panels, isolated) = panels_with_isolation(messages)?;
-        let bot = self.bot_id()?;
-        let attached = panels.iter().any(|message| {
-            message.author_id == bot
-                && message.custom_ids.iter().any(|id| id == TICKET_CLAIM_ID)
-                && message.custom_ids.iter().any(|id| id == TICKET_CLOSE_ID)
-        });
-        if attached {
+        let stated = stated_notice(&self.bot_id()?, &messages);
+        let (_, isolated) = panels_with_isolation(messages)?;
+        if stated.is_some() {
+            self.reconcile_notice(ticket.clone(), stated).await?;
             return Ok(());
         }
         if isolated > 0 {
@@ -1727,8 +1763,11 @@ impl TicketRuntime {
                 channel,
                 TicketMessage::Controls {
                     opener_id: &ticket.opener_id,
+                    notice: ticket.promised(),
                 },
             )
+            .await?;
+        self.reconcile_notice(ticket.clone(), Some(ticket.promised()))
             .await?;
         Ok(())
     }
@@ -1894,6 +1933,23 @@ fn panels_with_isolation(messages: Vec<Value>) -> Result<(Vec<PanelMessage>, u64
     Ok((out, skipped))
 }
 
+/// The shortest period that the ticket controls this bot posted state. Members
+/// cannot post controls, so quoting a notice changes nothing.
+fn stated_notice(bot: &str, messages: &[Value]) -> Option<TranscriptNotice> {
+    messages
+        .iter()
+        .filter(|message| {
+            parse_panel_message(message).is_some_and(|(panel, _)| {
+                panel.author_id == bot
+                    && [TICKET_CLAIM_ID, TICKET_CLOSE_ID]
+                        .iter()
+                        .all(|control| panel.custom_ids.iter().any(|id| id == control))
+            })
+        })
+        .map(|message| TranscriptNotice::read(message["content"].as_str().unwrap_or_default()))
+        .min()
+}
+
 fn boot_deployment(
     config: &TicketConfig,
     mut deployment: HashMap<String, String>,
@@ -1966,3 +2022,7 @@ mod capture_cap_acceptance_tests;
 #[cfg(test)]
 #[path = "ticket_open_explanation_acceptance_tests.rs"]
 mod open_explanation_acceptance_tests;
+
+#[cfg(test)]
+#[path = "ticket_notice_tests.rs"]
+mod notice_tests;

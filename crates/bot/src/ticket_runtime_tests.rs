@@ -195,7 +195,7 @@ async fn marker_text_in_complete_history_reports_not_truncated() {
         ScriptedResponse::status(500),
     )
     .await;
-    let (snapshot, truncated) = runtime(&mock)
+    let (snapshot, truncated, _) = runtime(&mock)
         .capture_history("600")
         .await
         .ok()

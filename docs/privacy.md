@@ -52,7 +52,9 @@ are outside this implementation's scope.
   when a serialized result names them); incidents go first because they
   reference their trigger event. An in-flight (`containing`) or `uncertain`
   incident is a replay/block guard and makes erasure refuse until it settles.
-- Tickets: `tickets` and `ticket_transcripts` (opener or claimer; 90-day transcript purge applies independently).
+- Tickets: `tickets` and `ticket_transcripts` (opener or claimer).
+  Each transcript is kept after close for the period in the ticket's opening
+  notice, which is 90 days unless `tickets.transcript_notice` is `2 years`.
 - Temporary voice rooms: each tracked room stores its current owner and original
   creator IDs (`voice_rooms`), erased by either. Each accepted room create also
   leaves a reservation row with the requesting member's ID and a timestamp

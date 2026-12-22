@@ -2638,6 +2638,14 @@ After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected
 
 Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort. Investigate repeated `moderation_retention_failed` warnings for timestamp parsing errors or lock contention.
 
+Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect, and `tickets.transcript_notice` records it. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
+
+Releases before migration `0514` do not read that column. If you roll back to one:
+
+- Keep `V12_EFFECTIVE_AT` set. Without it, that release deletes at 90 days the two-year transcripts it captured itself.
+- Roll forward before `2027-03-02T10:21:42Z`. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
+- Do not go back to the legacy bot while two-year tickets exist. It deletes its own captures at 90 days.
+
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
 ## Persisted ownership control
