@@ -205,6 +205,7 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                         guild_purges_deferred = report.guild_purges_deferred,
                         guild_purges_deferred_oldest_secs =
                             report.guild_purges_deferred_oldest_secs,
+                        guild_purges_fenced = report.guild_purges_fenced,
                         deletions_completed = report.deletions_completed,
                         deletions_deferred = report.deletions_deferred,
                         schema_gap_deferrals = report.schema_gap_deferrals,
@@ -239,6 +240,7 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                         guild_purges_deferred = report.guild_purges_deferred,
                         guild_purges_deferred_oldest_secs =
                             report.guild_purges_deferred_oldest_secs,
+                        guild_purges_fenced = report.guild_purges_fenced,
                         deletions_completed = report.deletions_completed,
                         deletions_deferred = report.deletions_deferred,
                         schema_gap_deferrals = report.schema_gap_deferrals,
@@ -263,6 +265,7 @@ pub(crate) fn job_with_cutover(pool: PgPool, mode: RetentionMode, cutover: V12Cu
                         guild_purges_deferred = report.guild_purges_deferred,
                         guild_purges_deferred_oldest_secs =
                             report.guild_purges_deferred_oldest_secs,
+                        guild_purges_fenced = report.guild_purges_fenced,
                         deletions_completed = report.deletions_completed,
                         deletions_deferred = report.deletions_deferred,
                         schema_gap_deferrals = report.schema_gap_deferrals,
