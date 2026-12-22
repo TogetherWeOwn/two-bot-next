@@ -57,7 +57,7 @@ pub const SOAK_LEDGER_RULE_ID: &str = "soak_expected_committed";
 /// derives its fired-packet names from the same spellings via `ruleFor`, so
 /// this list must stay identical to `RULES` in `wrangler/src/alert-rules.ts`;
 /// the table test below and the Worker test both pin every spelling.
-pub const ALERT_RULE_IDS: [&str; 56] = [
+pub const ALERT_RULE_IDS: [&str; 57] = [
     "job_stale",
     "job_consecutive_failures",
     "rest_429_rate",
@@ -114,6 +114,7 @@ pub const ALERT_RULE_IDS: [&str; 56] = [
     "gateway_drain_skips",
     "retention_purge_unconfirmed",
     "retention_purge_overdue",
+    "retention_deletion_overdue",
 ];
 
 /// Stamped packet filename carrying the producer identity:

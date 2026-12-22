@@ -915,6 +915,7 @@ test("fired packets carry the shared rule-id spelling (TOG-12100)", () => {
     "gateway_drain_skips",
     "retention_purge_unconfirmed",
     "retention_purge_overdue",
+    "retention_deletion_overdue",
   ]);
   assert.equal(packetFilename("job_stale:rank", window), `evidence-job_stale-${window}.json`);
   assert.equal(packetFilename("job_consecutive_failures:counter", window), `evidence-job_consecutive_failures-${window}.json`);
@@ -971,6 +972,7 @@ test("fired packets carry the shared rule-id spelling (TOG-12100)", () => {
   assert.equal(packetFilename("voice_global_backoff_capped", window), `evidence-voice_global_backoff_capped-${window}.json`);
   assert.equal(packetFilename("retention_purge_unconfirmed", window), `evidence-retention_purge_unconfirmed-${window}.json`);
   assert.equal(packetFilename("retention_purge_overdue", window), `evidence-retention_purge_overdue-${window}.json`);
+  assert.equal(packetFilename("retention_deletion_overdue", window), `evidence-retention_deletion_overdue-${window}.json`);
   assert.equal(packetFilename("no_such_rule", window), undefined);
   assert.equal(packetFilename("rest_429_rate", "2026-10-09T20:11:06Z"), "evidence-rest_429_rate-2026-10-09T20-11-06Z.json");
 });
@@ -1177,7 +1179,7 @@ test("every fired packet carries a runbook deep link that resolves in checked-in
   }
   firing.push(...prefix.firing);
   firing.push(...ev(["two_bot_voice_worker_halted 1"]).firing);
-  firing.push(...ev(["two_bot_retention_guild_purges_unconfirmed 1", "two_bot_retention_guild_purges_overdue 1"]).firing);
+  firing.push(...ev(["two_bot_retention_guild_purges_unconfirmed 1", "two_bot_retention_guild_purges_overdue 1", "two_bot_retention_deletions_overdue 1"]).firing);
   firing.push(
     ...ev(
       [`two_bot_voice_live_self_heal_total 6`],

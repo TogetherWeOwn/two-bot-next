@@ -773,6 +773,8 @@ mod returns {
         a_return_during_the_last_check_is_kept
         a_connection_lost_during_the_last_check_keeps_every_server
         a_server_the_bot_cannot_vouch_for_stays_queued
+        a_return_that_never_arrived_is_kept_until_a_restart
+        a_removal_that_never_arrived_is_purged_once_queued_with_its_time
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -1263,5 +1265,85 @@ mod returns {
         assert_eq!(queue(pool).await, removals);
         peer.close().await;
         db.close().await.unwrap();
+    }
+
+    /// A new bot process: Discord resumes the session, then names every server the
+    /// bot is in.
+    async fn restart(pool: &PgPool, guilds: &[&str]) -> (Process, RunningGateway, Peer) {
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        let resume = peer.authentication().await;
+        assert_eq!(resume["op"], 6);
+        let next = resume["d"]["seq"].as_u64().unwrap() + 1;
+        peer.send(json!({"op":0,"s":next,"t":"RESUMED","d":{}}))
+            .await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        peer.send(ready_in(&peer, "restarted", guilds)).await;
+        wait_sequence(&gateway.store, 1).await;
+        (process, gateway, peer)
+    }
+
+    /// Discord never sends the return, only the event after it. The bot sees the
+    /// gap and trusts nothing until a restart gets the full list.
+    async fn a_return_that_never_arrived_is_kept_until_a_restart(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let removals = queue(pool).await;
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        peer.send(at(create(3, false), BYSTANDER)).await;
+        wait_sequence(&gateway.store, 3).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 3));
+        assert_eq!(queue(pool).await, removals);
+        stop_runner(gateway.stop, gateway.task).await;
+        peer.close().await;
+
+        let (process, gateway, mut peer) = restart(pool, &[guild]).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        assert_eq!(queue(pool).await.len(), 0);
+        stop(gateway, peer, db).await;
+    }
+
+    /// The bot is removed while it is down and Discord never says so. Nothing
+    /// queues the purge until someone does it by hand, as the runbook describes.
+    async fn a_removal_that_never_arrived_is_purged_once_queued_with_its_time(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        seed(pool, guild).await;
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild])).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        stop_runner(gateway.stop, gateway.task).await;
+        peer.close().await;
+
+        let (process, gateway, peer) = restart(pool, &[]).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+
+        sqlx::query(
+            "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+             VALUES ($1, now() - interval '80 hours')
+             ON CONFLICT (guild_id) DO NOTHING",
+        )
+        .bind(guild)
+        .execute(pool)
+        .await
+        .unwrap();
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        let metrics = two_bot_core::metrics::global().render(None);
+        assert!(metrics.contains("\ntwo_bot_retention_guild_purges_overdue 1\n"));
+        stop(gateway, peer, db).await;
     }
 }

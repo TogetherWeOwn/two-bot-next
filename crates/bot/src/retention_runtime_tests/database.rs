@@ -427,6 +427,7 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         );
         field(report, "deletions_deferred", 1);
         field(report, "deletions_overdue", 1);
+        assert_eq!(backlog_gauges(), ["0", "0", "1"]);
         field(report, "deletions_completed", 0);
         assert_eq!(
             snapshot(pool).await,
@@ -539,11 +540,16 @@ async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
     db.close().await.unwrap();
 }
 
-/// The held and the overdue server purges, as the alert rules read them.
-fn purge_gauges() -> [String; 2] {
+/// Held purges, overdue purges and overdue requests, as the alert rules read them.
+fn backlog_gauges() -> [String; 3] {
     let text = two_bot_core::metrics::global().render(None);
-    ["unconfirmed ", "overdue "].map(|count| {
-        let gauge = format!("two_bot_retention_guild_purges_{count}");
+    [
+        "guild_purges_unconfirmed",
+        "guild_purges_overdue",
+        "deletions_overdue",
+    ]
+    .map(|count| {
+        let gauge = format!("two_bot_retention_{count} ");
         let value = text.lines().find_map(|line| line.strip_prefix(&gauge));
         value.expect("a run reports the gauge").to_owned()
     })
@@ -573,7 +579,7 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
         assert!(report.starts_with("WARN "));
         field(report, "guild_purges_unconfirmed", 1);
         field(report, "guild_purges_overdue", 1);
-        assert_eq!(purge_gauges(), ["1", "1"]);
+        assert_eq!(backlog_gauges(), ["1", "1", "0"]);
         field(report, "guild_rows_purged", 0);
         field(report, "guild_purges_failed", 0);
         field(report, "guild_purges_deferred", 0);
@@ -593,9 +599,9 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
     let report = report_line(&logs);
     field(report, "guild_purges_unconfirmed", 0);
     field(report, "guild_rows_purged", 3);
-    assert_eq!(purge_gauges(), ["0", "1"], "purged, but too late");
+    assert_eq!(backlog_gauges(), ["0", "1", "0"], "purged, but too late");
     tick(pool, RetentionMode::Execute).await.0.unwrap();
-    assert_eq!(purge_gauges(), ["0", "0"]);
+    assert_eq!(backlog_gauges(), ["0", "0", "0"]);
     db.close().await.unwrap();
 }
 

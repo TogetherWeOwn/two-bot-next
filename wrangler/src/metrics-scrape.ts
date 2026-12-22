@@ -60,6 +60,7 @@ export const ALERT_OPTIONAL_INPUT_LABELS: Record<string, Record<string, readonly
   two_bot_retention_replay_needed_total: {},
   two_bot_retention_guild_purges_unconfirmed: {},
   two_bot_retention_guild_purges_overdue: {},
+  two_bot_retention_deletions_overdue: {},
   two_bot_voice_dispatch_timeouts_total: {},
   two_bot_voice_watchdog_stucks_total: {},
   two_bot_voice_halt_recoveries_total: {},

@@ -62,6 +62,7 @@ export const RUST_ALERT_AXES: Record<string, Record<string, string | readonly st
   two_bot_retention_replay_needed_total: {},
   two_bot_retention_guild_purges_unconfirmed: {},
   two_bot_retention_guild_purges_overdue: {},
+  two_bot_retention_deletions_overdue: {},
   two_bot_gateway_drain_skips_total: {},
   two_bot_voice_dispatch_timeouts_total: {},
   two_bot_voice_watchdog_stucks_total: {},

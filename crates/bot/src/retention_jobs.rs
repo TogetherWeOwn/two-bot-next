@@ -20,6 +20,7 @@ use std::{
 use sqlx::PgPool;
 use two_bot_core::{
     game_activity_store,
+    metrics::{self, RetentionBacklog},
     voice_heat_store::{self, VoiceHeatStoreError},
 };
 use two_bot_cutover::retention::{
@@ -189,10 +190,11 @@ pub(crate) fn job_with_cutover(
                     );
                     ErrorClass::Database
                 })?;
-                two_bot_core::metrics::global().set_retention_guild_purges(
-                    report.guild_purges_unconfirmed,
-                    report.guild_purges_overdue,
-                );
+                metrics::global().set_retention_backlog(RetentionBacklog {
+                    guild_purges_unconfirmed: report.guild_purges_unconfirmed,
+                    guild_purges_overdue: report.guild_purges_overdue,
+                    deletions_overdue: report.deletions_overdue,
+                });
                 let game_expiry = expire_stale_game_aggregates(&pool, mode).await;
                 let heat_expiry = expire_stale_voice_heat(&pool, mode).await;
                 let failure = match (game_expiry.is_err(), heat_expiry.is_err()) {
