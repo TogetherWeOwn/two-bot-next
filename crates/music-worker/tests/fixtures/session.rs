@@ -513,14 +513,19 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
         Worker(child, format!("http://127.0.0.1:{}", port.trim()))
     };
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
-    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    // Gives up before the Worker's relay deadline, which would also answer 503.
+    let http = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
     // The body two-bot signs for a pick press (crates/bot `Control::LivePlay`).
-    let play = |worker: &Worker| {
+    let play = |worker: &Worker, window_ms: u64| {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
         let body = json!({
             "guild_id": GUILD, "channel_id": CHANNEL, "member_id": REQUESTER,
             "recording_mbid": nntune::track().recording_mbid, "play_next": false,
-            "expires_at_ms": u64::try_from(now.as_millis()).unwrap() + 40_000,
+            "expires_at_ms": u64::try_from(now.as_millis()).unwrap() + window_ms,
             "live": true, "live_limit": 10,
         })
         .to_string();
@@ -544,8 +549,8 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
             .send()
     };
 
-    for nntune in ["503", "timeout"] {
-        let response = play(&worker(nntune)).await.unwrap();
+    for (nntune, window_ms) in [("503", 40_000), ("timeout", 2_000)] {
+        let response = play(&worker(nntune), window_ms).await.unwrap();
         assert_eq!(
             response.status(),
             StatusCode::SERVICE_UNAVAILABLE,
@@ -557,7 +562,7 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
         "a failed NNTune request launches nothing"
     );
 
-    let response = play(&worker("live")).await.unwrap();
+    let response = play(&worker("live"), 40_000).await.unwrap();
     let status = response.status();
     let body = response.text().await.unwrap();
     assert_eq!(

@@ -17,7 +17,7 @@ globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (url.href === "https://api.nntune.com/v1/live-requests") {
     const { mbid } = JSON.parse(String(init?.body));
     if (nntune === "503") return new Response(null, { status: 503 });
-    if (nntune === "timeout") throw new DOMException("timed out", "TimeoutError");
+    if (nntune === "timeout") return new Promise((_, reject) => init?.signal?.addEventListener("abort", () => reject(init.signal!.reason)));
     return Response.json({ status: "live", request_id: "r", track: { id: mbid, title: "Fresh", artist: "Band", album: "Album", duration_ms: 1000 } });
   }
   const voice = url.href.match(/^https:\/\/discord\.com\/api\/v10\/guilds\/\d+\/voice-states\/(\d+)$/);
