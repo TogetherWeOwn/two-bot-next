@@ -290,10 +290,12 @@ more than 2 hours (`two_bot_job_last_success_timestamp_seconds{job}`). This is
 a **ticket, not a page**: without a mapped cadence the monitor cannot tell a
 slow-but-healthy schedule from a wedge, so it fails closed and nags for an
 explicit cadence, ticker coverage, or event-driven exclusion instead of
-staying silent. `session_checkpoint` is event-driven (one success per durable
+staying silent. For `retention` the Worker remembers the last pass across restarts of
+the bot, so it also reports a bot that restarts before every first pass. Treat that one
+as urgent: while no pass gets through, nothing is deleted and no deadline is checked. `session_checkpoint` is event-driven (one success per durable
 gateway commit) and is excluded from this rule in
 `UNKNOWN_STALE_EXCLUDED` (`wrangler/src/alert-rules.ts`): it never tickets
-however stale. A job that never succeeded since start (timestamp zero) is not
+however stale. Any other job that never succeeded since start (timestamp zero) is not
 reported here: that covers both boot and parked jobs.
 
 First response: check the `jobs` map on `/readyz` for the job's `parked`,
@@ -1826,8 +1828,8 @@ that is above 0:
 
 If all three are 0, the run finished the purge late or a return cancelled it. That
 purge has no queue row any more. A row for the same server belongs to a newer
-removal. Its only records are the log line and, if the run finished it, an alert in
-`retention_alerts` until that is delivered. Neither names the server. Save the line,
+removal. Its only records are the log line and an alert in `retention_alerts` until
+that is delivered. Neither names the server. Save the line,
 then find out why no earlier run finished the purge.
 
 If the run ended in `retention_raw_expiry_failed`, that line has the counts instead.
@@ -1863,7 +1865,8 @@ First response:
 1. Read every `retention_run` line since the last run without this problem, also from
    before a restart. If `guild_purges_unconfirmed` or `guild_purges_overdue` was above
    0, the responsible person reviews it now, even if both are 0 by now.
-2. Find the cause in the line `retention alert not recorded`. If it is missing, the job
+2. Find the cause in the line `retention alert not recorded`, or in
+   `retention return not noted` if a server came back. If both are missing, the job
    ran into its timeout. Look for a missing table or grant, a lock, or a database that
    is out of reach.
 3. Repair that. The next run raises the missing alert by itself.
@@ -3335,13 +3338,18 @@ that a purge finished, it undoes that purge. Both stay queued with their origina
 [Retention alert unrecorded](#alert-retention-alert-unrecorded) shows the first case
 and every alert that could not be stored.
 
-An alert can be one too many. An answer that was lost counts as unconfirmed. A purge
-that finished right before the bot stopped counts as late if its 72 hours are over by
-the next run. Two runs at the same time can both raise an alert.
+A bot that returns takes its purge out of the queue. In the same transaction it notes
+whether the 72 hours had passed, and the next run raises the alert for that. The return
+goes through without this note if the table is missing or locked.
 
-Two cases raise none. In the first, the run could not write the purge down and the bot
-returned before a later run could. Only the Worker alerts and the log show it. In the
-second, the 72 hours passed and the bot returned before the next run looked.
+An alert can be one too many. An answer that was lost counts as unconfirmed. A purge
+counts as late if its 72 hours are over by the next run and nothing says what became of
+it. It may have finished right before the bot stopped, or under an older build, or the
+return could not leave its note. Two runs at the same time can both raise an alert.
+
+One case raises none: no run ever wrote the purge down, the 72 hours passed, and the
+return could not leave its note. Only the Worker alerts and the log line
+`retention return not noted` with `late=true` show it.
 
 The job looks for alerts every minute. It repeats each one every minute until the
 receiver accepts it, and then deletes the row. A pass sends at most four, the longest

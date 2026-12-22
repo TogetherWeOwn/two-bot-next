@@ -19,7 +19,7 @@ ALTER TABLE retention_guild_purge_queue
 -- outlives the queued purge until every alert that it calls for is stored.
 CREATE TABLE retention_purge_checks (
     removal_id UUID PRIMARY KEY,
-    -- Infinity once the purge finished on time.
+    -- Infinity once the purge finished, or was called off by a return, on time.
     due_at TIMESTAMPTZ NOT NULL,
     finished BOOLEAN NOT NULL DEFAULT FALSE,
     -- Could the bot still have been in the server? 'asked' until the run stores its
