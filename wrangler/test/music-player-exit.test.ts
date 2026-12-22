@@ -132,7 +132,7 @@ test("waking the real player is not a read: it ends the session, releases the le
   const before = stored();
   await serve("music", async ({ call }) => {
     assert.equal(await call("MUSIC_BOT", `${GUILD}:1`, "heartbeat", 9, KEY), false, "the call itself is refused");
-    await until(() => outbound.includes("discord.com"), "the wake reaches Discord");
+    await until(() => outbound.some((host) => host === "discord.com"), "the wake reaches Discord");
   });
   const changed = Object.entries(stored()).filter(([file, tables]) => JSON.stringify(tables) !== JSON.stringify(before[file]));
   assert.ok(changed.some(([file]) => file.includes("MusicBot")) && changed.some(([file]) => file.includes("GuildMusic")));
