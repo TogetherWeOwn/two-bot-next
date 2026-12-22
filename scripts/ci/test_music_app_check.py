@@ -95,7 +95,7 @@ class Wire:
 def run(discord=None, production=PRODUCTION, tokens=None):
     """One real run against synthetic Discord answers: its exit code, everything it printed and what Discord received.
 
-    Only the connection is replaced, so urllib and http.client read each answer as they would from Discord.
+    Only the connection is replaced, so the script sends each request and reads each answer as it would with Discord.
     """
     answers = {f"Bot {TOKENS[name]}": answer for name, answer in (APPS | (discord or {})).items()}
     received = []
@@ -144,7 +144,7 @@ class MusicAppCheckTests(unittest.TestCase):
         length, padded = f"Content-Length: {len(whole)}", whole + b" " * (65536 - len(whole))
         for name, answer in {
             "one chunk": chunked(whole, 1000), "one byte per chunk": chunked(whole, 1), "a chunked end with a trailer": chunked(whole, end=b"0\r\nX: canary\r\n\r\n"),
-            "a chunk extension": chunked(whole, end=b"0;canary\r\n\r\n"), "HTTP/1.0": app(ONE).replace(b"HTTP/1.1", b"HTTP/1.0"),
+            "HTTP/1.0": app(ONE).replace(b"HTTP/1.1", b"HTTP/1.0"),
             "lower case headers": app(ONE).replace(b"Content-Length", b"content-length"),
             "ordinary headers": reply(whole, "Content-Type: application/json", length, "Set-Cookie: a=canary; Path=/; HttpOnly", "X-Empty:", "X-Tab:\ta\tb",
                                       'Report-To: {"endpoints":[{"url":"https://elsewhere.example/a?s=%2B"}]}', "X-Accent: é"),
@@ -167,7 +167,7 @@ class MusicAppCheckTests(unittest.TestCase):
     def test_a_reply_whose_headers_disagree_about_its_end_is_unknown_even_when_its_json_is_whole(self):
         whole = named(ONE)
         length, wrong, chunks, gzip = f"Content-Length: {len(whole)}", "Content-Length: 999", "Transfer-Encoding: chunked", "Transfer-Encoding: gzip"
-        # http.client stops reading headers at a line that is not one, which hides the headers below it.
+        # A line that is not a header must not hide the headers below it, as it does in http.client.
         in_chunks = ((chunks, wrong), (wrong, chunks), (chunks, length), (length, chunks), (chunks, length, length), (chunks, "content-length: 0"),
                      (chunks, "Content-Length:"), (chunks, chunks), (chunks, gzip), (gzip, chunks), (chunks, "canary", wrong), (chunks, "Content-Length : 999"))
         with_length = ((length, length), (length, wrong), (wrong, length), (length, gzip), (length, "Transfer-Encoding: gzip, chunked"),
@@ -199,8 +199,11 @@ class MusicAppCheckTests(unittest.TestCase):
                for line in (b"", b"HTTP/1. 200 a", b"HTTP/1.19 200 a", b"HTTP/2 200 a", b" HTTP/1.1 200 a", b"HTTP/1.1  200 a", b"HTTP/1.1 0200 a", b"HTTP/1.1 200a", b"HTTP/1.1 200 a\rb")},
             **{f"{line} below the chunks": chunked(whole, end=b"0\r\n%b\r\n\r\n" % line) for line in (length.encode(), chunks.encode(), b"canary", b" folded", b"X: a\r", b"X: a\rb")},
             **{f"chunks sent as {value}": chunked(whole, fields=(f"Transfer-Encoding: {value}",)) for value in ("", "gzip", "gzip, chunked", "chunked, chunked", "xchunked")},
+            **{f"the chunk extension {extension} on the {place} chunk": answer
+               for extension in (b";", b";a", b";a=b", b';a="b"', b';a="b', b';a="b\\"', b";a=", b";=b", b" ;a", b"; a", b";a\r", b" ", b"\t")
+               for place, answer in (("data", reply(b"%x%b\r\n%b\r\n0\r\n\r\n" % (len(whole), extension, whole), chunks)), ("last", chunked(whole, end=b"0%b\r\n\r\n" % extension)))},
             "a status line that ends in LF": app(ONE).replace(b"canary\r\n", b"canary\n"), "headers that end in LF": app(ONE).replace(b"\r\n\r\n", b"\r\n\n"),
-            "a lone CR after a chunk size": chunked(whole, end=b"0;a\r\r\n\r\n"), "chunks in HTTP/1.0": chunked(whole).replace(b"HTTP/1.1", b"HTTP/1.0"),
+            "chunks in HTTP/1.0": chunked(whole).replace(b"HTTP/1.1", b"HTTP/1.0"),
             "too many headers": reply(whole, *["X: canary"] * 99, length), "a header that is too long": reply(whole, "X: " + "a" * 65536, length),
         }.items():
             with self.subTest(name):
@@ -243,7 +246,7 @@ class MusicAppCheckTests(unittest.TestCase):
             **{f"the JSON {body}": reply(body.encode()) for body in ("null", "[]", "{}", '"canary"', "3", '{"name": "canary"}')},
             "the ID twice": reply(f'{{"id": "{ONE}", "id": "{TWO}"}}'.encode()),
             **{f"the ID {value!r}": app(value) for value in (
-                None, True, int(TWO), [TWO], {"id": TWO}, "", "canary", TWO[:16], TWO + "333", "0" + TWO[1:], f" {TWO}", f"{TWO}\n", "٣" * 18)},
+                None, True, int(TWO), [TWO], {"id": TWO}, "", "canary", TWO[:16], TWO + "333", str(2 ** 64), "9" * 20, "0" + TWO[1:], f" {TWO}", f"{TWO}\n", "٣" * 18)},
         }.items():
             for slot, outcomes in WITHOUT.items():
                 with self.subTest(name, slot=slot):
@@ -252,8 +255,17 @@ class MusicAppCheckTests(unittest.TestCase):
                     self.assertEqual(len(received), 3, "no retry, and no token follows a redirect")
 
     def test_two_unknown_apps_never_count_as_a_match_or_as_different(self):
-        self.assertEqual(run({"S1": reply(b"canary", status=503), "S2": app(TWO)[:-1]})[:2],
-                         (1, lines(UNKNOWN, UNKNOWN, DIFFERENT, UNKNOWN, UNKNOWN, UNKNOWN)))
+        for one, two in ((reply(b"canary", status=503), app(TWO)[:-1]), (app(str(2 ** 64)), app(str(2 ** 64))), (app(str(2 ** 64)), app(str(2 ** 64 + 1)))):
+            with self.subTest(one, two=two):
+                self.assertEqual(run({"S1": one, "S2": two})[:2], (1, lines(UNKNOWN, UNKNOWN, DIFFERENT, UNKNOWN, UNKNOWN, UNKNOWN)))
+
+    def test_the_largest_64_bit_id_still_counts(self):
+        largest, next_largest = str(2 ** 64 - 1), str(2 ** 64 - 2)
+        for place, slot in enumerate(TOKENS):
+            for frame in (reply, chunked):
+                with self.subTest(slot, frame=frame.__name__):
+                    self.assertEqual(run({slot: frame(named(largest))}, production=next_largest)[:2], (0, lines(*[DIFFERENT] * 6)))
+                    self.assertEqual(run({slot: frame(named(largest))}, production=largest)[:2], (1, lines(*[MATCH if at == place else DIFFERENT for at in range(6)])))
 
     def test_a_missing_or_malformed_token_is_unknown_and_never_sent(self):
         for token in (None, "", "disarmed", "canary", "a.b", "a.b.c.d", "a..c", f"Bot {TOKENS['S2']}", f"{TOKENS['S2']}\n", f" {TOKENS['S2']}",
@@ -264,12 +276,13 @@ class MusicAppCheckTests(unittest.TestCase):
                 self.assertEqual([sent for _, _, sent, _ in received], [f"Bot {TOKENS[name]}" for name in ("S1", "S3")])
 
     def test_without_a_usable_production_id_everything_is_unknown_and_discord_is_not_asked(self):
-        for production in ("", "S1", "disarmed", PRODUCTION[:16], PRODUCTION + "111", f"{PRODUCTION}\n", f"{PRODUCTION},{ONE}", int(PRODUCTION), None):
+        for production in ("", "S1", "disarmed", PRODUCTION[:16], PRODUCTION + "111", str(2 ** 64), "9" * 20, f"{PRODUCTION}\n", f"{PRODUCTION},{ONE}", int(PRODUCTION), None):
             with self.subTest(production):
                 self.assertEqual(run(production=production), (1, lines(*[UNKNOWN] * 6), []))
 
     def test_the_committed_production_id_is_unset_or_an_id_that_is_not_owens(self):
         self.assertRegex(check.PRODUCTION_APP, r"\A([1-9][0-9]{16,19})?\Z")
+        self.assertLess(int(check.PRODUCTION_APP or 0), 2 ** 64)
         self.assertNotIn(check.PRODUCTION_APP, PRODUCT_APPLICATION_IDS)
 
     def test_one_production_id_covers_every_player_main_gives_production(self):
