@@ -141,11 +141,15 @@ class MusicAppCheckTests(unittest.TestCase):
 
     def test_a_whole_reply_counts_however_discord_frames_it(self):
         whole = named(ONE)
-        padded = whole + b" " * (65536 - len(whole))
+        length, padded = f"Content-Length: {len(whole)}", whole + b" " * (65536 - len(whole))
         for name, answer in {
             "one chunk": chunked(whole, 1000), "one byte per chunk": chunked(whole, 1), "a chunked end with a trailer": chunked(whole, end=b"0\r\nX: canary\r\n\r\n"),
             "a chunk extension": chunked(whole, end=b"0;canary\r\n\r\n"), "HTTP/1.0": app(ONE).replace(b"HTTP/1.1", b"HTTP/1.0"),
             "lower case headers": app(ONE).replace(b"Content-Length", b"content-length"),
+            "ordinary headers": reply(whole, "Content-Type: application/json", length, "Set-Cookie: a=canary; Path=/; HttpOnly", "X-Empty:", "X-Tab:\ta\tb",
+                                      'Report-To: {"endpoints":[{"url":"https://elsewhere.example/a?s=%2B"}]}', "X-Accent: é"),
+            "spaces around the length": reply(whole, f"Content-Length: \t {len(whole)} \t"), "a zero before the length": reply(whole, f"Content-Length: 0{len(whole)}"),
+            "many headers": reply(whole, *["X: canary"] * 98, length),
             "the largest reply": reply(padded), "the largest reply in chunks": chunked(padded, 5000),
         }.items():
             with self.subTest(name):
@@ -172,6 +176,35 @@ class MusicAppCheckTests(unittest.TestCase):
             for slot, outcomes in WITHOUT.items():
                 with self.subTest(fields, slot=slot):
                     self.assertEqual(run({slot: answer})[:2], (1, lines(*outcomes)))
+
+    def test_a_lone_cr_or_lf_never_hides_or_makes_up_a_header(self):
+        whole = named(ONE)
+        length, wrong, chunks = f"Content-Length: {len(whole)}", "Content-Length: 999", "Transfer-Encoding: chunked"
+        in_chunks = ((chunks, "X: a\r", wrong), (chunks, "\r", wrong), (chunks, f"X: a\r{wrong}"), (chunks, "X: a\r"), (f"{chunks}\r",), (f"X: a\r{chunks}",), (f"X: a\n{chunks}",))
+        with_length = ((length, "X: a\r", length), (length, "X: a\r", wrong), (length, "X: a\r", chunks), (length, "\r", wrong), (length, "From a", "\r", wrong),
+                       (length, f"X: a\r{wrong}"), (length, "X: a\r"), (length, "\r"), (f"{length}\r",), (f"\r{length}",), (f"X: a\r{length}",), (f"X: a\n{length}",))
+        for fields, answer in [(fields, chunked(whole, fields=fields)) for fields in in_chunks] + [(fields, reply(whole, *fields)) for fields in with_length]:
+            for slot, outcomes in WITHOUT.items():
+                with self.subTest(fields, slot=slot):
+                    self.assertEqual(run({slot: answer})[:2], (1, lines(*outcomes)))
+
+    def test_a_reply_that_is_not_exact_http_is_unknown_even_when_its_json_is_whole(self):
+        whole = named(ONE)
+        length, chunks = f"Content-Length: {len(whole)}", "Transfer-Encoding: chunked"
+        for name, answer in {
+            **{f"the header lines {fields}": reply(whole, *fields)
+               for line in ("From a", "canary", " folded", "\tfolded", ": a", "X : a", "X\x0b: a", "X: \x00", "X: \x0b", "X: \x7f", "é: a")
+               for fields in ((line, length), (length, line))},
+            **{f"the status line {line}": app(ONE).replace(b"HTTP/1.1 200 canary", line)
+               for line in (b"", b"HTTP/1. 200 a", b"HTTP/1.19 200 a", b"HTTP/2 200 a", b" HTTP/1.1 200 a", b"HTTP/1.1  200 a", b"HTTP/1.1 0200 a", b"HTTP/1.1 200a", b"HTTP/1.1 200 a\rb")},
+            **{f"{line} below the chunks": chunked(whole, end=b"0\r\n%b\r\n\r\n" % line) for line in (length.encode(), chunks.encode(), b"canary", b" folded", b"X: a\r", b"X: a\rb")},
+            **{f"chunks sent as {value}": chunked(whole, fields=(f"Transfer-Encoding: {value}",)) for value in ("", "gzip", "gzip, chunked", "chunked, chunked", "xchunked")},
+            "a status line that ends in LF": app(ONE).replace(b"canary\r\n", b"canary\n"), "headers that end in LF": app(ONE).replace(b"\r\n\r\n", b"\r\n\n"),
+            "a lone CR after a chunk size": chunked(whole, end=b"0;a\r\r\n\r\n"), "chunks in HTTP/1.0": chunked(whole).replace(b"HTTP/1.1", b"HTTP/1.0"),
+            "too many headers": reply(whole, *["X: canary"] * 99, length), "a header that is too long": reply(whole, "X: " + "a" * 65536, length),
+        }.items():
+            with self.subTest(name):
+                self.assertEqual(run({"S1": answer})[:2], (1, lines(*WITHOUT["S1"])))
 
     def test_a_chunk_that_does_not_fit_its_size_is_unknown_even_when_its_json_is_whole(self):
         whole = named(ONE)
