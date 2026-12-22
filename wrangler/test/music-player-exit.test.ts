@@ -192,7 +192,8 @@ test("the reader compares the player with the guild's slots before it wakes anyt
   assert.deepEqual(stored(), before, "an unmatched player keeps no new object");
 });
 
-test("the reader leaves an alarm of the real player pending", { timeout: 60_000 }, async (t) => {
+// Only the first ones. The seventh failure deletes the alarm, which is why the operator script is blocked.
+test("a due alarm of the real player outlives the reader's first failures", { timeout: 60_000 }, async (t) => {
   const { serve, seed, stored } = staging(t);
   await seed(SETTLED, Date.now() + 1);
   await serve("reader", () => new Promise((resolve) => setTimeout(resolve, 1_000)));

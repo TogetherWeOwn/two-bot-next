@@ -136,8 +136,11 @@ class PlayerExitTest(unittest.TestCase):
         self.addCleanup(scratch.cleanup)
         self.journal = Path(scratch.name) / "journal.json"
 
-    def operate(self, staging, action="read", **env):
-        """Run the script's own main. Returns its exit code and output; None as the code when the process was killed."""
+    def operate(self, staging, action="read", blocked=None, **env):
+        """
+        Run the script's own main. Returns its exit code and output; None as the code when the process was killed. The block
+        on `read` is lifted, so that the rest stays rehearsed.
+        """
         rows = {"success": True, "errors": [], "result": [{"id": one, "hasStoredData": True} for one in staging.stored], "result_info": {}}
 
         def objects(_):
@@ -148,7 +151,7 @@ class PlayerExitTest(unittest.TestCase):
         staging.case, staging.journal = self, self.journal
         output = io.StringIO()
         known = {"PLAYER": PLAYER, "SAVED_VERSION": SAVED, "CLOUDFLARE_ACCOUNT_ID": "c" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40}
-        with mock.patch.dict("os.environ", known | env), mock.patch.object(tool, "run", staging.run), \
+        with mock.patch.dict("os.environ", known | env), mock.patch.object(tool, "run", staging.run), mock.patch.object(tool, "BLOCKED", blocked), \
                 mock.patch.object(tool.music, "_open", objects), mock.patch.object(tool.time, "sleep", staging.sleep), \
                 mock.patch.object(tool.signal, "signal"), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
@@ -158,6 +161,17 @@ class PlayerExitTest(unittest.TestCase):
         for private in (PLAYER, SAVED, READER, OTHER, NAMESPACE, FIRST, "c" * 32, "t" * 40):
             self.assertNotIn(private, output.getvalue())
         return code, output.getvalue()
+
+    def test_the_script_as_shipped_refuses_to_read_before_any_call_and_can_still_restore(self):
+        staging = Staging()
+        code, output = self.operate(staging, blocked=tool.BLOCKED)
+        self.assertEqual((code, staging.calls, staging.deployed), (1, [], [(FIRST, SAVED)]))
+        self.assertIn("can lose the player's alarm", output)
+        self.assertFalse(self.journal.exists())
+        killed = Staging(self.calls().index("reading the player"), "killed")
+        self.assertEqual((self.operate(killed)[0], killed.serving), (None, READER))
+        killed.at = None
+        self.assertEqual((self.operate(killed, "restore", blocked=tool.BLOCKED)[0], killed.serving), (0, SAVED))
 
     def test_a_read_serves_only_the_reader_and_restores_the_saved_version(self):
         for verdict, code in ((EXITED, 0), *(({"exited": False, "reason": reason}, 1) for reason in ("wrong player", "invalid", "running", "unavailable"))):
@@ -223,9 +237,17 @@ class PlayerExitTest(unittest.TestCase):
                 raise tool.Refused("reading a Music workflow failed")
             return answer
 
+        def short(page, answer):
+            return {"total_count": 99, "workflow_runs": answer["workflow_runs"][:99]} if page == 1 else answer
+
+        def repeated(page, answer):
+            rows = answer.get("workflow_runs", [])
+            return {**answer, "total_count": 149, "workflow_runs": [*rows[:-1], rows[0]] if page == 2 else rows} if page else answer
+
         answers = {
+            "a short page hides the next one": short, "a repeated run hides another one": repeated,
             "the second page is empty": change(2, workflow_runs=[]), "the second page fails": fails, "the second page is not JSON": lambda page, answer: "<html>" if page == 2 else answer,
-            "the second page repeats a run": lambda page, answer: row(2, id=1000 * answer["workflow_runs"][0]["workflow_id"] + 150)(page, answer) if page == 2 else answer, "the second page is a list": lambda page, answer: [answer] if page == 2 else answer,
+            "the second page is a list": lambda page, answer: [answer] if page == 2 else answer,
             "the count is too low": change(1, total_count=100), "the count is zero": lambda page, answer: {**answer, "total_count": 0} if page else answer,
             "the count grows between pages": change(2, total_count=151), "the count shrinks between pages": change(2, total_count=149),
             **{f"the count is {bad!r}": change(1, total_count=bad) for bad in ("150", None, True, -1, 150.0)}, "there is no count": without(1, "total_count"),
@@ -241,7 +263,7 @@ class PlayerExitTest(unittest.TestCase):
                     staging = Staging()
                     staging.runs[name] = idle(staging.workflows[name]["id"], 150)
                     staging.tamper = lambda asked, page, said: answer(page, said) if asked == name else said
-                    self.refuses(staging)
+                    self.assertNotIn("unexpected", self.refuses(staging))
                     self.assertNotIn("uploading the reader", staging.calls)
 
     def test_a_workflow_that_changes_after_the_first_check_stops_the_reader_from_serving(self):

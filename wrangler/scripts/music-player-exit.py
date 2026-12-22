@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Read whether the stored staging player exited, then put staging back (docs/staging-music-player-exit.md).
 
-  read     serve the reader on staging, ask it, and restore the saved version whatever happened
+  read     BLOCKED: it refuses before its first call. Serve the reader on staging, ask it, and restore the saved version
   restore  put the saved version back after a read that was cut off
 
 Both need --journal, a private file that names the versions until staging is proven restored. `read` takes PLAYER (the
@@ -39,6 +39,8 @@ REPO = "TogetherWeOwn/two-bot-next"
 # Every workflow that uploads staging Music, or dispatches one that does.
 UPLOADERS = ("deploy-music-auto.yml", "deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml")
 MESSAGE = "music player exit read"
+# Why `read` makes no call. Only a reviewed change that removes the reason may clear it.
+BLOCKED = "this reader can lose the player's alarm, and a lost alarm can read as an exit"
 SETTLE_SECONDS = 15
 RESTORE_LOOKS = 12
 SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
@@ -158,7 +160,7 @@ def idle_history(name: str) -> tuple:
         raise Refused("reading a Music workflow gave no usable answer")
     if workflow["state"] != "disabled_manually":
         raise Refused(f"{name} is not disabled, so it could upload staging during the read")
-    runs: dict[int, tuple[int, str]] = {}
+    runs: dict[int, tuple[int, object]] = {}
     totals = set()
     for page in itertools.count(1):
         said = github(f"{path}/runs?per_page=100&page={page}")
@@ -170,9 +172,9 @@ def idle_history(name: str) -> tuple:
             break
         for one in rows:
             if not isinstance(one, dict) or type(one.get("id")) is not int or type(one.get("run_attempt")) is not int \
-                    or not isinstance(one.get("status"), str) or one.get("workflow_id") != workflow["id"] or one["id"] in runs:
+                    or one.get("workflow_id") != workflow["id"] or one["id"] in runs:
                 raise Refused(f"the runs of {name} could not be read completely")
-            runs[one["id"]] = one["run_attempt"], one["status"]
+            runs[one["id"]] = one["run_attempt"], one.get("status")
     # Only the empty page ends the list. Every page has to report exactly the runs that were read.
     if totals != {len(runs)}:
         raise Refused(f"the runs of {name} could not be read completely")
@@ -276,6 +278,8 @@ def deployed_since(before: str, ours: set[str]) -> set[str]:
 
 
 def read(path: Path) -> dict:
+    if BLOCKED:
+        raise Refused(f"blocked, because {BLOCKED}")
     player, saved = os.environ.get("PLAYER", ""), os.environ.get("SAVED_VERSION", "")
     if not music.OBJECT_ID.fullmatch(player) or not music.UUID_ID.fullmatch(saved):
         raise Refused("PLAYER must be an object ID and SAVED_VERSION a version ID")

@@ -34,8 +34,9 @@ export class MusicBot extends DurableObject<ReaderEnv> {
   }
 
   /**
-   * An alarm the real MusicBot left is not this entry's to run, and arming it again would be a write. A throw makes the runtime
-   * retry it six times, about two minutes in all. The real MusicBot arms a new one when it next wakes.
+   * An alarm the real MusicBot left is not this entry's to run, and arming it again would be a write, so every attempt fails.
+   * The runtime deletes an alarm after its seventh failure, and failures under the real MusicBot count too. Nothing brings it
+   * back, and `state` then reads as if there had been none. That is why music-player-exit.py refuses to serve this entry.
    */
   override alarm(): never {
     throw Error("the player exit reader runs no alarm");

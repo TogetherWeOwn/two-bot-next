@@ -6,9 +6,43 @@
 - Is it one of staging's slots 1 to 3?
 - Does the runtime say that its container is not running now?
 
-**It has never run against Cloudflare.** Running it uploads to staging and needs four workflows switched off, so it needs
-Engineering's approval first. `promote` does not accept its verdict. Accepting it would be a separate reviewed change to the
-promotion rule.
+**The read is blocked.** Serving the reader can destroy an alarm of the player, and a destroyed alarm can read as an exit. The
+script refuses before its first call until a reviewed change removes that reason. It has never run against Cloudflare, and
+`promote` does not accept its verdict.
+
+## Why the read is blocked
+
+A player's alarm is its own pending work, such as ending a session that outlived its container. If one comes due while the reader
+serves, the reader must not run it and must not arm it again. It can only fail it. These results come from local workerd with the
+real `MusicBot`, not from Cloudflare:
+
+- **The alarm can be lost.** The runtime deletes an alarm after its seventh failed attempt, about two and a half minutes after it
+  was due. Failures under the saved version count too, so the reader's first failure can be the last one. A read of five seconds
+  lost an alarm that way. A shorter read or a faster restore therefore does not make it safe.
+- **Restoring the version does not bring it back.** The session and lease that it would have ended stayed behind until `GuildMusic`
+  ended the expired lease, which woke the real player. Nothing guarantees such a wake, so the script does not count on one.
+- **The verdict can turn positive after the loss.** A deleted alarm reads the same as no alarm. A stopped player without a session
+  went from `ambiguous` to `exited` at that moment. A stored session or an unsettled SDK state still reads `ambiguous`.
+- **An unsettled player can look exited.** This needs a stopped player without a session that has a row in the SDK's
+  `container_schedules` table, which the reader does not read. `MusicBot` never writes such a row. In every other stored state that
+  reads `exited`, the lost alarm had nothing left to do.
+
+No reader can keep the alarm without writing. A handler that fails loses it after the last attempt. One that returns uses it up at
+once. One that waits hides it, because a running alarm reads as none. A class without a handler loses it at once.
+
+## Ways to get current proof
+
+From the least invasive to the most. Each needs Engineering's decision.
+
+1. **Cloudflare's own record of the instance.** Ask Cloudflare support why the stored player has none and what its last state was.
+   This touches nothing in staging, and `promote` already accepts such a record.
+2. **Only the slot, from a separate Worker.** A one-off Worker bound to staging's player namespace can compare the ID with slots 1
+   to 3. In a local prototype it woke no player, stored nothing and left staging Music's version alone. It does not say whether the
+   player exited.
+3. **A reader that hands alarms to the real player.** In a local prototype the real `MusicBot` ran each due alarm, also on its seventh
+   attempt, and the verdict waited for it. This is not a read alone, because the player then does its own cleanup, Discord included.
+   It has to be built from the saved version's source and served by a workflow in the `deploy-music` concurrency group. Whether a
+   deploy that interrupts an alarm uses up an attempt is unknown, as it is for every Music release.
 
 ## Why it is a separate entry
 
@@ -41,8 +75,10 @@ Only `wrong player` is a proven mismatch. `invalid` says that the evidence is ba
 
 ## Run it
 
+`read` refuses today, whatever approval you have. These steps apply once the block is removed. Do not upload the reader by hand.
+
 [`music-player-exit.py`](../wrangler/scripts/music-player-exit.py) does the whole read. It prints the verdict or a refusal, and
-never an ID. Do not run its steps by hand.
+never an ID.
 
 1. Get these from Engineering: approval, a staging token, the player's object ID and the version ID to restore. Tell the team
    that Music releases and the production `drain` action are unavailable until step 4.
@@ -72,8 +108,10 @@ never an ID. Do not run its steps by hand.
 | 3 | Staging is not proven restored. |
 
 The script uploads nothing unless the workflows are off and idle, staging serves exactly the saved version, that version has pool 0
-and Cloudflare lists the player as stored. Right before it serves the reader, it checks again that the workflows are off and that
-nothing was deployed since. It puts the saved version back after a verdict, a refusal, a timeout, Ctrl-C or `SIGTERM`.
+and Cloudflare lists the player as stored. For each workflow it reads every run there ever was, because a run that is started again
+keeps its old place in the list. It refuses if a page is missing or malformed, or if the pages disagree with GitHub's count. Right
+before it serves the reader, it reads all of it again and refuses if any run or workflow changed, or if staging was deployed since.
+It puts the saved version back after a verdict, a refusal, a timeout, Ctrl-C or `SIGTERM`.
 
 ## When staging is not proven restored
 
@@ -97,7 +135,5 @@ nothing was deployed since. It puts the saved version back after a verdict, a re
 - Serving the reader restarts staging's Music objects. `GuildMusic` is unchanged, so its own pending alarms still run. If one of
   them has to end an expired lease, the reader cannot confirm the stop. `GuildMusic` keeps the lease and tries again a minute later,
   until the saved version is back.
-- The reader runs no player alarm. Cloudflare retries a failed alarm six times, which takes about two minutes, and then drops it.
-  The real player arms a new one the next time anything wakes it, so after a longer read its cleanup is late. Exit code 0 or 1 says
-  that the version is restored, not that such a cleanup has run.
+- Exit code 0 or 1 says that the version is restored, not that the player's alarm survived.
 - Wrangler reaches the private entrypoint through a temporary preview session of its own on the same account.
