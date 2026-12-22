@@ -173,13 +173,17 @@ Staging names a player object `<guild ID>:<slot>`. Cloudflare lists it by object
 ID, and only code with staging's `MUSIC_BOT` binding can turn the name into that
 ID, with `idFromName`. A run starts the lowest free slot:
 
-| Staging upload | Pool | Slots it can start | App in slot 1 |
+| Staging upload | Pool | Slots it can start | Token in slot 1 |
 | --- | --- | --- | --- |
 | `deploy-music-staging` with `joins` | 1 | 1 | S2 |
 | `deploy-music-staging` with `saturation_channels` | 3 | 1, 2 and 3 | S1 |
 | `deploy-music-production` with `action` `staging` and `staging_interactions` | 2 | 1 and 2 | the stored token |
 | `music-staging-b3-probe` | 1 | 1, without a process | S2 |
 | Any other, including `release` | 0 | none | none |
+
+The last column names tokens, not Discord apps. It is also only current. Until
+December 9, 2026, `joins` ran S1 in slot 1, the token that production is said to
+use. So neither the slot nor the pool shows which app a known player last used.
 
 Before any release attempt, for each known player without a record, get both:
 
@@ -198,6 +202,26 @@ A `deploy-music-staging` join is not a way to find out. It plays audio in a TWO
 Staging voice room, so it needs the approval of the owner of staging playback. It
 can give a record only to the slot that it starts, so without the comparison it
 says nothing about the known player.
+
+### When staging refuses to start a player
+
+Before a staging run uploads or starts anything, `music-deploy.py qualify` asks
+Discord which app each of the run's tokens logs in as. It reads production's app
+from the `MUSIC_BOT_APP_1` variable that the production Worker serves. It refuses
+when an app is unknown, when two are the same, or when production changes during
+the check. A `release` uploads staging at pool 0, starts no player and skips it.
+
+`Refusing music qualify: production does not serve one readable Discord app ID`
+means that this variable is missing, repeated, or stored as a secret, whose value
+Cloudflare never returns. `music.wrangler.toml` does not declare it, and a release
+removes a plain-text variable that the file does not declare. So these runs stay
+refused until a reviewed change adds the ID to `[env.production.vars]`. Get the ID
+from Discord, with the token that production uses. Do not take it from a token's
+name. If a secret with that name exists, Wrangler warns and then replaces it.
+
+The check compares what production declares. It does not prove that production's
+stored token belongs to that app, and it cannot see an upload made outside these
+workflows. It is not proof of an exit, and `promote` does not read it.
 
 ## Migration rules
 
