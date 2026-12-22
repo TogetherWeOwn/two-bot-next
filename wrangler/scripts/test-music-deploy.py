@@ -188,6 +188,24 @@ class MusicDeployTest(unittest.TestCase):
             with self.subTest(name):
                 self.assertEqual(promote(lost | changes)[0] == 0, promoted)
 
+    def test_a_repeated_404_reads_the_same_whichever_player_ran(self):
+        known, other = S1, S2
+        said = {}
+        for name, runs in {  # Each run in order: who ran, and whether Cloudflare still has its exit record.
+                "the known player ran again and its record is missing again": [(known, False), (other, True), (known, False)],
+                "a different player ran again": [(known, False), (other, True), (other, True)],
+                "a different player ran for the first time": [(known, False), (other, True)]}.items():
+            kept = dict(runs)
+            said[name] = promote({
+                OBJECTS: envelope([{"id": one, "hasStoredData": True} for one in kept]),
+                INSTANCES: envelope([player(one) for one, record in kept.items() if record]),
+                **{direct(one): envelope(player(one)) if record else 404 for one, record in kept.items()}})
+        said["the known player's record disappeared between two reads"] = promote({
+            INSTANCES: envelope([player(known), player(other)]), direct(known): 404})
+        self.assertEqual({code for code, _ in said.values()}, {1})
+        self.assertEqual(len({output for _, output in said.values()}), 1, said)
+        self.assertIn(NO_RECORD.format(1, 2), next(iter(said.values()))[1])
+
     def test_catalogue_evidence_refuses_equal_count_mismatches_and_wrong_versions(self):
         version_id = "00000000-0000-4000-8000-000000000001"
         intended = {"count": 2, "sha256": "a" * 64}

@@ -132,7 +132,7 @@ deletes saves, which hold requester IDs, so reverting it first can strand them. 
 hand dispatch of a commit older than the Worker change rolls both back at once
 and leaves saves stored until a release with it returns, so keep that short.
 
-### Recover a release that cannot prove the staging players exited
+### When a release cannot prove the staging players exited
 
 Staging and production share the Discord player apps, so `promote` stops before
 it touches production unless Cloudflare returns a current exit record for every
@@ -141,39 +141,63 @@ Cloudflare lists an instance for it. The stored data stays after a player's firs
 run. Cloudflare does not document how long it keeps an instance record, so a
 known player can have none.
 
+A release is never a diagnostic. Each attempt uploads `main` to staging again,
+and ships it to production if the check passes. Do not dispatch `release` to see
+what the check says now. A merge to `main` is also an attempt. While production
+lacks a Music change, `deploy-music-auto` dispatches `release` for every push to
+`main` that passes CI. Those runs show `github-actions[bot]` as the actor.
+
 The error names what is missing:
 
-| `Refusing music promote` says | Meaning | Action |
+| `Refusing music promote` says | Meaning | Before any further attempt |
 | --- | --- | --- |
-| `no instance record (HTTP 404) for N of M known staging music players`, or `missing exit evidence` | Nothing current shows whether those players exited. | Follow the steps below. |
-| `is active or lacks current exit evidence (state ...)` | The player runs, or its record does not show an exit. | Find what started the player and let it stop. Then dispatch a new release. |
-| `readback is unavailable (HTTP ...)` or `(no answer)` | Cloudflare failed, or refused the token (401 or 403). | For 401 or 403, check that the production token can read Durable Objects and Containers. Then dispatch a new release. |
+| `no instance record (HTTP 404) for N of M known staging music players`, or `missing exit evidence` | Nothing current shows whether those players exited. | Identify each player, then get current proof of its exit, as below. |
+| `is active or lacks current exit evidence (state ...)` | The player runs, or its record does not show an exit. | Find what started the player, let it stop, and read its record again. |
+| `readback is unavailable (HTTP ...)` or `(no answer)` | Cloudflare failed, or refused the token (401 or 403). | For 401 or 403, check that the production token can read Durable Objects and Containers. |
 | `readback is malformed`, `not that player's record`, `inventory is malformed`, `inventory is incomplete`, or `invalid timestamp` | The answer does not match Cloudflare's API reference. | Compare the two and correct `music-deploy.py`. |
-| `stale staging player exit evidence` or `serving staging version changed` | Cloudflare's answers changed during the check. | Dispatch a new release. |
+| `stale staging player exit evidence` or `serving staging version changed` | Cloudflare's answers changed during the check. | Find what changed staging. |
 
 A 404, an empty list, a staging pool of 0, the receipt of an earlier run, and
 elapsed time do not prove an exit. Do not change the check to accept one.
 
-To give a player without a record a current one:
+#### Which player a 404 means
 
-1. Get approval from the owner of staging playback. The next step plays a test
-   track in a TWO Staging voice room.
-2. Dispatch `deploy-music-staging` from `main` with `joins` set to `1` and
-   `channel_id` set to that room. The run starts the player in staging's first
-   slot. It passes only if the runtime reports that this player's container
-   stopped.
-3. Check that the whole run passed. Its last step sets the staging pool back to 0.
-4. Check the release holds. The next step ships every Music change that `main`
-   gained since production's last release.
-5. Dispatch `release` for the current `main` commit. Do not rerun the failed
-   release, because the workflow refuses reruns. `promote` reads the new record
-   and waits up to 10 minutes for it to settle.
+A 404 says that Cloudflare has no record for one object ID. It does not say which
+slot that object is, and a second 404 does not either. The answer is the same
+when the known player ran again and its record is missing again, when a different
+player ran, and when a record disappeared between two reads. Until someone
+compares IDs, the player is unidentified. That is not proof that it is a
+different player.
 
-If the new release reports `no instance record` again, the known player is not
-the one that `deploy-music-staging` starts. Leave production as it is. The
-remaining proof is `ctx.container.running` inside that player's own object, and
-no route reads it without starting a player. A route that does needs a reviewed
-Worker change.
+Staging names a player object `<guild ID>:<slot>`. Cloudflare lists it by object
+ID, and only code with staging's `MUSIC_BOT` binding can turn the name into that
+ID, with `idFromName`. A run starts the lowest free slot:
+
+| Staging upload | Pool | Slots it can start | App in slot 1 |
+| --- | --- | --- | --- |
+| `deploy-music-staging` with `joins` | 1 | 1 | S2 |
+| `deploy-music-staging` with `saturation_channels` | 3 | 1, 2 and 3 | S1 |
+| `deploy-music-production` with `action` `staging` and `staging_interactions` | 2 | 1 and 2 | the stored token |
+| `music-staging-b3-probe` | 1 | 1, without a process | S2 |
+| Any other, including `release` | 0 | none | none |
+
+Before any release attempt, for each known player without a record, get both:
+
+1. **A positive identity comparison.** The player's object ID equals the ID that
+   staging computes for one named slot. If no slot matches, the player is a proven
+   mismatch for that guild and those slots, and still needs its own proof.
+2. **Current proof that this same player exited.** `promote` accepts only that
+   player's own Cloudflare exit record. `ctx.container.running`, read inside the
+   object, answers the same question, but no route reads it today and `promote`
+   does not accept it.
+
+Then check the release holds. If either item is missing, keep the release held
+and leave production as it is.
+
+A `deploy-music-staging` join is not a way to find out. It plays audio in a TWO
+Staging voice room, so it needs the approval of the owner of staging playback. It
+can give a record only to the slot that it starts, so without the comparison it
+says nothing about the known player.
 
 ## Migration rules
 
