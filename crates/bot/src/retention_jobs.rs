@@ -195,7 +195,7 @@ pub(crate) fn job_with_cutover(
                     });
                 };
                 // A dry run raises no alert, so it has nothing to say here.
-                let unrecorded = (mode == RetentionMode::Execute).then_some(AlertUnrecorded(true));
+                let unrecorded = (mode == RetentionMode::Execute).then(|| AlertUnrecorded(true));
                 let retention = retention.await;
                 if let Some(mut unrecorded) = unrecorded {
                     unrecorded.0 = match &retention {
