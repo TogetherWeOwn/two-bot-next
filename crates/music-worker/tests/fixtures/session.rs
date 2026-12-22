@@ -455,7 +455,7 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
 
     const GUILD: &str = "100000000000000001";
     const CHANNEL: &str = "200000000000000001";
-    const HMAC: [u8; 32] = [7; 32];
+    let hmac: [u8; 32] = rand::random();
     let wrangler = concat!(env!("CARGO_MANIFEST_DIR"), "/../../wrangler");
     assert!(
         std::path::Path::new(wrangler).join("node_modules").exists(),
@@ -502,7 +502,7 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
             .args(["test/fixtures/live-play-worker.ts", &launch_url, nntune])
             .env("MUSIC_GUILD_ID", GUILD)
             .env("MUSIC_CHANNEL_ID", CHANNEL)
-            .env("MUSIC_CONTROL_HMAC", hex(&HMAC))
+            .env("MUSIC_CONTROL_HMAC", hex(&hmac))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -543,7 +543,7 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
             .header("x-music-nonce", hex(&nonce))
             .header(
                 "x-music-signature",
-                hex(&envelope.sign(&HMAC, Direction::ToMusic)),
+                hex(&envelope.sign(&hmac, Direction::ToMusic)),
             )
             .body(body)
             .send()
