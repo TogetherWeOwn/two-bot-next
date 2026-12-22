@@ -440,6 +440,156 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
     assert!(matches!(more, Frame::Audio(_) | Frame::Idle));
 }
 
+/// The music Worker's real code under Node: a bot-signed live play goes through its NNTune live
+/// request, lease and launch to this container's app, which plays audio once. An NNTune 5xx or
+/// timeout answers 503 and launches nothing. Discord and NNTune are synthetic.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_failure_is_503() {
+    use std::collections::HashMap;
+    use std::future::IntoFuture;
+    use std::io::{BufRead, BufReader};
+    use std::process::{Child, Command, Stdio};
+
+    use music_core::control::{Direction, Envelope};
+    use tokio::sync::mpsc::unbounded_channel;
+
+    const GUILD: &str = "100000000000000001";
+    const CHANNEL: &str = "200000000000000001";
+    const HMAC: [u8; 32] = [7; 32];
+    let wrangler = concat!(env!("CARGO_MANIFEST_DIR"), "/../../wrangler");
+    assert!(
+        std::path::Path::new(wrangler).join("node_modules").exists(),
+        "this test runs the music Worker under Node: run `npm ci --prefix wrangler`"
+    );
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+
+    // The Worker's container start: the app is started with the key and env the launch passes.
+    let (launched, mut launches) = unbounded_channel::<Arc<Shared>>();
+    let launch = Router::new().route(
+        "/launch",
+        axum::routing::post(
+            move |Json(vars): Json<HashMap<String, String>>| async move {
+                assert_eq!(vars["MUSIC_GUILD_ID"], GUILD);
+                assert_eq!(vars["MUSIC_CHANNEL_ID"], CHANNEL);
+                let key = HeaderValue::from_str(&vars["MUSIC_HEARTBEAT_KEY"]).unwrap();
+                let live = Arc::new(Shared {
+                    key: Secret::new(key),
+                    ..shared(Session::new(), String::new())
+                });
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let origin = format!("http://{}", listener.local_addr().unwrap());
+                tokio::spawn(axum::serve(listener, app(live.clone())).into_future());
+                launched.send(live).unwrap();
+                origin
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let launch_url = format!("http://{}/launch", listener.local_addr().unwrap());
+    tokio::spawn(axum::serve(listener, launch).into_future());
+
+    struct Worker(Child, String);
+    impl Drop for Worker {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let worker = |nntune: &str| {
+        let mut child = Command::new("node")
+            .current_dir(wrangler)
+            .args(["--import", "./test/cloudflare-loader.mjs"])
+            .args(["test/fixtures/live-play-worker.ts", &launch_url, nntune])
+            .env("MUSIC_GUILD_ID", GUILD)
+            .env("MUSIC_CHANNEL_ID", CHANNEL)
+            .env("MUSIC_CONTROL_HMAC", hex(&HMAC))
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut port = String::new();
+        BufReader::new(child.stdout.take().unwrap())
+            .read_line(&mut port)
+            .unwrap();
+        Worker(child, format!("http://127.0.0.1:{}", port.trim()))
+    };
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
+    let http = reqwest::Client::builder().no_proxy().build().unwrap();
+    // The body two-bot signs for a pick press (crates/bot `Control::LivePlay`).
+    let play = |worker: &Worker| {
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let body = json!({
+            "guild_id": GUILD, "channel_id": CHANNEL, "member_id": REQUESTER,
+            "recording_mbid": nntune::track().recording_mbid, "play_next": false,
+            "expires_at_ms": u64::try_from(now.as_millis()).unwrap() + 40_000,
+            "live": true, "live_limit": 10,
+        })
+        .to_string();
+        let target = "/internal/session/play";
+        let nonce = now.as_nanos().to_be_bytes();
+        let envelope = Envelope {
+            method: "POST",
+            target,
+            body: body.as_bytes(),
+            timestamp: now.as_secs(),
+            nonce,
+        };
+        http.post(format!("{}{target}", worker.1))
+            .header("x-music-timestamp", now.as_secs().to_string())
+            .header("x-music-nonce", hex(&nonce))
+            .header(
+                "x-music-signature",
+                hex(&envelope.sign(&HMAC, Direction::ToMusic)),
+            )
+            .body(body)
+            .send()
+    };
+
+    for nntune in ["503", "timeout"] {
+        let response = play(&worker(nntune)).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{nntune}"
+        );
+    }
+    assert!(
+        launches.try_recv().is_err(),
+        "a failed NNTune request launches nothing"
+    );
+
+    let response = play(&worker("live")).await.unwrap();
+    let status = response.status();
+    let body = response.text().await.unwrap();
+    assert_eq!(
+        (status, body.as_str()),
+        (StatusCode::OK, r#"{"kind":"live_started"}"#)
+    );
+    let live = launches.try_recv().expect("the player launched");
+    let view = live.lock().unwrap().card_view();
+    assert_eq!(view.live.map(|hint| hint.title), Some("Fresh".into()));
+
+    let (client, _, _, plays) = nntune::refusing(nntune::Audio::new(None), None, None);
+    let runtime = tokio::runtime::Handle::current();
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match live.playback_frame(&client, &runtime, None, 0) {
+                Frame::FirstAudio(packet, _) if !packet.is_empty() => break,
+                Frame::Idle => sleep(Duration::from_millis(5)).await,
+                _ => panic!("audio should start with its first frame"),
+            }
+        }
+    })
+    .await
+    .unwrap();
+
+    assert_eq!(plays.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert_eq!(live.lock().unwrap().queue.upcoming().len(), 0);
+    assert!(
+        launches.try_recv().is_err(),
+        "one press launches one player"
+    );
+}
+
 #[tokio::test]
 async fn private_seek_and_previous_use_the_player_control_protocol() {
     let shared = Arc::new(shared(Session::new(), String::new()));
