@@ -548,7 +548,7 @@ mod tests {
         assert!(grew.is_empty());
     }
 
-    /// A store that persists the column's clamp, like `PgInviteSnapshots`:
+    /// A store that persists the column's clamp:
     /// `load` returns at most `MAX_INVITE_USES` while live counters stay raw.
     #[allow(dead_code)]
     struct ClampingSnapshots {
