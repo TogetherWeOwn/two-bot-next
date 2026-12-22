@@ -110,18 +110,23 @@ impl DueAlert {
     }
 }
 
+/// When an alert may have been created if the job may send it: after the first time, and
+/// not after the second.
+pub type Sendable = (OffsetDateTime, OffsetDateTime);
+
 /// Lease up to four due alerts to one delivery. The lease outlasts the 45 seconds that
 /// the job may take, and ends before the next pass. A pass that skipped an alert would
-/// count as a success and hide that the receiver is down. An alert that is not newer
-/// than `after` waits for a person and takes no place here.
+/// count as a success and hide that the receiver is down. An alert that was not created
+/// within `sendable` waits for a person and takes no place here.
 pub async fn claim(
     pool: &PgPool,
-    after: Option<OffsetDateTime>,
+    sendable: Option<Sendable>,
 ) -> Result<Vec<DueAlert>, sqlx::Error> {
     sqlx::query_as(
         "WITH due AS (
              SELECT id FROM retention_alerts
-             WHERE next_attempt_at <= clock_timestamp() AND ($1 IS NULL OR created_at > $1)
+             WHERE next_attempt_at <= clock_timestamp()
+                 AND ($1 IS NULL OR (created_at > $1 AND created_at <= $2))
              ORDER BY next_attempt_at, id LIMIT 4 FOR UPDATE SKIP LOCKED
          )
          UPDATE retention_alerts AS alert
@@ -129,17 +134,21 @@ pub async fn claim(
          FROM due WHERE alert.id = due.id
          RETURNING alert.id::text, created_at, guild_purges_unconfirmed, guild_purges_overdue",
     )
-    .bind(after)
+    .bind(sendable.map(|(after, _)| after))
+    .bind(sendable.map(|(_, until)| until))
     .fetch_all(pool)
     .await
 }
 
-/// Is there an alert that is not newer than `after`?
-pub async fn any_left_behind(pool: &PgPool, after: OffsetDateTime) -> Result<bool, sqlx::Error> {
-    sqlx::query_scalar("SELECT EXISTS (SELECT FROM retention_alerts WHERE created_at <= $1)")
-        .bind(after)
-        .fetch_one(pool)
-        .await
+/// Is there an alert that was not created within `sendable`?
+pub async fn any_left_behind(pool: &PgPool, (after, until): Sendable) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM retention_alerts WHERE created_at <= $1 OR created_at > $2)",
+    )
+    .bind(after)
+    .bind(until)
+    .fetch_one(pool)
+    .await
 }
 
 /// The receiver has it, so nothing needs to be kept.

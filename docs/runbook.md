@@ -3375,7 +3375,9 @@ time, or again, after any outage, rollback or restored database. So the receiver
 keep every ID that it completed. `RESEND_LIMIT` in `retention_alerts.rs` can end the
 repeats, but no limit is approved. With a limit:
 
-- The age counts from `created_at`, which a restart or a restored database keeps.
+- The age counts from `created_at`, which a restart or a restored database keeps. An
+  alert from more than five minutes in the future has an unknown age and counts as too
+  old.
 - The job fails with `recovery_required` while an older alert waits. It never sends or
   deletes one, and new alerts still go out.
 - The receiver may forget an ID once the limit, the five minutes for which a request

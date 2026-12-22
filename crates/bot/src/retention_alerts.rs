@@ -22,6 +22,9 @@ const CADENCE: Duration = Duration::from_secs(60);
 /// is approved, so the job never stops. A limit must be shorter than the time for
 /// which the receiver remembers an ID.
 const RESEND_LIMIT: Option<Duration> = None;
+/// With a limit, an alert from further in the future has an unknown age. The receiver
+/// allows the same difference between its clock and a request.
+const CLOCK_ERROR: Duration = Duration::from_secs(300);
 
 fn destination(env: impl Fn(&str) -> Option<String>) -> Option<Destination> {
     Destination::parse(
@@ -90,7 +93,8 @@ async fn deliver(
 }
 
 /// Send what is due. An alert leaves the queue only when the receiver has it. One
-/// that is older than `limit` stays for a person to settle, and fails every pass.
+/// that is older than `limit`, or of unknown age, stays for a person to settle, and
+/// fails every pass.
 async fn drain<F: Future<Output = bool>>(
     pool: &PgPool,
     limit: Option<Duration>,
@@ -98,17 +102,18 @@ async fn drain<F: Future<Output = bool>>(
     send: impl Fn(String, String, OffsetDateTime) -> F,
 ) -> Result<(), ErrorClass> {
     let database = |_| ErrorClass::Database;
-    let after = limit.map(|limit| now() - limit);
+    let start = now();
+    let sendable = limit.map(|limit| (start - limit, start + CLOCK_ERROR));
     let mut result = Ok(());
-    if let Some(after) = after {
-        if store::any_left_behind(pool, after)
+    if let Some(sendable) = sendable {
+        if store::any_left_behind(pool, sendable)
             .await
             .map_err(database)?
         {
             result = Err(ErrorClass::RecoveryRequired);
         }
     }
-    for alert in store::claim(pool, after).await.map_err(database)? {
+    for alert in store::claim(pool, sendable).await.map_err(database)? {
         // The signature carries this time, so a pause before the send cannot get a
         // request past the limit and past the receiver.
         let at = now();

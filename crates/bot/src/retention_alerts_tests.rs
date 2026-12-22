@@ -412,8 +412,14 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
         sent.lock().unwrap().push(at);
         std::future::ready(false)
     };
+    let first = created - Duration::from_secs(300);
     let last = created + limit - Duration::from_micros(1);
     for (now, result) in [
+        (
+            first - Duration::from_micros(1),
+            ErrorClass::RecoveryRequired,
+        ),
+        (first, ErrorClass::Rest),
         (last, ErrorClass::Rest),
         (created + limit, ErrorClass::RecoveryRequired),
         (created + limit * 100, ErrorClass::RecoveryRequired),
@@ -429,7 +435,7 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
         "the limit passed between the claim and the send"
     );
     a_minute_passes(pool).await;
-    assert_eq!(*sent.lock().unwrap(), [last]);
+    assert_eq!(*sent.lock().unwrap(), [first, last]);
     let after: String = sqlx::query_scalar(state).fetch_one(pool).await.unwrap();
     assert_eq!(after, before);
 
@@ -437,11 +443,12 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
         drain(pool, None, || created + limit * 100, send).await,
         Err(ErrorClass::Rest)
     );
-    assert_eq!(sent.lock().unwrap().len(), 2, "no limit, no end");
+    assert_eq!(sent.lock().unwrap().len(), 3, "no limit, no end");
     db.close().await.unwrap();
 }
 
-/// Alerts past a limit stay where a person finds them and never use up a pass.
+/// Alerts past a limit, or from the future, stay where a person finds them and never use
+/// up a pass.
 #[tokio::test]
 async fn alerts_past_a_limit_do_not_hold_up_a_new_one() {
     let Some(db) = database().await else { return };
@@ -449,7 +456,8 @@ async fn alerts_past_a_limit_do_not_hold_up_a_new_one() {
     sqlx::query(
         "INSERT INTO retention_alerts
              (guild_purges_unconfirmed, guild_purges_overdue, created_at, next_attempt_at)
-         SELECT 1, 0, now() - interval '2 days', now() - interval '1 day' FROM generate_series(1, 5)",
+         SELECT 1, 0, now() - age * interval '1 day', now() - interval '1 day'
+         FROM unnest(ARRAY[2, 2, 2, 2, 2, -1]) AS age",
     )
     .execute(pool)
     .await
