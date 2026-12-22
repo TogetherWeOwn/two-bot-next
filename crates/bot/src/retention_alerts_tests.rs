@@ -310,7 +310,7 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
         .fetch_one(pool)
         .await
         .unwrap();
-    let limit = Duration::from_secs(72 * HOURS);
+    let limit = Duration::from_secs(24 * HOURS);
     let sent = Mutex::new(Vec::new());
     let send = |_, _, at| {
         sent.lock().unwrap().push(at);
@@ -325,6 +325,14 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
         assert_eq!(drain(pool, Some(limit), || now, send).await, Err(result));
         a_minute_passes(pool).await;
     }
+    let clock = Mutex::new(vec![created + limit, last]);
+    let now = || clock.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        drain(pool, Some(limit), now, send).await,
+        Err(ErrorClass::RecoveryRequired),
+        "the limit passed between the claim and the send"
+    );
+    a_minute_passes(pool).await;
     assert_eq!(*sent.lock().unwrap(), [last]);
     let after: String = sqlx::query_scalar(state).fetch_one(pool).await.unwrap();
     assert_eq!(after, before);

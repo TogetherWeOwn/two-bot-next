@@ -113,6 +113,28 @@ async fn a_return_that_is_being_recorded_neither_waits_nor_raises_an_alert() {
 }
 
 #[tokio::test]
+async fn a_run_that_fails_still_raises_the_alert_for_a_late_purge() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    removed(pool, LEFT, "-1 minute").await;
+    sqlx::query("ALTER TABLE presence_probe RENAME TO out_of_order")
+        .execute(pool)
+        .await
+        .unwrap();
+    run_retention(pool, RetentionMode::Execute)
+        .await
+        .unwrap_err();
+    let alerts: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(alerts, [(0, 1)]);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn deletions_go_on_when_no_alert_can_be_recorded() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
