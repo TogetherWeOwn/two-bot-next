@@ -193,9 +193,33 @@ async fn an_alert_that_could_not_be_stored_is_raised_later_without_the_purges_on
     db.close().await.unwrap();
 }
 
+/// Passes everything on. With a gate, the first COMMIT waits there.
+async fn forward(
+    client: TcpStream,
+    database: TcpStream,
+    mut gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
+) {
+    let (mut from_bot, mut to_bot) = client.into_split();
+    let (mut from_database, mut to_database) = database.into_split();
+    tokio::spawn(async move { copy(&mut from_database, &mut to_bot).await });
+    let mut sent = vec![0; 1 << 16];
+    while let Ok(length @ 1..) = from_bot.read(&mut sent).await {
+        let sent = &sent[..length];
+        if sent.windows(7).any(|text| text == b"COMMIT\0") {
+            if let Some((held, may_go)) = gate.take() {
+                held.send(()).unwrap();
+                may_go.await.unwrap();
+            }
+        }
+        if to_database.write_all(sent).await.is_err() {
+            break;
+        }
+    }
+}
+
 /// The network keeps the COMMIT back, and the server returns in the meantime. The
 /// purge can still be undone then, so the return must win. The gateway gives it 5
-/// seconds.
+/// seconds. The run has lost its only connection, and still stores what it found.
 #[tokio::test]
 async fn a_return_wins_over_a_commit_that_has_not_arrived() {
     let Some(db) = database().await else { return };
@@ -207,24 +231,11 @@ async fn a_return_wins_over_a_commit_that_has_not_arrived() {
     let (held, commit_is_held) = oneshot::channel();
     let (let_go, may_go) = oneshot::channel::<()>();
     tokio::spawn(async move {
-        let (client, _) = listener.accept().await.unwrap();
-        let (mut from_bot, mut to_bot) = client.into_split();
-        let (mut from_database, mut to_database) =
-            TcpStream::connect(upstream).await.unwrap().into_split();
-        tokio::spawn(async move { copy(&mut from_database, &mut to_bot).await });
         let mut gate = Some((held, may_go));
-        let mut sent = vec![0; 1 << 16];
-        while let Ok(length @ 1..) = from_bot.read(&mut sent).await {
-            let sent = &sent[..length];
-            if sent.windows(7).any(|text| text == b"COMMIT\0") {
-                if let Some((held, may_go)) = gate.take() {
-                    held.send(()).unwrap();
-                    may_go.await.unwrap();
-                }
-            }
-            if to_database.write_all(sent).await.is_err() {
-                break;
-            }
+        loop {
+            let (client, _) = listener.accept().await.unwrap();
+            let database = TcpStream::connect(upstream.clone()).await.unwrap();
+            tokio::spawn(forward(client, database, gate.take()));
         }
     });
     let slow = sqlx::postgres::PgPoolOptions::new()
@@ -240,9 +251,9 @@ async fn a_return_wins_over_a_commit_that_has_not_arrived() {
     let returned = cancel_guild_purge(db.pool(), ON_TIME);
     let returned = tokio::time::timeout(Duration::from_secs(5), returned).await;
     let_go.send(()).unwrap();
-    let finished = task.await.unwrap().is_ok();
+    let failure = task.await.unwrap().unwrap_err();
     assert_eq!(count(db.pool(), "SELECT count(*) FROM members").await, 1);
     assert!(returned.unwrap().unwrap(), "the return cancelled the purge");
-    assert!(!finished);
+    assert!(!failure.alert_unrecorded());
     db.close().await.unwrap();
 }
