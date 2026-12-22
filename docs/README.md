@@ -79,6 +79,7 @@
 - [Help](staging-help-embed-smoke.md)
 - [User flow](synthetic-user-flow.md)
 - [B3 probe reset](staging-music-b3-probe.md)
+- [Player exit read](staging-music-player-exit.md)
 
 ## Rollback and alerts
 
