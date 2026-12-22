@@ -163,6 +163,95 @@ def promote(changes):
     return code, output.getvalue()
 
 
+PRODUCTION_APP, PLAYER_APP, LISTENER_APP = "1" * 18, "2" * 18, "3" * 18
+PLAYER, LISTENER = "cGxheWVy.synthetic.player", "bGlzdGVu.synthetic.listener"
+
+
+def app(app_id, slot=1, kind="plain_text"):
+    return {"name": f"MUSIC_BOT_APP_{slot}", "type": kind, "text": app_id}
+
+
+def production(*bindings, success=True):
+    return {"success": success, "result": {"bindings": [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}, *bindings]}}
+
+
+LIVE = production(pool("1"), app(PRODUCTION_APP))
+NEVER_UPLOADED = 404
+NO_APP = "production does not serve one readable Discord app ID for music slot 1"
+SHARED = "shares its Discord app with production or with another staging token"
+HELD = "two-music-production exists"
+CHANGED = "production changed while"
+# What differs from a live one-player production beside a staging player and listener on their own apps, and what
+# qualify must say about it. `served` lists production's answers in order; each comparison reads production twice.
+QUALIFICATIONS = {
+    "three different apps": ({}, None),
+    "production drained to pool 0": ({"served": [production(pool("0"), app(PRODUCTION_APP))]}, None),
+    "production without a pool": ({"served": [production(app(PRODUCTION_APP))]}, None),
+    "production never uploaded": ({"served": [NEVER_UPLOADED], "holds": "0", "committed": 0}, None),
+    "an app of a slot that production may not hold": ({"served": [production(pool("1"), app(PRODUCTION_APP), app(PLAYER_APP, slot=2))]}, None),
+    "the player is production's app": ({"discord": {PLAYER: {"id": PRODUCTION_APP}}}, SHARED),
+    "the listener is production's app": ({"discord": {LISTENER: {"id": PRODUCTION_APP}}}, SHARED),
+    "the player is the app of a drained production": (
+        {"served": [production(pool("0"), app(PRODUCTION_APP))], "discord": {PLAYER: {"id": PRODUCTION_APP}}}, SHARED),
+    "the player and the listener are one app": ({"discord": {LISTENER: {"id": PLAYER_APP}}}, SHARED),
+    "one app twice, production never uploaded": (
+        {"served": [NEVER_UPLOADED], "holds": "0", "committed": 0, "discord": {LISTENER: {"id": PLAYER_APP}}}, SHARED),
+    "production declares no app": ({"served": [production(pool("1"))]}, NO_APP),
+    "a drained production declares no app": ({"served": [production(pool("0"))]}, NO_APP),
+    "production's app is a secret": ({"served": [production(pool("1"), app(None, kind="secret_text"))]}, NO_APP),
+    "production's app is a label": ({"served": [production(pool("1"), app("S1"))]}, NO_APP),
+    "production declares two apps for one slot": ({"served": [production(pool("1"), app(PRODUCTION_APP), app("4" * 18))]}, NO_APP),
+    "no staging tokens": ({"tokens": None}, "missing or disarmed"),
+    "one staging token is empty": ({"tokens": f"{PLAYER},"}, "missing or disarmed"),
+    "one staging token is disarmed": ({"tokens": f"{PLAYER},disarmed"}, "missing or disarmed"),
+    "Discord refuses a token": ({"discord": {PLAYER: 401}}, "Discord did not say"),
+    "Discord is unavailable": ({"discord": {LISTENER: urllib.error.URLError("canary")}}, "Discord did not say"),
+    "Discord's answer has no ID": ({"discord": {PLAYER: {"name": "canary"}}}, "Discord did not say"),
+    "Discord's answer is not JSON": ({"discord": {PLAYER: b"<html>canary"}}, "Discord did not say"),
+    "production's app changes during the check": ({"served": [LIVE, LIVE, production(pool("1"), app(PLAYER_APP))]}, CHANGED),
+    "production's pool changes during the check": ({"served": [LIVE, LIVE, production(pool("0"), app(PRODUCTION_APP))]}, CHANGED),
+    "production is uploaded during the check": ({"served": [NEVER_UPLOADED, LIVE], "holds": "0", "committed": 0}, HELD),
+    "production becomes unreadable during the check": ({"served": [LIVE, LIVE, LIVE, 503]}, "could not read the production music pool"),
+    "production serves two players": ({"served": [production(pool("2"), app(PRODUCTION_APP))]}, HELD),
+    "main commits two players": ({"committed": 2}, "main commits a production pool above 1"),
+    "main commits a player and staging needs every app": ({"served": [NEVER_UPLOADED], "holds": "0"}, "main commits a production pool above 0"),
+    "production exists and staging needs every app": ({"holds": "0", "committed": 0}, HELD),
+    "production's settings report failure": ({"served": [production(pool("1"), app(PRODUCTION_APP), success=False)]}, HELD),
+    "production is not a music Worker": ({"served": [{"success": True, "result": {"bindings": [pool("1"), app(PRODUCTION_APP)]}}]}, HELD),
+}
+
+
+def qualify(served=(LIVE,), discord=None, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
+    """Run the real qualify command against synthetic Cloudflare and Discord answers. Returns its exit code and output."""
+    served = list(served)
+    discord = {PLAYER: {"id": PLAYER_APP}, LISTENER: {"id": LISTENER_APP}} | (discord or {})
+
+    def read(request):
+        url = request.full_url
+        if url == "https://discord.com/api/v10/applications/@me":
+            answer = discord[request.get_header("Authorization").removeprefix("Bot ")]
+        elif url.endswith("/workers/scripts/two-bot-next-production/settings"):
+            answer = {}
+        else:
+            assert url.endswith("/workers/scripts/two-music-production/settings"), url
+            answer = served.pop(0) if len(served) > 1 else served[0]
+        if isinstance(answer, int):
+            body = json.dumps({"errors": [{"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}]})
+            raise urllib.error.HTTPError(url, answer, "canary", {}, io.BytesIO(body.encode()))
+        if isinstance(answer, Exception):
+            raise answer
+        return io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+
+    env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
+    output = io.StringIO()
+    with mock.patch.dict("os.environ", env | ({} if tokens is None else {"STAGING_APP_TOKENS": tokens}), clear=True), \
+            mock.patch.object(music, "_open", side_effect=read), mock.patch.object(music, "committed_pool", return_value=committed), \
+            mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")), \
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        code = music.main(["qualify", "--production-holds", holds])
+    return code, output.getvalue()
+
+
 class MusicDeployTest(unittest.TestCase):
     def test_promote_says_what_exit_proof_is_missing_and_prints_no_provider_detail(self):
         for name, (changes, refusal) in HANDOFFS.items():
@@ -490,36 +579,14 @@ class MusicDeployTest(unittest.TestCase):
         finally:
             music.served = served
 
-    def test_qualify_arms_staging_only_while_production_was_never_uploaded(self):
-        for committed, absent, code in [(0, True, 0), (0, False, 1), (1, True, 1)]:
-            with self.subTest(committed=committed, absent=absent), \
-                    mock.patch.object(music, "committed_pool", return_value=committed), \
-                    mock.patch.object(music, "production_absent", return_value=absent) as read_production:
-                self.assertEqual(music.main(["qualify"]), code)
-                self.assertEqual(read_production.call_count, int(committed == 0))
-
-    def test_qualify_beside_a_live_production_needs_a_pool_within_what_it_holds(self):
-        def settings(*bindings, success=True, bot=True):
-            bound = [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}] * bot + list(bindings)
-            return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": bound}}).encode()))
-        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
-        for committed, served_settings, holds, code in [
-            (1, settings(pool("1")), "1", 0), (1, settings(pool("0")), "1", 0), (1, settings(), "1", 0),
-            (1, settings(bot=False), "1", 1),
-            (1, settings(pool("2")), "1", 1), (1, settings(pool("3")), "1", 1), (1, settings(pool("1"), success=False), "1", 1),
-            (2, settings(pool("1")), "1", 1),
-            (1, settings(pool("1")), "0", 1),
-        ]:
-            with self.subTest(committed=committed, holds=holds, code=code), mock.patch.dict("os.environ", env), \
-                    mock.patch.object(music, "committed_pool", return_value=committed), \
-                    mock.patch.object(music, "production_absent", return_value=False), \
-                    mock.patch.object(music, "_open", return_value=served_settings):
-                self.assertEqual(music.main(["qualify", "--production-holds", holds]), code)
-        unreadable = urllib.error.URLError("down")
-        with mock.patch.dict("os.environ", env), mock.patch.object(music, "committed_pool", return_value=1), \
-                mock.patch.object(music, "production_absent", return_value=False), \
-                mock.patch.object(music, "_open", side_effect=unreadable):
-            self.assertEqual(music.main(["qualify", "--production-holds", "1"]), 1)
+    def test_qualify_starts_staging_only_on_discord_apps_that_production_cannot_hold(self):
+        for name, (changes, refusal) in QUALIFICATIONS.items():
+            with self.subTest(name):
+                code, output = qualify(**changes)
+                self.assertEqual(code, 0 if refusal is None else 1, output)
+                self.assertIn(refusal or "on other Discord apps than staging's", output)
+                for private in (PRODUCTION_APP, PLAYER_APP, LISTENER_APP, PLAYER, LISTENER, "canary"):
+                    self.assertNotIn(private, output)
 
     def test_only_a_structured_404_10007_proves_production_absent(self):
         def answer(status, body):

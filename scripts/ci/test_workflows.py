@@ -4,6 +4,7 @@ from pathlib import Path
 import ast
 import json
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -673,6 +674,52 @@ class WorkflowRuleTests(unittest.TestCase):
                 self.assertIn("music-deploy.py live --env staging", deployed)
                 self.assertFalse((temp / "b3-probe-access.json").exists())
                 self.assertNotIn(access["key"], run.stdout + run.stderr + deployed)
+
+    def test_music_staging_uploads_and_starts_nothing_before_qualify_accepts_its_tokens(self):
+        rooms = {"MUSIC_GUILD_ID": "1" * 18, "MUSIC_SMOKE_CHANNEL_ID": "2" * 18, "ROOM": "3" * 18, "OTHER": "4" * 18}
+        qualify = {"MUSIC_BOT_TOKEN_1": "disarmed", "MUSIC_BOT_TOKEN_2": "S2", "MUSIC_BOT_TOKEN_3": "S3", "JOINS": "1",
+                   "SOAK_SECONDS": "0", "INSTANCE_TYPE": "", "SATURATION_CHANNELS": ""}
+        starts = (
+            ("deploy-music-staging.yml", "qualify", 3, qualify, "S2,S3"),
+            ("deploy-music-staging.yml", "qualify", 3,
+             qualify | {"MUSIC_BOT_TOKEN_1": "S1", "SATURATION_CHANNELS": ",".join(digit * 18 for digit in "567")}, "S1,S2,S3"),
+            ("music-staging-b3-probe.yml", "probe", 3,
+             {"PLAYER_TOKEN": "S2", "LISTENER_TOKEN": "S3", "ADMIN_TOKEN": "R1", "REVISION": "candidate"}, "S2,S3,R1"),
+            # The run cannot read the tokens already stored on staging, so it has none to compare.
+            ("deploy-music-production.yml", "staging", 6, {"STAGING_INTERACTIONS": "true", "GITHUB_RUN_ATTEMPT": "1"}, ""),
+        )
+        # Every command that would leave the machine is a stub. Uploads, images and players land in `effects`.
+        stub = """#!/bin/bash
+        case "${0##*/} $1 $2" in
+          "python3 scripts/music-deploy.py qualify") echo "$STAGING_APP_TOKENS" >> "$RUNNER_TEMP/compared"; exit "$REFUSED" ;;
+          "python3 ../scripts/ci/music_candidate.py"*) /usr/bin/jq -er --arg name "$2" '.[$name].commit' staging/b3-candidates.json ;;
+          "python3 -"*) cat > /dev/null ;;
+          python3*|docker*|npx*) echo "${0##*/} $*" >> "$RUNNER_TEMP/effects" ;;
+          tar*) mkdir -p "$3/tree/wrangler" ;;
+          curl*) cat > /dev/null; echo '{"id": "999999999999999999"}' ;;
+          openssl*) echo synthetic-key ;;
+        esac
+        """
+        for workflow, job, step, given, tokens in starts:
+            step = self.workflows[workflow]["jobs"][job]["steps"][step]
+            for refused in (1, 0):
+                with self.subTest(workflow, tokens=tokens, refused=refused), tempfile.TemporaryDirectory() as directory:
+                    temp = Path(directory)
+                    for name in ("python3", "docker", "npx", "tar", "curl", "openssl", "git", "npm", "sleep"):
+                        (temp / name).write_text(stub)
+                        (temp / name).chmod(0o755)
+                    shutil.copytree(ROOT / "wrangler/staging", temp / "wrangler/staging")
+                    (temp / "wrangler/scripts").mkdir()
+                    for name in ("scripts/music-deploy.py", "music-followups.wrangler.toml"):
+                        (temp / "wrangler" / name).touch()
+                    env = {**dict.fromkeys(step["env"], "synthetic"), **rooms, **given, "REFUSED": str(refused), "PATH": f"{temp}:/usr/bin:/bin",
+                           "RUNNER_TEMP": str(temp), "TMPDIR": str(temp), "GITHUB_OUTPUT": str(temp / "output"), "SHA": "a" * 40,
+                           "GITHUB_SHA": "a" * 40, "GITHUB_RUN_ID": "1"}
+                    # An accepted run fails later, at the first answer the stubs do not give. Only what it did before then counts.
+                    run = subprocess.run(["bash", "-e", "-c", step["run"]], cwd=temp / "wrangler", env=env, capture_output=True, text=True, timeout=30)
+                    self.assertEqual((temp / "compared").read_text(), f"{tokens}\n", run.stderr)
+                    self.assertEqual((temp / "effects").exists(), not refused, run.stderr)
+                    self.assertTrue(run.returncode or not refused)
 
     def test_staging_migrate_is_main_only_and_apply_follows_a_green_plan(self):
         jobs = self.workflows["staging-migrate.yml"]["jobs"]
