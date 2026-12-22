@@ -60,9 +60,7 @@ async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
             bench.world().here.insert(MEMBER, JOINED_AT);
         }
         let request = request(&bench).await;
-        // A goodbye does not read its recipient.
-        let message = WELCOME_REQUESTS - 1 - usize::from(leaves);
-        let (runtime, lane) = lane_with(&bench, 0..0, message);
+        let (runtime, lane) = lane_with(&bench, 0..0, WELCOME_REQUESTS - 1);
         let (ws, runner) = bench.start_with(runtime).await;
         ws.send(resumed(3)).await;
         lane.reached.notified().await;

@@ -210,10 +210,7 @@ impl QueueRow {
             (Some(own), _) => member.on_record && current - own <= SAME_STAY_MS,
             (None, _) if member.left => false,
             (None, Some(recorded)) => (current - recorded).abs() <= SAME_STAY_MS,
-            (None, None) => {
-                (member.on_record || !member.keeps_records)
-                    && current <= self.received_at_ms + SAME_STAY_MS
-            }
+            (None, None) => member.on_record && current <= self.received_at_ms + SAME_STAY_MS,
         }
     }
 
@@ -233,6 +230,19 @@ fn goodbye_stands(joined_at_ms: Option<i64>, member: &QueuedMember) -> bool {
         && member
             .deleted_at_ms
             .is_none_or(|deleted| joined_at_ms.is_some_and(|joined| joined > deleted))
+}
+
+/// Whether the member began another stay after the one that this goodbye is for.
+/// `live` is their member document, if they are in the server now.
+fn is_back(
+    joined_at_ms: Option<i64>,
+    live: Option<&serde_json::Value>,
+    member: &QueuedMember,
+) -> bool {
+    let recorded = |left| member.joined_at_ms.filter(|_| member.left == left);
+    let ended = joined_at_ms.or(recorded(true));
+    live.and_then(|body| joined_at(body).or(recorded(false)))
+        .is_some_and(|began| ended.is_none_or(|ended| began - ended > SAME_STAY_MS))
 }
 
 /// Parse one strict member document. Missing `bot` or `pending` means false
@@ -282,15 +292,15 @@ fn fresh_recipient(
     if bot || pending {
         return Ok(FreshRecipient::Ineligible);
     }
-    let joined_at_ms = body
-        .get("joined_at")
-        .and_then(serde_json::Value::as_str)
-        .and_then(|at| Timestamp::parse(at).ok())
-        .map(|at| at.as_micros() / 1000);
     Ok(FreshRecipient::Eligible {
         roles: current,
-        joined_at_ms,
+        joined_at_ms: joined_at(body),
     })
+}
+
+fn joined_at(member: &serde_json::Value) -> Option<i64> {
+    let at = Timestamp::parse(member.get("joined_at")?.as_str()?).ok()?;
+    Some(at.as_micros() / 1000)
 }
 
 pub struct OnboardingRuntime {
@@ -778,11 +788,18 @@ impl OnboardingRuntime {
                     config.gates.dry_run,
                 ) {
                     loop {
+                        let live = match member_id {
+                            Some(id) => {
+                                self.member_document(guild_id, id, row.as_ref(), lane_deadline)
+                                    .await?
+                            }
+                            None => None,
+                        };
                         let hold = hold_off_deletions(&self.pool)
                             .await
                             .map_err(|_| RuntimeError::Store)?;
                         if !self
-                            .may_say_goodbye(row.as_ref(), member_id, joined_at_ms)
+                            .may_say_goodbye(row.as_ref(), member_id, joined_at_ms, live.as_ref())
                             .await?
                             || !self.may_send(row.as_ref()).await?
                         {
@@ -845,11 +862,26 @@ impl OnboardingRuntime {
         row: Option<&QueueRow>,
         lane_deadline: Instant,
     ) -> Result<FreshRecipient, RuntimeError> {
+        self.member_document(guild_id, member_id, row, lane_deadline)
+            .await?
+            .map_or(Ok(FreshRecipient::Ineligible), |body| {
+                fresh_recipient(member_id, &body)
+            })
+    }
+
+    /// What Discord says about a member now. `None` when they are not in the
+    /// server.
+    async fn member_document(
+        &self,
+        guild_id: u64,
+        member_id: u64,
+        row: Option<&QueueRow>,
+        lane_deadline: Instant,
+    ) -> Result<Option<serde_json::Value>, RuntimeError> {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
         loop {
             match self.executor.get_json_strict(&path).await {
-                Ok(Some(body)) => return fresh_recipient(member_id, &body),
-                Ok(None) => return Ok(FreshRecipient::Ineligible),
+                Ok(body) => return Ok(body),
                 Err(error) if error.is_admission_blocked() && Instant::now() < lane_deadline => {
                     if row.is_some_and(QueueRow::drain_over) {
                         return Err(RuntimeError::DrainOver);
@@ -866,6 +898,7 @@ impl OnboardingRuntime {
         row: Option<&QueueRow>,
         member_id: Option<u64>,
         joined_at_ms: Option<i64>,
+        live: Option<&serde_json::Value>,
     ) -> Result<bool, RuntimeError> {
         let Some(row) = row else { return Ok(true) };
         let Some(member_id) = member_id else {
@@ -873,11 +906,15 @@ impl OnboardingRuntime {
             return Ok(false);
         };
         let member = self.queued_member(row, member_id).await?;
-        let stands = goodbye_stands(joined_at_ms, &member);
-        if !stands {
-            row.withheld("the member may have been deleted since");
-        }
-        Ok(stands)
+        let reason = if !goodbye_stands(joined_at_ms, &member) {
+            "the member may have been deleted since"
+        } else if is_back(joined_at_ms, live, &member) {
+            "the member is back"
+        } else {
+            return Ok(true);
+        };
+        row.withheld(reason);
+        Ok(false)
     }
 
     async fn queued_member(
@@ -1823,15 +1860,10 @@ mod tests {
         const T: i64 = 1_000_000;
         let known = QueuedMember {
             on_record: true,
-            keeps_records: true,
             joined_at_ms: Some(T),
             ..Default::default()
         };
-        let deleted = QueuedMember {
-            keeps_records: true,
-            ..Default::default()
-        };
-        let no_records = QueuedMember::default();
+        let no_record = QueuedMember::default();
         let left = QueuedMember {
             left: true,
             ..known
@@ -1845,7 +1877,7 @@ mod tests {
             ("dated, 0.4 s apart", Some(T), T, Some(T + 400), known, true),
             ("dated, rejoined", Some(T), T, Some(T + 2000), known, false),
             ("dated, live date missing", Some(T), T, None, known, true),
-            ("dated, deleted", Some(T), T, Some(T), deleted, false),
+            ("dated, deleted", Some(T), T, Some(T), no_record, false),
             (
                 "dated, join never seen",
                 Some(T),
@@ -1882,7 +1914,7 @@ mod tests {
             ),
             ("undated, left", None, T + 9000, Some(T), left, false),
             ("undated, live date missing", None, T, None, known, true),
-            ("undated, deleted", None, T, Some(T), deleted, false),
+            ("undated, no record", None, T, Some(T), no_record, false),
             (
                 "undated, joined before the bot recorded joins",
                 None,
@@ -1891,16 +1923,15 @@ mod tests {
                 undated_record,
                 true,
             ),
-            ("undated, no records", None, T, Some(T), no_records, true),
             (
-                "undated, no records, rejoined",
+                "undated, unknown join, rejoined",
                 None,
                 T,
                 Some(T + 2000),
-                no_records,
+                undated_record,
                 false,
             ),
-            ("no date anywhere", None, T, None, no_records, false),
+            ("no date anywhere", None, T, None, undated_record, false),
         ] {
             let row = QueueRow {
                 id: 1,
