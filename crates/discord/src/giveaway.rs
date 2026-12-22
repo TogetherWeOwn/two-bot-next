@@ -17,7 +17,11 @@
 //! winners post carries `<@id>` text, the draw seed and the revealed nonce so
 //! any member can replay the draw.
 
-use std::{collections::HashMap, sync::Mutex, time::Instant};
+use std::{
+    collections::{BTreeSet, HashMap},
+    sync::Mutex,
+    time::Instant,
+};
 
 use sqlx::PgPool;
 use time::OffsetDateTime;
@@ -38,6 +42,7 @@ mod list;
 #[path = "giveaway_list_tests.rs"]
 mod list_tests;
 mod options;
+mod own_messages;
 use options::{valid_id, Create, Management};
 
 const FAILURE: &str = "Giveaway unavailable; try again later.";
@@ -57,6 +62,8 @@ const POST_BUDGET: usize = 1800;
 /// Prize characters shown in private saved detail: drifted or oversized saved
 /// prizes stay bounded well inside Discord's 2000-unit framing.
 const DETAIL_PRIZE_CHARS: usize = 120;
+/// A create still posting its entry message is younger than this.
+const CREATE_SETTLES: time::Duration = time::Duration::minutes(2);
 
 /// One tick's work: fresh draws committed plus announcements delivered (fresh
 /// draws, re-announces and skip-to-announce recoveries all count).
@@ -116,6 +123,18 @@ enum DrawError {
 // Commands and the supervised ticker share one edit order in the single
 // always-on container.
 static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Pending giveaways whose channel this process has already searched. Only a
+/// restart or a lost reply leaves one, so a single look is enough.
+static SEARCHED: tokio::sync::Mutex<BTreeSet<String>> =
+    tokio::sync::Mutex::const_new(BTreeSet::new());
+
+/// Whether an earlier attempt may already have posted winners.
+#[derive(Clone, Copy)]
+enum Attempt {
+    First,
+    Again,
+}
 
 #[derive(Debug)]
 pub struct GiveawayRuntime {
@@ -293,7 +312,7 @@ impl GiveawayRuntime {
         let Some(row) = store::create_admitted(&self.pool, &input).await? else {
             return Ok("Giveaway already recorded or the server has 10 active giveaways.".into());
         };
-        let nonce = format!("gw{id}");
+        let nonce = create_nonce(&id);
         match self.executor.post_message_with_components(&row.channel_id, &render(&row, 0), &components(&row), &nonce).await {
             Ok(message) => {
                 if matches!(store::attach_message(&self.pool, guild, &id, &message).await, Ok(true)) {
@@ -456,7 +475,7 @@ impl GiveawayRuntime {
             );
             return Err(error);
         }
-        if self.announce(&row, &draw).await {
+        if self.announce(&row, &draw, Attempt::First).await {
             Ok("Giveaway rerolled.".into())
         } else {
             Ok("Giveaway rerolled; its announcement will retry shortly.".into())
@@ -562,24 +581,89 @@ impl GiveawayRuntime {
 
     async fn update(&self, row: &GiveawayRow) -> Result<(), GiveawayJobError> {
         let count = store::entry_count(&self.pool, &row.guild_id, &row.id).await?;
+        self.edit_card(row, count)
+            .await
+            .map_err(|error| GiveawayJobError::Rest(error.to_string()))
+    }
+
+    async fn edit_card(&self, row: &GiveawayRow, count: i64) -> Result<(), DiscordError> {
         self.executor
-            .edit_message_with_components(
+            .edit_own_message(
                 &row.channel_id,
                 &row.message_id,
                 &render(row, count),
                 &components(row),
             )
             .await
-            .map_err(|error| GiveawayJobError::Rest(error.to_string()))
+    }
+
+    /// Attach the entry message of a create that stopped between the POST and
+    /// the save of its id. Its button refuses everyone until then. A create
+    /// that never reached Discord stays pending for staff.
+    async fn attach_found_card(&self, row: &GiveawayRow) -> Result<(), GiveawayJobError> {
+        let rest = |error: DiscordError| GiveawayJobError::Rest(error.to_string());
+        let bot = self.executor.current_bot_user_id().await.map_err(rest)?;
+        let found = self
+            .executor
+            .find_own_card(
+                &row.channel_id,
+                bot,
+                row.created_at,
+                &entry_button(&row.id),
+                &create_nonce(&row.id),
+            )
+            .await;
+        match found {
+            Ok(Some(id)) => {
+                store::attach_message(&self.pool, &row.guild_id, &row.id, &id).await?;
+                Ok(())
+            }
+            Ok(None) | Err(DiscordError::Rejected(_)) => Ok(()),
+            Err(error) => Err(rest(error)),
+        }
+    }
+
+    /// How many of these winners posts an earlier attempt already sent.
+    async fn sent_before(
+        &self,
+        row: &GiveawayRow,
+        draw: &GiveawayDrawRow,
+        posts: &[String],
+    ) -> Result<usize, DiscordError> {
+        let bot = self.executor.current_bot_user_id().await?;
+        let own = self
+            .executor
+            .own_messages_since(&row.channel_id, bot, draw.drawn_at)
+            .await?;
+        // The last line of each post is unique: the replay line of this draw,
+        // or a whole row of mentions.
+        let shown = |post: &&String| {
+            let last_line = post.rsplit('\n').next().unwrap_or_default();
+            own.iter().any(|message| {
+                message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.ends_with(last_line))
+            })
+        };
+        Ok(posts.iter().take_while(shown).count())
     }
 
     /// Countdown text itself is rendered by Discord. At most one edit per
     /// durable 1h/10m/1m/30s bucket, never one edit per supervisor tick.
     pub async fn refresh(&self, guild: &str) -> Result<(), GiveawayJobError> {
         let _effects = EFFECTS.lock().await;
+        let mut searched = SEARCHED.lock().await;
         let rows = store::list_active(&self.pool, guild).await?;
         let now = OffsetDateTime::now_utc();
         for row in rows {
+            if row.status == "open"
+                && row.message_id == "pending"
+                && now - row.created_at > CREATE_SETTLES
+                && !searched.contains(&row.id)
+            {
+                self.attach_found_card(&row).await?;
+                searched.insert(row.id.clone());
+            }
             let remaining = (row.ends_at - now).whole_seconds();
             if row.status != "open" || row.message_id == "pending" || remaining <= 0 {
                 continue;
@@ -648,7 +732,7 @@ impl GiveawayRuntime {
                 failed = true;
                 continue;
             }
-            if self.announce(&row, latest).await {
+            if self.announce(&row, latest, Attempt::Again).await {
                 summary.announced += 1;
             } else {
                 failed = true;
@@ -712,7 +796,7 @@ impl GiveawayRuntime {
             {
                 return Ok(settled(DrawKind::Skipped, false, true));
             }
-            let announced = self.announce(row, latest).await;
+            let announced = self.announce(row, latest, Attempt::Again).await;
             return Ok(settled(DrawKind::Skipped, announced, !announced));
         }
         let now = OffsetDateTime::now_utc();
@@ -794,7 +878,7 @@ impl GiveawayRuntime {
             );
             return Err(DrawError::Database(error));
         }
-        let announced = self.announce(row, &draw).await;
+        let announced = self.announce(row, &draw, Attempt::First).await;
         Ok(settled(DrawKind::Drawn, announced, !announced))
     }
 
@@ -885,8 +969,9 @@ impl GiveawayRuntime {
     /// Announce from a stored draw row: edit the giveaway message first, then
     /// post the winners (mentions, seed, revealed nonce), then mark. `true`
     /// means delivered and marked (or marked by a racing worker); `false`
-    /// leaves `announced_at` NULL for the next tick. Never draws.
-    async fn announce(&self, row: &GiveawayRow, draw: &GiveawayDrawRow) -> bool {
+    /// leaves `announced_at` NULL for the next tick. Never draws. A later
+    /// attempt continues after the posts an earlier one already sent.
+    async fn announce(&self, row: &GiveawayRow, draw: &GiveawayDrawRow, attempt: Attempt) -> bool {
         let count = match store::entry_count(&self.pool, &row.guild_id, &row.id).await {
             Ok(count) => count,
             Err(_) => {
@@ -901,16 +986,7 @@ impl GiveawayRuntime {
         let mut shown = row.clone();
         shown.status = "drawn".to_owned();
         if row.message_id != "pending" {
-            match self
-                .executor
-                .edit_message_with_components(
-                    &row.channel_id,
-                    &row.message_id,
-                    &render(&shown, count),
-                    &components(&shown),
-                )
-                .await
-            {
+            match self.edit_card(&shown, count).await {
                 Ok(()) => {}
                 Err(DiscordError::Rejected(_)) => {
                     tracing::warn!(
@@ -940,7 +1016,7 @@ impl GiveawayRuntime {
                 Vec::new()
             }
         };
-        for post in winners_posts(
+        let posts = winners_posts(
             &row.prize,
             &winners,
             &draw.seed,
@@ -948,10 +1024,25 @@ impl GiveawayRuntime {
             i64::from(draw.draw_no),
             draw.eligible_count,
             &draw.eligible_hash,
-        ) {
+        );
+        let sent = match attempt {
+            Attempt::First => 0,
+            Attempt::Again => match self.sent_before(row, draw, &posts).await {
+                Ok(sent) => sent,
+                Err(_) => {
+                    tracing::warn!(
+                        guild_id = row.guild_id.as_str(),
+                        giveaway_id = row.id.as_str(),
+                        "giveaway announce could not read its earlier posts; details withheld"
+                    );
+                    return false;
+                }
+            },
+        };
+        for post in &posts[sent..] {
             if self
                 .executor
-                .post_message(&row.channel_id, &post, None)
+                .post_message(&row.channel_id, post, None)
                 .await
                 .is_err()
             {
@@ -1250,9 +1341,17 @@ fn requirements_summary(row: &GiveawayRow) -> String {
     parts.join("; ")
 }
 
+fn create_nonce(id: &str) -> String {
+    format!("gw{id}")
+}
+
+fn entry_button(id: &str) -> String {
+    format!("gw:{id}")
+}
+
 fn components(row: &GiveawayRow) -> Vec<serde_json::Value> {
     vec![
-        serde_json::json!({"type": 1, "components": [{"type": 2, "style": 1, "label": "Enter giveaway", "custom_id": format!("gw:{}", row.id), "disabled": row.status != "open"}]}),
+        serde_json::json!({"type": 1, "components": [{"type": 2, "style": 1, "label": "Enter giveaway", "custom_id": entry_button(&row.id), "disabled": row.status != "open"}]}),
     ]
 }
 

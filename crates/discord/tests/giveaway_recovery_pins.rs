@@ -193,6 +193,12 @@ async fn start_mock_with_post_failure(
                 }
             }
         }
+        if request.path.ends_with("/users/@me") {
+            return ScriptedResponse::json(200, json!({"id": "99", "bot": true}));
+        }
+        if request.method == "GET" && request.path.starts_with(&channel_path()) {
+            return ScriptedResponse::json(200, json!([]));
+        }
         ScriptedResponse::json(200, json!({"id": "99"}))
     })
     .await

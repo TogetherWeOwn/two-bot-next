@@ -3789,9 +3789,10 @@ id; the server resolves guild, message, deadline, status, requirements and
 capacity.
 
 The giveaway row is recorded before its message posts. If sending or the
-message-id attachment fails, never blindly re-post: inspect the channel for
-a delivered message and cancel the recorded id if needed. An unconfirmed
-definition holds an active slot and takes no entries.
+message-id attachment fails, never blindly re-post. Two minutes later
+`giveaway_countdown` looks once for a delivered message with this giveaway's
+button and attaches it. If the giveaway still takes no entries after that, no
+message was found: cancel the recorded id, which holds an active slot.
 
 `giveaway_countdown` ticks every 15 seconds; durable claims permit at most
 one cosmetic refresh at each 1h, 10min, 1min and ending-soon threshold
@@ -3803,7 +3804,10 @@ entry row stays authoritative when a display edit fails.
 the pure draw, commits one draw row and flips to drawn, then announces (edit
 the giveaway message, post the winners with seed and revealed nonce, mark
 announced). Drawn-but-unannounced rows re-announce from the stored row and
-never re-draw; a stale claim with a stored draw skips to announce. Pause
+never re-draw; a stale claim with a stored draw skips to announce. A second
+attempt first reads the channel since the draw and posts only the winners posts
+that are missing, so the bot needs Read Message History there: without it a
+restart can repeat them. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,

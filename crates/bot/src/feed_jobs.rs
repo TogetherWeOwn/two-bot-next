@@ -670,11 +670,15 @@ async fn deliver(
                 .await
             {
                 Ok(id) if valid_id(&id) => id,
-                // Only a pre-wire guard refusal proves nothing reached the
-                // transport. A wire rejection (even a definitive-looking
-                // 403) stays pending: the stable per-item nonce has only a
-                // short dedupe window, so a later repost is not safe.
-                Err(DiscordError::Guard(_)) => {
+                // Only a pre-wire refusal, by the guard or by the occupied send
+                // lane, proves nothing reached the transport. A wire rejection
+                // (even a definitive-looking 403) stays pending: the stable
+                // per-item nonce has only a short dedupe window, so a later
+                // repost is not safe.
+                Err(refusal)
+                    if matches!(refusal, DiscordError::Guard(_))
+                        || refusal.is_admission_blocked() =>
+                {
                     stats.failed += 1;
                     *error = Some(ErrorClass::Rest);
                     if store::release_unposted(pool, &feed.guild_id, post, &token)
