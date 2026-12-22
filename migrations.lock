@@ -646,8 +646,8 @@
       "justification": "Add bounded per-guild music playback history with member erasure coverage."
     },
     "crates/cutover/migrations/0513_retention_alerts.sql": {
-      "sha256": "ce6df6578422e45b7aaf984de37a30167c22234191c1c44e4209bead1b765dc3",
-      "justification": "Keep aggregate retention alerts until their private receiver has them, the deadlines of finished server purges until a look after the commit has judged them, and which queued purges an alert covers (#3310). Additive, older builds ignore all of it."
+      "sha256": "2c00ce45920362a4258c0dfa73db977c73f01db3e575bb9f5bdb9c255e7c2f30",
+      "justification": "Creates empty retention_alerts and retention_purge_checks; adds one defaulted column that older builds ignore (#3310)."
     }
   }
 }
