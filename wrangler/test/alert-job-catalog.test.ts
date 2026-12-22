@@ -13,9 +13,9 @@ const selfRoleHandlersRs = read("crates/bot/src/self_role_handlers.rs");
 const memberRuntimeRs = read("crates/bot/src/member_runtime.rs");
 const automodGatewayRs = read("crates/bot/src/automod_gateway.rs");
 const lfgJobsRs = read("crates/bot/src/lfg_jobs.rs");
-const retentionJobsRs = read("crates/bot/src/retention_jobs.rs");
-const eventSocialRs = read("crates/bot/src/event_social.rs");
-const giveawayRuntimeRs = read("crates/bot/src/giveaway_runtime.rs");
+const botSources = readdirSync(new URL("crates/bot/src/", root), { recursive: true, encoding: "utf8" })
+  .filter((file) => file.endsWith(".rs") && !/(?:\b|_)tests?\b|acceptance/.test(file))
+  .map((file): [string, string] => [file, read(`crates/bot/src/${file}`)]);
 const metricsMd = read("docs/metrics.md");
 
 const UNKNOWN_STALE_JOBS = new Map<string, string>([
@@ -144,6 +144,23 @@ function directJobNames(source: string, file: string): string[] {
   });
 }
 
+const NAMED_BY_CADENCE_TABLE = ["website_jobs.rs", "community_jobs.rs"];
+
+function supervisedJobNames(sources: [string, string][]): string[] {
+  return sources.flatMap(([file, source]) => {
+    const literals = [...source.replace(/(?:->|\bstruct|\benum)\s*Job\s*\{/g, "").matchAll(/\bJob\s*\{/g)].length;
+    if (literals === 0) return [];
+    if (!NAMED_BY_CADENCE_TABLE.includes(file)) return directJobNames(source, file);
+    assert.equal(literals, 1, `${file}: build a job with its own name in its own module so this catalog can read the name`);
+    return [];
+  });
+}
+
+function unmeteredJobNames(): string[] {
+  const skip = /let emit_metrics = name != crate::(\w+)::NAME;/.exec(read("crates/bot/src/jobs.rs"));
+  return skip ? directJobNames(read(`crates/bot/src/${skip[1]}.rs`), `${skip[1]}.rs`) : [];
+}
+
 interface Catalog {
   jobs: readonly string[];
   registered: readonly string[];
@@ -152,6 +169,8 @@ interface Catalog {
   ticker: ReadonlyMap<string, string>;
   exempt: ReadonlyMap<string, string>;
 }
+
+const UNLABELLED = "supervised job has no metrics label, so its failures count as job=\"other\"; add its name to JOBS in crates/core/src/metrics.rs";
 
 function catalogGaps({ jobs, registered, rust, worker, ticker, exempt }: Catalog): string[] {
   const gaps: string[] = [];
@@ -179,23 +198,14 @@ function catalogGaps({ jobs, registered, rust, worker, ticker, exempt }: Catalog
   for (const job of cadence.keys()) if (!jobs.includes(job)) gaps.push(`${job}: cadence for a label outside Rust JOBS`);
   for (const job of ticker.keys()) if (!jobs.includes(job)) gaps.push(`${job}: ticker_stale coverage for a label outside Rust JOBS`);
   for (const job of exempt.keys()) if (!jobs.includes(job)) gaps.push(`${job}: unknown-stale entry for a label outside Rust JOBS`);
-  for (const job of new Set([...rust.keys(), ...registered])) if (!jobs.includes(job)) gaps.push(`${job}: registered job missing from Rust JOBS`);
+  for (const job of new Set([...rust.keys(), ...registered])) if (!jobs.includes(job)) gaps.push(`${job}: ${UNLABELLED}`);
   return gaps;
 }
 
 const JOBS = parseJobs(metricsRs);
 const RUST = rustCadenceSeconds();
-const REGISTERED = [...new Set([
-  ...directJobNames(feedJobsRs, "feed_jobs.rs"),
-  ...directJobNames(selfRoleHandlersRs, "self_role_handlers.rs"),
-  ...directJobNames(memberRuntimeRs, "member_runtime.rs"),
-  ...directJobNames(automodGatewayRs, "automod_gateway.rs"),
-  ...directJobNames(lfgJobsRs, "lfg_jobs.rs"),
-  ...directJobNames(read("crates/bot/src/voice_snapshot.rs"), "voice_snapshot.rs"),
-  ...directJobNames(retentionJobsRs, "retention_jobs.rs"),
-  ...directJobNames(eventSocialRs, "event_social.rs"),
-  ...directJobNames(giveawayRuntimeRs, "giveaway_runtime.rs"),
-])];
+const UNMETERED = unmeteredJobNames();
+const REGISTERED = [...new Set(supervisedJobNames(botSources))].filter((job) => !UNMETERED.includes(job));
 const real: Catalog = { jobs: JOBS, registered: REGISTERED, rust: RUST, worker: JOB_INTERVAL_SECONDS, ticker: TICKER_COVERED, exempt: UNKNOWN_STALE_JOBS };
 
 test("parses the full Rust job allowlist and every registered cadence", () => {
@@ -225,7 +235,6 @@ test("feed and self-role producers retain their real cadence and explicit unknow
 });
 
 test("unban sweep and automod expiry producers retain their real cadence and explicit unknown-stale entries", () => {
-  assert.deepEqual(REGISTERED, ["feeds", "self_role_recovery", "member_unban_sweep", "automod_expiry", "lfg_sweep", "voice_heat", "retention", "event_social", "giveaway_countdown", "giveaway_draw"]);
   assert.match(memberRuntimeRs, /UNBAN_SWEEP_INTERVAL_SECONDS/);
   assert.match(memberRuntimeRs, /Job\s*\{\s*name:\s*NAMES\[0\],\s*cadence,/);
   assert.match(automodGatewayRs, /const EXPIRY_CADENCE: Duration = Duration::from_secs\(60\);/);
@@ -261,15 +270,14 @@ test("LFG sweep retains its fixed 60 s cadence without falling back to unknown-s
   ]);
 });
 
-test("a registered direct producer absent from JOBS fails the catalog", () => {
-  for (const [source, file] of [[feedJobsRs, "feed_jobs.rs"], [selfRoleHandlersRs, "self_role_handlers.rs"], [memberRuntimeRs, "member_runtime.rs"], [automodGatewayRs, "automod_gateway.rs"], [lfgJobsRs, "lfg_jobs.rs"]]) {
-    const mutated = source + '\nfn fixture() -> Job { Job { name: "fake_producer", cadence: Duration::from_secs(30), } }';
-    const registered = directJobNames(mutated, file!);
-    assert.ok(registered.includes("fake_producer"), "fixture did not inject a registered producer");
-    assert.deepEqual(catalogGaps({ ...real, registered: [...REGISTERED, ...registered] }), [
-      "fake_producer: registered job missing from Rust JOBS",
-    ]);
+test("a supervised job absent from JOBS fails the catalog, in a known module or a new one", () => {
+  const fixture = '\nfn fixture() -> Job { Job { name: "fake_producer", cadence: Duration::from_secs(30), } }';
+  for (const [file, source] of [["retention_jobs.rs", read("crates/bot/src/retention_jobs.rs")], ["new_module.rs", ""]]) {
+    const registered = supervisedJobNames([[file!, source + fixture]]);
+    assert.deepEqual(catalogGaps({ ...real, registered }), [`fake_producer: ${UNLABELLED}`]);
   }
+  assert.throws(() => supervisedJobNames([["website_jobs.rs", websiteJobsRs + fixture]]), /in its own module/);
+  assert.throws(() => supervisedJobNames([["new_module.rs", "fn job(name: &'static str) -> Job { Job { name, } }"]]), /new_module\.rs/);
 });
 
 test("every Rust JOBS label has a matching staleness cadence, ticker coverage or a reasoned unknown-stale entry", () => {
