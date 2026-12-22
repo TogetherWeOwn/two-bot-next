@@ -19,7 +19,7 @@ use two_bot_core::{
     ComponentHandler, ComponentOutcome, HandlerId, InteractionRouter, RouterGates, SlashOutcome,
 };
 use two_bot_cutover::gateway_session::{
-    mark_onboarding_send, unmark_onboarding_send, ClaimedGatewayJob,
+    mark_onboarding_send, queued_member, unmark_onboarding_send, ClaimedGatewayJob, QueuedMember,
 };
 use two_bot_cutover::settings::SettingsStore;
 use two_bot_discord::onboarding_config::OnboardingConfig;
@@ -96,7 +96,8 @@ pub enum OnboardingJob {
         /// Who left, so the completed goodbye can release their prompt guard
         /// and a rejoin is welcomed again. `None` for payloads captured
         /// before the clearing path existed (serde leaves a missing `Option`
-        /// as `None`): the goodbye still posts, only the clearing is skipped.
+        /// as `None`): a queued one is not posted, because nobody can tell
+        /// whether that member was deleted since.
         member_id: Option<u64>,
     },
     #[serde(skip)]
@@ -154,13 +155,23 @@ pub enum RuntimeError {
 }
 
 enum FreshRecipient {
-    Eligible { roles: Vec<String> },
+    Eligible {
+        roles: Vec<String>,
+        joined_at_ms: Option<i64>,
+    },
     Ineligible,
 }
+
+/// Discord has sent join times about 400 ms apart for one join
+/// (discord-api-docs issue 3377), so a difference of up to a second is the same
+/// stay.
+const SAME_STAY_MS: i64 = 1000;
 
 /// The queue row a job came from.
 struct QueueRow {
     id: i64,
+    received_at_ms: i64,
+    /// Start of the stay a welcome is for. Versions before this one left it out.
     joined_at_ms: Option<i64>,
     drain_began: DrainBegan,
 }
@@ -170,22 +181,55 @@ impl QueueRow {
         let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
         Self {
             id: job.id,
+            received_at_ms: job.occurred_at_ms,
             joined_at_ms: payload["Welcome"]["joined_at_ms"].as_i64(),
             drain_began,
         }
     }
 
-    /// Proof that the member left and came back after this row was written.
-    /// Their new stay has a row of its own. Discord has sent join times about
-    /// 400 ms apart for one join (discord-api-docs issue 3377), so a difference
-    /// of up to a second proves nothing.
-    fn is_for_an_earlier_stay(&self, member: &serde_json::Value) -> bool {
-        let current = member["joined_at"]
-            .as_str()
-            .and_then(|at| Timestamp::parse(at).ok())
-            .map(|at| at.as_micros() / 1000);
-        matches!((self.joined_at_ms, current), (Some(then), Some(now)) if now - then > 1000)
+    fn drain_over(&self) -> bool {
+        self.drain_began
+            .get()
+            .is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX)
     }
+
+    /// Whether this welcome is for the stay that began at `live`, as far as the
+    /// member read said. A later stay has a row of its own, and a stay from
+    /// before a deletion gets no welcome after it.
+    fn is_for_the_current_stay(&self, live: Option<i64>, member: &QueuedMember) -> bool {
+        let Some(current) = live.or(member.joined_at_ms) else {
+            return false;
+        };
+        // A join without a time is recorded at the time it was received, which
+        // says nothing about a deletion before that.
+        let predates = |deleted| live.or(self.joined_at_ms).is_none_or(|at| at <= deleted);
+        if member.leaves_later || member.deleted_at_ms.is_some_and(predates) {
+            return false;
+        }
+        match (self.joined_at_ms, member.joined_at_ms) {
+            (Some(own), _) => member.on_record && current - own <= SAME_STAY_MS,
+            (None, _) if member.left => false,
+            (None, Some(recorded)) => (current - recorded).abs() <= SAME_STAY_MS,
+            (None, None) => current <= self.received_at_ms + SAME_STAY_MS,
+        }
+    }
+
+    fn withheld(&self, reason: &str) {
+        tracing::warn!(
+            job_id = self.id,
+            reason,
+            "queued onboarding message not sent"
+        );
+    }
+}
+
+/// A goodbye goes out only while its leave is on record, and not for a stay
+/// that began before the member's data was deleted.
+fn goodbye_stands(joined_at_ms: Option<i64>, member: &QueuedMember) -> bool {
+    member.on_record
+        && member
+            .deleted_at_ms
+            .is_none_or(|deleted| joined_at_ms.is_some_and(|joined| joined > deleted))
 }
 
 /// Parse one strict member document. Missing `bot` or `pending` means false
@@ -233,10 +277,17 @@ fn fresh_recipient(
         current.push(id.to_owned());
     }
     if bot || pending {
-        Ok(FreshRecipient::Ineligible)
-    } else {
-        Ok(FreshRecipient::Eligible { roles: current })
+        return Ok(FreshRecipient::Ineligible);
     }
+    let joined_at_ms = body
+        .get("joined_at")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|at| Timestamp::parse(at).ok())
+        .map(|at| at.as_micros() / 1000);
+    Ok(FreshRecipient::Eligible {
+        roles: current,
+        joined_at_ms,
+    })
 }
 
 pub struct OnboardingRuntime {
@@ -723,11 +774,22 @@ impl OnboardingRuntime {
                     channel.as_deref(),
                     config.gates.dry_run,
                 ) {
-                    while self.may_send(row.as_ref()).await? {
+                    loop {
+                        let hold = hold_off_deletions(&self.pool)
+                            .await
+                            .map_err(|_| RuntimeError::Store)?;
+                        if !self
+                            .may_say_goodbye(row.as_ref(), member_id, joined_at_ms)
+                            .await?
+                            || !self.may_send(row.as_ref()).await?
+                        {
+                            break;
+                        }
                         let sent = self
                             .executor
                             .post_channel_message(&channel_id, &content, &[], mentions)
                             .await;
+                        drop(hold);
                         let Err(error) = sent else { break };
                         self.after_failed_send(row.as_ref(), &error, lane_deadline)
                             .await?;
@@ -783,12 +845,12 @@ impl OnboardingRuntime {
         let path = format!("/guilds/{guild_id}/members/{member_id}");
         loop {
             match self.executor.get_json_strict(&path).await {
-                Ok(Some(body)) if row.is_some_and(|row| row.is_for_an_earlier_stay(&body)) => {
-                    return Ok(FreshRecipient::Ineligible)
-                }
                 Ok(Some(body)) => return fresh_recipient(member_id, &body),
                 Ok(None) => return Ok(FreshRecipient::Ineligible),
                 Err(error) if error.is_admission_blocked() && Instant::now() < lane_deadline => {
+                    if row.is_some_and(QueueRow::drain_over) {
+                        return Err(RuntimeError::DrainOver);
+                    }
                     tokio::time::sleep(LANE_RETRY).await;
                 }
                 Err(_) => return Err(RuntimeError::Member),
@@ -796,16 +858,46 @@ impl OnboardingRuntime {
         }
     }
 
+    async fn may_say_goodbye(
+        &self,
+        row: Option<&QueueRow>,
+        member_id: Option<u64>,
+        joined_at_ms: Option<i64>,
+    ) -> Result<bool, RuntimeError> {
+        let Some(row) = row else { return Ok(true) };
+        let Some(member_id) = member_id else {
+            row.withheld("it does not say who left");
+            return Ok(false);
+        };
+        let member = self.queued_member(row, member_id).await?;
+        let stands = goodbye_stands(joined_at_ms, &member);
+        if !stands {
+            row.withheld("the member may have been deleted since");
+        }
+        Ok(stands)
+    }
+
+    async fn queued_member(
+        &self,
+        row: &QueueRow,
+        member_id: u64,
+    ) -> Result<QueuedMember, RuntimeError> {
+        let (guild, member) = (self.guild_id.to_string(), member_id.to_string());
+        queued_member(&self.pool, row.id, &guild, &member)
+            .await
+            .map_err(|_| RuntimeError::Store)
+    }
+
     /// Mark the queue row before its message leaves. False when the row was
-    /// erased with its member.
+    /// deleted with its member. The caller holds off deletions, so the row
+    /// cannot go between this and the message.
     async fn may_send(&self, row: Option<&QueueRow>) -> Result<bool, RuntimeError> {
         let Some(row) = row else { return Ok(true) };
         let marked = mark_onboarding_send(&self.pool, row.id)
             .await
             .map_err(|_| RuntimeError::Store)?;
         // Last, because the mark may have waited for the database.
-        let drain_began = row.drain_began.get();
-        if drain_began.is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX) {
+        if row.drain_over() {
             unmark_onboarding_send(&self.pool, row.id)
                 .await
                 .map_err(|_| RuntimeError::Store)?;
@@ -864,7 +956,10 @@ impl OnboardingRuntime {
             return Ok(());
         };
         loop {
-            let FreshRecipient::Eligible { roles } = self
+            let FreshRecipient::Eligible {
+                roles,
+                joined_at_ms,
+            } = self
                 .current_recipient(config.guild_id, member_id, row, lane_deadline)
                 .await?
             else {
@@ -896,7 +991,15 @@ impl OnboardingRuntime {
             else {
                 return Ok(());
             };
-            // An erasure waits for the guard, so the row cannot go once this passes.
+            // The guard also holds off deletions, so what follows stays true until
+            // the message has its answer.
+            if let Some(row) = row {
+                let stored = self.queued_member(row, member_id).await?;
+                if !row.is_for_the_current_stay(joined_at_ms, &stored) {
+                    row.withheld("no proof that it is for the current stay");
+                    return Ok(());
+                }
+            }
             if !self.may_send(row).await? {
                 return Ok(());
             }
@@ -1039,7 +1142,7 @@ impl OnboardingRuntime {
             .current_recipient(self.guild_id, member_id, None, Instant::now())
             .await
         {
-            Ok(FreshRecipient::Eligible { roles }) => Ok(roles),
+            Ok(FreshRecipient::Eligible { roles, .. }) => Ok(roles),
             Ok(FreshRecipient::Ineligible) => {
                 Err("Accept the server rules, then open onboarding again.")
             }
@@ -1711,25 +1814,103 @@ mod tests {
         );
     }
 
+    /// Joined at 1,000,000. Everything else is relative to that.
     #[test]
-    fn only_a_clearly_later_join_time_is_another_stay() {
-        let row = |joined_at_ms| QueueRow {
-            id: 1,
-            joined_at_ms,
-            drain_began: DrainBegan::default(),
+    fn welcome_needs_proof_that_it_is_for_the_current_stay() {
+        const T: i64 = 1_000_000;
+        let known = QueuedMember {
+            on_record: true,
+            joined_at_ms: Some(T),
+            ..Default::default()
         };
-        let joined = |at: &str| serde_json::json!({ "joined_at": at });
-        let stored = row(Some(1_798_000_000_000));
-        for (at, earlier) in [
-            ("2026-12-23T04:26:40.000000+00:00", false),
-            ("2026-12-23T04:26:40.400000+00:00", false),
-            ("2026-12-23T04:26:39.600000+00:00", false),
-            ("2026-12-23T04:26:42.000000+00:00", true),
+        let none = QueuedMember::default();
+        let left = QueuedMember {
+            left: true,
+            ..known
+        };
+        let undated_record = QueuedMember {
+            joined_at_ms: None,
+            ..known
+        };
+        for (case, own, received, live, member, sends) in [
+            ("dated", Some(T), T, Some(T), known, true),
+            ("dated, 0.4 s apart", Some(T), T, Some(T + 400), known, true),
+            ("dated, rejoined", Some(T), T, Some(T + 2000), known, false),
+            ("dated, live date missing", Some(T), T, None, known, true),
+            ("dated, record deleted", Some(T), T, Some(T), none, false),
+            (
+                "dated, join never seen",
+                Some(T),
+                T,
+                Some(T),
+                undated_record,
+                true,
+            ),
+            (
+                "dated, only an old stay on record",
+                Some(T + 9000),
+                T,
+                Some(T + 9000),
+                left,
+                true,
+            ),
+            ("undated", None, T, Some(T), known, true),
+            (
+                "undated, received late",
+                None,
+                T + 9000,
+                Some(T),
+                known,
+                true,
+            ),
+            ("undated, rejoined", None, T, Some(T + 2000), known, false),
+            (
+                "undated, rejoined, late",
+                None,
+                T + 9000,
+                Some(T + 2000),
+                known,
+                false,
+            ),
+            ("undated, left", None, T + 9000, Some(T), left, false),
+            ("undated, live date missing", None, T, None, known, true),
+            ("undated, no record", None, T, Some(T - 9000), none, true),
+            (
+                "undated, no record, rejoined",
+                None,
+                T,
+                Some(T + 2000),
+                none,
+                false,
+            ),
+            ("no date anywhere", None, T, None, none, false),
         ] {
-            assert_eq!(stored.is_for_an_earlier_stay(&joined(at)), earlier, "{at}");
+            let row = QueueRow {
+                id: 1,
+                received_at_ms: received,
+                joined_at_ms: own,
+                drain_began: DrainBegan::default(),
+            };
+            assert_eq!(row.is_for_the_current_stay(live, &member), sends, "{case}");
+            let leaving = QueuedMember {
+                leaves_later: true,
+                ..member
+            };
+            assert!(!row.is_for_the_current_stay(live, &leaving), "{case}");
+            let deleted = |at| QueuedMember {
+                deleted_at_ms: Some(at),
+                ..member
+            };
+            assert!(
+                !row.is_for_the_current_stay(live, &deleted(T + 9000)),
+                "{case}"
+            );
+            assert_eq!(
+                row.is_for_the_current_stay(live, &deleted(T - 9001)),
+                sends && live.or(own).is_some(),
+                "{case}: the stay began after the deletion"
+            );
         }
-        assert!(!stored.is_for_an_earlier_stay(&serde_json::json!({})));
-        assert!(!row(None).is_for_an_earlier_stay(&joined("2026-12-23T04:26:42+00:00")));
     }
 
     /// Goodbye payloads captured before the clearing path existed carry no

@@ -44,18 +44,12 @@ pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
 /// version treats a payload with this key as interrupted and never runs it.
 const SENDING: &str = r#"{"interrupted_interaction":"send","#;
 
-/// Record that the message of a running job is about to leave. False when its
-/// member was erased since: send nothing. Erasure deletes the job, but versions
-/// before that rule left it, so the erasure cutoff is checked as well.
+/// Record that the message of a running job is about to leave. False when the
+/// job was deleted with its member: send nothing.
 pub async fn mark_onboarding_send(pool: &PgPool, id: i64) -> Result<bool, sqlx::Error> {
     let marked = sqlx::query(
-        "UPDATE gateway_onboarding_jobs AS job SET payload = $2 || substr(payload, 2)
-         WHERE id = $1 AND state = 'running' AND NOT EXISTS (
-             SELECT FROM steam_member_erasure_fences AS fence
-             WHERE fence.guild_id = job.guild_id
-               AND fence.member_key = sha256(convert_to(job.guild_id || ':' ||
-                   substring(job.payload FROM '\"member_id\":([0-9]+)'), 'UTF8'))
-               AND fence.erased_at >= to_timestamp(job.occurred_at_ms / 1000.0))",
+        "UPDATE gateway_onboarding_jobs SET payload = $2 || substr(payload, 2)
+         WHERE id = $1 AND state = 'running'",
     )
     .bind(id)
     .bind(SENDING)
@@ -75,6 +69,51 @@ pub async fn unmark_onboarding_send(pool: &PgPool, id: i64) -> Result<(), sqlx::
     .execute(pool)
     .await?;
     Ok(())
+}
+
+/// What the database knows about the member of a queued welcome or goodbye.
+#[derive(Clone, Copy, Debug, Default, sqlx::FromRow)]
+pub struct QueuedMember {
+    /// The join or leave stored in the job's own transaction is still there.
+    /// An opted-out member never has one.
+    pub on_record: bool,
+    pub joined_at_ms: Option<i64>,
+    pub left: bool,
+    /// A goodbye for the same member waits behind the job.
+    pub leaves_later: bool,
+    /// When the bot last carried out a deletion they requested.
+    pub deleted_at_ms: Option<i64>,
+}
+
+pub async fn queued_member(
+    pool: &PgPool,
+    job_id: i64,
+    guild_id: &str,
+    member_id: &str,
+) -> Result<QueuedMember, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT num_nonnulls(joined_at, gate_cleared_at, left_at) > 0 OR EXISTS (
+                    SELECT FROM privacy_opt_outs WHERE guild_id = $2 AND member_id = $3
+                ) AS on_record,
+                (extract(epoch FROM joined_at) * 1000)::bigint AS joined_at_ms,
+                left_at IS NOT NULL AS left,
+                EXISTS (
+                    SELECT FROM gateway_onboarding_jobs
+                    WHERE guild_id = $2 AND id > $1 AND state IN ('pending', 'running', 'failed')
+                      AND starts_with(payload, '{\"Goodbye\":')
+                      AND substring(payload FROM '\"member_id\":([0-9]+)') = $3
+                ) AS leaves_later,
+                (SELECT (extract(epoch FROM max(completed_at)) * 1000)::bigint
+                 FROM retention_deletion_requests
+                 WHERE guild_id = $2 AND user_id = $3) AS deleted_at_ms
+         FROM (SELECT) AS one
+         LEFT JOIN members ON guild_id = $2 AND member_id = $3",
+    )
+    .bind(job_id)
+    .bind(guild_id)
+    .bind(member_id)
+    .fetch_one(pool)
+    .await
 }
 
 /// Music cleanup carried by a human member's gateway removal dispatch.
@@ -1131,6 +1170,20 @@ impl GatewaySessionStore {
             payload,
             occurred_at_ms,
         }))
+    }
+
+    /// Give back a job whose message was put off before it could leave. That
+    /// attempt does not count. A marked job keeps its claim.
+    pub async fn release_onboarding_job(&self, id: i64) -> Result<(), sqlx::Error> {
+        sqlx::query(
+            "UPDATE gateway_onboarding_jobs SET state = 'pending', attempts = attempts - 1
+             WHERE id = $1 AND state = 'running' AND NOT starts_with(payload, $2)",
+        )
+        .bind(id)
+        .bind(SENDING)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Retain only a delivery receipt on terminal outcomes. In particular, a

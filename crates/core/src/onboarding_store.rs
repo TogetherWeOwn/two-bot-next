@@ -164,6 +164,19 @@ pub async fn begin_prompt(
     }))
 }
 
+/// Keep member deletions out while a goodbye is on its way. They lock `events`
+/// against writers, so one commits before this returns or after the
+/// transaction ends. A welcome has [`PromptGuard`], which does the same.
+pub async fn hold_off_deletions(
+    pool: &Pool<Postgres>,
+) -> Result<Transaction<'static, Postgres>, OnboardingStoreError> {
+    let mut transaction = pool.begin().await?;
+    sqlx::query("LOCK TABLE events IN ROW EXCLUSIVE MODE")
+        .execute(&mut *transaction)
+        .await?;
+    Ok(transaction)
+}
+
 /// Release one member's prompt guard after their leave was processed, so a
 /// rejoin is welcomed again. Returns whether a marker was removed. A single
 /// atomic DELETE: job order comes from the worker queue, and a suppressed

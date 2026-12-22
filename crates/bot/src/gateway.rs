@@ -3082,10 +3082,22 @@ async fn onboarding_queue(
             result = feature_jobs.join_next(), if !feature_jobs.is_empty() => {
                 let (id, interrupted) = match result {
                     Some(Ok(Ok(finished))) => finished,
-                    // Nothing left. The row stays as it is for the next start.
+                    // Its message was put off on purpose. The next start sends it.
                     Some(Ok(Err(OnboardingWorkerFailure::Runtime(
                         crate::onboarding::RuntimeError::DrainOver,
-                    )))) => continue,
+                    )))) => {
+                        if let Some(id) = delivery.take() {
+                            checkpoint_io(
+                                &state,
+                                &generation,
+                                &failures,
+                                deadline,
+                                store.release_onboarding_job(id),
+                            )
+                            .await?;
+                        }
+                        continue;
+                    }
                     Some(Ok(Err(cause))) => return Err(onboarding_worker_failure(cause)),
                     _ => return Err(onboarding_worker_failure(OnboardingWorkerFailure::Join)),
                 };
