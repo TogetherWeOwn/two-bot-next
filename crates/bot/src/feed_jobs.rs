@@ -816,3 +816,7 @@ mod tests;
 #[cfg(test)]
 #[path = "feed_jobs_poison_acceptance.rs"]
 mod schedule_poison_acceptance;
+
+#[cfg(test)]
+#[path = "crash_recovery_tests.rs"]
+mod crash_recovery;
