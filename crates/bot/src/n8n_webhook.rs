@@ -7,7 +7,6 @@ use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
-use time::OffsetDateTime;
 use tracing::instrument::WithSubscriber;
 use two_bot_core::Secret;
 
@@ -51,7 +50,7 @@ impl Destination {
         })
     }
 
-    fn request(
+    pub(crate) fn request(
         &self,
         sign: Signer,
         id: &str,
@@ -69,21 +68,7 @@ impl Destination {
     }
 
     pub async fn deliver(&self, client: &ClientType, sign: Signer, id: &str, body: String) -> bool {
-        self.deliver_at(client, sign, id, body, OffsetDateTime::now_utc())
-            .await
-    }
-
-    /// Like [`Self::deliver`], signed for `at`. Receivers refuse a request that is
-    /// more than five minutes from its signed time.
-    pub async fn deliver_at(
-        &self,
-        client: &ClientType,
-        sign: Signer,
-        id: &str,
-        body: String,
-        at: OffsetDateTime,
-    ) -> bool {
-        let at = at.unix_timestamp().to_string();
+        let at = time::OffsetDateTime::now_utc().unix_timestamp().to_string();
         let Some(request) = self.request(sign, id, body, &at) else {
             return false;
         };

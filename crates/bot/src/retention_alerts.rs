@@ -3,8 +3,11 @@
 
 use std::{future::Future, sync::Arc, time::Duration};
 
+use http_body_util::{BodyExt, Limited};
+use hyper::StatusCode;
 use sqlx::PgPool;
 use time::OffsetDateTime;
+use tracing::instrument::WithSubscriber;
 use two_bot_core::{retention_alert::sign, Config};
 use two_bot_cutover::retention_alerts as store;
 
@@ -47,12 +50,43 @@ fn delivery_job(pool: PgPool, client: ClientType, target: Destination) -> Job {
             Box::pin(async move {
                 let (pool, client, target) = &*worker;
                 let send = |id: String, body, at| async move {
-                    target.deliver_at(client, sign, &id, body, at).await
+                    deliver(client, target, &id, body, at).await
                 };
                 drain(pool, RESEND_LIMIT, OffsetDateTime::now_utc, send).await
             })
         }),
     }
+}
+
+/// The whole reply of the receiver, `{"accepted":true}` once it has stored the alert.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum Reply {
+    Accepted(bool),
+}
+
+/// Whether the receiver says that it has the alert. A status alone does not show that,
+/// because a proxy can send one too.
+async fn deliver(
+    client: &ClientType,
+    target: &Destination,
+    id: &str,
+    body: String,
+    at: OffsetDateTime,
+) -> bool {
+    let at = at.unix_timestamp().to_string();
+    let reply = async {
+        let request = target.request(sign, id, body, &at)?;
+        let response = client.request(request).await.ok()?;
+        if !matches!(response.status(), StatusCode::OK | StatusCode::ACCEPTED) {
+            return None;
+        }
+        let body = Limited::new(response.into_body(), 256).collect().await;
+        serde_json::from_slice(&body.ok()?.to_bytes()).ok()
+    }
+    .with_subscriber(tracing::Dispatch::none());
+    let reply = tokio::time::timeout(n8n_webhook::TIMEOUT, reply).await;
+    matches!(reply, Ok(Some(Reply::Accepted(true))))
 }
 
 /// Send what is due. An alert leaves the queue only when the receiver has it. One

@@ -3303,7 +3303,7 @@ finished, so it counts as late if its 72 hours are over by that run. If a deadli
 cannot be stored, the purge is undone and stays queued with its original time.
 
 The job looks for alerts every minute. It repeats each one every minute until the
-receiver returns 2xx, and then deletes the row. A pass sends at most four, the longest
+receiver accepts it, and then deletes the row. A pass sends at most four, the longest
 waiting first. It holds no database lock while it waits for the receiver.
 
 ```json
@@ -3313,8 +3313,13 @@ waiting first. It holds no database lock while it waits for the receiver.
 Both counts are for the whole run, and at least one is above 0. Use the Game Night
 headers and signing rules above with `/retention-alert/v1` as the signing scope.
 `Idempotency-Key` is a random UUIDv4 and is not in the body. An alert keeps its ID and
-its exact body on every attempt. The receiver must store it before it returns 2xx,
+its exact body on every attempt. The receiver must store it before it accepts it,
 start one review for each ID, and refuse a known ID with another body.
+
+The receiver accepts an alert with status 200 or 202 and the body `{"accepted":true}`,
+complete within 5 seconds and at most 256 bytes long. Any other answer leaves the alert
+waiting, because a proxy in front of the receiver can also answer with success. This
+includes another field in the body.
 
 **Turn it on** only after Privacy and the Release Reviewer approve. Store both values
 as Worker secrets and restart the bot. `/readyz` then lists `retention_alerts`. Alerts
@@ -3339,7 +3344,7 @@ repeats, but no limit is approved. With a limit:
 
 | What you see | What it shows |
 | --- | --- |
-| The row is gone from `retention_alerts` | The receiver returned 2xx, or a person deleted the row. The bot keeps no other record. |
+| The row is gone from `retention_alerts` | The receiver accepted the alert, or a person deleted the row. The bot keeps no other record. |
 | The receiver has the ID as pending | It stored the alert. It may not have told anyone, even if that was long ago. |
 | The receiver has the ID as completed | Both private destinations accepted a task. Nobody has to have read it. |
 | The responsible person confirms the review | The review is done. Neither the bot nor the receiver records this. |
