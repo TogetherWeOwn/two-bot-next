@@ -266,7 +266,7 @@ async fn execute(pool: &PgPool, sql: &'static str) {
 
 async fn settle(pool: &PgPool, then: Then) {
     if matches!(then, Then::TheBotReturned) {
-        assert!(cancel_guild_purge(pool, HELD).await.unwrap());
+        assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
     }
 }
 
@@ -469,7 +469,7 @@ async fn a_return_that_no_run_saw_is_late_only_after_the_deadline() {
     for looked in [true, false] {
         for left in ["10 seconds", "-1 second"] {
             unseen_since(pool, looked, left).await;
-            assert!(cancel_guild_purge(pool, HELD).await.unwrap());
+            assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
             execute(
                 pool,
                 "UPDATE retention_purge_checks SET due_at = due_at - interval '1 minute'",
@@ -487,49 +487,204 @@ async fn a_return_that_no_run_saw_is_late_only_after_the_deadline() {
     db.close().await.unwrap();
 }
 
-/// A return goes through if nothing can be written about it. An earlier run then still
-/// leaves enough for the alert. Without one the gauge says that an alert may be missing.
+/// The write that takes the purge away also says whether that was in time. So what the
+/// runs wrote down may be out of reach, or not be there.
 #[tokio::test]
-async fn a_return_does_not_wait_for_the_alert() {
+async fn a_return_needs_nothing_but_the_queue() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    let gauge = || {
-        let text = two_bot_core::metrics::global().render(None);
-        text.contains("two_bot_retention_alert_unrecorded 1")
-    };
-    for (looked, alerts) in [(true, vec![(0, 1)]), (false, vec![])] {
-        for locked in [true, false] {
-            unseen_since(pool, looked, "-1 second").await;
-            two_bot_core::metrics::global().set_retention_alert_unrecorded(false);
-            let mut other = pool.begin().await.unwrap();
-            if locked {
-                sqlx::query("LOCK TABLE retention_purge_checks")
-                    .execute(&mut *other)
-                    .await
-                    .unwrap();
-            } else {
+    for looked in [true, false] {
+        for (left, alerts) in [("10 seconds", vec![]), ("-1 second", vec![(0, 1)])] {
+            for locked in [true, false] {
+                unseen_since(pool, looked, left).await;
+                let mut other = pool.begin().await.unwrap();
+                if locked {
+                    sqlx::query("LOCK TABLE retention_purge_checks")
+                        .execute(&mut *other)
+                        .await
+                        .unwrap();
+                } else {
+                    execute(
+                        pool,
+                        "ALTER TABLE retention_purge_checks RENAME TO missing;
+                         ALTER TABLE retention_guild_purge_queue RENAME removal_id TO missing",
+                    )
+                    .await;
+                }
+                // The gateway gives a return five seconds.
+                let back = cancel_guild_purge(pool, HELD, None);
+                let back = tokio::time::timeout(Duration::from_secs(3), back).await;
+                assert!(back.expect("the return does not wait").unwrap());
+                other.rollback().await.unwrap();
+                if !locked {
+                    execute(
+                        pool,
+                        "ALTER TABLE missing RENAME TO retention_purge_checks;
+                         ALTER TABLE retention_guild_purge_queue RENAME missing TO removal_id",
+                    )
+                    .await;
+                }
+                let kept: Vec<String> = sqlx::query_scalar(
+                    "SELECT to_jsonb(q)::text FROM retention_guild_purge_queue q",
+                )
+                .fetch_all(pool)
+                .await
+                .unwrap();
+                assert!(kept.len() == 1 && !kept[0].contains(HELD), "{kept:?}");
                 execute(
                     pool,
-                    "ALTER TABLE retention_purge_checks RENAME TO missing;
-                     ALTER TABLE retention_guild_purge_queue RENAME removal_id TO missing",
+                    "UPDATE retention_purge_checks SET due_at = due_at - interval '1 minute'",
                 )
                 .await;
+                assert_eq!(
+                    after_clean_runs(pool).await,
+                    alerts,
+                    "{looked} {left} {locked}"
+                );
             }
-            // The gateway gives a return five seconds.
-            let back = tokio::time::timeout(Duration::from_secs(3), cancel_guild_purge(pool, HELD));
-            assert!(back.await.expect("the return does not wait").unwrap());
-            assert!(gauge());
-            other.rollback().await.unwrap();
-            if !locked {
-                execute(
-                    pool,
-                    "ALTER TABLE missing RENAME TO retention_purge_checks;
-                     ALTER TABLE retention_guild_purge_queue RENAME missing TO removal_id",
-                )
-                .await;
-            }
-            assert_eq!(after_clean_runs(pool).await, alerts);
         }
     }
+    db.close().await.unwrap();
+}
+
+/// Then only the removal goes away. If a run had written it down, nobody knows whether
+/// the return was in time. If not, only the gauge says that an alert may be missing.
+#[tokio::test]
+async fn a_return_goes_through_if_it_can_leave_no_word() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    execute(
+        pool,
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN RAISE EXCEPTION ''refused''; END'",
+    )
+    .await;
+    for (looked, alerts) in [(true, vec![(1, 0)]), (false, vec![])] {
+        unseen_since(pool, looked, "-1 second").await;
+        two_bot_core::metrics::global().set_retention_alert_unrecorded(false);
+        execute(
+            pool,
+            "CREATE TRIGGER refuse BEFORE INSERT ON retention_guild_purge_queue
+             FOR EACH ROW EXECUTE FUNCTION refuse()",
+        )
+        .await;
+        assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
+        let metrics = two_bot_core::metrics::global().render(None);
+        assert!(metrics.contains("two_bot_retention_alert_unrecorded 1"));
+        assert!(!cancel_guild_purge(pool, HELD, None).await.unwrap());
+        execute(pool, "DROP TRIGGER refuse ON retention_guild_purge_queue").await;
+        assert_eq!(after_clean_runs(pool).await, alerts);
+    }
+    db.close().await.unwrap();
+}
+
+/// Its connection dies while the row is locked. The next one can still leave the word.
+#[tokio::test]
+async fn a_late_return_that_loses_its_connection_raises_one_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    unseen_since(pool, false, "-1 second").await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT FROM retention_guild_purge_queue FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let kill = async {
+        for tries in 0.. {
+            assert!(tries < 200, "the return never waited");
+            let killed: i64 = sqlx::query_scalar(
+                "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                     AND query LIKE '%DELETE FROM retention_guild_purge_queue%'",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if killed > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        held.rollback().await.unwrap();
+    };
+    let (back, ()) = tokio::join!(cancel_guild_purge(pool, HELD, None), kill);
+    assert!(back.unwrap());
+    assert_eq!(after_clean_runs(pool).await, [(0, 1)]);
+    db.close().await.unwrap();
+}
+
+/// The bot hears of a return only once it is up again. Discord says when it was.
+#[tokio::test]
+async fn a_return_counts_from_when_the_bot_joined() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    for looked in [true, false] {
+        for (joined, alerts) in [
+            (Some("2 minutes"), vec![]),
+            (Some("30 seconds"), vec![(0, 1)]),
+            (Some("80 hours"), vec![(0, 1)]),
+            (Some("-1 hour"), vec![(0, 1)]),
+            (None, vec![(0, 1)]),
+        ] {
+            unseen_since(pool, looked, "-1 minute").await;
+            let joined_at = sqlx::query_scalar("SELECT clock_timestamp() - $1::interval")
+                .bind(joined)
+                .fetch_one(pool)
+                .await
+                .unwrap();
+            assert!(cancel_guild_purge(pool, HELD, joined_at).await.unwrap());
+            assert_eq!(after_clean_runs(pool).await, alerts, "{looked} {joined:?}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
+/// The run is deleting the server's rows. The late return leaves another row in the queue
+/// for the same removal, and the run must not take that for the purge it did.
+#[tokio::test]
+async fn a_late_return_during_a_run_raises_one_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    const MEMBERS: &str = "SELECT count(*) FROM members";
+    execute(
+        pool,
+        "INSERT INTO members (guild_id, member_id)
+         VALUES ('555555555555555555', '444444444444444444')",
+    )
+    .await;
+    removed(pool, LEFT, "-1 minute").await;
+    let mut held = pool.begin().await.unwrap();
+    sqlx::query("SELECT FROM members FOR UPDATE")
+        .execute(&mut *held)
+        .await
+        .unwrap();
+    let returns = async {
+        for tries in 0.. {
+            assert!(tries < 200, "the run never reached the server's rows");
+            let parked: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event_type = 'Lock'
+                     AND starts_with(query, 'DELETE FROM members'))",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if parked {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(cancel_guild_purge(pool, LEFT, None).await.unwrap());
+        held.rollback().await.unwrap();
+    };
+    let (report, ()) = tokio::join!(run(pool), returns);
+    assert_eq!(
+        (report.guild_rows_purged, report.guild_purges_fenced),
+        (0, 1)
+    );
+    let kept: i64 = sqlx::query_scalar(MEMBERS).fetch_one(pool).await.unwrap();
+    assert_eq!(kept, 1);
+    assert_eq!(waiting(pool).await, [(0, 1)], "by the same run");
+    assert_eq!(after_clean_runs(pool).await, [(0, 1)], "no repeat");
     db.close().await.unwrap();
 }

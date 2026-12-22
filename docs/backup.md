@@ -399,7 +399,7 @@ databases, restore the ledger from a native database backup and keep the
 receiver's durable idempotency keys available while retrying delivery.
 It also preserves the destination's `retention_alerts` and `retention_purge_checks`.
 A restored purge gets a new `removal_id`, so nothing says that an alert covers it, and
-it raises its alert again.
+it raises its alert again. So does a row that a late return left in the queue.
 A replacement database starts without both tables, and the archive does not have them.
 Before you retire the old database, copy them with
 `pg_dump --data-only -t retention_alerts -t retention_purge_checks` and load that before

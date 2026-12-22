@@ -1826,7 +1826,7 @@ that is above 0:
 - `guild_purges_failed`: the purge hit an error or a schema gap, or the run
   [could not write it down](#alert-retention-alert-unrecorded) and did not try it.
 
-If all three are 0, the run finished the purge late or a return cancelled it. That
+If all three are 0, the run finished the purge late, or the server came back late. That
 purge has no queue row any more. A row for the same server belongs to a newer
 removal. Its only records are the log line and an alert in `retention_alerts` until
 that is delivered. Neither names the server. Save the line,
@@ -1871,9 +1871,10 @@ First response:
    is out of reach.
 3. Repair that. The next run raises the missing alert by itself.
 
-Never delete rows from `retention_purge_checks`. They are what the next run needs. If
-the run cannot write to that table either, it purges no server until it can. Member
-deletions and expiry go on.
+Never delete rows from `retention_purge_checks`, or queue rows that start with
+`returned:`. They are what the next run needs. If the run cannot write to
+`retention_purge_checks` either, it purges no server until it can. Member deletions and
+expiry go on.
 
 Escalate when the alert is still active after an hour.
 
@@ -3338,18 +3339,23 @@ that a purge finished, it undoes that purge. Both stay queued with their origina
 [Retention alert unrecorded](#alert-retention-alert-unrecorded) shows the first case
 and every alert that could not be stored.
 
-A bot that returns takes its purge out of the queue. In the same transaction it notes
-whether the 72 hours had passed, and the next run raises the alert for that. The return
-goes through without this note if the table is missing or locked.
+A bot that returns cancels its purge. The same single write leaves a row in the queue
+whose `guild_id` starts with `returned:late:` or `returned:in-time:`. It has a random
+name instead of the server. The next execute run raises the alert for a late one and
+deletes the row. No run purges anything for it. A server counts as back from the time at
+which Discord says that the bot joined, not from when the bot heard of it.
 
-An alert can be one too many. An answer that was lost counts as unconfirmed. A purge
-counts as late if its 72 hours are over by the next run and nothing says what became of
-it. It may have finished right before the bot stopped, or under an older build, or the
-return could not leave its note. Two runs at the same time can both raise an alert.
+If that write fails, the return deletes its queue row without a word and logs
+`retention return not noted`.
 
-One case raises none: no run ever wrote the purge down, the 72 hours passed, and the
-return could not leave its note. Only the Worker alerts and the log line
-`retention return not noted` with `late=true` show it.
+In an alert, `guild_purges_unconfirmed` also counts a purge when nobody can tell whether
+it met its deadline. Its 72 hours are over by then and it is gone, but no run and no
+return said when. The bot stopped right after it finished, or an older build purged or
+cancelled it, or the return could leave no word. An answer that was lost counts there
+too. Two runs at the same time can both raise an alert.
+
+One case raises none: no run ever wrote the purge down, and the return could leave no
+word. Only the Worker alert `retention_alert_unrecorded` and the log line show it.
 
 The job looks for alerts every minute. It repeats each one every minute until the
 receiver accepts it, and then deletes the row. A pass sends at most four, the longest
@@ -3427,6 +3433,13 @@ FROM retention_alerts ORDER BY created_at;
 Never send an alert by hand or put a deleted row back. Never change an ID, a count or
 `created_at`, and never change `enqueued_at` in the purge queue. The deadline stays 72
 hours after the removal.
+
+An older build cannot purge a row that starts with `returned:`. It counts it in
+`guild_purges_failed` in every run and touches no server for it. After a rollback, have
+the responsible person review the late ones
+(`SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id LIKE 'returned:late:%'`)
+and leave the rows for the newer build. If it does not come back, the Operator deletes
+the rows `LIKE 'returned:%'` after the review, with the usual approval.
 
 An archive restore keeps the `retention_alerts` and `retention_purge_checks` rows of the
 target. The restored purges raise their alerts again under new IDs, because their data

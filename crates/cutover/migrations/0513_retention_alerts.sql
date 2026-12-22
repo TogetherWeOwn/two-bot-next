@@ -9,7 +9,9 @@ CREATE TABLE retention_alerts (
     CHECK (guild_purges_unconfirmed > 0 OR guild_purges_overdue > 0)
 );
 
--- A random name for each removal, so that the table below needs no server.
+-- A random name for each removal, so that the table below needs no server. A return
+-- replaces its row by one whose guild_id is 'returned:late:' or 'returned:in-time:' and
+-- a random name. The next run deletes that.
 -- Rollback: older builds ignore this column and both tables.
 ALTER TABLE retention_guild_purge_queue
     ADD COLUMN removal_id UUID NOT NULL DEFAULT gen_random_uuid();
@@ -19,7 +21,7 @@ ALTER TABLE retention_guild_purge_queue
 -- outlives the queued purge until every alert that it calls for is stored.
 CREATE TABLE retention_purge_checks (
     removal_id UUID PRIMARY KEY,
-    -- Infinity once the purge finished, or was called off by a return, on time.
+    -- Once the purge finished: infinity if that was in time, -infinity if not.
     due_at TIMESTAMPTZ NOT NULL,
     finished BOOLEAN NOT NULL DEFAULT FALSE,
     -- Could the bot still have been in the server? 'asked' until the run stores its

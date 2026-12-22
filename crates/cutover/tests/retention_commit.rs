@@ -106,10 +106,13 @@ async fn alerts(pool: &PgPool) -> Vec<(i64, i64)> {
         .unwrap()
 }
 
-/// The server gets the COMMIT on time and finishes it an hour later.
+/// The database gets the COMMIT on time and finishes it an hour later. That makes one
+/// purge late, and a third was late before. If the bot stops, nobody knows when the
+/// commit ended.
 async fn a_commit_that_takes_an_hour(the_bot_stops: bool) {
     let Some(db) = database().await else { return };
     let pool = two_purges(&db).await;
+    removed(db.pool(), "666666666666666666", "-1 minute").await;
     execute(
         db.pool(),
         "CREATE FUNCTION clock.wait() RETURNS trigger LANGUAGE plpgsql AS
@@ -152,9 +155,10 @@ async fn a_commit_that_takes_an_hour(the_bot_stops: bool) {
     if the_bot_stops {
         run(&pool).await.unwrap();
     }
-    assert_eq!(alerts(db.pool()).await, [(0, 1)]);
+    let alert = if the_bot_stops { (1, 1) } else { (0, 2) };
+    assert_eq!(alerts(db.pool()).await, [alert]);
     run(&pool).await.unwrap();
-    assert_eq!(alerts(db.pool()).await, [(0, 1)], "no repeat");
+    assert_eq!(alerts(db.pool()).await, [alert], "no repeat");
     pool.close().await;
     db.close().await.unwrap();
 }
@@ -248,7 +252,7 @@ async fn a_return_wins_over_a_commit_that_has_not_arrived() {
         async move { run(&slow).await }
     });
     commit_is_held.await.unwrap();
-    let returned = cancel_guild_purge(db.pool(), ON_TIME);
+    let returned = cancel_guild_purge(db.pool(), ON_TIME, None);
     let returned = tokio::time::timeout(Duration::from_secs(5), returned).await;
     let_go.send(()).unwrap();
     let failure = task.await.unwrap().unwrap_err();

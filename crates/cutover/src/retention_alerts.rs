@@ -2,13 +2,12 @@
 //! names no server or member. A run writes down what it is about to ask before it asks
 //! it, and settles that in the statement that stores the alert. So if anything fails or
 //! stops in between, the next run raises the alert, even if the purge is gone by then.
-//! A return that takes the purge away notes whether it was in time.
+//! A return leaves a row in the queue that says whether it was in time and names no
+//! server. The next run settles and deletes it.
 //! The delivery job deletes an alert once the receiver has it.
 
-use sqlx::{Connection, PgConnection, PgPool};
+use sqlx::{PgConnection, PgPool};
 use time::OffsetDateTime;
-
-use two_bot_core::error_chain::db_cause;
 
 use crate::retention::DELETION_SLA_HOURS;
 
@@ -28,7 +27,7 @@ impl Checks {
         let asked = sqlx::query_scalar(
             "INSERT INTO retention_purge_checks AS known (removal_id, due_at, unconfirmed)
              SELECT removal_id, enqueued_at + make_interval(hours => $1::int), 'asked'
-             FROM retention_guild_purge_queue
+             FROM retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
              ON CONFLICT (removal_id) DO UPDATE SET
                  due_at = excluded.due_at,
                  unconfirmed = CASE known.unconfirmed
@@ -43,98 +42,69 @@ impl Checks {
     }
 
     /// Store what the run found out, and one alert if any of it is news. The alert's
-    /// counts are for the whole run. Call this right after the commit.
-    pub(crate) async fn settle(&self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
+    /// counts are for the whole run. `just_committed` means that the purges which this
+    /// run finished and which are late by now were late when they finished.
+    pub(crate) async fn settle(
+        &self,
+        conn: &mut PgConnection,
+        just_committed: bool,
+    ) -> Result<(), sqlx::Error> {
+        let asked = self.asked.as_deref().unwrap_or_default();
         // Say this first and on its own, or a failure below would leave these purges
-        // for a later run, which would find them late.
+        // for a later run, which could not tell when they finished.
         sqlx::query(
-            "UPDATE retention_purge_checks SET due_at = 'infinity'
-             WHERE finished AND due_at >= statement_timestamp()",
+            "UPDATE retention_purge_checks
+             SET due_at = CASE WHEN due_at < statement_timestamp()
+                          THEN '-infinity'::timestamptz ELSE 'infinity' END
+             WHERE finished AND isfinite(due_at)
+                 AND (due_at >= statement_timestamp() OR removal_id = ANY($1::text[]::uuid[]))",
         )
+        .bind(if just_committed { asked } else { &[] })
         .execute(&mut *conn)
         .await?;
-        // A return may be deleting a queue row right now. This takes no lock on the
-        // queue, so neither waits for the other. A purge that is gone, but neither
-        // finished nor noted as in time, is late.
+        // A return may be replacing a queue row right now. This locks no row of a server
+        // that still waits, so neither waits for the other. A purge that is past its
+        // deadline and gone without a word from a run or a return may have been late.
         sqlx::query(
-            "WITH found AS MATERIALIZED (
-                 SELECT known.removal_id, overdue_alerted,
-                        queue.removal_id IS NOT NULL AS queued,
-                        known.removal_id = ANY($1::text[]::uuid[]) AS held,
-                        unconfirmed = 'yes' OR (unconfirmed = 'asked'
-                            AND (known.removal_id = ANY($1::text[]::uuid[])
-                                 OR NOT known.removal_id = ANY($2::text[]::uuid[]))) AS doubted,
-                        due_at < statement_timestamp()
-                            AND (finished OR queue.removal_id IS NOT NULL
-                                 OR NOT overdue_alerted) AS late
-                 FROM retention_purge_checks AS known
-                 LEFT JOIN retention_guild_purge_queue AS queue USING (removal_id)
+            "WITH queue AS (
+                 SELECT removal_id, starts_with(guild_id, 'returned:') AS returned,
+                        starts_with(guild_id, 'returned:late:') AS returned_late
+                 FROM retention_guild_purge_queue
+             ), found AS MATERIALIZED (
+                 SELECT removal_id, returned, COALESCE(overdue_alerted, FALSE) AS overdue_alerted,
+                        removal_id = ANY($1::text[]::uuid[]) AS held,
+                        COALESCE(unconfirmed = 'yes' OR (unconfirmed = 'asked'
+                            AND (removal_id = ANY($1::text[]::uuid[])
+                                 OR NOT removal_id = ANY($2::text[]::uuid[]))), FALSE)
+                            OR (returned IS NULL AND NOT overdue_alerted AND isfinite(due_at)
+                                AND due_at < statement_timestamp()) AS doubted,
+                        CASE WHEN returned THEN returned_late
+                             WHEN NOT returned THEN due_at < statement_timestamp()
+                             ELSE due_at = '-infinity' END AS late
+                 FROM retention_purge_checks FULL JOIN queue USING (removal_id)
+                 WHERE due_at IS NOT NULL OR returned
              ), kept AS (
                  UPDATE retention_purge_checks AS known
                  SET unconfirmed = CASE WHEN doubted THEN 'alerted'
                          WHEN unconfirmed = 'asked' THEN 'no' ELSE unconfirmed END,
                      overdue_alerted = known.overdue_alerted OR late
-                 FROM found WHERE known.removal_id = found.removal_id AND queued
+                 FROM found WHERE known.removal_id = found.removal_id AND NOT returned
              ), closed AS (
-                 DELETE FROM retention_purge_checks AS known
-                 USING found WHERE known.removal_id = found.removal_id AND NOT queued
+                 DELETE FROM retention_purge_checks AS known USING found
+                 WHERE known.removal_id = found.removal_id AND returned IS NOT FALSE
+             ), taken AS (
+                 DELETE FROM retention_guild_purge_queue AS queue USING found
+                 WHERE queue.removal_id = found.removal_id AND found.returned
              )
              INSERT INTO retention_alerts (guild_purges_unconfirmed, guild_purges_overdue)
              SELECT count(*) FILTER (WHERE held OR doubted), count(*) FILTER (WHERE late)
              FROM found HAVING bool_or(doubted OR (late AND NOT overdue_alerted))",
         )
         .bind(&self.held)
-        .bind(self.asked.as_deref().unwrap_or_default())
+        .bind(asked)
         .execute(&mut *conn)
         .await?;
         Ok(())
-    }
-}
-
-/// A purge that a return took out of the queue.
-#[derive(sqlx::FromRow)]
-pub(crate) struct Returned {
-    removal_id: Option<String>,
-    due_at: OffsetDateTime,
-    late: bool,
-}
-
-impl Returned {
-    /// Note in the return's transaction whether it was in time, for [`Checks::settle`].
-    /// A failure must not stop the return. Without the note, the next run takes a purge
-    /// that an earlier one wrote down for late.
-    pub(crate) async fn note(&self, tx: &mut PgConnection) {
-        let noted: Result<(), sqlx::Error> = async {
-            let mut note = tx.begin().await?;
-            let write = if self.late {
-                sqlx::query(
-                    "INSERT INTO retention_purge_checks (removal_id, due_at, unconfirmed)
-                     VALUES ($1::uuid, $2, 'no')
-                     ON CONFLICT (removal_id) DO UPDATE SET due_at = excluded.due_at",
-                )
-                .bind(&self.removal_id)
-                .bind(self.due_at)
-            } else {
-                sqlx::query(
-                    "UPDATE retention_purge_checks SET due_at = 'infinity'
-                     WHERE removal_id = $1::uuid",
-                )
-                .bind(&self.removal_id)
-            };
-            write.execute(&mut *note).await?;
-            note.commit().await
-        }
-        .await;
-        if let Err(error) = noted {
-            if self.late {
-                two_bot_core::metrics::global().set_retention_alert_unrecorded(true);
-            }
-            tracing::warn!(
-                cause = db_cause(&error),
-                late = self.late,
-                "retention return not noted, the server is kept"
-            );
-        }
     }
 }
 

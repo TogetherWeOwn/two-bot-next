@@ -741,7 +741,7 @@ mod returns {
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
     const BYSTANDER: &str = "777777777777777777";
-    const CANCEL: &str = "DELETE FROM retention_guild_purge_queue";
+    const CANCEL: &str = "WITH returned AS";
     const DEQUEUE: &str = "WITH dequeued AS";
 
     // The lock is for the runtime tests, which count the job's log lines in one
@@ -768,6 +768,7 @@ mod returns {
         a_removed_server_is_purged_and_an_outage_removes_nothing
         a_return_before_the_run_is_kept
         a_return_while_the_bot_was_down_is_kept
+        a_return_that_the_bot_heard_of_too_late_counts_from_when_it_joined
         a_return_whose_cancellation_failed_is_kept_until_its_replay
         a_return_during_the_run_is_kept
         a_return_after_the_last_statement_is_kept
@@ -872,7 +873,8 @@ mod returns {
     /// Each queued server with the time of its removal.
     async fn queue(pool: &PgPool) -> Vec<(String, String)> {
         sqlx::query_as(
-            "SELECT guild_id, enqueued_at::text FROM retention_guild_purge_queue ORDER BY guild_id",
+            "SELECT guild_id, enqueued_at::text FROM retention_guild_purge_queue
+             WHERE NOT starts_with(guild_id, 'returned:') ORDER BY guild_id",
         )
         .fetch_all(pool)
         .await
@@ -1023,6 +1025,45 @@ mod returns {
         assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
         assert_eq!(queue(pool).await.len(), 0);
         stop(gateway, peer, db).await;
+    }
+
+    /// Both deadlines passed an hour ago, while the bot was down. [`GONE`] is purged late.
+    async fn a_return_that_the_bot_heard_of_too_late_counts_from_when_it_joined(guild: &str) {
+        for (joined, late) in [("2 hours", 1), ("30 minutes", 2)] {
+            let Some(db) = two_removals(guild).await else {
+                return;
+            };
+            let pool = db.pool();
+            let joined: String = sqlx::query_scalar(
+                "WITH removed AS (
+                     UPDATE retention_guild_purge_queue
+                     SET enqueued_at = enqueued_at - interval '73 hours')
+                 SELECT to_char((now() - $1::interval) AT TIME ZONE 'UTC',
+                                'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')",
+            )
+            .bind(joined)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            let (process, mut peer) = (Process::new(), Peer::new().await);
+            let gateway = process.connect(pool, &peer).await;
+            peer.authentication().await;
+            peer.send(ready_in(&peer, "session", &[guild])).await;
+            let mut back = at(create(2, false), guild);
+            back["d"]["joined_at"] = json!(joined);
+            peer.send(back).await;
+            wait_sequence(&gateway.store, 2).await;
+            process.retention(pool).await;
+            assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+            let alerts: Vec<(i64, i64)> = sqlx::query_as(
+                "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+            )
+            .fetch_all(pool)
+            .await
+            .unwrap();
+            assert_eq!(alerts, [(0, late)]);
+            stop(gateway, peer, db).await;
+        }
     }
 
     /// The queue row stays locked past the write deadline, so the gateway stops

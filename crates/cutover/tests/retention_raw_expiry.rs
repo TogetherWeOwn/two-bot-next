@@ -420,7 +420,7 @@ async fn a_dry_run_counts_each_capture_once_when_a_return_is_recorded_during_it(
         .await;
         handle_guild_delete(&pool, GUILD_A, None).await.unwrap();
         let look = |guilds: &[String]| -> HashSet<String> {
-            let cancel = cancel_guild_purge(&pool, GUILD_A);
+            let cancel = cancel_guild_purge(&pool, GUILD_A, None);
             tokio::task::block_in_place(|| Handle::current().block_on(cancel)).unwrap();
             guilds.iter().cloned().collect()
         };

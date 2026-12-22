@@ -525,7 +525,7 @@ async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
         .expect("the pass must reach the held row");
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
-            two_bot_cutover::retention::cancel_guild_purge(pool, DEPARTED),
+            two_bot_cutover::retention::cancel_guild_purge(pool, DEPARTED, None),
         )
         .await;
         held.rollback().await.unwrap();

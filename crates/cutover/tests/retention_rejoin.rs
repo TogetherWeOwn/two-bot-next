@@ -181,7 +181,7 @@ async fn rejoin_then_restart(db: &TestDatabase, guild: &str) {
     let mut attempts = JoinSet::new();
     for _ in 0..REJOIN_ATTEMPTS {
         let (pool, guild) = (pool.clone(), guild.to_owned());
-        attempts.spawn(async move { cancel_guild_purge(&pool, &guild).await });
+        attempts.spawn(async move { cancel_guild_purge(&pool, &guild, None).await });
     }
     let results = attempts.join_all().await;
     let timed_out = results.iter().filter(|result| result.is_err()).count();
@@ -298,7 +298,7 @@ async fn second_removal_at_the_time_of(listed: usize) {
     let pass = start_pass(pool);
     parked(pool, "DELETE FROM members").await;
 
-    assert!(cancel_guild_purge(pool, returning).await.unwrap());
+    assert!(cancel_guild_purge(pool, returning, None).await.unwrap());
     sqlx::query(
         "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
          VALUES ($1, $2::timestamptz)",
@@ -367,7 +367,7 @@ async fn racing_rejoins_keep_everything_or_nothing() {
         let pool = pool.clone();
         races.spawn(async move {
             tokio::time::sleep(delay).await;
-            let kept = cancel_guild_purge(&pool, &guild).await.unwrap();
+            let kept = cancel_guild_purge(&pool, &guild, None).await.unwrap();
             (guild, kept)
         });
     }
@@ -399,7 +399,7 @@ async fn a_rejoin_after_the_purge_committed_cancels_nothing() {
     let guilds = queue_batch(pool).await;
     let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
     assert_eq!(report.guild_rows_purged, BATCH * ROWS_PER_GUILD);
-    assert!(!cancel_guild_purge(pool, &guilds[0]).await.unwrap());
+    assert!(!cancel_guild_purge(pool, &guilds[0], None).await.unwrap());
     assert_eq!(rows(pool, &guilds[0]).await, 0);
     db.close().await.unwrap();
 }

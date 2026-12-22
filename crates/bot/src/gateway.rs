@@ -1299,12 +1299,15 @@ async fn retention_lifecycle(store: &GatewaySessionStore, event: &Event) -> Opti
                 .map(|_| ())
         }
         Event::GuildCreate(created) => {
-            if matches!(
-                created.as_ref(),
-                twilight_model::gateway::payload::incoming::GuildCreate::Available(_)
-            ) {
-                let guild_id = created.id().get().to_string();
-                two_bot_cutover::retention::cancel_guild_purge(pool, &guild_id)
+            if let twilight_model::gateway::payload::incoming::GuildCreate::Available(guild) =
+                created.as_ref()
+            {
+                let guild_id = guild.id.get().to_string();
+                let joined_at = guild.joined_at.and_then(|at| {
+                    let nanos = i128::from(at.as_micros()) * 1_000;
+                    time::OffsetDateTime::from_unix_timestamp_nanos(nanos).ok()
+                });
+                two_bot_cutover::retention::cancel_guild_purge(pool, &guild_id, joined_at)
                     .await
                     .map(|_| ())
             } else {
