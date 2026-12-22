@@ -10,6 +10,7 @@ proptest! {
 
     #[test]
     fn a_signed_reason_fits_and_a_short_one_is_whole(
+        secret in "[a-z]{8,32}",
         guild in 1u64..,
         actor in 1u64..,
         key in "[a-z0-9-]{1,40}",
@@ -18,7 +19,7 @@ proptest! {
     ) {
         let reason: String = reason.into_iter().collect();
         let sign = |reason: &str| moderation_audit_reason(
-            Some("example"), &guild.to_string(), &key, action, &actor.to_string(), reason,
+            Some(&secret), &guild.to_string(), &key, action, &actor.to_string(), reason,
         );
         let marker = sign("");
         let signed = sign(&reason);
