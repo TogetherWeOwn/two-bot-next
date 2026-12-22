@@ -78,7 +78,7 @@ impl Checks {
                                  OR NOT removal_id = ANY($2::text[]::uuid[]))), FALSE)
                             OR (returned IS NULL AND NOT overdue_alerted AND isfinite(due_at)
                                 AND due_at < statement_timestamp()) AS doubted,
-                        CASE WHEN returned THEN returned_late
+                        CASE WHEN returned THEN returned_late AND overdue_alerted IS NOT TRUE
                              WHEN NOT returned THEN due_at < statement_timestamp()
                              ELSE due_at = '-infinity' END AS late
                  FROM retention_purge_checks FULL JOIN queue USING (removal_id)

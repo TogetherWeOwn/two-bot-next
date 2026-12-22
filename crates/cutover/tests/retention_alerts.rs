@@ -91,6 +91,16 @@ async fn each_new_problem_raises_one_alert() {
     assert_eq!(raised(pool).await, [(0, 1)]);
     removed(pool, HELD, "71 hours").await;
     assert_eq!(raised(pool).await, [(1, 0)], "a new removal is new");
+
+    due_in(pool, HELD, "-1 minute").await;
+    assert_eq!(raised(pool).await, [(1, 1)]);
+    assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
+    removed(pool, HELD, "71 hours").await;
+    assert_eq!(
+        raised(pool).await,
+        [(1, 0)],
+        "the old breach is not counted again"
+    );
     db.close().await.unwrap();
 }
 
