@@ -159,10 +159,9 @@ async fn parked(pool: &PgPool, statement: &str) -> i32 {
     .expect("the pass must reach the held row")
 }
 
-/// Deliver the rejoin several times at once on a new pool, then close the pool
-/// as a bot restart would. Timed out attempts are expected to fail.
-async fn rejoin_then_restart(db: &TestDatabase, guild: &str) {
-    let pool = PgPoolOptions::new()
+/// A new pool whose statements give up long before the held pass moves on.
+async fn impatient_pool(db: &TestDatabase) -> PgPool {
+    PgPoolOptions::new()
         .max_connections(REJOIN_ATTEMPTS as u32)
         .connect_with(
             db.pool()
@@ -172,7 +171,13 @@ async fn rejoin_then_restart(db: &TestDatabase, guild: &str) {
                 .options([("statement_timeout", REJOIN_TIMEOUT)]),
         )
         .await
-        .unwrap();
+        .unwrap()
+}
+
+/// Deliver the rejoin several times at once on a new pool, then close the pool
+/// as a bot restart would. Timed out attempts are expected to fail.
+async fn rejoin_then_restart(db: &TestDatabase, guild: &str) {
+    let pool = impatient_pool(db).await;
     let mut attempts = JoinSet::new();
     for _ in 0..REJOIN_ATTEMPTS {
         let (pool, guild) = (pool.clone(), guild.to_owned());
@@ -233,6 +238,34 @@ async fn a_rejoin_after_its_rows_were_deleted_but_not_committed_keeps_its_data()
         (BATCH - 2) * ROWS_PER_GUILD,
         "every server that stayed away is purged in the same pass"
     );
+    assert_eq!(queued(pool).await, Vec::<String>::new());
+    db.close().await.unwrap();
+}
+
+/// The second removal is a new purge request. It must not let the running pass
+/// finish the purge that the rejoin cancelled.
+#[tokio::test]
+async fn a_server_removed_again_during_the_pass_waits_for_the_next_pass() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let guilds = queue_batch(pool).await;
+    let returning = &guilds[0];
+    let held = hold_in_last_purge(pool, &guilds).await;
+    let pass = start_pass(pool);
+    parked(pool, "DELETE FROM members").await;
+
+    rejoin_then_restart(&db, returning).await;
+    let impatient = impatient_pool(&db).await;
+    let removed_again = handle_guild_delete(&impatient, returning, None).await;
+    eprintln!("second removal recorded: {}", removed_again.is_ok());
+    impatient.close().await;
+    held.rollback().await.unwrap();
+    pass.await.unwrap().unwrap();
+    assert_eq!(rows(pool, returning).await, ROWS_PER_GUILD);
+    assert_eq!(queued(pool).await, [returning.as_str()]);
+
+    let report = run_retention(pool, RetentionMode::Execute).await.unwrap();
+    assert_eq!(report.guild_rows_purged, ROWS_PER_GUILD);
     assert_eq!(queued(pool).await, Vec::<String>::new());
     db.close().await.unwrap();
 }

@@ -492,16 +492,20 @@ async fn runtime_reports_a_purge_that_a_rejoin_cancelled_during_the_run() {
         .await
         .unwrap();
     let rejoin = async {
-        loop {
-            let parked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND starts_with(query, 'DELETE FROM members'))")
-                .fetch_one(pool)
-                .await
-                .unwrap();
-            if parked {
-                break;
+        tokio::time::timeout(Duration::from_secs(4), async {
+            loop {
+                let parked: bool = sqlx::query_scalar("SELECT EXISTS (SELECT FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND starts_with(query, 'DELETE FROM members'))")
+                    .fetch_one(pool)
+                    .await
+                    .unwrap();
+                if parked {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
             }
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
+        })
+        .await
+        .expect("the pass must reach the held row");
         let _ = tokio::time::timeout(
             Duration::from_secs(2),
             two_bot_cutover::retention::cancel_guild_purge(pool, DEPARTED),
