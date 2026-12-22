@@ -218,12 +218,13 @@ carries settings. A `release` uploads staging at pool 0, starts no player and
 skips it.
 
 `Refusing music qualify: production does not serve one readable Discord app ID`
-means that this variable is missing, repeated, or stored as a secret, whose value
-Cloudflare never returns. `music.wrangler.toml` does not declare it, and a release
-removes a plain-text variable that the file does not declare. So these runs stay
-refused until a reviewed change adds the ID to `[env.production.vars]`. Get the ID
-from Discord, with the token that production uses. Do not take it from a token's
-name. If a secret with that name exists, Wrangler warns and then replaces it.
+means that this variable is missing, repeated, not a possible Discord ID, or
+stored as a secret, whose value Cloudflare never returns. `music.wrangler.toml`
+does not declare it, and a release removes a plain-text variable that the file
+does not declare. So these runs stay refused until a reviewed change adds the ID
+to `[env.production.vars]`. Get the ID from Discord, with the token that
+production uses. Do not take it from a token's name. If a secret with that name
+exists, Wrangler warns and then replaces it.
 
 The check compares what production declares. It does not prove that production's
 stored token belongs to that app, and it cannot see an upload made outside these

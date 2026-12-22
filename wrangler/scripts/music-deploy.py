@@ -552,6 +552,11 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
                       "which does not show that they exited; see TWO Music in docs/production-deploy.md")
 
 
+def is_discord_id(value: object) -> bool:
+    """Whether this is 17 to 20 digits, as Discord writes an ID, that fit in its unsigned 64 bits."""
+    return isinstance(value, str) and DISCORD_ID.fullmatch(value) is not None and int(value) < 2 ** 64
+
+
 def script_settings(response) -> dict:
     """A Worker's settings, shaped like a version, if the whole answer says that Cloudflare served them; otherwise empty."""
     payload = complete_json(response)
@@ -614,7 +619,7 @@ def production_apps(holds: int) -> tuple[int, list[str]] | None:
     for slot in range(1, holds + 1):
         found = [b for b in version_bindings(version) or [] if b.get("name") == f"MUSIC_BOT_APP_{slot}"]
         app = found[0].get("text") if len(found) == 1 and found[0].get("type") == "plain_text" else None
-        if not isinstance(app, str) or not DISCORD_ID.fullmatch(app):
+        if not is_discord_id(app):
             raise Refused(f"production does not serve one readable Discord app ID for music slot {slot}")
         apps.append(app)
     return pool, apps
@@ -632,7 +637,7 @@ def discord_app(token: str) -> str:
             app = complete_json(response).get("id")
     except (OSError, ValueError, AttributeError, RecursionError, HTTPException):
         app = None
-    if not isinstance(app, str) or not DISCORD_ID.fullmatch(app):
+    if not is_discord_id(app):
         raise Refused("Discord did not say which app a staging music token belongs to")
     return app
 
