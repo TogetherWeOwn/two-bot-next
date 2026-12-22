@@ -1091,17 +1091,25 @@ impl TicketRuntime {
             }
             OpenResult::Refused(OpenDecision::Reserve) => return Err(Failure::InvalidEvidence),
         };
+        let notice = match self.cutover.active_at(OffsetDateTime::now_utc()) {
+            Some(_) => TranscriptNotice::TwoYears,
+            None => TranscriptNotice::NinetyDays,
+        };
+        self.store.choose_notice(&ticket.id, notice).await?;
         let channel = match self
             .executor
-            .create_ticket_channel(&TicketChannelRequest {
-                guild_id: &config.guild_id,
-                category_id: &config.category_id,
-                staff_role_id: &config.staff_role_id,
-                bot_id: &bot_id,
-                opener_id: opener,
-                username,
-                reservation_id: &ticket.id,
-            })
+            .create_ticket_channel(
+                &TicketChannelRequest {
+                    guild_id: &config.guild_id,
+                    category_id: &config.category_id,
+                    staff_role_id: &config.staff_role_id,
+                    bot_id: &bot_id,
+                    opener_id: opener,
+                    username,
+                    reservation_id: &ticket.id,
+                },
+                notice,
+            )
             .await
         {
             Ok(channel) => channel,
@@ -1130,12 +1138,6 @@ impl TicketRuntime {
             }
         };
         self.store.record_channel(&ticket.id, &channel).await?;
-        let notice = match self.cutover.active_at(OffsetDateTime::now_utc()) {
-            Some(_) => TranscriptNotice::TwoYears,
-            None => TranscriptNotice::NinetyDays,
-        };
-        // Before the post, so a crash never leaves a posted notice unrecorded.
-        self.store.record_notice(&ticket.id, notice).await?;
         self.store.activate(&ticket.id, &channel).await?;
         let controls = TicketMessage::Controls {
             opener_id: opener,
@@ -1148,6 +1150,9 @@ impl TicketRuntime {
             self.cleanup(&ticket.id, &channel).await?;
             return Err(error.into());
         }
+        self.store
+            .record_delivered_notice(&ticket.id, notice)
+            .await?;
         Ok(format!("Your ticket is ready: <#{channel}>."))
     }
 
@@ -1179,14 +1184,14 @@ impl TicketRuntime {
         }
     }
 
-    /// Return the period this ticket was promised, after reading its channel.
-    /// After a rollback, an older release can post its own 90-day controls in a
-    /// ticket that was told two years, and records nothing. This release reads
-    /// the channel before it states two years again, so the newest controls
-    /// settle the period, however many messages follow them.
-    async fn settle_notice(&self, ticket: &Ticket, channel: &str) -> Result<TranscriptNotice> {
-        if ticket.promised() == TranscriptNotice::NinetyDays {
-            return Ok(TranscriptNotice::NinetyDays);
+    /// Compare a two-year record with the channel. Controls there prove what the
+    /// opener was told, even when Discord's answer to the post was lost. The
+    /// newest ones decide, because this release reads the channel before it
+    /// states two years again. A channel without controls proves nothing, so the
+    /// record stays as it is.
+    async fn settle_notice(&self, ticket: &Ticket, channel: &str) -> Result<Ticket> {
+        if ticket.notice.wording() == TranscriptNotice::NinetyDays {
+            return Ok(ticket.clone());
         }
         let bot = self.bot_id()?;
         let mut before = None;
@@ -1199,15 +1204,15 @@ impl TicketRuntime {
                     100,
                 )
                 .await?;
-            match stated_notice(&bot, &page)? {
-                Some(TranscriptNotice::NinetyDays) => {
-                    let shorter = TranscriptNotice::NinetyDays;
-                    self.store.record_notice(&ticket.id, shorter).await?;
-                    return Ok(shorter);
-                }
-                Some(TranscriptNotice::TwoYears) => return Ok(TranscriptNotice::TwoYears),
-                None if page.len() < 100 => return Ok(TranscriptNotice::TwoYears),
-                None => {}
+            if let Some(stated) = stated_notice(&bot, &page)? {
+                let settled = self
+                    .store
+                    .record_delivered_notice(&ticket.id, stated)
+                    .await?;
+                return Ok(settled);
+            }
+            if page.len() < 100 {
+                return Ok(ticket.clone());
             }
             let mut oldest = u64::MAX;
             for message in &page {
@@ -1243,7 +1248,10 @@ impl TicketRuntime {
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingHistoryAccess)))?;
         member_overwrite(&doc, &ticket.opener_id)
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingOpenerAccess)))?;
-        let notice = self.settle_notice(ticket, channel).await?;
+        // Without proof of delivery the period is unknown. Recovery posts the
+        // notice again, and then the ticket can close.
+        let settled = self.settle_notice(ticket, channel).await?;
+        let notice = settled.notice.promised().ok_or(Failure::InvalidEvidence)?;
         let ticket = self
             .store
             .begin_close(&ticket.id, now_millis_for_test())
@@ -1760,7 +1768,7 @@ impl TicketRuntime {
         {
             return Err(Failure::InvalidEvidence);
         }
-        let notice = self.settle_notice(ticket, channel).await?;
+        let notice = self.settle_notice(ticket, channel).await?.notice.wording();
         let messages = self
             .executor
             .fetch_channel_messages(channel, None, 50)
@@ -1781,6 +1789,9 @@ impl TicketRuntime {
                     notice,
                 },
             )
+            .await?;
+        self.store
+            .record_delivered_notice(&ticket.id, notice)
             .await?;
         Ok(())
     }

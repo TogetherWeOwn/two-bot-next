@@ -94,7 +94,7 @@ fn recovery_ticket(id: u64) -> Ticket {
         created_at: id as i64,
         closing_started_at: None,
         closed_at: None,
-        notice: None,
+        notice: NoticeRecord::Unrecorded,
     }
 }
 

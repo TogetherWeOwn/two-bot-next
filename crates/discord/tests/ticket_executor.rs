@@ -36,7 +36,7 @@ async fn uncertain_creates_are_never_automatically_retried() {
     ] {
         let mock = MockRest::start(vec![], response).await;
         let error = executor(&mock)
-            .create_ticket_channel(&channel())
+            .create_ticket_channel(&channel(), TranscriptNotice::NinetyDays)
             .await
             .unwrap_err();
         assert!(!error.is_safe_pre_mutation());
@@ -51,7 +51,7 @@ async fn everyone_cannot_be_configured_as_staff() {
     let mut input = channel();
     input.staff_role_id = input.guild_id;
     assert!(executor(&mock)
-        .create_ticket_channel(&input)
+        .create_ticket_channel(&input, TranscriptNotice::NinetyDays)
         .await
         .unwrap_err()
         .is_safe_pre_mutation());

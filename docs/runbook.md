@@ -2638,12 +2638,23 @@ After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected
 
 Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort. Investigate repeated `moderation_retention_failed` warnings for timestamp parsing errors or lock contention.
 
-Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect, and `tickets.transcript_notice` records it. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
+Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect. `tickets.transcript_notice` says `2 years unconfirmed` until Discord accepts that notice or the channel shows it, and `2 years` from then on. An unconfirmed ticket does not close. Recovery reads its channel and posts the notice again if it is missing. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
 
-Releases before migration `0514` do not read that column, and can post their own 90-day notice in a two-year ticket. If you roll back to one:
+Before you deploy migration `0514`, count what its first cleanup will delete. Use a login that belongs only to `two_bot_migrator_ro`. The query runs in a read-only transaction and prints no server, ticket or member:
 
-- Keep `V12_EFFECTIVE_AT` set. Tickets no longer depend on it, but every other cohort does.
-- Expect some two-year tickets to refuse to close. The database refuses a close that could break a promise: the transcript shows a 90-day notice, or it was cut short at 1,000 messages or 200,000 characters. That release reopens the ticket after 15 to 20 minutes. Close it after you roll forward. Do not delete the channel by hand, because it holds the only proof of the period.
+```sh
+PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f sql/ticket_transcript_preflight.sql
+```
+
+- `previously_due` transcripts were saved before v12. The current release already deletes these on time, so anything overdue here is an existing cleanup fault.
+- `newly_affected` transcripts were promised 90 days, and the current release would keep them for two years. `earliest_deadline` is the first promise it breaks. Anything overdue is already past its 90 days, and the first cleanup deletes it.
+
+Releases before migration `0514` do not read that column. They post their own 90-day notice only in a channel whose topic is exactly `two-ticket:<id>`. A two-year channel's topic is `two-ticket:v2:<id>`, so those releases cannot shorten its promise. If you roll back to one:
+
+- Keep `V12_EFFECTIVE_AT` set. Without it, that release tells staff `90 days` when they close a two-year ticket, and every other cohort returns to its earlier expiry. With it, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.
+- Do not edit a ticket channel's topic. It is what keeps that release from posting there.
+- Expect `ticket recovery deferred` warnings for two-year tickets. That release cannot repost their buttons, finish an interrupted opening or delete the channel of a failed one. The next release does.
+- Expect some two-year tickets to refuse to close. The database refuses a close that could break a promise: delivery of the notice is unconfirmed, the transcript shows a 90-day notice, or it was cut short at 1,000 messages or 200,000 characters. That release reopens the ticket after 15 to 20 minutes. Close it after you roll forward. Do not delete the channel by hand, because it can hold the only proof of the period.
 - Roll forward before `2027-03-02T10:21:42Z`. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
 - Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
 

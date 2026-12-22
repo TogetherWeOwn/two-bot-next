@@ -6,9 +6,10 @@
 //! during a rolling upgrade and after a rollback.
 
 use sqlx::{postgres::PgPoolOptions, PgPool};
-use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
+use two_bot_core::funnel::{format_iso_millis, now_millis_for_test, parse_iso_millis};
 use two_bot_core::tickets::{
-    format_transcript, TicketStatus, TranscriptMessage, TranscriptNotice, TranscriptSnapshot,
+    format_transcript, NoticeRecord, TicketStatus, TranscriptMessage, TranscriptNotice,
+    TranscriptSnapshot,
 };
 use two_bot_cutover::retention::{handle_guild_delete, run_retention, RetentionMode};
 use two_bot_cutover::tickets::TicketStore;
@@ -57,12 +58,21 @@ fn said(content: &str) -> TranscriptSnapshot {
     }])
 }
 
-/// An open ticket in its own channel, with the notice Discord accepted.
-async fn open(tickets: &TicketStore, id: &str, notice: Option<TranscriptNotice>) {
+/// An open ticket in its own channel, before Discord accepted its notice.
+async fn choose(tickets: &TicketStore, id: &str, notice: TranscriptNotice) {
     tickets.reserve(id, id, 0, 0).await.unwrap();
+    tickets.choose_notice(id, notice).await.unwrap();
     tickets.activate(id, id).await.unwrap();
+}
+
+/// An open ticket whose notice Discord accepted. `None` is an older release's.
+async fn open(tickets: &TicketStore, id: &str, notice: Option<TranscriptNotice>) {
     if let Some(notice) = notice {
-        tickets.record_notice(id, notice).await.unwrap();
+        choose(tickets, id, notice).await;
+        tickets.record_delivered_notice(id, notice).await.unwrap();
+    } else {
+        tickets.reserve(id, id, 0, 0).await.unwrap();
+        tickets.activate(id, id).await.unwrap();
     }
 }
 
@@ -183,7 +193,8 @@ async fn the_rollout_boundary_is_the_notice_and_not_the_open_or_close_date() {
     let Some(db) = database().await else { return };
     let tickets = store(db.pool(), GUILD);
     old_release_open(db.pool(), "before", at("2027-01-10T09:00:00.000Z")).await;
-    assert_eq!(tickets.get("before").await.unwrap().unwrap().notice, None);
+    let before = tickets.get("before").await.unwrap().unwrap();
+    assert_eq!(before.notice, NoticeRecord::Unrecorded);
     open(&tickets, "after", Some(TwoYears)).await;
     let closed = at("2027-12-01T00:00:00.000Z");
     close(&tickets, "before", closed, said(OLD_NOTICE)).await;
@@ -244,10 +255,10 @@ async fn a_rollback_neither_removes_two_year_transcripts_early_nor_rewrites_a_pr
     db.close().await.unwrap();
 }
 
-/// After a restart the old release posts its 90-day controls again when the
-/// first ones are out of its view. Its close then deletes the channel, so a
-/// transcript that shows that notice, or that was cut short, must not settle a
-/// two-year ticket. Refusing it keeps the ticket for the next release.
+/// The old release's close deletes the channel, and with it the only proof of
+/// what the opener was told. A transcript cannot settle a two-year ticket when
+/// it shows a 90-day notice, was cut short, or belongs to a notice whose
+/// delivery is unproven. Refusing it keeps the ticket for the next release.
 #[tokio::test]
 async fn an_old_release_cannot_close_a_two_year_ticket_it_may_have_told_90_days() {
     let Some(db) = database().await else { return };
@@ -257,12 +268,17 @@ async fn an_old_release_cannot_close_a_two_year_ticket_it_may_have_told_90_days(
         content: "hello\n[transcript truncated]".into(),
         message_count: 1000,
     };
-    for (id, snapshot, notice) in [
-        ("reposted", said(OLD_NOTICE), NinetyDays),
-        ("cut", cut.clone(), NinetyDays),
-        ("cut-2y", cut.clone(), TwoYears),
+    for (id, confirmed, snapshot, notice) in [
+        ("reposted", true, said(OLD_NOTICE), NinetyDays),
+        ("cut", true, cut.clone(), NinetyDays),
+        ("cut-2y", true, cut.clone(), TwoYears),
+        ("unconfirmed", false, said("hello"), NinetyDays),
+        ("unconfirmed-2y", false, said("hello"), TwoYears),
     ] {
-        open(&tickets, id, Some(TwoYears)).await;
+        choose(&tickets, id, TwoYears).await;
+        if confirmed {
+            tickets.record_delivered_notice(id, TwoYears).await.unwrap();
+        }
         let begun = tickets.begin_close(id, closed - 1).await.unwrap();
         let refused = old_release_close(db.pool(), id, closed, snapshot.clone()).await;
         let code = refused.unwrap_err().into_database_error().unwrap();
@@ -271,7 +287,7 @@ async fn an_old_release_cannot_close_a_two_year_ticket_it_may_have_told_90_days(
 
         // That release reopens the ticket. The next one reads the channel.
         tickets.reopen_interrupted(id, closed - 1).await.unwrap();
-        tickets.record_notice(id, notice).await.unwrap();
+        tickets.record_delivered_notice(id, notice).await.unwrap();
         close(&tickets, id, closed + DAY, snapshot).await;
         let last = match notice {
             NinetyDays => closed + 91 * DAY - 1,
@@ -395,25 +411,166 @@ async fn guild_fence_member_erasure_and_server_cleanup_ignore_the_notice() {
     db.close().await.unwrap();
 }
 
+/// Choosing two years is not a promise. Nothing saves a transcript, and so
+/// nothing sets a deadline, until the notice is known to have arrived.
 #[tokio::test]
-async fn a_recorded_notice_only_ever_shortens_and_unknown_values_are_refused() {
+async fn an_unconfirmed_notice_saves_no_transcript_in_any_release() {
     let Some(db) = database().await else { return };
     let tickets = store(db.pool(), GUILD);
-    open(&tickets, "ticket", Some(TwoYears)).await;
+    let closed = at("2027-01-10T00:00:00.000Z");
+    choose(&tickets, "ticket", TwoYears).await;
+    let begun = tickets.begin_close("ticket", closed - 1).await.unwrap();
+    assert_eq!(begun.notice, NoticeRecord::TwoYearsUnconfirmed);
+    let saved = tickets
+        .save_transcript("ticket", closed - 1, closed, said("hello"))
+        .await;
+    assert!(saved.is_err());
+    for purge_after in [closed + 90 * DAY, TwoYears.deadline(closed)] {
+        let saved = sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, content, message_count, created_at, purge_after) VALUES ('ticket', $1, 'ticket', 'ticket', 'hello', 1, $2, $3)")
+            .bind(GUILD).bind(format_iso_millis(closed)).bind(format_iso_millis(purge_after))
+            .execute(db.pool()).await;
+        let code = saved.unwrap_err().into_database_error().unwrap();
+        assert_eq!(code.code().as_deref(), Some("55000"));
+    }
+    assert_eq!(tickets.get("ticket").await.unwrap().unwrap(), begun);
+    assert!(!tickets.transcript_exists("ticket").await.unwrap());
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_delivered_notice_only_ever_shortens_and_unknown_values_are_refused() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    choose(&tickets, "ticket", TwoYears).await;
     for (posted, kept) in [
-        (TwoYears, TwoYears),
-        (NinetyDays, NinetyDays),
-        (TwoYears, NinetyDays),
+        (TwoYears, NoticeRecord::TwoYears),
+        (NinetyDays, NoticeRecord::NinetyDays),
+        (TwoYears, NoticeRecord::NinetyDays),
     ] {
-        let ticket = tickets.record_notice("ticket", posted).await.unwrap();
-        assert_eq!(ticket.notice, Some(kept));
+        let ticket = tickets
+            .record_delivered_notice("ticket", posted)
+            .await
+            .unwrap();
+        assert_eq!(ticket.notice, kept);
         assert_eq!(tickets.get("ticket").await.unwrap().unwrap(), ticket);
     }
+    // A ticket that is already open keeps the notice it was opened with.
+    assert!(tickets.choose_notice("ticket", TwoYears).await.is_err());
     assert!(
         sqlx::query("UPDATE tickets SET transcript_notice = '3 years'")
             .execute(db.pool())
             .await
             .is_err()
     );
+    db.close().await.unwrap();
+}
+
+/// One line per group: transcripts, earliest deadline in whole days from now,
+/// and how many are overdue.
+async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<String, String> {
+    let file = include_str!("../../../sql/ticket_transcript_preflight.sql");
+    let file = file.replace("ROLLBACK;", &format!("{write}\nROLLBACK;"));
+    let options = db.pool().connect_options();
+    let v12 = format_iso_millis(now_millis_for_test() - v12_days_ago * DAY);
+    let mut psql = tokio::process::Command::new("psql")
+        .args(["-X", "-q", "-A", "-t", "-w", "-v"])
+        .arg(format!("v12_effective_at={v12}"))
+        .env("PGHOST", options.get_host())
+        .env("PGPORT", options.get_port().to_string())
+        .env("PGUSER", options.get_username())
+        .env("PGDATABASE", options.get_database().unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("run the preflight with the CI PostgreSQL client");
+    let mut stdin = psql.stdin.take().unwrap();
+    tokio::io::AsyncWriteExt::write_all(&mut stdin, file.as_bytes())
+        .await
+        .unwrap();
+    drop(stdin);
+    let out = psql.wait_with_output().await.unwrap();
+    if !out.status.success() {
+        return Err(String::from_utf8(out.stderr).unwrap());
+    }
+    let lines = String::from_utf8(out.stdout).unwrap();
+    let lines = lines.lines().map(|line| {
+        let [group, transcripts, earliest, overdue] = line.split('|').collect::<Vec<_>>()[..]
+        else {
+            panic!("{line}")
+        };
+        let days = parse_iso_millis(earliest).map(|at| {
+            (at - now_millis_for_test() + DAY / 2)
+                .div_euclid(DAY)
+                .to_string()
+        });
+        let days = days.unwrap_or_else(|| "-".into());
+        format!("{group} {transcripts} {days} {overdue}")
+    });
+    Ok(lines.collect::<Vec<_>>().join("\n"))
+}
+
+/// The preflight separates transcripts that the old release already deletes
+/// from those only the corrected rule deletes, and it counts what the next
+/// cleanup removes. It writes nothing and names nobody.
+#[tokio::test]
+async fn the_preflight_counts_what_cleanup_will_delete_without_writing() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let now = now_millis_for_test();
+    for (days_ago, notice) in [
+        (101, None),
+        (95, Some(NinetyDays)),
+        (89, None),
+        (10, None),
+        (95, Some(TwoYears)),
+        (800, Some(TwoYears)),
+    ] {
+        let told = notice.map_or("unrecorded", TranscriptNotice::period);
+        let id = format!("{told}, {days_ago} days ago");
+        open(&tickets, &id, notice).await;
+        close(&tickets, &id, now - days_ago * DAY, said("hello")).await;
+    }
+    // Without a stored close time, the capture's own deadline counts.
+    sqlx::query(
+        "UPDATE tickets SET status = 'closing', closed_at = NULL WHERE id = 'unrecorded, 89 days ago'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    // Two years are 730 or 731 days, whatever day this test runs.
+    let left = |days_ago| (TwoYears.deadline(now - days_ago * DAY) - now).div_euclid(DAY);
+    let ended = left(800);
+    let long_ago = format!("previously_due 1 -11 1\nnewly_affected 3 -5 1\ntwo_years 2 {ended} 1");
+    let recent = format!("previously_due 3 -11 2\nnewly_affected 1 80 0\ntwo_years 2 {ended} 1");
+    assert_eq!(preflight(&db, 100, "").await.unwrap(), long_ago);
+    assert_eq!(preflight(&db, 50, "").await.unwrap(), recent);
+
+    for write in [
+        "DELETE FROM public.ticket_transcripts;",
+        "UPDATE public.tickets SET transcript_notice = NULL;",
+    ] {
+        let refused = preflight(&db, 50, write).await.unwrap_err();
+        assert!(refused.contains("read-only transaction"), "{refused}");
+    }
+    assert_eq!(preflight(&db, 50, "").await.unwrap(), recent);
+    assert_eq!(tickets.purge_expired(now).await.unwrap(), 2 + 1);
+
+    let kept = left(95);
+    let after = format!("previously_due 1 1 0\nnewly_affected 1 80 0\ntwo_years 1 {kept} 0");
+    assert_eq!(preflight(&db, 50, "").await.unwrap(), after);
+
+    // It also runs before the migration, when no notice is recorded.
+    sqlx::raw_sql(
+        "DROP TRIGGER trg_ticket_transcript_keep_promise ON ticket_transcripts;
+         ALTER TABLE tickets DROP COLUMN transcript_notice;
+         DELETE FROM ticket_transcripts WHERE ticket_id = '2 years, 95 days ago';",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let before = "previously_due 1 1 0\nnewly_affected 1 80 0\ntwo_years 0 - 0";
+    assert_eq!(preflight(&db, 50, "").await.unwrap(), before);
     db.close().await.unwrap();
 }

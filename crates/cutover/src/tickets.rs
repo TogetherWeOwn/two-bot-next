@@ -10,8 +10,8 @@
 use sqlx::{PgConnection, PgPool, Row};
 use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
 use two_bot_core::tickets::{
-    decide_open, OpenDecision, Ticket, TicketError, TicketStatus, Transcript, TranscriptNotice,
-    TranscriptSnapshot,
+    decide_open, NoticeRecord, OpenDecision, Ticket, TicketError, TicketStatus, Transcript,
+    TranscriptNotice, TranscriptSnapshot,
 };
 
 #[derive(Debug, thiserror::Error)]
@@ -138,7 +138,7 @@ impl TicketStore {
         sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = $2, status = $3, closing_started_at = $4, closed_at = $5, transcript_notice = $6 WHERE guild_id = $7 AND id = $8")
             .bind(&ticket.channel_id).bind(&ticket.claimed_by).bind(ticket.status.as_str())
             .bind(ticket.closing_started_at.map(format_iso_millis)).bind(ticket.closed_at.map(format_iso_millis))
-            .bind(ticket.notice.map(TranscriptNotice::period)).bind(&ticket.guild_id).bind(&ticket.id).execute(conn).await?;
+            .bind(ticket.notice.column()).bind(&ticket.guild_id).bind(&ticket.id).execute(conn).await?;
         Ok(())
     }
 
@@ -165,14 +165,23 @@ impl TicketStore {
             .await
     }
 
-    /// Record a notice before it is posted, or once the channel shows it.
-    pub async fn record_notice(
+    pub async fn choose_notice(
         &self,
         id: &str,
-        posted: TranscriptNotice,
+        notice: TranscriptNotice,
+    ) -> Result<Ticket, StoreError> {
+        self.transition(id, |ticket| ticket.choose_notice(notice))
+            .await
+    }
+
+    /// Call this only once Discord accepted the notice or the channel shows it.
+    pub async fn record_delivered_notice(
+        &self,
+        id: &str,
+        notice: TranscriptNotice,
     ) -> Result<Ticket, StoreError> {
         self.transition(id, |ticket| {
-            ticket.record_notice(posted);
+            ticket.notice = ticket.notice.delivered(notice);
             Ok(())
         })
         .await
@@ -357,7 +366,7 @@ impl TicketStore {
         )
         .bind(&self.guild_id)
         .bind(&now)
-        .bind(TranscriptNotice::TwoYears.period())
+        .bind(NoticeRecord::TwoYears.column())
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
@@ -419,10 +428,7 @@ fn decode_ticket(row: sqlx::postgres::PgRow) -> Result<Ticket, StoreError> {
         closed_at: closed
             .map(|value| timestamp(&value, "closed_at"))
             .transpose()?,
-        notice: notice
-            .map(|value| {
-                TranscriptNotice::parse(&value).ok_or(StoreError::InvalidRow("transcript_notice"))
-            })
-            .transpose()?,
+        notice: NoticeRecord::from_column(notice.as_deref())
+            .ok_or(StoreError::InvalidRow("transcript_notice"))?,
     })
 }

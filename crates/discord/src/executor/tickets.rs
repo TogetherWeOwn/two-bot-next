@@ -16,8 +16,8 @@ use twilight_model::{
     guild::Permissions,
 };
 use two_bot_core::tickets::{
-    ticket_channel_name, TranscriptNotice, PANEL_TEXT, TICKET_CLAIM_ID, TICKET_CLOSE_ID,
-    TICKET_OPEN_ID,
+    ticket_channel_name, ticket_topic, TranscriptNotice, PANEL_TEXT, TICKET_CLAIM_ID,
+    TICKET_CLOSE_ID, TICKET_OPEN_ID,
 };
 
 /// Only a successful delete or numeric Discord code 10003 proves absence.
@@ -115,7 +115,9 @@ impl TicketChannelRequest<'_> {
         if doc["type"].as_u64() != Some(0) {
             return Err(invalid_ticket_receipt("channel_type"));
         }
-        if doc["topic"].as_str() != Some(format!("two-ticket:{}", self.reservation_id).as_str()) {
+        let topics = [TranscriptNotice::NinetyDays, TranscriptNotice::TwoYears]
+            .map(|notice| ticket_topic(self.reservation_id, notice));
+        if !topics.iter().any(|topic| doc["topic"] == *topic) {
             return Err(invalid_ticket_receipt("reservation_topic"));
         }
         let expected = self
@@ -157,12 +159,13 @@ impl ActionExecutor {
     pub async fn create_ticket_channel(
         &self,
         input: &TicketChannelRequest<'_>,
+        notice: TranscriptNotice,
     ) -> Result<String, DiscordError> {
         let guild = snowflake(input.guild_id)?;
         let category = snowflake(input.category_id)?;
         let overwrites = input.permission_overwrites()?;
         let name = ticket_channel_name(input.username);
-        let topic = format!("two-ticket:{}", input.reservation_id);
+        let topic = ticket_topic(input.reservation_id, notice);
         let req = Self::request_of(
             self.inner
                 .factory
@@ -174,7 +177,11 @@ impl ActionExecutor {
         )?;
         let res = self.call_once_raw_paced(req, &[200, 201]).await?;
         let doc = ticket_json(&res).map_err(|_| invalid_ticket_receipt("malformed_document"))?;
-        input.verify_receipt(&doc)
+        let channel = input.verify_receipt(&doc)?;
+        if doc["topic"] != topic {
+            return Err(invalid_ticket_receipt("reservation_topic"));
+        }
+        Ok(channel)
     }
 
     /// A successful guild-wide query is required before orphan absence is inferred.
