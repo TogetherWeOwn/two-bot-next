@@ -4,6 +4,7 @@ use sqlx::PgPool;
 use two_bot_core::member_moderation_store::{PgMemberModerationStore, WarningHistoryEntry};
 use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore};
 use two_bot_cutover::member_erasure::{erase_member, plan, schema_gaps, ErasureMode};
+use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "1545644954272137297";
@@ -380,6 +381,122 @@ async fn dry_run_execute_counts_scope_survivors_and_second_run_zero() {
         assert_eq!(json["actor"], ACTOR);
         assert!(!audit.contains(USER) && !audit.contains(GUILD) && !audit.contains(OTHER));
     }
+    db.close().await.unwrap();
+}
+
+/// Queue rows by sequence: 1 to 4 are goodbyes that do not say who left, 5 to 8
+/// belong to somebody else or to nobody, 9 is a nameless goodbye elsewhere.
+async fn seed_goodbyes(pool: &PgPool) {
+    let goodbye = |more: &str| {
+        format!(r#"{{"Goodbye":{{"guild_id":1,"username":"fixture","bot":false{more}}}}}"#)
+    };
+    let marked = goodbye("").replacen('{', r#"{"interrupted_interaction":"send","#, 1);
+    let quoted = goodbye("").replace("fixture", r#"\"member_id\":5"#);
+    let named = goodbye(&format!(r#","member_id":{OTHER}"#));
+    let welcome = format!(r#"{{"Welcome":{{"guild_id":1,"member_id":{OTHER}}}}}"#);
+    let interaction = r#"{"interrupted_interaction":"5"}"#.to_owned();
+    let rows = [
+        (GUILD, "pending", 0, Some(goodbye(""))),
+        (GUILD, "failed", 3, Some(goodbye(r#","member_id":null"#))),
+        (GUILD, "running", 1, Some(marked)),
+        (GUILD, "pending", 2, Some(quoted)),
+        (GUILD, "pending", 0, Some(named)),
+        (GUILD, "pending", 1, Some(welcome)),
+        (GUILD, "running", 1, Some(interaction)),
+        (GUILD, "completed", 1, None),
+        ("1", "pending", 0, Some(goodbye(""))),
+    ];
+    for (seq, (guild, state, attempts, payload)) in (1_i64..).zip(rows) {
+        sqlx::query(
+            "INSERT INTO gateway_onboarding_jobs
+               (guild_id, shard_id, session_id, seq, occurred_at_ms, payload, state, attempts)
+             VALUES ($1, 0, 'fixture', $2, 0, $3, $4, $5)",
+        )
+        .bind(guild)
+        .bind(seq)
+        .bind(payload)
+        .bind(state)
+        .bind(attempts)
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+}
+
+async fn queue_rows(pool: &PgPool) -> Vec<i64> {
+    sqlx::query_scalar("SELECT seq FROM gateway_onboarding_jobs ORDER BY seq")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Until 21 October 2026 a queued goodbye did not say who left. Nobody can rule
+/// out that it names the erased member, so an erasure takes all of its server.
+#[tokio::test]
+async fn erasure_takes_the_goodbyes_that_do_not_say_who_left() {
+    let Some(db) = database().await else { return };
+    seed_goodbyes(db.pool()).await;
+    let queue = |counts: Vec<two_bot_cutover::member_erasure::TableCount>| {
+        let row = counts
+            .into_iter()
+            .find(|row| row.table == "gateway_onboarding_jobs");
+        row.unwrap().rows
+    };
+    let dry = erase_member(db.pool(), GUILD, USER, ErasureMode::DryRun).await;
+    assert_eq!(queue(dry.unwrap()), 4);
+    let execute = || {
+        erase_member(
+            db.pool(),
+            GUILD,
+            USER,
+            ErasureMode::Execute { actor: ACTOR },
+        )
+    };
+
+    let deny = "ALTER TABLE member_erasure_audit ADD CONSTRAINT deny CHECK (false) NOT VALID";
+    sqlx::query(deny).execute(db.pool()).await.unwrap();
+    assert!(execute().await.is_err());
+    assert_eq!(queue_rows(db.pool()).await, Vec::from_iter(1..=9));
+    let allow = "ALTER TABLE member_erasure_audit DROP CONSTRAINT deny";
+    sqlx::query(allow).execute(db.pool()).await.unwrap();
+
+    assert_eq!(queue(execute().await.unwrap()), 4);
+    assert_eq!(queue_rows(db.pool()).await, [5, 6, 7, 8, 9]);
+    assert_eq!(queue(execute().await.unwrap()), 0);
+    db.close().await.unwrap();
+}
+
+/// The same for a `/privacy delete` request that is almost 72 hours old. No
+/// gateway runs, and the queue is stuck behind a failed job.
+#[tokio::test]
+async fn requested_deletion_takes_them_within_72_hours() {
+    let Some(db) = database().await else { return };
+    seed_goodbyes(db.pool()).await;
+    request_user_deletion(db.pool(), GUILD, USER).await.unwrap();
+    sqlx::query(
+        "UPDATE retention_deletion_requests SET requested_at = now() - interval '71 hours 50 minutes'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let dry = run_retention(db.pool(), RetentionMode::DryRun)
+        .await
+        .unwrap();
+    assert_eq!((dry.deletions_completed, dry.deletions_overdue), (1, 0));
+    assert_eq!(queue_rows(db.pool()).await, Vec::from_iter(1..=9));
+
+    let run = run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!((run.deletions_completed, run.deletions_overdue), (1, 0));
+    assert_eq!(queue_rows(db.pool()).await, [5, 6, 7, 8, 9]);
+    let in_time: bool = sqlx::query_scalar(
+        "SELECT completed_at - requested_at < interval '72 hours' FROM retention_deletion_requests",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert!(in_time);
     db.close().await.unwrap();
 }
 

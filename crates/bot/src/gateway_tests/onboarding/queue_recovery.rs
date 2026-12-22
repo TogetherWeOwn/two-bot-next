@@ -13,6 +13,8 @@ use two_bot_core::send_admission::{
     TokenKey,
 };
 use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+use two_bot_cutover::privacy::{opt_back_in, opt_out_member};
+use two_bot_cutover::CutoverDb;
 use two_bot_testsupport::TestDatabase;
 
 use super::*;
@@ -292,6 +294,17 @@ impl Bench {
         .fetch_one(self.db.pool())
         .await
         .unwrap()
+    }
+
+    /// The member opts out and in again. That deletes what the bot recorded
+    /// about them, and leaves the queue.
+    async fn opt_out_and_back_in(&self, member: u64) {
+        let db = CutoverDb::from_pool(self.db.pool().clone());
+        let (guild, member) = (SERVER.to_string(), member.to_string());
+        opt_out_member(&db, &guild, &member, "queue-recovery-test")
+            .await
+            .unwrap();
+        assert!(opt_back_in(&db, &guild, &member).await.unwrap());
     }
 
     /// The state and attempts of one job once no worker owns it any more.
@@ -740,7 +753,8 @@ async fn onboarding_queue_erasure_stops_a_welcome_that_is_not_sent_yet() {
 
 /// Discord got the welcome and no answer came back: the process ended, or the
 /// request timed out. Nobody can tell whether it was posted, so no later start
-/// may send it again, and a last attempt that ends this way may not block it.
+/// and no other event of that stay may send it again, and a last attempt that
+/// ends this way may not block it. A real rejoin is welcomed as usual.
 async fn uncertain_welcome_is_closed(killed: bool, earlier_attempts: i32) {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -770,7 +784,10 @@ async fn uncertain_welcome_is_closed(killed: bool, earlier_attempts: i32) {
         bench.world().post_delay = Duration::ZERO;
         let (ws, runner) = bench.start().await;
         ws.send(join(4, MEMBER + 1, JOINED_AT)).await;
-        assert_eq!(bench.settled(4).await, ("completed".into(), 1));
+        ws.send(join(5, MEMBER, JOINED_AT)).await;
+        for seq in 4..=5 {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
         assert_eq!(
             bench.welcomed(),
             [MEMBER, MEMBER + 1],
@@ -780,8 +797,20 @@ async fn uncertain_welcome_is_closed(killed: bool, earlier_attempts: i32) {
         assert_eq!(bench.settled(2).await, ("interrupted".into(), attempts));
         assert_eq!(
             bench.recorded(EVENT_ONBOARDING_PROMPTED).await,
-            [MEMBER + 1]
+            [MEMBER, MEMBER + 1]
         );
+
+        bench.world().here.remove(&MEMBER);
+        ws.send(left(6, MEMBER)).await;
+        assert_eq!(bench.settled(6).await, ("completed".into(), 1));
+        bench.world().here.insert(MEMBER, REJOINED_AT);
+        ws.send(join(7, MEMBER, REJOINED_AT)).await;
+        ws.send(join(8, MEMBER, REJOINED_AT)).await;
+        for seq in 7..=8 {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        assert_eq!(bench.welcomed(), [MEMBER, MEMBER + 1, MEMBER]);
+        assert_eq!(bench.goodbyes(), 1);
         assert!(!runner.task.is_finished());
         runner.stop().await;
     })
@@ -879,6 +908,7 @@ async fn onboarding_queue_welcome_of_an_ended_stay_is_not_sent_into_the_next_one
         ws.send(join(4, MEMBER, REJOINED_AT)).await;
         assert_eq!(bench.settled(4).await, ("completed".into(), 1));
         assert_eq!(bench.welcomed(), [MEMBER], "one stay, one welcome");
+        assert_eq!(bench.goodbyes(), 0, "they are back");
         assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
         assert_eq!(bench.recorded("member_join").await, [MEMBER, MEMBER]);
         runner.stop().await;
@@ -907,6 +937,7 @@ async fn onboarding_queue_works_one_member_in_order() {
             [MEMBER, MEMBER],
             "each stay gets its welcome"
         );
+        assert_eq!(bench.goodbyes(), 0, "they are back");
         assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
         runner.stop().await;
     })

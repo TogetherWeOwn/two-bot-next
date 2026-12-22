@@ -216,3 +216,113 @@ async fn onboarding_queue_jobs_that_outlived_a_deletion_send_nothing() {
     .await;
     bench.finish(result).await;
 }
+
+/// The cut welcome of a member whose data an earlier version deleted. That
+/// version left the row, and closing it may not write about them again.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_cut_welcome_that_outlived_a_deletion_records_nothing() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        for n in 0..2 {
+            bench
+                .store_join(n + 2, MEMBER + n, JOINED_AT, RECEIPT_AT)
+                .await;
+            bench.world().here.insert(MEMBER + n, JOINED_AT);
+        }
+        sqlx::query(
+            "UPDATE gateway_onboarding_jobs SET state = 'running', attempts = 1,
+                 payload = '{\"interrupted_interaction\":\"send\",' || substr(payload, 2)",
+        )
+        .execute(bench.db.pool())
+        .await
+        .unwrap();
+        for table in ["members", "events"] {
+            let sql = format!("DELETE FROM {table} WHERE member_id = $1");
+            sqlx::query(sqlx::AssertSqlSafe(sql))
+                .bind(MEMBER.to_string())
+                .execute(bench.db.pool())
+                .await
+                .unwrap();
+        }
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(4)).await;
+        for seq in 2..=3 {
+            assert_eq!(bench.settled(seq).await, ("interrupted".into(), 1));
+        }
+        assert_eq!(
+            bench.recorded(EVENT_ONBOARDING_PROMPTED).await,
+            [MEMBER + 1]
+        );
+        assert!(posts(&bench.mock).is_empty());
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// 32 welcomes are open. Meanwhile one member joins and leaves, another joins,
+/// both have their data deleted on request, and somebody else joins too. Then
+/// Discord delivers all of it, some of it twice.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_requested_deletion_beside_a_full_queue() {
+    let bench = Bench::new().await;
+    let result = bounded_by(Duration::from_secs(90), async {
+        let queued: Vec<u64> = (1..=QUEUE_LIMIT).map(|n| MEMBER + n).collect();
+        for (seq, member) in (2..).zip(&queued) {
+            bench.store_join(seq, *member, JOINED_AT, RECEIPT_AT).await;
+            bench.world().here.insert(*member, JOINED_AT);
+        }
+        let (deleted, other) = (MEMBER, MEMBER + QUEUE_LIMIT + 1);
+        let request = request(&bench).await;
+        delete(bench.db.pool().clone(), Path::Request, request).await;
+        bench.world().here.insert(other, JOINED_AT);
+
+        let missed = [
+            join(34, deleted, JOINED_AT),
+            left(35, deleted),
+            join(36, other, JOINED_AT),
+            join(37, queued[0], JOINED_AT),
+        ];
+        let (ws, runner) = bench.start().await;
+        ws.send(missed[0].clone()).await;
+        let reason = failure(runner).await;
+        assert!(reason.contains("queue capacity exceeded"), "{reason}");
+        assert_eq!(bench.welcomed(), queued);
+        drop(ws);
+
+        for start in 0..2 {
+            let (ws, runner) = bench.start().await;
+            if start == 0 {
+                for event in &missed {
+                    ws.send(event.clone()).await;
+                }
+            }
+            ws.send(resumed(38 + start)).await;
+            for seq in 34..=37 {
+                assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+            }
+            runner.stop().await;
+        }
+        let mut here = [queued, vec![other]].concat();
+        assert_eq!(bench.welcomed(), here, "one for each, none for the deleted");
+        assert_eq!(bench.goodbyes(), 0);
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, here);
+
+        let now = two_bot_core::funnel::now_millis_for_test();
+        bench.world().here.insert(deleted, now);
+        let (ws, runner) = bench.start().await;
+        ws.send(join(40, deleted, now)).await;
+        assert_eq!(bench.settled(40).await, ("completed".into(), 1));
+        here.push(deleted);
+        assert_eq!(bench.welcomed(), here, "their next stay is a normal one");
+        let mut joined = here.clone();
+        joined.push(deleted);
+        joined.sort_unstable();
+        assert_eq!(bench.recorded("member_join").await, joined, "no join lost");
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}

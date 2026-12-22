@@ -41,7 +41,7 @@ async fn old_welcome_stays_out_of_the_next_stay(received_at: i64, stored: Stored
         assert_eq!(bench.settled(rejoin).await, ("completed".into(), 1));
 
         assert_eq!(bench.welcomed(), [MEMBER], "one stay, one welcome");
-        assert_eq!(bench.goodbyes(), 1);
+        assert_eq!(bench.goodbyes(), 0, "they are back");
         let receipts: Vec<(String, bool)> = sqlx::query_as(
             "SELECT member_id, occurred_at = to_timestamp(job.occurred_at_ms / 1000.0)
              FROM events, gateway_onboarding_jobs job
@@ -154,6 +154,125 @@ async fn onboarding_queue_old_welcome_without_any_join_time_needs_a_record() {
     })
     .await;
     bench.finish(result).await;
+}
+
+/// A server without any member record is no exception.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_old_welcome_needs_a_record_in_an_empty_server_too() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let job = GatewayJob {
+            payload: welcome(MEMBER).durable_payload().unwrap(),
+            occurred_at_ms: RECEIPT_AT,
+        };
+        bench.store_dispatch(2, vec![], Some(job)).await;
+        bench.world().here.insert(MEMBER, JOINED_AT);
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(3)).await;
+        assert_eq!(bench.settled(2).await, ("completed".into(), 1));
+        assert!(bench.welcomed().is_empty());
+        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
+
+        ws.send(join(4, MEMBER, JOINED_AT)).await;
+        assert_eq!(bench.settled(4).await, ("completed".into(), 1));
+        assert_eq!(bench.welcomed(), [MEMBER], "their own join still counts");
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// Three members left. One came back, and the bot has not heard of it yet. For
+/// one Discord still answers with the stay that ended.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_goodbye_is_only_for_members_who_stayed_away() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let (back, away, lagging) = (MEMBER, MEMBER + 1, MEMBER + 2);
+        for (seq, member) in (2..).zip([back, away, lagging]) {
+            bench.store_join(seq, member, JOINED_AT, RECEIPT_AT).await;
+            bench.world().here.insert(member, JOINED_AT);
+        }
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(5)).await;
+        assert_eq!(bench.settled(4).await, ("completed".into(), 1));
+        assert_eq!(bench.welcomed(), [back, away, lagging]);
+
+        bench.world().here.insert(back, REJOINED_AT);
+        bench.world().here.remove(&away);
+        for (seq, member) in (6..).zip([back, away, lagging]) {
+            ws.send(left(seq, member)).await;
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        assert_eq!(bench.goodbyes(), 2, "one for everybody who left for good");
+        assert!(
+            bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty(),
+            "every leave ends its stay"
+        );
+
+        ws.send(join(9, back, REJOINED_AT)).await;
+        assert_eq!(bench.settled(9).await, ("completed".into(), 1));
+        assert_eq!(bench.welcomed(), [back, away, lagging, back]);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// The members opt out and in again while their welcomes wait, or after one was
+/// cut. No old job may wake up, and their next real join is a normal one.
+async fn opt_out_and_back_in_wakes_nothing(cut: bool) {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        bench.world().here.insert(MEMBER, JOINED_AT);
+        if cut {
+            bench.world().post_delay = Duration::from_secs(30);
+            let (ws, runner) = bench.start().await;
+            ws.send(join(2, MEMBER, JOINED_AT)).await;
+            wait_request(&bench.mock, "POST", WELCOMES).await;
+            runner.stop().await;
+            bench.world().post_delay = Duration::ZERO;
+        } else {
+            bench.store_join(2, MEMBER, JOINED_AT, RECEIPT_AT).await;
+        }
+        let sent = usize::from(cut);
+        bench.opt_out_and_back_in(MEMBER).await;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(3)).await;
+        let state = if cut { "interrupted" } else { "completed" };
+        assert_eq!(bench.settled(2).await, (state.into(), 1));
+        assert_eq!(bench.welcomed().len(), sent, "nothing wakes up");
+        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
+
+        bench.world().here.remove(&MEMBER);
+        ws.send(left(4, MEMBER)).await;
+        assert_eq!(bench.settled(4).await, ("completed".into(), 1));
+        bench.world().here.insert(MEMBER, REJOINED_AT);
+        ws.send(join(5, MEMBER, REJOINED_AT)).await;
+        ws.send(join(6, MEMBER, REJOINED_AT)).await;
+        for seq in 5..=6 {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        assert_eq!(bench.welcomed().len(), sent + 1, "one for the new stay");
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [MEMBER]);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_opt_out_and_back_in_does_not_wake_a_queued_welcome() {
+    opt_out_and_back_in_wakes_nothing(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_opt_out_and_back_in_does_not_wake_a_cut_welcome() {
+    opt_out_and_back_in_wakes_nothing(true).await;
 }
 
 #[tokio::test]
