@@ -209,13 +209,18 @@ SHARED = "shares its Discord app with production or with another staging token"
 HELD = "two-music-production exists"
 CHANGED = "production changed while"
 CUT_SHORT = "404 for the production music Worker did not arrive in full"
-ABSENT = b'{"errors":[{"code":10007,"message":"canary"}]}'
+ABSENT = b'{"success":false,"errors":[{"code":10007,"message":"canary"}],"messages":[],"result":null}'
 
 
 GONE = says(ABSENT, status=404)
 SETTINGS = json.dumps(LIVE).encode()
+# Cloudflare serves production's main Worker from the account that the token reads.
+ACCOUNT = {"success": True, "errors": [], "result": {"bindings": [{"name": "BOT", "type": "durable_object_namespace"}]}}
+ACCOUNT_SETTINGS = json.dumps(ACCOUNT).encode()
 UNREAD = "could not read the production music pool"
 UNSTRUCTURED = "404 carried no structured error"
+UNPROVEN = "404 does not prove that the production music Worker was never uploaded"
+ELSEWHERE = "does not serve two-bot-next-production"
 # http.client takes this line for the end of the headers and skips the ones after it, because `says` ends it with CR CR LF.
 HIDES = "X-Other: canary\r"
 
@@ -239,7 +244,8 @@ def reply(answer):
     if isinstance(answer, Exception):
         return answer
     if isinstance(answer, int):
-        answer = says(json.dumps({"errors": [{"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}]}).encode(), status=answer)
+        error = {"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}
+        answer = says(json.dumps({"success": False, "errors": [error]}).encode(), status=answer)
     if isinstance(answer, dict):
         answer = says(json.dumps(answer).encode())
     source = Lost(*answer) if isinstance(answer, tuple) else io.BytesIO(answer)
@@ -248,6 +254,12 @@ def reply(answer):
     if response.status < 300:
         return response
     return urllib.error.HTTPError("https://api.cloudflare.com", response.status, response.reason, response.headers, response)
+
+
+def absent(old, new):
+    """Cloudflare's 404 for a production that was never uploaded, with one part of its JSON replaced."""
+    assert ABSENT.count(old) == 1, old
+    return says(ABSENT.replace(old, new), status=404)
 
 
 # What differs from a live one-player production beside a staging player and listener on their own apps, and what
@@ -331,8 +343,28 @@ QUALIFICATIONS = {
         {"served": [says(ABSENT, f"Content-Length: {len(ABSENT)}", HIDES, "Transfer-Encoding: chunked", status=404)]}, CUT_SHORT),
     "production's 404 gives one error two codes": ({"served": [says(b'{"errors":[{"code":10000,"code":10007}]}', status=404)]}, UNSTRUCTURED),
     "production's 404 has two error lists": ({"served": [says(b'{"errors":[],' + ABSENT[1:], status=404)]}, UNSTRUCTURED),
-    "the account's answer is one byte short": ({"account": says(b"{}", "Content-Length: 3")}, "does not serve two-bot-next-production"),
-    "the account's answer is partial": ({"account": says(b"{}", status=206)}, "does not serve two-bot-next-production"),
+    "production's 404 gives another code": ({"served": [absent(b"10007", b"10000")]}, UNPROVEN),
+    "production's 404 gives the code as a fraction": ({"served": [absent(b"10007", b"10007.000000000000001")]}, UNPROVEN),
+    "production's 404 gives the code as text": ({"served": [absent(b"10007", b'"10007"')]}, UNPROVEN),
+    "production's 404 gives a second error": ({"served": [absent(b"[{", b'[{"code":10000},{')]}, UNPROVEN),
+    "production's 404 reports success": ({"served": [absent(b"false", b"true")]}, UNPROVEN),
+    "production's 404 does not report failure": ({"served": [absent(b'"success":false,', b"")]}, UNPROVEN),
+    "production's 404 carries settings": ({"served": [absent(b"null", json.dumps(LIVE["result"]).encode())]}, UNPROVEN),
+    "production's 404 carries an empty result": ({"served": [absent(b"null", b"{}")]}, UNPROVEN),
+    "production's 404 is null": ({"served": [says(b"null", status=404)]}, UNPROVEN),
+    "production's second 404 reports success": ({"served": [GONE, absent(b"false", b"true")]}, UNPROVEN),
+    "production's settings follow a 404 that carries the player's app": (
+        {"served": [absent(b"null", json.dumps(production(app(PLAYER_APP))["result"]).encode()), LIVE]}, UNPROVEN),
+    "the account's answer is one byte short": (
+        {"account": says(ACCOUNT_SETTINGS, f"Content-Length: {len(ACCOUNT_SETTINGS) + 1}")}, ELSEWHERE),
+    "the account's answer is partial": ({"account": says(ACCOUNT_SETTINGS, status=206)}, ELSEWHERE),
+    "the account's answer is null": ({"account": says(b"null")}, ELSEWHERE),
+    "the account's answer is empty": ({"account": {}}, ELSEWHERE),
+    "the account's answer reports failure": ({"account": ACCOUNT | {"success": False}}, ELSEWHERE),
+    "the account's answer reports success and an error": ({"account": ACCOUNT | {"errors": [{"code": 10000}]}}, ELSEWHERE),
+    "the account's answer has no settings": ({"account": ACCOUNT | {"result": None}}, ELSEWHERE),
+    "the account's answer has no bindings": ({"account": ACCOUNT | {"result": {"bindings": []}}}, ELSEWHERE),
+    "the account's answer says that the Worker is missing": ({"account": says(ABSENT)}, ELSEWHERE),
     "production's status line is cut": ({"served": [BadStatusLine("canary")]}, "could not reach Cloudflare"),
     "production serves two players": ({"served": [production(pool("2"), app(PRODUCTION_APP))]}, HELD),
     "main commits two players": ({"committed": 2}, "main commits a production pool above 1"),
@@ -355,7 +387,7 @@ QUALIFICATIONS = {
 }
 
 
-def qualify(served=(LIVE,), discord=None, account={}, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
+def qualify(served=(LIVE,), discord=None, account=ACCOUNT, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
     """Run the real qualify command against synthetic Cloudflare and Discord answers. Returns its exit code and output."""
     served = list(served)
     discord = {PLAYER: {"id": PLAYER_APP}, LISTENER: {"id": LISTENER_APP}} | (discord or {})
@@ -760,7 +792,7 @@ class MusicDeployTest(unittest.TestCase):
         def answer(status, body):
             def urlopen(request):
                 if request.full_url.endswith("/workers/scripts/two-bot-next-production/settings"):
-                    return reply({})
+                    return reply(ACCOUNT)
                 self.assertIn("/workers/scripts/two-music-production/settings", request.full_url)
                 if status == 200:
                     return reply({})
@@ -768,13 +800,13 @@ class MusicDeployTest(unittest.TestCase):
             return urlopen
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
                "CLOUDFLARE_API_TOKEN": "t" * 40}
-        cases = [(404, '{"errors":[{"code":10007}]}', True), (200, "{}", False),
-                 (404, '{"errors":[{"code":10000}]}', False), (404, '{"errors":[{"code":10007},{"code":1}]}', False)]
+        cases = [(404, '{"success":false,"errors":[{"code":10007}]}', True), (200, "{}", False)]
         for status, body, expected in cases:
             with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
                     mock.patch.object(music, "_open", answer(status, body)):
                 self.assertEqual(music.production_absent(), expected)
-        for status, body in [(403, '{"errors":[{"code":10000,"message":"[code: 10007]"}]}'), (404, "not json")]:
+        for status, body in [(403, '{"success":false,"errors":[{"code":10000,"message":"[code: 10007]"}]}'), (404, "not json"),
+                             (404, '{"success":false,"errors":[{"code":10000}]}'), (404, '{"success":false,"errors":[{"code":10007},{"code":1}]}')]:
             with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
                     mock.patch.object(music, "_open", answer(status, body)), self.assertRaises(music.Refused):
                 music.production_absent()
@@ -796,7 +828,7 @@ class MusicDeployTest(unittest.TestCase):
         seen = []
         def record(request):
             seen.append(request.get_header("Authorization"))
-            return reply({})
+            return reply(ACCOUNT)
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", record):
             music.production_absent()
         self.assertEqual(seen, ["Bearer " + "p" * 40] * 2)
@@ -811,8 +843,8 @@ class MusicDeployTest(unittest.TestCase):
         for name, check, earlier, status, refused in (
                 ("Discord rejects a token", lambda: music.discord_app(PLAYER), [], 401, True),
                 ("the account has no production bot", music.production_absent, [], 404, True),
-                ("production music was never uploaded", music.production_absent, [{}], 404, False),
-                ("production music is forbidden", music.production_absent, [{}], 403, True),
+                ("production music was never uploaded", music.production_absent, [ACCOUNT], 404, False),
+                ("production music is forbidden", music.production_absent, [ACCOUNT], 403, True),
                 ("production music is unavailable", music.production_version, [], 503, True),
                 ("the delivery settings are forbidden", lambda: music.followups_settings("/settings"), [], 403, True),
                 ("a player has no record", lambda: music.cloudflare_evidence(INSTANCES), [], 404, True),
@@ -828,7 +860,7 @@ class MusicDeployTest(unittest.TestCase):
         for answer in ((short, ConnectionResetError("canary")), (short, IncompleteRead(b"canary")), short, in_chunks(ABSENT, last=b"", status=404)):
             error = reply(answer)
             with self.subTest(answer=answer), mock.patch.dict("os.environ", env), \
-                    mock.patch.object(music, "_open", side_effect=[reply({}), error]):
+                    mock.patch.object(music, "_open", side_effect=[reply(ACCOUNT), error]):
                 self.assertRaises(music.Refused, music.production_absent)
                 self.assertTrue(error.fp.closed)
 
