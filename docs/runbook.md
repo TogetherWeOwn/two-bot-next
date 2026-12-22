@@ -3345,7 +3345,13 @@ repeats, but no limit is approved. With a limit:
 | The responsible person confirms the review | The review is done. Neither the bot nor the receiver records this. |
 
 The receiver's store is the only record that an alert was accepted. If that record is
-missing or in doubt, treat the alert as not reviewed.
+missing or in doubt, treat the alert as not reviewed. The bot does not send it again,
+and raises no second alert for the same problem.
+
+If the receiver went back to an older copy of its store, have the responsible person
+review the purge queue and every `retention_run` line since that copy with
+`guild_purges_unconfirmed` or `guild_purges_overdue` above 0. A purge that finished
+late shows only in that line.
 
 **Settle an alert by hand** only if the job cannot deliver it, or it is past a limit.
 It does not get too old for this.
