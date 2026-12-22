@@ -633,6 +633,28 @@ class MusicDeployTest(unittest.TestCase):
                              clear=True), self.assertRaises(music.Refused):
             music.production_absent()
 
+    def test_every_error_response_is_closed_and_not_left_to_garbage_collection(self):
+        # Python 3.14 prints the provider's text when it has to clean up a response. Each error is held here, so only the check can close it.
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
+               "EXPECTED_CATALOGUE": "1:" + "a" * 64, "MUSIC_CATALOGUE_HMAC": "a" * 64, "MUSIC_CATALOGUE_ORIGIN": "https://music.example.com"}
+        reached = contextlib.nullcontext()
+        for name, check, earlier, status, refused in (
+                ("Discord rejects a token", lambda: music.discord_app(PLAYER), [], 401, True),
+                ("the account has no production bot", music.production_absent, [], 404, True),
+                ("production music was never uploaded", music.production_absent, [reached], 404, False),
+                ("production music is forbidden", music.production_absent, [reached], 403, True),
+                ("production music is unavailable", music.production_version, [], 503, True),
+                ("the delivery settings are forbidden", lambda: music.followups_settings("/settings"), [], 403, True),
+                ("a player has no record", lambda: music.cloudflare_evidence(INSTANCES), [], 404, True),
+                ("the catalogue probe fails", lambda: music.verify_catalogue("staging", SHA, REPO), [], 500, True)):
+            error = urllib.error.HTTPError("https://api.cloudflare.com", status, "canary", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
+            with self.subTest(name), mock.patch.dict("os.environ", env), mock.patch.object(music, "proven"), \
+                    mock.patch.object(music, "served", return_value={"id": VERSION}), \
+                    mock.patch.object(music, "_open", side_effect=[*earlier, error]):
+                with self.assertRaises(music.Refused) if refused else contextlib.nullcontext():
+                    check()
+                self.assertTrue(error.fp.closed)
+
     def test_the_cloudflare_client_never_follows_a_redirect(self):
         request = urllib.request.Request("https://api.cloudflare.com/x", headers={"Authorization": "Bearer t"})
         self.assertIsNone(music._NoRedirect().redirect_request(request, None, 302, "Found", {}, "https://elsewhere.invalid/"))
