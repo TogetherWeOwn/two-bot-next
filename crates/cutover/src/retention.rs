@@ -64,6 +64,7 @@ pub use windows::V12Cutover;
 use windows::{AUDIT, DETAIL, RAW};
 
 use sqlx::PgPool;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use time::{Duration, OffsetDateTime};
@@ -347,10 +348,11 @@ impl RetentionFailure {
 /// each guild purge runs in its own savepoint so one bad guild stays queued
 /// without rolling back the rest of the run. A rejoin can dequeue its guild
 /// until the run's last statement; that guild keeps its rows and is counted in
-/// `guild_purges_fenced`. `confirmed_absent` answers whether the bot is known
-/// to be out of a guild right now. It is asked before a guild is purged and
-/// again right before the commit. A guild it does not confirm keeps its rows
-/// and its place in the queue, and is counted in `guild_purges_unconfirmed`.
+/// `guild_purges_fenced`. `confirmed_absent` names those of the given guilds that
+/// the bot is known to be out of, all at one moment. It is asked before the guilds
+/// are purged and again for all of them right before the commit, the last moment
+/// at which a rejoin counts. A guild it does not confirm keeps its rows and its
+/// place in the queue, and is counted in `guild_purges_unconfirmed`.
 /// Pending deletions drain before guild purges so a departed guild's pending
 /// receipts complete against pre-purge rows, and purges leave the deletion
 /// ledger to the receipt path. Guard- or schema-refused requests are counted in
@@ -366,7 +368,7 @@ pub async fn run_retention_with_cutover(
     pool: &PgPool,
     mode: RetentionMode,
     cutover: V12Cutover,
-    confirmed_absent: impl Fn(&str) -> bool + Send + Sync,
+    confirmed_absent: impl Fn(&[String]) -> HashSet<String> + Send + Sync,
 ) -> Result<RetentionReport, RetentionFailure> {
     let mut step = match mode {
         RetentionMode::DryRun => RetentionStep::DryRun,
@@ -384,7 +386,8 @@ pub async fn run_retention(
     pool: &PgPool,
     mode: RetentionMode,
 ) -> Result<RetentionReport, RetentionFailure> {
-    run_retention_with_cutover(pool, mode, V12Cutover::from_env(), |_| true).await
+    let all = |guilds: &[String]| guilds.iter().cloned().collect();
+    run_retention_with_cutover(pool, mode, V12Cutover::from_env(), all).await
 }
 
 async fn run_retention_inner(
@@ -787,16 +790,15 @@ async fn run_retention_core(
                 );
                 guilds.clear();
             }
-            let mut unconfirmed = 0u64;
-            guilds.retain(|purge| purge.confirmed(confirmed_absent, &mut unconfirmed));
+            let mut unconfirmed = hold_unconfirmed(&mut guilds, confirmed_absent);
             sqlx::query("SAVEPOINT retention_guilds")
                 .execute(&mut *tx)
                 .await?;
             // Dequeue last. A listed row that is gone by then was deleted by a
             // rejoin. A rejoin that finds its row locked by this statement can
-            // only show in `confirmed_absent`. Either way undo the purges and
-            // repeat them without that guild. If the guild left again, its new
-            // row waits for the next run.
+            // only show in `confirmed_absent`. Either way undo the purges, repeat
+            // them without that guild and ask about all the others again. If the
+            // guild left again, its new row waits for the next run.
             let purges = loop {
                 *active_step = RetentionStep::DeletionIntake;
                 let purges = purge_queued_guilds(&mut tx, &guilds).await?;
@@ -818,12 +820,15 @@ async fn run_retention_core(
                 .bind(&versions)
                 .fetch_all(&mut *tx)
                 .await?;
-                // Nothing may be awaited between this check and the commit.
+                // The cutoff. One answer covers the whole batch, so no guild passes
+                // on an older one. A rejoin from here on is too late, so nothing
+                // may be awaited before the commit.
+                let absent = confirmed_absent(&purges.purged);
                 let listed = guilds.len();
                 guilds.retain(|purge| {
                     !purges.purged.contains(&purge.guild_id)
                         || (dequeued.contains(&purge.guild_id)
-                            && purge.confirmed(confirmed_absent, &mut unconfirmed))
+                            && purge.confirmed(&absent, &mut unconfirmed))
                 });
                 if guilds.len() == listed {
                     break purges;
@@ -864,7 +869,7 @@ async fn run_retention_core(
     Ok(report)
 }
 
-type ConfirmedAbsent<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
+type ConfirmedAbsent<'a> = &'a (dyn Fn(&[String]) -> HashSet<String> + Send + Sync);
 
 /// A queued guild purge as this run listed it. It has no `Debug`, so no log can
 /// print the whole row.
@@ -878,8 +883,8 @@ struct QueuedPurge {
 
 impl QueuedPurge {
     /// Count and report a guild that the bot may still be in.
-    fn confirmed(&self, confirmed_absent: ConfirmedAbsent<'_>, unconfirmed: &mut u64) -> bool {
-        let confirmed = confirmed_absent(&self.guild_id);
+    fn confirmed(&self, absent: &HashSet<String>, unconfirmed: &mut u64) -> bool {
+        let confirmed = absent.contains(&self.guild_id);
         if !confirmed {
             *unconfirmed += 1;
             tracing::warn!(
@@ -890,6 +895,15 @@ impl QueuedPurge {
         }
         confirmed
     }
+}
+
+/// Take the guilds that the bot may still be in out of the batch and count them.
+fn hold_unconfirmed(guilds: &mut Vec<QueuedPurge>, confirmed_absent: ConfirmedAbsent<'_>) -> u64 {
+    let ids: Vec<String> = guilds.iter().map(|purge| purge.guild_id.clone()).collect();
+    let absent = confirmed_absent(&ids);
+    let mut unconfirmed = 0;
+    guilds.retain(|purge| purge.confirmed(&absent, &mut unconfirmed));
+    unconfirmed
 }
 
 #[derive(Default)]
@@ -1049,12 +1063,13 @@ async fn count_raw_expiry_candidates(
             sqlx::query_scalar("SELECT guild_id FROM retention_guild_purge_queue")
                 .fetch_all(&mut *tx)
                 .await?;
+        let absent = confirmed_absent(&queued);
         for guild_id in &queued {
             let completing = eligible_pairs
                 .iter()
                 .filter(|(guild, _)| guild == guild_id)
                 .count();
-            if confirmed_absent(guild_id)
+            if absent.contains(guild_id)
                 && !crate::member_erasure::has_unresolved_guild_guards(&mut tx, guild_id).await?
                 && !guild_purge_waits_for_deletions(&mut tx, guild_id, completing).await?
             {
@@ -1349,8 +1364,8 @@ const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 /// An Execute run never makes this wait except between its last statement, which
 /// dequeues the guilds it purged, and its commit. A rejoin that commits before
 /// that statement keeps every row, even if the run already deleted them. One
-/// that waits keeps them if the run's `confirmed_absent` already knows of the
-/// rejoin. After the commit this removes nothing.
+/// that waits keeps them if the run's last `confirmed_absent` answer already knew
+/// of the rejoin. After that answer this removes nothing.
 pub async fn cancel_guild_purge(pool: &PgPool, guild_id: &str) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
     let removed = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
@@ -2016,7 +2031,6 @@ async fn count_queued_guild_rows(
     effective: Option<OffsetDateTime>,
     confirmed_absent: ConfirmedAbsent<'_>,
 ) -> Result<GuildPurges, sqlx::Error> {
-    let mut purges = GuildPurges::default();
     let mut queued: Vec<QueuedPurge> = sqlx::query_as(
         "SELECT guild_id, (EXTRACT(EPOCH FROM (clock_timestamp() - enqueued_at)))::BIGINT AS waited_secs, xmin::text AS version
          FROM retention_guild_purge_queue",
@@ -2024,7 +2038,10 @@ async fn count_queued_guild_rows(
     .fetch_all(&mut **tx)
     .await?;
     let erasure = crate::member_erasure::plan();
-    queued.retain(|purge| purge.confirmed(confirmed_absent, &mut purges.unconfirmed));
+    let mut purges = GuildPurges {
+        unconfirmed: hold_unconfirmed(&mut queued, confirmed_absent),
+        ..GuildPurges::default()
+    };
     for QueuedPurge {
         guild_id: guild,
         waited_secs,

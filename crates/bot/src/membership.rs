@@ -2,7 +2,7 @@
 //!
 //! A queued server purge is only a note that the bot was removed. A return that
 //! Discord has not delivered yet, or that could not be written, leaves the note
-//! in place, so retention asks here before it deletes and again before it
+//! in place, so retention asks here before it deletes and again right before it
 //! commits.
 
 use std::collections::HashSet;
@@ -71,16 +71,16 @@ impl Membership {
         self.seen().servers.is_some()
     }
 
-    /// True only while the bot is connected and knows that it is not in the
-    /// server.
-    pub(crate) fn confirmed_absent(&self, guild_id: &str) -> bool {
+    /// The servers that the bot knows it is not in, and none unless it is
+    /// connected. The whole answer is from one moment: a return or a lost
+    /// connection comes before all of it or after all of it.
+    pub(crate) fn confirmed_absent(&self, guild_ids: &[String]) -> HashSet<String> {
         let seen = self.seen();
-        let (true, Some(servers), Ok(guild)) =
-            (seen.current, &seen.servers, guild_id.parse::<u64>())
-        else {
-            return false;
+        let (true, Some(servers)) = (seen.current, &seen.servers) else {
+            return HashSet::new();
         };
-        !servers.contains(&guild)
+        let absent = |guild: &str| guild.parse().is_ok_and(|guild| !servers.contains(&guild));
+        guild_ids.iter().filter(|id| absent(id)).cloned().collect()
     }
 
     /// Connected, and READY listed no server.
@@ -139,7 +139,8 @@ mod tests {
     }
 
     fn absent(membership: &Membership) -> [bool; 2] {
-        [HERE, OTHER].map(|guild| membership.confirmed_absent(guild))
+        let absent = membership.confirmed_absent(&[HERE, OTHER].map(str::to_owned));
+        [HERE, OTHER].map(|guild| absent.contains(guild))
     }
 
     #[test]
@@ -148,7 +149,8 @@ mod tests {
         assert_eq!(absent(&membership), [false, false], "not connected yet");
         membership.observe(&ready(&[HERE]));
         assert_eq!(absent(&membership), [false, true]);
-        assert!(!membership.confirmed_absent("not a server"));
+        let unknown = ["not a server".to_owned()];
+        assert!(membership.confirmed_absent(&unknown).is_empty());
 
         membership.observe(&left(HERE, Some(true)));
         assert_eq!(absent(&membership), [false, true], "an outage");
@@ -183,5 +185,27 @@ mod tests {
         );
         membership.observe(&ready(&[]));
         assert_eq!(absent(&membership), [true, true], "READY lists them all");
+    }
+
+    /// The bot moves between two servers and is always in one of them, so an
+    /// answer that names both mixes two moments.
+    #[test]
+    fn one_answer_is_from_one_moment() {
+        let membership = Membership::default();
+        let (here, other) = (ready(&[HERE]), ready(&[OTHER]));
+        membership.observe(&here);
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let mixed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::Relaxed) {
+                    membership.observe(&other);
+                    membership.observe(&here);
+                }
+            });
+            let mixed = (0..50_000).find(|_| absent(&membership) == [true, true]);
+            done.store(true, std::sync::atomic::Ordering::Relaxed);
+            mixed
+        });
+        assert_eq!(mixed, None);
     }
 }

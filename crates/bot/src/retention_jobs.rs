@@ -172,8 +172,8 @@ pub(crate) fn job_with_cutover(
             let pool = pool.clone();
             let membership = Arc::clone(&membership);
             Box::pin(async move {
-                let retention = run_retention_with_cutover(&pool, mode, cutover, |guild| {
-                    membership.confirmed_absent(guild)
+                let retention = run_retention_with_cutover(&pool, mode, cutover, |guilds| {
+                    membership.confirmed_absent(guilds)
                 });
                 let report = retention.await.map_err(|err| {
                     let step = err.step();

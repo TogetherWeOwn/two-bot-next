@@ -805,11 +805,12 @@ mod returns {
         /// covers [`GONE`], the last server in the queue.
         async fn retention_while(&self, pool: &PgPool, change: impl AsyncFn() + Send + Sync) {
             let looks = AtomicUsize::new(0);
-            let look = |guild: &str| {
-                if guild == GONE && looks.fetch_add(1, Ordering::SeqCst) == 1 {
+            let look = |guilds: &[String]| {
+                let last = guilds.iter().any(|guild| guild == GONE);
+                if last && looks.fetch_add(1, Ordering::SeqCst) == 1 {
                     tokio::task::block_in_place(|| Handle::current().block_on(change()));
                 }
-                self.0.confirmed_absent(guild)
+                self.0.confirmed_absent(guilds)
             };
             run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), look)
                 .await
@@ -818,7 +819,7 @@ mod returns {
         }
 
         fn confirms(&self, guild: &str) -> bool {
-            self.0.confirmed_absent(guild)
+            self.0.confirmed_absent(&[guild.to_owned()]).contains(guild)
         }
     }
 
