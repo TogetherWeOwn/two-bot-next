@@ -18,6 +18,7 @@ import argparse
 import contextlib
 import fcntl
 import importlib.util
+import itertools
 import json
 import os
 import re
@@ -136,20 +137,53 @@ def drained_version(version_id: str) -> dict:
     return version
 
 
-def require_exclusive() -> None:
+def github(path: str) -> dict:
+    try:
+        said = json.loads(run("reading a Music workflow", "gh", "api", path, timeout=60))
+    except ValueError:
+        said = None
+    if not isinstance(said, dict):
+        raise Refused("reading a Music workflow gave no usable answer")
+    return said
+
+
+def idle_history(name: str) -> tuple:
+    """
+    A workflow that is switched off, with every run it ever had. The state is read first, so no run can start behind the
+    pages. A run that is started again keeps its old place in the list, so an unfinished one can be on any page.
+    """
+    path = f"repos/{REPO}/actions/workflows/{name}"
+    workflow = github(path)
+    if type(workflow.get("id")) is not int or workflow.get("path") != f".github/workflows/{name}" or not isinstance(workflow.get("state"), str):
+        raise Refused("reading a Music workflow gave no usable answer")
+    if workflow["state"] != "disabled_manually":
+        raise Refused(f"{name} is not disabled, so it could upload staging during the read")
+    runs: dict[int, tuple[int, str]] = {}
+    totals = set()
+    for page in itertools.count(1):
+        said = github(f"{path}/runs?per_page=100&page={page}")
+        rows = said.get("workflow_runs")
+        if type(said.get("total_count")) is not int or not isinstance(rows, list):
+            raise Refused(f"the runs of {name} could not be read completely")
+        totals.add(said["total_count"])
+        if not rows:
+            break
+        for one in rows:
+            if not isinstance(one, dict) or type(one.get("id")) is not int or type(one.get("run_attempt")) is not int \
+                    or not isinstance(one.get("status"), str) or one.get("workflow_id") != workflow["id"] or one["id"] in runs:
+                raise Refused(f"the runs of {name} could not be read completely")
+            runs[one["id"]] = one["run_attempt"], one["status"]
+    # Only the empty page ends the list. Every page has to report exactly the runs that were read.
+    if totals != {len(runs)}:
+        raise Refused(f"the runs of {name} could not be read completely")
+    if any(status != "completed" for _, status in runs.values()):
+        raise Refused(f"{name} has a run that is not finished")
+    return workflow["id"], workflow.get("updated_at"), runs
+
+
+def exclusive() -> list[tuple]:
     """A shell is outside the workflows' concurrency group, so none of them may be able to start or still be running."""
-    for name in UPLOADERS:
-        path = f"repos/{REPO}/actions/workflows/{name}"
-        try:
-            state = json.loads(run("reading a Music workflow", "gh", "api", path, timeout=60))["state"]
-            runs = json.loads(run("reading a Music workflow", "gh", "api", f"{path}/runs?per_page=100", timeout=60))["workflow_runs"]
-            idle = all(one["status"] == "completed" for one in runs)
-        except (KeyError, TypeError, ValueError):
-            raise Refused("reading a Music workflow gave no usable answer") from None
-        if state != "disabled_manually":
-            raise Refused(f"{name} is not disabled, so it could upload staging during the read")
-        if not idle:
-            raise Refused(f"{name} has a run that is not finished")
+    return [idle_history(name) for name in UPLOADERS]
 
 
 def stored_players(version: dict) -> list[str]:
@@ -245,7 +279,6 @@ def read(path: Path) -> dict:
     player, saved = os.environ.get("PLAYER", ""), os.environ.get("SAVED_VERSION", "")
     if not music.OBJECT_ID.fullmatch(player) or not music.UUID_ID.fullmatch(saved):
         raise Refused("PLAYER must be an object ID and SAVED_VERSION a version ID")
-    require_exclusive()
     before, serving = deployment()
     if serving != saved:
         raise Refused("staging does not serve the saved version")
@@ -253,6 +286,7 @@ def read(path: Path) -> dict:
     known = stored_players(version)
     if player not in known:
         raise Refused("Cloudflare does not list this player as stored")
+    workflows = exclusive()
     journal = Journal(path, new=True)
     with journal.file:
         journal.note(saved=saved, before=before)
@@ -261,7 +295,8 @@ def read(path: Path) -> dict:
             if music.staging_player_namespace(drained_version(reader)) != music.staging_player_namespace(version):
                 raise Refused("the reader is not bound to the saved version's players")
             journal.note(reader=reader)
-            require_exclusive()
+            if exclusive() != workflows:
+                raise Refused("a Music workflow ran or changed since this read began")
             # The last call before serving, because Cloudflare has no conditional deploy.
             if deployment() != (before, saved):
                 raise Refused("staging was deployed again since this read began")
