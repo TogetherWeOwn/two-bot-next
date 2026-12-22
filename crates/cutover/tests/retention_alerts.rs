@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
-    RetentionMode, RetentionReport, V12Cutover,
+    cancel_guild_purge, handle_guild_delete, request_user_deletion, run_retention,
+    run_retention_with_cutover, RetentionMode, RetentionReport, V12Cutover,
 };
 use two_bot_cutover::retention_alerts::claim;
 use two_bot_testsupport::TestDatabase;
@@ -91,24 +91,6 @@ async fn each_new_problem_raises_one_alert() {
     assert_eq!(raised(pool).await, [(0, 1)]);
     removed(pool, HELD, "71 hours").await;
     assert_eq!(raised(pool).await, [(1, 0)], "a new removal is new");
-    db.close().await.unwrap();
-}
-
-#[tokio::test]
-async fn a_return_that_is_being_recorded_neither_waits_nor_raises_an_alert() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
-    removed(pool, HELD, "71 hours").await;
-    let mut cancellation = pool.begin().await.unwrap();
-    sqlx::query("DELETE FROM retention_guild_purge_queue")
-        .execute(&mut *cancellation)
-        .await
-        .unwrap();
-    // A run gives up on a lock after five seconds, so a run that waits takes longer.
-    let run = tokio::time::timeout(Duration::from_secs(4), raised(pool)).await;
-    assert_eq!(run.expect("the run does not wait"), []);
-    cancellation.rollback().await.unwrap();
-    assert_eq!(raised(pool).await, [(1, 0)], "the cancellation failed");
     db.close().await.unwrap();
 }
 
@@ -211,5 +193,197 @@ async fn an_alert_is_leased_to_one_delivery() {
         .collect();
     let body = r#"{"guild_purges_unconfirmed":1,"guild_purges_overdue":1}"#;
     assert_eq!(bodies, [body]);
+    db.close().await.unwrap();
+}
+
+/// What happens to [`HELD`] before the next run. Either way that run finds nothing
+/// wrong. Every run starts from the database alone, as after a restart.
+#[derive(Clone, Copy, Debug)]
+enum Then {
+    TheBotReturned,
+    TheBotWasGone,
+}
+
+/// Time to the deadline, and what follows.
+const CASES: [(&str, Then); 4] = [
+    ("71 hours", Then::TheBotReturned),
+    ("71 hours", Then::TheBotWasGone),
+    ("-1 minute", Then::TheBotReturned),
+    ("-1 minute", Then::TheBotWasGone),
+];
+/// One alert for each of [`CASES`].
+const REPORTED: [&[(i64, i64)]; 4] = [&[(1, 0)], &[(1, 0)], &[(1, 1)], &[(1, 1)]];
+
+async fn execute(pool: &PgPool, sql: &'static str) {
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+}
+
+async fn settle(pool: &PgPool, then: Then) {
+    if matches!(then, Then::TheBotReturned) {
+        assert!(cancel_guild_purge(pool, HELD).await.unwrap());
+    }
+}
+
+async fn waiting(pool: &PgPool) -> Vec<(i64, i64)> {
+    sqlx::query_as("SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+/// Every alert there is after two more runs that hold nothing. Takes them away.
+async fn after_clean_runs(pool: &PgPool) -> Vec<(i64, i64)> {
+    for _ in 0..2 {
+        run_retention(pool, RetentionMode::Execute).await.unwrap();
+    }
+    let queued = sqlx::query_scalar("SELECT count(*) FROM retention_guild_purge_queue");
+    let queued: i64 = queued.fetch_one(pool).await.unwrap();
+    assert_eq!(queued, 0);
+    let alerts = waiting(pool).await;
+    execute(pool, "DELETE FROM retention_alerts").await;
+    alerts
+}
+
+#[tokio::test]
+async fn an_alert_that_could_not_be_stored_outlives_its_cause() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let mut reported = Vec::new();
+    for (left, then) in CASES {
+        removed(pool, HELD, left).await;
+        execute(pool, "ALTER TABLE retention_alerts RENAME TO missing").await;
+        run(pool).await;
+        execute(pool, "ALTER TABLE missing RENAME TO retention_alerts").await;
+        settle(pool, then).await;
+        run_retention(pool, RetentionMode::DryRun).await.unwrap();
+        assert_eq!(waiting(pool).await, [], "a dry run changes nothing");
+        reported.push(after_clean_runs(pool).await);
+    }
+    assert_eq!(reported, REPORTED);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_lock_on_the_queue_hides_no_alert_and_holds_up_no_run() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let mut reported = Vec::new();
+    for (left, then) in CASES {
+        removed(pool, HELD, left).await;
+        let mut other = pool.begin().await.unwrap();
+        sqlx::query("DELETE FROM retention_guild_purge_queue")
+            .execute(&mut *other)
+            .await
+            .unwrap();
+        // A run gives up on a lock after five seconds, so a run that waits takes longer.
+        let run = tokio::time::timeout(Duration::from_secs(4), run(pool)).await;
+        run.expect("the run does not wait");
+        match then {
+            Then::TheBotReturned => other.commit().await.unwrap(),
+            Then::TheBotWasGone => other.rollback().await.unwrap(),
+        }
+        reported.push(after_clean_runs(pool).await);
+    }
+    assert_eq!(reported, REPORTED);
+    db.close().await.unwrap();
+}
+
+/// The run asked, and then its connection is gone before it could commit.
+#[tokio::test]
+async fn a_run_that_loses_its_connection_leaves_its_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    execute(
+        pool,
+        "CREATE FUNCTION lose_connection() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN PERFORM pg_terminate_backend(pg_backend_pid()); RETURN NULL; END'",
+    )
+    .await;
+    let (mut at_once, mut reported) = (Vec::new(), Vec::new());
+    for (left, then) in CASES {
+        removed(pool, HELD, left).await;
+        removed(pool, LEFT, "71 hours").await;
+        execute(
+            pool,
+            "CREATE TRIGGER lose_connection AFTER DELETE ON members
+             FOR EACH STATEMENT EXECUTE FUNCTION lose_connection()",
+        )
+        .await;
+        let out = |guilds: &[String]| guilds.iter().filter(|id| *id != HELD).cloned().collect();
+        run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out)
+            .await
+            .unwrap_err();
+        at_once.push(waiting(pool).await);
+        execute(pool, "DROP TRIGGER lose_connection ON members").await;
+        settle(pool, then).await;
+        reported.push(after_clean_runs(pool).await);
+    }
+    assert_eq!(reported, REPORTED);
+    assert_eq!(at_once, REPORTED, "by the same run");
+    db.close().await.unwrap();
+}
+
+/// The bot stops right after the run has asked, so nobody knows the answer.
+#[tokio::test]
+async fn a_run_that_never_ends_leaves_an_alert() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    execute(
+        pool,
+        "CREATE FUNCTION wait() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN PERFORM pg_advisory_xact_lock_shared(3310); RETURN NULL; END';
+         CREATE TRIGGER wait AFTER DELETE ON members
+             FOR EACH STATEMENT EXECUTE FUNCTION wait()",
+    )
+    .await;
+    let mut reported = Vec::new();
+    for (left, then) in CASES {
+        removed(pool, HELD, left).await;
+        removed(pool, LEFT, "71 hours").await;
+        let mut gate = pool.begin().await.unwrap();
+        sqlx::query("SELECT pg_advisory_xact_lock(3310)")
+            .execute(&mut *gate)
+            .await
+            .unwrap();
+        let task = tokio::spawn({
+            let pool = pool.clone();
+            async move { run(&pool).await }
+        });
+        for tries in 0.. {
+            assert!(tries < 200, "the run never waited");
+            let waits: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT FROM pg_stat_activity
+                 WHERE datname = current_database() AND wait_event = 'advisory')",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            if waits {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        gate.rollback().await.unwrap();
+        settle(pool, then).await;
+        reported.push(after_clean_runs(pool).await);
+    }
+    // Nobody knows the answer for the other server either.
+    assert_eq!(reported, [[(2, 0)], [(2, 0)], [(2, 1)], [(2, 1)]]);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_alert_is_not_repeated_when_a_later_one_cannot_be_stored() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    removed(pool, HELD, "-1 minute").await;
+    assert_eq!(raised(pool).await, [(1, 1)]);
+    execute(pool, "ALTER TABLE retention_alerts RENAME TO missing").await;
+    run(pool).await;
+    execute(pool, "ALTER TABLE missing RENAME TO retention_alerts").await;
+    assert_eq!(raised(pool).await, []);
+    assert_eq!(after_clean_runs(pool).await, []);
     db.close().await.unwrap();
 }

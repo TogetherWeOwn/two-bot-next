@@ -775,6 +775,7 @@ mod returns {
         a_connection_lost_during_the_last_check_keeps_every_server
         a_server_the_bot_cannot_vouch_for_stays_queued
         a_return_that_never_arrived_is_kept_until_a_restart
+        an_uncertain_removal_is_reported_even_if_a_restart_and_a_return_clear_it
         a_removal_that_never_arrived_is_purged_once_queued_with_its_time
     }
 
@@ -1310,6 +1311,41 @@ mod returns {
         process.retention(pool).await;
         assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
         assert_eq!(queue(pool).await.len(), 0);
+        stop(gateway, peer, db).await;
+    }
+
+    /// The run cannot tell that the bot is out of either server, and cannot store its
+    /// alert. The process ends before anyone reads its counts. In the next one the first
+    /// server is back and the other is confirmed gone, so no run finds anything wrong.
+    async fn an_uncertain_removal_is_reported_even_if_a_restart_and_a_return_clear_it(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let rename = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+        rename("ALTER TABLE retention_alerts RENAME TO missing").await;
+        Process::new().retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 3));
+        assert_unrelated_work_ran(pool).await;
+        rename("ALTER TABLE missing RENAME TO retention_alerts").await;
+
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild])).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        for _ in 0..2 {
+            process.retention(pool).await;
+        }
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        let alerts: Vec<(i64, i64)> = sqlx::query_as(
+            "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(alerts, [(2, 0)]);
         stop(gateway, peer, db).await;
     }
 
