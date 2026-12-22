@@ -26,16 +26,13 @@ impl Checks {
     /// storing the answer now counts as unconfirmed.
     pub(crate) async fn begin(&mut self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
         let asked = sqlx::query_scalar(
-            "INSERT INTO retention_purge_checks AS known (removal_id, due_at, unconfirmed, overdue)
-             SELECT removal_id, due_at, 'asked',
-                    CASE WHEN due_at < statement_timestamp() THEN 'yes' ELSE 'no' END
+            "INSERT INTO retention_purge_checks AS known (removal_id, due_at, unconfirmed)
+             SELECT removal_id, enqueued_at + make_interval(hours => $1::int), 'asked'
              FROM retention_guild_purge_queue
-             CROSS JOIN LATERAL (SELECT enqueued_at + make_interval(hours => $1::int)) AS due(due_at)
              ON CONFLICT (removal_id) DO UPDATE SET
                  due_at = excluded.due_at,
                  unconfirmed = CASE known.unconfirmed
-                     WHEN 'no' THEN 'asked' WHEN 'asked' THEN 'yes' ELSE known.unconfirmed END,
-                 overdue = CASE known.overdue WHEN 'no' THEN excluded.overdue ELSE known.overdue END
+                     WHEN 'no' THEN 'asked' WHEN 'asked' THEN 'yes' ELSE known.unconfirmed END
              RETURNING removal_id::text",
         )
         .bind(DELETION_SLA_HOURS)
@@ -61,22 +58,22 @@ impl Checks {
         // finished nor noted as in time, is late.
         sqlx::query(
             "WITH found AS MATERIALIZED (
-                 SELECT known.removal_id, overdue AS overdue_before,
+                 SELECT known.removal_id, overdue_alerted,
                         queue.removal_id IS NOT NULL AS queued,
                         known.removal_id = ANY($1::text[]::uuid[]) AS held,
                         unconfirmed = 'yes' OR (unconfirmed = 'asked'
                             AND (known.removal_id = ANY($1::text[]::uuid[])
                                  OR NOT known.removal_id = ANY($2::text[]::uuid[]))) AS doubted,
-                        overdue = 'yes' OR (due_at < statement_timestamp()
+                        due_at < statement_timestamp()
                             AND (finished OR queue.removal_id IS NOT NULL
-                                 OR overdue = 'no')) AS late
+                                 OR NOT overdue_alerted) AS late
                  FROM retention_purge_checks AS known
                  LEFT JOIN retention_guild_purge_queue AS queue USING (removal_id)
              ), kept AS (
                  UPDATE retention_purge_checks AS known
                  SET unconfirmed = CASE WHEN doubted THEN 'alerted'
                          WHEN unconfirmed = 'asked' THEN 'no' ELSE unconfirmed END,
-                     overdue = CASE WHEN late THEN 'alerted' ELSE overdue END
+                     overdue_alerted = known.overdue_alerted OR late
                  FROM found WHERE known.removal_id = found.removal_id AND queued
              ), closed AS (
                  DELETE FROM retention_purge_checks AS known
@@ -84,7 +81,7 @@ impl Checks {
              )
              INSERT INTO retention_alerts (guild_purges_unconfirmed, guild_purges_overdue)
              SELECT count(*) FILTER (WHERE held OR doubted), count(*) FILTER (WHERE late)
-             FROM found HAVING bool_or(doubted OR (late AND overdue_before <> 'alerted'))",
+             FROM found HAVING bool_or(doubted OR (late AND NOT overdue_alerted))",
         )
         .bind(&self.held)
         .bind(self.asked.as_deref().unwrap_or_default())
@@ -111,11 +108,9 @@ impl Returned {
             let mut note = tx.begin().await?;
             let write = if self.late {
                 sqlx::query(
-                    "INSERT INTO retention_purge_checks AS known
-                         (removal_id, due_at, unconfirmed, overdue)
-                     VALUES ($1::uuid, $2, 'no', 'yes')
-                     ON CONFLICT (removal_id) DO UPDATE SET overdue = 'yes'
-                     WHERE known.overdue = 'no'",
+                    "INSERT INTO retention_purge_checks (removal_id, due_at, unconfirmed)
+                     VALUES ($1::uuid, $2, 'no')
+                     ON CONFLICT (removal_id) DO UPDATE SET due_at = excluded.due_at",
                 )
                 .bind(&self.removal_id)
                 .bind(self.due_at)

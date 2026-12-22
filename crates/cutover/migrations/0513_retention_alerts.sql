@@ -25,6 +25,6 @@ CREATE TABLE retention_purge_checks (
     -- Could the bot still have been in the server? 'asked' until the run stores its
     -- answer. 'yes' calls for an alert.
     unconfirmed TEXT NOT NULL CHECK (unconfirmed IN ('no', 'asked', 'yes', 'alerted')),
-    -- Did the 72 hours pass? 'yes' calls for an alert.
-    overdue TEXT NOT NULL CHECK (overdue IN ('no', 'yes', 'alerted'))
+    -- Has an alert counted this removal after its 72 hours passed?
+    overdue_alerted BOOLEAN NOT NULL DEFAULT FALSE
 );
