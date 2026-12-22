@@ -64,6 +64,20 @@ for (const { file, text } of workflows) {
     }
   });
 
+  test(`${file}: a command piped into tee still fails its step`, () => {
+    const keepsFailure = /^\s*shell: bash\s*$|\bset -[a-z]*o pipefail\b/m;
+    const top = text.split(/^jobs:\n/m)[0];
+    for (const [name, block] of Object.entries(jobs(text))) {
+      for (const step of steps(block)) {
+        if (!/\|&?\s*tee\b/.test(step)) continue;
+        assert.ok(
+          [top, header(block), step].some((part) => keepsFailure.test(part)),
+          `${name} pipes into tee without pipefail, so a failed command passes; add \`shell: bash\` to the step`,
+        );
+      }
+    }
+  });
+
   if (/^\s*pull_request_target:/m.test(text)) {
     test(`${file}: pull_request_target never checks out the pull request's code`, () => {
       assert.doesNotMatch(
