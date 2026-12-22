@@ -1,0 +1,5 @@
+# The local caller of the staging player exit reader (scripts/music-player-exit.py). Never deployed: Wrangler connects this
+# one private service binding to staging for as long as player-exit-read.mjs runs.
+name = "music-player-exit-caller"
+compatibility_date = "2026-09-29"
+services = [{ binding = "PLAYER_EXIT", service = "two-music-staging", entrypoint = "PlayerExit", remote = true }]

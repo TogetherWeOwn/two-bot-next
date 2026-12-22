@@ -1,0 +1,267 @@
+#!/usr/bin/env python3
+"""Read whether the stored staging player exited, then put staging back (docs/staging-music-player-exit.md).
+
+  read     serve the reader on staging, ask it, and restore the saved version whatever happened
+  restore  put the saved version back after a read that was cut off
+
+Both need --journal, a private file that names the versions until staging is proven restored. `read` takes PLAYER (the
+player's object ID) and SAVED_VERSION (the version that staging must serve before and after) from the environment, with
+Cloudflare's staging credentials and an authenticated `gh`. Nothing printed holds an ID. Run from wrangler/.
+
+Exit code 0: the player exited and staging is restored. 1: refused, and staging is unchanged or restored.
+3: staging is not proven restored.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import importlib.util
+import json
+import os
+import re
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+spec = importlib.util.spec_from_file_location("music_deploy", Path(__file__).with_name("music-deploy.py"))
+music = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(music)
+Refused = music.Refused
+
+REPO = "TogetherWeOwn/two-bot-next"
+# Every workflow that uploads staging Music, or dispatches one that does.
+UPLOADERS = ("deploy-music-auto.yml", "deploy-music-production.yml", "deploy-music-staging.yml", "music-staging-b3-probe.yml")
+SETTLE_SECONDS = 15
+RESTORE_LOOKS = 12
+SIGNALS = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+
+
+class NotRestored(Exception):
+    """Staging may not serve the saved version, or something else was served during the run."""
+
+
+def run(step: str, *command: str, timeout: int, stdin: str = "", env: dict[str, str] | None = None) -> str:
+    """The command's output. It has its own process group, so none of it outlives a timeout or an interruption."""
+    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                          start_new_session=True, env=os.environ | (env or {})) as child:
+        try:
+            out, _ = child.communicate(stdin, timeout)
+        except subprocess.TimeoutExpired:
+            raise Refused(f"{step} timed out") from None
+        finally:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(child.pid, signal.SIGKILL)
+    if child.returncode:
+        raise Refused(f"{step} failed")
+    return out
+
+
+def wrangler(step: str, *args: str, env: dict[str, str] | None = None) -> str:
+    return run(step, "npx", "--no-install", "wrangler", *args, "--config", music.CONFIG, "--env", "staging", timeout=120, env=env)
+
+
+def reply(step: str, *args: str):
+    try:
+        return json.loads(wrangler(step, *args, "--json"))
+    except ValueError:
+        raise Refused(f"{step} gave no usable answer") from None
+
+
+def deployment() -> tuple[str, str]:
+    """The current deployment's ID and the one version it serves."""
+    status = reply("reading the staging deployment", "deployments", "status")
+    if not isinstance(status, dict) or not isinstance(status.get("id"), str):
+        raise Refused("reading the staging deployment gave no usable answer")
+    return status["id"], music.single_version(status)
+
+
+def drained_version(version_id: str) -> dict:
+    version = reply("reading a staging version", "versions", "view", version_id)
+    if not isinstance(version, dict) or version.get("id") != version_id:
+        raise Refused("Cloudflare returned a different staging version")
+    if music.live_pool(version) != 0:
+        raise Refused("a staging version does not have MUSIC_POOL_SIZE 0")
+    return version
+
+
+def require_exclusive() -> None:
+    """A shell is outside the workflows' concurrency group, so none of them may be able to start or still be running."""
+    for name in UPLOADERS:
+        path = f"repos/{REPO}/actions/workflows/{name}"
+        try:
+            state = json.loads(run("reading a Music workflow", "gh", "api", path, timeout=60))["state"]
+            runs = json.loads(run("reading a Music workflow", "gh", "api", f"{path}/runs?per_page=100", timeout=60))["workflow_runs"]
+            idle = all(one["status"] == "completed" for one in runs)
+        except (KeyError, TypeError, ValueError):
+            raise Refused("reading a Music workflow gave no usable answer") from None
+        if state != "disabled_manually":
+            raise Refused(f"{name} is not disabled, so it could upload staging during the read")
+        if not idle:
+            raise Refused(f"{name} has a run that is not finished")
+
+
+def stored_players(version: dict) -> list[str]:
+    rows = music.inventory(f"/workers/durable_objects/namespaces/{music.staging_player_namespace(version)}/objects", "cursor", "cursor", "limit")
+    return [row["id"] for row in rows if row.get("hasStoredData") is True and isinstance(row.get("id"), str)]
+
+
+def upload() -> str:
+    """Upload the reader without serving it, so its version ID is on record before anything changes."""
+    with tempfile.TemporaryDirectory() as scratch:
+        records = Path(scratch) / "wrangler.jsonl"
+        wrangler("uploading the reader", "versions", "upload", "staging/player-exit.ts", "--keep-vars", "--var", f"{music.POOL}:0",
+                 "--var", "MUSIC_SMOKE_EXPIRES_AT:0", "--message", "music player exit read", env={"WRANGLER_OUTPUT_FILE_PATH": str(records)})
+        try:
+            found = [one for one in map(json.loads, records.read_text().splitlines()) if one["type"] == "version-upload"]
+            version_id = found[0]["version_id"]
+        except (OSError, KeyError, IndexError, TypeError, ValueError):
+            version_id = None
+    if not isinstance(version_id, str) or not music.UUID_ID.fullmatch(version_id):
+        raise Refused("uploading the reader gave no version ID")
+    return version_id
+
+
+def serve(version_id: str) -> None:
+    wrangler("deploying a staging version", "versions", "deploy", f"{version_id}@100%", "--yes", "--message", "music player exit read")
+
+
+def ask(player: str, version: str, known: list[str]) -> dict:
+    out = run("reading the player", "node", "staging/player-exit-read.mjs", timeout=180,
+              stdin=json.dumps({"player": player, "version": version, "known": known}))
+    try:
+        said = json.loads(out.splitlines()[-1])
+        if said["exited"] is True and type(said["slot"]) is int and said["slot"] in (1, 2, 3) and re.fullmatch(r"[0-9T:.Z-]{20,30}", said["read_at"]):
+            return {"exited": True, "slot": said["slot"], "read_at": said["read_at"]}
+        if said["exited"] is False and re.fullmatch(r"[a-z ]{4,20}", said["reason"]):
+            return {"exited": False, "reason": said["reason"]}
+    except (IndexError, KeyError, TypeError, ValueError):
+        pass
+    raise Refused("reading the player gave no usable verdict")
+
+
+def write(journal: Path, record: dict) -> None:
+    partial = journal.with_name(journal.name + ".partial")
+    with open(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w") as out:
+        json.dump(record, out)
+        out.flush()
+        os.fsync(out.fileno())
+    partial.replace(journal)
+
+
+def restore(journal: Path) -> None:
+    """
+    Put the saved version back from whatever staging serves now. Only the reader is ever replaced. Two looks a while apart
+    must find the saved version, because a deploy that was cut off can still land.
+    """
+    for one in SIGNALS:
+        signal.signal(one, signal.SIG_IGN)
+    try:
+        record = json.loads(journal.read_text())
+        saved, reader, before = record["saved"], record["reader"], record["deployment"]
+    except (OSError, KeyError, TypeError, ValueError):
+        raise NotRestored("the journal cannot be read") from None
+    looks = 0
+    for _ in range(RESTORE_LOOKS):
+        try:
+            _, serving = deployment()
+            if serving not in (saved, reader):
+                raise NotRestored("staging serves a version that this run did not upload. It was left alone")
+            looks = looks + 1 if serving == saved else 0
+            if serving == reader:
+                serve(saved)
+            elif looks == 2:
+                drained_version(saved)
+                require_only_ours(before, {saved, reader})
+                journal.unlink()
+                return
+        except Refused:
+            looks = 0
+        time.sleep(SETTLE_SECONDS)
+    raise NotRestored("staging could not be proven to serve the saved version")
+
+
+def require_only_ours(before: str, ours: set[str | None]) -> None:
+    """The history has to show that nothing else was served, and overwritten, between a check and a deploy."""
+    history = reply("reading the staging deployments", "deployments", "list")
+    if not isinstance(history, list) or before not in [one.get("id") for one in history]:
+        raise Refused("reading the staging deployments gave no usable answer")
+    history.sort(key=lambda one: one["created_on"])
+    since = history[[one["id"] for one in history].index(before) + 1:]
+    if any(version.get("version_id") not in ours for one in since for version in one["versions"]):
+        raise NotRestored("another version was served during this run, and may have been overwritten")
+
+
+def read(journal: Path) -> dict:
+    player, saved = os.environ.get("PLAYER", ""), os.environ.get("SAVED_VERSION", "")
+    if not music.OBJECT_ID.fullmatch(player) or not music.UUID_ID.fullmatch(saved):
+        raise Refused("PLAYER must be an object ID and SAVED_VERSION a version ID")
+    if journal.exists():
+        raise NotRestored("an earlier read left its journal")
+    require_exclusive()
+    before, serving = deployment()
+    if serving != saved:
+        raise Refused("staging does not serve the saved version")
+    version = drained_version(saved)
+    known = stored_players(version)
+    if player not in known:
+        raise Refused("Cloudflare does not list this player as stored")
+    record = {"saved": saved, "reader": None, "deployment": before}
+    write(journal, record)
+    try:
+        reader = upload()
+        if music.staging_player_namespace(drained_version(reader)) != music.staging_player_namespace(version):
+            raise Refused("the reader is not bound to the saved version's players")
+        write(journal, record | {"reader": reader})
+        require_exclusive()
+        # The last call before serving, because Cloudflare has no conditional deploy.
+        if deployment() != (before, saved):
+            raise Refused("staging was deployed again since this read began")
+        serve(reader)
+        return ask(player, reader, known)
+    finally:
+        restore(journal)
+
+
+def interrupted(*_) -> None:
+    for one in SIGNALS:
+        signal.signal(one, signal.SIG_IGN)
+    raise Refused("interrupted")
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("action", choices=["read", "restore"])
+    parser.add_argument("--journal", type=Path, required=True)
+    args = parser.parse_args(argv)
+    for one in SIGNALS:
+        signal.signal(one, interrupted)
+    try:
+        if args.action == "restore":
+            if not args.journal.exists():
+                raise Refused("no journal at that path. A finished read removes it, so check the path")
+            restore(args.journal)
+            print("staging serves the saved version at pool 0")
+            return 0
+        verdict = read(args.journal)
+        print(json.dumps(verdict))
+        print("staging serves the saved version at pool 0")
+        return 0 if verdict["exited"] else 1
+    except NotRestored as error:
+        print(f"NOT RESTORED: {error}. Keep every staging upload on hold and follow docs/staging-music-player-exit.md.")
+        return 3
+    except Exception as error:
+        # Another exception's text could hold an ID.
+        said = error if isinstance(error, Refused) else f"unexpected {type(error).__name__}"
+        if args.journal.exists():
+            print(f"NOT RESTORED: {said}. Run the restore action.")
+            return 3
+        print(f"refused: {said}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
