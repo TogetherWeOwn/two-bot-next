@@ -159,10 +159,13 @@ sending and records only after Discord accepts; a failed send drops the
 guard without a marker, so the next event retries. `has_onboarding_prompt`
 is a read fast path, not a send claim. The guard serializes
 join/gate-clear sends but is not exactly-once across a crash between
-Discord acceptance and the Postgres commit. Such a welcome has no marker.
-The next start closes its queue row as `interrupted` instead of sending it
-again, but another join or gate clear in the same stay can still bring a second
-welcome.
+Discord acceptance and the Postgres commit. The next start closes the queue
+row of such a welcome as `interrupted` and records the marker with the source
+`channel:unconfirmed`, so no event of the same stay sends a second one. If the
+first never arrived, that stay has no welcome. A member who opted out or whose
+record is gone gets no marker. An opt-out also deletes the marker of a welcome
+that did arrive, so after opting in again another event of the same stay can
+bring a second welcome.
 
 ## Game-picker selection
 
@@ -295,8 +298,11 @@ id. Interaction callbacks are never replayed after a process restart
 without its message. Do not reset the row. Its `reason` is one of:
 
 - `no proof that it is for the current stay`: the member left or rejoined since,
-  their record was deleted since, the stay began before a deletion they asked for,
-  or nothing stored shows when it began. A rejoin has a row of its own.
+  the bot has no record of them, the stay began before a deletion they asked for,
+  or nothing stored shows when it began. An absent record counts the same in a
+  server that has no member records at all. A rejoin has a row of its own.
+- `the member is back`: they rejoined before their goodbye was sent. The leave
+  still ends the old stay, so the rejoin gets its welcome.
 - `it does not say who left`: a goodbye from a version before 21 October 2026.
 - `the member may have been deleted since`: the leave is no longer on record, or
   the stay began before a deletion the member asked for.
@@ -309,28 +315,41 @@ bot checks that the gateway is paused.
 - An erasure waits for a message that is on its way. If that takes longer than its
   5-second lock timeout, the erasure fails and changes nothing. Run it again. The
   scheduled job for `/privacy delete` requests tries again on its next run.
-- Versions before this one leave the member's queue rows in place. Run the command
-  again with this version to delete them. If its gateway starts first, it completes
-  them without a message, because the member's record is gone.
-- `erase-member` cannot find a goodbye that does not say who left. The row keeps the
-  username until the running gateway gets to it, sends nothing and clears it.
-- Discord can deliver a join or leave late. After `erase-member`, nothing tells one
-  from before the erasure from a new one: it is recorded and can bring a message.
-  After a completed `/privacy delete` request the bot compares the time of the join
-  with the time of the deletion and sends nothing for an older stay.
+- A goodbye from a version before 21 October 2026 does not say who left. Each one
+  can hold the erased member's username, so `erase-member` and the scheduled job
+  delete all of them in that server, whatever their state. The dry run counts them.
+  This version never sends them, so no message is lost.
+- Versions before this one leave the member's queue rows and those goodbyes in
+  place. Run the command again with this version to delete them. If its gateway
+  starts first, it completes them without a message, because the member's record is
+  gone.
+- Discord can deliver a join or leave late. It keeps the event while the gateway is
+  paused and delivers it on the next start. After `erase-member`, nothing tells one
+  from before the erasure from a new one: it is recorded and can bring a message and
+  a prompt marker. After a completed `/privacy delete` request the bot compares the
+  time of the join with the time of the deletion and sends nothing for an older stay.
+- `erase-member` leaves no such time. It also deletes the member's own completed
+  request, and the comparison ends with it. If the member asked with
+  `/privacy delete`, let that request complete and do not run the command as well.
 
 ### Rollback
 
-Older versions make none of these checks. They can send a queued welcome into a
-later stay, send a message after a deletion and send an uncertain message again.
-Let the queue empty before you roll back.
+A rollback is unsafe while the queue has open rows. Older versions make none of
+these checks:
 
-If it cannot, check for `running` rows whose payload starts with
-`{"interrupted_interaction":"send"`. A version that does not write the
-`onboarding message outcome unknown; not sent again` warning marks such a row
-`failed` on its third attempt and stops, and so does every later start. Its
-message may already have arrived, so the authorized correction sets it to
-`interrupted`, never back to `pending`.
+- They send a queued welcome into a later stay, a goodbye to a member who is back
+  and a goodbye that does not say who left.
+- They send a message for a member whose record is absent, also after an erasure.
+- They send an uncertain message again, and record no marker for it.
+- Their erasures leave the member's queue rows in place.
+
+Let this version empty the queue before you roll back. If it cannot, check for
+`running` rows whose payload starts with `{"interrupted_interaction":"send"`. A
+version that does not write the `onboarding message outcome unknown; not sent again`
+warning sends such a message again. On the third attempt it marks the row `failed`
+and stops, and so does every later start. The message may already have arrived, so
+the authorized correction sets the row to `interrupted` and its payload to `NULL`,
+never back to `pending`.
 
 ## Operator commands
 
