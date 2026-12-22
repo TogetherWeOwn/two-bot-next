@@ -84,8 +84,9 @@ async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
         while bench.open_jobs().await != 0 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        // A job that ends just before the deletion leaves a row without a payload.
         let kept: i64 = sqlx::query_scalar(
-            "SELECT (SELECT count(*) FROM gateway_onboarding_jobs)
+            "SELECT (SELECT count(*) FROM gateway_onboarding_jobs WHERE payload IS NOT NULL)
                   + (SELECT count(*) FROM events WHERE member_id = $1)",
         )
         .bind(MEMBER.to_string())
