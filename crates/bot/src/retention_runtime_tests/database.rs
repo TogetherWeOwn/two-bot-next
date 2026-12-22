@@ -650,6 +650,55 @@ async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_
     db.close().await.unwrap();
 }
 
+/// The exact time of a removal stays in the queue. A log may say how long the
+/// purge has waited.
+#[tokio::test]
+async fn runtime_logs_name_a_queued_server_and_its_wait_but_not_when_it_was_queued() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "UPDATE retention_guild_purge_queue SET enqueued_at = '2026-02-03 04:05:06.789012+00';
+         CREATE TABLE retention_uncovered_fixture (guild_id TEXT, member_id TEXT)",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let (result, gapped) = tick(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    let warning = gapped
+        .lines()
+        .find(|line| line.contains("retention guild purges deferred by schema coverage"))
+        .unwrap();
+    assert!(warning.starts_with("WARN ") && warning.contains("retention_uncovered_fixture"));
+    let waited = warning
+        .split_once(&format!("guilds=[(\"{DEPARTED}\", "))
+        .and_then(|(_, rest)| rest.split_once(")]"))
+        .and_then(|(waited, _)| waited.parse::<u64>().ok());
+    assert!(
+        waited.is_some_and(|secs| secs > 72 * 3600),
+        "only the server and its wait in seconds: {warning}"
+    );
+
+    let (result, dry_run) = tick(pool, RetentionMode::DryRun).await;
+    result.unwrap();
+    sqlx::query("DROP TABLE retention_uncovered_fixture")
+        .execute(pool)
+        .await
+        .unwrap();
+    let (result, held) = tick_unconfirmed(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    let (result, purged) = tick(pool, RetentionMode::Execute).await;
+    result.unwrap();
+    for logs in [gapped, dry_run, held, purged] {
+        for time in ["4:05:06", "789012", "1770091506"] {
+            assert!(!logs.contains(time), "the exact queue time: {logs}");
+        }
+    }
+    db.close().await.unwrap();
+}
+
 fn heat_event_line<'a>(logs: &'a str, event: &str) -> &'a str {
     let plain = format!("message={event}");
     let quoted = format!("message=\"{event}\"");
