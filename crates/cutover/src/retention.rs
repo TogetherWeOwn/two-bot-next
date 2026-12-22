@@ -194,8 +194,9 @@ pub struct RetentionReport {
     /// Queued guild purges that this run held because the bot was not known to
     /// be out of the guild. They stay queued with their original time.
     pub guild_purges_unconfirmed: u64,
-    /// Guild purges queued for longer than [`DELETION_SLA_HOURS`] when this run
-    /// started, whatever kept them. A nonzero value is a missed deadline.
+    /// Guild purges that passed [`DELETION_SLA_HOURS`] before this run was over,
+    /// whatever kept them, and even if it finished them or a rejoin cancelled
+    /// them. A nonzero value is a missed deadline.
     pub guild_purges_overdue: u64,
     /// User-deletion requests completed by this run.
     pub deletions_completed: u64,
@@ -210,9 +211,9 @@ pub struct RetentionReport {
     /// replay-guard deferrals; the warn log's `schema_gaps` field lists the
     /// exact gaps for this run.
     pub schema_gap_deferrals: u64,
-    /// Pending deletion requests older than [`DELETION_SLA_HOURS`], whether
-    /// deferred or not. A nonzero value is the signal that the under-72-hour
-    /// wording does not hold for every request.
+    /// Deletion requests that passed [`DELETION_SLA_HOURS`] before this run was
+    /// over, whether deferred, waiting or completed by it. A nonzero value is the
+    /// signal that the under-72-hour wording does not hold for every request.
     pub deletions_overdue: u64,
     /// More pending requests remain beyond this run's probed prefix. Pending
     /// rows are read in TOP-25 keyset pages and at most 25 eligible requests
@@ -356,8 +357,8 @@ impl RetentionFailure {
 /// Pending deletions drain before guild purges so a departed guild's pending
 /// receipts complete against pre-purge rows, and purges leave the deletion
 /// ledger to the receipt path. Guard- or schema-refused requests are counted in
-/// `deletions_deferred` (and logged at warn level) and SLA-breaching pendings
-/// in `deletions_overdue`, in both modes. Guard-deferred guild purges are
+/// `deletions_deferred` (and logged at warn level) and requests that miss the
+/// SLA in `deletions_overdue`, in both modes. Guard-deferred guild purges are
 /// counted in `guild_purges_deferred` with the longest wait in
 /// `guild_purges_deferred_oldest_secs`, in both modes, so the dry run previews
 /// exactly what the live run will defer. Schema gaps are computed once per run:
@@ -602,8 +603,8 @@ async fn run_retention_core(
             let audit = count_audit_cache(&mut tx, effective).await?;
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
-            let overdue = count_overdue_deletions(&mut tx).await?;
-            let guild_overdue = count_overdue_guild_purges(&mut tx).await?;
+            let requests_due = Deadlines::read(&mut tx, Deadlines::REQUESTS).await?;
+            let purges_due = Deadlines::read(&mut tx, Deadlines::GUILD_PURGES).await?;
             let gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gap = !gaps.is_empty();
             let selected = select_pending(&mut tx, schema_gap).await?;
@@ -635,11 +636,11 @@ async fn run_retention_core(
                 guild_purges_deferred_oldest_secs: purges.deferred_oldest,
                 guild_purges_fenced: 0,
                 guild_purges_unconfirmed: purges.unconfirmed,
-                guild_purges_overdue: guild_overdue,
+                guild_purges_overdue: purges_due.missed(),
                 deletions_completed: selected.eligible.len() as u64,
                 deletions_deferred: deferred,
                 schema_gap_deferrals: if schema_gap { deferred } else { 0 },
-                deletions_overdue: overdue,
+                deletions_overdue: requests_due.missed(),
                 pending_truncated: selected.truncated,
                 duration_ms: started.elapsed().as_millis() as u64,
             }
@@ -713,8 +714,8 @@ async fn run_retention_core(
             // path.
             let live_expired =
                 expire_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
-            let overdue = count_overdue_deletions(&mut tx).await?;
-            let guild_overdue = count_overdue_guild_purges(&mut tx).await?;
+            let requests_due = Deadlines::read(&mut tx, Deadlines::REQUESTS).await?;
+            let purges_due = Deadlines::read(&mut tx, Deadlines::GUILD_PURGES).await?;
             *active_step = RetentionStep::DeletionIntake;
             let schema_gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gapped = !schema_gaps.is_empty();
@@ -757,7 +758,7 @@ async fn run_retention_core(
                 tracing::warn!(
                     deferred = deferred,
                     schema_gap_deferrals = gap_deferred,
-                    overdue = overdue,
+                    overdue = requests_due.missed(),
                     requests = ?deferred_ids,
                     schema_gaps = ?schema_gaps,
                     class = STORE_UNAVAILABLE_CLASS,
@@ -856,11 +857,11 @@ async fn run_retention_core(
                 guild_purges_deferred_oldest_secs: purges.deferred_oldest,
                 guild_purges_fenced: guild_fenced,
                 guild_purges_unconfirmed: unconfirmed,
-                guild_purges_overdue: guild_overdue,
+                guild_purges_overdue: purges_due.missed(),
                 deletions_completed: completed,
                 deletions_deferred: deferred,
                 schema_gap_deferrals: gap_deferred,
-                deletions_overdue: overdue,
+                deletions_overdue: requests_due.missed(),
                 pending_truncated: selected.truncated,
                 duration_ms: started.elapsed().as_millis() as u64,
             }
@@ -1785,31 +1786,39 @@ fn guild_projection_cascade_parents(table: &str) -> &'static [(&'static str, &'s
     }
 }
 
-/// Pending deletion requests older than [`DELETION_SLA_HOURS`]: the overdue
-/// signal for both run modes. Uses the same clock as the request ledger.
-async fn count_overdue_deletions(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<u64, sqlx::Error> {
-    let overdue: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM retention_deletion_requests WHERE status = 'pending' AND requested_at < now() - make_interval(hours => $1::int)",
-    )
-    .bind(DELETION_SLA_HOURS)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(overdue as u64)
+/// How long each piece of waiting work had left before its deadline. A run deletes
+/// what it finishes, so only this can tell at its end what was finished late.
+struct Deadlines {
+    asked: std::time::Instant,
+    secs_left: Vec<f64>,
 }
 
-/// Guild purges queued for longer than [`DELETION_SLA_HOURS`].
-async fn count_overdue_guild_purges(
-    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-) -> Result<u64, sqlx::Error> {
-    let overdue: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM retention_guild_purge_queue WHERE enqueued_at < now() - make_interval(hours => $1::int)",
-    )
-    .bind(DELETION_SLA_HOURS)
-    .fetch_one(&mut **tx)
-    .await?;
-    Ok(overdue as u64)
+impl Deadlines {
+    const REQUESTS: &str =
+        "SELECT requested_at FROM retention_deletion_requests WHERE status = 'pending'";
+    const GUILD_PURGES: &str = "SELECT enqueued_at FROM retention_guild_purge_queue";
+
+    async fn read(
+        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+        waiting: &'static str,
+    ) -> Result<Self, sqlx::Error> {
+        // Before the query, so its own time counts against the deadline.
+        let asked = std::time::Instant::now();
+        let secs_left = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT EXTRACT(EPOCH FROM since + make_interval(hours => $1::int) - clock_timestamp())::float8
+             FROM ({waiting}) AS waiting(since)"
+        )))
+        .bind(DELETION_SLA_HOURS)
+        .fetch_all(&mut **tx)
+        .await?;
+        Ok(Self { asked, secs_left })
+    }
+
+    /// How many deadlines have passed by now.
+    fn missed(&self) -> u64 {
+        let since = self.asked.elapsed().as_secs_f64();
+        self.secs_left.iter().filter(|left| **left < since).count() as u64
+    }
 }
 
 const GUILD_PENDING_DELETIONS: &str = "guild has pending deletion requests";
