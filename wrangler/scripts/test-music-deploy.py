@@ -4,6 +4,7 @@
 import contextlib
 from datetime import datetime, timedelta, timezone
 import hmac
+from http.client import BadStatusLine, IncompleteRead
 import importlib.util
 import io
 import json
@@ -181,6 +182,27 @@ NO_APP = "production does not serve one readable Discord app ID for music slot 1
 SHARED = "shares its Discord app with production or with another staging token"
 HELD = "two-music-production exists"
 CHANGED = "production changed while"
+CUT_SHORT = "404 for the production music Worker did not arrive in full"
+ABSENT = b'{"errors":[{"code":10007,"message":"canary"}]}'
+
+
+class Broken(io.BytesIO):
+    """A response body that fails with `failure` when it is read."""
+
+    def __init__(self, failure):
+        super().__init__()
+        self.failure = failure
+
+    def read(self, *_):
+        raise self.failure
+
+
+def absent(body=ABSENT, declared=None):
+    """Cloudflare's 404 for production's music Worker, with this body, or this failure while its body is read."""
+    return urllib.error.HTTPError("https://api.cloudflare.com", 404, "canary", {} if declared is None else {"Content-Length": str(declared)},
+                                  io.BytesIO(body) if isinstance(body, bytes) else Broken(body))
+
+
 # What differs from a live one-player production beside a staging player and listener on their own apps, and what
 # qualify must say about it. `served` lists production's answers in order; each comparison reads production twice.
 QUALIFICATIONS = {
@@ -212,6 +234,14 @@ QUALIFICATIONS = {
     "production's pool changes during the check": ({"served": [LIVE, LIVE, production(pool("0"), app(PRODUCTION_APP))]}, CHANGED),
     "production is uploaded during the check": ({"served": [NEVER_UPLOADED, LIVE], "holds": "0", "committed": 0}, HELD),
     "production becomes unreadable during the check": ({"served": [LIVE, LIVE, LIVE, 503]}, "could not read the production music pool"),
+    "production's 404 has its declared length": ({"served": [lambda: absent(declared=len(ABSENT))]}, None),
+    "production's 404 is one byte short": ({"served": [lambda: absent(declared=len(ABSENT) + 1)]}, CUT_SHORT),
+    "production's second 404 is one byte short": ({"served": [absent, lambda: absent(declared=len(ABSENT) + 1)]}, CUT_SHORT),
+    "production's 404 is longer than the read limit": ({"served": [lambda: absent(ABSENT + b" " * 65536)]}, CUT_SHORT),
+    "production's 404 is reset": ({"served": [lambda: absent(ConnectionResetError("canary"))]}, CUT_SHORT),
+    "production's 404 is interrupted": ({"served": [lambda: absent(IncompleteRead(b"canary"))]}, CUT_SHORT),
+    "production's 404 is nested too deeply": ({"served": [lambda: absent(b"[" * 60000)]}, "404 carried no structured error"),
+    "production's status line is cut": ({"served": [BadStatusLine("canary")]}, "could not reach Cloudflare"),
     "production serves two players": ({"served": [production(pool("2"), app(PRODUCTION_APP))]}, HELD),
     "main commits two players": ({"committed": 2}, "main commits a production pool above 1"),
     "main commits a player and staging needs every app": ({"served": [NEVER_UPLOADED], "holds": "0"}, "main commits a production pool above 0"),
@@ -238,6 +268,8 @@ def qualify(served=(LIVE,), discord=None, tokens=f"{PLAYER},{LISTENER}", holds="
         if isinstance(answer, int):
             body = json.dumps({"errors": [{"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}]})
             raise urllib.error.HTTPError(url, answer, "canary", {}, io.BytesIO(body.encode()))
+        if callable(answer):
+            raise answer()
         if isinstance(answer, Exception):
             raise answer
         return io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
@@ -615,6 +647,9 @@ class MusicDeployTest(unittest.TestCase):
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", other_account), \
                 self.assertRaises(music.Refused):
             music.production_absent()
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=BadStatusLine("canary")), \
+                self.assertRaises(music.Refused):
+            music.production_absent()
         for token in ("", "p" * 40 + "\n", "Bearer " + "p" * 40):
             with mock.patch.dict("os.environ", {**env, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": token}), \
                     self.assertRaises(music.Refused):
@@ -653,6 +688,11 @@ class MusicDeployTest(unittest.TestCase):
                     mock.patch.object(music, "_open", side_effect=[*earlier, error]):
                 with self.assertRaises(music.Refused) if refused else contextlib.nullcontext():
                     check()
+                self.assertTrue(error.fp.closed)
+        for error in (absent(ConnectionResetError("canary")), absent(IncompleteRead(b"canary")), absent(declared=len(ABSENT) + 1)):
+            with self.subTest(body=error.fp), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "_open", side_effect=[reached, error]):
+                self.assertRaises(music.Refused, music.production_absent)
                 self.assertTrue(error.fp.closed)
 
     def test_the_cloudflare_client_never_follows_a_redirect(self):
