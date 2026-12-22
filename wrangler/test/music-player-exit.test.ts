@@ -204,45 +204,81 @@ test("the reader has no public route and only its read methods", async () => {
   assert.deepEqual(Object.getOwnPropertyNames(MusicBot.prototype).sort(), ["alarm", "constructor", "state"]);
 });
 
-test("a verdict needs two equal readings of the asked player by the asked version", async () => {
-  const player = "a".repeat(64), ask = { player, version: VERSION, known: [player] };
-  const state: PlayerState = { player, version: VERSION, running: false, fence: 7, session: false, sdk: "stopped", alarm: null };
-  const reading: Omit<Reading, "nonce"> = { version: VERSION, pool: "0", slot: 1, state };
-  const judge = async (second: object | null, { first = reading, asked = ask, seconds = 1 }: { first?: object; asked?: typeof ask; seconds?: number } = {}) => {
-    const answers = [first, second];
-    let clock = 0;
-    const verdict = await playerExit({ read: async (_, nonce) => {
-      clock += seconds * 1_000 / 2;
-      const answer = answers.shift();
-      return answer ? { nonce, ...answer } as Reading : null;
-    } }, asked, () => clock);
-    return verdict.exited ? "exited" : verdict.reason;
-  };
-  const changed = (fields: object) => ({ ...reading, state: { ...state, ...fields } });
-  assert.equal(await judge(reading), "exited");
-  for (const [reason, verdict] of [
-    ["absent", judge(reading, { asked: { ...ask, known: ["b".repeat(64)] } })],
-    ["absent", judge(changed({ fence: null }))],
-    ["unavailable", judge(null)],
-    ["unavailable", judge(changed({ running: null }))],
-    ["unavailable", judge(changed({ running: "false" }))],
-    ["unavailable", judge({ ...reading, state: null })],
-    ["stale", judge({ ...reading, nonce: "an earlier reading's" })],
-    ["stale", judge(reading, { seconds: 31 })],
-    ["wrong version", judge({ ...reading, version: "another" })],
-    ["wrong version", judge({ ...reading, version: null })],
-    ["wrong version", judge(changed({ version: "another" }))],
-    ["wrong player", judge(changed({ player: "b".repeat(64) }))],
-    ["wrong player", judge({ ...reading, slot: null, state: null })],
-    ["running", judge(changed({ running: true }))],
-    ["ambiguous", judge(changed({ session: true }))],
-    ["ambiguous", judge(changed({ sdk: "healthy" }))],
-    ["ambiguous", judge(changed({ sdk: null }))],
-    ["ambiguous", judge(changed({ alarm: 1 }))],
-    ["ambiguous", judge({ ...reading, pool: "1" })],
-    ["ambiguous", judge({ ...reading, pool: null })],
-    ["changed", judge(changed({ fence: 8 }))],
-    ["changed", judge({ ...reading, slot: 2 })],
-  ] as const) assert.equal(await verdict, reason);
-  assert.deepEqual(await playerExit({ read: () => { throw Error("no such entrypoint"); } }, ask), { exited: false, reason: "unavailable" });
+const PLAYER = "a".repeat(64), ASK = { player: PLAYER, version: VERSION, known: [PLAYER] };
+const STATE: PlayerState = { player: PLAYER, version: VERSION, running: false, fence: 7, session: false, sdk: "stopped", alarm: null };
+const VALID: Omit<Reading, "nonce"> = { version: VERSION, pool: "0", slot: 1, state: STATE };
+const withState = (fields: object) => ({ ...VALID, state: { ...STATE, ...fields } });
+/** The verdict on two answers. Each carries the nonce it was asked with, unless it names one. */
+const judge = async (first: unknown, second: unknown, { asked = ASK, seconds = 1 } = {}) => {
+  const answers = [first, second];
+  let clock = 0;
+  const verdict = await playerExit({ read: async (_, nonce) => {
+    clock += seconds * 1_000 / 2;
+    const answer = answers.shift();
+    return answer && typeof answer === "object" && !Array.isArray(answer) ? { nonce, ...answer } : answer;
+  } }, asked, () => clock);
+  return verdict.exited ? `exited ${verdict.slot}` : verdict.reason;
+};
+
+test("two equal valid readings prove an exit for each staging slot, and the verdict holds no ID", async () => {
+  for (const slot of [1, 2, 3]) assert.equal(await judge({ ...VALID, slot }, { ...VALID, slot }), `exited ${slot}`);
+  const verdict = await playerExit({ read: async (_, nonce) => ({ nonce, ...VALID }) }, ASK);
+  assert.deepEqual(Object.keys(verdict).sort(), ["exited", "read_at", "slot"]);
+});
+
+test("a malformed answer is invalid evidence on either reading and on both, never an exit or a mismatch", async () => {
+  for (const [name, bad] of Object.entries({
+    ...Object.fromEntries([0, 4, -1, 1.5, NaN, "1", true, [1], {}, undefined].map((slot) => [`slot ${typeof slot} ${slot}`, { ...VALID, slot }])),
+    "no slot with a state": { ...VALID, slot: null },
+    "a slot without its state": { ...VALID, state: null },
+    ...Object.fromEntries([7, null, undefined, [PLAYER]].map((player) => [`object ID ${typeof player} ${player}`, withState({ player })])),
+    "running as text": withState({ running: "false" }),
+    "fence as text": withState({ fence: "7" }),
+    "session missing": withState({ session: undefined }),
+    "SDK state missing": withState({ sdk: undefined }),
+    "alarm missing": withState({ alarm: undefined }),
+    "pool as a number": { ...VALID, pool: 0 },
+    "version missing": { ...VALID, version: undefined },
+    "nonce as a number": { ...VALID, nonce: 1 },
+    "text": "exited",
+    "true": true,
+    "a list": [VALID],
+  })) for (const [which, pair] of Object.entries({ first: [bad, VALID], second: [VALID, bad], both: [bad, bad] })) {
+    assert.equal(await judge(pair[0], pair[1]), "invalid", `${name}, ${which}`);
+  }
+  const other = withState({ player: "b".repeat(64) });
+  assert.equal(await judge(other, other), "invalid", "a matched slot whose object has another ID contradicts itself");
+});
+
+test("a verdict needs two complete, settled and equal readings by the asked version", async () => {
+  const nobody = { ...VALID, slot: null, state: null };
+  assert.equal(await judge(nobody, nobody), "wrong player", "the only proven mismatch");
+  for (const [reason, reading] of [
+    ["absent", withState({ fence: null })],
+    ["unavailable", withState({ running: null })],
+    ["running", withState({ running: true })],
+    ["ambiguous", withState({ session: true })],
+    ["ambiguous", withState({ sdk: "healthy" })],
+    ["ambiguous", withState({ sdk: null })],
+    ["ambiguous", withState({ alarm: 1 })],
+    ["ambiguous", { ...VALID, pool: "1" }],
+    ["ambiguous", { ...VALID, pool: null }],
+  ] as const) assert.equal(await judge(reading, reading), reason, JSON.stringify(reading));
+  for (const reading of [nobody, withState({ player: "b".repeat(64) }), withState({ running: true }), withState({ fence: 8 }), { ...VALID, slot: 2 }]) {
+    assert.equal(await judge(reading, VALID), "changed");
+    assert.equal(await judge(VALID, reading), "changed");
+  }
+  for (const [reason, reading] of [
+    ["unavailable", null],
+    ["stale", { ...VALID, nonce: "an earlier reading's" }],
+    ["wrong version", { ...VALID, version: "another" }],
+    ["wrong version", { ...VALID, version: null }],
+    ["wrong version", withState({ version: "another" })],
+  ] as const) {
+    assert.equal(await judge(reading, VALID), reason);
+    assert.equal(await judge(VALID, reading), reason);
+  }
+  assert.equal(await judge(VALID, VALID, { seconds: 31 }), "stale");
+  assert.equal(await judge(VALID, VALID, { asked: { ...ASK, known: ["b".repeat(64)] } }), "absent");
+  assert.deepEqual(await playerExit({ read: () => { throw Error("no such entrypoint"); } }, ASK), { exited: false, reason: "unavailable" });
 });
