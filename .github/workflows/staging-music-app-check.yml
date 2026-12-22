@@ -1,0 +1,31 @@
+name: staging-music-app-check
+# A green run is seen without its log, so its title says what it does not cover.
+run-name: Music staging apps compared, not release clearance
+
+# Asks Discord which app each Music staging token belongs to. It starts, uploads and deploys nothing, and it never contacts
+# Cloudflare. Nothing here has an `if`: a skipped job leaves a run green, and only six `different` lines may do that.
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  compare:
+    environment: {name: staging, deployment: false}
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require the first attempt of a run from protected main
+        run: '[[ "$GITHUB_REF $GITHUB_REF_PROTECTED $GITHUB_RUN_ATTEMPT" == "refs/heads/main true 1" ]]'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Compare the apps
+        env:
+          MUSIC_STAGING_S1_TOKEN: ${{ secrets.MUSIC_STAGING_S1_TOKEN }}
+          MUSIC_STAGING_S2_TOKEN: ${{ secrets.MUSIC_STAGING_S2_TOKEN }}
+          MUSIC_STAGING_S3_TOKEN: ${{ secrets.MUSIC_STAGING_S3_TOKEN }}
+        run: python3 -I scripts/ci/music_app_check.py
