@@ -773,8 +773,12 @@ async fn run_retention_core(
             let gap_failed = if schema_gapped { queued } else { 0 };
             if gap_failed > 0 {
                 let failure = deletion_intake_failure("schema gap deferred the purge");
+                let waits: Vec<(&str, i64)> = guilds
+                    .iter()
+                    .map(|purge| (purge.guild_id.as_str(), purge.waited_secs))
+                    .collect();
                 tracing::warn!(
-                    guilds = ?guilds,
+                    guilds = ?waits,
                     schema_gaps = ?schema_gaps,
                     class = STORE_UNAVAILABLE_CLASS,
                     step = RetentionStep::DeletionIntake.as_str(),
@@ -862,8 +866,9 @@ async fn run_retention_core(
 
 type ConfirmedAbsent<'a> = &'a (dyn Fn(&str) -> bool + Send + Sync);
 
-/// A queued guild purge as this run listed it.
-#[derive(Debug, sqlx::FromRow)]
+/// A queued guild purge as this run listed it. It has no `Debug`, so no log can
+/// print the whole row.
+#[derive(sqlx::FromRow)]
 struct QueuedPurge {
     guild_id: String,
     waited_secs: i64,
