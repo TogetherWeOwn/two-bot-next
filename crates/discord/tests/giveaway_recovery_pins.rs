@@ -19,7 +19,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use common::{MockRest, RestRequest, ScriptedResponse};
@@ -192,12 +192,6 @@ async fn start_mock_with_post_failure(
                     return ScriptedResponse::json(200, json!({"user": {"id": user}, "roles": []}));
                 }
             }
-        }
-        if request.path.ends_with("/users/@me") {
-            return ScriptedResponse::json(200, json!({"id": "99", "bot": true}));
-        }
-        if request.method == "GET" && request.path.starts_with(&channel_path()) {
-            return ScriptedResponse::json(200, json!([]));
         }
         ScriptedResponse::json(200, json!({"id": "99"}))
     })
@@ -701,5 +695,70 @@ async fn announce_skips_a_pending_entry_message() {
         }),
         "the winners post is delivered for a pending row"
     );
+    fixture.close().await;
+}
+
+/// The bot stopped after its winners post and before the saved mark. It can't
+/// tell that from its own data, so it must wait until Discord can.
+#[tokio::test]
+async fn history_outage_delays_a_second_announce_and_never_repeats_winners() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let outage = Arc::new(AtomicBool::new(true));
+    let down = Arc::clone(&outage);
+    let posts: Mutex<Vec<Value>> = Mutex::default();
+    let mock = MockRest::with_responder(move |request: &RestRequest| {
+        if request.path.contains("/interactions/") {
+            return ScriptedResponse::status(204);
+        }
+        if request.path.contains("/members/") {
+            return ScriptedResponse::json(200, json!({"user": {"id": ALICE}, "roles": []}));
+        }
+        let mut posts = posts.lock().unwrap();
+        match request.method.as_str() {
+            "GET" if down.load(Ordering::SeqCst) => ScriptedResponse::status(503),
+            "GET" => ScriptedResponse::json(200, json!(*posts)),
+            "POST" => {
+                let body: Value = serde_json::from_slice(&request.body).unwrap();
+                let post = json!({
+                    "id": (100 + posts.len()).to_string(), "channel_id": CHANNEL,
+                    "author": {"id": "99"}, "content": body["content"],
+                });
+                posts.insert(0, post.clone());
+                ScriptedResponse::json(200, post)
+            }
+            _ => ScriptedResponse::json(200, json!({"id": "99"})),
+        }
+    })
+    .await;
+    let gid = create_giveaway(fixture.pool(), &mock, 601, "Outage Prize", 60, 1).await;
+    enter(fixture.pool(), &mock, 602, ALICE, &gid).await;
+    force_due(fixture.pool(), &gid, 1).await;
+    let first = runtime(fixture.pool(), &mock).tick_giveaways().await;
+    assert!(first.is_ok(), "first announce: {first:?}");
+    sqlx::query("UPDATE giveaways SET announced_at = NULL WHERE guild_id = $1 AND id = $2")
+        .bind(GUILD)
+        .bind(&gid)
+        .execute(fixture.pool())
+        .await
+        .expect("stop before the mark");
+
+    let during = runtime(fixture.pool(), &mock).tick_giveaways().await;
+    assert!(during.is_err(), "an outage keeps the announce owed");
+    assert!(!giveaway_row(fixture.pool(), &gid).await.announced);
+    outage.store(false, Ordering::SeqCst);
+    let after = runtime(fixture.pool(), &mock).tick_giveaways().await;
+    assert!(after.is_ok(), "announce after the outage: {after:?}");
+    assert!(giveaway_row(fixture.pool(), &gid).await.announced);
+
+    let seed = draw_rows(fixture.pool(), &gid).await[0].seed.clone();
+    let requests = mock.requests();
+    let winners_posts = requests.iter().filter(|request| {
+        request.method == "POST"
+            && request.path == channel_path()
+            && String::from_utf8_lossy(&request.body).contains(&seed)
+    });
+    assert_eq!(winners_posts.count(), 1, "winners are posted once");
     fixture.close().await;
 }

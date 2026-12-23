@@ -623,23 +623,29 @@ impl GiveawayRuntime {
         }
     }
 
-    /// How many of these winners posts an earlier attempt already sent.
+    /// How many of these winners posts an earlier attempt already sent. Nobody
+    /// can copy a post before it exists, so its author does not matter.
     async fn sent_before(
         &self,
         row: &GiveawayRow,
         draw: &GiveawayDrawRow,
         posts: &[String],
     ) -> Result<usize, DiscordError> {
-        let bot = self.executor.current_bot_user_id().await?;
-        let own = self
+        let read = self
             .executor
-            .own_messages_since(&row.channel_id, bot, draw.drawn_at)
-            .await?;
+            .messages_since(&row.channel_id, draw.drawn_at)
+            .await;
+        let messages = match read {
+            Ok(messages) => messages,
+            // The history stays unreadable, and the winners must still be told.
+            Err(DiscordError::Rejected(_)) => return Ok(0),
+            Err(error) => return Err(error),
+        };
         // The last line of each post is unique: the replay line of this draw,
         // or a whole row of mentions.
         let shown = |post: &&String| {
             let last_line = post.rsplit('\n').next().unwrap_or_default();
-            own.iter().any(|message| {
+            messages.iter().any(|message| {
                 message["content"]
                     .as_str()
                     .is_some_and(|content| content.ends_with(last_line))

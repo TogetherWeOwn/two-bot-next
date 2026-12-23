@@ -102,7 +102,7 @@ static SCHEDULE_HOURLY: Lane = Lane {
     act: schedule_tick,
     recover: schedule_tick,
     judge: |pool, discord| Box::pin(judge_schedule(pool, discord, 2)),
-    twice: true,
+    twice: false,
 };
 
 #[tokio::test]

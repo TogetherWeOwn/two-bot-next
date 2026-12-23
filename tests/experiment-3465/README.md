@@ -63,7 +63,7 @@ tests/experiment-3465/run.sh /tmp/before
 git checkout HEAD -- crates/discord/src crates/bot/src/feed_jobs.rs
 ```
 
-`CRASH_HISTORY_NONCE=1` returns the nonce in history. `CRASH_TWICE=1` also kills the recovery at each of its own changes. A job name as the second argument runs only that job. CI runs the same tests in `crates/discord/tests/crash_recovery.rs` and `crates/bot/src/crash_recovery_tests.rs`, and always kills the recovery of "LFG: close" and the hourly message too.
+`CRASH_HISTORY_NONCE=1` returns the nonce in history. `CRASH_TWICE=1` also kills the recovery at each of its own changes. A job name as the second argument runs only that job. CI runs the same tests in `crates/discord/tests/crash_recovery.rs` and `crates/bot/src/crash_recovery_tests.rs`, and always kills the recovery of "LFG: close" too.
 
 ## Still open
 
