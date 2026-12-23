@@ -1,0 +1,45 @@
+The player tests of main, parent and original (there called head) are in a452cdc14/tests.txt: 94, 94 and 97 pass.
+
+== 1d3bc31a3, the new tests without the fix
+cargo test --offline --locked -p music-worker --lib -- a_player_that
+     Running unittests src/lib.rs (/target/debug/build/music-worker/783b5313be683ea0/out/music_worker-783b5313be683ea0)
+running 3 tests
+test tests::a_player_that_is_not_needed_stops_resuming_at_once ... FAILED
+test tests::a_player_that_lost_its_early_connection_resumes_it_and_joins_once ... FAILED
+test tests::a_player_that_cannot_resume_signs_in_again_for_a_command ... FAILED
+failures:
+---- tests::a_player_that_is_not_needed_stops_resuming_at_once stdout ----
+thread 'tests::a_player_that_is_not_needed_stops_resuming_at_once' (5781) panicked at crates/music-worker/src/tests.rs:558:9:
+it gave the session up
+---- tests::a_player_that_lost_its_early_connection_resumes_it_and_joins_once stdout ----
+thread 'tests::a_player_that_lost_its_early_connection_resumes_it_and_joins_once' (5782) panicked at crates/music-worker/src/tests.rs:558:9:
+it gave the session up
+---- tests::a_player_that_cannot_resume_signs_in_again_for_a_command stdout ----
+thread 'tests::a_player_that_cannot_resume_signs_in_again_for_a_command' (5780) panicked at crates/music-worker/src/tests.rs:558:9:
+it gave the session up
+failures:
+    tests::a_player_that_cannot_resume_signs_in_again_for_a_command
+    tests::a_player_that_is_not_needed_stops_resuming_at_once
+    tests::a_player_that_lost_its_early_connection_resumes_it_and_joins_once
+test result: FAILED. 0 passed; 3 failed; 0 ignored; 0 measured; 33 filtered out; finished in 2.54s
+error: test failed, to rerun pass `-p music-worker --lib`
+exit 101
+
+== a37caefb8, with the fix
+cargo test --offline --locked -p music-worker -p music-nntune
+     Running unittests src/lib.rs (/target/debug/build/music-nntune/1e2e7043fbf4e756/out/music_nntune-1e2e7043fbf4e756)
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+     Running unittests src/lib.rs (/target/debug/build/music-worker/783b5313be683ea0/out/music_worker-783b5313be683ea0)
+test tests::a_player_that_is_not_needed_stops_resuming_at_once ... ok
+test tests::a_player_signs_in_early_but_joins_only_once_a_command_is_accepted ... ok
+test tests::a_player_that_lost_its_early_connection_resumes_it_and_joins_once ... ok
+test tests::voice_setup_messages_leave_without_waiting_for_an_acknowledgement ... ok
+test tests::a_player_that_cannot_resume_signs_in_again_for_a_command ... ok
+test result: ok. 36 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 12.23s
+     Running unittests src/main.rs (/target/debug/build/music-worker/167d04db5c03d07b/out/music_worker-167d04db5c03d07b)
+test result: ok. 50 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 3.27s
+     Running tests/provider_order.rs (/target/debug/build/music-worker/2ccac6d6c6a4926b/out/provider_order-2ccac6d6c6a4926b)
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.03s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+exit 0
