@@ -62,10 +62,13 @@ impl TestDb {
             sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, content, message_count, created_at) VALUES ('old', 'guild', 'old-channel', 'old-opener', 'existing transcript', 1, '2026-09-08T12:00:00.000Z')")
                 .execute(&pool).await.unwrap();
         }
-        sqlx::raw_sql(include_str!("../migrations/0210_tickets.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../migrations/0210_tickets.sql"),
+            include_str!("../migrations/0514_ticket_transcript_notice.sql")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         Self {
             pool,
             admin,
@@ -417,10 +420,13 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
             .execute(&mut *tx)
             .await
             .unwrap();
-        sqlx::raw_sql("DROP TABLE ticket_transcripts; DROP TABLE tickets;")
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::raw_sql(
+            "DROP TABLE ticket_transcripts; DROP TABLE tickets;
+             DROP FUNCTION ticket_transcript_keep_promise();",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         sqlx::raw_sql(include_str!("fixtures/legacy_migrations/0013_tickets.sql"))
             .execute(&mut *tx)
             .await
@@ -441,10 +447,13 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
             .execute(&mut *tx).await.unwrap();
         sqlx::query("UPDATE ticket_transcripts SET purge_after = '2026-12-08T00:00:00.000+03:00' WHERE ticket_id = 'offset'")
             .execute(&mut *tx).await.unwrap();
-        sqlx::raw_sql(include_str!("../migrations/0210_tickets.sql"))
-            .execute(&mut *tx)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../migrations/0210_tickets.sql"),
+            include_str!("../migrations/0514_ticket_transcript_notice.sql")
+        ))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
         let legacy_expiry = if timezone == "America/New_York" {
             "2026-12-07T08:00:00.000Z"
         } else {
@@ -513,65 +522,5 @@ async fn purge_uses_90_day_boundary_and_all_operations_are_guild_fenced() {
     assert_eq!(b.recoverable().await.unwrap().len(), 1);
     assert_eq!(b.erase_member("member").await.unwrap(), 1);
     assert!(!b.transcript_exists("b-ticket").await.unwrap());
-    db.close().await;
-}
-
-#[tokio::test]
-async fn v12_transcript_purge_keeps_the_legacy_cohort_and_guild_fence() {
-    use time::{format_description::well_known::Rfc3339, OffsetDateTime};
-    use two_bot_cutover::retention::V12Cutover;
-
-    fn millis(timestamp: &str) -> i64 {
-        OffsetDateTime::parse(timestamp, &Rfc3339)
-            .unwrap()
-            .unix_timestamp()
-            * 1_000
-    }
-
-    let db = TestDb::new(false).await;
-    let now = millis("2027-05-01T00:00:00Z");
-    let prior = Some("2027-04-01T00:00:00Z");
-    let active = Some("2025-03-01T00:00:00Z");
-    let old = "2026-12-01T00:00:00Z";
-    let fresh = "2027-03-01T00:00:00Z";
-    for (guild, cutover, captured, expect_delete) in [
-        ("inactive", None, old, true),
-        ("future", Some("2027-05-02T00:00:00Z"), old, true),
-        ("prior-old", prior, old, true),
-        ("prior-fresh", prior, fresh, false),
-        ("later-old", active, old, false),
-        ("later-beyond", active, "2025-04-01T00:00:00Z", true),
-        ("later-boundary", active, "2025-05-01T00:00:00Z", false),
-    ] {
-        let store = db.store(guild);
-        let captured = millis(captured);
-        store
-            .reserve(guild, "member", captured - 2, COOLDOWN_SECONDS)
-            .await
-            .unwrap();
-        store.activate(guild, guild).await.unwrap();
-        store.begin_close(guild, captured - 1).await.unwrap();
-        store
-            .save_transcript(guild, captured - 1, captured, format_transcript(vec![]))
-            .await
-            .unwrap();
-        assert_eq!(
-            store
-                .purge_expired_with_cutover(now, V12Cutover::from_setting(cutover))
-                .await
-                .unwrap(),
-            u64::from(expect_delete),
-            "{guild}"
-        );
-        assert_eq!(
-            store.transcript_exists(guild).await.unwrap(),
-            !expect_delete,
-            "{guild}"
-        );
-    }
-    let prior = db.store("prior-fresh");
-    assert!(prior.transcript_exists("prior-fresh").await.unwrap());
-    assert_eq!(prior.erase_member("member").await.unwrap(), 1);
-    assert!(!prior.transcript_exists("prior-fresh").await.unwrap());
     db.close().await;
 }

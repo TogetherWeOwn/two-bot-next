@@ -83,7 +83,9 @@ still ends failed — the rollback restores service, it never certifies the
 failed build. No dispatch, input or reviewer is needed for this; the `rollback`
 job runs after `deploy` fails, times out or is cancelled, and does nothing when
 production still serves the pre-deploy version. If the rollback job itself
-fails, re-run it (it reads the snapshot its deploy attempt uploaded).
+fails, re-run it (it reads the snapshot its deploy attempt uploaded). It does not
+undo migrations. The release that adds migration `0514` therefore needs its
+[rollback checks](runbook.md#before-migration-0514-and-any-rollback-past-it) before the merge.
 
 **Recording failures.** Writing the Deployment record and the `deploy / production`
 commit status happens after the gate decided. GitHub 5xx answers are retried, and

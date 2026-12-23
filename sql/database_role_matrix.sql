@@ -169,6 +169,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'gateway_apply_funnel()', 'function'),
     ('public', 'gateway_lock_funnel_tables()', 'function'),
     ('public', 'refuse_runtime_history_write()', 'function'),
+    ('public', 'ticket_transcript_keep_promise()', 'function'),
     ('public', 'guild_settings_assign_version()', 'function'),
     ('public', 'guild_settings_advance_revision()', 'function'),
     ('public', 'guild_settings_audit_append_only()', 'function'),

@@ -13,6 +13,7 @@ use std::{
 
 use serde_json::Value;
 use sqlx::PgPool;
+use time::OffsetDateTime;
 use tokio::{
     sync::{watch, Mutex},
     task::{JoinHandle, JoinSet},
@@ -20,7 +21,10 @@ use tokio::{
 };
 use twilight_model::{application::interaction::Interaction, guild::Permissions};
 use two_bot_core::{funnel::now_millis_for_test, metrics, settings::LiveSettings, tickets::*};
-use two_bot_cutover::tickets::{OpenResult, StoreError, TicketStore};
+use two_bot_cutover::{
+    retention::V12Cutover,
+    tickets::{OpenResult, StoreError, TicketStore},
+};
 use two_bot_discord::{
     executor::{ChannelPresence, TicketChannelRequest, TicketMessage},
     ActionExecutor, DiscordError,
@@ -421,6 +425,9 @@ pub(crate) struct TicketRuntime {
     /// Boot deployment values for the three destinations and the cooldown; the
     /// live snapshot layers over these on every refresh.
     deployment: HashMap<String, String>,
+    /// When the two-year policy took effect. Only tickets opened from then on
+    /// are told two years.
+    cutover: V12Cutover,
     /// Last effective input, including ops. Suppress repeated parsing/logging
     /// without conflating the guild revision with an effective publication.
     live_vars: TaskMutex<Option<HashMap<String, String>>>,
@@ -673,6 +680,7 @@ impl TicketRuntime {
             store: TicketStore::new(pool, config.guild_id.clone())?,
             executor,
             config: TaskMutex::new(config),
+            cutover: V12Cutover::from_env(),
             live_vars: TaskMutex::new(None),
             deployment,
             bot_id: AtomicU64::new(0),
@@ -1016,10 +1024,9 @@ impl TicketRuntime {
                     },
                     TicketAction::Close => {
                         let prior = ticket.status.as_str();
-                        let (truncated, captured_at) = self.close(&ticket).await?;
+                        let (truncated, notice) = self.close(&ticket).await?;
                         emit_lifecycle("close", "closed", &ticket.id, prior, "staff_close");
-                        let period =
-                            two_bot_cutover::tickets::transcript_retention_label(captured_at);
+                        let period = notice.period();
                         Ok(if truncated {
                             format!("Ticket closed; transcript was truncated, saved for up to {period}.")
                         } else {
@@ -1084,6 +1091,11 @@ impl TicketRuntime {
             }
             OpenResult::Refused(OpenDecision::Reserve) => return Err(Failure::InvalidEvidence),
         };
+        let notice = match self.cutover.active_at(OffsetDateTime::now_utc()) {
+            Some(_) => TranscriptNotice::TwoYears,
+            None => TranscriptNotice::NinetyDays,
+        };
+        self.store.choose_notice(&ticket.id, notice).await?;
         let channel = match self
             .executor
             .create_ticket_channel(&TicketChannelRequest {
@@ -1122,18 +1134,13 @@ impl TicketRuntime {
                 return Err(error.into());
             }
         };
-        self.store.record_channel(&ticket.id, &channel).await?;
-        self.store.activate(&ticket.id, &channel).await?;
-        if let Err(error) = self
-            .executor
-            .post_ticket_message(&channel, TicketMessage::Controls { opener_id: opener })
-            .await
-        {
+        let ticket = self.store.start_notice(&ticket.id, &channel).await?;
+        if let Err(error) = self.post_notice(&ticket, &channel).await {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
             self.cleanup(&ticket.id, &channel).await?;
-            return Err(error.into());
+            return Err(error);
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
     }
@@ -1166,9 +1173,26 @@ impl TicketRuntime {
         }
     }
 
+    /// Post the controls with the ticket's own terms and keep Discord's receipt.
+    /// The first receipt opens a ticket that is still being created.
+    async fn post_notice(&self, ticket: &Ticket, channel: &str) -> Result<()> {
+        let receipt = self
+            .executor
+            .post_ticket_message(
+                channel,
+                TicketMessage::Controls {
+                    opener_id: &ticket.opener_id,
+                    notice: ticket.terms(),
+                },
+            )
+            .await?;
+        self.store.confirm_notice(&ticket.id, &receipt).await?;
+        Ok(())
+    }
+
     /// Runs the full close workflow and returns the transcript truncation
-    /// flag and capture timestamp for the member-visible reply.
-    async fn close(&self, ticket: &Ticket) -> Result<(bool, i64)> {
+    /// flag and the promised period for the member-visible reply.
+    async fn close(&self, ticket: &Ticket) -> Result<(bool, TranscriptNotice)> {
         {
             let mut probe = ticket.clone();
             probe
@@ -1188,6 +1212,7 @@ impl TicketRuntime {
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingHistoryAccess)))?;
         member_overwrite(&doc, &ticket.opener_id)
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingOpenerAccess)))?;
+        let notice = ticket.promised().ok_or(Failure::InvalidEvidence)?;
         let ticket = self
             .store
             .begin_close(&ticket.id, now_millis_for_test())
@@ -1200,12 +1225,11 @@ impl TicketRuntime {
         self.set_writes(&doc, channel, &ticket.opener_id, false)
             .await?;
         let (snapshot, truncated) = self.capture_history(channel).await?;
-        let transcript = self
-            .store
+        self.store
             .save_transcript(&ticket.id, started_at, now_millis_for_test(), snapshot)
             .await?;
         self.cleanup(&ticket.id, channel).await?;
-        Ok((truncated, transcript.created_at))
+        Ok((truncated, notice))
     }
 
     async fn channel_document(&self, channel: &str) -> Result<Value> {
@@ -1258,6 +1282,9 @@ impl TicketRuntime {
     /// A listing or recorded id only selects a candidate. Fetch and prove it
     /// before recording it or advancing rollback state; never launder listing
     /// evidence into authority to delete a different/private-unproven channel.
+    ///
+    /// An unanswered notice may have arrived. Only a channel that never held a
+    /// message proves otherwise. Any other channel gets the same notice again.
     async fn rollback_creating(
         &self,
         ticket: &Ticket,
@@ -1267,6 +1294,13 @@ impl TicketRuntime {
         let present = match self.executor.fetch_ticket_channel(channel).await? {
             ChannelPresence::Present(doc) => {
                 self.verify_creation_channel(&doc, ticket, channel, config)?;
+                let unanswered = ticket
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.delivery == NoticeDelivery::Unknown);
+                if unanswered && doc.get("last_message_id") != Some(&Value::Null) {
+                    return self.post_notice(ticket, channel).await;
+                }
                 true
             }
             ChannelPresence::Absent => false,
@@ -1722,15 +1756,7 @@ impl TicketRuntime {
         if isolated > 0 {
             return Err(Failure::InvalidEvidence);
         }
-        self.executor
-            .post_ticket_message(
-                channel,
-                TicketMessage::Controls {
-                    opener_id: &ticket.opener_id,
-                },
-            )
-            .await?;
-        Ok(())
+        self.post_notice(ticket, channel).await
     }
 
     async fn ensure_panel(&self) -> Result<()> {
@@ -1966,3 +1992,7 @@ mod capture_cap_acceptance_tests;
 #[cfg(test)]
 #[path = "ticket_open_explanation_acceptance_tests.rs"]
 mod open_explanation_acceptance_tests;
+
+#[cfg(test)]
+#[path = "ticket_notice_tests.rs"]
+mod notice_tests;
