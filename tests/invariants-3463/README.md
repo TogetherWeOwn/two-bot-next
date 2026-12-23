@@ -46,8 +46,9 @@ for a decision.
 
 The whole suite passes on main, so it notices none of the 11 broken rules.
 
-For the rules that hold, `mutants.py` makes one small slip per rule, such as `>` in place of `>=`. All 69 slips were
-written before either side ran.
+For 69 of the 70 rules that hold, `mutants.py` makes one small slip per rule, such as `>` in place of `>=`. The other
+rule, `voice_room_state_stays_valid`, only supports the other room proofs. All slips were written before either side
+ran.
 
 | 69 slips | Noticed | Share |
 | --- | ---: | ---: |
