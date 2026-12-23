@@ -1630,7 +1630,13 @@ fn apply_dispatch<I: InviteSource>(
         // the buffer. A failed write never stalls the worker (audit
         // precedent): warn and continue; the scorecard fails closed on
         // missing coverage.
+        let dropped = pipeline.dropped_facts();
         let drained = handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()));
+        // A failed or cancelled write can throw away the oldest waiting facts.
+        // A later success cannot bring them back.
+        if let Some(liveness) = presence_outcome.filter(|_| pipeline.dropped_facts() != dropped) {
+            liveness.fact_capture.lost(checkpoint.updated_at_ms);
+        }
         count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
         match drained {
             Ok(Ok(_)) => {
@@ -3418,6 +3424,10 @@ mod live_exclusions_acceptance_tests;
 #[cfg(test)]
 #[path = "gateway_deferred_poison_acceptance_tests.rs"]
 mod deferred_poison_acceptance;
+
+#[cfg(test)]
+#[path = "gateway_fact_loss_tests.rs"]
+mod fact_loss_tests;
 
 #[cfg(test)]
 mod tests {

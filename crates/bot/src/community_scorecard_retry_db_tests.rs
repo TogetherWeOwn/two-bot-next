@@ -369,7 +369,7 @@ async fn scorecard_stays_incomplete_without_one_unbroken_stretch() {
     );
 
     // Eight weeks with a deploy every noon. Each one opens a new Discord
-    // session, so every week has real gaps.
+    // session, so no week has one unbroken stretch.
     for day in 0..57 {
         let boot = at("2026-09-20T12:00:00.000Z") + day * 86_400_000;
         let mut state = fresh_state(enabled_gates(), 14);

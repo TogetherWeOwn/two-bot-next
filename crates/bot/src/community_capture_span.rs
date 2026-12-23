@@ -1,9 +1,10 @@
 //! The stretch of gateway events this process stored without a known loss.
 //!
 //! The weekly scorecard may only call a week complete when one process saw all
-//! of it. Process uptime does not show that: after a cold RESUME the bot opens a
-//! new Discord session, and Discord never sends what happened between the two.
-//! So the gateway reports each break here, and each event it has stored.
+//! of it. Process uptime does not show that: after a cold RESUME the bot closes
+//! that Discord session and opens a new one, and nothing shows that no event
+//! fell between the two. So the gateway reports each break here, each loss, and
+//! each event it has stored.
 
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
@@ -45,6 +46,12 @@ impl CaptureSpan {
         if replayed {
             span.replayed_ms = Some(at_ms);
         }
+    }
+
+    /// Facts from events received up to `at_ms` were thrown away.
+    pub(crate) fn lost(&self, at_ms: i64) {
+        let mut span = self.span();
+        span.since_ms = span.since_ms.max(Some(at_ms + 1));
     }
 
     /// The event received at `at_ms`, and every one before it, is stored.

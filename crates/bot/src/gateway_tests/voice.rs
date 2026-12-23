@@ -322,8 +322,8 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         return;
     }
     assert_eq!(mock.authentication().await["op"], 2);
-    // The resumed session is closed and the new one is not open yet. Discord
-    // sends neither of them what happens now, so capture starts over.
+    // The resumed session is closed and the new one is not open yet. Nothing
+    // shows that an event from now would arrive, so capture starts over.
     let reopening = two_bot_core::funnel::now_millis_for_test();
     let resumed = fact_capture.since_ms().expect("replay received");
     assert!(resumed <= reopening);

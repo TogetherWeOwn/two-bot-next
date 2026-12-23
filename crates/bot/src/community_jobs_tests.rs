@@ -68,6 +68,16 @@ fn enabled_gates() -> ScorecardGates {
     }
 }
 
+impl State {
+    /// An enabled scorecard over a real capture span.
+    pub(crate) fn scoring(capture: Arc<CaptureSpan>) -> Self {
+        Self {
+            capture,
+            ..fresh_state(enabled_gates(), 14)
+        }
+    }
+}
+
 fn fresh_state(gates: ScorecardGates, inactivity_days: u64) -> State {
     State {
         capture: CaptureSpan::of(
