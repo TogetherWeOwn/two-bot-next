@@ -3,6 +3,7 @@ test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "admission_configuration", path = "tests/admission_configuration.rs" },
     { name = "audit_switch_cli", path = "tests/audit_switch_cli.rs" },
+    { name = "backfill_snapshots", path = "tests/backfill_snapshots.rs" },
     { name = "cutover_rehearsal", path = "tests/cutover_rehearsal.rs" },
     { name = "dedupe_events_cli", path = "tests/dedupe_events_cli.rs" },
     { name = "fail_open_refusal_acceptance", path = "tests/fail_open_refusal_acceptance.rs" },
