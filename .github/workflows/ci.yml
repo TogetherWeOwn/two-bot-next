@@ -228,18 +228,16 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ matrix.version }}
-          TESTS: 400416da90e25ff888f12b5acebf17b1d2997363
+          TESTS: 54db4997442715171ec9969f3ccb230a702d9550
         run: |
           set -euo pipefail
           apt-get update -qq
           apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
           git config --global --add safe.directory '*'
           mkdir /tmp/replay
-          if [ "$VERSION" = red ]; then git checkout -q "$TESTS"; fi
-          if [ "$VERSION" = parent ]; then
-            git checkout -q 51d6809720e00e9c22c512224a50682291208bca
-            git checkout -q "$TESTS" -- crates/cutover/tests/guild_dispatch_capture.rs
-          fi
+          if [ "$VERSION" = red ]; then git checkout -q 85b6ddeb04ce58eb2d26e77063a335318546e283; fi
+          if [ "$VERSION" = parent ]; then git checkout -q 51d6809720e00e9c22c512224a50682291208bca; fi
+          git checkout -q "$TESTS" -- crates/cutover/tests/guild_dispatch_capture.rs
           git status --short; git log -1 --oneline
           python3 scripts/generate_command_reference.py
           tests() { # <name> <cargo test arguments>
