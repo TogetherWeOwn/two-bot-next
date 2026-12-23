@@ -1184,6 +1184,9 @@ path. Do not restart the container to clear the alert. A restart re-baselines
 the streak without showing that the gateway came back, so confirm `gateway
 ready` in the new process's logs first.
 
+Server purges wait until the gateway is ready, and their 72 hours go on. Check at once
+[how long they can wait](#how-long-a-held-deletion-can-wait).
+
 #### Alert: gateway latency dead
 
 `two_bot_gateway_latency_seconds` carried no heartbeat-ACK evidence for 3
@@ -1597,7 +1600,7 @@ load test is authorized.
 
 The Container DO failed the container-internal `/metrics` scrape on 3 consecutive scheduled keepalive ticks. This is a **ticket, not a page**: the observer itself is blind, so every metric-rule alert is missing evidence while this fires. One failed scrape stays quiet and three consecutive failures ticket exactly once; further failures do not re-ticket while the incident fires.
 
-First response: read the scrape through the existing authorized `/ops/metrics` path, check container `/readyz` and Worker/container logs for `two-bot metrics scrape failed`. Timeouts (6 s deadline), non-OK status, oversized bodies (128 KiB cap) and invalid exposition all count as failure. Notifications and logs carry only this runbook link and build context, never response bodies.
+First response: read the scrape through the existing authorized `/ops/metrics` path, check container `/readyz` and Worker/container logs for `two-bot metrics scrape failed`. Timeouts (6 s deadline), non-OK status, oversized bodies (128 KiB cap) and invalid exposition all count as failure. Notifications and logs carry only this runbook link and build context, never response bodies. If the bot is down, it is more than a ticket: deletions may miss their 72 hours. Check at once [how long they can wait](#how-long-a-held-deletion-can-wait).
 
 A lost scrape never resolves any metric-rule incident: missing evidence is not recovery evidence, so previously firing alerts stay firing through the loss, and the existing dispatch-drop interruption still applies. The first complete valid scrape after the incident resolves only the scrape-loss ticket; metric rules re-evaluate on that same scrape and resolve only on their own evidence. A valid scrape before the third failure silently resets the streak with no resolve.
 
@@ -1791,6 +1794,28 @@ is not the schema), when the error lines name `42501` on rejoins (the ACL
 plan is still unapplied and the cursor stays held), or when a skip coincides
 with DB-error or pool-saturation alerts suggesting a wider database incident.
 
+#### How long a held deletion can wait
+
+A server purge has 72 hours from `enqueued_at`, a member deletion 72 hours from
+`requested_at`. [Pending deletion counts](#pending-deletion-counts) also work while the
+bot is down. What is left is 4320 minutes minus `oldest_age_minutes`.
+
+Escalate to the Operator and Privacy & Legal at once if anything is pending and one of
+these is true. Do not wait for another run or for an alert.
+
+- **The bot does not start, or it does not connect.** No server purge can be confirmed
+  until it does. One failed start is enough. `gateway bootstrap read failed` in the bot's
+  log with the step `guild_lookup` means that Discord gave no clear answer about the
+  configured server. The bot then stops and starts again.
+- **Less than 2 hours are left**, or you cannot get the counts.
+
+In every other case escalate when two runs in a row, 15 minutes apart, hold the same
+deletion. Say what is pending, how much time is left and why it waits.
+
+A failed request, a timeout or silence from Discord never shows that the bot is out of a
+server. Do not delete the data or the queue row by hand, and do not change a time. If the
+72 hours pass first, the purge stays held and is reported as overdue.
+
 #### Alert: retention purge unconfirmed
 
 `two_bot_retention_guild_purges_unconfirmed` is above 0. The last retention run
@@ -1815,7 +1840,7 @@ check whether the bot is in that server:
 
 Never delete the queue row or the server's data by hand to clear the alert.
 
-Escalate when the same server is still held after an hour with a healthy gateway.
+Escalate as in [how long a held deletion can wait](#how-long-a-held-deletion-can-wait).
 
 #### Alert: retention purge overdue
 
@@ -1927,7 +1952,7 @@ First response: check that the bot answers and that its database is in reach. Th
 for `deletion_reviews_failed` in the Worker log. If only this list fails, the bot and the
 Worker may be from different releases.
 
-Escalate when the alert is still active after an hour.
+Escalate at once. A deadline has been missed, and nobody has been told which.
 
 #### Alert: configured guild absent
 
@@ -1976,7 +2001,9 @@ Never delete rows from `retention_purge_checks`, or queue rows that start with
 `retention_purge_checks` either, it purges no server until it can. Member deletions and
 expiry go on.
 
-Escalate when the alert is still active after an hour.
+Escalate at once if step 1 finds a run with such a count. If not, escalate as in
+[how long a held deletion can wait](#how-long-a-held-deletion-can-wait), because the bot
+can be unable to purge any server until this is repaired.
 
 #### Who gets the retention alerts
 
@@ -2003,7 +2030,11 @@ The routes share only the bot, so each shows when the other fails:
 | The webhook receiver | The alert stays in `retention_alerts`. After the first failed pass the Worker raises `job_consecutive_failures:retention_alerts`. |
 | Everyone behind the receiver | The bot cannot see this. The Worker alert for the purge stays active until the purge is settled. An active alert without a review means that nobody was reached. |
 | The bot or its database | `metrics_scrape_lost`, or `job_consecutive_failures:retention`. |
+| Discord, so that the bot cannot start | `retention_purge_unconfirmed` if a purge waits, and `container_unready_alert` after about two minutes. Neither names a deadline, so read the [counts](#how-long-a-held-deletion-can-wait). The same fault can stop both messages to Discord, and each is tried once. Then only the Worker log shows them. |
 | The receiver and Discord | Only the Worker log. A separate alarm must watch it, and none exists. |
+
+A message in the channel, or an answer from the receiver, does not show that anybody has
+read the alert. Only the person who takes it on can confirm that.
 
 A bot that is down sends no new retention alert, but it loses none that still
 needs work. The queues keep their original times, and the first run after the start
@@ -2027,7 +2058,7 @@ downtime are gone.
    cancels the purge.
 3. Check that the held line for that server stops and that its queue row is gone. If
    Discord reports the server as unavailable, the purge stays held until the server
-   is back. Escalate if it is still held after an hour.
+   is back. Escalate if the next two runs still hold it.
 
 Do this at once if the bot is connected and does not hold the purge. The next run
 deletes the data in that case. If the 72 hours pass first, the overdue alert fires.
@@ -2037,8 +2068,8 @@ Escalate.
 
 **A removal that never arrived.** Nothing queues it. For the configured server,
 [an alert](#alert-configured-guild-absent) shows it. For any other server none does. On
-staging, [the absence check](#staging-check-for-servers-the-bot-left) finds it.
-Production has no approved check.
+staging, [the absence check](#staging-check-for-servers-the-bot-left) can find it once it
+is set up. Production has no approved check, so nobody notices it there.
 
 1. Confirm that the bot is out. It must be connected and have logged `READY` since
    the removal, and Discord must not list the server for it. An outage is not a
@@ -2122,25 +2153,51 @@ another database.
 | --- | --- |
 | `absent_not_queued` | A server the bot is not in has data and no queue row. Read again first: a removal from the last few seconds may still be on its way to the queue. |
 | `absent_queued` | Its purge is waiting. [Pending deletion counts](#pending-deletion-counts) shows for how long it has been queued, which can be less than how long ago it left. |
-| `member_queued` | The bot is in a server whose purge is still waiting, so the next `execute` run can delete a live server's data. Stop the retention job first, as described below. |
+| `member_queued` | The bot is in a server whose purge is still waiting. Whether the next `execute` run can delete a live server's data depends on the build. Follow [the steps for that](#a-purge-that-waits-for-a-server-the-bot-is-in) at once. |
 
 - **It never says when a server left.** Nothing in the database records that. Without the original removal time, treat
   the 72 hours as already over. Never use the time of this check or the queue's default time as the removal time.
 - **A return does not prove that the purge was cancelled.** Only the bot handling an available `GUILD_CREATE` for that
-  server cancels it, and only once the queue row's deletion is committed. A return the bot has not handled yet, an
-  outage payload or a failed write cancels nothing.
+  server cancels it, and only once its write to the queue is committed. A return the bot has not handled yet, an
+  outage payload or a failed write cancels nothing. A protected build does not purge the server in the meantime.
 - **`clear` never shows unbroken membership.** It cannot tell a server that never left from one that returned, before or
   during the reading, or whether a cancellation is on its way. `member_queued` can be a purge that was cancelled after
   `as_of`. Treat it as waiting until a new reading shows otherwise. A later reading without `member_queued`, even `clear`, does not prove a cancellation
-  either. The purge may have run, which removes the queue row together with the server's data.
-- **On `member_queued`, the retention job of the bot that uses this database has to stop before its next run.** Escalate
-  to the Operator at once. The job runs every 15 minutes while `TWO_RETENTION_MODE` is exactly `execute`, as it is on
-  staging and production. The bot reads that setting only when it starts, so treat the job as running until the bot has
-  restarted with it changed. Nothing stops the purge of one server alone. Stopping the job also stops member deletions,
-  and their 72 hours keep running.
+  either. The purge may have run, which removes the queue row together with the server's data. A protected build turns
+  the row into one that starts with `returned:`, but its next run removes that too. Only data from
+  before the removal, still there after the row is gone, shows that the purge was cancelled.
 - `kept_after_purge: present` means a server the bot left has rows that a purge does not delete, such as settings.
   Queueing it again does not remove them. `none` covers tables with a `guild_id` column only. `unknown` means that
   the reading could not be completed, and `reasons` says why.
+
+##### A purge that waits for a server the bot is in
+
+Escalate to the Operator at once. Then look at the newest `retention_run` line of the bot that uses this database. A
+protected build has the field `guild_purges_unconfirmed` in it. A build without
+[#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482) does not. If you cannot tell, treat it as unprotected.
+
+**Protected build: leave the retention job on.** Right before it deletes, it checks which servers the bot is in. It
+holds the purge of a server that the bot is in or may be in. Stopping the job makes no server safer, and every member
+deletion would wait and could miss its 72 hours.
+
+1. Look for the line `retention guild purge held` for this server in the newest run.
+2. If it is there, the data is safe. Follow [a return that has not arrived](#recovery-after-missed-discord-events).
+3. If it is not there and the queue row still is, the bot does not know that it is in that server. Have the Operator
+   restart it now, before the next run. After a start every purge is held until Discord has listed the servers. Stopping
+   the job needs the same restart, so it is no faster.
+
+**Unprotected build: stop the retention job before its next run.** It deletes without asking Discord. The job runs every
+15 minutes while `TWO_RETENTION_MODE` is exactly `execute`, as it is on staging and production. Set it to `off` and
+restart the bot. It reads the setting only when it starts. Nothing stops the purge of one server alone. Member deletions
+stop too, and their 72 hours keep running, so the stop has to be short.
+
+1. Read [how long they can wait](#how-long-a-held-deletion-can-wait) before the stop, and again every hour.
+2. End the stop by deploying a protected build with `execute`. Its first run goes on with the member deletions and holds
+   this purge. The bot cancels the purge once Discord has sent that server.
+3. Do not turn the job on again in the unprotected build while the queue row is there. Its restart cancels the purge only
+   for the configured server. For any other server the next run deletes the data.
+4. If the protected build cannot run at least 2 hours before the oldest member deletion is due, escalate to the Operator
+   and Privacy & Legal at once.
 
 `queue_access` is the evidence for the past. Postgres keeps no history of grants, so a correct grant today does not show
 that there was one last week.
