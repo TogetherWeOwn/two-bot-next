@@ -120,6 +120,31 @@ async fn count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
+/// The outage path validates the guild id and returns before any query, so a
+/// lazy pool that never connects is enough.
+#[tokio::test]
+async fn guild_delete_names_the_bad_snowflake_and_accepts_17_and_19_digits() {
+    let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").unwrap();
+    for (bad, expected) in [
+        (
+            "not-a-snowflake",
+            r#"invalid snowflake "not-a-snowflake": need 17 to 19 digits"#,
+        ),
+        (
+            "1234567890123456",
+            r#"invalid snowflake "1234567890123456": need 17 to 19 digits"#,
+        ),
+    ] {
+        match handle_guild_delete(&pool, bad, Some(true)).await {
+            Err(sqlx::Error::InvalidArgument(message)) => assert_eq!(message, expected),
+            other => panic!("{bad} must be refused, got {other:?}"),
+        }
+    }
+    for valid in ["10000000000000000", "9999999999999999999"] {
+        assert!(!handle_guild_delete(&pool, valid, Some(true)).await.unwrap());
+    }
+}
+
 /// Presence raw rows older than 30 days roll off; rows inside the window stay.
 #[tokio::test]
 async fn presence_raw_older_than_30d_purges_while_fresh_rows_survive() {
