@@ -71,6 +71,12 @@ def envelope(result, **info):
     return {"success": True, "errors": [], "result": result, "result_info": info}
 
 
+def running(active=0, assigned=0, **overrides):
+    """Cloudflare's count of players. The idle spares of a healthy application are not running."""
+    counts = {"active": active, "assigned": assigned, "healthy": 3, "stopped": 0, "failed": 0, "scheduling": 0, "starting": 0}
+    return envelope({"id": APP, "health": {"errors": [], "instances": counts}} | overrides)
+
+
 def player_evidence():
     return {APPLICATIONS: envelope([
                 {"id": "production", "durable_objects": {"namespace_id": "c" * 32}},
@@ -78,6 +84,7 @@ def player_evidence():
             ]),
             OBJECTS: envelope([{"id": S1, "hasStoredData": True}, {"id": S2, "hasStoredData": True}]),
             INSTANCES: envelope([player(S1), player(S2)]),
+            APP_PATH: running(),
             f"{APP_PATH}/instances/{S1}": envelope(player(S1)),
             f"{APP_PATH}/instances/{S2}": envelope(player(S2))}
 
@@ -91,7 +98,9 @@ def settled(actor, **overrides):
 
 
 REPLACED = "the serving version changes before the final read"
-NO_RECORD = "Cloudflare has no instance record (HTTP 404) for {} of {} known staging music players"
+STILL_RUNNING = "Cloudflare counts {} running staging music players, and at least one has no instance record"
+BAD_COUNT = "count of running staging music players is malformed"
+UNRECORDED = {INSTANCES: envelope([]), direct(S1): 404, direct(S2): 404}
 # What Cloudflare answers, on top of two stopped players, and what promote must say about it.
 # An answer is a JSON envelope, raw bytes, an HTTP error status or a transport error.
 HANDOFFS = {
@@ -101,11 +110,22 @@ HANDOFFS = {
     "one stopped, one reviewed inactive": ({INSTANCES: envelope([player(S1), settled(S2)]),
                                             direct(S2): envelope(settled(S2))}, None),
     "unlisted, but its own record is stopped": ({INSTANCES: envelope([player(S1)])}, None),
-    "one stopped, one without a record": ({INSTANCES: envelope([player(S1)]), direct(S2): 404}, NO_RECORD.format(1, 2)),
-    "the only player without a record": ({OBJECTS: envelope([{"id": S1, "hasStoredData": True}]), INSTANCES: envelope([]),
-                                          direct(S1): 404}, NO_RECORD.format(1, 1)),
-    "no player has a record": ({INSTANCES: envelope([]), direct(S1): 404, direct(S2): 404}, NO_RECORD.format(2, 2)),
-    "listed as stopped, then no record": ({direct(S2): 404}, NO_RECORD.format(1, 2)),
+    "one stopped, one without a record": ({INSTANCES: envelope([player(S1)]), direct(S2): 404}, None),
+    "no player has a record": (UNRECORDED, None),
+    "listed as stopped, then no record": ({direct(S2): 404}, None),
+    "nothing listed anywhere": ({OBJECTS: envelope([]), INSTANCES: envelope([])}, None),
+    "no record, and one player runs": (UNRECORDED | {APP_PATH: running(active=1)}, STILL_RUNNING.format(1)),
+    "no record, and one player is being attached": (UNRECORDED | {APP_PATH: running(assigned=1)}, STILL_RUNNING.format(1)),
+    "one stopped, one without a record, and one runs": (
+        {INSTANCES: envelope([player(S1)]), direct(S2): 404, APP_PATH: running(active=1)}, STILL_RUNNING.format(1)),
+    "nothing listed, and one player runs": (
+        {OBJECTS: envelope([]), INSTANCES: envelope([]), APP_PATH: running(active=1)}, STILL_RUNNING.format(1)),
+    "no record and no count": (UNRECORDED | {APP_PATH: 503}, "readback is unavailable (HTTP 503)"),
+    "no record and no application": (UNRECORDED | {APP_PATH: 404}, "readback is unavailable (HTTP 404)"),
+    "no record and another application's count": (UNRECORDED | {APP_PATH: running(id="canary")}, BAD_COUNT),
+    "no record and no health": (UNRECORDED | {APP_PATH: running(health=None)}, BAD_COUNT),
+    "no record and half a count": (UNRECORDED | {APP_PATH: running(health={"instances": {"active": 0}})}, BAD_COUNT),
+    "no record and a count that is text": (UNRECORDED | {APP_PATH: running(active="0")}, BAD_COUNT),
     "one without a record, one running": ({INSTANCES: envelope([]), direct(S1): 404,
                                            direct(S2): envelope(player(S2, state="running", started_at=STOP, location="canary"))},
                                           "active or lacks current exit evidence (state running, started, placed, updated "),
@@ -130,7 +150,6 @@ HANDOFFS = {
                                    "inventory is incomplete"),
     "player list unavailable": ({INSTANCES: 404}, "readback is unavailable (HTTP 404)"),
     "stored player list unavailable": ({OBJECTS: 500}, "readback is unavailable (HTTP 500)"),
-    "nothing listed anywhere": ({OBJECTS: envelope([]), INSTANCES: envelope([])}, "missing exit evidence"),
     "replaced staging version": ({REPLACED: True}, "serving staging version changed"),
 }
 
@@ -436,7 +455,7 @@ def qualify(served=(LIVE,), discord=None, account=ACCOUNT, tokens=f"{PLAYER},{LI
 
 
 class MusicDeployTest(unittest.TestCase):
-    def test_promote_says_what_exit_proof_is_missing_and_prints_no_provider_detail(self):
+    def test_promote_says_which_player_blocks_it_and_prints_no_provider_detail(self):
         for name, (changes, refusal) in HANDOFFS.items():
             with self.subTest(name):
                 code, output = promote(changes)
@@ -445,56 +464,32 @@ class MusicDeployTest(unittest.TestCase):
                 for private in (S1, S2, APP, NS, STOP, "canary", "ac" * 16, "token-"):
                     self.assertNotIn(private, output)
 
-    def test_a_player_without_a_record_promotes_only_on_its_own_new_exit_record(self):
-        lost = {INSTANCES: envelope([player(S1)]), direct(S2): 404}
-        running = player(S2, state="running", started_at=STOP)
-        other = "3" * 64
-        for name, changes, promoted in (
-                ("no record", {}, False),
-                ("a new run of this player is still up", {INSTANCES: envelope([player(S1), running]), direct(S2): envelope(running)}, False),
-                ("a new run of a different player stopped", {INSTANCES: envelope([player(S1), player(other)]),
-                                                              direct(other): envelope(player(other))}, False),
-                ("a new run of this player stopped", {INSTANCES: envelope([player(S1), player(S2)]), direct(S2): envelope(player(S2))}, True),
-                ("a new run of this player was drained", {INSTANCES: envelope([player(S1), settled(S2)]),
-                                                          direct(S2): envelope(settled(S2))}, True)):
-            with self.subTest(name):
-                self.assertEqual(promote(lost | changes)[0] == 0, promoted)
-
-    def test_a_player_seen_before_a_wait_must_still_have_an_exit_record_after_it(self):
-        stored = lambda *actors: envelope([{"id": actor, "hasStoredData": True} for actor in actors])
+    def test_a_player_whose_record_is_gone_waits_with_the_others_and_blocks_only_while_one_runs(self):
         settling = lambda actor: player(actor, state="inactive", stopped=MINUTE_AGO)
+        one_runs = {APP_PATH: running(active=1)}
         for known, late in ((S1, S2), (S2, S1)):  # promote reads S1 first.
-            after = {OBJECTS: stored(late), INSTANCES: envelope([settled(late)]), direct(late): envelope(settled(late))}
-            recovered = after | {INSTANCES: envelope([player(known), settled(late)]), direct(known): envelope(player(known))}
-            for name, is_stored, listed, record in (
-                    ("it is only listed and has no record", False, player(known), 404),
-                    ("it is only stored and has no record", True, None, 404),
-                    ("it is only listed and stopped", False, player(known), envelope(player(known))),
-                    ("it is only listed and settling too", False, settling(known), envelope(settling(known)))):
-                for late_is_listed in (True, False):
-                    before = {OBJECTS: stored(late, *[known] * is_stored), direct(known): record, direct(late): envelope(settling(late)),
-                              INSTANCES: envelope([settling(late)] * late_is_listed + [listed] * bool(listed))}
-                    for then, later in {"has none": after | {direct(known): 404}, "has one again": recovered}.items():
-                        if later is recovered and record != 404:
-                            continue
-                        with self.subTest(name, known=known[0], late_is_listed=late_is_listed, after_a_wait_it=then):
-                            code, output = promote(before, later)
-                            self.assertEqual(code, 1, output)
-                            self.assertIn(NO_RECORD.format(1, 2), output)
-                            self.assertEqual(output.count("waiting"), 0 if record == 404 else 1)
-            with self.subTest("it leaves the lists but keeps its exit record", known=known[0]):
-                stopped = {INSTANCES: envelope([player(known), settling(late)]), direct(late): envelope(settling(late))}
-                code, output = promote(stopped, after)
-                self.assertEqual(code, 0, output)
-                self.assertIn("a staging player record settles in", output)
-            for name, changes, refusal in (
-                    ("nobody is stored or listed any more", {OBJECTS: envelope([]), INSTANCES: envelope([])}, "missing exit evidence"),
-                    ("it leaves the lists and settles again", {direct(known): envelope(settling(known))}, "state inactive")):
-                with self.subTest(name, known=known[0]):
-                    code, output = promote(stopped, after | changes)
-                    self.assertEqual(code, 1, output)
-                    self.assertIn(refusal, output)
+            after = {INSTANCES: envelope([settled(late)]), direct(late): envelope(settled(late)), direct(known): 404}
+            for name, record in {"before the wait": 404, "during the wait": envelope(player(known))}.items():
+                before = {INSTANCES: envelope([settling(late)]), direct(late): envelope(settling(late)), direct(known): record}
+                with self.subTest("its record goes " + name, known=known[0]):
+                    code, output = promote(before, after)
+                    self.assertEqual(code, 0, output)
                     self.assertEqual(output.count("waiting"), 1)
+                    code, output = promote(before, after | one_runs)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn(STILL_RUNNING.format(1), output)
+            with self.subTest("one runs already, so nothing is waited for", known=known[0]):
+                code, output = promote(after | one_runs | {INSTANCES: envelope([settling(late)]), direct(late): envelope(settling(late))})
+                self.assertEqual(code, 1, output)
+                self.assertEqual(output.count("waiting"), 0)
+            stopped = {INSTANCES: envelope([player(known), settling(late)]), direct(late): envelope(settling(late))}
+            late_only = after | {OBJECTS: envelope([{"id": late, "hasStoredData": True}]), direct(known): envelope(player(known))}
+            with self.subTest("it leaves the lists but keeps its exit record", known=known[0]):
+                self.assertEqual(promote(stopped, late_only)[0], 0)
+            with self.subTest("it leaves the lists and settles again", known=known[0]):
+                code, output = promote(stopped, late_only | {direct(known): envelope(settling(known))})
+                self.assertEqual(code, 1, output)
+                self.assertIn("state inactive", output)
 
     def test_a_settling_player_is_still_waited_for_when_no_record_is_missing(self):
         settling = player(S1, state="inactive", stopped=MINUTE_AGO)
@@ -506,24 +501,6 @@ class MusicDeployTest(unittest.TestCase):
                     code, output = promote({INSTANCES: envelope(listed), direct(S1): envelope(settling), direct(S2): other}, after)
                     self.assertEqual(code, 0, output)
                     self.assertEqual(output.count("waiting"), 1)
-
-    def test_a_repeated_404_reads_the_same_whichever_player_ran(self):
-        known, other = S1, S2
-        said = {}
-        for name, runs in {  # Each run in order: who ran, and whether Cloudflare still has its exit record.
-                "the known player ran again and its record is missing again": [(known, False), (other, True), (known, False)],
-                "a different player ran again": [(known, False), (other, True), (other, True)],
-                "a different player ran for the first time": [(known, False), (other, True)]}.items():
-            kept = dict(runs)
-            said[name] = promote({
-                OBJECTS: envelope([{"id": one, "hasStoredData": True} for one in kept]),
-                INSTANCES: envelope([player(one) for one, record in kept.items() if record]),
-                **{direct(one): envelope(player(one)) if record else 404 for one, record in kept.items()}})
-        said["the known player's record disappeared between two reads"] = promote({
-            INSTANCES: envelope([player(known), player(other)]), direct(known): 404})
-        self.assertEqual({code for code, _ in said.values()}, {1})
-        self.assertEqual(len({output for _, output in said.values()}), 1, said)
-        self.assertIn(NO_RECORD.format(1, 2), next(iter(said.values()))[1])
 
     def test_catalogue_evidence_refuses_equal_count_mismatches_and_wrong_versions(self):
         version_id = "00000000-0000-4000-8000-000000000001"
@@ -651,7 +628,7 @@ class MusicDeployTest(unittest.TestCase):
             self.assertEqual(served.call_args_list, [mock.call("staging"), mock.call("staging")])
             gh.assert_called_with(["gh", "api", f"repos/{REPO}/actions/runs/42/attempts/1"],
                                   check=True, capture_output=True, text=True)
-            self.assertEqual(set(fetched), set(evidence))
+            self.assertEqual(set(fetched), set(evidence) - {APP_PATH})  # Every player has a record, so no count is needed.
 
     def test_production_refuses_missing_active_stale_or_wrong_staging_exit_evidence(self):
         candidate = staging()
@@ -744,9 +721,6 @@ class MusicDeployTest(unittest.TestCase):
             music.verify_player_exits(NS, APP)
             evidence[f"{APP_PATH}/instances/{S2}"] = envelope(None)
             with self.assertRaisesRegex(music.Refused, "not that player's record"):
-                music.verify_player_exits(NS, APP)
-            evidence[INSTANCES], evidence[OBJECTS] = envelope([]), envelope([])
-            with self.assertRaisesRegex(music.Refused, "missing exit evidence"):
                 music.verify_player_exits(NS, APP)
 
     def test_served_version_must_match_the_deployment(self):
