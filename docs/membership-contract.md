@@ -2,9 +2,12 @@
 
 Source pin: [TogetherWeOwn/two-bot #387](https://github.com/TogetherWeOwn/two-bot/pull/387),
 commit [`bffccf3e3a9f56a3da37de67c6f272ac10ecb3b3`](https://github.com/TogetherWeOwn/two-bot/tree/bffccf3e3a9f56a3da37de67c6f272ac10ecb3b3).
-`MemStore` runs the contract below. The production writer
-(`crates/cutover/src/db.rs::project_event`) does not follow it: it updates
-`members` in arrival order, and [parity.md](parity.md) tracks that gap. Backfill,
+`MemStore` runs the contract below. The production gateway does not follow it:
+both of its write paths update `members` in arrival order, and
+[parity.md](parity.md) tracks that gap. Dispatches that carry only events and
+activity go through the `gateway_apply_funnel()` trigger
+(`crates/cutover/migrations/0503_gateway_funnel_commit.sql`). The others go
+through `crates/cutover/src/db.rs::project_event`. Backfill,
 migrations, report CLIs, deployment and a live Discord journey are out of scope.
 
 ## Rules and read boundary
