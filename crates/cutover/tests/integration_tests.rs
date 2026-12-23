@@ -5,6 +5,7 @@ mod deletion_intake_receipts;
 mod event_attendance_finalization;
 mod event_attendance_read;
 mod event_voice_store;
+mod ghost_cleanup_lane;
 mod guild_dispatch_capture;
 mod history_scan;
 mod invite_store;
