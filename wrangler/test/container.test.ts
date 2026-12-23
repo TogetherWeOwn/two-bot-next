@@ -3778,6 +3778,44 @@ for (const forwarding of ["on", "off"] as const) {
   });
 }
 
+test("DO every missed member deletion alerts once, also while an earlier one is open", async (t) => {
+  const h = await alertHarness(t, { ...ALERT_ENV, OPS_ALERT_FORWARDING: "on" });
+  const gauges = ["two_bot_retention_deletions_overdue", "two_bot_retention_deletions_missed"];
+  let sample: number[] | "unreachable" = [];
+  t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
+    const path = new URL(typeof input === "string" ? input : input.url).pathname;
+    if (path !== "/metrics") return new Response(null, { status: 200 });
+    if (sample === "unreachable") throw new Error("synthetic scrape failure");
+    let body = liveMetricsBody();
+    for (const [i, name] of gauges.entries()) body = body.replace(`${name} 0\n`, sample.length ? `${name} ${sample[i]}\n` : "");
+    return new Response(body);
+  });
+  const restarted: number[] = [];
+  const steps: [number[] | "unreachable", string[]][] = [
+    [[0, 0], []],
+    [[1, 1], ["ALERT retention_deletion_overdue:", "ALERT retention_deletion_missed:1:"]],
+    [[1, 1], []],
+    [[1, 2], ["ALERT retention_deletion_missed:2:"]],
+    [[1, 3], ["ALERT retention_deletion_missed:3:"]],
+    ["unreachable", []],
+    [restarted, []],
+    [[0, 3], ["RESOLVED retention_deletion_overdue."]],
+    [restarted, []],
+    [[0, 4], ["ALERT retention_deletion_missed:4:"]],
+    [[0, 2], ["ALERT retention_deletion_missed:2:"]],
+    [[0, 2], []],
+    [[0, 0], []],
+  ];
+  for (const [next, expected] of steps) {
+    const before = h.posts.length;
+    sample = next;
+    await h.tick();
+    const sent = h.posts.slice(before).map((post) => JSON.stringify(post));
+    assert.equal(sent.length, expected.length, `${next}: ${sent}`);
+    for (const [i, text] of expected.entries()) assert.ok(sent[i]!.includes(text), `${next}: ${sent[i]}`);
+  }
+});
+
 for (const failure of ["missing", "invalid", "fetch"] as const) {
   for (const forwarding of ["on", "off"] as const) {
     test(`DO breaker ticket interrupts ${failure} samples with forwarding ${forwarding}`, async (t) => {

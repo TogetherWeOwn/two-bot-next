@@ -21,6 +21,10 @@ const MEMBER: &str = "444444444444444444";
 const SOON: Duration = Duration::from_secs(5);
 
 async fn database() -> Option<TestDatabase> {
+    database_at(&sqlx::migrate!("./migrations")).await
+}
+
+async fn database_at(schema: &sqlx::migrate::Migrator) -> Option<TestDatabase> {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
         assert_ne!(
             std::env::var("GITHUB_ACTIONS").as_deref(),
@@ -30,8 +34,7 @@ async fn database() -> Option<TestDatabase> {
         eprintln!("SKIP retention deadline: TWO_TEST_DATABASE_URL not set");
         return None;
     };
-    let db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"));
-    Some(db.await.unwrap())
+    Some(TestDatabase::create(&url, schema).await.unwrap())
 }
 
 async fn member_of(pool: &PgPool, guild: &str) {
@@ -169,42 +172,180 @@ async fn a_member_request_that_finishes_late_is_reported_and_one_on_time_is_not(
     db.close().await.unwrap();
 }
 
-/// The run that completed a request late may have ended before anybody read its report.
+/// What the runs found out about the deadline of each request, by server.
+async fn judged(pool: &PgPool) -> Vec<(String, Option<String>)> {
+    sqlx::query_as("SELECT guild_id, deadline_state FROM retention_deletion_requests ORDER BY 1")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn state(guild: &str, state: &str) -> (String, Option<String>) {
+    (guild.to_owned(), Some(state.to_owned()))
+}
+
+async fn hours_later(pool: &PgPool, hours: i32) {
+    sqlx::query(
+        "UPDATE retention_deletion_requests SET
+         requested_at = requested_at - make_interval(hours => $1),
+         completed_at = completed_at - make_interval(hours => $1)",
+    )
+    .bind(hours)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+async fn run(
+    pool: &PgPool,
+) -> Result<RetentionReport, two_bot_cutover::retention::RetentionFailure> {
+    let out = |guilds: &[String]| guilds.iter().cloned().collect();
+    run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out).await
+}
+
+/// `completed_at` is from before the commit. Here the database takes so long over the
+/// commit that the deadline passes, and the process may be gone by the end of it. The
+/// next one starts hours later.
 #[tokio::test]
-async fn later_runs_report_a_late_member_request_for_an_hour() {
+async fn a_deletion_that_may_have_committed_late_is_kept_for_review() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    sqlx::raw_sql(
+        "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+             PERFORM pg_sleep(extract(epoch FROM
+                 NEW.requested_at + interval '72 hours 0.2 seconds' - clock_timestamp()));
+             RETURN NULL;
+         END $$;
+         CREATE CONSTRAINT TRIGGER slow_commit AFTER UPDATE OF status ON retention_deletion_requests
+         DEFERRABLE INITIALLY DEFERRED FOR EACH ROW WHEN (NEW.guild_id = '111111111111111111')
+         EXECUTE FUNCTION slow_commit()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for process_dies in [false, true] {
+        sqlx::query("DELETE FROM retention_deletion_requests")
+            .execute(pool)
+            .await
+            .unwrap();
+        for guild in [LATE, ON_TIME] {
+            request_user_deletion(pool, guild, MEMBER).await.unwrap();
+        }
+        due_in(pool, REQUEST_DUE_IN, LATE, Duration::from_secs(3)).await;
+        if process_dies {
+            let committing = async {
+                const COMMITTING: &str = "SELECT EXISTS (SELECT FROM pg_stat_activity
+                     WHERE datname = current_database() AND state = 'active' AND query = 'COMMIT')";
+                while !sqlx::query_scalar::<_, bool>(COMMITTING)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap()
+                {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::select! {
+                _ = run(pool) => panic!("the run ended before the commit"),
+                () = committing => {}
+            }
+            const LANDED: &str =
+                "SELECT bool_and(status = 'completed') FROM retention_deletion_requests";
+            while !sqlx::query_scalar::<_, bool>(LANDED)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            hours_later(pool, 5).await;
+        }
+        run(pool).await.unwrap();
+        let in_time_by_its_own_times: bool = sqlx::query_scalar(
+            "SELECT bool_and(completed_at <= requested_at + interval '72 hours')
+             FROM retention_deletion_requests",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert!(in_time_by_its_own_times);
+        let known = [state(LATE, "unknown"), state(ON_TIME, "met")];
+        assert_eq!(judged(pool).await, known, "process dies: {process_dies}");
+        hours_later(pool, 100).await;
+        run(pool).await.unwrap();
+        assert_eq!(judged(pool).await, known, "the first answer stays");
+    }
+    db.close().await.unwrap();
+}
+
+/// A run that fails can still say that a request has waited for too long. The run that
+/// completes it later does not take that back.
+#[tokio::test]
+async fn a_request_past_its_deadline_is_missed_even_if_the_run_fails() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     for guild in [LATE, ON_TIME] {
         request_user_deletion(pool, guild, MEMBER).await.unwrap();
     }
-    let overdue = async || {
-        let out = |guilds: &[String]| guilds.iter().cloned().collect();
-        let mode = RetentionMode::Execute;
-        let run = run_retention_with_cutover(pool, mode, V12Cutover::default(), out);
-        run.await.unwrap().deletions_overdue
-    };
-    assert_eq!(overdue().await, 0);
-    // One second after the deadline and one second before it.
-    sqlx::query(
-        "UPDATE retention_deletion_requests SET requested_at = completed_at
-         - interval '72 hours' - make_interval(secs => CASE guild_id WHEN $1 THEN 1 ELSE -1 END)",
-    )
-    .bind(LATE)
-    .execute(pool)
-    .await
-    .unwrap();
-    for (minutes_later, late) in [(0, 1), (59, 1), (2, 0)] {
-        sqlx::query(
-            "UPDATE retention_deletion_requests SET
-             requested_at = requested_at - make_interval(mins => $1),
-             completed_at = completed_at - make_interval(mins => $1)",
-        )
-        .bind(minutes_later)
+    due_in(pool, REQUEST_DUE_IN, LATE, Duration::ZERO).await;
+    sqlx::query("ALTER TABLE presence_probe RENAME TO missing")
         .execute(pool)
         .await
         .unwrap();
-        assert_eq!(overdue().await, late);
-    }
+    run(pool).await.unwrap_err();
+    assert_eq!(
+        judged(pool).await,
+        [state(LATE, "missed"), state(ON_TIME, "open")]
+    );
+    sqlx::query("ALTER TABLE missing RENAME TO presence_probe")
+        .execute(pool)
+        .await
+        .unwrap();
+    assert_eq!(run(pool).await.unwrap().deletions_completed, 2);
+    assert_eq!(
+        judged(pool).await,
+        [state(LATE, "missed"), state(ON_TIME, "met")]
+    );
+    db.close().await.unwrap();
+}
+
+/// Nobody looked after the commit of a request that an older build completed. One with
+/// time to spare says nothing. One that was late or close to it is reviewed.
+#[tokio::test]
+async fn requests_from_before_the_marker_are_reviewed_only_if_late_or_close_to_it() {
+    let all = sqlx::migrate!("./migrations");
+    let before = sqlx::migrate::Migrator {
+        migrations: all.iter().filter(|m| m.version < 513).cloned().collect(),
+        ..sqlx::migrate!("./migrations")
+    };
+    let Some(db) = database_at(&before).await else {
+        return;
+    };
+    let pool = db.pool();
+    sqlx::query(
+        "INSERT INTO retention_deletion_requests
+             (request_id, guild_id, user_id, requested_at, status, completed_at, receipt_id)
+         SELECT 'req-' || guild, guild, $1, now() - interval '1 year', 'completed',
+                now() - interval '1 year' + took, 'rcpt-' || guild
+         FROM (VALUES ('111111111111111111', interval '73 hours'),
+                      ('222222222222222222', interval '71 hours 55 minutes'),
+                      ('333333333333333333', interval '20 minutes')) AS old(guild, took)",
+    )
+    .bind(MEMBER)
+    .execute(pool)
+    .await
+    .unwrap();
+    all.run(pool).await.unwrap();
+    request_user_deletion(pool, ON_TIME, MEMBER).await.unwrap();
+    run(pool).await.unwrap();
+    assert_eq!(
+        judged(pool).await,
+        [
+            state(LATE, "missed"),
+            state("222222222222222222", "unknown"),
+            ("333333333333333333".to_owned(), None),
+            state(ON_TIME, "met"),
+        ]
+    );
     db.close().await.unwrap();
 }
 

@@ -707,7 +707,19 @@ async fn runtime_reports_committed_work_when_raw_expiry_fails() {
     db.close().await.unwrap();
 }
 
-/// The timeout or a crash can end a run between a late deletion and its report.
+/// Member deletions that ever missed their deadline or may have, as the alert rule reads it.
+fn deletions_missed() -> Option<u64> {
+    let text = two_bot_core::metrics::global().render(None);
+    let gauge = |line: &str| {
+        line.strip_prefix("two_bot_retention_deletions_missed ")?
+            .parse()
+            .ok()
+    };
+    text.lines().find_map(gauge)
+}
+
+/// The timeout or a crash can end a run between a late deletion and its report, and the
+/// next run can be hours away. A second late request counts too, while the first is open.
 #[tokio::test]
 async fn runtime_reports_a_late_deletion_of_a_run_that_was_stopped() {
     let _serial = RUNTIME_LOCK.lock().await;
@@ -751,8 +763,44 @@ async fn runtime_reports_a_late_deletion_of_a_run_that_was_stopped() {
         ["0", "0", "0"],
         "it had no time to report"
     );
+    const FIVE_HOURS_LATER: &str = "UPDATE retention_deletion_requests SET
+         requested_at = requested_at - interval '5 hours',
+         completed_at = completed_at - interval '5 hours'";
+    sqlx::query(FIVE_HOURS_LATER).execute(pool).await.unwrap();
     tick(pool, RetentionMode::Execute).await.0.unwrap();
-    assert_eq!(backlog_gauges(), ["0", "0", "1"]);
+    assert_eq!(backlog_gauges(), ["0", "0", "0"], "nothing waits any more");
+    assert_eq!(deletions_missed(), Some(1));
+
+    // Two requests that a hold keeps open. The first is late, then both are.
+    sqlx::query("CREATE TABLE retention_uncovered_fixture (guild_id TEXT, member_id TEXT)")
+        .execute(pool)
+        .await
+        .unwrap();
+    for guild in ["444444444444444444", "555555555555555555"] {
+        request_user_deletion(pool, guild, MEMBER).await.unwrap();
+        sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours' WHERE guild_id = $1")
+            .bind(guild)
+            .execute(pool)
+            .await
+            .unwrap();
+        let before = deletions_missed().unwrap();
+        for _ in 0..2 {
+            tick(pool, RetentionMode::Execute).await.0.unwrap();
+            assert_eq!(deletions_missed(), Some(before + 1), "counted once");
+        }
+    }
+    sqlx::query("DROP TABLE retention_uncovered_fixture")
+        .execute(pool)
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        tick(pool, RetentionMode::Execute).await.0.unwrap();
+        assert_eq!(
+            deletions_missed(),
+            Some(3),
+            "completed, and still on record"
+        );
+    }
     db.close().await.unwrap();
 }
 
