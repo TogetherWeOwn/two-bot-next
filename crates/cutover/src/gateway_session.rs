@@ -36,6 +36,12 @@ pub struct GatewayJob {
 
 const QUEUE_FULL: &str = "onboarding durable queue capacity exceeded; checkpoint unchanged";
 
+/// Somebody else ended the session, such as an operator erasure. Nothing more from
+/// it may be stored, and the next start begins a new one.
+fn session_gone() -> sqlx::Error {
+    sqlx::Error::InvalidArgument("saved gateway session is gone; checkpoint unchanged".into())
+}
+
 /// The refused dispatch stays with Discord until accepted jobs make room.
 pub fn is_onboarding_queue_full(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::InvalidArgument(reason) if reason == QUEUE_FULL)
@@ -384,7 +390,9 @@ pub struct GatewaySessionStore {
     guild_id: String,
     shard_id: i32,
     resume_policy: ResumePolicy,
-    writer: Arc<tokio::sync::Mutex<()>>,
+    /// Allows one write at a time. True after this store loaded or saved a session,
+    /// until it clears it: the row must exist then, else see [`session_gone`].
+    writer: Arc<tokio::sync::Mutex<bool>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
 }
@@ -593,6 +601,7 @@ impl GatewaySessionStore {
     pub async fn load_for_boot(
         &self,
     ) -> Result<(Option<GatewaySession>, BootDirective), sqlx::Error> {
+        let mut has_saved = self.writer.lock().await;
         let mut tx = self.pool.begin().await?;
         let armed: Option<i32> = sqlx::query_scalar(
             "SELECT shard_id FROM gateway_boot_directives
@@ -617,6 +626,7 @@ impl GatewaySessionStore {
             BootDirective::None
         };
         tx.commit().await?;
+        *has_saved = saved.is_some();
         Ok((saved, directive))
     }
 
@@ -664,7 +674,8 @@ impl GatewaySessionStore {
     }
 
     pub async fn clear(&self) -> Result<(), sqlx::Error> {
-        let _turn = self.writer.lock().await;
+        let mut has_saved = self.writer.lock().await;
+        *has_saved = false;
         sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1 AND shard_id = $2")
             .bind(&self.guild_id)
             .bind(self.shard_id)
@@ -767,7 +778,7 @@ impl GatewaySessionStore {
                     sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
                 });
         }
-        let _turn = self.writer.lock().await;
+        let mut has_saved = self.writer.lock().await;
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
@@ -843,6 +854,10 @@ impl GatewaySessionStore {
         if state.duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
+        }
+        if *has_saved && state.session_id.is_none() {
+            tx.rollback().await?;
+            return Err(session_gone());
         }
         if !state.verified {
             sqlx::query(
@@ -1193,6 +1208,7 @@ impl GatewaySessionStore {
             .bind(sequence).bind(self.resume_policy.normalize(&session.resume_url)).bind(session.updated_at_ms)
             .execute(&mut *tx).await?;
         tx.commit().await?;
+        *has_saved = true;
         Ok((DispatchAction::Apply, job_id))
     }
 

@@ -452,6 +452,12 @@ pub async fn erase_member(
                 ));
             }
         }
+        // Discord sends a resumed session what the bot missed, also events about
+        // this member from before now. A new session starts after them.
+        sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1")
+            .bind(guild)
+            .execute(&mut *tx)
+            .await?;
         crate::privacy::steam_import::fence_erased_link(&mut tx, guild, member).await?;
         crate::music_member::fence_erased_member(&mut tx, guild, member).await?;
         sqlx::query(

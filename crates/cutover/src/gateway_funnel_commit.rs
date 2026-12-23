@@ -6,7 +6,7 @@ use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{idempotency_key, EventType};
 
-use super::GatewaySessionStore;
+use super::{session_gone, GatewaySessionStore};
 
 pub struct FunnelDispatch {
     pub session: GatewaySession,
@@ -54,6 +54,7 @@ impl FunnelDispatch {
 struct CheckpointReply {
     previous_sequence: Option<u64>,
     failures: Vec<(i64, String)>,
+    created: bool,
 }
 
 impl GatewaySessionStore {
@@ -63,7 +64,7 @@ impl GatewaySessionStore {
         &self,
         writes: Vec<FunnelDispatch>,
     ) -> Result<Vec<DispatchAction>, sqlx::Error> {
-        let _turn = self.writer.lock().await;
+        let mut has_saved = self.writer.lock().await;
         let Some(last) = writes.last() else {
             return Ok(Vec::new());
         };
@@ -118,7 +119,7 @@ impl GatewaySessionStore {
                 CASE WHEN current_setting('two_bot.gateway_funnel_lock_mode', true) = 'locked'
                      THEN nullif(current_setting('two_bot.gateway_funnel_reply', true), '') END,
                 'missing gateway funnel lock or receipt'
-             )::jsonb",
+             )::jsonb || jsonb_build_object('created', gateway_sessions.xmax = 0)",
         )
         .bind(&self.guild_id)
         .bind(self.shard_id)
@@ -133,7 +134,12 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Ok(vec![DispatchAction::Duplicate; sequences.len()]);
         };
+        if *has_saved && reply.created {
+            tx.rollback().await?;
+            return Err(session_gone());
+        }
         tx.commit().await?;
+        *has_saved = true;
         for (row_identity, error_code) in reply.failures {
             tracing::warn!(
                 target: "two_bot_cutover::gateway_session",
