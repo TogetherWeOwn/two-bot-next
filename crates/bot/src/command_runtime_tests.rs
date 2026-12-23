@@ -3668,7 +3668,7 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     .expect("newer claim")
     .expect("window free after release");
     assert_eq!(grant.body, "remember this");
-    let nonce = now_millis_for_test().unsigned_abs();
+    let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_millis() as u64;
     let refused = runtime
         .executor()
         .post_sticky("not-a-channel", "text", nonce, "stale-unrelated")
