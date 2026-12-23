@@ -27,7 +27,7 @@ class ShareTestProgramsTests(unittest.TestCase):
         (self.crate / "Cargo.toml").write_text(
             f'test = [\n    {{ name = "it", path = "tests/it/main.rs" }},\n{entries}{extra}]\n')
         return subprocess.run([sys.executable, str(SCRIPT), str(self.crate.parents[1])],
-                              capture_output=True, text=True)
+                              capture_output=True, text=True, timeout=60)
 
     def layout(self):
         manifest = tomllib.loads((self.crate / "Cargo.toml").read_text())
@@ -63,6 +63,20 @@ class ShareTestProgramsTests(unittest.TestCase):
             "lost.rs": "mod missing;\n",
         })
         self.assertEqual(self.layout(), ({"nested", "by_path", "lost"}, set()))
+
+    def test_attributes_do_not_hide_a_helper_module(self):
+        helper = "fn f() { tracing::subscriber::set_global_default(x); }\n"
+        self.share({
+            "above.rs": "#[cfg(test)]\n#[allow(dead_code)]\nmod one;\n",
+            "beside.rs": "#[cfg(test)] #[allow(dead_code)] pub mod two;\n",
+            "path_beside.rs": '#[path = "support/three.rs"] #[cfg(test)]\nmod three;\n',
+            "one/mod.rs": helper, "two/mod.rs": helper, "support/three.rs": helper,
+        })
+        self.assertEqual(self.layout(), ({"above", "beside", "path_beside"}, set()))
+
+    def test_a_long_line_of_attributes_finishes(self):
+        self.share({"many.rs": "#[" + "]#[" * 60 + "\n"})
+        self.assertEqual(self.layout(), (set(), {"many"}))
 
     def test_an_entry_with_its_own_settings_stays_separate(self):
         self.share({}, '    { name = "own", path = "tests/own.rs", harness = false },\n')

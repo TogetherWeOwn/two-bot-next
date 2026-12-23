@@ -22,7 +22,10 @@ SEPARATE = re.compile(
     r"|set_global_default|\bset_default\(|with_default\(|tracing_subscriber|set_hook\("
     r"|\bset_var\(|\bremove_var\(|set_current_dir\(|current_exe\(")
 LOCKED_BY_NAME = {name for _, name in EXCLUSIVE}
-MODULE = re.compile(r'(?m)^[ \t]*(?:#\[path = "([^"]+)"\]\s*)?(?:#\[[^\n]*\]\s*)*(?:pub(?:\([^)]*\))? )?mod (\w+);')
+# Only the last attribute may share a line with `mod`: letting any of them do so takes exponential time.
+MODULE = re.compile(
+    r'(?m)^[ \t]*(?:#\[path = "([^"]+)"\]\s*)?(?:#\[[^\n]*\][ \t]*\n\s*)*(?:#\[[^\n]*\][ \t]*)?'
+    r'(?:pub(?:\([^)]*\))? )?mod (\w+);')
 ENTRY = re.compile(r'\s*\{ name = "([^"]+)", path = "[^"]+" \},?\s*')
 
 
