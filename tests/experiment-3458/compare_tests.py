@@ -20,13 +20,16 @@ OUTCOMES = ("ok", "FAILED", "ignored")
 
 
 PANIC = re.compile(r"^thread '(\S+)' \(\d+\) panicked at .*:\n((?:.+\n)+?)(?=note:|\n|stack)", re.M)
+# A test can also fail by returning an error, which is printed below its name.
+RETURNED = re.compile(r"^---- (\S+) stdout ----\n(?:(?!----).*\n)*?(Error: .+)$", re.M)
 
 
 def failures(folder):
-    """The first panic message of each failed test."""
+    """The first message of each failed test."""
     messages = {}
     for log in sorted(pathlib.Path(folder).glob("tests-*.log")):
-        for test, message in PANIC.findall(log.read_text(errors="replace")):
+        text = log.read_text(errors="replace")
+        for test, message in PANIC.findall(text) + RETURNED.findall(text):
             messages.setdefault(test, re.sub(r"/\S+/crates/|\d{4,}", "", message))
     return messages
 
@@ -34,7 +37,7 @@ def failures(folder):
 def read(folder):
     results, summary = collections.Counter(), collections.Counter()
     for log in sorted(pathlib.Path(folder).glob("tests-*.log")):
-        run, program = log.stem.removeprefix("tests-"), None
+        run, program, test = log.stem.removeprefix("tests-"), None, None
         for line in log.read_text(errors="replace").splitlines():
             if match := re.match(r"\s+Running (?:unittests )?(\S+) \(.*/build/([^/]+)/", line):
                 program = f"{match[2]} {match[1]}"
@@ -42,6 +45,11 @@ def read(folder):
                 program = f"{match[2]} {match[1]}"
             elif match := re.match(r"test (.+?) \.\.\. (?:.*\s)?(ok|FAILED|ignored)\b", line):
                 results[run, program, match[1], match[2]] += 1
+            elif match := re.match(r"test (.+?) \.\.\. ", line):
+                test = match[1]  # it started a program that printed here, so the outcome is on a later line
+            elif test and line in OUTCOMES:
+                results[run, program, test, line] += 1
+                test = None
             elif match := re.match(r"test result: \w+\. (\d+) passed; (\d+) failed; (\d+) ignored", line):
                 for outcome, count in zip(OUTCOMES, match.groups()):
                     summary[run, outcome] += int(count)

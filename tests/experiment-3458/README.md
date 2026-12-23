@@ -59,52 +59,146 @@ What the numbers do not say:
 
 ## Same behavior and coverage
 
-Both versions ran again from scratch, with the same script, images, random seed
-and an empty database server. The test programs run one after another, one test at
-a time.
-[reconstruct.sh](reconstruct.sh) builds them from public commits: `8110ad0bb`,
-and `8110ad0bb` plus the final commits of the four pull requests, without the
-changes of #3482. The first version of this report tested an earlier commit.
+Both versions ran again from scratch: all tests of core, store, cutover, the bot,
+Discord and the music worker, with the same script, images, random seed and an
+empty database server. Every version ran twice. Test programs run one after
+another, one test at a time.
+[reconstruct.sh](reconstruct.sh) builds both versions from public commits:
+`8110ad0bb`, and `8110ad0bb` plus the final commits of the four pull requests,
+without the changes of #3482.
+
+**Every remaining test gives the same result. Three surviving lines lost their only
+test.**
 
 ### Tests
 
-2,628 results before, 2,587 after
-([tests-totals.txt](evidence/tests-totals.txt)). A result is one line per test
-and run. The store's opt-in tests count twice, as ignored in the default run and
-with their real outcome in the opt-in run.
+| Scope | Run | Outcome | Before | Removed | Added | After |
+| --- | --- | --- | ---: | ---: | ---: | ---: |
+| Core, store, cutover | Default | passed | 2,358 | 25 | 2 | 2,335 |
+| | Default | failed | 3 | 0 | 0 | 3 |
+| | Default | ignored | 222 | 10 | 1 | 213 |
+| | Opt-in | passed | 216 | 10 | 1 | 207 |
+| | Opt-in | failed | 16 | 0 | 0 | 16 |
+| Bot, Discord, music worker | Default | passed | 2,600 | 0 | 0 | 2,600 |
+| | Default | ignored | 371 | 0 | 0 | 371 |
+| | Opt-in | passed | 378 | 0 | 0 | 378 |
+| | Opt-in | failed | 1 | 0 | 0 | 1 |
+| All | | | 6,165 | 45 | 4 | 6,124 |
 
-| Run | Outcome | Before | Removed | Added | After |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Default | passed | 2,356 | 25 | 2 | 2,333 |
-| Default | failed | 5 | 0 | 0 | 5 |
-| Default | ignored | 222 | 10 | 1 | 213 |
-| Opt-in | passed | 30 | 10 | 1 | 21 |
-| Opt-in | failed | 15 | 0 | 0 | 15 |
-| All | | 2,628 | 45 | 4 | 2,587 |
+A result is one line per test and run. Opt-in tests need a database, and CI skips
+them. They count twice: as ignored in the default run and with their real outcome
+in the opt-in run. Seven test programs that refuse CI's database name run
+completely in the opt-in run, with the name they accept.
 
-- The 45 removed results are 35 deleted tests. 10 of them are opt-in tests, so
-  they count twice.
+- The 45 removed results are 35 deleted tests. 10 of them are opt-in tests.
 - The 4 added results are 3 tests. One is opt-in. It replaces a deleted test of
   the same rule.
-- [tests-changed.tsv](evidence/tests-changed.tsv) names all of them. Every other
-  result is the same, matched by run, test program, test name and outcome.
-- The same 20 tests fail before and after, each with the same message
-  ([list](evidence/tests-failing-in-both.tsv)). 5 refuse this setup or time out
-  in it. The other 15 are opt-in backfill tests that already fail on `main`.
+- Every other result is the same in all four pairs of runs, matched by run, test
+  program, test name and outcome. The lists are in
+  [core](evidence/core/tests-changed.tsv) and [bot](evidence/bot/tests-changed.tsv).
+- The same tests fail before and after, with the same message
+  ([core](evidence/core/tests-failing.tsv), [bot](evidence/bot/tests-failing.tsv)).
+  See [Skipped and failing tests](#skipped-and-failing-tests).
 
 ### Coverage
 
-| Compared | Surviving lines that ran before | Lost | Gained |
+| Tests that ran | Surviving lines that ran before | Lost | Gained |
 | --- | ---: | ---: | ---: |
-| Before and before again | 76,737 | 0 | 0 |
-| After and after again | 74,837 | 0 | 0 |
-| **Before and after**, all four pairs of runs | **74,793** | **0** | **24** |
+| Core, store, cutover | 84,598 | 307 | 16 |
+| Bot, Discord, music worker | 189,615 | 0 | 26 |
+| **All of them together** | **238,789** | **3** | **42** |
 
-These are lines in the `src` folders, tests in the same file included. The new
-tests run the 24 gained lines
-([coverage-changed.tsv](evidence/coverage-changed.tsv)).
+These are lines in the `src` folders, tests in the same file included. A line is
+lost when it ran in either run before the cuts and in no run after them. The
+counts per crate and every changed line are in
+[all](evidence/all/coverage-per-crate.tsv), [core](evidence/core/coverage-per-crate.tsv)
+and [bot](evidence/bot/coverage-per-crate.tsv), with a `coverage-changed.tsv`
+next to each.
 
-An earlier replay ran four groups of test programs side by side. Its repeat lost
+**The core row** loses 307 lines because #3496 deletes the opt-in tests that ran
+them. 304 of them also run in the bot and Discord tests, before and after.
+
+**The three lost lines** are the body of `connect_pool`, `crates/store/src/pool.rs`
+104 to 106. No shipped program calls it, before or after. Its only caller was the
+setup of `membership_pg.rs`, one of the test files that #3496 deletes. The function
+it wraps, and the check of the database security setting, still run in tests. #3496
+can delete `connect_pool` too. That would be a new cut, so it is not in these numbers.
+
+An earlier version of this report said that no line was lost. It counted the
+default tests only.
+
+### Bot, Discord and music
+
+The cuts delete 31 lines there, 20 of them production lines, and change one
+comment. All of it comes from #3495.
+
+| Deleted function | Lines | Production lines | Ran before | Named anywhere else |
+| --- | ---: | ---: | --- | --- |
+| `run_limit`, `crates/bot/src/voice_rooms_limit.rs` | 16 | 11 | never | no |
+| `expect_join`, `crates/discord/src/pipeline.rs` | 9 | 6 | never | no |
+| `test_resolved_bot_user_id`, `crates/discord/src/interactions.rs` | 6 | 3 | never | no |
+| `player_path`, `crates/core/src/music_voice.rs` | 7 | 5 | never | in one design note |
+
+The other lines are comments and blank lines. The last function is in core and not
+part of the 31 lines. Only the bot's music code uses that file.
+
+[scope.py](scope.py) lists what each crate depends on: other crates, files outside
+its folder, and dependency versions ([scope.tsv](evidence/scope.tsv)).
+
+- The music worker's own files did not change. It depends on core but uses only
+  `Secret` from it, and that file did not change. Its tests ran anyway.
+- `music-core`, `music-nntune`, `music-worker-dave`, `two-bot-music-audio`,
+  `two-bot-voice-probe`, `two-bot-sqlx` and `two-bot-testsupport` have no changed
+  file, no changed dependency and no changed outside file. The table above has
+  the lines of them that the tests ran. Their own tests did not run here.
+
+**Some lines vary from run to run in this scope.** Two runs of the same version
+differ in 23 lines before the cuts and in 28 after them. They depend on timing:
+a loop that waits, a `select!` where two events race, a heartbeat that comes in
+time or not. So a single pair of runs shows 1 to 4 lost lines, but each of those
+also ran after the cuts, in the other run.
+
+No test changed here, so the 26 gained lines should be timing too. 9 of them also
+ran in four earlier runs of the original version. Four others looked systematic,
+because they ran in both runs after the cuts and never before:
+
+- `crates/core/src/game_activity.rs` 655 to 657. One test stamps the end of a voice
+  span and the start of the next with the real clock. In the same millisecond the
+  spans touch, and later they leave a gap, which these lines handle. 400 repeats
+  of that test took the gap path 54 times before the cuts and 92 times after, on a
+  busier server ([counts](evidence/bot/voice-span-repeats.tsv)).
+- `crates/music-worker/src/cadence.rs:205` runs when the audio queue runs dry. The
+  server was busier during the runs after the cuts, which took 15 minutes instead
+  of 11. No code that this crate uses changed.
+
+### Skipped and failing tests
+
+| Tests | Before | After | Why |
+| --- | ---: | ---: | --- |
+| Opt-in backfill tests of the store | 15 | 15 | They already fail on `main`. #1519 set them aside. |
+| `parity_mismatch_cursor_and_read_only_acceptance` | 1 | 1 | Opt-in and outdated: it expects input that the code now refuses on purpose. |
+| `cli_write_failure_and_crash_never_publish...` | 1 | 1 | It needs the bot program, which the core scope does not build. |
+| `seeded_aggregates_render_exactly...`, `absent_servers_are_found...` | 2 | 2 | They refuse CI's database name outside GitHub. Both pass in the opt-in run, which gives them the name they accept. |
+| `cold_voice_resume_commits_replay_before_identify...` of the bot | 1 | 1 | Opt-in. It times out after 20 seconds in the original version too. |
+| `regenerate_reference_docs` | skipped | skipped | It is a tool that rewrites the committed docs. |
+
+20 tests of the core scope count as passed but skip themselves, the same 20 before
+and after ([list](evidence/core/tests-self-skipped.tsv)). 19 test `cutover`
+commands and refuse CI's database name. One needs the bot program. In the bot
+scope no test skips itself.
+
+### Earlier runs
+
+The numbers of the previous replay still hold for what it measured: the default
+tests of core, store and cutover. 74,793 surviving lines, 0 lost, 24 gained, in
+all four pairs ([coverage-changed.tsv](evidence/coverage-changed.tsv),
+[tests-totals.txt](evidence/tests-totals.txt),
+[tests-changed.tsv](evidence/tests-changed.tsv),
+[tests-failing-in-both.tsv](evidence/tests-failing-in-both.tsv)). Its tests ran at
+low priority on a busy server, and two of them timed out in both versions. They
+pass now.
+
+An older replay ran four groups of test programs side by side. Its repeat lost
 one line, `crates/testsupport/src/lib.rs:370`. That line runs only when two
 programs build the same database template at once. It ran 0 to 3 times per run,
 over four runs of each version
@@ -134,7 +228,8 @@ refusing test finished ten tests before the listener test.
 
 In the first row the bot logs the same 84 lines before and after
 ([permission-log.txt](evidence/controlled/permission-log.txt), made-up ids). The
-side-by-side range depends on timing. The cuts do not change `router.rs`.
+side-by-side range depends on timing. The cuts do not change `router.rs`. The new
+runs logged the same 84 lines and gave the same counts for all 128 seeds below.
 
 **Ten lines in `voice_naming.rs`.** One test draws random templates. For each of
 128 fixed seeds it runs these lines equally often before and after
@@ -144,11 +239,10 @@ all ten is ordinary.
 
 ### What this does not cover
 
-- The tests of `bot`, `discord` and the music crates did not run here. The cuts
-  change 4 files there: 31 lines go and one comment changes. CI runs those tests
-  on each pull request.
 - The release programs were not compared byte for byte.
-- The four cuts were tested together. CI tests each one alone.
+- The four cuts were tested together. CI tests each one alone, without the opt-in
+  tests and without coverage.
+- Both versions start from `8110ad0bb`. `main` and #3482 have moved on since.
 
 ## Left for later
 
@@ -173,8 +267,8 @@ Deleting it here would remove a feature someone still expects.
 ## Repeat it
 
 Needs git, Docker, Python 3 and the Rust toolchain in `rust-toolchain.toml`.
-Run it from the repository root. Each `coverage.sh` takes about ten minutes. Both
-share one build folder of about 5 GB.
+Run it from the repository root. Each `coverage.sh` takes 5 to 15 minutes and
+builds with 10 jobs. All share one build folder of up to 5 GB.
 
 ```sh
 proof=tests/experiment-3458
@@ -193,12 +287,23 @@ $tool weigh versions/base dead.json
 $tool copies versions/base dead.json 50
 $tool copies versions/base dead.json 25
 
-# Tests, coverage and the two controlled experiments, for both versions
-$proof/coverage.sh versions/base results/base build
-$proof/coverage.sh versions/head results/head build
-$proof/compare_tests.py results/base/run-1 results/head/run-1
-$proof/compare_coverage.py versions/head HEAD~1 HEAD results/base/run-1/lines.lcov results/head/run-1/lines.lcov
-diff -r results/base/controlled results/head/controlled   # side by side may vary
+# Tests and coverage of both versions, and the two controlled experiments
+for version in base head; do
+  $proof/coverage.sh versions/$version results/core/$version build core
+  $proof/coverage.sh versions/$version results/bot/$version build bot
+done
+
+# Every pair of runs, per scope. Then all tests together
+for scope in core bot; do
+  $proof/compare_runs.sh versions/head results/$scope/base results/$scope/head evidence/$scope
+done
+$proof/compare_coverage.py versions/head HEAD~1 HEAD \
+  "$(ls results/*/base/run-*/lines.lcov | paste -sd,)" \
+  "$(ls results/*/head/run-*/lines.lcov | paste -sd,)"
+diff -r results/core/base/controlled results/core/head/controlled   # side by side may vary
+
+# What each crate depends on, and which of that changed
+$proof/scope.py versions/head HEAD~1 HEAD
 ```
 
 `dead_code.py` joins every library, program and example into one throwaway

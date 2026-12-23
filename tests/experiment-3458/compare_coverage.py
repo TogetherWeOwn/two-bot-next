@@ -3,24 +3,32 @@
 
 usage: compare_coverage.py REPO BASE_COMMIT HEAD_COMMIT BASE_LCOV HEAD_LCOV
 
+Each LCOV is one file, or several joined by commas. Then a line ran when it ran
+in any of them.
+
 Lines are matched through `git diff`, so a line that only moved is still the
 same line. A deleted line is not reported. Give the same commit twice to see
-what differs between two runs of one version. Exits 1 when a line was lost.
+what differs between two runs of one version. The totals per crate go to stderr.
+"deleted" counts the deleted or rewritten lines that ran before. Exits 1 when a
+line was lost.
 """
 import collections
+import posixpath
 import re
 import subprocess
 import sys
 
 
-def read(path):
+def read(paths):
     files, current = collections.defaultdict(dict), None
-    for line in open(path):
-        if line.startswith("SF:"):
-            current = files[line[3:].strip()]
-        elif line.startswith("DA:"):
-            number, hits = line[3:].split(",")[:2]
-            current[int(number)] = current.get(int(number), 0) + int(hits)
+    for path in paths.split(","):
+        for line in open(path):
+            if line.startswith("SF:"):
+                # A file that a test pulls in by path is listed as crates/x/tests/../src/y.rs.
+                current = files[posixpath.normpath(line[3:].strip())]
+            elif line.startswith("DA:"):
+                number, hits = line[3:].split(",")[:2]
+                current[int(number)] = current.get(int(number), 0) + int(hits)
     return files
 
 
@@ -57,21 +65,29 @@ def survivors(repo, base, head):
 
 def main(repo, base, head, base_lcov, head_lcov):
     before, after, move = read(base_lcov), read(head_lcov), survivors(repo, base, head)
-    kept, changes = 0, collections.Counter()
+    changes, crates = collections.Counter(), collections.defaultdict(collections.Counter)
     for name in sorted(before):
         if "/src/" not in name and not name.startswith("src/"):
             continue
+        crate = crates[name.split("/src/")[0]]
         for number, hits in sorted(before[name].items()):
             target = move(name, number)
             if target is None:
+                crate["deleted"] += bool(hits)
                 continue
             now = after.get(name, {}).get(target, 0)
-            kept += bool(hits)
+            crate["kept"] += bool(hits)
             if bool(hits) != bool(now):
                 change = "lost" if hits else "gained"
                 changes[change] += 1
+                crate[change] += 1
                 print(change, f"{name}:{target}", hits, now, sep="\t")
-    print(f"{kept} surviving lines ran before, {changes['lost']} lost, {changes['gained']} gained", file=sys.stderr)
+    print("crate\tsurviving lines that ran before\tlost\tgained\tdeleted", file=sys.stderr)
+    for name, crate in sorted(crates.items()):
+        print(name, *(crate[key] for key in ("kept", "lost", "gained", "deleted")), sep="\t", file=sys.stderr)
+    total = sum(crates.values(), collections.Counter())
+    print("all", *(total[key] for key in ("kept", "lost", "gained", "deleted")), sep="\t", file=sys.stderr)
+    print(f"{total['kept']} surviving lines ran before, {changes['lost']} lost, {changes['gained']} gained", file=sys.stderr)
     return 1 if changes["lost"] else 0
 
 

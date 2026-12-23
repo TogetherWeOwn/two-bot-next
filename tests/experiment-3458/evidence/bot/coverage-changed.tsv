@@ -1,0 +1,84 @@
+change	line	compared
+lost	crates/bot/src/gateway_metrics.rs:44	before 1, before 2
+lost	crates/bot/src/gateway_tests/voice.rs:151	before 1, before 2
+lost	crates/bot/src/gateway_tests/voice.rs:152	before 1, before 2
+lost	crates/bot/src/gateway_tests/voice.rs:153	before 1, before 2
+gained	crates/bot/src/internal_action_http.rs:1362	before 1, before 2; before 1, after 1
+gained	crates/bot/src/internal_action_http.rs:1363	before 1, before 2; before 1, after 1
+gained	crates/bot/src/internal_action_http.rs:1364	before 1, before 2; before 1, after 1
+gained	crates/bot/src/internal_action_http.rs:1373	before 1, before 2; before 1, after 1; before 1, after 2
+gained	crates/bot/src/internal_action_http.rs:1374	before 1, before 2; before 1, after 1; before 1, after 2
+gained	crates/bot/src/internal_action_http.rs:1375	before 1, before 2; before 1, after 1; before 1, after 2
+gained	crates/bot/src/internal_action_http.rs:1387	before 1, before 2; before 1, after 1; before 1, after 2
+lost	crates/core/src/metrics.rs:1298	before 1, before 2
+lost	crates/core/src/metrics.rs:1299	before 1, before 2
+lost	crates/core/src/metrics.rs:1300	before 1, before 2
+lost	crates/core/src/metrics.rs:1302	before 1, before 2
+lost	crates/core/src/metrics.rs:1303	before 1, before 2
+lost	crates/core/src/metrics.rs:2371	before 1, before 2
+lost	crates/core/src/metrics.rs:2372	before 1, before 2
+lost	crates/core/src/metrics.rs:2373	before 1, before 2
+lost	crates/core/src/metrics.rs:2374	before 1, before 2
+lost	crates/core/src/metrics.rs:2375	before 1, before 2
+lost	crates/core/src/metrics.rs:2376	before 1, before 2
+lost	crates/discord/src/custom_commands.rs:714	before 1, before 2
+gained	crates/bot/src/feed_jobs_tests.rs:1489	after 1, after 2
+gained	crates/bot/src/feed_jobs_tests.rs:1490	after 1, after 2
+gained	crates/bot/src/gateway_tests/checkpoint_touch.rs:75	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:138	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:139	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:140	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:141	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:142	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:143	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:144	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_tests/onboarding.rs:146	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+lost	crates/bot/src/gateway_tests/onboarding/recipient_acceptance/recipient_recovery_acceptance/opening_acceptance/readiness_acceptance.rs:27	after 1, after 2
+lost	crates/bot/src/gateway_tests/retention.rs:363	after 1, after 2; before 1, after 2; before 2, after 2
+lost	crates/bot/src/internal_action_http.rs:1362	after 1, after 2; before 2, after 2
+lost	crates/bot/src/internal_action_http.rs:1363	after 1, after 2; before 2, after 2
+lost	crates/bot/src/internal_action_http.rs:1364	after 1, after 2; before 2, after 2
+gained	crates/bot/src/self_role_runtime.rs:244	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/self_role_runtime.rs:245	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/self_role_runtime.rs:248	after 1, after 2; before 1, after 2; before 2, after 2; before 1 and 2, after 1 and 2
+lost	crates/music-nntune/src/lib.rs:385	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:386	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:387	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:389	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:390	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:391	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:392	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:393	after 1, after 2
+lost	crates/music-nntune/src/lib.rs:394	after 1, after 2
+lost	crates/bot/src/feed_jobs_tests.rs:1489	before 1, after 1; before 2, after 1
+lost	crates/bot/src/feed_jobs_tests.rs:1490	before 1, after 1; before 2, after 1
+gained	crates/bot/src/gateway_tests/onboarding/recipient_acceptance/recipient_recovery_acceptance/opening_acceptance/readiness_acceptance.rs:27	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/core/src/game_activity.rs:655	before 1, after 1; before 1, after 2; before 2, after 1; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/core/src/game_activity.rs:656	before 1, after 1; before 1, after 2; before 2, after 1; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/core/src/game_activity.rs:657	before 1, after 1; before 1, after 2; before 2, after 1; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:385	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:386	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:387	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:389	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:390	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:391	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:392	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:393	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-nntune/src/lib.rs:394	before 1, after 1; before 2, after 1; before 1 and 2, after 1 and 2
+gained	crates/music-worker/src/cadence.rs:205	before 1, after 1; before 1, after 2; before 2, after 1; before 2, after 2; before 1 and 2, after 1 and 2
+gained	crates/bot/src/gateway_metrics.rs:44	before 2, after 1; before 2, after 2
+gained	crates/bot/src/gateway_tests/voice.rs:151	before 2, after 1; before 2, after 2
+gained	crates/bot/src/gateway_tests/voice.rs:152	before 2, after 1; before 2, after 2
+gained	crates/bot/src/gateway_tests/voice.rs:153	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:1298	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:1299	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:1300	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:1302	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:1303	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:2371	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:2372	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:2373	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:2374	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:2375	before 2, after 1; before 2, after 2
+gained	crates/core/src/metrics.rs:2376	before 2, after 1; before 2, after 2
+gained	crates/discord/src/custom_commands.rs:714	before 2, after 1; before 2, after 2

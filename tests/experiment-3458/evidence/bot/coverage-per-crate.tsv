@@ -1,0 +1,92 @@
+compared	crate	surviving lines that ran before	lost	gained	deleted
+before 1, before 2	crates/bot	122175	4	7	0
+before 1, before 2	crates/core	32655	11	0	0
+before 1, before 2	crates/cutover	6652	0	0	0
+before 1, before 2	crates/discord	21810	1	0	0
+before 1, before 2	crates/music-audio	291	0	0	0
+before 1, before 2	crates/music-core	856	0	0	0
+before 1, before 2	crates/music-nntune	352	0	0	0
+before 1, before 2	crates/music-worker	3972	0	0	0
+before 1, before 2	crates/music-worker-dave	187	0	0	0
+before 1, before 2	crates/store	160	0	0	0
+before 1, before 2	crates/testsupport	450	0	0	0
+before 1, before 2	crates/voice-probe	48	0	0	0
+before 1, before 2	all	189608	16	7	0
+after 1, after 2	crates/bot	122181	5	14	0
+after 1, after 2	crates/core	32658	0	0	0
+after 1, after 2	crates/cutover	6652	0	0	0
+after 1, after 2	crates/discord	21810	0	0	0
+after 1, after 2	crates/music-audio	291	0	0	0
+after 1, after 2	crates/music-core	856	0	0	0
+after 1, after 2	crates/music-nntune	361	9	0	0
+after 1, after 2	crates/music-worker	3973	0	0	0
+after 1, after 2	crates/music-worker-dave	187	0	0	0
+after 1, after 2	crates/store	160	0	0	0
+after 1, after 2	crates/testsupport	450	0	0	0
+after 1, after 2	crates/voice-probe	48	0	0	0
+after 1, after 2	all	189627	14	14	0
+before 1, after 1	crates/bot	122175	2	8	0
+before 1, after 1	crates/core	32655	0	3	0
+before 1, after 1	crates/cutover	6652	0	0	0
+before 1, after 1	crates/discord	21810	0	0	0
+before 1, after 1	crates/music-audio	291	0	0	0
+before 1, after 1	crates/music-core	856	0	0	0
+before 1, after 1	crates/music-nntune	352	0	9	0
+before 1, after 1	crates/music-worker	3972	0	1	0
+before 1, after 1	crates/music-worker-dave	187	0	0	0
+before 1, after 1	crates/store	160	0	0	0
+before 1, after 1	crates/testsupport	450	0	0	0
+before 1, after 1	crates/voice-probe	48	0	0	0
+before 1, after 1	all	189608	2	21	0
+before 1, after 2	crates/bot	122175	1	16	0
+before 1, after 2	crates/core	32655	0	3	0
+before 1, after 2	crates/cutover	6652	0	0	0
+before 1, after 2	crates/discord	21810	0	0	0
+before 1, after 2	crates/music-audio	291	0	0	0
+before 1, after 2	crates/music-core	856	0	0	0
+before 1, after 2	crates/music-nntune	352	0	0	0
+before 1, after 2	crates/music-worker	3972	0	1	0
+before 1, after 2	crates/music-worker-dave	187	0	0	0
+before 1, after 2	crates/store	160	0	0	0
+before 1, after 2	crates/testsupport	450	0	0	0
+before 1, after 2	crates/voice-probe	48	0	0	0
+before 1, after 2	all	189608	1	20	0
+before 2, after 1	crates/bot	122178	2	5	0
+before 2, after 1	crates/core	32644	0	14	0
+before 2, after 1	crates/cutover	6652	0	0	0
+before 2, after 1	crates/discord	21809	0	1	0
+before 2, after 1	crates/music-audio	291	0	0	0
+before 2, after 1	crates/music-core	856	0	0	0
+before 2, after 1	crates/music-nntune	352	0	9	0
+before 2, after 1	crates/music-worker	3972	0	1	0
+before 2, after 1	crates/music-worker-dave	187	0	0	0
+before 2, after 1	crates/store	160	0	0	0
+before 2, after 1	crates/testsupport	450	0	0	0
+before 2, after 1	crates/voice-probe	48	0	0	0
+before 2, after 1	all	189599	2	30	0
+before 2, after 2	crates/bot	122178	4	16	0
+before 2, after 2	crates/core	32644	0	14	0
+before 2, after 2	crates/cutover	6652	0	0	0
+before 2, after 2	crates/discord	21809	0	1	0
+before 2, after 2	crates/music-audio	291	0	0	0
+before 2, after 2	crates/music-core	856	0	0	0
+before 2, after 2	crates/music-nntune	352	0	0	0
+before 2, after 2	crates/music-worker	3972	0	1	0
+before 2, after 2	crates/music-worker-dave	187	0	0	0
+before 2, after 2	crates/store	160	0	0	0
+before 2, after 2	crates/testsupport	450	0	0	0
+before 2, after 2	crates/voice-probe	48	0	0	0
+before 2, after 2	all	189599	4	32	0
+before 1 and 2, after 1 and 2	crates/bot	122182	0	13	0
+before 1 and 2, after 1 and 2	crates/core	32655	0	3	0
+before 1 and 2, after 1 and 2	crates/cutover	6652	0	0	0
+before 1 and 2, after 1 and 2	crates/discord	21810	0	0	0
+before 1 and 2, after 1 and 2	crates/music-audio	291	0	0	0
+before 1 and 2, after 1 and 2	crates/music-core	856	0	0	0
+before 1 and 2, after 1 and 2	crates/music-nntune	352	0	9	0
+before 1 and 2, after 1 and 2	crates/music-worker	3972	0	1	0
+before 1 and 2, after 1 and 2	crates/music-worker-dave	187	0	0	0
+before 1 and 2, after 1 and 2	crates/store	160	0	0	0
+before 1 and 2, after 1 and 2	crates/testsupport	450	0	0	0
+before 1 and 2, after 1 and 2	crates/voice-probe	48	0	0	0
+before 1 and 2, after 1 and 2	all	189615	0	26	0
