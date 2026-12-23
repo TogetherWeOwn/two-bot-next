@@ -2,13 +2,14 @@ use serde_json::{json, Value};
 use sqlx::PgPool;
 use std::future::Future;
 use time::{Duration, OffsetDateTime};
-use two_bot_core::gateway_session::GatewaySession;
+use two_bot_core::{gateway_funnel::FunnelBatch, gateway_session::GatewaySession};
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
     gateway_session::{GatewayCapture, GatewaySessionStore},
     guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture},
     privacy::{opt_out_member, set_analytics_settings},
     retention::{fulfill_user_deletion, run_retention, RetentionMode},
+    rollback_delta::report,
     CutoverDb,
 };
 
@@ -394,6 +395,287 @@ async fn events_that_cannot_be_told_apart_are_all_kept() {
         );
         feed(&store, &[frame.clone(), frame], &mut cursor).await;
         assert_eq!(stored(&pool, "WEBHOOKS_UPDATE").await, 2);
+    })
+    .await;
+}
+
+const CHANNEL: &str = "300000000000000003";
+
+/// Noon yesterday (UTC) in Unix seconds, so seconds around it share a day.
+fn yesterday_noon() -> i64 {
+    (now_ms() / DAY_MS - 1) * 86_400 + 43_200
+}
+
+/// The next event on this connection: `user` typing in `channel` at `second`.
+fn typing(cursor: &mut GatewaySession, user: &str, channel: &str, second: i64) -> ActivityRow {
+    cursor.sequence += 1;
+    let text = json!({"d": {
+        "guild_id": GUILD, "channel_id": channel, "user_id": user, "timestamp": second
+    }});
+    ActivityRow::project(GUILD_NUMBER, "TYPING_START", &text.to_string(), cursor).unwrap()
+}
+
+/// `user` typing in `CHANNEL`, one flush for each inner list of seconds.
+async fn type_batches(
+    store: &GatewaySessionStore,
+    cursor: &mut GatewaySession,
+    user: &str,
+    batches: &[&[i64]],
+) {
+    for seconds in batches {
+        let rows = seconds
+            .iter()
+            .map(|second| typing(cursor, user, CHANNEL, *second))
+            .collect();
+        store.commit_activity(cursor, rows).await.unwrap();
+    }
+}
+
+/// The daily typing counts of `user` in `channel`, oldest day first.
+async fn typed(pool: &PgPool, user: &str, channel: &str) -> Vec<i64> {
+    sqlx::query_scalar(
+        "SELECT dispatch_count::bigint FROM event_store
+         WHERE event_type = 'TYPING_START_ROLLUP' AND user_id = $1 AND channel_id = $2 ORDER BY event_time",
+    )
+    .bind(user)
+    .bind(channel)
+    .fetch_all(pool)
+    .await
+    .unwrap()
+}
+
+fn typing_orders(older: i64, newer: i64) -> [(&'static str, Vec<Vec<i64>>); 4] {
+    [
+        ("older first, two flushes", vec![vec![older], vec![newer]]),
+        ("newer first, two flushes", vec![vec![newer], vec![older]]),
+        ("older first, one flush", vec![vec![older, newer]]),
+        ("newer first, one flush", vec![vec![newer, older]]),
+    ]
+}
+
+#[tokio::test]
+async fn every_typing_second_counts_in_any_order() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-order", 0, now_ms());
+        let noon = yesterday_noon();
+        let mut counted = Vec::new();
+        for (user, (order, batches)) in (GUILD_NUMBER..).zip(typing_orders(noon, noon + 10)) {
+            let user = user.to_string();
+            let batches: Vec<&[i64]> = batches.iter().map(Vec::as_slice).collect();
+            type_batches(&store, &mut cursor, &user, &batches).await;
+            counted.push((order, typed(&pool, &user, CHANNEL).await));
+        }
+        assert_eq!(
+            counted,
+            typing_orders(0, 0).map(|(order, _)| (order, vec![2]))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_repeated_typing_second_adds_nothing() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-repeat", 0, now_ms());
+        let (older, newer) = (yesterday_noon(), yesterday_noon() + 10);
+        let mut counted = Vec::new();
+        for (user, (order, batches)) in (GUILD_NUMBER..).zip(typing_orders(older, newer)) {
+            let user = user.to_string();
+            let batches: Vec<&[i64]> = batches.iter().map(Vec::as_slice).collect();
+            type_batches(&store, &mut cursor, &user, &batches).await;
+            type_batches(&store, &mut cursor, &user, &batches).await;
+            type_batches(&store, &mut cursor, &user, &[&[older], &[older, newer]]).await;
+            // One more real second, older than both, and the last repeats nearly five minutes later.
+            type_batches(
+                &store,
+                &mut cursor,
+                &user,
+                &[&[older - 10, older - 10], &[older - 10]],
+            )
+            .await;
+            cursor.updated_at_ms += 290_000;
+            type_batches(
+                &store,
+                &mut cursor,
+                &user,
+                &[&[newer], &[older], &[older - 10]],
+            )
+            .await;
+            counted.push((order, typed(&pool, &user, CHANNEL).await));
+        }
+        assert_eq!(
+            counted,
+            typing_orders(0, 0).map(|(order, _)| (order, vec![3]))
+        );
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn typing_counts_apart_for_each_day_member_and_channel() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-apart", 0, now_ms());
+        let midnight = now_ms() / DAY_MS * 86_400;
+        let (other_member, other_channel) = ("200000000000000004", "300000000000000005");
+        for _ in 0..2 {
+            for (user, channel, second) in [
+                (MEMBER, CHANNEL, midnight),
+                (other_member, CHANNEL, midnight),
+                (MEMBER, other_channel, midnight),
+                (MEMBER, CHANNEL, midnight - 1),
+            ] {
+                let row = typing(&mut cursor, user, channel, second);
+                store.commit_activity(&cursor, vec![row]).await.unwrap();
+            }
+        }
+        assert_eq!(typed(&pool, MEMBER, CHANNEL).await, [1, 1], "two days");
+        assert_eq!(typed(&pool, other_member, CHANNEL).await, [1]);
+        assert_eq!(typed(&pool, MEMBER, other_channel).await, [1]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn overlapping_connections_never_lose_a_typing_second() {
+    with_fixture(|pool| async move {
+        let up: Vec<i64> = (0..20).map(|n| yesterday_noon() + n).collect();
+        let down: Vec<i64> = up.iter().rev().copied().collect();
+        let (up, down): (Vec<_>, Vec<_>) = (up.chunks(1).collect(), down.chunks(1).collect());
+        let bots = [0, 1].map(|_| GatewaySessionStore::new(pool.clone(), GUILD.into(), 0));
+        let [mut one, mut two] =
+            ["sentinel-one", "sentinel-two"].map(|id| session(id, 0, now_ms()));
+
+        // Two connections of one bot process hear the same twenty seconds.
+        tokio::join!(
+            type_batches(&bots[0], &mut one, "200000000000000004", &up),
+            type_batches(&bots[0].clone(), &mut two, "200000000000000004", &down),
+        );
+        assert_eq!(typed(&pool, "200000000000000004", CHANNEL).await, [20]);
+
+        // Two bot processes each hear a different half.
+        tokio::join!(
+            type_batches(&bots[0], &mut one, "200000000000000005", &up[..10]),
+            type_batches(&bots[1], &mut two, "200000000000000005", &down[..10]),
+        );
+        assert_eq!(typed(&pool, "200000000000000005", CHANNEL).await, [20]);
+
+        // Two bot processes hear all twenty. The row cannot say which seconds it holds, so one may count twice.
+        tokio::join!(
+            type_batches(&bots[0], &mut one, "200000000000000006", &up),
+            type_batches(&bots[1], &mut two, "200000000000000006", &down),
+        );
+        let count = typed(&pool, "200000000000000006", CHANNEL).await[0];
+        assert!((20..=40).contains(&count), "{count}");
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_restarted_bot_adds_an_older_typing_second() {
+    with_fixture(|pool| async move {
+        let noon = yesterday_noon();
+        let mut cursor = session("sentinel-restart", 0, now_ms());
+        let before = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        type_batches(&before, &mut cursor, MEMBER, &[&[noon + 10]]).await;
+
+        let after = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        cursor.sequence -= 1; // Discord sends the last event of the session again.
+        type_batches(&after, &mut cursor, MEMBER, &[&[noon + 10]]).await;
+        assert_eq!(typed(&pool, MEMBER, CHANNEL).await, [1]);
+        type_batches(&after, &mut cursor, MEMBER, &[&[noon], &[noon]]).await;
+        assert_eq!(typed(&pool, MEMBER, CHANNEL).await, [2]);
+    })
+    .await;
+}
+
+/// A typing row written by an earlier version, whose `received_at` is when the row was made.
+#[tokio::test]
+async fn typing_adds_to_a_row_that_is_already_there() {
+    with_fixture(|pool| async move {
+        let noon = yesterday_noon();
+        sqlx::query(
+            "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time, dedup_key, dispatch_count)
+             SELECT 'TYPING_START_ROLLUP', $1, $2, $3, to_timestamp($4),
+                    concat_ws(':', 'typing-rollup', $1, $3, $2, $4::bigint * 1000), 3",
+        )
+        .bind(GUILD)
+        .bind(MEMBER)
+        .bind(CHANNEL)
+        .bind(noon - 43_200)
+        .execute(&pool)
+        .await
+        .unwrap();
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-existing", 0, now_ms());
+        let batches: [&[i64]; 4] = [&[noon], &[noon - 10], &[noon], &[noon - 10]];
+        type_batches(&store, &mut cursor, MEMBER, &batches).await;
+        assert_eq!(typed(&pool, MEMBER, CHANNEL).await, [5]);
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn typing_from_a_failed_commit_counts_on_the_retry() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-retry", 0, now_ms());
+        let foreign = FunnelBatch {
+            bots: vec![(GUILD_NUMBER + 1, 9)],
+            ..Default::default()
+        };
+        for (batch, expected) in [(foreign, vec![]), (FunnelBatch::default(), vec![1])] {
+            cursor.sequence = 0;
+            let capture = GatewayCapture {
+                activity: vec![typing(&mut cursor, MEMBER, CHANNEL, yesterday_noon())],
+                ..Default::default()
+            };
+            let committed = store
+                .commit_dispatch_with_capture(&cursor, batch, None, Some(capture))
+                .await;
+            assert_eq!(committed.is_ok(), !expected.is_empty());
+            assert_eq!(typed(&pool, MEMBER, CHANNEL).await, expected);
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn the_rollback_report_sees_a_new_typing_row() {
+    with_fixture(|pool| async move {
+        let since: String = sqlx::query_scalar(
+            r#"SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')"#,
+        )
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-rollback", 0, now_ms());
+        type_batches(&store, &mut cursor, MEMBER, &[&[now_ms() / 1_000 - 60]]).await;
+        let report = report(&pool, &since).await.unwrap();
+        let events = report.tables.iter().find(|t| t.table == "event_store");
+        assert_eq!(events.unwrap().count, Some(1));
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_repeat_does_not_bring_erased_typing_back() {
+    with_fixture(|pool| async move {
+        let noon = yesterday_noon();
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-erased", 0, now_ms());
+        type_batches(&store, &mut cursor, MEMBER, &[&[noon], &[noon + 10]]).await;
+        let ack = request_member_deletion(&pool, GUILD, MEMBER, "fixture")
+            .await
+            .unwrap();
+        fulfill_user_deletion(&pool, &ack.request_id).await.unwrap();
+        type_batches(&store, &mut cursor, MEMBER, &[&[noon + 10], &[noon]]).await;
+        assert!(typed(&pool, MEMBER, CHANNEL).await.is_empty());
+        type_batches(&store, &mut cursor, MEMBER, &[&[noon + 20]]).await;
+        assert_eq!(typed(&pool, MEMBER, CHANNEL).await, [1], "typed since");
     })
     .await;
 }
