@@ -7,6 +7,8 @@ use super::*;
 use std::slice::from_ref;
 use two_bot_cutover::backfill_metadata::{HistoricalMessage, HistoryChannel};
 
+/// Discord's page size for pins.
+const PIN_PAGE: usize = 50;
 const EVENT: &str = "333333333333333333";
 const EVENT_USERS: &[&str] = &["--snapshot=scheduled-users", "--event=333333333333333333"];
 const PINS: &[&str] = &["--snapshot=pins", "--channel=555555555555555555"];
@@ -100,7 +102,7 @@ async fn event_users_paginate_through_rate_limit_client_with_max_100() {
     let requests = backfill.discord.all();
     let path = format!("/api/v10/guilds/{GUILD}/scheduled-events/{EVENT}/users");
     assert!(requests.iter().all(|request| request.path == path));
-    assert_limits(&requests);
+    assert_limits(&requests, PAGE);
     let ends = [&first, &second].map(|page| page.last().map(String::as_str));
     assert_eq!(cursors(&requests, "after"), [None, ends[0], ends[1]]);
     assert_eq!(
@@ -110,6 +112,24 @@ async fn event_users_paginate_through_rate_limit_client_with_max_100() {
     for row in backfill.rows(EVENT_USER, "id").await {
         assert_eq!(row["scheduled_event_id"], EVENT);
     }
+    backfill.finish().await;
+}
+
+#[tokio::test]
+async fn a_page_with_a_user_of_another_event_is_refused() {
+    let user =
+        |event: &str, id: &str| json!({"guild_scheduled_event_id": event, "user": {"id": id}});
+    let own = user(EVENT, "111111111111111111");
+    let other = user("999999999999999999", "222222222222222222");
+    let backfill = Backfill::start(vec![page(json!([own, other])), page(json!([own]))]).await;
+
+    assert!(backfill.snapshot(EVENT_USERS).await.is_err());
+    let stored = backfill.column(EVENT_USER, "user_id").await;
+    assert_eq!(stored, [""; 0], "nothing from the refused page is stored");
+
+    assert_eq!(backfill.snapshot(EVENT_USERS).await, Ok(None));
+    let stored = backfill.column(EVENT_USER, "user_id").await;
+    assert_eq!(stored, ["111111111111111111"]);
     backfill.finish().await;
 }
 
@@ -129,7 +149,7 @@ async fn reaction_users_paginate_through_rate_limit_client() {
     let requests = backfill.discord.reads();
     let path = format!("/api/v10/channels/{CHANNEL}/messages/{message}/reactions/fixture-emoji");
     assert!(requests.iter().all(|request| request.path == path));
-    assert_limits(&requests);
+    assert_limits(&requests, PAGE);
     let ends = [&first, &second].map(|page| page.last().map(String::as_str));
     assert_eq!(cursors(&requests, "after"), [None, ends[0], ends[1]]);
     assert_eq!(
@@ -163,7 +183,7 @@ async fn pins_list_through_rate_limit_client_persists_metadata_only() {
     let requests = backfill.discord.reads();
     let path = format!("/api/v10/channels/{CHANNEL}/messages/pins");
     assert!(requests.iter().all(|request| request.path == path));
-    assert_limits(&requests);
+    assert_limits(&requests, PIN_PAGE);
     let oldest_pin = Some("2026-10-02T00:00:00Z");
     assert_eq!(cursors(&requests, "before"), [None, oldest_pin]);
     let mut expected = messages.to_vec();
@@ -177,7 +197,25 @@ async fn pins_list_through_rate_limit_client_persists_metadata_only() {
 }
 
 #[tokio::test]
-async fn blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting() {
+async fn pin_is_stored_only_when_its_message_was_kept() {
+    let [kept, missing] = recent_messages();
+    let page = pins(
+        &[
+            (&kept, "2026-10-02T00:00:00Z"),
+            (&missing, "2026-10-01T00:00:00Z"),
+        ],
+        false,
+    );
+    let backfill = Backfill::start(vec![page]).await;
+    keep(&backfill, from_ref(&kept)).await;
+
+    assert_eq!(backfill.snapshot(PINS).await, Ok(None));
+    assert_eq!(backfill.column(PIN, "message_id").await, [kept]);
+    backfill.finish().await;
+}
+
+#[tokio::test]
+async fn opted_out_event_and_reaction_users_fill_a_page_but_are_not_stored() {
     let [message] = recent_messages();
     let (event, reaction) = (members(FIRST_USER), members(SECOND_USER));
     let (event_opt_out, event_kept) = event.split_last().unwrap();

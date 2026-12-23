@@ -40,6 +40,8 @@ const CHANNEL: &str = "555555555555555555";
 const TOKEN: &str = "fixture-only-snapshot-token";
 /// Discord's page size for every paged snapshot but pins.
 const PAGE: usize = 100;
+/// Lets `Backfill::set_clock` replace the clock that dates snapshot rows.
+const SEARCH_PATH: &str = "public, pg_catalog";
 /// Text that Discord sends beside the IDs. It must never be stored.
 const SENTINEL: &str = "NEVER PERSIST hello world";
 
@@ -222,7 +224,7 @@ impl Backfill {
         });
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("set TWO_TEST_DATABASE_URL");
         let db = TestDatabase::create(&url, &MIGRATOR).await.unwrap();
-        let pool = db.independent_pool().await.unwrap();
+        let pool = db.pool_with_search_path(SEARCH_PATH).await.unwrap();
         let discord = Discord::start(script).await;
         let (admission, rest) = client(&pool, &discord);
         Self {
@@ -237,10 +239,27 @@ impl Backfill {
     /// Start again as a new process would, with only what the database kept.
     async fn restart(&mut self) {
         self.pool.close().await;
-        self.pool = self.db.independent_pool().await.unwrap();
+        self.pool = self.db.pool_with_search_path(SEARCH_PATH).await.unwrap();
         let admitted = self.admission.admitted.load(Ordering::Relaxed);
         (self.admission, self.rest) = client(&self.pool, &self.discord);
         self.admission.admitted.store(admitted, Ordering::Relaxed);
+    }
+
+    /// Stop the clock that dates snapshot rows at `seconds`. Everything else keeps real time.
+    async fn set_clock(&self, seconds: i64) {
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "CREATE OR REPLACE FUNCTION public.statement_timestamp() RETURNS timestamptz
+             LANGUAGE sql STABLE AS 'SELECT to_timestamp({seconds})'"
+        )))
+        .execute(&self.pool)
+        .await
+        .unwrap();
+        let clock: i64 =
+            sqlx::query_scalar("SELECT extract(epoch FROM statement_timestamp())::bigint")
+                .fetch_one(&self.pool)
+                .await
+                .unwrap();
+        assert_eq!(clock, seconds, "the snapshot pool reads the stopped clock");
     }
 
     /// Run `backfill-metadata --snapshot` and return the cursor it prints when there is more.
@@ -366,12 +385,12 @@ fn columns(expected: &[(&str, &str)]) -> Vec<(String, String)> {
     expected.iter().map(owned).collect()
 }
 
-fn assert_limits(requests: &[Request]) {
+fn assert_limits(requests: &[Request], most: usize) {
     for request in requests {
         let limit: usize = request.query("limit").unwrap().parse().unwrap();
         assert!(
-            (1..=PAGE).contains(&limit),
-            "limit outside 1-100: {request:?}"
+            (1..=most).contains(&limit),
+            "limit outside 1-{most}: {request:?}"
         );
     }
 }
