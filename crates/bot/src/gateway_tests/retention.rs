@@ -864,9 +864,7 @@ mod returns {
             assert!(looks.into_inner() > 1, "the run reached its last check");
         }
 
-        /// Look once for servers with data and no queued purge that the bot is not in, and
-        /// return what the bot reports. `None` is unknown.
-        async fn unqueued(&self, pool: &PgPool) -> Option<u64> {
+        async fn count_missed(&self, pool: &PgPool) -> Option<u64> {
             let job = crate::retention_unqueued::job(pool.clone(), Arc::clone(&self.0));
             (job.action)().await.unwrap();
             unqueued_servers()
@@ -2170,7 +2168,6 @@ mod returns {
         stop(gateway, peer, db).await;
     }
 
-    /// A bot that is in `guild` and in [`BYSTANDER`], and has data of both.
     async fn in_two_servers(pool: &PgPool, guild: &str) -> (Process, RunningGateway, Peer) {
         for joined in [guild, BYSTANDER] {
             seed(pool, joined).await;
@@ -2190,36 +2187,32 @@ mod returns {
         peer.close().await;
     }
 
-    /// The bot is removed while it is down and Discord never says so. The count is all
-    /// that shows it, and it changes nothing.
     async fn a_removal_that_never_arrived_is_counted_on_the_second_look(guild: &str) {
         let Some(db) = database().await else { return };
         let pool = db.pool();
         index_raw_captures_by_server(pool).await;
         let (process, gateway, peer) = in_two_servers(pool, guild).await;
-        assert_eq!(process.unqueued(pool).await, Some(0));
+        assert_eq!(process.count_missed(pool).await, Some(0));
         stop_bot(gateway, peer).await;
 
         let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
         assert_eq!(
-            process.unqueued(pool).await,
+            process.count_missed(pool).await,
             None,
             "one look proves nothing"
         );
         for _ in 0..2 {
-            assert_eq!(process.unqueued(pool).await, Some(1));
+            assert_eq!(process.count_missed(pool).await, Some(1));
         }
         assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
         assert_eq!(rows(pool, BYSTANDER).await, 3);
 
         peer.send(at(create(2, false), guild)).await;
         wait_sequence(&gateway.store, 2).await;
-        assert_eq!(process.unqueued(pool).await, Some(0), "it is back");
+        assert_eq!(process.count_missed(pool).await, Some(0), "it is back");
         stop(gateway, peer, db).await;
     }
 
-    /// The first removal and the return after it arrive, and the return leaves a note in
-    /// the queue. The second removal does not arrive.
     async fn a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first(
         guild: &str,
     ) {
@@ -2244,8 +2237,8 @@ mod returns {
         .await
         .unwrap();
         assert_eq!((notes, queue(pool).await.len()), (1, 0));
-        assert_eq!(process.unqueued(pool).await, None);
-        assert_eq!(process.unqueued(pool).await, Some(1));
+        assert_eq!(process.count_missed(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, Some(1));
         assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
         stop(gateway, peer, db).await;
     }
@@ -2259,7 +2252,6 @@ mod returns {
         .unwrap();
     }
 
-    /// What a bot that is configured for `guild` stores of one voice event.
     async fn capture(pool: &PgPool, guild: &str) {
         let store = GatewaySessionStore::new(pool.clone(), guild.to_owned(), 0);
         let session = GatewaySession {
@@ -2288,7 +2280,6 @@ mod returns {
             .unwrap()
     }
 
-    /// [`FORMER`] has captures from when this bot was configured for it.
     async fn a_missed_removal_that_only_raw_captures_show_is_counted_until_it_is_queued(
         guild: &str,
     ) {
@@ -2305,23 +2296,30 @@ mod returns {
         peer.send(ready_in(&peer, "session", &guilds)).await;
         peer.send(at(create(2, false), guild)).await;
         wait_sequence(&gateway.store, 2).await;
-        assert_eq!(process.unqueued(pool).await, Some(0));
+        assert_eq!(process.count_missed(pool).await, Some(0));
         stop_bot(gateway, peer).await;
 
         let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
-        assert_eq!(process.unqueued(pool).await, None);
-        assert_eq!(process.unqueued(pool).await, Some(2));
+        assert_eq!(process.count_missed(pool).await, None);
+        let log = crate::tracing_capture::global();
+        let before = log.text().len();
+        assert_eq!(process.count_missed(pool).await, Some(2));
+        let log = log.text()[before..].to_owned();
+        let line = log.lines().find(|line| line.contains("retention_unqueued"));
+        let line = line.expect("the runbook reads the count from the log");
+        assert!(line.contains("count=2"), "{line}");
+        assert!(!guilds.iter().any(|guild| line.contains(guild)), "{line}");
         for (queued, left) in [(FORMER, 1), (guild, 0)] {
             assert_eq!(captures(pool, queued).await, 1);
             handle_guild_delete(pool, queued, None).await.unwrap();
-            assert_eq!(process.unqueued(pool).await, Some(left));
+            assert_eq!(process.count_missed(pool).await, Some(left));
         }
         process.retention(pool).await;
         assert_eq!(
             captures(pool, guild).await + captures(pool, FORMER).await,
             0
         );
-        assert_eq!(process.unqueued(pool).await, Some(0));
+        assert_eq!(process.count_missed(pool).await, Some(0));
         stop(gateway, peer, db).await;
     }
 
@@ -2331,19 +2329,18 @@ mod returns {
         capture(pool, FORMER).await;
         let (process, gateway, peer) = in_two_servers(pool, guild).await;
         for _ in 0..2 {
-            assert_eq!(process.unqueued(pool).await, None);
+            assert_eq!(process.count_missed(pool).await, None);
         }
         stop_bot(gateway, peer).await;
 
         let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
-        assert_eq!(process.unqueued(pool).await, None);
-        assert_eq!(process.unqueued(pool).await, Some(1));
+        assert_eq!(process.count_missed(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, Some(1));
         handle_guild_delete(pool, guild, None).await.unwrap();
-        assert_eq!(process.unqueued(pool).await, None);
+        assert_eq!(process.count_missed(pool).await, None);
         stop(gateway, peer, db).await;
     }
 
-    /// The bot is removed while it is down, and Discord says so when it resumes.
     async fn a_replayed_removal_is_queued_and_not_counted(guild: &str) {
         let Some(db) = database().await else { return };
         let pool = db.pool();
@@ -2358,11 +2355,11 @@ mod returns {
         peer.send(json!({"op":0,"s":4,"t":"RESUMED","d":{}})).await;
         assert_eq!(peer.authentication().await["op"], 2);
         assert_eq!(queued_ids(pool).await, [guild]);
-        assert_eq!(process.unqueued(pool).await, None, "no READY yet");
+        assert_eq!(process.count_missed(pool).await, None, "no READY yet");
         peer.send(ready_in(&peer, "restarted", &[BYSTANDER])).await;
         wait_sequence(&gateway.store, 1).await;
         for _ in 0..2 {
-            assert_eq!(process.unqueued(pool).await, Some(0));
+            assert_eq!(process.count_missed(pool).await, Some(0));
         }
         stop(gateway, peer, db).await;
     }

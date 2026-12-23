@@ -1259,7 +1259,6 @@ async fn game_aggregate_expiry_failure_still_expires_voice_heat_and_returns_err(
     db.close().await.unwrap();
 }
 
-/// The count of unqueued servers has all its locks and does not get on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stuck_count_of_unqueued_servers_holds_up_no_run_and_is_unknown() {
     let Some(db) = database().await else { return };
@@ -1309,7 +1308,6 @@ async fn a_stuck_count_of_unqueued_servers_holds_up_no_run_and_is_unknown() {
     db.close().await.unwrap();
 }
 
-/// Both jobs keep the phase of their first run.
 #[tokio::test]
 async fn the_count_of_unqueued_servers_starts_between_two_retention_runs() {
     let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();

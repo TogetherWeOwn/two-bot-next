@@ -1993,53 +1993,62 @@ Escalate at once if there is no row.
 
 #### Alert: retention unqueued servers
 
-`two_bot_retention_unqueued_servers` is above 0. It counts servers that the bot is not in,
-that have data a purge would delete, and that have no queued purge. The check runs every
-15 minutes. Two checks that could tell found each of these servers, and the bot was not
-back in between. Most likely Discord never delivered the removal, so nothing deletes the
-data.
+`two_bot_retention_unqueued_servers` is above 0. At least that many servers have data that
+a purge would delete, no queued purge, and no bot in them. Two checks found each of them,
+and the bot was not back in between. Most likely Discord never delivered the removal, so
+nothing deletes the data.
 
-**Escalate to the Operator and Privacy & Legal at once, in private.** Nobody knows when
-the bot left, so treat the 72 hours as over. Do not wait for another check, and do not
-look for the server first. Give them the count and the time of the first alert.
+The Worker logs this as `metrics_alert` and sends it to nobody. Forwarding is off in every
+environment. See [who gets the retention alerts](#who-gets-the-retention-alerts).
 
-Then:
+**Escalate to the Operator and Privacy & Legal at once.** Nobody knows when the bot left,
+so treat the 72 hours as over. Do not wait for another check, and do not look for the server
+first.
 
-1. Save the bot's log since its last start. Container logs expire after seven days.
-   Every `gateway_missed_events` line and every restart in it is a moment at which a
-   removal can have been lost.
-2. Look for an active [`configured_guild_absent`](#alert-configured-guild-absent). The
+1. Read the count. This only reads the bot's log and shows no server ID:
+
+   ```sh
+   python3 scripts/container_stdout_read.py --service <container-application-id> \
+       --minutes 30 --contains retention_unqueued
+   ```
+
+2. Send both of them a direct message, not an issue, a pull request or a channel. Give the
+   environment, the `count`, the time of the first `metrics_alert`, and "removal time
+   unknown, treat the 72 hours as over". Leave out server IDs and names. This repository
+   has no address for either, so get both before you need them.
+3. Save the bot's log since its last start. Container logs expire after seven days. A
+   removal can have been lost at every `gateway_missed_events` line and every restart.
+4. Look for an active [`configured_guild_absent`](#alert-configured-guild-absent). The
    count includes the configured server.
-3. Let the Operator and Privacy & Legal decide how to find the server. The bot does not
-   write its ID to a log, a metric or an alert. No query for this is approved on
-   production. On staging, use
-   [the absence check](#staging-check-for-servers-the-bot-left) once it is set up.
-4. Once they know the server, follow
-   [a removal that never arrived](#recovery-after-missed-discord-events). That is the only
-   way to queue it.
+5. Let the Operator and Privacy & Legal decide how to find the server. No lookup is
+   approved on production. On staging,
+   [the absence check](#staging-check-for-servers-the-bot-left) can find it once it is set
+   up. When they know the server, follow
+   [a removal that never arrived](#recovery-after-missed-discord-events).
 
-The count is a suspicion. Do not queue a purge, delete data or change a time because of
-it. Keep server IDs out of issues, pull requests and channels.
+The count is a suspicion. Do not queue a purge, delete data or change a time because of it.
 
-| Reading | Meaning |
-| --- | --- |
-| Above 0 | At least this many removals look missed. The alert fires on the first sample. |
-| 0 | The last check knew the answer for every server it found, and no removal looks missed. The alert clears. |
-| No series | Unknown, never 0. No check has ended since the start, one is running, or the last one could not tell. An active alert stays active. |
+| `count` in the log | Metric | Meaning |
+| --- | --- | --- |
+| Above 0 | The same | At least this many. Others can be unclear. |
+| 0 | 0 | No removal looks missed, and every table that a purge deletes from was read. The alert clears. |
+| No `count` | Absent | Unknown, never 0. An active alert stays active. |
 
-A check cannot tell while the bot is not connected, while a return is not written yet, or
-if a stored ID is not a Discord ID. It also cannot tell the first time it finds a server,
-because the removal can still be on its way to the queue. A restart forgets what was found
-before, so the count then needs two new checks, about half an hour.
+The count is unknown in these cases:
 
-Each check logs `retention_unqueued` with the count, or `None` for unknown. No alert fires
-for a count that stays unknown. If the read itself fails, the line is
-`retention_unqueued_failed`, and `job_consecutive_failures:retention_unqueued` fires after
-three in a row.
+- The bot is not connected, or a return is not written yet.
+- The check found a server for the first time. The removal can still be on its way.
+- A stored server ID is not a Discord ID.
+- The line has the reason `event_store_not_indexed`. The check reads `event_store` only
+  with [an index that no migration builds](event-store.md#server-index). Until someone
+  builds it the count is never 0, so an alert that fired stays active after the purge is
+  queued. Read the log to see that the `count` is gone.
+- The read failed. The line is `retention_unqueued_failed`, and
+  `job_consecutive_failures:retention_unqueued` fires after three in a row.
 
-The check does not see everything. It runs only while `TWO_RETENTION_MODE` is `execute`.
-It does not read `event_store`, which is the largest table and has no index on the server.
-A server with data in no other table is not counted.
+The first check runs about 8 minutes after a start and the next ones every 15 minutes. A
+restart forgets what was found, so a count takes about 23 minutes. No alert fires for a
+count that stays unknown. The check runs only while `TWO_RETENTION_MODE` is `execute`.
 
 #### Alert: retention alert unrecorded
 

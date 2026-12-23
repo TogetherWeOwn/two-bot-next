@@ -1,10 +1,8 @@
-//! Which servers have data that a purge would delete, and no queued purge (#3534).
-
 use std::time::Duration;
 
 use sqlx::PgPool;
 use two_bot_cutover::retention::{cancel_guild_purge, handle_guild_delete};
-use two_bot_cutover::retention_unqueued::servers;
+use two_bot_cutover::retention_unqueued::read;
 use two_bot_testsupport::TestDatabase;
 
 const LEFT: &str = "555555555555555555";
@@ -38,12 +36,11 @@ async fn member(pool: &PgPool, guild: &str) {
 }
 
 async fn found(pool: &PgPool) -> Vec<String> {
-    let mut found = servers(pool).await.unwrap();
+    let mut found = read(pool).await.unwrap().servers;
     found.sort();
     found
 }
 
-/// The note of a return has no server, so it stands for none.
 #[tokio::test]
 async fn only_a_queued_purge_of_the_same_server_hides_its_data() {
     let Some(db) = database().await else { return };
@@ -65,8 +62,6 @@ async fn only_a_queued_purge_of_the_same_server_hides_its_data() {
     db.close().await.unwrap();
 }
 
-/// One server for each way in which a purge finds its rows. A purge keeps the rows of the
-/// last two.
 #[tokio::test]
 async fn every_kind_of_purgeable_row_counts_and_kept_rows_do_not() {
     let Some(db) = database().await else { return };
@@ -97,7 +92,28 @@ async fn every_kind_of_purgeable_row_counts_and_kept_rows_do_not() {
     db.close().await.unwrap();
 }
 
-/// A table that is locked for good must not keep the read, and its own locks, waiting.
+#[tokio::test]
+async fn raw_captures_are_read_only_through_a_valid_index() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let raw_only = "INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
+                    VALUES ('VOICE_STATE_UPDATE', '555555555555555555', now(), 'fixture')";
+    let interrupted = "UPDATE pg_index SET indisvalid = false
+                       WHERE indexrelid = 'idx_event_store_guild_id'::regclass";
+    let steps: [(_, _, &[&str]); 3] = [
+        (raw_only, false, &[]),
+        (SERVER_INDEX, true, &[LEFT]),
+        (interrupted, false, &[]),
+    ];
+    for (sql, complete, servers) in steps {
+        run(pool, sql).await;
+        let unqueued = read(pool).await.unwrap();
+        assert_eq!(unqueued.complete, complete);
+        assert_eq!(unqueued.servers, servers);
+    }
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn a_read_that_cannot_go_on_gives_up() {
     let Some(db) = database().await else { return };
@@ -108,7 +124,7 @@ async fn a_read_that_cannot_go_on_gives_up() {
         .execute(&mut *migration)
         .await
         .unwrap();
-    let read = tokio::time::timeout(Duration::from_secs(4), servers(pool)).await;
+    let read = tokio::time::timeout(Duration::from_secs(4), read(pool)).await;
     assert!(read.expect("the read ends by itself").is_err());
     migration.rollback().await.unwrap();
     assert_eq!(found(pool).await, [LEFT]);

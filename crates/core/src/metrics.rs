@@ -994,7 +994,6 @@ struct Values {
     retention_returns_unrecorded: u64,
     /// `None` until this process has read it from the database.
     retention_deletions_missed: Option<u64>,
-    /// `None` while unknown, also again after a known count.
     retention_unqueued_servers: Option<u64>,
     /// `None` until READY has listed the servers.
     configured_guild_absent: Option<bool>,
@@ -1898,8 +1897,8 @@ impl Metrics {
         values.retention_deletions_missed = Some(missed);
     }
 
-    /// Servers that the bot is not in, with data and no queued purge. `None` is unknown
-    /// and takes the last count away.
+    /// At least this many servers have data and no queued purge, and the bot is not in
+    /// them. Only 0 is exact. `None` is unknown and takes the last count away.
     pub fn set_retention_unqueued_servers(&self, servers: Option<u64>) {
         let mut values = self
             .0

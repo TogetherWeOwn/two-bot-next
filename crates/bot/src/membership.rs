@@ -18,6 +18,7 @@ use tokio::time::{timeout, Instant};
 use twilight_gateway::Event;
 use twilight_model::gateway::payload::incoming::GuildCreate;
 use two_bot_cutover::retention::Whereabouts;
+use two_bot_cutover::retention_unqueued::Unqueued;
 use two_bot_discord::ActionExecutor;
 
 /// The bot has to be gone for this long before an answer that it is out counts. An older
@@ -76,8 +77,7 @@ struct Seen {
     /// has the removal that they ended, even if the bot is out again. A return whose
     /// write fails stays here: the process ends then, and Discord sends it again.
     unwritten: HashMap<u64, u32>,
-    /// Servers that the bot was out of when [`Membership::removals_missed`] last could
-    /// tell, although no purge was queued. A return ends that absence.
+    /// Out of these on the last valid look of [`Membership::removals_missed`].
     suspected: HashSet<u64>,
 }
 
@@ -332,19 +332,17 @@ impl Membership {
         }
     }
 
-    /// Of these servers, which have data and no queued purge, how many is the bot out of?
-    /// Only a server that the last answer also found counts: the removal of one that is new
-    /// here can still be on its way to the queue. `None` is unknown, never zero: nobody can
-    /// tell, or a server is new here, has a return that is not written yet, or has no
-    /// Discord ID.
-    pub(crate) fn removals_missed(&self, unqueued: &[String]) -> Option<u64> {
+    /// How many of these servers is the bot out of, on this look and on the last valid one?
+    /// Only 0 is exact. Above 0 is a lower bound, because other servers can be unclear.
+    /// `None` is unknown.
+    pub(crate) fn removals_missed(&self, unqueued: &Unqueued) -> Option<u64> {
         let mut seen = self.seen();
         let (true, Some(servers)) = (seen.current, &seen.servers) else {
             return None;
         };
         let mut absent = HashSet::new();
-        let mut unclear = false;
-        for guild in unqueued {
+        let mut unclear = !unqueued.complete;
+        for guild in &unqueued.servers {
             match guild.parse() {
                 Ok(guild) if servers.contains_key(&guild) => {}
                 Ok(guild) if !seen.unwritten.contains_key(&guild) => {
@@ -739,8 +737,12 @@ mod tests {
     }
 
     fn missed(membership: &Membership, unqueued: &[&str]) -> Option<u64> {
-        let unqueued: Vec<_> = unqueued.iter().map(|guild| (*guild).to_owned()).collect();
-        membership.removals_missed(&unqueued)
+        look(membership, unqueued, true)
+    }
+
+    fn look(membership: &Membership, unqueued: &[&str], complete: bool) -> Option<u64> {
+        let servers = unqueued.iter().map(|guild| (*guild).to_owned()).collect();
+        membership.removals_missed(&Unqueued { servers, complete })
     }
 
     #[test]
@@ -807,6 +809,9 @@ mod tests {
         assert_eq!(missed(&membership, &["not a server"]), None);
         assert_eq!(missed(&membership, &["not a server", OTHER]), None);
         assert_eq!(missed(&membership, &["not a server", OTHER]), Some(1));
+        assert_eq!(look(&membership, &[OTHER], false), Some(1), "at least");
+        assert_eq!(look(&membership, &[], false), None);
+        assert_eq!(missed(&membership, &[]), Some(0));
     }
 
     #[test]

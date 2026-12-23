@@ -1,53 +1,48 @@
-//! Which servers have data that a purge would delete, but no queued purge (#3534)?
-//!
-//! Discord can fail to deliver a removal, and then nothing queues the purge. Only the
-//! data still shows it. This reads and never writes. The caller compares the answer with
-//! the servers the bot is in. It must not log an ID, and nothing may be queued or
-//! deleted because a server is in the answer.
+//! Finds servers that have purgeable data and no queued purge (#3534).
 
 use std::fmt::Write as _;
-use std::sync::LazyLock;
 
 use sqlx::PgPool;
 
 use crate::retention::{guild_purge_predicate, guild_purge_tables};
 
-/// Read in full, once: a purge spares some of their rows, or they have no index that
-/// starts with the server.
-const SCANNED: &[&str] = &[
+const NO_SERVER_INDEX: &[&str] = &[
     "event_voice_sessions",
     "internal_action_log",
     "internal_idempotency",
     "lfg_posts",
-    "moderation_channel_executions",
-    "moderation_idempotency",
     "moderation_scheduled_unbans",
     "scheduled_messages",
 ];
 
-/// Not read. It is the largest table, no index has the server, and policy v12 keeps its
-/// rows for 13 months. The bot writes only the configured server's events to it, and that
-/// server has an alert of its own.
-const SKIPPED: &str = "event_store";
+const RAW_CAPTURES: &str = "event_store";
+const RAW_CAPTURES_INDEXED: &str = "SELECT EXISTS (SELECT FROM pg_index
+    WHERE indexrelid = to_regclass('idx_event_store_guild_id') AND indisvalid)";
 
-/// A purge deletes the voice presence of an event but keeps the event, which alone has
-/// the server.
-const VOICE_PRESENCE: &str = "
-SELECT guild_id FROM scheduled_events JOIN event_voice_presence USING (event_id)";
+const VOICE_PRESENCE: &str =
+    "SELECT guild_id FROM scheduled_events JOIN event_voice_presence USING (event_id)";
 
-static QUERY: LazyLock<String> = LazyLock::new(|| {
+/// Has no `Debug`, so that no log can print the server IDs.
+pub struct Unqueued {
+    pub servers: Vec<String>,
+    /// `false` without a valid index on the server of `event_store`, which is then not read.
+    /// `servers` can lack some in that case.
+    pub complete: bool,
+}
+
+fn query(raw_captures: bool) -> String {
     let mut held = VOICE_PRESENCE.to_owned();
     for table in guild_purge_tables() {
         let rows = guild_purge_predicate(&table);
-        // The other tables have no server. Their parents do, and are in the list too.
-        if table == SKIPPED || !rows.starts_with("guild_id = $1") {
+        let covered_by_parent = !rows.starts_with("guild_id = $1");
+        if covered_by_parent || (table == RAW_CAPTURES && !raw_captures) {
             continue;
         }
-        let servers = if SCANNED.contains(&table.as_str()) {
+        let purges_every_row = matches!(rows.as_str(), "guild_id = $1" | "guild_id = $1::bigint");
+        let servers = if !purges_every_row || NO_SERVER_INDEX.contains(&table.as_str()) {
             let rows = rows.replace("$1", &format!("{table}.guild_id"));
             format!("SELECT DISTINCT guild_id FROM {table} WHERE {rows}")
         } else {
-            // One index probe for each server, however many rows it has.
             format!(
                 "(WITH RECURSIVE held(guild) AS (
                     SELECT min(guild_id) FROM {table} UNION ALL
@@ -62,20 +57,22 @@ static QUERY: LazyLock<String> = LazyLock::new(|| {
         "SELECT DISTINCT guild_id FROM ({held}) AS held WHERE NOT EXISTS (
              SELECT FROM retention_guild_purge_queue AS queue WHERE queue.guild_id = held.guild_id)"
     )
-});
+}
 
-/// Every such server, from one snapshot.
-pub async fn servers(pool: &PgPool) -> Result<Vec<String>, sqlx::Error> {
+pub async fn read(pool: &PgPool) -> Result<Unqueued, sqlx::Error> {
     let mut tx = pool.begin_with("BEGIN READ ONLY").await?;
-    // Compiling this many small scans takes 20 times as long as running them.
+    // With JIT this read took 2.7 s instead of 0.14 s (3 synthetic servers, 3.2 GB).
     sqlx::raw_sql(
         "SET LOCAL statement_timeout = '5s'; SET LOCAL lock_timeout = '1s'; SET LOCAL jit = off",
     )
     .execute(&mut *tx)
     .await?;
-    let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(QUERY.as_str()))
+    let complete = sqlx::query_scalar(RAW_CAPTURES_INDEXED)
+        .fetch_one(&mut *tx)
+        .await?;
+    let servers = sqlx::query_scalar(sqlx::AssertSqlSafe(query(complete)))
         .fetch_all(&mut *tx)
         .await?;
     tx.commit().await?;
-    Ok(servers)
+    Ok(Unqueued { servers, complete })
 }
