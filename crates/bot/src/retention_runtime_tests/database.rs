@@ -409,7 +409,8 @@ async fn runtime_surfaces_deferred_overdue_and_completes_after_replay_fence_sett
         .await
         .unwrap();
     let id = request_user_deletion(pool, GUILD, MEMBER).await.unwrap();
-    sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours' WHERE request_id = $1").bind(&id).execute(pool).await.unwrap();
+    // An earlier run has noted the missed deadline.
+    sqlx::query("UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours', deadline_state = 'missed' WHERE request_id = $1").bind(&id).execute(pool).await.unwrap();
     let cutover = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
     for _ in 0..2 {
         let before = snapshot(pool).await;

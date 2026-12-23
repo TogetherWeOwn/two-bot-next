@@ -985,6 +985,8 @@ struct Values {
     retention_backlog: Option<RetentionBacklog>,
     /// `None` until the first run that may raise an alert has ended.
     retention_alert_unrecorded: Option<bool>,
+    /// `None` until this process has read it from the database.
+    retention_deletions_missed: Option<u64>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1851,6 +1853,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_alert_unrecorded = Some(unrecorded);
+    }
+
+    /// Member deletions that ever missed their deadline or may have. The database keeps
+    /// the count, so it goes on after a restart.
+    pub fn set_retention_deletions_missed(&self, missed: u64) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_deletions_missed = Some(missed);
     }
 
     /// One auxiliary leveling drain skipped for a missing table or grant.
@@ -3080,6 +3092,10 @@ impl Metrics {
         if let Some(unrecorded) = values.retention_alert_unrecorded {
             let name = "two_bot_retention_alert_unrecorded";
             scalar(&mut out, name, "gauge", u64::from(unrecorded));
+        }
+        if let Some(missed) = values.retention_deletions_missed {
+            let name = "two_bot_retention_deletions_missed";
+            scalar(&mut out, name, "gauge", missed);
         }
         scalar(
             &mut out,
@@ -4513,6 +4529,7 @@ mod tests {
         });
         assert_eq!(gauges(&metrics).len(), 3);
         metrics.set_retention_alert_unrecorded(true);
+        metrics.set_retention_deletions_missed(4);
         assert_eq!(
             gauges(&metrics),
             [
@@ -4520,6 +4537,7 @@ mod tests {
                 "two_bot_retention_guild_purges_overdue 2",
                 "two_bot_retention_deletions_overdue 1",
                 "two_bot_retention_alert_unrecorded 1",
+                "two_bot_retention_deletions_missed 4",
             ]
         );
     }

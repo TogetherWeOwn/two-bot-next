@@ -214,9 +214,8 @@ pub struct RetentionReport {
     /// exact gaps for this run.
     pub schema_gap_deferrals: u64,
     /// Deletion requests that passed [`DELETION_SLA_HOURS`] before this run
-    /// committed, whether deferred, waiting or completed by it, and those completed
-    /// late in the hour before it. A nonzero value is the signal that the
-    /// under-72-hour wording does not hold for every request.
+    /// committed, whether deferred, waiting or completed by it. A nonzero value is
+    /// the signal that the under-72-hour wording does not hold for every request.
     pub deletions_overdue: u64,
     /// More pending requests remain beyond this run's probed prefix. Pending
     /// rows are read in TOP-25 keyset pages and at most 25 eligible requests
@@ -496,7 +495,9 @@ async fn run_retention_inner(
         // here must not fail the run. The next one raises the alert instead.
         if mode == RetentionMode::Execute {
             let mut stored = checks.settle(&mut conn, report.is_ok()).await;
-            if stored.is_err() {
+            if stored.is_ok() {
+                drop(conn);
+            } else {
                 // The run may have failed because it lost this connection. Its place in the
                 // pool is free at once, even if the connection hangs.
                 drop(conn.detach());
@@ -506,7 +507,11 @@ async fn run_retention_inner(
                 }
                 .await;
             }
-            match begun.and(stored) {
+            let judged = judge_deletions(pool).await;
+            if let Ok(missed) = judged {
+                two_bot_core::metrics::global().set_retention_deletions_missed(missed);
+            }
+            match begun.and(stored).and(judged.map(drop)) {
                 Ok(()) => *alert_unrecorded = false,
                 Err(error) => {
                     tracing::warn!(cause = db_cause(&error), "retention alert not recorded");
@@ -2049,13 +2054,9 @@ struct Deadlines {
 }
 
 impl Deadlines {
-    /// With those completed late in the last hour. The run that completed them may have
-    /// ended before anybody read its report. Only that run can see a deadline that
-    /// passed between the completion and the commit.
+    /// [`judge_deletions`] counts those that earlier runs completed late.
     const REQUESTS: &str = "SELECT requested_at FROM retention_deletion_requests
-                            WHERE status = 'pending'
-                               OR (completed_at > requested_at + make_interval(hours => $1::int)
-                                   AND completed_at > statement_timestamp() - interval '1 hour')";
+                            WHERE status = 'pending'";
     /// With the returns that were late.
     const GUILD_PURGES: &str = "SELECT enqueued_at FROM retention_guild_purge_queue
                                 WHERE NOT starts_with(guild_id, 'returned:in-time:')";
@@ -2082,6 +2083,39 @@ impl Deadlines {
         let since = self.asked.elapsed().as_secs_f64();
         self.secs_left.iter().filter(|left| **left < since).count() as u64
     }
+}
+
+/// Settle whether each member deletion met its deadline, and count all that did not or may
+/// not have. A completed one did if it can be seen here while there is still time. This
+/// needs `clock_timestamp()`. The query can see a commit that is later than
+/// `statement_timestamp()`. If a run ends between its commit and this, the next one looks.
+async fn judge_deletions(pool: &PgPool) -> Result<u64, sqlx::Error> {
+    let mut conn = pool.acquire().await?;
+    sqlx::query(
+        "WITH due AS (
+             SELECT request_id, requested_at + make_interval(hours => $1::int) AS at
+             FROM retention_deletion_requests
+             WHERE deadline_state = 'open' AND (status = 'completed'
+                 OR requested_at + make_interval(hours => $1::int) < clock_timestamp())
+             FOR UPDATE SKIP LOCKED
+         )
+         UPDATE retention_deletion_requests AS request
+         SET deadline_state = CASE
+             WHEN completed_at IS NULL OR completed_at > due.at THEN 'missed'
+             WHEN clock_timestamp() <= due.at THEN 'met'
+             ELSE 'unknown' END
+         FROM due WHERE request.request_id = due.request_id",
+    )
+    .bind(DELETION_SLA_HOURS)
+    .execute(&mut *conn)
+    .await?;
+    let missed: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM retention_deletion_requests
+         WHERE deadline_state IN ('missed', 'unknown')",
+    )
+    .fetch_one(&mut *conn)
+    .await?;
+    Ok(missed as u64)
 }
 
 const GUILD_PENDING_DELETIONS: &str = "guild has pending deletion requests";

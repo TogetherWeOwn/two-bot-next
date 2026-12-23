@@ -66,6 +66,7 @@
 - [retention purge unconfirmed](#alert-retention-purge-unconfirmed)
 - [retention purge overdue](#alert-retention-purge-overdue)
 - [retention deletion overdue](#alert-retention-deletion-overdue)
+- [retention deletion missed](#alert-retention-deletion-missed)
 - [voice dispatch timeouts](#alert-voice-dispatch-timeouts)
 - [voice watchdog stucks](#alert-voice-watchdog-stucks)
 - [voice halt recoveries](#alert-voice-halt-recoveries)
@@ -1841,20 +1842,48 @@ queue rows as evidence, with their original time.
 
 `two_bot_retention_deletions_overdue` is above 0. At least one member deletion
 request passed its 72 hours before the last retention run committed its deletions,
-even if that run completed it. Later runs count a late one for an hour more, because a
-crash or the timeout can end its own run before the report. The alert clears after the
-first run without one.
+even if that run completed it. The alert clears after the first run without one. It says
+what waits now. [Retention deletion missed](#alert-retention-deletion-missed) says what
+needs a review.
 
 First response: read the `retention_run` log line of that run:
 
 - `deletions_deferred` above 0: a replay guard or a schema gap holds the request.
   The line `retention user deletions deferred` in the same run says which.
 - `pending_truncated=true`: more requests are waiting than one run handles.
-- Neither: this run or one in the hour before it completed the request late. Its row
-  in `retention_deletion_requests` keeps both times. After a longer outage, look there
-  too, because no run counts it any more.
+- Neither: this run completed the request late.
 
 Escalate at once. Never change `requested_at`.
+
+#### Alert: retention deletion missed
+
+`two_bot_retention_deletions_missed` has changed. One more member deletion missed its 72
+hours, or may have. The alert name ends in the total so far. The database keeps the
+count, so an outage delays this alert and does not lose it. Each new total fires once,
+also while other alerts are active. Nothing says RESOLVED, because a missed deadline
+stays missed.
+
+First response: the Operator lists them without naming anybody.
+
+```sql
+SELECT deadline_state, status, requested_at, completed_at
+FROM retention_deletion_requests
+WHERE deadline_state IN ('missed', 'unknown') ORDER BY requested_at DESC;
+```
+
+- `missed`: the deadline came first. If `status` is `pending`, the request still waits.
+  See [retention deletion overdue](#alert-retention-deletion-overdue).
+- `unknown`: `completed_at` is in time, but it is from before the commit. The run ended
+  before it could look, or the deadline passed during the commit. Treat it as missed until
+  a review of the logs and the database from that time shows otherwise. Never report it
+  as in time.
+
+The responsible person reviews every row that no earlier review covered. The rows stay
+as long as the requests do, so compare them with the last review. If this alert follows
+a restore, the total can be lower than before. An archive from before migration 0513 has
+no `deadline_state`, so all its completed requests turn `unknown`.
+
+Escalate at once. Never change `requested_at`, `completed_at` or `deadline_state`.
 
 #### Alert: retention alert unrecorded
 
@@ -1908,10 +1937,10 @@ The routes share only the bot, so each shows when the other fails:
 
 A bot that is down sends no new retention alert, but it loses none that still
 needs work. The queues keep their original times, and the first run after the start
-reports what is held or overdue. The Worker can miss one case: a run finishes work
-late, and the bot restarts before the Worker reads the count, about a minute later.
-The webhook still sends that alert for a server purge. For a member deletion, only
-the `retention_run` log line shows it.
+reports what is held or overdue. A run can finish work late and end before the Worker
+reads the count, about a minute later. The webhook still sends that alert for a server
+purge. For a member deletion, the next run reads it from the database, however late that
+run is.
 
 #### Recovery after missed Discord events
 

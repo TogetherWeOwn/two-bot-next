@@ -30,3 +30,18 @@ CREATE TABLE retention_purge_checks (
     -- Has an alert counted this removal after its 72 hours passed?
     overdue_alerted BOOLEAN NOT NULL DEFAULT FALSE
 );
+
+-- Did a member deletion meet its 72 hours? completed_at cannot say so alone, because it
+-- is from before the commit. A run looks after the commit and changes 'open' to
+--   'met'      the deletion was there before the deadline
+--   'missed'   the deadline came first
+--   'unknown'  completed_at is in time, but nobody looked until the deadline was over
+-- NULL is a request that was completed in time, by its own times, before this column
+-- existed. One that was late, or less than ten minutes early, stays 'open' for the first
+-- run. The job stopped a run after two minutes.
+-- Rollback: older builds ignore this column.
+ALTER TABLE retention_deletion_requests
+    ADD COLUMN deadline_state TEXT DEFAULT 'open'
+        CHECK (deadline_state IN ('open', 'met', 'missed', 'unknown'));
+UPDATE retention_deletion_requests SET deadline_state = NULL
+WHERE completed_at < requested_at + interval '72 hours' - interval '10 minutes';
