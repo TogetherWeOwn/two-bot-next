@@ -22,7 +22,10 @@ function world() {
     ledger: [] as [string, "missed" | "unknown"][],
     listing: "works" as "works" | "fails",
     discord: "accepts" as Answer,
-    channel: [] as { id: string; content: string }[],
+    /** Somebody wrote there before. */
+    channel: [{ id: "1", content: "hello" }],
+    /** Without the right to read the history, Discord returns an empty list and no error. */
+    history: "readable" as "readable" | "hidden",
     attempts: 0,
     now: 1_800_000_000_000,
     /** Called when a notice arrives at Discord, before the Worker hears of it. */
@@ -78,8 +81,12 @@ async function start(t: TestContext, w: World, forwarding: "on" | "off" = "on") 
     assert.equal(url.pathname, `/api/v10/channels/${CHANNEL}/messages`);
     if (w.discord === "is down") throw new Error("synthetic transport failure");
     if (init.method !== "POST") {
-      const after = BigInt(url.searchParams.get("after") ?? "0");
-      return Response.json(w.channel.filter((message) => BigInt(message.id) > after).slice(0, 100));
+      if (w.history === "hidden") return Response.json([]);
+      const [after, limit] = [url.searchParams.get("after"), Number(url.searchParams.get("limit"))];
+      // The first ones after an ID, or else the last ones. Discord puts the newest first.
+      const page = after === null ? w.channel.slice(-limit)
+        : w.channel.filter((message) => BigInt(message.id) > BigInt(after)).slice(0, limit);
+      return Response.json(page.reverse());
     }
     w.attempts++;
     if (w.discord === "refuses") return new Response(null, { status: 429 });
@@ -112,6 +119,12 @@ async function start(t: TestContext, w: World, forwarding: "on" | "off" = "on") 
   };
 }
 
+/** Other people write `count` messages at this moment. */
+function chatter(w: World, count: number) {
+  const first = BigInt(w.now - 1_420_070_400_000) << 22n;
+  for (let i = 0; i < count; i++) w.channel.push({ id: String(first + BigInt(i)), content: "other" });
+}
+
 const told = (w: World) => [A, B, C].map((id) => w.channel.filter((message) => message.content.includes(id)).length);
 
 for (const answer of ["refuses", "fails on", "is down", "accepts, but the answer is lost"] as const) {
@@ -124,7 +137,7 @@ for (const answer of ["refuses", "fails on", "is down", "accepts, but the answer
     w.discord = "accepts";
     for (let i = 0; i < 3; i++) await worker.turn();
     assert.deepEqual(told(w), [1, 0, 0]);
-    assert.match(w.channel[0]!.content, /ALERT retention_deletion_missed:.*#alert-retention-deletion-missed/);
+    assert.match(w.channel.find((message) => message.content.includes(A))!.content, /ALERT retention_deletion_missed:.*#alert-retention-deletion-missed/);
     assert.deepEqual(await worker.open(), [{ id: A, state: "missed", inDatabase: true, notice: "sent", reviewedAt: null }]);
   });
 }
@@ -263,7 +276,7 @@ test("many breaches at once share a few notices, and each is named", async (t) =
   const worker = await start(t, w);
   w.ledger = Array.from({ length: 45 }, (_, i) => [`${String(i).padStart(8, "0")}-0000-4000-8000-000000000000`, "missed"]);
   for (let i = 0; i < 3; i++) await worker.turn();
-  assert.equal(w.channel.length, 3);
+  assert.equal(w.attempts, 3);
   assert.ok(w.channel.every(({ content }) => content.length <= 2000));
   for (const [id] of w.ledger) assert.equal(w.channel.filter(({ content }) => content.includes(id)).length, 1);
 });
@@ -275,10 +288,45 @@ test("a busy channel does not hide what became of a notice", async (t) => {
   w.discord = "is down";
   await worker.turn();
   w.now += 3_600_000;
-  for (let i = 0; i < 150; i++) w.channel.push({ id: String((BigInt(w.now - 1_420_070_400_000) << 22n) + BigInt(i)), content: "other" });
+  chatter(w, 150);
   w.discord = "accepts";
   await worker.turn();
   assert.deepEqual(told(w), [1, 0, 0]);
+});
+
+for (const [fate, answer] of [["was lost", "is down"], ["has arrived", "accepts, but the answer is lost"]] as const) {
+  test(`a page full of other messages right before a notice that ${fate} is read past`, async (t) => {
+    const w = world();
+    const worker = await start(t, w);
+    w.now += 30_000;
+    chatter(w, 250);
+    w.now -= 30_000;
+    w.ledger = [[A, "missed"]];
+    w.discord = answer;
+    await worker.turn();
+    w.discord = "accepts";
+    for (let i = 0; i < 4; i++) await worker.turn();
+    assert.deepEqual(told(w), [1, 0, 0]);
+    assert.deepEqual((await worker.open()).map(({ notice }) => notice), ["sent"]);
+  });
+}
+
+test("a channel that hides its history does not make the Worker repeat itself", async (t) => {
+  const w = world();
+  const worker = await start(t, w);
+  w.history = "hidden";
+  w.ledger = [[A, "missed"]];
+  w.discord = "accepts, but the answer is lost";
+  await worker.turn();
+  w.discord = "accepts";
+  w.ledger = [[A, "missed"], [B, "missed"]];
+  for (let i = 0; i < 3; i++) await worker.turn();
+  assert.deepEqual(told(w), [1, 1, 0]);
+  assert.deepEqual((await worker.open()).map(({ id, notice }) => [id, notice]), [[A, "uncertain"], [B, "sent"]]);
+  w.history = "readable";
+  await worker.turn();
+  assert.deepEqual(told(w), [1, 1, 0]);
+  assert.deepEqual((await worker.open()).map(({ notice }) => notice), ["sent", "sent"]);
 });
 
 test("a review is closed by its ID and an actor", async (t) => {

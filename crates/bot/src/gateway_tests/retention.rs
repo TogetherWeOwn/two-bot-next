@@ -773,6 +773,7 @@ mod returns {
         a_return_during_the_run_is_kept
         a_return_after_the_last_statement_is_kept
         a_return_during_the_last_check_is_kept
+        a_return_counts_even_if_the_bot_is_out_again_before_it_is_written
         a_connection_lost_during_the_last_check_keeps_every_server
         a_server_the_bot_cannot_vouch_for_stays_queued
         a_return_that_never_arrived_is_kept_until_a_restart
@@ -1248,6 +1249,45 @@ mod returns {
         assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
         assert_eq!(queue(pool).await.len(), 0);
         assert_unrelated_work_ran(pool).await;
+        stop(gateway, peer, db).await;
+    }
+
+    /// The run holds both queue rows, so the return waits. By the time of the check the
+    /// bot is out of that server again. The run was for the first removal, and the return
+    /// ended that one. The second removal has 72 hours of its own.
+    async fn a_return_counts_even_if_the_bot_is_out_again_before_it_is_written(guild: &str) {
+        let Some(db) = two_removals(guild).await else {
+            return;
+        };
+        let pool = db.pool();
+        let removals = queue(pool).await;
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[])).await;
+        wait_sequence(&gateway.store, 1).await;
+        let returns_and_leaves = async || {
+            peer.send(at(create(2, false), guild)).await;
+            until("the gateway to see the return", async || {
+                process.0.absent_from(guild) == Some(false)
+            })
+            .await;
+            peer.send(at(delete(3, None), guild)).await;
+            until("the gateway to see the second removal", async || {
+                process.0.absent_from(guild) == Some(true)
+            })
+            .await;
+        };
+        process.retention_while(pool, returns_and_leaves).await;
+        wait_sequence(&gateway.store, 3).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (3, 0));
+        let waiting = queue(pool).await;
+        assert_eq!(waiting.len(), 1, "the second removal waits");
+        assert!(!removals.contains(&waiting[0]), "with a time of its own");
+        assert_unrelated_work_ran(pool).await;
+
+        process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 0, "nothing holds it any more");
         stop(gateway, peer, db).await;
     }
 

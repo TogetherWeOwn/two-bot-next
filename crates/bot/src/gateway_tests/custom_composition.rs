@@ -467,3 +467,65 @@ async fn a_bot_outside_its_configured_server_still_connects_and_can_return() {
         db.close().await;
     }
 }
+
+/// Discord still refuses the publication that READY repeats when the bot comes back. The
+/// one for the return has to wait for it, not be dropped.
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn a_return_during_a_refused_publication_still_publishes() {
+    let db = TestDb::new().await;
+    seed_faq(&db).await;
+    let inside = Arc::new(AtomicBool::new(false));
+    let answers = Arc::clone(&inside);
+    let rest = MockRest::with_responder(move |request| {
+        if request.path.ends_with("/applications/@me") {
+            ScriptedResponse::json(200, json!({"id":"1111"}))
+        } else if request.method != "PUT" {
+            ScriptedResponse::json(200, json!({"id":GUILD,"name":"Bootstrap guild"}))
+        } else if answers.load(Ordering::Acquire) {
+            ScriptedResponse::status(200)
+        } else {
+            ScriptedResponse::json(403, json!({"code":50001,"message":"synthetic"}))
+                .delayed(Duration::from_millis(300))
+        }
+    })
+    .await;
+    let commands = resync_commands(&db, &rest, "mock-token-return-waits").await;
+    commands
+        .publish_registry_checked(Some(1111))
+        .await
+        .expect_err("the bot is out");
+    let event = |packet: Value| -> Event {
+        twilight_gateway::parse(packet.to_string(), twilight_gateway::EventTypeFlags::all())
+            .unwrap()
+            .unwrap()
+            .into()
+    };
+    let guild = include_str!("../../tests/fixtures/voice_guild.json")
+        .replace("\"100\"", &format!("\"{GUILD}\""));
+    let guild: Value = serde_json::from_str(&guild).unwrap();
+    let back = event(json!({"op":0,"s":2,"t":"GUILD_CREATE","d":guild}));
+
+    commands.dispatch_remaining(&event(ready("ws://127.0.0.1", "outside")));
+    wait_put_count(&rest, 2).await;
+    inside.store(true, Ordering::Release);
+    commands.dispatch_remaining(&back);
+    wait_put_count(&rest, 3).await;
+    assert_merged_registry(&registry_puts(&rest)[2].body);
+    until_no_marker(&db).await;
+    commands.dispatch_remaining(&back);
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(registry_puts(&rest).len(), 3, "published once");
+    rest.shutdown().await;
+    db.close().await;
+}
+
+async fn until_no_marker(db: &TestDb) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while pending_markers(db).await != 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the publication clears the marker");
+}

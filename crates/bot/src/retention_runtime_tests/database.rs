@@ -747,13 +747,17 @@ async fn runtime_keeps_the_signal_of_a_return_that_is_newer_than_the_run() {
     let returns = async {
         const WAITS: &str = "SELECT count(*) = 1 FROM pg_stat_activity
             WHERE datname = current_database() AND wait_event_type = 'Lock'";
-        while !sqlx::query_scalar::<_, bool>(WAITS)
-            .fetch_one(pool)
-            .await
-            .unwrap()
-        {
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while !sqlx::query_scalar::<_, bool>(WAITS)
+                .fetch_one(pool)
+                .await
+                .unwrap()
+            {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the run must reach the raw expiry");
         sql(
             "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
              VALUES ('777777777777777777', now() - interval '73 hours');
