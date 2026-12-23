@@ -40,9 +40,6 @@
 //! ticker owns those; the draw card's tests pin them), numeric
 //! cap-exhaustion (the cap value is the Builder's; store tests pin row
 //! counts), and refusal/confirmation copy beyond the words above.
-//!
-//! CI already executes this child of `command_runtime_tests` in its ignored
-//! runtime lane. Do not move it into an unselected standalone ignored target.
 #![cfg(test)]
 
 #[path = "giveaway_delivery_cleanup_acceptance_tests.rs"]
@@ -441,7 +438,6 @@ fn create_with_prize(id: u64, token: &str, prize: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_create_refuses_201_character_prize_before_store_or_delivery() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -476,7 +472,6 @@ async fn giveaway_create_refuses_201_character_prize_before_store_or_delivery() 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_create_posts_button_message_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -542,7 +537,6 @@ async fn giveaway_create_posts_button_message_and_audits() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_create_without_manage_guild_posts_nothing() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -575,7 +569,6 @@ async fn giveaway_create_without_manage_guild_posts_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_entry_increments_count_and_confirms_ephemerally() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -618,7 +611,6 @@ async fn giveaway_entry_increments_count_and_confirms_ephemerally() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_entry_refuses_ineligible_members_without_effects() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -718,7 +710,6 @@ async fn giveaway_entry_refuses_ineligible_members_without_effects() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_double_entry_collapses_to_one() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -796,7 +787,6 @@ async fn giveaway_double_entry_collapses_to_one() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_cancel_closes_and_refuses_later_entries() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -887,7 +877,6 @@ async fn giveaway_cancel_closes_and_refuses_later_entries() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_entry_to_an_unknown_id_is_refused_without_effects() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -926,7 +915,6 @@ async fn giveaway_entry_to_an_unknown_id_is_refused_without_effects() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn giveaway_store_failure_replies_generic_without_internals() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;

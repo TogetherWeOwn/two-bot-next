@@ -37,6 +37,13 @@ Database tests run only against the disposable test database CI provides, never 
 production. Record the reviewed head SHA and the exact-head Actions run and job links as CI
 evidence, not local transcripts.
 
+A pull request skips the Rust jobs when it only changes files in
+[`.github/ci-inputs/not-rust.txt`](../../.github/ci-inputs/not-rust.txt), and the container smoke
+when it only changes files in [`not-image.txt`](../../.github/ci-inputs/not-image.txt). Any other
+file runs the job, including one that no list names. On a pull request, those jobs delete the listed
+files before they start. When a Rust test or the image starts to read one, exclude it from the list
+in the same change. Pushes to `main` run every job with the whole checkout.
+
 ## Staging and production
 
 Every merge to `main` deploys production automatically through

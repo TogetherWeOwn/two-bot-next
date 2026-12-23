@@ -452,7 +452,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn controls_scope_notes_quiet_and_role_changes_to_the_active_card() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)

@@ -1,0 +1,5 @@
+tokens_per_run	match	production_tokens	repeated_tokens	share	lines_only_repeated	lines_with_any_repeated	lines_with_any_repeated_or_unreachable
+50	same tokens	1355718	36912	2.7%	4438	5113	21463
+50	same shape	1355718	197531	14.6%	29340	32089	45276
+25	same tokens	1355718	132457	9.8%	14924	19597	34726
+25	same shape	1355718	630769	46.5%	87659	101668	108058

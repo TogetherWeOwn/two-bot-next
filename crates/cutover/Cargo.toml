@@ -96,6 +96,8 @@ libc = "0.2.189"
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["test-util"] }
+# `db` for the scheduled-message retry functions.
+two-bot-discord = { version = "0.4.0", path = "../discord", features = ["db"] }
 two-bot-testsupport = { version = "0.4.0", path = "../testsupport" }
 
 [[bin]]

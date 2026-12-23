@@ -887,9 +887,6 @@ pub const SUNDAY_SQUAD: AnchorSpec = AnchorSpec {
     series_start_epoch: 1_787_529_600,
 };
 
-/// Near-event window: under two hours before an occurrence (TWO-66 §5.3).
-pub const NEAR_EVENT_SECS: i64 = 2 * 60 * 60;
-
 /// Days since 1970-01-01 (Howard Hinnant's `days_from_civil`).
 fn days_from_civil(y: i32, m: u32, d: u32) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -997,13 +994,12 @@ fn previous_anchor_occurrence(now_secs: i64, spec: AnchorSpec) -> Option<i64> {
 }
 
 /// Which occurrence to name, and in which voice (legacy `OccurrenceContext`).
-/// An occurrence still in progress counts as near and is the one named —
-/// otherwise a member joining at 20:30 would be told about next Sunday while
-/// the event runs in the room they are reading.
+/// An occurrence still in progress is the one named — otherwise a member
+/// joining at 20:30 would be told about next Sunday while the event runs in
+/// the room they are reading.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OccurrenceContext {
     pub start_epoch: i64,
-    pub near: bool,
     pub live: bool,
 }
 
@@ -1012,15 +1008,12 @@ pub fn occurrence_context(now_secs: i64, spec: AnchorSpec) -> OccurrenceContext 
         if now_secs < prev + (spec.duration_minutes as i64) * 60 {
             return OccurrenceContext {
                 start_epoch: prev,
-                near: true,
                 live: true,
             };
         }
     }
-    let next = next_anchor_occurrence(now_secs, spec);
     OccurrenceContext {
-        start_epoch: next,
-        near: next - now_secs < NEAR_EVENT_SECS,
+        start_epoch: next_anchor_occurrence(now_secs, spec),
         live: false,
     }
 }
@@ -1030,7 +1023,7 @@ pub fn occurrence_context(now_secs: i64, spec: AnchorSpec) -> OccurrenceContext 
 #[must_use]
 pub fn anchor_welcome_text(member_id: u64, now_secs: i64, spec: AnchorSpec) -> String {
     let ctx = occurrence_context(now_secs, spec);
-    let middle = if ctx.near {
+    let middle = if ctx.live {
         format!(
             "The thing to know: **{}** is happening right now in <#{}> — Fall Guys, for about another hour. Come say hi. You don't need it installed to join in.",
             spec.name, spec.channel_id
@@ -1583,9 +1576,9 @@ mod tests {
             far,
             "Hey <@900000000000007777> — glad you're here.\n\nThe thing to know: **Sunday Squad**, every Sunday at 8pm Eastern in <#1175127344072118405>. We play Fall Guys for about an hour. Next one is <t:1787529600:R>.\n\nYou don't need to sign up or say anything first — just join the voice room and I'll get you into the party. Haven't got Fall Guys? Come anyway, there's something we can play right there in the room. If you can't make Sunday, hop in whenever and see who's about."
         );
-        let near = anchor_welcome_text(MEMBER, RUN_1 - 1200, SUNDAY_SQUAD);
+        let live = anchor_welcome_text(MEMBER, RUN_1 + 1200, SUNDAY_SQUAD);
         assert_eq!(
-            near,
+            live,
             "Hey <@900000000000007777> — glad you're here.\n\nThe thing to know: **Sunday Squad** is happening right now in <#1175127344072118405> — Fall Guys, for about another hour. Come say hi. You don't need it installed to join in.\n\nYou don't need to sign up or say anything first — just join the voice room and I'll get you into the party. Haven't got Fall Guys? Come anyway, there's something we can play right there in the room. If you can't make Sunday, hop in whenever and see who's about."
         );
     }
@@ -1723,11 +1716,35 @@ mod tests {
     #[test]
     fn occurrence_context_names_the_live_event_not_next_week() {
         let ctx = occurrence_context(RUN_1 - 1200, SUNDAY_SQUAD);
-        assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, true, false));
+        assert_eq!((ctx.start_epoch, ctx.live), (RUN_1, false));
         let ctx = occurrence_context(RUN_1 + 1800, SUNDAY_SQUAD);
-        assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, true, true));
+        assert_eq!((ctx.start_epoch, ctx.live), (RUN_1, true));
         let ctx = occurrence_context(BEFORE_RUN_1, SUNDAY_SQUAD);
-        assert_eq!((ctx.start_epoch, ctx.near, ctx.live), (RUN_1, false, false));
+        assert_eq!((ctx.start_epoch, ctx.live), (RUN_1, false));
+    }
+
+    #[test]
+    fn anchor_welcome_says_happening_now_only_while_the_event_runs() {
+        const RUN_2: i64 = 1_788_134_400;
+        for (moment, now, next) in [
+            ("119 minutes early", RUN_1 - 119 * 60, Some(RUN_1)),
+            ("last second before the start", RUN_1 - 1, Some(RUN_1)),
+            ("start", RUN_1, None),
+            ("last live second", RUN_1 + 3599, None),
+            ("end", RUN_1 + 3600, Some(RUN_2)),
+            ("a minute after the end", RUN_1 + 3660, Some(RUN_2)),
+        ] {
+            let text = anchor_welcome_text(MEMBER, now, SUNDAY_SQUAD);
+            let named = text
+                .split_once("Next one is <t:")
+                .and_then(|(_, rest)| rest.split_once(":R>."))
+                .map(|(start, _)| start.parse().expect("epoch"));
+            assert_eq!(
+                (text.contains("is happening right now"), named),
+                (next.is_none(), next),
+                "{moment}: {text}"
+            );
+        }
     }
 
     #[test]

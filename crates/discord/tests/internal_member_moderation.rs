@@ -452,7 +452,6 @@ fn pg_executor(db: &TestDb, mock: &MockRest) -> InternalMemberExecutor<PgMemberM
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn postgres_all_five_verbs_write_ledger_and_replay() {
     let db = TestDb::new().await;
     let targets = [
@@ -529,7 +528,6 @@ async fn postgres_all_five_verbs_write_ledger_and_replay() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn postgres_tempban_schedules_pending_unban_with_exact_expiry() {
     let db = TestDb::new().await;
     let mock = MockRest::start(

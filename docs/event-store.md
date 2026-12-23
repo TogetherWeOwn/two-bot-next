@@ -94,11 +94,10 @@ Edits and deletes keep erasable IDs and edit metadata, use receipt time, and sha
 All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until the published policy covers each category.
 `TWO_EVENT_STORE_GUILD_METADATA=1` adds voice effects, bulk-delete counts and reaction clears to the server operations and moderation signals.
 `TWO_EVENT_STORE_POLLS=1` captures visible polls and internal per-member votes.
-`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day.
 `TWO_EVENT_STORE_VOICE_STATUS=1` records channel status changes.
 Use the [one-shot IDENTIFY directive](runbook.md#force-fresh-identify-first-production-boot-only) when changing subscriptions.
 
-Typing and poll votes flush together with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
+Poll votes flush with the next ordinary checkpoint, after five seconds, or at 128 buffered dispatches. Numeric columns hold IDs, counts and enum values. Opt-out and deletion remove member-attributed rows. Raw dispatches and individual poll votes follow the retention windows below. Voice effects and status changes use the voice analytics switch.
 
 ## Guild dispatch capture behavior
 
@@ -115,11 +114,11 @@ with no member identity are still stored.
 
 | Switch | Raw `event_type` values |
 | --- | --- |
-| Activity (`activity_enabled`) | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_SOUNDBOARD_SOUNDS_UPDATE`, `GUILD_SOUNDBOARD_SOUND_CREATE`, `GUILD_SOUNDBOARD_SOUND_UPDATE`, `GUILD_SOUNDBOARD_SOUND_DELETE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_CREATE`, `INTEGRATION_UPDATE`, `INTEGRATION_DELETE`, `WEBHOOKS_UPDATE`, `CHANNEL_PINS_UPDATE`, `AUTO_MODERATION_RULE_CREATE`, `AUTO_MODERATION_RULE_UPDATE`, `AUTO_MODERATION_RULE_DELETE`, `AUTO_MODERATION_ACTION_EXECUTION`, `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE`, `MESSAGE_POLL_CREATE`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI`, `TYPING_START_ROLLUP` |
+| Activity (`activity_enabled`) | `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_SOUNDBOARD_SOUNDS_UPDATE`, `GUILD_SOUNDBOARD_SOUND_CREATE`, `GUILD_SOUNDBOARD_SOUND_UPDATE`, `GUILD_SOUNDBOARD_SOUND_DELETE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_CREATE`, `INTEGRATION_UPDATE`, `INTEGRATION_DELETE`, `WEBHOOKS_UPDATE`, `CHANNEL_PINS_UPDATE`, `AUTO_MODERATION_RULE_CREATE`, `AUTO_MODERATION_RULE_UPDATE`, `AUTO_MODERATION_RULE_DELETE`, `AUTO_MODERATION_ACTION_EXECUTION`, `GUILD_BAN_ADD`, `GUILD_BAN_REMOVE`, `MESSAGE_POLL_CREATE`, `MESSAGE_POLL_VOTE_ADD`, `MESSAGE_POLL_VOTE_REMOVE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_ALL`, `MESSAGE_REACTION_REMOVE_EMOJI` |
 | Voice (`voice_enabled`) | `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE` |
 
 `MESSAGE_POLL_CREATE` is the stored name for a `MESSAGE_CREATE` that carries a
-poll, and `TYPING_START_ROLLUP` the name for `TYPING_START`. The lifecycle and
+poll. The lifecycle and
 channel-activity captures use the activity switch too. The cached audit-log
 capture ignores it, and no family here uses the presence switch.
 
@@ -127,7 +126,7 @@ The collector flags are separate from these guild switches and a row needs
 both. `TWO_EVENT_STORE_VOICE_STATUS` reads only `VOICE_CHANNEL_STATUS_UPDATE`.
 `VOICE_CHANNEL_EFFECT_SEND` is collected under `TWO_EVENT_STORE_GUILD_METADATA`,
 so with that flag off it stores no row even while `voice_enabled` is on. Poll
-and typing frames use `TWO_EVENT_STORE_POLLS` and `TWO_EVENT_STORE_TYPING`.
+frames use `TWO_EVENT_STORE_POLLS`.
 
 ### Reading `action_type`
 
@@ -161,7 +160,7 @@ cursor after the restart.
 | Dispatch Twilight types (`GUILD_BAN_*`, `GUILD_EMOJIS_UPDATE`, `GUILD_STICKERS_UPDATE`, `GUILD_INTEGRATIONS_UPDATE`, `INTEGRATION_*`, `AUTO_MODERATION_RULE_*`, `CHANNEL_PINS_UPDATE`, `WEBHOOKS_UPDATE`, `MESSAGE_CREATE`, `MESSAGE_DELETE_BULK`, `MESSAGE_REACTION_REMOVE_*`) whose payload Twilight cannot parse | Stops the runner (the dispatch worker records `gateway dispatch parse failed`) and holds the cursor. A frame that the automod, lifecycle or channel-activity capture already claimed is the one exception. |
 | Dispatch only the collector reads (`GUILD_SOUNDBOARD_*`, `VOICE_CHANNEL_EFFECT_SEND`, `VOICE_CHANNEL_STATUS_UPDATE`, `AUTO_MODERATION_ACTION_EXECUTION`) with a payload the projection refuses | Stores nothing. The frame is not parsed as an event, so the cursor advances with the next commit. |
 | Typed dispatch Twilight accepts that the projection refuses (a missing field, another guild, more than 256 KiB) | Stores nothing and the cursor advances. |
-| `TYPING_START` or poll vote that fails projection | Stores nothing. These never reach the typed parser, so they cannot stop the runner. |
+| Poll vote that fails projection | Stores nothing. Poll votes never reach the typed parser, so they cannot stop the runner. |
 
 The [projection test](../crates/cutover/tests/guild_dispatch_capture.rs) and
 [gateway fixture](../crates/bot/src/gateway_tests/guild_dispatch_capture.rs)

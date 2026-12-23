@@ -134,7 +134,7 @@ const RENDEZVOUS: Duration = Duration::from_secs(30);
 /// response (or its body) for `EXCHANGE_STALL`, 1 s past `EXCHANGE_TIMEOUT`,
 /// so the executor always gives up first. That 1 s margin is what the
 /// post-timeout settle sleeps rely on. Keep both short: each scenario waits
-/// the full timeout, and the serial ignored sweep runs seven of them.
+/// the full timeout, and seven tests use them.
 const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(2);
 const EXCHANGE_STALL: Duration = Duration::from_secs(3);
 
@@ -236,7 +236,6 @@ fn surface_plans_preserve_option_explicit_remove_and_unrelated_roles() {
 /// Only agent-testdb, a generated schema, and a loopback Discord double. No env
 /// URLs, actual credentials, guilds, worker, staging or production resources.
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; run with --ignored"]
 async fn admission_fresh_reads_recovery_and_both_lease_renewals() -> TestResult {
     let options = PgConnectOptions::new()
         .host("agent-testdb")

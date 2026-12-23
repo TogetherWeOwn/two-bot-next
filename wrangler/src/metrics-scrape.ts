@@ -1,5 +1,7 @@
 import { JOB_RUNS_JOBS, VOICE_HEAT_JOB, processIncarnation, type Sample } from "./alert-rules.ts";
 
+export const MAX_METRICS_BODY_BYTES = 128 * 1024;
+
 export const ALERT_INPUT_LABELS: Record<string, Record<string, readonly string[]>> = {
   two_bot_job_last_success_timestamp_seconds: { job: JOB_RUNS_JOBS },
   two_bot_job_consecutive_failures: { job: JOB_RUNS_JOBS },

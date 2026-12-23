@@ -17,7 +17,7 @@ use axum::{
     Json, Router,
 };
 use futures_util::FutureExt;
-use music_core::queue::{AddError, Limits, LiveHint, LoopMode, Queue, SavedQueue, Track};
+use music_core::queue::{AddError, HintText, Limits, LiveHint, LoopMode, Queue, SavedQueue, Track};
 use music_core::{
     card::Status,
     card_message::Action,
@@ -80,34 +80,20 @@ struct Pick {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LiveTrack {
-    title: String,
-    artist: String,
-    release: Option<String>,
-    art_url: Option<String>,
+    title: HintText,
+    artist: HintText,
+    release: Option<HintText>,
+    art_url: Option<HintText>,
 }
 
-impl LiveTrack {
-    fn hint(self) -> Result<LiveHint, StatusCode> {
-        const MAX_CHARS: usize = 1024;
-        let fields = [
-            Some(&self.title),
-            Some(&self.artist),
-            self.release.as_ref(),
-            self.art_url.as_ref(),
-        ];
-        if fields
-            .into_iter()
-            .flatten()
-            .any(|text| text.chars().count() > MAX_CHARS)
-        {
-            return Err(StatusCode::BAD_REQUEST);
+impl From<LiveTrack> for LiveHint {
+    fn from(live: LiveTrack) -> Self {
+        Self {
+            title: live.title,
+            artist: live.artist,
+            release: live.release,
+            art_url: live.art_url,
         }
-        Ok(LiveHint {
-            title: self.title,
-            artist: self.artist,
-            release: self.release,
-            art_url: self.art_url,
-        })
     }
 }
 
@@ -499,7 +485,7 @@ impl Session {
                 play_next,
                 live,
             } => {
-                let live = live.map(LiveTrack::hint).transpose()?;
+                let live = live.map(LiveHint::from);
                 let requester = requester
                     .parse::<NonZeroU64>()
                     .map_err(|_| StatusCode::BAD_REQUEST)?;
@@ -511,17 +497,14 @@ impl Session {
                 if self.queue.upcoming().len() >= MAX_UPCOMING
                     && !self
                         .queue
-                        .has_pending_request(requester.get(), &track.recording_mbid)
+                        .has_pending_request(requester, &track.recording_mbid)
                 {
                     return Err(StatusCode::CONFLICT);
                 }
-                match self.queue.add_requested(
-                    requester.get(),
-                    track,
-                    play_next,
-                    requested_at_ms,
-                    live,
-                ) {
+                match self
+                    .queue
+                    .add_requested(requester, track, play_next, requested_at_ms, live)
+                {
                     Ok(()) => {}
                     Err(AddError::AlreadyQueued) => return Ok(Applied::AlreadyQueued),
                     Err(AddError::TrackLength | AddError::MemberCap) => {
@@ -579,7 +562,7 @@ impl Session {
                 {
                     return Err(StatusCode::CONFLICT);
                 }
-                self.queue.remove_requester(requester.get());
+                self.queue.remove_requester(requester);
             }
             Control::Move { from, to } => {
                 self.queue
@@ -904,7 +887,7 @@ async fn seek_drops_buffered_audio_without_changing_the_play_and_previous_requeu
         session
             .queue
             .add(
-                1,
+                NonZeroU64::MIN,
                 Track {
                     recording_mbid: recording_mbid.to_owned(),
                     duration: Duration::from_secs(30),

@@ -627,8 +627,8 @@ fn check_document(path: &str, committed: &str, generated: &str) -> Result<(), St
         Ok(())
     } else {
         Err(format!(
-            "{path} is stale; regenerate with: python3 scripts/cargo_cache.py run -- test \
-             -p two-bot-core --test reference_docs regenerate_reference_docs -- --ignored"
+            "{path} is stale; regenerate with: python3 scripts/cargo_cache.py run -- run \
+             -p two-bot-core --example generate_command_reference -- --all"
         ))
     }
 }
@@ -645,13 +645,5 @@ fn committed_references_match_compiled_metadata() {
                 .err()
                 .unwrap_or_default()
         );
-    }
-}
-
-#[test]
-#[ignore = "explicitly regenerate committed docs; never update during normal tests"]
-fn regenerate_reference_docs() {
-    for (path, generated) in generated_documents() {
-        std::fs::write(repository_root().join(path), generated).unwrap();
     }
 }

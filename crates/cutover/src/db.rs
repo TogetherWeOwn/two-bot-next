@@ -685,8 +685,7 @@ pub enum ReplaceRewardsError {
 }
 
 /// Message-milestone write idempotency (TOG-15759): a second write pass over
-/// the same ladder inserts 0 events. Runs in the existing `check.yml`
-/// "cutover reward ladder lib regression" step (same target, same guard).
+/// the same ladder inserts 0 events.
 #[cfg(test)]
 mod message_scan_write_tests {
     use super::*;
@@ -707,7 +706,6 @@ mod message_scan_write_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn second_write_pass_over_same_ladder_inserts_zero_events(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let host = if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {
@@ -890,7 +888,6 @@ mod reward_tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires agent-testdb or the CI Postgres service"]
     async fn reward_replacement_preserves_ladder_on_invalid_input(
     ) -> Result<(), Box<dyn std::error::Error>> {
         let host = if std::env::var("GITHUB_ACTIONS").as_deref() == Ok("true") {

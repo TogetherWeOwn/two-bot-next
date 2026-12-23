@@ -1,5 +1,5 @@
 //! Explicit Postgres acceptance; never uses DATABASE_URL or operational secrets.
-//! cargo test -p two-bot-core --features db --test containment_store --locked -- --ignored
+//! cargo test -p two-bot-core --features db --test containment_store --locked
 #![cfg(feature = "db")]
 
 use std::collections::BTreeSet;
@@ -161,7 +161,6 @@ async fn event_state(pool: &PgPool, id: &str) -> Result<(String, String), sqlx::
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn audit_id_is_claimed_exactly_once_under_concurrency() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let policy = Arc::new(ContainmentPolicy::default());
@@ -203,7 +202,6 @@ async fn audit_id_is_claimed_exactly_once_under_concurrency() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn guild_executor_event_claims_are_serialized_for_heat() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let policy = Arc::new(ContainmentPolicy::default());
@@ -293,7 +291,6 @@ async fn guild_executor_event_claims_are_serialized_for_heat() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn two_incidents_cannot_start_concurrently_for_one_guild_executor() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let policy = Arc::new(ContainmentPolicy::default());
@@ -382,7 +379,6 @@ async fn two_incidents_cannot_start_concurrently_for_one_guild_executor() -> Tes
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let policy = ContainmentPolicy::default();
@@ -553,7 +549,6 @@ async fn blocker_recheck_inside_the_incident_transaction_refuses() -> TestResult
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn dispositions_survive_a_reconnect() -> TestResult {
     let db = TestDb::new(&[MIGRATION]).await?;
     let mut policy = ContainmentPolicy::default();
@@ -726,7 +721,6 @@ async fn shape(pool: &PgPool, schema: &str) -> Result<Vec<String>, sqlx::Error> 
 }
 
 #[tokio::test]
-#[ignore = "requires the agent-testdb or CI Postgres service"]
 async fn upgrading_from_legacy_0015_loses_nothing() -> TestResult {
     let legacy = TestDb::new(&[LEGACY_0015, LEGACY_ROWS]).await?;
     let before = snapshot(&legacy.pool).await?;

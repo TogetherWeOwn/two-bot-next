@@ -594,7 +594,6 @@ async fn stale_probe_lease_is_taken_over() {
 /// redelivered burst loses the idempotency race (`record_fact` returns
 /// `false`), so retried joins never inflate counts.
 #[tokio::test]
-#[ignore = "needs a disposable test database; routed to a check.yml step"]
 async fn member_join_fact_round_trip_dedupes() {
     use two_bot_core::community_store::{member_join_fact, member_join_metadata, record_fact};
     use two_bot_core::{classify, ClassifyInput};

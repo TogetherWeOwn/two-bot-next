@@ -33,7 +33,10 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
         || options.get_socket().is_some()
         || options.get_username() != "agent_test"
         || options.get_options().is_some()
-        || options.get_database() != Some("agent_test")
+        || !matches!(
+            options.get_database(),
+            Some("agent_test" | "two_bot_test_ci")
+        )
         || options
             .to_url_lossy()
             .password()
