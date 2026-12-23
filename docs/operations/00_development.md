@@ -27,13 +27,6 @@ tests against a disposable Postgres service, the Worker and deploy-tooling check
 (`worker check`) and the container smoke (`container smoke`). Its aggregate gate is the
 `Check` job. Do not reproduce this workflow as a local full suite.
 
-A pull request skips the Rust jobs when it only changes files in
-[`.github/ci-inputs/not-rust.txt`](../../.github/ci-inputs/not-rust.txt), and the container smoke
-when it only changes files in [`not-image.txt`](../../.github/ci-inputs/not-image.txt). Any other
-file runs the job, including one that no list names. On a pull request, those jobs delete the listed
-files before they start. When a Rust test or the image starts to read one, exclude it from the list
-in the same change. Pushes to `main` run every job with the whole checkout.
-
 Locally, reproduce a single failing test or crate from the failing Actions job. Rust builds
 on the shared development host go through the bounded Cargo pool:
 
@@ -44,6 +37,13 @@ python3 scripts/cargo_cache.py run -- test -p <package> <fully_qualified_test_na
 Database tests run only against the disposable test database CI provides, never staging or
 production. Record the reviewed head SHA and the exact-head Actions run and job links as CI
 evidence, not local transcripts.
+
+A pull request skips the Rust jobs when it only changes files in
+[`.github/ci-inputs/not-rust.txt`](../../.github/ci-inputs/not-rust.txt), and the container smoke
+when it only changes files in [`not-image.txt`](../../.github/ci-inputs/not-image.txt). Any other
+file runs the job, including one that no list names. On a pull request, those jobs delete the listed
+files before they start. When a Rust test or the image starts to read one, exclude it from the list
+in the same change. Pushes to `main` run every job with the whole checkout.
 
 ## Staging and production
 
