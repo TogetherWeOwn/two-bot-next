@@ -2994,6 +2994,189 @@ After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected
 
 Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort. Investigate repeated `moderation_retention_failed` warnings for timestamp parsing errors or lock contention.
 
+Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect. `tickets.transcript_notice` holds the period and is fixed before the channel exists. `tickets.transcript_notice_receipt` is empty before the notice is sent and after an opening is undone, `unknown` while Discord's answer is missing, and Discord's message id once the notice arrived. Only that id opens the ticket. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
+
+No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
+
+### Before migration 0514 and any rollback past it
+
+A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails, the [rollback job](production-deploy.md#recovery) can put back the Worker version and the container image that served before, without asking anyone. That is an old build, and the migration stays. The job does not recover from every failure, so check what production serves after a failed deploy. A release that adds `0514` may therefore go out only while a rollback would be safe.
+
+Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead.
+
+The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, the release record has to show all three of these:
+
+- **`main` contains the reviewed head of #3482.** That is the head that Privacy & Legal and the Release Reviewer approved, with passing results for that head in the record. `6cd85fe83` alone is not enough. It lets a bot start again after its configured server removed it, but it lacks the correction for a bot that returns to a server and is removed again before the cancellation is recorded. So the results have to include a test of that second removal, and the restart tests `a_bot_outside_its_configured_server_still_connects_and_can_return` and `a_run_follows_soon_once_the_bot_can_tell_that_it_is_out`. GitHub squashes the merge, so compare the changes. Both commands have to print the same first ID. If they do not, review the difference and repeat these tests on `main`.
+
+  ```sh
+  git fetch origin main pull/3482/head
+  git diff <squash commit>^...<reviewed head> | git patch-id --stable
+  git show <squash commit> | git patch-id --stable
+  ```
+
+- **Production serves that fix, in its Worker version and in its container image.** Being on `main` is not enough. A deploy can fail, or a newer one can replace it while it waits, and a failed deploy can put back what served before it. Right before the merge, note the `x-two-worker-version` header and the `build_revision` of `/readyz`. `build_revision` is the commit that the image was built from. The log of the deploy run for that commit has to show the same Worker version as `Current Version ID`, and the digest of the image. `git merge-base --is-ancestor <squash commit> <build_revision>` has to succeed.
+- **A return cancels the cleanup** of the configured server and of a second one, in a test on synthetic data with a combined build that contains the reviewed head of #3482. For both servers, the test also removes the bot again before the cancellation is recorded. Link that test.
+
+The same release carries the fix from [#3523](https://github.com/TogetherWeOwn/two-bot-next/pull/3523). Without it no ticket opens, because the bot is refused its next call to Discord after it creates the channel. Do not merge #3523 on its own first. Tickets would then open with a promise of 90 days, and the reply to Close would say 2 years.
+
+#### 1. Suspend every history command
+
+An old build's `backfill-metadata` looks for tickets in `tickets.channel_id` only. After that it goes by the channel's permissions, name and topic. Once someone has changed all three, it reads an open two-year ticket like a public channel and stores what it finds. What counts is the commit the command was built from, not the bot that is running. A command from an old checkout stays unsafe after the release.
+
+These have to stay stopped until step 4 is done:
+
+- `backfill-metadata --apply` for message history
+- `--protected-history=dry-run`, which is the preview, and `--protected-history=apply`
+- `--snapshot=` with `active-threads`, `archived-threads`, `pins`, `reaction-users` or `poll-voters`
+- the workflow `production-statbot-backfill.yml`, which runs the preview and the apply
+- any schedule, container, script or terminal that runs one of these
+- `backfill` and `backfill-messages`, also with `--dry-run`. They choose channels by name and never check for tickets, in any build. These two do not start again in step 4 either.
+
+1. Disable the workflow with `gh workflow disable production-statbot-backfill.yml`.
+2. Cancel its unfinished runs with `gh run cancel <run id>`. Disabling does not stop a run that has started or waits for approval.
+3. The Operator stops every other history command. It is safe to stop one at any moment, because a page and its cursor are stored together. A command that is stopped in the middle of a request keeps the bot's send lane for up to a minute.
+4. The Operator makes sure that nobody starts one. GitHub and the database show nothing about commands outside the workflow, so this needs people. List every machine, container, scheduler and old checkout that can run a history command, and everyone who holds both a bot token and a database login. Each of these people confirms in writing that they run none until step 4 is done.
+
+History is suspended only if all of this is true. Any other output, an error or no output means that it is not.
+
+- This prints `disabled_manually`. Check it first, so that no new run can start after the next check:
+
+  ```sh
+  gh api repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml --jq .state
+  ```
+
+- This then prints one line that starts with `drained`. It reads every page of runs. It fails if a page is missing or unreadable, or if one run is not completed:
+
+  ```sh
+  answer=$(gh api --paginate --slurp 'repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml/runs?per_page=100') &&
+    jq -er '
+      (map(.workflow_runs[]) | unique_by(.id)) as $runs
+      | if map(.total_count) | unique != [$runs | length] then error("incomplete answer") else . end
+      | [$runs[] | select(.status != "completed") | "\(.id) \(.status)"]
+      | if . == [] then "drained, \($runs | length) runs read" else error("not drained: \(join(", "))") end' <<< "$answer"
+  ```
+
+- On every machine and in every container on the list, this prints only `exit 1`, which means that no history command runs there. Its schedulers start none either:
+
+  ```sh
+  pgrep -af '(^|[/ ])backfill(-metadata|-messages)?( |$)'; echo "exit $?"
+  ```
+
+- The release record holds the list, each confirmation, and each output with its time in UTC and the name of who ran it. Someone other than the Operator has checked that the list is complete.
+- `last_history_page` in the preflight below is older than the moment you suspended history. A newer time means that something still runs. An old time does not prove that nothing does, because previews and snapshots do not change it.
+
+If one of these is missing, the suspension is not assured and the rollback is not allowed.
+
+#### 2. Take a fresh preflight
+
+Use a login that belongs only to `two_bot_migrator_ro`. The query runs in a read-only transaction and prints counts and times only. It names no server, ticket or member, and it reads no message or transcript text:
+
+```sh
+PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f sql/ticket_transcript_preflight.sql
+```
+
+The reading allows a release or a rollback only if all of this is true:
+
+- `as_of` is less than 10 minutes old when you decide.
+- `unresolved` is 0 in every row. It counts openings whose notice is not settled, with or without a transcript. One that has just started settles within seconds, so read again. `interrupted` ones are 15 minutes or older. The bot recovers them by itself, usually within 5 minutes, and waits up to an hour between tries after repeated failures. If one stays, find out why before you go on. Do not edit the row.
+- `undecided` is 0. Cleanup never deletes these transcripts.
+- `ticket_channels_read` is 0. Any other number means that a history command has read a ticket channel. Stop and tell Privacy & Legal.
+- `overdue` is 0 for every kind of transcript, or Privacy & Legal and the Release Reviewer have recorded that they reviewed the count. The first cleanup after the release deletes these transcripts, and nobody can bring them back.
+
+The rows mean:
+
+- `previously_due` transcripts were saved before v12. The old build already deletes these on time, so anything overdue here is an existing cleanup fault.
+- `newly_affected` transcripts were promised 90 days, and the old build would keep them for two years.
+- `without_receipt` counts transcripts without a stored receipt for the notice. Old builds stored none, so it includes all of their tickets. They could only state 90 days, and they saved a transcript only after staff pressed Close on the message that states it.
+- `legacy_no_receipt` counts tickets that an old build opened. They have no receipt either, and nothing is left to settle. `legacy_opening` counts openings that an old build did not finish.
+- `not_sent`, `unanswered`, `delivered` and `undone` are the states of a notice from `0514` on. Only `unanswered` is a send that may or may not have arrived.
+
+#### 3. Check the deadlines
+
+The third table of the preflight gives the deadlines of each kind, and its `earliest` row covers all three kinds together. `earliest_deadline` is the first one, also if it has passed. `next_deadline` is the first one that has not passed, and it is empty if there is none. A deadline is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time. A server that came back has no deadline. With #3482 its row stays in the queue without the server's name until the next retention run, and `server_purges` leaves it out. `transcripts` covers only the 90-day transcripts that an old build keeps too long. Both builds delete the others on time, and the first table has their deadlines.
+
+A release or a rollback is allowed only if all of this is true:
+
+- `overdue` is 0 for `member_deletions` and `server_purges`. If it is not, the running build cannot finish that work. Find out why first.
+- `pending` is 0 for `server_purges`. Every deploy and every rollback restarts the bot, and a build with #3482 deletes a removed server's data only once it is connected and Discord has listed its servers. It can connect even if the configured server has removed it. But if the bot does not start or does not connect, for any reason, the data of every removed server stays, also past its 72 hours. Do not wait for another pass in that case, or if you cannot get the counts, but [escalate at once](#if-the-bot-does-not-start-or-does-not-connect). Otherwise wait, and take a new preflight after the next retention pass. The passes are 15 minutes apart. A pass only checks again and may leave the row. If it does, the `retention_run` line says whether the cleanup is unconfirmed, deferred or failed. Find out why. Only a preflight with `pending` 0 allows the release or the rollback.
+- `next_deadline` in the `earliest` row is empty or at least 2 hours away when you merge or start the rollback. A production deploy takes about 15 minutes and the next retention pass up to 15 more. A fix has to pass CI before that. If the deadline is closer, wait and take a new preflight after it. If it belongs to a member deletion or a removed server, also escalate to the Operator and Privacy & Legal at once. It has to show that the running build finished the member deletions and the removed servers. A transcript that became overdue in the meantime needs its own review.
+- You can finish the rollback, the roll-forward, step 4 and one more retention pass before that `next_deadline`.
+- For a rollback by hand, `overdue` is 0 for `transcripts` too. A review in step 2 does not change that.
+
+Transcripts that are overdue already and were reviewed in step 2 do not hold up a release, because only the release deletes them. The review covers nothing that is due later. If the deploy fails, the old build can come back without asking and would keep those transcripts too long as well. So the 2 hours count for every release, also with reviewed transcripts.
+
+`late_returns` counts servers that came back after their 72 hours. Nothing is left to delete for them, so they do not hold up a release or a rollback. The next retention run of a build with #3482 records the alert and deletes the row. Do not delete it by hand. If the number stays above 0 after two passes, find out why.
+
+While an old build runs, its scheduled retention job goes on deleting members and, once Discord has listed the bot's servers, removed servers. With #3482 that includes the configured server, also after a restart. The job does not depend on the [check for servers the bot left](#staging-check-for-servers-the-bot-left). That is a separate, read-only report for staging. An old build's report stops with `database shape unsupported` on this schema and says nothing about the queues. Watch these instead:
+
+- A `retention_run` line with `deletions_overdue` 0, within a minute of the start and then every 15 minutes.
+- [Pending deletion counts](#pending-deletion-counts), which work with both builds. Read them after the first pass, and then every hour with a new preflight.
+
+Roll forward at once if one of these happens:
+
+- There was no `retention_run` line for 30 minutes, or two passes in a row logged `retention_run_failed`.
+- `overdue` is above 0 in any row. For `transcripts` that means that the old build has already kept one past its 90 days.
+- `next_deadline` in the `earliest` row is less than 2 hours away.
+
+If the bot does not start or does not connect, for any reason, [escalate at once](#if-the-bot-does-not-start-or-does-not-connect) as well when a member deletion or a removed server is pending or you cannot get the counts. Do so even if the deadline is still far away. `main` can fail in the same way, so rolling forward may not help.
+
+A server's return cancels its cleanup only once the bot has handled it. A build without [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482) never does that for any server but the configured one. It also deletes without asking Discord, even while it cannot connect. So do not roll back to one.
+
+#### 4. Roll forward and start history again
+
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
+3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
+4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
+5. Run a preview first. Then apply with the cursor that the preview printed. A stopped command continues from its stored cursor and counts no message twice. If the first request is refused, wait a minute for the send lane.
+6. Keep `backfill` and `backfill-messages` off on every server that uses tickets or has used them. They read ticket channels in every build, also in one with `0514`, and `--dry-run` only stops them from writing. That holds until a reviewed build of both checks for tickets.
+
+#### If the rollback is not allowed
+
+Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
+
+If the bot does not start or does not connect, do not wait for the rules below. Follow [this section](#if-the-bot-does-not-start-or-does-not-connect) at once.
+
+If the bot is connected and `guild_purges_unconfirmed` in the `retention_run` line stays above 0 for two passes, the bot cannot confirm that it left that server, so escalate to the Operator and Privacy & Legal. Do not wait for the second pass if `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, or if you cannot get the counts. If the build logs no `retention_run` line at all, and `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, escalate to the Operator and Privacy & Legal.
+
+Do not move a deadline, and do not roll back to gain time.
+
+There is an emergency stop for `backfill-metadata`, in all the forms above and in every build. It cannot cover every command. `backfill` and `backfill-messages` ignore it and go on reading. So it never replaces step 1, and it never makes a rollback allowed. Use it to limit the damage while an old build already runs and someone may still start a `backfill-metadata`. One that is running stops at its next page.
+
+It is a production write, so it needs the Operator's approval. It also stops [live channel activity](event-store.md#live-channel-activity) for that server until you undo it. Note the old value first:
+
+```sql
+SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = '<server>';
+INSERT INTO public.guild_analytics_settings (guild_id, activity_enabled) VALUES ('<server>', false)
+ON CONFLICT (guild_id) DO UPDATE SET activity_enabled = false, updated_at = clock_timestamp();
+```
+
+Set the old value again after step 4. If there was no row, set `true`, which is the default.
+
+#### If the bot does not start or does not connect
+
+This is for every cause. Signs are `gateway_failed` or another fatal error in the log, `gateway_failure` in `/readyz`, or a `/readyz` that does not become ready. Until the bot is connected and Discord has listed its servers, a build with #3482 deletes no removed server's data, also past the 72 hours. Member deletions can wait too, because the bot can stop before a retention pass is done.
+
+Take a new preflight right away. If `pending` is above 0 for `member_deletions` or `server_purges`, or if you cannot get the counts, escalate to the Operator and Privacy & Legal at once, before `earliest_deadline`. One failed start is enough, however far away the deadline is. Do not wait for a second pass, for a `retention_run` line or for an alert. If only transcripts are pending, escalate at once when `overdue` is above 0 or `next_deadline` is less than 2 hours away.
+
+For example, a removed server has 40 hours left, the log has `gateway bootstrap read failed` with the step `application_lookup`, and there is no `retention_run` line. Escalate now. The step `guild_lookup` comes after that one and is treated the same. A failure there means that Discord gave no clear answer about the configured server.
+
+Send them the time of the failed start, its cause if the log names one, and `pending`, `overdue`, `earliest_deadline` and `next_deadline` from each row. If a deadline has already passed, say so.
+
+The deadlines stay as they are, and `pending` still has to be 0 for `server_purges` before a release or a rollback. A rollback is no way around that. An old build with #3482 also has to connect before it deletes a removed server's data, and a build without it deletes without asking.
+
+#### What an old build does with two-year tickets
+
+An old build posts its own 90-day notice in any open ticket whose channel is in `tickets.channel_id`. An open two-year ticket keeps its channel in `tickets.protected_channel_id` instead, so an old bot cannot find it, whatever anyone changes on Discord. The database refuses any other placement. While an old build runs:
+
+- Expect two-year tickets to stand still. That release posts nothing there, and its Claim and Close buttons answer `This channel is not a ticket.` The member and staff can still write. If the member tries to open another ticket, that release says the channel is unavailable. Close these tickets after you roll forward.
+- Expect new tickets to fail, as they did before the release. The member gets a channel without a notice, and no reply. The bot removes that channel after you roll forward, and then the member can open a ticket.
+- Expect `ticket recovery deferred` warnings for a two-year ticket whose close was interrupted. That release gives the member write access again but cannot reopen the ticket. The next release does.
+- Expect the same warning for an opening that was interrupted while Discord's answer was missing. The notice may have arrived, so that release cannot delete the channel. The member cannot open another ticket until you roll forward.
+- Keep `V12_EFFECTIVE_AT` set, or every other cohort returns to its earlier expiry. While it is set, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.
+- Roll forward before `2027-03-02T10:21:42Z`, or before the `next_deadline` of `transcripts` in the preflight if that is earlier. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
+- Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
+
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
 ## Persisted ownership control

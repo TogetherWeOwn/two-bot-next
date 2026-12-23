@@ -1183,8 +1183,8 @@ async fn direct_replay_retries_refresh_without_duplicating_signup_audit_or_resur
     drop(rt);
     let fresh = db.fresh_pool().await;
     let replay_mock = MockRest::start(
-        vec![ScriptedResponse::status(200)],
-        ScriptedResponse::status(200),
+        vec![ScriptedResponse::json(200, json!({"id": "5000"}))],
+        ScriptedResponse::json(200, json!({"id": "5000"})),
     )
     .await;
     let executor = ActionExecutor::with_proxy("lfg-test-token".into(), Some(replay_mock.origin()))
@@ -1316,7 +1316,7 @@ async fn refuse_divergent_select(
         .await
         .unwrap();
     }
-    let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).unwrap();
     let service = LfgInteractions::new(db.pool().clone());
@@ -1341,7 +1341,8 @@ async fn refuse_divergent_select(
     let fresh = db.independent_pool().await.unwrap();
     let before = select_snapshot(&fresh).await;
     assert_eq!(before["audits"].as_array().unwrap().len(), 1);
-    let replay_mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let replay_mock =
+        MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(replay_mock.origin())).unwrap();
     let restarted = LfgInteractions::new(fresh.clone());
@@ -1464,7 +1465,7 @@ async fn durable_select_legacy_null_reason_cannot_prove_request_identity() {
     assert_eq!(before["audits"].as_array().unwrap().len(), 1);
     assert!(before["audits"][0]["reason"].is_null());
     assert_eq!(before["signups"], json!([]));
-    let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).unwrap();
     let service = LfgInteractions::new(fresh.clone());
@@ -1533,7 +1534,7 @@ async fn durable_select_concurrent_different_posts_serialize_before_the_first_au
         .execute(&mut *audit_gate)
         .await
         .unwrap();
-    let mock = MockRest::start(vec![], ScriptedResponse::status(200)).await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "5000"}))).await;
     let first_service = LfgInteractions::new(db.pool().clone());
     let first_executor =
         ActionExecutor::with_proxy("lfg-test-token".into(), Some(mock.origin())).unwrap();

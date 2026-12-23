@@ -16,7 +16,8 @@ use twilight_model::{
     guild::Permissions,
 };
 use two_bot_core::tickets::{
-    ticket_channel_name, PANEL_TEXT, TICKET_CLAIM_ID, TICKET_CLOSE_ID, TICKET_OPEN_ID,
+    ticket_channel_name, TranscriptNotice, PANEL_TEXT, TICKET_CLAIM_ID, TICKET_CLOSE_ID,
+    TICKET_OPEN_ID,
 };
 
 /// Only a successful delete or numeric Discord code 10003 proves absence.
@@ -39,8 +40,13 @@ pub struct TicketChannelRequest<'a> {
 /// Fixed server-owned templates, not arbitrary caller-provided mention policy.
 pub enum TicketMessage<'a> {
     Panel,
-    Controls { opener_id: &'a str },
-    Claimed { staff_id: &'a str },
+    Controls {
+        opener_id: &'a str,
+        notice: TranscriptNotice,
+    },
+    Claimed {
+        staff_id: &'a str,
+    },
 }
 
 impl TicketChannelRequest<'_> {
@@ -166,9 +172,11 @@ impl ActionExecutor {
                 .topic(&topic)
                 .permission_overwrites(&overwrites),
         )?;
-        let res = self.call_once_raw_paced(req, &[200, 201]).await?;
+        let mut res = self.call_once_raw_paced(req, &[200, 201]).await?;
         let doc = ticket_json(&res).map_err(|_| invalid_ticket_receipt("malformed_document"))?;
-        input.verify_receipt(&doc)
+        let id = input.verify_receipt(&doc)?;
+        res.complete().await;
+        Ok(id)
     }
 
     /// A successful guild-wide query is required before orphan absence is inferred.
@@ -312,10 +320,11 @@ impl ActionExecutor {
 
     pub async fn delete_ticket_channel(&self, channel_id: &str) -> Result<(), DiscordError> {
         let req = Self::request_of(self.inner.factory.delete_channel(snowflake(channel_id)?))?;
-        let res = self.call_once_raw_paced(req, &[200, 204, 404]).await?;
+        let mut res = self.call_once_raw_paced(req, &[200, 204, 404]).await?;
         if res.status == 404 && !unknown_channel(&res) {
             return Err(throw_for_status(&res));
         }
+        res.complete().await;
         Ok(())
     }
 
@@ -349,7 +358,9 @@ impl ActionExecutor {
                 .factory
                 .update_channel_permission(snowflake(channel_id)?, &overwrite),
         )?;
-        self.call_once_raw_paced(req, &[200, 204]).await.map(|_| ())
+        let mut res = self.call_once_raw_paced(req, &[200, 204]).await?;
+        res.complete().await;
+        Ok(())
     }
 
     pub async fn post_ticket_message(
@@ -363,10 +374,10 @@ impl ActionExecutor {
                 json!([{"type":2,"style":1,"label":"Open a ticket","custom_id":TICKET_OPEN_ID}]),
                 None,
             ),
-            TicketMessage::Controls { opener_id } => {
+            TicketMessage::Controls { opener_id, notice } => {
                 snowflake::<UserMarker>(opener_id)?;
                 (
-                    format!("<@{opener_id}> A staff member will help you.\nTranscripts are retained for 90 days after closing."),
+                    format!("<@{opener_id}> {}", notice.opening_text()),
                     json!([
                         {"type":2,"style":2,"label":"Claim","custom_id":TICKET_CLAIM_ID},
                         {"type":2,"style":4,"label":"Close","custom_id":TICKET_CLOSE_ID},
@@ -404,7 +415,7 @@ impl ActionExecutor {
         .body(bytes)
         .build()
         .map_err(|e| DiscordError::Rejected(format!("build: {e}")))?;
-        let res = self.call_once_raw_paced(req, &[200, 201]).await?;
+        let mut res = self.call_once_raw_paced(req, &[200, 201]).await?;
         let doc = ticket_json(&res)?;
         let id = doc
             .get("id")
@@ -412,6 +423,7 @@ impl ActionExecutor {
             .ok_or_else(|| DiscordError::Unavailable("ticket message omitted id".into()))?;
         snowflake::<MessageMarker>(id)
             .map_err(|_| DiscordError::Unavailable("invalid ticket message id".into()))?;
+        res.complete().await;
         Ok(id.to_owned())
     }
 }

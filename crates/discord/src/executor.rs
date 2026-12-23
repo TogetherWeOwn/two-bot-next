@@ -2153,9 +2153,9 @@ impl ActionExecutor {
         &self,
         request: Result<Request, DiscordError>,
     ) -> Result<(), DiscordError> {
-        self.call_once_raw_paced(request?, &[200, 204])
-            .await
-            .map(|_| ())
+        let mut res = self.call_once_raw_paced(request?, &[200, 204]).await?;
+        res.complete().await;
+        Ok(())
     }
 
     async fn preflight_reward_revokes(
@@ -3452,7 +3452,9 @@ impl ActionExecutor {
         components: &[serde_json::Value],
     ) -> Result<(), DiscordError> {
         let req = Self::update_message_request(channel_id, message_id, content, components)?;
-        self.call_once_raw_paced(req, &[200]).await?;
+        let mut res = self.call_once_raw_paced(req, &[200]).await?;
+        mutation_receipt_id(&res.body)?;
+        res.complete().await;
         Ok(())
     }
 

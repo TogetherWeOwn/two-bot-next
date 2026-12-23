@@ -86,10 +86,13 @@ impl TestDb {
             .connect_with(options.options([("search_path", schema.clone())]))
             .await
             .unwrap();
-        sqlx::raw_sql(include_str!("../../cutover/migrations/0210_tickets.sql"))
-            .execute(&pool)
-            .await
-            .unwrap();
+        sqlx::raw_sql(concat!(
+            include_str!("../../cutover/migrations/0210_tickets.sql"),
+            include_str!("../../cutover/migrations/0514_ticket_transcript_notice.sql")
+        ))
+        .execute(&pool)
+        .await
+        .unwrap();
         Self {
             pool,
             admin,
