@@ -1,0 +1,20 @@
+run	event	change	elapsed s	runner s	Build and Typecheck	Changes	Check	Lint	Rust lint and build	Test	container smoke	migration safety	test 1	test 2	test 3	worker check
+51215368607	push	lab: bot on 83ddd3cc1	493	1367		4	2	75	285	468	440	11				82
+51216426905	push	lab: bot on 8110ad0bb	1125	1996	220	5	4	192		1096	381	14				84
+51216949012	push	lab: bot on 83ddd3cc1	428	1203		3	3	68	274	373	402	14				66
+51217018074	push	lab: bot on 8110ad0bb	1027	1919	164	5	3	221		999	410	13				104
+51218406232	push	lab: bot on 8110ad0bb	1020	1875	225	10	3	200		987	328	14				108
+51218471890	push	lab: bot on 83ddd3cc1	582	1382		7	3	76	305	553	347	12				79
+51219832135	push	lab: bot on 83ddd3cc1	485	1259		5	4	71	212	457	437	10				63
+51219898226	push	lab: bot on 8110ad0bb	1164	2061	225	4	3	206		1135	368	9				111
+51221251607	push	lab: bot on 8110ad0bb	878	1821	206	6	2	256		849	387	11				104
+51221314903	push	lab: bot on 83ddd3cc1	473	1243		7	3	67	268	444	377	10				67
+51213599065	push	lab: bot on 8110ad0bb --cold none-3468a	959	2239	360	5	2	397		935	426	10				104
+51221412697	push	lab: bot on 83ddd3cc1 --cold none-3468b	671	1694		4	2	69	475	644	413	10				77
+51224108959	push	lab: script on 8110ad0bb	862	1825	189	4	3	264		836	434	11				84
+51224149826	push	lab: script on 83ddd3cc1	87	157		5	4	67				11				70
+51224194880	push	lab: script on 83ddd3cc1	83	146		4	3	66				11				62
+51223843845	push	lab: page on 8110ad0bb	378	839		3	3	361			364	12				96
+51223890795	push	lab: page on 83ddd3cc1	543	942		4	2	66	266	516		13				75
+51213583091	push	lab: new test job from an empty cache, stores one	553	547									547			
+51215351057	push	lab: six programs at a time, warm	505	1297									438	497	362	
