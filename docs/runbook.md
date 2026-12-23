@@ -3194,9 +3194,10 @@ activity keeps counting until the server owner decides.
    `/privacy opt-out` does today. Without `--actor` and `--execute` it only shows the state.
 
    ```sh
-   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER"
    cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
-     --actor operator:owner-approved --execute
+     --allow-live-guild
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --actor operator:owner-approved --execute --allow-live-guild
    ```
 
 4. Tell the member. `/privacy status` then shows them as opted out.
