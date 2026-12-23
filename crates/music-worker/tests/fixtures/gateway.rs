@@ -3,7 +3,13 @@
 //! with the matching voice-state and voice-server updates that point at a
 //! local voice server.
 
-use std::time::Duration;
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
@@ -22,6 +28,7 @@ pub struct Gateway {
     listener: TcpListener,
     /// `ws://` URL for `ConfigBuilder::proxy_url`.
     pub url: String,
+    pub sign_ins: Arc<AtomicUsize>,
 }
 
 /// How the gateway answers voice-state commands.
@@ -40,13 +47,21 @@ pub enum After {
     SilentLeave,
     /// Drop the connection shortly after the join, then accept the resume.
     Drop,
+    /// Close the first connection once it has signed in, then accept another.
+    CloseIdle,
+    /// Accept another connection when the first one ends without a join.
+    AcceptAgain,
 }
 
 impl Gateway {
     pub async fn bind() -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
-        Self { listener, url }
+        Self {
+            listener,
+            url,
+            sign_ins: Arc::default(),
+        }
     }
 
     /// Serve the shard until it closes. Returns the voice-state commands the
@@ -75,6 +90,10 @@ impl Gateway {
                 }
             };
             let Some(Ok(message)) = message else {
+                if after == After::AcceptAgain && joins.is_empty() {
+                    ws = self.accept().await;
+                    continue;
+                }
                 return joins;
             };
             let Some(text) = message.as_text() else {
@@ -86,7 +105,15 @@ impl Gateway {
                     let ack = json!({"op": 11, "d": null}).to_string();
                     ws.send(Message::text(ack)).await.unwrap();
                 }
-                Some(2) => dispatch(&mut ws, &mut sequence, "READY", ready(&self.url)).await,
+                Some(2) => {
+                    dispatch(&mut ws, &mut sequence, "READY", ready(&self.url)).await;
+                    let first = self.sign_ins.fetch_add(1, Ordering::Relaxed) == 0;
+                    if first && after == After::CloseIdle {
+                        let close = Message::close(Some(CloseCode::try_from(4000).unwrap()), "");
+                        let _ = ws.send(close).await;
+                        ws = self.accept().await;
+                    }
+                }
                 Some(6) => dispatch(&mut ws, &mut sequence, "RESUMED", Value::Null).await,
                 Some(4) => {
                     let channel = command["d"]["channel_id"].as_str();

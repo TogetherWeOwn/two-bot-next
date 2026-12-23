@@ -511,6 +511,79 @@ async fn gateway_joins_self_deafened_plays_and_confirms_the_leave() {
     assert_eq!(run.joins, [Some(7), None]);
 }
 
+struct Standby {
+    accept: tokio::sync::oneshot::Sender<()>,
+    ready: tokio::task::JoinHandle<Result<gateway::SignedIn, Failure>>,
+    sign_ins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    joins: tokio::task::JoinHandle<Vec<Option<u64>>>,
+}
+
+impl Standby {
+    async fn signed_in(after: After) -> Self {
+        use two_bot_core::Secret;
+        use voice_server::Step::*;
+        music_worker_dave::use_fixture().unwrap();
+        let voice = voice_server::VoiceServer::bind().await;
+        let discord = gateway_server::Gateway::bind().await;
+        let config = gateway::config(&Secret::new("token".into())).proxy_url(discord.url.clone());
+        let sign_ins = discord.sign_ins.clone();
+        let joins = tokio::spawn(discord.run(voice.endpoint.clone(), after));
+        let script = voice_server::keyed(voice.ready(), [Frames(6), Until]);
+        tokio::spawn(voice.run(script));
+        let (accept, accepted) = tokio::sync::oneshot::channel();
+        let ready = tokio::spawn(gateway::standby(config.build(), accepted));
+        let standby = Self {
+            accept,
+            ready,
+            sign_ins,
+            joins,
+        };
+        while standby.sign_ins() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        standby
+    }
+
+    fn sign_ins(&self) -> usize {
+        self.sign_ins.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    async fn play(self) -> (usize, Vec<Option<u64>>) {
+        self.accept.send(()).unwrap();
+        let ready = async { self.ready.await.unwrap() };
+        let mut frames = std::iter::once(voice::Frame::Audio(vec![1, 2, 3]));
+        let next = |_| frames.next().unwrap_or(voice::Frame::End);
+        let (guild, channel) = (gateway_server::GUILD, gateway_server::CHANNEL);
+        let played = gateway::run(ready, guild, channel, next, &mut Stats::default(), false).await;
+        assert_eq!(format!("{played:?}"), "Ok(1)");
+        let sign_ins = self.sign_ins.load(std::sync::atomic::Ordering::Relaxed);
+        (sign_ins, self.joins.await.unwrap())
+    }
+}
+
+#[tokio::test]
+async fn a_player_signs_in_early_but_joins_only_once_a_command_is_accepted() {
+    let refused = Standby::signed_in(After::Nothing).await;
+    drop(refused.accept);
+    assert!(refused.ready.await.unwrap().is_err());
+    assert_eq!(refused.joins.await.unwrap(), []);
+
+    let accepted = Standby::signed_in(After::Nothing).await;
+    assert_eq!(accepted.play().await, (1, vec![Some(7), None]));
+}
+
+#[tokio::test]
+async fn a_player_that_lost_its_early_sign_in_signs_in_again_and_plays() {
+    let recovers = async |after| {
+        let standby = Standby::signed_in(after).await;
+        // Twilight holds a second sign-in back for five seconds, past the test's deadline.
+        tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
+        assert_eq!(standby.sign_ins(), 1, "it waits for a command");
+        assert_eq!(standby.play().await, (2, vec![Some(7), None]));
+    };
+    tokio::join!(recovers(After::CloseIdle), recovers(After::AcceptAgain));
+}
+
 #[tokio::test]
 async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
     use voice_server::Step::*;
