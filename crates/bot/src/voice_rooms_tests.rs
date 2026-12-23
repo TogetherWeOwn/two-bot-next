@@ -308,6 +308,7 @@ struct Store {
     /// that pin ordering against the Discord and persist calls.
     trace_claims: bool,
     creators_error: Option<StoreError>,
+    creators_delay: Arc<Mutex<Option<Duration>>>,
     /// Single-row creator reads: the join-path read-through must skip known
     /// creators, rooms, halted workers and already-missed channels.
     creator_for_reads: Arc<AtomicU64>,
@@ -377,6 +378,7 @@ impl Store {
             bind_errors: Mutex::new(VecDeque::new()),
             trace_claims: false,
             creators_error: None,
+            creators_delay: Arc::new(Mutex::new(None)),
             creator_for_reads: Arc::new(AtomicU64::new(0)),
             creator_for_error: None,
             creator_for_delay: None,
@@ -391,6 +393,10 @@ impl Store {
 
 impl RoomPersistence for Store {
     async fn creators(&self, _: u64) -> Result<Vec<CreatorChannel>, StoreError> {
+        let delay = *self.creators_delay.lock().unwrap();
+        if let Some(delay) = delay {
+            tokio::time::sleep(delay).await;
+        }
         match self.creators_error {
             Some(error) => Err(error),
             None => Ok(self.creators.lock().unwrap().clone()),
@@ -9600,6 +9606,136 @@ async fn reload_creators_converges_after_a_gateway_reconnect() {
         worker.creators.contains_key(&201),
         "a gateway reconnect must merge rows written while down"
     );
+}
+
+struct RestedActor {
+    live: LiveGuild,
+    http: Arc<Http>,
+    creators_delay: Arc<Mutex<Option<Duration>>>,
+    inbox: mpsc::UnboundedSender<ActorCommand>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl RestedActor {
+    async fn start(http: Http) -> Self {
+        let (live, store, _, _) = fixture();
+        let creators_delay = Arc::clone(&store.creators_delay);
+        let mut worker = GuildRoomWorker::load(live.clone(), store, http)
+            .await
+            .unwrap();
+        let http = Arc::clone(&worker.http);
+        let (inbox, commands) = mpsc::unbounded_channel();
+        let task = tokio::spawn(async move {
+            run_actor(&mut worker, commands, Duration::from_millis(250)).await;
+        });
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        Self {
+            live,
+            http,
+            creators_delay,
+            inbox,
+            task,
+        }
+    }
+
+    fn join_creator(&self) {
+        let ticket = self
+            .live
+            .voice_update(MEMBER, Some(CREATOR), Some(false))
+            .expect("ticket for a joined channel");
+        self.inbox
+            .send(ActorCommand::Join {
+                ticket,
+                display: "new room".to_owned(),
+                seed: 7,
+                created_at: NOW.to_owned(),
+                received: tokio::time::Instant::now(),
+            })
+            .unwrap();
+    }
+
+    async fn gauge_refreshes_in(&self, window: Duration) -> usize {
+        let before = self.http.republish_calls.load(Ordering::Relaxed);
+        tokio::time::sleep(window).await;
+        self.http.republish_calls.load(Ordering::Relaxed) - before
+    }
+
+    async fn stop(self) {
+        drop(self.inbox);
+        self.task.await.unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_idle_voice_actor_rests_and_a_join_behind_a_burst_still_gets_a_room_at_once() {
+    let trace = Trace::default();
+    let actor = RestedActor::start(Http::new(trace.clone())).await;
+
+    let refreshes = actor.gauge_refreshes_in(Duration::from_secs(607)).await;
+    assert!(
+        (20..=90).contains(&refreshes),
+        "{refreshes} gauge refreshes in ten idle minutes"
+    );
+
+    for member_id in 0..u64::from(VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS) {
+        let display = "just talking".to_owned();
+        actor
+            .inbox
+            .send(ActorCommand::Display { member_id, display })
+            .unwrap();
+    }
+    let joined = tokio::time::Instant::now();
+    actor.join_creator();
+    while !trace.lock().unwrap().contains(&"move:300:500".to_owned()) {
+        assert!(joined.elapsed() < Duration::from_millis(250), "join waited");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    actor.live.voice_update(MEMBER, Some(500), Some(false));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    actor.live.voice_update(MEMBER, None, Some(false));
+    actor.inbox.send(ActorCommand::Reconcile).unwrap();
+    let deleted = || trace.lock().unwrap().contains(&"delete:500".to_owned());
+    tokio::time::sleep(EMPTY_ROOM_GRACE - Duration::from_secs(1)).await;
+    assert!(!deleted(), "the room went before its grace ended");
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    assert!(deleted(), "the empty room outlived its grace");
+    actor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_voice_write_stuck_after_a_rest_still_trips_the_watchdog() {
+    let http = Http::new(Trace::default());
+    http.move_errors
+        .lock()
+        .unwrap()
+        .push_back(RoomHttpError::RateLimited {
+            retry_after_ms: 600_000,
+            global: true,
+        });
+    let actor = RestedActor::start(http).await;
+    let stuck_before = global_series("two_bot_voice_watchdog_stucks_total");
+    actor.join_creator();
+    let refreshes = actor.gauge_refreshes_in(Duration::from_secs(121)).await;
+    assert!(
+        refreshes >= 2 * 4 * 120,
+        "actor and watchdog both refresh four times a second, saw {refreshes}"
+    );
+    assert!(global_series("two_bot_voice_watchdog_stucks_total") > stuck_before);
+    actor.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_store_read_that_hangs_during_a_rest_wakes_the_watchdog() {
+    let actor = RestedActor::start(Http::new(Trace::default())).await;
+    *actor.creators_delay.lock().unwrap() = Some(Duration::from_secs(3_600));
+    tokio::time::sleep(Duration::from_millis(CREATORS_REFRESH_INTERVAL_MS + 30_000)).await;
+    let refreshes = actor.gauge_refreshes_in(Duration::from_secs(60)).await;
+    assert!(
+        refreshes >= 4 * 59,
+        "the watchdog refreshes four times a second while a read hangs, saw {refreshes}"
+    );
+    actor.task.abort();
 }
 
 #[tokio::test(start_paused = true)]

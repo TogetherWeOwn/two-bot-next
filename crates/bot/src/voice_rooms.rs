@@ -5745,6 +5745,19 @@ impl<S: RoomPersistence, H: RoomWrites> GuildRoomWorker<S, H> {
             || !self.status_in_flight.is_empty()
     }
 
+    fn is_resting(&self) -> bool {
+        let live = self.live.read_state();
+        !self.halted
+            && live.ready
+            && live.generation == self.creators_generation
+            && !self.creators_refresh_due
+            && self.rooms.is_empty()
+            && self.compensation_reservations.is_empty()
+            && self.active_votes.is_empty()
+            && self.kick_audit.is_empty()
+            && !self.has_pending_dispatch()
+    }
+
     /// Executes at most one write, releasing the guild lane on every outcome.
     /// `now_ms` is a monotonic actor clock, not a wall-clock timestamp.
     pub async fn dispatch_one(&mut self, now_ms: u64) -> bool {
@@ -9401,6 +9414,8 @@ struct ActorLimits {
     halt_reprobe_interval: Duration,
     /// Timeout for one halt re-probe.
     halt_probe_timeout: Duration,
+    rest_after: Duration,
+    resting_tick: Duration,
 }
 
 impl Default for ActorLimits {
@@ -9410,6 +9425,8 @@ impl Default for ActorLimits {
             watchdog_stuck_after: Duration::from_secs(120),
             halt_reprobe_interval: Duration::from_secs(60),
             halt_probe_timeout: Duration::from_secs(10),
+            rest_after: Duration::from_secs(30),
+            resting_tick: Duration::from_secs(15),
         }
     }
 }
@@ -9732,6 +9749,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
         stall: Arc::downgrade(&stall),
     };
     let stop_watchdog = Arc::new(AtomicBool::new(false));
+    let (resting, mut watchdog_resting) = tokio::sync::watch::channel(false);
+    let mut last_active = tokio::time::Instant::now();
     let watchdog = {
         let weak = Arc::downgrade(&stall);
         let stop = Arc::clone(&stop_watchdog);
@@ -9747,6 +9766,10 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 let Some(stall) = weak.upgrade() else { break };
                 stall.observe(stuck_after, &mut last_fire);
+                drop(stall);
+                if watchdog_resting.wait_for(|resting| !resting).await.is_err() {
+                    break;
+                }
             }
         })
     };
@@ -9800,6 +9823,10 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
             command = inbox.recv(), if consecutive_inbox_turns < VOICE_ACTOR_MAX_CONSECUTIVE_INBOX_TURNS => {
                 let Some(command) = command else { break };
                 backpressure.release_for(&command);
+                last_active = tokio::time::Instant::now();
+                if resting.send_replace(false) {
+                    timer.reset_immediately();
+                }
                 let now_ms = start
                     .elapsed()
                     .as_millis()
@@ -9858,6 +9885,7 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
             }
             _ = timer.tick() => {
+                resting.send_replace(false);
                 let now_ms = start.elapsed().as_millis().min(u128::from(u64::MAX)) as u64;
                 publish_voice_gauges(worker, generation, now_ms);
                 let now = tokio::time::Instant::now();
@@ -9946,6 +9974,14 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                 }
                 dispatch_budget = 8;
                 consecutive_inbox_turns = 0;
+                let now = tokio::time::Instant::now();
+                if !worker.is_resting() {
+                    last_active = now;
+                }
+                if now.saturating_duration_since(last_active) >= limits.rest_after {
+                    timer.reset_after(limits.resting_tick);
+                    resting.send_replace(true);
+                }
             }
             _ = tokio::task::yield_now(), if dispatch_ready => {
                 dispatch_budget = 8;
