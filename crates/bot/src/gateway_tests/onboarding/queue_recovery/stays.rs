@@ -1,5 +1,7 @@
-//! Jobs an earlier version stored, which do not say when their stay began.
+//! Stored jobs of members who left or came back since, or who have no proof of
+//! their stay.
 
+use super::restart::{joins, leaves};
 use super::*;
 
 /// Later than the rejoin: a job that Discord held back until then.
@@ -124,11 +126,11 @@ async fn onboarding_queue_goodbye_without_a_member_is_not_sent() {
     bench.finish(result).await;
 }
 
-/// Discord leaves the join time out. Then only a proven join tells which stay the
-/// member is in.
+/// Discord leaves the join time out. Then nothing tells which stay the member is
+/// in.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_old_welcome_without_any_join_time_needs_a_record() {
+async fn onboarding_queue_welcome_needs_a_join_time_from_discord() {
     let bench = Bench::new().await;
     let result = bounded(async {
         let (current, ended, unknown, unproven) = (MEMBER, MEMBER + 1, MEMBER + 2, MEMBER + 3);
@@ -156,8 +158,66 @@ async fn onboarding_queue_old_welcome_without_any_join_time_needs_a_record() {
         for seq in 2..=6 {
             assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
         }
-        assert_eq!(bench.welcomed(), [current]);
-        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await, [current]);
+        assert!(bench.welcomed().is_empty(), "{:?}", bench.welcomed());
+        assert!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.is_empty());
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// An earlier version stored the welcome without the proof of the stay. The member
+/// may have opted out and in again since, or a restore may have brought the record
+/// back, and nothing says so. Discord's join time matches the record.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_welcome_from_an_earlier_version_is_not_sent() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        for n in 0..2 {
+            let (seq, member) = (n + 2, MEMBER + n);
+            bench.store_join(seq, member, JOINED_AT, RECEIPT_AT).await;
+            bench.world().here.insert(member, JOINED_AT);
+        }
+        sqlx::query("UPDATE gateway_onboarding_jobs SET payload = $1 WHERE seq = 2")
+            .bind(welcome(MEMBER).durable_payload().unwrap())
+            .execute(bench.db.pool())
+            .await
+            .unwrap();
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(4)).await;
+        for seq in 2..=3 {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        assert_eq!(bench.welcomed(), [MEMBER + 1], "only the one with proof");
+
+        leaves(&bench, &ws).await;
+        joins(&bench, &ws).await;
+        assert_eq!(bench.welcomed(), [MEMBER + 1, MEMBER]);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// Discord sometimes sends a join two or three times, and each time says about 0.4
+/// seconds more (discord-api-docs issue 3377). The last one counts.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_join_that_discord_repeats_brings_one_welcome_and_one_goodbye() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let last = JOINED_AT + 800;
+        bench.world().here.insert(MEMBER, last);
+        let (ws, runner) = bench.start().await;
+        for (seq, joined_at) in [(2, JOINED_AT), (3, JOINED_AT + 400), (4, last)] {
+            ws.send(join(seq, MEMBER, joined_at)).await;
+        }
+        for seq in 2..=4 {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        assert_eq!(bench.welcomed(), [MEMBER]);
+        assert_eq!(leaves(&bench, &ws).await, 1);
         runner.stop().await;
     })
     .await;

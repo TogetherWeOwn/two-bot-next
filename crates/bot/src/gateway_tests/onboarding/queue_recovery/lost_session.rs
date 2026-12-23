@@ -26,13 +26,21 @@ enum Session {
 /// One process. It resumes a saved session on one socket, and begins a new one
 /// on the other.
 async fn run(bench: &Bench, resume: &str, identify: &str) -> Runner {
+    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
+    run_with(bench, bench.runtime(executor), resume, identify).await
+}
+
+async fn run_with(
+    bench: &Bench,
+    runtime: OnboardingRuntime,
+    resume: &str,
+    identify: &str,
+) -> Runner {
     sqlx::query("UPDATE gateway_sessions SET resume_url = $1")
         .bind(resume)
         .execute(bench.db.pool())
         .await
         .unwrap();
-    let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
-    let runtime = bench.runtime(executor);
     let store = bench.store();
     let saved = load_boot_session(&store).await.unwrap();
     let shard = transport::test_shard(saved.as_ref(), identify, None).unwrap();
@@ -96,11 +104,15 @@ pub(super) async fn wait_too_long(bench: &Bench) {
 
 /// Begin the next session, with a server that lists the member or does not.
 async fn begin_the_next_session(bench: &Bench, ws: &GatewayFixture, member_since: Option<i64>) {
+    describe_the_next_session(ws, member_since).await;
+    in_the_next_session(bench).await;
+}
+
+async fn describe_the_next_session(ws: &GatewayFixture, member_since: Option<i64>) {
     let mut begins = ready(&ws.mock.url, NEXT_SESSION);
     begins["d"]["guilds"] = json!([{"id":server().to_string(),"unavailable":true}]);
     ws.send(begins).await;
     ws.send(snapshot(2, member_since)).await;
-    in_the_next_session(bench).await;
 }
 
 /// One start after the bot was away. Discord replays what the bot `missed` if it
@@ -450,17 +462,195 @@ async fn onboarding_queue_queued_welcome_survives_a_lost_session() {
     }
 }
 
-/// While the bot misses nothing, the record says which stay it is.
+/// Before Discord replays what the bot missed, nothing says that it missed a leave
+/// and a rejoin. So only the same join time counts, also in a resumed session.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_queued_welcome_of_a_proven_stay_allows_for_an_odd_time() {
-    for (answer, due) in [
-        (Answer::WithinASecond, 1),
-        (Answer::NoTime, 1),
-        (Answer::AMinuteLater, 0),
-    ] {
-        let sent = welcomes_from_the_queue(Session::Resumed, answer, false).await;
-        assert_eq!(sent, due, "{answer:?}");
+async fn onboarding_queue_queued_welcome_in_a_resumed_session_needs_the_same_join_time() {
+    let mut sent = vec![];
+    for answer in [Answer::WithinASecond, Answer::AMinuteLater, Answer::NoTime] {
+        for deleted in [false, true] {
+            if welcomes_from_the_queue(Session::Resumed, answer, deleted).await > 0 {
+                sent.push(format!("{answer:?} deleted: {deleted}"));
+            }
+        }
+    }
+    assert!(sent.is_empty(), "welcomes without proof: {sent:#?}");
+}
+
+/// The member left and came back within a second, and the bot has yet to hear of
+/// it. The queue works on their first welcome meanwhile.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_replayed_rejoin_brings_the_only_welcome() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        let first = now_millis_for_test() + 1;
+        bench.world().here.insert(MEMBER, first);
+        bench.world().refuse_posts = true;
+        let (ws, runner) = bench.start().await;
+        ws.send(join(2, MEMBER, first)).await;
+        failure(runner).await;
+        drop(ws);
+        let refused = bench.welcomed().len();
+        bench.world().refuse_posts = false;
+
+        let latest = first + WITHIN_A_SECOND;
+        bench.world().here.insert(MEMBER, latest);
+        let (ws, runner) = bench.start().await;
+        // The first event of the replay opens the queue. It is about someone else.
+        ws.send(left(3, MEMBER + 1)).await;
+        for (seq, attempts) in [(2, 2), (3, 1)] {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), attempts));
+        }
+        let early = bench.welcomed().len() - refused;
+        ws.send(left(4, MEMBER)).await;
+        ws.send(join(5, MEMBER, latest)).await;
+        for seq in 4..=5 {
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+        }
+        let sent = (early, bench.welcomed().len() - refused, bench.goodbyes());
+        assert_eq!(sent, (0, 1, 0), "early, all welcomes, goodbyes");
+        assert_eq!(leaves(&bench, &ws).await, 1);
+        runner.stop().await;
+        next_start_sends_nothing_more(&bench).await;
+        assert_eq!(bench.welcomed().len(), refused + 1);
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// Which try of the queue meets the end of the session.
+#[derive(Clone, Copy, Debug)]
+enum Try {
+    First,
+    /// The send lane was busy, and the same process tries again.
+    AfterABusyLane,
+    /// Discord refused the message, and the next process tries again.
+    AfterARestart,
+}
+
+/// Discord ends the session, and the queue works on a welcome before the bot could
+/// save that. The member may be in another stay by then. Returns the welcomes and
+/// goodbyes about the stay that the bot did not see begin, or did not see last.
+async fn sent_before_the_end_is_saved(
+    attempt: Try,
+    answer: Answer,
+    listed: bool,
+) -> (usize, usize) {
+    let bench = Bench::new().await;
+    let mut sent = (0, 0);
+    let result = bounded(async {
+        let first = now_millis_for_test() + 1;
+        bench.world().here.insert(MEMBER, first);
+        if matches!(attempt, Try::AfterARestart) {
+            bench.world().refuse_posts = true;
+            let (ws, runner) = bench.start().await;
+            ws.send(join(2, MEMBER, first)).await;
+            failure(runner).await;
+            drop(ws);
+            bench.world().refuse_posts = false;
+        }
+        let refused = bench.welcomed().len();
+        let (busy, pause_at) = match attempt {
+            Try::AfterABusyLane => (WELCOME_REQUESTS - 1..WELCOME_REQUESTS, WELCOME_REQUESTS - 1),
+            // Right before Discord says who the member is.
+            Try::First | Try::AfterARestart => (0..0, WELCOME_REQUESTS - 2),
+        };
+        let (runtime, lane) = lane_with(&bench, busy, pause_at);
+        let (mut old, mut next) = (gateway(true).await, gateway(true).await);
+        let runner = run_with(&bench, runtime, &old.mock.url, &next.mock.url).await;
+        assert_eq!(old.mock.authentication().await["op"], 6);
+        if matches!(attempt, Try::AfterARestart) {
+            old.send(resumed(3)).await;
+            saved(&bench, 3).await;
+        } else {
+            old.send(join(2, MEMBER, first)).await;
+        }
+        lane.reached.notified().await;
+
+        // The bot can read its saved session, and cannot change it.
+        let mut unsaved = bench.db.pool().begin().await.unwrap();
+        sqlx::query("SELECT FROM gateway_sessions FOR UPDATE")
+            .execute(&mut *unsaved)
+            .await
+            .unwrap();
+        let here_since = match answer {
+            Answer::SameJoin | Answer::NoTime => first,
+            Answer::WithinASecond => first + WITHIN_A_SECOND,
+            Answer::AMinuteLater => first + A_MINUTE,
+        };
+        {
+            let mut world = bench.world();
+            world.hide_join_times = matches!(answer, Answer::NoTime);
+            world.here.insert(MEMBER, here_since);
+        }
+        old.send(json!({"op":9,"d":false})).await;
+        assert_eq!(next.mock.authentication().await["op"], 2);
+        describe_the_next_session(&next, listed.then_some(here_since)).await;
+        lane.resume.notify_one();
+        bench.settled(2).await;
+        let saved_session = bench.store().load().await.unwrap().unwrap().session_id;
+        assert_eq!(saved_session, SESSION, "the end is not saved yet");
+        unsaved.rollback().await.unwrap();
+        in_the_next_session(&bench).await;
+
+        opens_the_picker(&bench).await;
+        let goodbyes = leaves(&bench, &next).await;
+        let welcomes = bench.welcomed().len();
+        sent = (welcomes - refused, goodbyes);
+
+        bench.world().hide_join_times = false;
+        joins(&bench, &next).await;
+        assert_eq!(leaves(&bench, &next).await, goodbyes + 1, "one goodbye");
+        assert_eq!(bench.welcomed().len(), welcomes + 1, "one welcome");
+        runner.stop().await;
+        next_start_sends_nothing_more(&bench).await;
+        assert_eq!(bench.welcomed().len(), welcomes + 1);
+    })
+    .await;
+    bench.finish(result).await;
+    sent
+}
+
+async fn nothing_is_sent_before_the_end_is_saved(attempt: Try) {
+    let mut sent = vec![];
+    for answer in [Answer::WithinASecond, Answer::AMinuteLater, Answer::NoTime] {
+        for listed in [false, true] {
+            let case = sent_before_the_end_is_saved(attempt, answer, listed).await;
+            if case != (0, 0) {
+                sent.push(format!("{answer:?}, listed: {listed}, sent: {case:?}"));
+            }
+        }
+    }
+    assert!(sent.is_empty(), "welcomes and goodbyes: {sent:#?}");
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_unsaved_end_of_a_session_brings_no_welcome() {
+    nothing_is_sent_before_the_end_is_saved(Try::First).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_unsaved_end_of_a_session_brings_no_welcome_after_a_busy_lane() {
+    nothing_is_sent_before_the_end_is_saved(Try::AfterABusyLane).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_unsaved_end_of_a_session_brings_no_welcome_after_a_restart() {
+    nothing_is_sent_before_the_end_is_saved(Try::AfterARestart).await;
+}
+
+/// Discord says that the member is in the stay that the bot saw begin.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_unsaved_end_of_a_session_keeps_the_welcome_of_the_same_stay() {
+    for attempt in [Try::First, Try::AfterABusyLane, Try::AfterARestart] {
+        let sent = sent_before_the_end_is_saved(attempt, Answer::SameJoin, true).await;
+        assert_eq!(sent, (1, 0), "{attempt:?}");
     }
 }
 
