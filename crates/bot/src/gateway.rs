@@ -1997,14 +1997,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let generation = Arc::new(AtomicU64::new(0));
     let generation_wake = Arc::new(tokio::sync::Notify::new());
     let checkpoint_failures = Arc::new(AtomicU64::new(0));
-    let saved = crate::logging::time_startup(
+    let (saved, on_record) = crate::logging::time_startup(
         "checkpoint_runner_state",
         checkpoint_io(
             &state,
             &generation,
             &checkpoint_failures,
             CHECKPOINT_IO_MAX,
-            store.load(),
+            async { Ok((store.load().await?, store.limits_replay_to().await?)) },
         ),
     )
     .await?;
@@ -2117,6 +2117,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             seeding_tick,
             activity_tick,
             Vec::new(),
+            on_record.map(|on_record| crate::gateway_replay::LimitedReplay { on_record }),
         ),
         move |(
             mut shard,
@@ -2129,6 +2130,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
             mut seeding_tick,
             mut activity_tick,
             mut activity,
+            mut limited_replay,
         )| {
             let state = Arc::clone(&receive_state);
             let generation = Arc::clone(&receive_generation);
@@ -2324,6 +2326,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         if missed > 0 || !same_session {
                             crate::roster_watch::RosterWatch::global().mark_dirty();
                             disconnect_live(live.as_deref()).await;
+                        }
+                        if !same_session || header.t.as_deref() == Some("RESUMED") {
+                            limited_replay = None;
+                        }
+                        if limited_replay.as_ref().is_some_and(|replay| !replay.takes(&text)) {
+                            crate::roster_watch::RosterWatch::global().mark_dirty();
+                            received = Some(checkpoint.clone());
+                            let unverified = liveness.covered();
+                            return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified)));
                         }
                         let was_empty = activity.is_empty();
                         if header.t.as_deref().is_some_and(|kind|
@@ -2572,6 +2583,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     seeding_tick,
                     activity_tick,
                     activity,
+                    limited_replay,
                 );
                 match work {
                     Ok(Some(work)) => Some((work, next)),
@@ -2719,6 +2731,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             store.unverify(),
                         ))?;
                     }
+                    let resumed = dispatch
+                        .as_ref()
+                        .is_some_and(|dispatch| matches!(dispatch.event, Event::Resumed));
                     let rebuild_snapshot = committed.is_some();
                     let replay_cursor = restart_replay.as_ref().map(|_| checkpoint.clone());
                     let result = apply_dispatch(
@@ -2752,6 +2767,15 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         tracing::dispatcher::with_default(&dispatch_subscriber, || {
                             replay.committed(&cursor, rebuild_snapshot);
                         });
+                    }
+                    if resumed && result.is_ok() {
+                        return handle.block_on(checkpoint_io(
+                            &worker_state,
+                            &generation,
+                            &checkpoint_failures,
+                            deadline,
+                            store.end_limited_replay(),
+                        ));
                     }
                     result
                 }

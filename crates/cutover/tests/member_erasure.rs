@@ -503,11 +503,14 @@ async fn requested_deletion_takes_them_within_72_hours() {
     db.close().await.unwrap();
 }
 
-async fn saved_sessions(pool: &PgPool) -> Vec<(String, i32)> {
-    sqlx::query_as("SELECT guild_id, shard_id FROM gateway_sessions ORDER BY 1, 2")
-        .fetch_all(pool)
-        .await
-        .unwrap()
+/// Each saved session, and whether nothing vouches for it.
+async fn saved_sessions(pool: &PgPool) -> Vec<(String, i32, bool)> {
+    sqlx::query_as(
+        "SELECT guild_id, shard_id, verified_checkpoint IS NULL FROM gateway_sessions ORDER BY 1, 2",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap()
 }
 
 fn session(id: &str, sequence: u64) -> GatewaySession {
@@ -520,9 +523,9 @@ fn session(id: &str, sequence: u64) -> GatewaySession {
 }
 
 /// Discord sends a resumed session what the bot missed, also what happened
-/// before the erasure. Without the saved session the next start gets none of it.
+/// before the erasure. The next start has to know that.
 #[tokio::test]
-async fn erasure_ends_the_saved_gateway_sessions_of_its_server() {
+async fn erasure_limits_the_replay_of_its_server() {
     let Some(db) = database().await else { return };
     for (guild, shard) in [(GUILD, 0), (GUILD, 1), ("1", 0)] {
         GatewaySessionStore::new(db.pool().clone(), guild.into(), shard)
@@ -530,28 +533,31 @@ async fn erasure_ends_the_saved_gateway_sessions_of_its_server() {
             .await
             .unwrap();
     }
-    let all: [(String, i32); 3] = [("1".into(), 0), (GUILD.into(), 0), (GUILD.into(), 1)];
+    let all = |limited| {
+        [("1", 0, false), (GUILD, 0, limited), (GUILD, 1, limited)]
+            .map(|(guild, shard, limited)| (guild.to_owned(), shard, limited))
+    };
     let erase = |mode| erase_member(db.pool(), GUILD, USER, mode);
     let execute = ErasureMode::Execute { actor: ACTOR };
 
     erase(ErasureMode::DryRun).await.unwrap();
-    assert_eq!(saved_sessions(db.pool()).await, all, "a dry run");
+    assert_eq!(saved_sessions(db.pool()).await, all(false), "a dry run");
     let deny = "ALTER TABLE member_erasure_audit ADD CONSTRAINT deny CHECK (false) NOT VALID";
     sqlx::query(deny).execute(db.pool()).await.unwrap();
     assert!(erase(execute).await.is_err());
-    assert_eq!(saved_sessions(db.pool()).await, all, "a failed erasure");
+    assert_eq!(saved_sessions(db.pool()).await, all(false), "a failed one");
     let allow = "ALTER TABLE member_erasure_audit DROP CONSTRAINT deny";
     sqlx::query(allow).execute(db.pool()).await.unwrap();
 
     erase(execute).await.unwrap();
-    assert_eq!(saved_sessions(db.pool()).await, all[..1], "the erasure");
+    assert_eq!(saved_sessions(db.pool()).await, all(true), "the erasure");
     db.close().await.unwrap();
 }
 
-/// A bot that ran through the erasure still holds the old session in memory.
-/// It must not save it again, nor anything that it received from it.
+/// A bot that ran through the erasure may hold events from before it. It must not
+/// save them, also if it has begun another session since.
 #[tokio::test]
-async fn running_bot_does_not_bring_back_a_session_that_an_erasure_ended() {
+async fn running_bot_saves_nothing_after_an_erasure() {
     let Some(db) = database().await else { return };
     let new_store = || GatewaySessionStore::new(db.pool().clone(), GUILD.into(), 0);
     let join = || FunnelBatch {
@@ -607,21 +613,22 @@ async fn running_bot_does_not_bring_back_a_session_that_an_erasure_ended() {
             let refused = save(&store, session("before", sequence), with_job).await;
             let reason = refused.expect_err(&case).to_string();
             assert!(
-                reason.contains("saved gateway session is gone"),
+                reason.contains("record changed from outside"),
                 "{case}: {reason}"
             );
         }
-        assert!(
-            !store.advance(&session("before", 8)).await.unwrap(),
-            "{case}"
-        );
-        assert!(saved_sessions(db.pool()).await.is_empty(), "{case}");
         assert_eq!(about_member().await, 0, "{case}");
 
         let store = new_store();
-        assert!(store.load_for_boot().await.unwrap().0.is_none(), "{case}");
-        save(&store, session("after", 1), with_job).await.unwrap();
-        save(&store, session("after", 2), with_job).await.unwrap();
+        assert!(store.limits_replay_to().await.unwrap().is_none(), "{case}");
+        let saved = store.load_for_boot().await.unwrap().0.unwrap();
+        assert_eq!((saved.session_id.as_str(), saved.sequence), ("before", 5));
+        assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
+        save(&store, session("before", 6), with_job).await.unwrap();
+        assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
+        store.end_limited_replay().await.unwrap();
+        assert!(store.limits_replay_to().await.unwrap().is_none(), "{case}");
+        save(&store, session("before", 7), with_job).await.unwrap();
         store.clear().await.unwrap();
         save(&store, session("own", 1), with_job).await.unwrap();
         store.clear().await.unwrap();

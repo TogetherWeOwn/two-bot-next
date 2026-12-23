@@ -12,7 +12,8 @@ use two_bot_core::onboarding_store::{
 };
 use two_bot_core::{EventType, FunnelEvent};
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
-use two_bot_cutover::gateway_session::{GatewayJob, GatewaySessionStore};
+use two_bot_cutover::gateway_session::{FunnelDispatch, GatewayJob, GatewaySessionStore};
+use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: u64 = 1_773_000_000_000_000_001;
@@ -50,14 +51,20 @@ struct Gateway {
 
 impl Gateway {
     async fn new() -> Self {
+        let gateway = Self::with_erasures().await;
+        two_bot_store::migrate(gateway.test_db.pool())
+            .await
+            .expect("the second migration chain");
+        gateway
+    }
+
+    /// An erasure refuses the tables of the second migration chain.
+    async fn with_erasures() -> Self {
         let url =
             std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
         let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
             .await
             .expect("disposable migrated database");
-        two_bot_store::migrate(test_db.pool())
-            .await
-            .expect("the second migration chain");
         let store = GatewaySessionStore::new(test_db.pool().clone(), GUILD.to_string(), 0);
         Self {
             test_db,
@@ -121,8 +128,12 @@ impl Gateway {
     }
 
     async fn dated_join(&mut self, minute: u32) {
+        self.dated_join_or_not(minute, true).await;
+    }
+
+    async fn dated_join_or_not(&mut self, minute: u32, proven: bool) {
         self.join(at(minute), Some((MEMBER, at(minute)))).await;
-        assert!(self.proven().await, "a time that Discord gave");
+        assert_eq!(self.proven().await, proven, "a time that Discord gave");
     }
 
     /// A leave as the gateway commits it. Returns what its goodbye says about
@@ -160,11 +171,13 @@ impl Gateway {
     }
 
     async fn proven(&self) -> bool {
-        sqlx::query_scalar("SELECT stay_proven IS TRUE FROM members WHERE member_id = $1")
-            .bind(MEMBER.to_string())
-            .fetch_one(self.test_db.pool())
-            .await
-            .unwrap()
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT FROM members WHERE member_id = $1 AND stay_proven)",
+        )
+        .bind(MEMBER.to_string())
+        .fetch_one(self.test_db.pool())
+        .await
+        .unwrap()
     }
 }
 
@@ -337,29 +350,223 @@ async fn a_proof_lasts_only_while_no_member_event_is_missed() {
     gateway.test_db.close().await.expect("drop the database");
 }
 
-/// The session from a backup is not resumed. A session that an earlier version
-/// saved, or in which the gateway reported a gap, still is.
+/// What Discord sends again after a restore proves nothing, until it has sent all
+/// of it or begins a new session. A session in which the gateway reported a gap has
+/// no such limit.
 #[tokio::test]
-async fn only_a_start_after_a_restore_begins_a_new_session() {
+async fn a_restore_limits_what_the_next_start_takes_for_new() {
     let mut gateway = Gateway::new().await;
+    /// One start. Whether its replay is limited.
+    async fn starts(gateway: &Gateway) -> bool {
+        let (saved, _) = gateway.store.load_for_boot().await.unwrap();
+        assert!(saved.is_some(), "every start resumes the session");
+        gateway.store.limits_replay_to().await.unwrap().is_some()
+    }
+    let restore = async |gateway: &Gateway| {
+        let mut tx = gateway.test_db.pool().begin().await.unwrap();
+        end_stay_proofs(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
     gateway.dated_join(1).await;
-    let resumes =
-        async |gateway: &Gateway| gateway.store.load_for_boot().await.unwrap().0.is_some();
-    assert!(resumes(&gateway).await, "a normal start");
+    assert!(!starts(&gateway).await, "a normal start");
     gateway.store.unverify().await.unwrap();
-    assert!(resumes(&gateway).await, "after a gap or an earlier version");
+    assert!(!starts(&gateway).await, "after a gap");
 
-    let mut tx = gateway.test_db.pool().begin().await.unwrap();
-    end_stay_proofs(&mut tx).await.unwrap();
-    tx.commit().await.unwrap();
-    assert!(gateway.store.load().await.unwrap().is_some());
-    assert!(!resumes(&gateway).await, "after a restore");
-    assert!(!resumes(&gateway).await, "if that start stops early");
+    restore(&gateway).await;
+    let next = gateway.next();
+    let refused = gateway.store.commit_dispatch(&next, FunnelBatch::default());
+    refused.await.expect_err("the bot ran through the restore");
+    gateway.sequence -= 1;
+    assert!(starts(&gateway).await, "after a restore");
+    let by_id = gateway.store.limits_replay_to().await.unwrap().unwrap();
+    assert_eq!(by_id, [MEMBER.to_string()].into());
+    for minute in [2, 3] {
+        gateway.join(at(minute), Some((MEMBER, at(minute)))).await;
+        assert!(!gateway.proven().await, "it may be from before the restore");
+        gateway
+            .through_the_function(EventType::FirstMessage, 4)
+            .await;
+        assert!(starts(&gateway).await, "that start stopped early");
+    }
+    gateway.leave(5).await;
 
-    gateway.dated_join(2).await;
-    assert!(resumes(&gateway).await, "once a new session is saved");
-    let (_, joined_at) = gateway.leave(3).await;
-    assert_eq!(joined_at, millis(2));
+    gateway.store.end_limited_replay().await.unwrap();
+    gateway.dated_join(6).await;
+    assert!(!starts(&gateway).await, "Discord has sent everything");
+    let (_, joined_at) = gateway.leave(7).await;
+    assert_eq!(joined_at, millis(6));
+
+    for grouped in [false, true] {
+        restore(&gateway).await;
+        assert!(starts(&gateway).await);
+        gateway.session = if grouped { "third" } else { "second" };
+        gateway.sequence = 0;
+        if grouped {
+            gateway
+                .through_the_function(EventType::FirstMessage, 8)
+                .await;
+        } else {
+            gateway.welcome(FunnelBatch::default()).await;
+        }
+        gateway.dated_join(if grouped { 10 } else { 9 }).await;
+        assert!(!starts(&gateway).await, "another session");
+    }
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// The checkpoint's mark on record.
+async fn mark(gateway: &Gateway) -> Option<String> {
+    sqlx::query_scalar("SELECT verified_checkpoint FROM gateway_sessions")
+        .fetch_one(gateway.test_db.pool())
+        .await
+        .unwrap()
+}
+
+/// An erasure or a restore only withdraws the trust in the checkpoint. Neither how
+/// often that happened, nor when, is on record. It reads like a checkpoint from
+/// before the bot kept one.
+#[tokio::test]
+async fn an_erasure_and_a_restore_leave_nothing_of_their_own_at_the_checkpoint() {
+    let mut gateway = Gateway::with_erasures().await;
+    let execute = || ErasureMode::Execute { actor: "1" };
+    let guild = GUILD.to_string();
+    let member = MEMBER.to_string();
+    gateway.dated_join(1).await;
+    assert_eq!(mark(&gateway).await.unwrap(), "first-session:1");
+
+    for minute in [2, 3] {
+        let pool = gateway.test_db.pool();
+        erase_member(pool, &guild, &member, execute())
+            .await
+            .unwrap();
+        assert_eq!(mark(&gateway).await, None);
+        erase_member(pool, &guild, &member, execute())
+            .await
+            .unwrap();
+        assert_eq!(mark(&gateway).await, None, "a repeated erasure");
+        let mut tx = pool.begin().await.unwrap();
+        end_stay_proofs(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(mark(&gateway).await, None, "a restore");
+
+        gateway.store.load_for_boot().await.unwrap();
+        assert!(mark(&gateway).await.unwrap().ends_with(" replay"));
+        gateway.store.end_limited_replay().await.unwrap();
+        assert!(mark(&gateway).await.unwrap().ends_with(" gap"));
+        gateway.dated_join(minute).await;
+        let at = gateway.sequence;
+        assert_eq!(mark(&gateway).await.unwrap(), format!("first-session:{at}"));
+    }
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// One start takes over, and another change comes while Discord still sends what the
+/// bot missed. Neither that start nor an older one may save anything after it.
+#[tokio::test]
+async fn no_older_writer_undoes_what_a_change_did_to_the_checkpoint() {
+    let mut gateway = Gateway::with_erasures().await;
+    let pool = gateway.test_db.pool().clone();
+    let guild = GUILD.to_string();
+    let member = MEMBER.to_string();
+    let new_store = || GatewaySessionStore::new(pool.clone(), guild.clone(), 0);
+    let erase = async || {
+        let mode = ErasureMode::Execute { actor: "1" };
+        erase_member(&pool, &guild, &member, mode).await.unwrap();
+    };
+    let restore = async || {
+        let mut tx = pool.begin().await.unwrap();
+        end_stay_proofs(&mut tx).await.unwrap();
+        tx.commit().await.unwrap();
+    };
+    gateway.dated_join(1).await;
+
+    let mut minute = 1;
+    for erasure in [true, false] {
+        for catching_up in [false, true] {
+            minute += 3;
+            let case = format!("erasure: {erasure}, catching up: {catching_up}");
+            if catching_up {
+                restore().await;
+            }
+            let older = gateway.store.clone();
+            gateway.store = new_store();
+            older.load_for_boot().await.unwrap();
+            gateway.store.load_for_boot().await.unwrap();
+            let limited = gateway.store.limits_replay_to().await.unwrap();
+            assert_eq!(limited.is_some(), catching_up, "{case}");
+            gateway.dated_join_or_not(minute, !catching_up).await;
+            if erasure {
+                erase().await;
+            } else {
+                restore().await;
+            }
+
+            for store in [&older, &gateway.store] {
+                let next = GatewaySession {
+                    session_id: gateway.session.into(),
+                    sequence: gateway.sequence + 1,
+                    resume_url: "ws://member-stay-proof".into(),
+                    updated_at_ms: NOON,
+                };
+                store.unverify().await.unwrap();
+                let _ = store.end_limited_replay().await;
+                assert!(!store.advance(&next).await.unwrap(), "{case}");
+                let batch = || FunnelBatch {
+                    events: vec![event(EventType::MemberJoin, at(minute + 1))],
+                    discord_join: Some((MEMBER, at(minute + 1))),
+                    ..Default::default()
+                };
+                for refused in [
+                    store.commit_dispatch(&next, batch()).await.map(|_| ()),
+                    store
+                        .commit_funnel_group(vec![FunnelDispatch {
+                            session: next.clone(),
+                            batch: FunnelBatch {
+                                events: vec![event(EventType::FirstMessage, at(minute + 1))],
+                                ..Default::default()
+                            },
+                        }])
+                        .await
+                        .map(|_| ()),
+                    store.commit_activity(&next, Vec::new()).await,
+                ] {
+                    let reason = refused.expect_err(&case).to_string();
+                    assert!(reason.contains("record changed from outside"), "{reason}");
+                }
+                assert_eq!(mark(&gateway).await, None, "{case}");
+                assert!(!gateway.proven().await, "{case}");
+            }
+
+            gateway.store = new_store();
+            gateway.store.load_for_boot().await.unwrap();
+            let limited = gateway.store.limits_replay_to().await.unwrap();
+            assert!(limited.is_some(), "the next start after {case}");
+            gateway.store.end_limited_replay().await.unwrap();
+            gateway.dated_join(minute + 2).await;
+        }
+    }
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// An earlier version moves the checkpoint and does not know the mark. The record may
+/// have changed while it ran, so its mark must not count again.
+#[tokio::test]
+async fn a_checkpoint_from_an_earlier_version_limits_the_next_replay() {
+    let mut gateway = Gateway::new().await;
+    let marks = [None, Some("first-session:1 gap"), Some("first-session:1")];
+    for (minute, old) in (1..).zip(marks) {
+        gateway.dated_join(minute).await;
+        sqlx::query("UPDATE gateway_sessions SET seq = seq + 1, verified_checkpoint = $1")
+            .bind(old)
+            .execute(gateway.test_db.pool())
+            .await
+            .unwrap();
+        gateway.sequence += 1;
+        gateway.store.load_for_boot().await.unwrap();
+        let limited = gateway.store.limits_replay_to().await.unwrap();
+        assert!(limited.is_some(), "{old:?}");
+        gateway.store.end_limited_replay().await.unwrap();
+    }
     gateway.test_db.close().await.expect("drop the database");
 }
 

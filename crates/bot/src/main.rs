@@ -62,6 +62,7 @@ mod gateway_backoff;
 mod gateway_commands;
 mod gateway_failure;
 mod gateway_metrics;
+mod gateway_replay;
 mod gateway_restart;
 #[cfg(test)]
 mod gateway_tests;

@@ -344,7 +344,7 @@ pub async fn primary_key_columns<'e>(
 /// Destination-owned columns for `table`: values that only hold in the target
 /// (see [`DESTINATION_OWNED_COLUMNS`]), never restored. A row trigger replaces
 /// any supplied `guild_settings.cas_version` with the target's own sequence
-/// value, and [`end_stay_proofs`] unsets `members.stay_proven` and marks every
+/// value, and [`end_stay_proofs`] unsets `members.stay_proven` and
 /// `gateway_sessions.verified_checkpoint`.
 #[must_use]
 pub fn destination_owned_columns(table: &str) -> Vec<&'static str> {

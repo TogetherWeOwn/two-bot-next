@@ -453,8 +453,8 @@ pub async fn erase_member(
             }
         }
         // Discord sends a resumed session what the bot missed, also events about
-        // this member from before now. A new session starts after them.
-        sqlx::query("DELETE FROM gateway_sessions WHERE guild_id = $1")
+        // this member from before now. So the checkpoint is no longer trusted.
+        sqlx::query("UPDATE gateway_sessions SET verified_checkpoint = NULL WHERE guild_id = $1")
             .bind(guild)
             .execute(&mut *tx)
             .await?;
