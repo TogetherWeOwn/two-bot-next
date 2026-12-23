@@ -29,6 +29,7 @@ pub struct Gateway {
     /// `ws://` URL for `ConfigBuilder::proxy_url`.
     pub url: String,
     pub sign_ins: Arc<AtomicUsize>,
+    pub resumes: Arc<AtomicUsize>,
 }
 
 /// How the gateway answers voice-state commands.
@@ -47,8 +48,12 @@ pub enum After {
     SilentLeave,
     /// Drop the connection shortly after the join, then accept the resume.
     Drop,
-    /// Close the first connection once it has signed in, then accept another.
+    /// Close the first connection once it has signed in, then accept the resume.
     CloseIdle,
+    /// The same, but the session has expired and cannot be resumed.
+    ExpireIdle,
+    /// The same, but never answer the resume.
+    IgnoreResume,
     /// Accept another connection when the first one ends without a join.
     AcceptAgain,
 }
@@ -61,6 +66,7 @@ impl Gateway {
             listener,
             url,
             sign_ins: Arc::default(),
+            resumes: Arc::default(),
         }
     }
 
@@ -90,7 +96,11 @@ impl Gateway {
                 }
             };
             let Some(Ok(message)) = message else {
-                if after == After::AcceptAgain && joins.is_empty() {
+                let again = matches!(
+                    after,
+                    After::AcceptAgain | After::ExpireIdle | After::IgnoreResume
+                );
+                if again && joins.is_empty() {
                     ws = self.accept().await;
                     continue;
                 }
@@ -108,13 +118,28 @@ impl Gateway {
                 Some(2) => {
                     dispatch(&mut ws, &mut sequence, "READY", ready(&self.url)).await;
                     let first = self.sign_ins.fetch_add(1, Ordering::Relaxed) == 0;
-                    if first && after == After::CloseIdle {
-                        let close = Message::close(Some(CloseCode::try_from(4000).unwrap()), "");
+                    let code = match after {
+                        After::CloseIdle | After::IgnoreResume => 4000,
+                        After::ExpireIdle => 4009,
+                        _ => continue,
+                    };
+                    if first {
+                        let close = Message::close(Some(CloseCode::try_from(code).unwrap()), "");
                         let _ = ws.send(close).await;
                         ws = self.accept().await;
                     }
                 }
-                Some(6) => dispatch(&mut ws, &mut sequence, "RESUMED", Value::Null).await,
+                Some(6) => {
+                    self.resumes.fetch_add(1, Ordering::Relaxed);
+                    match after {
+                        After::IgnoreResume => {}
+                        After::ExpireIdle => {
+                            let invalid = json!({"op": 9, "d": false}).to_string();
+                            ws.send(Message::text(invalid)).await.unwrap();
+                        }
+                        _ => dispatch(&mut ws, &mut sequence, "RESUMED", Value::Null).await,
+                    }
+                }
                 Some(4) => {
                     let channel = command["d"]["channel_id"].as_str();
                     let channel = channel.map(|id| id.parse().unwrap());

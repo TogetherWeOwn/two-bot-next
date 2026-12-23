@@ -515,6 +515,7 @@ struct Standby {
     accept: tokio::sync::oneshot::Sender<()>,
     ready: tokio::task::JoinHandle<Result<gateway::SignedIn, Failure>>,
     sign_ins: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    resumes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     joins: tokio::task::JoinHandle<Vec<Option<u64>>>,
 }
 
@@ -526,7 +527,7 @@ impl Standby {
         let voice = voice_server::VoiceServer::bind().await;
         let discord = gateway_server::Gateway::bind().await;
         let config = gateway::config(&Secret::new("token".into())).proxy_url(discord.url.clone());
-        let sign_ins = discord.sign_ins.clone();
+        let (sign_ins, resumes) = (discord.sign_ins.clone(), discord.resumes.clone());
         let joins = tokio::spawn(discord.run(voice.endpoint.clone(), after));
         let script = voice_server::keyed(voice.ready(), [Frames(6), Until]);
         tokio::spawn(voice.run(script));
@@ -536,11 +537,25 @@ impl Standby {
             accept,
             ready,
             sign_ins,
+            resumes,
             joins,
         };
         while standby.sign_ins() == 0 {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
+        standby
+    }
+
+    /// The first connection is lost and the player has asked to resume it.
+    async fn resuming(after: After) -> Self {
+        let standby = Self::signed_in(after).await;
+        let asked = async {
+            while standby.resumes.load(std::sync::atomic::Ordering::Relaxed) == 0 {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        };
+        let asked = tokio::time::timeout(std::time::Duration::from_secs(1), asked).await;
+        assert!(asked.is_ok(), "it gave the session up");
         standby
     }
 
@@ -573,15 +588,37 @@ async fn a_player_signs_in_early_but_joins_only_once_a_command_is_accepted() {
 }
 
 #[tokio::test]
-async fn a_player_that_lost_its_early_sign_in_signs_in_again_and_plays() {
-    let recovers = async |after| {
-        let standby = Standby::signed_in(after).await;
+async fn a_player_that_lost_its_early_connection_resumes_it_and_joins_once() {
+    let refused = Standby::resuming(After::CloseIdle).await;
+    drop(refused.accept);
+    assert!(refused.ready.await.unwrap().is_err());
+    assert_eq!(refused.joins.await.unwrap(), []);
+
+    let accepted = Standby::resuming(After::CloseIdle).await;
+    assert_eq!(accepted.play().await, (1, vec![Some(7), None]));
+}
+
+#[tokio::test]
+async fn a_player_that_cannot_resume_signs_in_again_for_a_command() {
+    let recovers = async |standby: Standby| {
         // Twilight holds a second sign-in back for five seconds, past the test's deadline.
         tokio::time::sleep(std::time::Duration::from_millis(5_100)).await;
         assert_eq!(standby.sign_ins(), 1, "it waits for a command");
         assert_eq!(standby.play().await, (2, vec![Some(7), None]));
     };
-    tokio::join!(recovers(After::CloseIdle), recovers(After::AcceptAgain));
+    tokio::join!(
+        async { recovers(Standby::signed_in(After::AcceptAgain).await).await },
+        async { recovers(Standby::resuming(After::ExpireIdle).await).await },
+        async { recovers(Standby::resuming(After::IgnoreResume).await).await },
+    );
+}
+
+#[tokio::test]
+async fn a_player_that_is_not_needed_stops_resuming_at_once() {
+    let standby = Standby::resuming(After::IgnoreResume).await;
+    drop(standby.accept);
+    let ready = tokio::time::timeout(std::time::Duration::from_millis(500), standby.ready).await;
+    assert!(ready.unwrap().unwrap().is_err());
 }
 
 #[tokio::test]
