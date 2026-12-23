@@ -402,7 +402,7 @@ def main():
 
         def one(job):
             delivery, round_number = job
-            slug = re.sub(r"\W+", "_", f"{args.label} {delivery} {round_number}")
+            slug = re.sub(r"\W+", "_", f"run {args.label} {delivery} {round_number}")
             work = args.work / slug
             work.mkdir()
             for name in ("ca.crt", "server.crt", "server.key"):

@@ -2,7 +2,9 @@
 
 Experiment for [#3464](https://github.com/TogetherWeOwn/two-bot-next/issues/3464).
 
-**Verdict: a smaller proven gain.** Sent twice in a row, 12 of 82 cases still leave something extra, down from 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Ten of the 12 are extra history rows kept on purpose, and two are an extra line in the role history. The first version of this change did lose real typing. [That is corrected below](#correction-typing-that-arrives-out-of-order).
+**Verdict: a smaller proven gain.** Sent twice in a row, 12 to 13 of 82 cases still leave something extra, down from 69 to 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Ten of them are extra history rows kept on purpose, and two are an extra line in the role history. The 13th is a ticket opening that failed in one of four rounds. It fails without this change too.
+
+Earlier versions of this page missed two mistakes. The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order), and a typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes). Both are fixed.
 
 ## What was measured
 
@@ -22,20 +24,35 @@ The last two rows of the results repeat the real repeats as well. They show that
 
 ## Results
 
-Two rounds each. A range means the rounds differed. Old and new ran side by side, so both had the same load on the computer.
+There were two runs on two computers, with two rounds each. A range means the rounds differed. In each run the versions ran side by side, so they had the same load. Before is the version before #3500, and Now is the final code.
 
-| Delivery | Cases affected, before | after | Extra effects, before | after |
-|---|---|---|---|---|
-| once again | 0 | 0 | 0 | 0 |
-| resume | 0 | 0 | 0 | 0 |
-| back to back | 71 | **12 to 13** | 74 | **12 to 13** |
-| later | 71 | **15** | 81 | **19** |
-| restart | 72 | **22** | 84 | **29** |
-| two bots | 70 | **20** | 106 to 112 | **42 to 44** |
-| real repeat, back to back | 70 | **14** | 202 to 203 | **30 to 31** |
-| real repeat, two bots | 70 | **22 to 23** | 230 to 237 | **83 to 84** |
+Cases that left something extra, of 82:
 
-With every event sent once, old and new leave the same effects. With real repeats they do too, except one reply to a second ticket press that the old version lost in one of two rounds. That is [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497). Goodbyes, welcomes and typing after real repeats:
+| Delivery | Run 1, before | `d5c06d0b` | Run 2, before | `d5c06d0b` | Now |
+|---|---|---|---|---|---|
+| once again | 0 | 0 | 0 | 0 | 0 |
+| resume | 0 | 0 | 0 | 0 | 0 |
+| back to back | 71 | **12 to 13** | 69 | 12 | **12** |
+| later | 71 | **15** | 71 | 15 | **15** |
+| restart | 72 | **22** | 72 | 22 | **22** |
+| two bots | 70 | **20** | 70 | 20 to 21 | **20** |
+| real repeat, back to back | 70 | **14** | 70 | 14 | **13 to 14** |
+| real repeat, two bots | 70 | **22 to 23** | 71 | 23 to 24 | **23 to 24** |
+
+Extra effects:
+
+| Delivery | Run 1, before | `d5c06d0b` | Run 2, before | `d5c06d0b` | Now |
+|---|---|---|---|---|---|
+| back to back | 74 | **12 to 13** | 71 to 72 | 12 | **12** |
+| later | 81 | **19** | 81 | 19 | **19** |
+| restart | 84 | **29** | 84 | 29 | **29** |
+| two bots | 106 to 112 | **42 to 44** | 94 to 97 | 25 to 26 | **24** |
+| real repeat, back to back | 202 to 203 | **30 to 31** | 199 to 200 | 29 | **29** |
+| real repeat, two bots | 230 to 237 | **83 to 84** | 202 to 204 | 48 to 51 | **52 to 55** |
+
+In run 2, `d5c06d0b` and Now have the same typing, goodbyes and welcomes in every delivery and round. This replay sends each repeat too soon to reach the five-minute limit, so [`quiet.py`](#correction-a-repeat-after-five-quiet-minutes) checks that. The cases that differ between the two are a ticket reply ([#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497)), a custom command and message milestones ([#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507)). They also differ between two rounds of one version.
+
+With every event sent once, old and new leave the same effects in both runs. With real repeats they do too, except one reply to a second ticket press. The old version lost it in one round of run 1, and the final code in one round of run 2. That is [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497). Goodbyes, welcomes and typing after real repeats, the same in both runs:
 
 | Real repeats, each round | Real events | Before | `85b6ddeb` | Now |
 |---|---|---|---|---|
@@ -45,7 +62,7 @@ With every event sent once, old and new leave the same effects. With real repeat
 | Welcomes | 3 | 3 | 3 | 3 |
 | Typing, older second last | 2 | 2 | **1** | 2 |
 
-What duplicates still cost: with two bots the new version lost a second-message milestone in both rounds ([#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507)) and one ticket reply. Opening a ticket failed in 1 of 2 rounds back to back, against 2 of 2 before. In other runs the old version lost milestones and the ticket reply too, so these counts change from run to run.
+What duplicates still cost: when real repeats reach two bots, the new version loses a second-message or third-message milestone in most rounds ([#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507)), or a ticket reply. The old version loses them too in some rounds, so these counts change from run to run.
 
 Most of the extra effects with two bots are voice visits ([#3504](https://github.com/TogetherWeOwn/two-bot-next/issues/3504)). They double only when the two bots handle one event in different milliseconds, so a busy computer shows more of them in both versions.
 
@@ -65,9 +82,9 @@ The first version of this change (`85b6ddeb`) lost real typing, and this page sa
 
 The bot keeps one row for each member, channel and day, with a total. The first version took the newest second in that row as proof that every older second was counted. So when two real seconds arrived newest first, in separate flushes, the second one was dropped. It also dropped an older second after a restart, on a row from an earlier version, and between two connections. It put that newest second in `received_at`, so the rollback report could miss a new row.
 
-Now the running bot remembers the seconds it counted in the last five minutes, in memory, and adds a second only after its commit succeeds. The row is written as it was before this change, with nothing new stored. `typing, older second last` is the replay case that was missing.
+Now the running bot remembers in memory which seconds it counted, and adds a second only after its commit succeeds. The row is written as it was before this change, with nothing new stored. `typing, older second last` is the replay case that was missing.
 
-The same typing tests on three builds. The numbers are what the test read, and bold means wrong:
+The same typing tests on three builds. The numbers are what the test read, and bold means wrong. Now is `54db4997` here. The final code passes the same tests:
 
 | Check | Right | Before #3500 | `85b6ddeb` | Now |
 |---|---|---|---|---|
@@ -84,6 +101,54 @@ The same typing tests on three builds. The numbers are what the test read, and b
 | Erased typing that is sent again | stays erased | **comes back** | **comes back** | stays erased |
 
 The same second from another member or in another channel counts on its own. Two separate bots that each hear half of 20 seconds count 20. When both hear all 20, no second is lost, but one can count twice ([#3519](https://github.com/TogetherWeOwn/two-bot-next/issues/3519)).
+
+## Correction: a repeat after five quiet minutes
+
+Until `d5c06d0b` this page said that the bot remembers a second for five minutes. That was wrong in two ways. The only test for it cleared the memory by hand, so it could not show either.
+
+- **The memory lasts longer when it is quiet.** The bot forgets old seconds only right after it stores activity. With nothing to store, a second stays until the next activity or a restart.
+- **A retry could count twice.** The first copy after five quiet minutes added nothing. But storing that copy made the bot forget the second, so the next copy counted. Erased typing could come back the same way.
+
+Now each copy renews the memory, so the five minutes run from the last time the bot saw the second. The first copy after a quiet time is still ignored, as before. Forgetting on a timer, or checking the age before the lookup, would make that copy count twice.
+
+The tests use a simulated clock and the bot's real write to Postgres, with a new bot for each case and nothing stored in between unless the case says so. Every copy has a new sequence. The numbers are the stored total after the first copy and after its retry. One is right, and bold means wrong.
+
+| The copy arrives | Before #3500 | `d5c06d0b` | Now |
+|---|---|---|---|
+| 300000 ms later, quiet | **2, 3** | 1, 1 | 1, 1 |
+| 300001 ms later, quiet | **2, 3** | 1, **2** | 1, 1 |
+| a day later, quiet | **2, 3** | 1, **2** | 1, 1 |
+| 300001 ms later, after a plain message | **2, 3** | 1, **2** | 1, 1 |
+| 300001 ms later, after a commit of the copy that failed | **2, 3** | 1, **2** | 1, 1 |
+| 300000 ms later, after someone else typed | **2, 3** | 1, 1 | 1, 1 |
+| 200000 ms later, and again at 300001 ms after someone else typed | **2, 3** | 1, **2** | 1, 1 |
+| 300001 ms later, after someone else typed | **2, 3** | **2**, 2 | **2**, 2 |
+| 300001 ms after the member was erased, both seconds twice | **comes back** | **comes back** | stays erased |
+
+The second to last row is the limit that is left. The other member's typing made the bot forget, so the copy counts once more. Erased typing has the same limit. In a separate check on the final code, both erased seconds came back when they were sent again after someone else's typing. Before #3500, any repeat did both. To stop it, the seconds would have to be kept longer or stored ([#3519](https://github.com/TogetherWeOwn/two-bot-next/issues/3519)).
+
+`quiet.py` does the same with the real bot, a fake Discord and real waiting:
+
+| The copy arrives | `d5c06d0b` | Now |
+|---|---|---|
+| after 285 s of quiet | 1, 1 | 1, 1 |
+| after 310 s of quiet | 1, **2** | 1, 1 |
+| after 900 s of quiet | 1, **2** | 1, 1 |
+| after 310 s of quiet and a plain message | 1, **2** | 1, 1 |
+| after 310 s of quiet and someone else's typing | **2**, 2 | **2**, 2 |
+
+The first copy adds nothing even after 900 s, so the running bot does keep a second longer than five minutes when nothing else is stored.
+
+## Where the database tests ran
+
+Every database was a throwaway PostgreSQL 18 with made-up data.
+
+| What | Where |
+|---|---|
+| Run 1 and the typing tests of the first correction | a development server, in a network with no way out, with programs that GitHub Actions built |
+| Run 2, `quiet.py`, and the tests of the second correction | a Boat cloud machine, each in a network with no way out, with programs built there |
+| Capture tests, with all the typing tests | also in the `Test` job of the pull request |
+| Gateway tests marked `#[ignore]` | only on the two computers above, because pull request CI skips them |
 
 ## The rule
 
@@ -107,7 +172,7 @@ Not fixed here:
 | A voice visit is recorded twice | two bots overlap, or after a restart | [#3504](https://github.com/TogetherWeOwn/two-bot-next/issues/3504) |
 | The role history gets a second line. The role itself is right. | any repeat of a role-menu reaction | [#3505](https://github.com/TogetherWeOwn/two-bot-next/issues/3505) |
 | A sticky message is posted again | a late copy of an old message | [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506), fixed by the patch in this folder |
-| A typing second counts twice | two bots overlap, after a restart under a new session, or more than five minutes later | [#3519](https://github.com/TogetherWeOwn/two-bot-next/issues/3519). To stop it, the times a member typed would have to be stored, and [`docs/privacy.md`](../../docs/privacy.md) allows only daily counts. |
+| A typing second counts twice | two bots overlap, after a restart under a new session, or once the bot forgot the second. It forgets when it stores activity more than five minutes after it last saw the second | [#3519](https://github.com/TogetherWeOwn/two-bot-next/issues/3519). To stop it, the times a member typed would have to be stored, and [`docs/privacy.md`](../../docs/privacy.md) allows only daily counts. |
 | A second-message milestone is lost, or a command answers twice | two bots overlap | [#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507) |
 | The reply to a second press of the ticket button is lost | within a minute of opening a ticket | [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497) |
 
@@ -132,20 +197,29 @@ python3 compare.py before.json after.json > results.md
 
 This takes about nine minutes. Add `--deliveries "once;back to back"` for a short run. Use fewer `--jobs` on a small computer. The issues above depend on timing, so a count can differ by one or two between runs, and by more for voice with two bots.
 
+To repeat the check after five quiet minutes, which takes 16 minutes:
+
+```bash
+python3 quiet.py --bot ../../target/debug/two-bot --label after --work /tmp/x3464-quiet --out quiet.json
+```
+
 To make the tables again from the results kept here:
 
 ```bash
-python3 compare.py raw/before.json.xz raw/after.json.xz > results.md
+python3 compare.py raw/second-run/before.json.xz raw/second-run/after.json.xz > results.md
+python3 compare.py raw/second-run/before.json.xz raw/second-run/d5c06d0b.json.xz
+python3 compare.py raw/before.json.xz raw/after.json.xz      # run 1, where after is d5c06d0b
 python3 compare.py raw/before.json.xz raw/85b6ddeb.json.xz   # the typing that the first version lost
 ```
 
 These tests cover the same rule in the test suite:
 
 - `redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves`, `real_repeats_in_one_burst_all_count` and `onboarding_queue_one_goodbye_for_each_real_leave` in `crates/bot/src/gateway_tests`
-- the nine tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
+- the 11 tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
 
 ## Files
 
-- `results.md` has every table that `compare.py` prints.
-- `raw/` has the results the tables come from, for the old version, `85b6ddeb` and this one, and the output of the typing tests on all three. All IDs in them are made up.
+- `results.md` has every table that `compare.py` prints for run 2, before and now.
+- `raw/` has run 1, where `after` is `d5c06d0b`, the run of `85b6ddeb`, and the output of the typing tests on those versions.
+- `raw/second-run/` has run 2. `raw/quiet-*.json` has the results of `quiet.py`, and `raw/quiet-tests.txt` the output of the tests with the simulated clock. All IDs are made up.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.
