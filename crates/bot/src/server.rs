@@ -832,6 +832,133 @@ mod tests {
         db.close().await.expect("close fixture database");
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Login {
+        Granted,
+        MissingGrant,
+        Refused,
+    }
+
+    /// The database half of the wire protocol, as far as `/readyz` uses it.
+    /// `login` decides what the login check of a new connection finds.
+    async fn login_check_database(login: Arc<std::sync::Mutex<Login>>) -> u16 {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        const ONE_TEXT_COLUMN: &[u8] =
+            b"\0\x01c\0\0\0\0\0\0\0\0\0\0\x19\xff\xff\xff\xff\xff\xff\0\0";
+
+        fn message(out: &mut Vec<u8>, tag: u8, body: &[u8]) {
+            out.push(tag);
+            out.extend((body.len() as u32 + 4).to_be_bytes());
+            out.extend(body);
+        }
+
+        fn row(out: &mut Vec<u8>, text: &str) {
+            let mut body = vec![0, 1];
+            body.extend((text.len() as u32).to_be_bytes());
+            body.extend(text.as_bytes());
+            message(out, b'D', &body);
+        }
+
+        async fn serve(mut client: tokio::net::TcpStream, login: Login) -> std::io::Result<()> {
+            let startup = client.read_u32().await? as usize;
+            client.read_exact(&mut vec![0; startup - 4]).await?;
+            let (mut out, mut sql, mut transaction) = (Vec::new(), String::new(), b'I');
+            message(&mut out, b'R', &[0; 4]);
+            message(&mut out, b'Z', b"I");
+            loop {
+                client.write_all(&std::mem::take(&mut out)).await?;
+                let tag = client.read_u8().await?;
+                let mut body = vec![0; client.read_u32().await? as usize - 4];
+                client.read_exact(&mut body).await?;
+                match tag {
+                    b'Q' => {
+                        if body.starts_with(b"BEGIN") {
+                            transaction = b'T';
+                        } else if body.starts_with(b"ROLLBACK") {
+                            transaction = b'I';
+                        } else if body.starts_with(b"SELECT 1") {
+                            message(&mut out, b'T', ONE_TEXT_COLUMN);
+                            row(&mut out, "1");
+                        }
+                        message(&mut out, b'C', b"OK\0");
+                        message(&mut out, b'Z', &[transaction]);
+                    }
+                    b'P' => {
+                        sql = String::from_utf8_lossy(&body).into_owned();
+                        message(&mut out, b'1', b"");
+                    }
+                    b'D' => {
+                        let parameters = if sql.contains("$3") { 3_u16 } else { 0 };
+                        let mut types = parameters.to_be_bytes().to_vec();
+                        types.extend([0, 0, 0, 25].repeat(parameters.into()));
+                        message(&mut out, b't', &types);
+                        message(&mut out, b'T', ONE_TEXT_COLUMN);
+                    }
+                    b'B' => message(&mut out, b'2', b""),
+                    b'E' => {
+                        if sql.contains("sha256") {
+                            row(&mut out, "0123456789abcdef");
+                        } else if login == Login::MissingGrant {
+                            row(&mut out, "missing privilege: public.members/DELETE");
+                        }
+                        message(&mut out, b'C', b"OK\0");
+                    }
+                    b'S' => message(&mut out, b'Z', &[transaction]),
+                    b'C' => message(&mut out, b'3', b""),
+                    _ => return Ok(()),
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((client, _)) = listener.accept().await {
+                let login = *login.lock().unwrap();
+                if login != Login::Refused {
+                    tokio::spawn(serve(client, login));
+                }
+            }
+        });
+        port
+    }
+
+    /// Operators approve a migration on this verdict, so one probe's pass must
+    /// never answer for the next probe. Losing access never costs readiness.
+    #[tokio::test]
+    async fn a_login_that_loses_access_never_repeats_an_earlier_pass() {
+        let login = Arc::new(std::sync::Mutex::new(Login::Granted));
+        let port = login_check_database(login.clone()).await;
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect(&format!(
+                "postgres://bot@127.0.0.1:{port}/bot?sslmode=disable"
+            ))
+            .await
+            .unwrap();
+        let app = router(SharedState::new(
+            Arc::new(RwLock::new(GatewayState::Connected)),
+            Some(pool),
+        ));
+        let pass = serde_json::json!({"verdict": "pass", "target": "0123456789abcdef"});
+        let fail =
+            serde_json::json!({"verdict": "fail", "target": "0123456789abcdef", "findings": 1});
+        let unavailable = serde_json::json!({"verdict": "unavailable"});
+        for (now, expected) in [
+            (Login::Granted, &pass),
+            (Login::Refused, &unavailable),
+            (Login::Granted, &pass),
+            (Login::MissingGrant, &fail),
+            (Login::Granted, &pass),
+        ] {
+            *login.lock().unwrap() = now;
+            let (status, body) = readyz_probe(app.clone()).await;
+            assert_eq!(&body["database_access"], expected);
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn a_passing_login_check_is_repeated_for_ten_minutes_and_no_longer() {
         let closed = std::net::TcpListener::bind("127.0.0.1:0")
