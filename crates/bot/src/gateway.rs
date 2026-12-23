@@ -1803,7 +1803,6 @@ pub(crate) struct DispatchCapture {
     guild: u64,
     metadata: bool,
     polls: bool,
-    typing: bool,
     voice_status: bool,
 }
 
@@ -1815,7 +1814,6 @@ impl DispatchCapture {
             guild,
             metadata: true,
             polls: true,
-            typing: true,
             voice_status: true,
         }
     }
@@ -1831,7 +1829,6 @@ impl DispatchCapture {
             guild,
             metadata: enabled("TWO_EVENT_STORE_GUILD_METADATA"),
             polls: enabled("TWO_EVENT_STORE_POLLS"),
-            typing: enabled("TWO_EVENT_STORE_TYPING"),
             voice_status: enabled("TWO_EVENT_STORE_VOICE_STATUS"),
         }
     }
@@ -1858,7 +1855,6 @@ impl DispatchCapture {
     fn guild_for(self, kind: &str) -> Option<u64> {
         let enabled = match kind {
             "MESSAGE_CREATE" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE" => self.polls,
-            "TYPING_START" => self.typing,
             "VOICE_CHANNEL_STATUS_UPDATE" => self.voice_status,
             _ => self.metadata,
         };
@@ -1893,9 +1889,6 @@ impl ShardState {
         }
         if self.guild_dispatch_capture.polls {
             base.insert(Intents::GUILD_MESSAGE_POLLS);
-        }
-        if self.guild_dispatch_capture.typing {
-            base.insert(Intents::GUILD_MESSAGE_TYPING);
         }
         base
     }
