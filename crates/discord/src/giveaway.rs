@@ -20,7 +20,7 @@
 //! any member can replay the draw.
 
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeMap, HashMap},
     sync::Mutex,
     time::Instant,
 };
@@ -88,6 +88,10 @@ pub enum GiveawayJobError {
     Announce,
 }
 
+fn rest_failure(error: DiscordError) -> GiveawayJobError {
+    GiveawayJobError::Rest(error.to_string())
+}
+
 /// What one claimed row produced: a fresh draw, a lost race, or a skip to
 /// announce because a draw row already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -126,10 +130,19 @@ enum DrawError {
 // always-on container.
 static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-/// Pending giveaways whose channel this process has already searched. Only a
-/// restart or a lost reply leaves one, so a single look is enough.
-static SEARCHED: tokio::sync::Mutex<BTreeSet<String>> =
-    tokio::sync::Mutex::const_new(BTreeSet::new());
+/// This process's search for the entry message of a pending giveaway.
+#[derive(Debug, Clone, Copy)]
+enum Search {
+    /// Discord answered. Only a restart or a lost reply leaves a giveaway
+    /// pending, so one answer is enough.
+    Answered,
+    /// Tries without an answer so far.
+    Unanswered(u32),
+}
+
+/// Searches by giveaway id. Lock this before [`EFFECTS`], never after it.
+static SEARCHES: tokio::sync::Mutex<BTreeMap<String, Search>> =
+    tokio::sync::Mutex::const_new(BTreeMap::new());
 
 #[derive(Debug)]
 pub struct GiveawayRuntime {
@@ -575,26 +588,128 @@ impl GiveawayRuntime {
     }
 
     async fn update(&self, row: &GiveawayRow) -> Result<(), GiveawayJobError> {
+        self.edit_card(row).await?.map_err(rest_failure)
+    }
+
+    /// Edit the entry message. The outer error is the database's.
+    async fn edit_card(&self, row: &GiveawayRow) -> Result<Result<(), DiscordError>, sqlx::Error> {
         let count = store::entry_count(&self.pool, &row.guild_id, &row.id).await?;
-        self.executor
+        Ok(self
+            .executor
             .edit_own_message(
                 &row.channel_id,
                 &row.message_id,
                 &render(row, count),
                 &components(row),
             )
-            .await
-            .map_err(|error| GiveawayJobError::Rest(error.to_string()))
+            .await)
+    }
+
+    /// Countdown text itself is rendered by Discord. At most one edit per
+    /// durable 1h/10m/1m/30s bucket, never one edit per supervisor tick. The
+    /// search for a lost entry message comes last, so its failure costs no
+    /// countdown edit, and without the effects lock, so no member waits for it.
+    pub async fn refresh(&self, guild: &str) -> Result<(), GiveawayJobError> {
+        let effects = EFFECTS.lock().await;
+        let rows = store::list_active(&self.pool, guild).await?;
+        let now = OffsetDateTime::now_utc();
+        for row in &rows {
+            self.refresh_countdown(row, now).await?;
+        }
+        drop(effects);
+        self.find_lost_card(&rows, now).await
+    }
+
+    async fn refresh_countdown(
+        &self,
+        row: &GiveawayRow,
+        now: OffsetDateTime,
+    ) -> Result<(), GiveawayJobError> {
+        let remaining = (row.ends_at - now).whole_seconds();
+        if row.status != "open" || row.message_id == "pending" || remaining <= 0 {
+            return Ok(());
+        }
+        let threshold = [30, 60, 600, 3600]
+            .into_iter()
+            .find(|threshold| remaining <= *threshold);
+        let Some(threshold) = threshold else {
+            return Ok(());
+        };
+        if !store::claim_refresh(&self.pool, row, threshold).await? {
+            return Ok(());
+        }
+        let Err(error) = self.edit_card(row).await? else {
+            return Ok(());
+        };
+        // Refused before it was sent, for example while a rate limit holds the
+        // send lane. The bucket keeps its edit.
+        if matches!(error, DiscordError::Guard(_))
+            || error.is_admission_blocked()
+            || error.is_admission_storage()
+        {
+            store::release_refresh(&self.pool, row, threshold).await?;
+        }
+        Err(rest_failure(error))
+    }
+
+    /// Look for the entry message of one pending giveaway, the one with the
+    /// fewest unanswered tries. A search without an answer fails the job and is
+    /// tried again, so a broken channel keeps no other giveaway from its turn.
+    async fn find_lost_card(
+        &self,
+        rows: &[GiveawayRow],
+        now: OffsetDateTime,
+    ) -> Result<(), GiveawayJobError> {
+        let mut searches = SEARCHES.lock().await;
+        let next = rows
+            .iter()
+            .filter(|row| {
+                row.status == "open"
+                    && row.message_id == "pending"
+                    && now - row.created_at > CREATE_SETTLES
+            })
+            .filter_map(|row| match searches.get(&row.id) {
+                None => Some((0, row)),
+                Some(Search::Unanswered(tries)) => Some((*tries, row)),
+                Some(Search::Answered) => None,
+            })
+            .min_by_key(|(tries, _)| *tries);
+        let Some((tries, row)) = next else {
+            return Ok(());
+        };
+        // Counted first, because the job's timeout can cut the search off.
+        searches.insert(row.id.clone(), Search::Unanswered(tries + 1));
+        self.attach_found_card(row).await?;
+        searches.insert(row.id.clone(), Search::Answered);
+        Ok(())
     }
 
     /// Attach the entry message of a create that stopped between the POST and
     /// the save of its id. Its button refuses everyone until then. A create
     /// that never reached Discord stays pending for staff.
     async fn attach_found_card(&self, row: &GiveawayRow) -> Result<(), GiveawayJobError> {
-        let rest = |error: DiscordError| GiveawayJobError::Rest(error.to_string());
-        let bot = self.executor.current_bot_user_id().await.map_err(rest)?;
-        let found = self
-            .executor
+        match self.find_card(row).await {
+            Ok(Some(id)) => {
+                let _effects = EFFECTS.lock().await;
+                store::attach_message(&self.pool, &row.guild_id, &row.id, &id).await?;
+                Ok(())
+            }
+            Ok(None) | Err(DiscordError::Rejected(_)) => Ok(()),
+            Err(error) => {
+                tracing::warn!(
+                    guild_id = row.guild_id.as_str(),
+                    giveaway_id = row.id.as_str(),
+                    cause = error.cause(),
+                    "giveaway message search failed; details withheld"
+                );
+                Err(rest_failure(error))
+            }
+        }
+    }
+
+    async fn find_card(&self, row: &GiveawayRow) -> Result<Option<String>, DiscordError> {
+        let bot = self.executor.current_bot_user_id().await?;
+        self.executor
             .find_own_card(
                 &row.channel_id,
                 bot,
@@ -602,47 +717,7 @@ impl GiveawayRuntime {
                 &entry_button(&row.id),
                 &create_nonce(&row.id),
             )
-            .await;
-        match found {
-            Ok(Some(id)) => {
-                store::attach_message(&self.pool, &row.guild_id, &row.id, &id).await?;
-                Ok(())
-            }
-            Ok(None) | Err(DiscordError::Rejected(_)) => Ok(()),
-            Err(error) => Err(rest(error)),
-        }
-    }
-
-    /// Countdown text itself is rendered by Discord. At most one edit per
-    /// durable 1h/10m/1m/30s bucket, never one edit per supervisor tick.
-    pub async fn refresh(&self, guild: &str) -> Result<(), GiveawayJobError> {
-        let _effects = EFFECTS.lock().await;
-        let mut searched = SEARCHED.lock().await;
-        let rows = store::list_active(&self.pool, guild).await?;
-        let now = OffsetDateTime::now_utc();
-        for row in rows {
-            if row.status == "open"
-                && row.message_id == "pending"
-                && now - row.created_at > CREATE_SETTLES
-                && !searched.contains(&row.id)
-            {
-                self.attach_found_card(&row).await?;
-                searched.insert(row.id.clone());
-            }
-            let remaining = (row.ends_at - now).whole_seconds();
-            if row.status != "open" || row.message_id == "pending" || remaining <= 0 {
-                continue;
-            }
-            let threshold = [30, 60, 600, 3600]
-                .into_iter()
-                .find(|threshold| remaining <= *threshold);
-            if let Some(threshold) = threshold {
-                if store::claim_refresh(&self.pool, &row, threshold).await? {
-                    self.update(&row).await?;
-                }
-            }
-        }
-        Ok(())
+            .await
     }
 
     /// One due-scan tick: claim every due giveaway and draw under the claim,

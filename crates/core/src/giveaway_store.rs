@@ -1295,17 +1295,36 @@ pub async fn extend_audited(
     Ok(Some(ends_at))
 }
 
+fn refresh_marker(row: &GiveawayRow, threshold: i64) -> String {
+    format!("giveaway.refresh:{}:{}:{threshold}", row.guild_id, row.id)
+}
+
 /// One durable marker per countdown bucket. Claim before REST: a crash or
 /// rejected edit may miss a cosmetic refresh, but never causes an edit storm.
+/// An edit that was never sent gives its marker back ([`release_refresh`]).
 pub async fn claim_refresh(
     pool: &Pool<Postgres>,
     row: &GiveawayRow,
     threshold: i64,
 ) -> Result<bool, sqlx::Error> {
-    let id = format!("giveaway.refresh:{}:{}:{threshold}", row.guild_id, row.id);
+    let id = refresh_marker(row, threshold);
     Ok(sqlx::query("INSERT INTO automation_audit_log (id, guild_id, action, target_key, outcome, created_at) VALUES ($1, $2, 'giveaway.refresh', $3, 'claimed', $4) ON CONFLICT (id) DO NOTHING")
         .bind(id).bind(&row.guild_id).bind(&row.id).bind(OffsetDateTime::now_utc())
         .execute(pool).await?.rows_affected() == 1)
+}
+
+/// Give back the marker of a countdown edit that never reached Discord, so the
+/// next tick tries the bucket again.
+pub async fn release_refresh(
+    pool: &Pool<Postgres>,
+    row: &GiveawayRow,
+    threshold: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM automation_audit_log WHERE id = $1")
+        .bind(refresh_marker(row, threshold))
+        .execute(pool)
+        .await?;
+    Ok(())
 }
 
 async fn surface_audit(

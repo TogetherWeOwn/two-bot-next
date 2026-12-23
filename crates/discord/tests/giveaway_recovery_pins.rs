@@ -27,7 +27,8 @@ use serde_json::{json, Value};
 use sqlx::{Pool, Postgres, Row};
 use twilight_model::application::interaction::Interaction;
 use two_bot_core::{
-    commands::PERM_MANAGE_GUILD, giveaway_store, ClassifierConfig, InteractionRouter, RouterGates,
+    commands::PERM_MANAGE_GUILD, giveaway_store, send_admission::PgSendAdmission, ClassifierConfig,
+    InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
     giveaway::{GiveawayJobError, GiveawayRuntime},
@@ -785,5 +786,193 @@ async fn a_lost_entry_message_is_attached_or_left_to_staff() {
             .await
             .expect("next case");
     }
+    fixture.close().await;
+}
+
+/// Discord with a history that the test sets, per channel. It accepts
+/// everything else.
+async fn start_histories(histories: Arc<Mutex<HashMap<String, ScriptedResponse>>>) -> MockRest {
+    MockRest::with_responder(move |request: &RestRequest| {
+        if request.path.contains("/interactions/") {
+            return ScriptedResponse::status(204);
+        }
+        if request.path.ends_with("/users/@me") {
+            return ScriptedResponse::json(200, json!({"id": "99", "bot": true}));
+        }
+        if request.path.contains("/members/") {
+            return ScriptedResponse::json(200, json!({"user": {"id": ALICE}, "roles": []}));
+        }
+        let channel = request.path.split('/').nth(4).unwrap_or_default();
+        match histories.lock().unwrap().get(channel) {
+            Some(history) if request.method == "GET" => history.clone(),
+            _ => ScriptedResponse::json(200, json!({"id": "99"})),
+        }
+    })
+    .await
+}
+
+/// The channel's history with the entry message of `giveaway` in it.
+fn history_with(channel: &str, message: &str, giveaway: &str) -> ScriptedResponse {
+    let button = json!({"type": 2, "custom_id": format!("gw:{giveaway}")});
+    ScriptedResponse::json(
+        200,
+        json!([{
+            "id": message, "channel_id": channel, "author": {"id": "99"},
+            "components": [{"type": 1, "components": [button]}],
+        }]),
+    )
+}
+
+/// Give a giveaway its message and its deadline. `pending` is what a stop
+/// before the save leaves behind.
+async fn place(pool: &Pool<Postgres>, id: &str, channel: &str, message: &str, minutes: i64) {
+    sqlx::query(
+        "UPDATE giveaways SET channel_id = $3, message_id = $4,
+                ends_at = now() + $5 * interval '1 minute',
+                created_at = now() - interval '3 minutes'
+          WHERE guild_id = $1 AND id = $2",
+    )
+    .bind(GUILD)
+    .bind(id)
+    .bind(channel)
+    .bind(message)
+    .bind(minutes)
+    .execute(pool)
+    .await
+    .expect("place giveaway");
+}
+
+fn edits_of(mock: &MockRest, message: &str) -> usize {
+    let path = format!("{}/{message}", channel_path());
+    let requests = mock.requests();
+    let edits = requests.iter().filter(|request| request.method == "PATCH");
+    edits.filter(|request| request.path == path).count()
+}
+
+/// Every countdown edit has one durable try per bucket. A search for a lost
+/// message must not use it up: not by failing first, and not by the rate limit
+/// that it leaves on the send lane.
+async fn a_failed_search_costs_no_countdown_edit(first: u64, failure: ScriptedResponse) {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let histories = Arc::new(Mutex::new(HashMap::new()));
+    let mock = start_histories(Arc::clone(&histories)).await;
+    let lost = create_giveaway(fixture.pool(), &mock, first, "Lost", 90, 1).await;
+    let due = create_giveaway(fixture.pool(), &mock, first + 1, "Due", 90, 1).await;
+    let later = create_giveaway(fixture.pool(), &mock, first + 2, "Later", 90, 1).await;
+    place(fixture.pool(), &lost, CHANNEL, "pending", 9).await;
+    place(fixture.pool(), &due, CHANNEL, "750", 50).await;
+    place(fixture.pool(), &later, CHANNEL, "760", 90).await;
+    let created = mock.requests().len();
+    histories.lock().unwrap().insert(CHANNEL.into(), failure);
+    // The executor of production, send lane included, for every tick.
+    let lane = PgSendAdmission::new(fixture.pool().clone(), "mock-token").unwrap();
+    let rest = ActionExecutor::with_admission(
+        "mock-token".to_owned(),
+        Some(mock.origin()),
+        Arc::new(lane),
+    )
+    .unwrap();
+    let giveaways = GiveawayRuntime::new(fixture.pool().clone(), rest);
+
+    let failed = giveaways.refresh(GUILD).await;
+    assert!(
+        matches!(failed, Err(GiveawayJobError::Rest(_))),
+        "the job reports the failed search: {failed:?}"
+    );
+    assert_eq!(edits_of(&mock, "750"), 1, "edits of the healthy giveaway");
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "pending");
+
+    // The next one comes due while a rate limit still holds the lane.
+    place(fixture.pool(), &later, CHANNEL, "760", 50).await;
+    let still = giveaways.refresh(GUILD).await;
+    assert!(still.is_err(), "the outage goes on");
+    tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+    let found = history_with(CHANNEL, "700", &lost);
+    histories.lock().unwrap().insert(CHANNEL.into(), found);
+    for _ in 0..3 {
+        let after = giveaways.refresh(GUILD).await;
+        assert!(after.is_ok(), "after the outage: {after:?}");
+    }
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "700", "found after the outage");
+    for message in ["700", "750", "760"] {
+        assert_eq!(edits_of(&mock, message), 1, "edits of {message}");
+    }
+    let requests = mock.requests();
+    let posts = requests[created..].iter().filter(|r| r.method == "POST");
+    assert_eq!(posts.count(), 0, "nothing is posted again");
+    fixture.close().await;
+}
+
+#[tokio::test]
+async fn a_search_that_gets_503_costs_no_countdown_edit() {
+    a_failed_search_costs_no_countdown_edit(801, ScriptedResponse::status(503)).await;
+}
+
+#[tokio::test]
+async fn a_search_that_gets_429_costs_no_countdown_edit() {
+    let mut limited = ScriptedResponse::json(429, json!({"retry_after": 1.0, "global": false}));
+    limited.headers.push(("retry-after".into(), "1".into()));
+    a_failed_search_costs_no_countdown_edit(811, limited).await;
+}
+
+/// A channel that never answers stays first in line by its deadline, but it
+/// keeps no other lost message from being found.
+#[tokio::test]
+async fn a_broken_channel_keeps_no_other_lost_message_from_being_found() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let other = "1550102030405060803";
+    let histories = Arc::new(Mutex::new(HashMap::new()));
+    let mock = start_histories(Arc::clone(&histories)).await;
+    let broken = create_giveaway(fixture.pool(), &mock, 821, "Broken", 90, 1).await;
+    let found = create_giveaway(fixture.pool(), &mock, 822, "Found", 90, 1).await;
+    place(fixture.pool(), &broken, CHANNEL, "pending", 70).await;
+    place(fixture.pool(), &found, other, "pending", 80).await;
+    histories.lock().unwrap().extend([
+        (CHANNEL.to_owned(), ScriptedResponse::status(503)),
+        (other.to_owned(), history_with(other, "710", &found)),
+    ]);
+    let giveaways = GiveawayRuntime::new(fixture.pool().clone(), executor(&mock));
+    let mut failures = 0;
+    for _ in 0..3 {
+        failures += usize::from(giveaways.refresh(GUILD).await.is_err());
+    }
+    assert_eq!(failures, 2, "the broken channel is tried again");
+    let row = giveaway_row(fixture.pool(), &found).await;
+    assert_eq!(row.message_id, "710");
+    fixture.close().await;
+}
+
+/// A search can take seconds. Members must still be able to enter meanwhile.
+#[tokio::test]
+async fn a_slow_search_makes_no_member_wait() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let histories = Arc::new(Mutex::new(HashMap::new()));
+    let mock = start_histories(Arc::clone(&histories)).await;
+    let lost = create_giveaway(fixture.pool(), &mock, 831, "Lost", 90, 1).await;
+    let open = create_giveaway(fixture.pool(), &mock, 832, "Open", 90, 1).await;
+    place(fixture.pool(), &lost, CHANNEL, "pending", 70).await;
+    let slow = history_with(CHANNEL, "700", &lost).delayed(std::time::Duration::from_secs(4));
+    histories.lock().unwrap().insert(CHANNEL.into(), slow);
+    let giveaways = GiveawayRuntime::new(fixture.pool().clone(), executor(&mock));
+    let search = tokio::spawn(async move { giveaways.refresh(GUILD).await });
+    let searching = |request: &RestRequest| {
+        request.method == "GET" && request.path.starts_with(&channel_path())
+    };
+    while !mock.requests().iter().any(searching) {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    enter(fixture.pool(), &mock, 833, ALICE, &open).await;
+    assert!(!search.is_finished(), "the entry waited for the search");
+    assert!(search.await.unwrap().is_ok());
+    let row = giveaway_row(fixture.pool(), &lost).await;
+    assert_eq!(row.message_id, "700");
     fixture.close().await;
 }

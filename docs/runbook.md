@@ -3789,18 +3789,25 @@ id; the server resolves guild, message, deadline, status, requirements and
 capacity.
 
 The giveaway row is recorded before its message posts. If sending or the
-message-id attachment fails, never blindly re-post. Two minutes later
-`giveaway_countdown` looks once for a delivered message with this giveaway's
-button and attaches it. If the button still refuses entries after that, the bot
-did not find the message. It misses one in a channel where it lacks View Channel
-or Read Message History, or under more than 1,000 newer messages. Correct the
-permission and restart the bot to make it look again. Otherwise delete the
-message if there is one, and cancel the recorded id, which holds an active slot.
+message-id attachment fails, never blindly re-post. After two minutes
+`giveaway_countdown` looks for a delivered message with this giveaway's button
+and attaches it. This job runs only while `TWO_AUTOMATIONS` is on. While it is
+off, as it is in production today, nothing looks for the message.
+
+Each tick looks for one giveaway, after the countdown edits. If Discord does not
+answer, the job fails, the log says `giveaway message search failed` with the
+giveaway's id, and a later tick tries again. If the button still refuses entries
+and the log has no such line, the bot did not find the message. It misses one in
+a channel where it lacks View Channel or Read Message History, or under more than
+1,000 newer messages. Correct the permission and restart the bot to make it look
+again. Otherwise delete the message if there is one, and cancel the recorded id,
+which holds an active slot.
 
 `giveaway_countdown` ticks every 15 seconds; durable claims permit at most
 one cosmetic refresh at each 1h, 10min, 1min and ending-soon threshold
-through the shared REST pacing guard. Count edits are best-effort; the
-entry row stays authoritative when a display edit fails.
+through the shared REST pacing guard. A refresh refused before it was sent, for
+example during a rate limit, is tried again on the next tick. Count edits are
+best-effort; the entry row stays authoritative when a display edit fails.
 
 `giveaway_draw` ticks every 15 seconds: it claims giveaways that ended in the
 last 72 hours under a 10-minute lease, re-validates eligibility from fresh
