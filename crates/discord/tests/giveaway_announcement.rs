@@ -4,6 +4,7 @@
 //! keeps each message it accepted and forgets a nonce after two minutes, the
 //! shortest reading of Discord's "past few minutes". A restart or a second
 //! worker is a real second process. Time passes by moving saved times back.
+//! What staff do by hand is the SQL in `docs/runbook.md`, taken from there.
 
 #![cfg(feature = "db")]
 
@@ -18,7 +19,7 @@ use std::time::Duration;
 use common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::{json, Value};
 use sqlx::postgres::{PgConnectOptions, PgSslMode};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
 use tokio::process::{Child, Command};
 use twilight_model::application::interaction::Interaction;
@@ -40,6 +41,28 @@ const MANY: u64 = 100;
 const TOKEN: &str = "giveaway-fixture-token";
 /// The send lane frees itself this long after a request nobody finished.
 const LANE_LEASE: i64 = 61;
+const RUNBOOK: &str = include_str!("../../../docs/runbook.md");
+
+/// The statements of the runbook's section on winners posts, in its order.
+#[derive(Clone, Copy)]
+enum Staff {
+    FindHeld,
+    Release,
+    Park,
+    Restore,
+}
+
+impl Staff {
+    fn sql(self) -> String {
+        let heading = "### Winners posts that are retried or held";
+        let (_, section) = RUNBOOK.split_once(heading).unwrap();
+        let section = section.split("\n### ").next().unwrap();
+        let block = section.split("```sql\n").nth(self as usize + 1);
+        let sql = block.expect("the runbook has this statement");
+        let sql = sql.split("```").next().unwrap();
+        sql.trim().trim_end_matches(';').replace("<guild>", GUILD)
+    }
+}
 
 /// What Discord does with one `POST`.
 #[derive(Clone, Copy)]
@@ -202,18 +225,49 @@ impl World {
         panic!("{} posts instead of {count}", self.posts());
     }
 
-    /// What the runbook tells staff to do with a held giveaway.
-    async fn release(&self, id: &str, posts_there: usize) {
-        let released = sqlx::query(
-            "UPDATE giveaways SET claim_token = 'announce:0:' || $1, claimed_at = NULL
-              WHERE id = $2 AND status = 'drawn' AND announced_at IS NULL",
+    /// The row that the runbook shows staff for `id`, if it is held.
+    async fn held(&self, id: &str) -> Option<Value> {
+        let find = format!(
+            "SELECT COALESCE(jsonb_agg(to_jsonb(held)), '[]') FROM ({}) held",
+            Staff::FindHeld.sql()
+        );
+        let rows: Value = sqlx::query_scalar(AssertSqlSafe(find))
+            .fetch_one(self.pool())
+            .await
+            .unwrap();
+        let rows = rows.as_array().unwrap();
+        rows.iter().find(|row| row["id"] == id).cloned()
+    }
+
+    /// The same columns for a giveaway that the runbook does not show.
+    async fn not_held(&self, id: &str) -> Value {
+        assert_eq!(self.held(id).await, None);
+        sqlx::query_scalar(
+            "SELECT jsonb_build_object('id', id, 'updated_at', updated_at, 'draw_no',
+                        (SELECT max(draw_no) FROM giveaway_draws WHERE giveaway_id = g.id))
+               FROM giveaways g WHERE id = $1",
         )
-        .bind(posts_there.to_string())
         .bind(id)
-        .execute(self.pool())
+        .fetch_one(self.pool())
         .await
-        .unwrap();
-        assert_eq!(released.rows_affected(), 1);
+        .unwrap()
+    }
+
+    /// Release what staff selected. Returns how many giveaways that changed.
+    async fn release(&self, selected: &Value, posts_there: usize) -> u64 {
+        let mut sql = Staff::Release.sql();
+        sql = sql.replace("<posts there>", &posts_there.to_string());
+        for column in ["id", "draw_no", "updated_at"] {
+            let value = &selected[column];
+            let value = value.as_str().map_or(value.to_string(), str::to_owned);
+            sql = sql.replace(&format!("<{column}>"), &value);
+        }
+        self.run(sql).await
+    }
+
+    async fn run(&self, sql: String) -> u64 {
+        let done = sqlx::raw_sql(AssertSqlSafe(sql)).execute(self.pool()).await;
+        done.unwrap().rows_affected()
     }
 
     /// How often the channel names each of the first `winners` members.
@@ -268,6 +322,38 @@ impl World {
             .await
             .unwrap()
             .unwrap();
+    }
+
+    /// Leave `id` as the version before this one does when it stops before it
+    /// records anything. It drew 30 seconds ago, and the first `posted`
+    /// winners posts are in the channel without a nonce.
+    async fn drawn_by_older_version(&self, id: &str, winners: u64, posted: usize) {
+        self.drawn(id, winners).await;
+        let there = self.posts();
+        self.script_posts(
+            (0..posted)
+                .map(|_| Reply::Accept)
+                .chain([Reply::Refuse(403)]),
+        );
+        self.tick().await;
+        assert_eq!(self.posts(), there + posted);
+        self.script_posts([]);
+        for post in &mut self.discord.lock().unwrap().posts[there..] {
+            post.nonce = Value::Null;
+        }
+        self.save(id, "NULL", "NULL").await;
+        self.pass(30).await;
+    }
+
+    /// Overwrite what `id` saved about its announcement.
+    async fn save(&self, id: &str, claim_token: &str, claimed_at: &str) {
+        let changed = self
+            .run(format!(
+                "UPDATE giveaways SET claim_token = {claim_token}, claimed_at = {claimed_at},
+                        announced_at = NULL WHERE id = '{id}'"
+            ))
+            .await;
+        assert_eq!(changed, 1);
     }
 
     async fn announced(&self, id: &str) -> bool {
@@ -565,7 +651,8 @@ async fn an_answer_lost_for_longer_is_held_and_never_repeated() {
         assert_eq!(world.posts(), posted);
         assert!(!world.announced("held").await);
 
-        world.release("held", posted).await;
+        let held = world.held("held").await.unwrap();
+        assert_eq!(world.release(&held, posted).await, 1);
         assert!(world.tick().await);
         assert_eq!(world.named(1), [1]);
         assert!(world.announced("held").await);
@@ -661,11 +748,223 @@ async fn old_draws_without_a_receipt_stay_untouched_and_quiet() {
     assert_eq!(world.posts(), 1);
     assert!(world.announced("new").await);
 
-    world.release("old-07", 0).await;
+    let old = world.held("old-07").await.unwrap();
+    assert_eq!(world.release(&old, 0).await, 1);
     assert!(world.tick().await);
     assert!(world.tick().await);
     assert_eq!(world.posts(), 2);
     assert!(world.announced("old-07").await);
     assert!(!world.announced("old-08").await);
+    world.close().await;
+}
+
+/// Nobody can tell from the saved state whether the older version posted, so
+/// even a draw from seconds ago waits for a look at the channel.
+#[tokio::test]
+async fn a_recent_draw_of_an_older_version_waits_for_staff() {
+    for (winners, posted) in [(1, 0), (1, 1), (MANY, 0), (MANY, 1), (MANY, 2)] {
+        let Some(world) = World::start().await else {
+            return;
+        };
+        world.drawn_by_older_version("older", winners, posted).await;
+        for seconds in [0, 15, 60] {
+            world.pass(seconds).await;
+            let (saved, writes) = (world.saved().await, world.writes());
+            assert!(world.tick().await);
+            assert_eq!(world.writes(), writes, "{posted} posts were there");
+            assert_eq!(world.saved().await, saved);
+        }
+        let older = world.held("older").await.unwrap();
+        assert_eq!(world.release(&older, posted).await, 1);
+        assert!(world.tick().await);
+        assert_eq!(world.named(winners), vec![1; winners as usize]);
+        assert!(world.announced("older").await);
+        world.close().await;
+    }
+}
+
+#[tokio::test]
+async fn a_cleared_receipt_never_leads_to_a_second_post() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.drawn("cleared", MANY).await;
+    assert!(world.tick().await);
+    let clear = "UPDATE giveaways SET announced_at = NULL";
+    world.run(clear.into()).await;
+    // Discord still knows every nonce, so sending again only confirms.
+    for _ in 0..2 {
+        world.tick().await;
+        world.pass(15).await;
+    }
+    assert!(world.announced("cleared").await);
+    assert_eq!(world.named(MANY), [1; MANY as usize]);
+
+    world.pass(86_400).await;
+    world.run(clear.into()).await;
+    let writes = world.writes();
+    world.tick().await;
+    assert_eq!(world.writes(), writes);
+    assert!(world.held("cleared").await.is_some());
+    world.close().await;
+}
+
+#[tokio::test]
+async fn staff_cannot_release_a_giveaway_that_is_not_held() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.drawn("retried", 1).await;
+    world.script_posts([Reply::AcceptThenLose]);
+    assert!(!world.tick().await);
+    world.pass(LANE_LEASE).await;
+    let retried = world.not_held("retried").await;
+    assert_eq!(world.release(&retried, 0).await, 0);
+    assert!(world.tick().await);
+    let finished = world.not_held("retried").await;
+    assert_eq!(world.release(&finished, 0).await, 0);
+
+    world.drawn("refused", 1).await;
+    world.script_posts([Reply::Refuse(403)]);
+    assert!(!world.tick().await);
+    world.pass(86_400).await;
+    let refused = world.not_held("refused").await;
+    assert_eq!(world.release(&refused, 1).await, 0);
+    assert!(world.tick().await);
+    assert_eq!(world.posts(), 2);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn staff_cannot_release_a_selection_that_is_out_of_date() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.drawn_by_older_version("twice", 1, 1).await;
+    world.pass(60).await;
+    let selected = world.held("twice").await.unwrap();
+    assert_eq!(world.release(&selected, 1).await, 1);
+    assert_eq!(world.release(&selected, 0).await, 0, "released already");
+    assert!(world.tick().await);
+    assert_eq!(world.release(&selected, 0).await, 0, "finished already");
+    assert_eq!(world.posts(), 1);
+
+    // The release goes out and its answer is lost, then somebody uses the
+    // selection from before it.
+    world.drawn_by_older_version("again", 1, 0).await;
+    world.pass(60).await;
+    let selected = world.held("again").await.unwrap();
+    assert_eq!(world.release(&selected, 0).await, 1);
+    world.script_posts([Reply::AcceptThenLose]);
+    assert!(!world.tick().await);
+    assert_eq!(world.release(&selected, 0).await, 0, "being sent");
+    world.pass(600).await;
+    assert_eq!(world.release(&selected, 0).await, 0, "held anew");
+    assert_eq!(world.posts(), 2);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn a_reroll_always_wins_against_a_release() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    // The reroll comes after the selection.
+    world.drawn_by_older_version("stale", 1, 1).await;
+    world.pass(60).await;
+    let selected = world.held("stale").await.unwrap();
+    let row = store::get_giveaway(world.pool(), GUILD, "stale").await;
+    let next = round(&row.unwrap().unwrap(), 1, 1);
+    store::insert_reroll_draw(world.pool(), &next)
+        .await
+        .unwrap();
+    assert_eq!(world.release(&selected, 1).await, 0);
+    assert!(world.tick().await);
+    let posts = world.contents();
+    assert_eq!(posts.len(), 2);
+    assert!(posts[1].contains(&next.seed));
+
+    // Both happen at once, in whatever order the database takes them.
+    for race in 0..10 {
+        let id = format!("race-{race}");
+        world.drawn_by_older_version(&id, 1, 1).await;
+        world.pass(60).await;
+        let selected = world.held(&id).await.unwrap();
+        let row = store::get_giveaway(world.pool(), GUILD, &id).await;
+        let next = round(&row.unwrap().unwrap(), 1, 1);
+        let before = world.posts();
+        let (_, rerolled) = tokio::join!(
+            world.release(&selected, 1),
+            store::insert_reroll_draw(world.pool(), &next)
+        );
+        rerolled.unwrap();
+        assert!(world.tick().await);
+        let posts = world.contents();
+        assert_eq!(posts.len(), before + 1);
+        assert!(posts[before].contains(&next.seed));
+        assert!(world.announced(&id).await);
+    }
+    world.close().await;
+}
+
+/// This test uses only what the version before this one also has, so it runs
+/// against that version as well.
+#[tokio::test]
+async fn an_older_version_sees_nothing_of_what_staff_parked_for_it() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for id in ["owed", "held", "older"] {
+        world.drawn(id, 1).await;
+    }
+    world.save("owed", "'announce:0:0'", "NULL").await;
+    world.save("held", "'announce:0:0'", "now()").await;
+    world.save("older", "NULL", "NULL").await;
+    world.pass(600).await;
+    assert_eq!(world.run(Staff::Park.sql()).await, 3);
+    // Deleted cards are how the older version gets to the winners posts.
+    world.discord.lock().unwrap().edit_replies = [404; 3].into();
+    let saved = world.saved().await;
+    assert!(world.tick().await);
+    assert_eq!(world.writes(), [""; 0]);
+    assert_eq!(world.saved().await, saved);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn coming_back_from_an_older_version_repeats_nothing() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for id in ["owed", "held", "rerolled"] {
+        world.drawn(id, 1).await;
+        world.save(id, "'announce:0:0'", "NULL").await;
+    }
+    world.save("held", "'announce:0:0'", "now()").await;
+    world.pass(600).await;
+    let saved = world.saved().await;
+    world.run(Staff::Park.sql()).await;
+    world.run(Staff::Restore.sql()).await;
+    assert_eq!(world.saved().await, saved, "parking loses nothing");
+
+    // This time the older version runs in between. It rerolls one parked
+    // giveaway, and posts another that somebody forgot to park.
+    world.run(Staff::Park.sql()).await;
+    let row = store::get_giveaway(world.pool(), GUILD, "rerolled").await;
+    let next = round(&row.unwrap().unwrap(), 1, 1);
+    store::insert_reroll_draw(world.pool(), &next)
+        .await
+        .unwrap();
+    world.drawn_by_older_version("forgotten", 1, 1).await;
+    world.save("forgotten", "'announce:0:0'", "NULL").await;
+    world.run(Staff::Restore.sql()).await;
+    world.pass(60).await;
+    let before = world.posts();
+    world.tick().await;
+    assert_eq!(world.posts(), before + 1);
+    assert!(world.announced("owed").await);
+    for id in ["held", "rerolled", "forgotten"] {
+        assert!(world.held(id).await.is_some(), "{id}");
+    }
     world.close().await;
 }
