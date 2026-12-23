@@ -25,7 +25,7 @@ enum Session {
 
 /// One process. It resumes a saved session on one socket, and begins a new one
 /// on the other.
-async fn run(bench: &Bench, resume: &str, identify: &str) -> Runner {
+pub(super) async fn run(bench: &Bench, resume: &str, identify: &str) -> Runner {
     let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
     run_with(bench, bench.runtime(executor), resume, identify).await
 }

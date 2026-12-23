@@ -551,6 +551,15 @@ async fn erasure_limits_the_replay_of_its_server() {
 
     erase(execute).await.unwrap();
     assert_eq!(saved_sessions(db.pool()).await, all(true), "the erasure");
+    // PostgreSQL keeps in each row which transaction wrote it.
+    let servers_of_receipts: Vec<String> = sqlx::query_scalar(
+        "SELECT guild_id FROM gateway_sessions JOIN member_erasure_audit
+         ON gateway_sessions.xmin = member_erasure_audit.xmin",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    assert!(servers_of_receipts.is_empty(), "{servers_of_receipts:?}");
     db.close().await.unwrap();
 }
 
@@ -619,11 +628,23 @@ async fn running_bot_saves_nothing_after_an_erasure() {
         }
         assert_eq!(about_member().await, 0, "{case}");
 
+        // One start still catches up when the next erasure and the next start come.
+        let earlier = new_store();
+        earlier.load_for_boot().await.unwrap();
+        erase_member(db.pool(), GUILD, USER, execute).await.unwrap();
+
         let store = new_store();
         assert!(store.limits_replay_to().await.unwrap().is_none(), "{case}");
         let saved = store.load_for_boot().await.unwrap().0.unwrap();
         assert_eq!((saved.session_id.as_str(), saved.sequence), ("before", 5));
         assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
+        let refused = save(&earlier, session("before", 6), with_job).await;
+        let reason = refused.expect_err(&case).to_string();
+        assert!(
+            reason.contains("record changed from outside"),
+            "{case}, the earlier start: {reason}"
+        );
+        assert_eq!(about_member().await, 0, "{case}, the earlier start");
         save(&store, session("before", 6), with_job).await.unwrap();
         assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
         store.end_limited_replay().await.unwrap();

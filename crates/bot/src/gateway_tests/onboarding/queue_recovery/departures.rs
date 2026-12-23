@@ -6,7 +6,7 @@
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_core::inactivity_store::run_sweep;
 
-use super::lost_session::{start_after, wait_too_long};
+use super::lost_session::{run, start_after, wait_too_long};
 use super::restart::{joins, leaves, next_start_sends_nothing_more, saved};
 use super::round_trips::{Backup, Kind};
 use super::*;
@@ -555,6 +555,42 @@ async fn onboarding_queue_erasure_during_the_catch_up_begins_it_again() {
         for member in [ERASED, STAYS] {
             assert_eq!(mentions(&bench, member).await, 0);
         }
+        assert_eq!(on_record(&bench, MEMBER).await, gone());
+        assert_eq!(sent(&bench), before, "no proof of the stay");
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// Discord numbers its `RESUMED` too. A resume from an older position can bring back
+/// the one of an earlier start, and after it more from before the erasure.
+#[tokio::test]
+async fn onboarding_queue_resumed_from_an_earlier_start_does_not_end_the_catch_up() {
+    let bench = Bench::new().await;
+    let result = bounded_by(Duration::from_secs(60), async {
+        members_before_the_pause(&bench).await;
+        let first = bench.sequence().await + 1;
+        bench.erase(ERASED).await;
+        bench.world().here.remove(&MEMBER);
+        let before = sent(&bench);
+        let (mut ws, mut next) = (gateway(true).await, gateway(true).await);
+        let runner = run(&bench, &ws.mock.url, &next.mock.url).await;
+        assert_eq!(ws.mock.authentication().await["op"], 6);
+        ws.send(left(first, MEMBER)).await;
+        ws.send(resumed(first + 1)).await;
+        let late = join(first + 2, ERASED, now_millis_for_test());
+        // The bot may close this connection first.
+        let (sent_it, _receipt) = tokio::sync::oneshot::channel();
+        let _ = ws.dispatch.send((late, sent_it)).await;
+        tokio::select! {
+            auth = next.mock.authentication() => assert_eq!(auth["op"], 2),
+            () = saved(&bench, first + 2) => {}
+        }
+        while bench.open_jobs().await > 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(mentions(&bench, ERASED).await, 0, "they are back on record");
         assert_eq!(on_record(&bench, MEMBER).await, gone());
         assert_eq!(sent(&bench), before, "no proof of the stay");
         runner.stop().await;
