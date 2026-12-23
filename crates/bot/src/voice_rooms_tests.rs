@@ -326,6 +326,14 @@ struct Store {
     /// Scripted live event-voice bindings for the guild repair; empty by
     /// default, so the repair is a no-op unless the test seeds a binding.
     ev_bindings: Mutex<Vec<EventVoiceBinding>>,
+    attendance: Arc<Mutex<Attendance>>,
+}
+
+#[derive(Default)]
+struct Attendance {
+    /// Scripted join and leave failures. Repairs never fail.
+    write_errors: VecDeque<StoreError>,
+    open: HashSet<u64>,
 }
 
 impl Store {
@@ -386,6 +394,7 @@ impl Store {
             kick_audit: Mutex::new(Vec::new()),
             kick_audit_errors: Mutex::new(VecDeque::new()),
             ev_bindings: Mutex::new(Vec::new()),
+            attendance: Arc::default(),
         }
     }
 }
@@ -624,6 +633,11 @@ impl RoomPersistence for Store {
             .lock()
             .unwrap()
             .push(format!("evjoin:{channel}:{member}"));
+        let mut attendance = self.attendance.lock().unwrap();
+        if let Some(error) = attendance.write_errors.pop_front() {
+            return Err(error);
+        }
+        attendance.open.insert(member);
         Ok(())
     }
     async fn record_event_voice_leave(&self, channel: u64, member: u64) -> Result<(), StoreError> {
@@ -631,6 +645,11 @@ impl RoomPersistence for Store {
             .lock()
             .unwrap()
             .push(format!("evleave:{channel}:{member}"));
+        let mut attendance = self.attendance.lock().unwrap();
+        if let Some(error) = attendance.write_errors.pop_front() {
+            return Err(error);
+        }
+        attendance.open.remove(&member);
         Ok(())
     }
     async fn event_voice_guild_bindings(
@@ -649,6 +668,7 @@ impl RoomPersistence for Store {
             .lock()
             .unwrap()
             .push(format!("evrepair_flush:{event_id}:{}", occupants.len()));
+        self.attendance.lock().unwrap().open.extend(occupants);
         Ok(0)
     }
     async fn close_event_voice_spans_absent(
@@ -661,6 +681,8 @@ impl RoomPersistence for Store {
             .lock()
             .unwrap()
             .push(format!("evrepair_close:{event_id}:{}", present.len()));
+        let mut attendance = self.attendance.lock().unwrap();
+        attendance.open.retain(|member| present.contains(member));
         Ok(0)
     }
     async fn claim_create(
@@ -9607,10 +9629,13 @@ async fn reload_creators_converges_after_a_gateway_reconnect() {
     );
 }
 
+const EVENT_ROOM: u64 = 700;
+
 struct RestedActor {
     live: LiveGuild,
     http: Arc<Http>,
     creators_delay: Arc<Mutex<Option<Duration>>>,
+    attendance: Arc<Mutex<Attendance>>,
     inbox: mpsc::UnboundedSender<ActorCommand>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -9619,6 +9644,12 @@ impl RestedActor {
     async fn start(http: Http) -> Self {
         let (live, store, _, _) = fixture();
         let creators_delay = Arc::clone(&store.creators_delay);
+        let attendance = Arc::clone(&store.attendance);
+        store.ev_bindings.lock().unwrap().push(EventVoiceBinding {
+            channel: EVENT_ROOM,
+            event_id: "event".to_owned(),
+            instance: OffsetDateTime::UNIX_EPOCH,
+        });
         let mut worker = GuildRoomWorker::load(live.clone(), store, http)
             .await
             .unwrap();
@@ -9632,6 +9663,7 @@ impl RestedActor {
             live,
             http,
             creators_delay,
+            attendance,
             inbox,
             task,
         }
@@ -9699,6 +9731,45 @@ async fn an_idle_voice_actor_rests_and_a_join_behind_a_burst_still_gets_a_room_a
     assert!(!deleted(), "the room went before its grace ended");
     tokio::time::sleep(Duration::from_millis(1_500)).await;
     assert!(deleted(), "the empty room outlived its grace");
+    actor.stop().await;
+}
+
+/// Each write fails just after a repair, the longest wait for the next one.
+/// Someone else is active 14 seconds later, then the server goes idle.
+#[tokio::test(start_paused = true)]
+async fn a_failed_attendance_write_is_repaired_within_a_minute_as_the_server_goes_idle() {
+    let actor = RestedActor::start(Http::new(Trace::default())).await;
+    tokio::time::sleep(Duration::from_millis(1)).await;
+    for (previous, current) in [(None, Some(EVENT_ROOM)), (Some(EVENT_ROOM), None)] {
+        let error = StoreError::Unavailable;
+        actor
+            .attendance
+            .lock()
+            .unwrap()
+            .write_errors
+            .push_back(error);
+        actor.live.voice_update(MEMBER, current, Some(false));
+        let failed = tokio::time::Instant::now();
+        actor
+            .inbox
+            .send(ActorCommand::EventVoicePresence {
+                member_id: MEMBER,
+                previous,
+                current,
+            })
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(14)).await;
+        let present = || actor.attendance.lock().unwrap().open.contains(&MEMBER);
+        assert_eq!(present(), previous.is_some(), "the write did not fail");
+        actor.inbox.send(ActorCommand::Reconcile).unwrap();
+        while present() != current.is_some() {
+            assert!(
+                failed.elapsed() <= Duration::from_secs(60),
+                "{previous:?} to {current:?} is still wrong after a minute"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    }
     actor.stop().await;
 }
 
