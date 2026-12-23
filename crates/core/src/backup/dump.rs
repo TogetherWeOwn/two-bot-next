@@ -1073,7 +1073,7 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
     Ok(report)
 }
 
-/// End the proof of every stay, also of those that a queued goodbye ends. A
+/// End the proof of every stay, also in the queued welcomes and goodbyes. A
 /// restore or import can bring back the record of a member who was erased or
 /// opted out since, and nothing in the record says so.
 pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {

@@ -102,8 +102,18 @@ impl Gateway {
             discord_join,
             ..Default::default()
         };
+        let joined_at = self.welcome(batch).await;
+        assert_eq!(joined_at.is_some(), self.proven().await, "{joined_at:?}");
+    }
+
+    /// Commit a welcome. Returns what it says about the stay.
+    async fn welcome(&mut self, batch: FunnelBatch) -> Option<i64> {
         let job = json!({"Welcome": {"member_id": MEMBER}});
-        assert_eq!(self.commit(batch, Some(&job)).await, Some(job));
+        let mut stored = self.commit(batch, Some(&job)).await.unwrap();
+        let welcome = stored["Welcome"].as_object_mut().unwrap();
+        let joined_at = welcome.remove("proven_join_ms");
+        assert_eq!(stored, job, "the rest of the job stays the same");
+        joined_at.map(|at| at.as_i64().unwrap())
     }
 
     async fn dated_join(&mut self, minute: u32) {
@@ -214,6 +224,37 @@ async fn only_a_join_with_a_time_from_discord_begins_a_proof() {
         .through_the_function(EventType::MemberJoin, 20)
         .await;
     assert!(!gateway.proven().await, "recorded again after an erasure");
+
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// The member accepts the rules some time after the join.
+#[tokio::test]
+async fn a_welcome_says_when_the_stay_began_only_while_it_is_proven() {
+    let mut gateway = Gateway::new().await;
+    let accepts = FunnelBatch::default;
+    assert_eq!(gateway.welcome(accepts()).await, None, "no record");
+
+    gateway.dated_join(1).await;
+    assert_eq!(gateway.welcome(accepts()).await, Some(millis(1)));
+    gateway.join(at(3), None).await;
+    assert_eq!(gateway.welcome(accepts()).await, None, "without a time");
+
+    gateway.dated_join(4).await;
+    gateway.leave(5).await;
+    assert_eq!(gateway.welcome(accepts()).await, None, "they left");
+
+    gateway.dated_join(6).await;
+    gateway.store.unverify().await.unwrap();
+    assert_eq!(gateway.welcome(accepts()).await, None, "after a gap");
+
+    gateway.dated_join(7).await;
+    (gateway.session, gateway.sequence) = ("second-session", 0);
+    assert_eq!(gateway.welcome(accepts()).await, None, "another session");
+    assert_eq!(gateway.welcome(accepts()).await, None, "and later in it");
+
+    gateway.dated_join(8).await;
+    assert_eq!(gateway.welcome(accepts()).await, Some(millis(8)));
 
     gateway.test_db.close().await.expect("drop the database");
 }

@@ -224,8 +224,7 @@ impl Bench {
             .unwrap();
     }
 
-    /// A proven join with its welcome. As in versions before stored join times,
-    /// the job does not say which stay it is for.
+    /// A proven join with its welcome.
     async fn store_join(&self, seq: u64, member: u64, joined_at: i64, received_at: i64) {
         let job = GatewayJob {
             payload: welcome(member).durable_payload().unwrap(),

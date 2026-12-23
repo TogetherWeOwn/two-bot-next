@@ -86,8 +86,6 @@ pub struct QueuedMember {
     /// opt-out deletes it, so a join that is here came after them.
     pub joined_at_ms: Option<i64>,
     pub left_at_ms: Option<i64>,
-    /// Discord gave that time, and the bot has missed no member event since.
-    pub stay_proven: bool,
     /// A goodbye for the same member waits behind the job.
     pub leaves_later: bool,
     /// When the bot last carried out a deletion they requested.
@@ -105,10 +103,6 @@ pub async fn queued_member(
                      THEN (extract(epoch FROM joined_at) * 1000)::bigint
                 END AS joined_at_ms,
                 (extract(epoch FROM left_at) * 1000)::bigint AS left_at_ms,
-                stay_proven IS TRUE AND EXISTS (
-                    SELECT FROM gateway_sessions
-                    WHERE guild_id = $2 AND verified_checkpoint = session_id || ':' || seq
-                ) AS stay_proven,
                 EXISTS (
                     SELECT FROM gateway_onboarding_jobs
                     WHERE guild_id = $2 AND id > $1 AND state IN ('pending', 'running', 'failed')
@@ -152,21 +146,39 @@ async fn end_stay(
     .await
 }
 
-/// Note in a queued goodbye which leave it is for and when that stay began.
-/// Versions that do not know the fields ignore them.
-fn with_leave(payload: String, (left_at_ms, joined_at_ms): (i64, Option<i64>)) -> String {
+/// Note in a queued welcome or goodbye when the stay it is for began, if that is
+/// proven, and in a goodbye also which leave it is for. Versions that do not know
+/// the fields ignore them. The events of the dispatch have to be stored before.
+async fn with_proof(
+    tx: &mut PgConnection,
+    guild_id: &str,
+    payload: String,
+    ended: Option<(i64, Option<i64>)>,
+) -> Result<String, sqlx::Error> {
     let mut job: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
-    let Some(goodbye) = job
-        .get_mut("Goodbye")
-        .and_then(serde_json::Value::as_object_mut)
-    else {
-        return payload;
-    };
-    goodbye.insert("left_at_ms".into(), left_at_ms.into());
-    if let Some(joined_at_ms) = joined_at_ms {
-        goodbye.insert("proven_join_ms".into(), joined_at_ms.into());
+    if let Some(member_id) = job["Welcome"]["member_id"].as_u64() {
+        let proven_join_ms: Option<i64> = sqlx::query_scalar(
+            "SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM members
+             WHERE guild_id = $1 AND member_id = $2 AND stay_proven",
+        )
+        .bind(guild_id)
+        .bind(member_id.to_string())
+        .fetch_optional(tx)
+        .await?;
+        let Some(proven_join_ms) = proven_join_ms else {
+            return Ok(payload);
+        };
+        job["Welcome"]["proven_join_ms"] = proven_join_ms.into();
+    } else if let Some((left_at_ms, proven_join_ms)) = ended.filter(|_| job["Goodbye"].is_object())
+    {
+        job["Goodbye"]["left_at_ms"] = left_at_ms.into();
+        if let Some(proven_join_ms) = proven_join_ms {
+            job["Goodbye"]["proven_join_ms"] = proven_join_ms.into();
+        }
+    } else {
+        return Ok(payload);
     }
-    job.to_string()
+    Ok(job.to_string())
 }
 
 /// Music cleanup carried by a human member's gateway removal dispatch.
@@ -885,40 +897,6 @@ impl GatewaySessionStore {
                 .apply(&mut tx, &self.guild_id, &member.to_string())
                 .await?;
         }
-        let job_id = if let Some(job) = job {
-            let queued: i64 = sqlx::query_scalar(
-                "SELECT count(*) FROM gateway_onboarding_jobs
-                 WHERE guild_id = $1 AND shard_id = $2
-                 AND state IN ('pending', 'running', 'failed')",
-            )
-            .bind(&self.guild_id)
-            .bind(self.shard_id)
-            .fetch_one(&mut *tx)
-            .await?;
-            if queued >= 32 {
-                return Err(sqlx::Error::InvalidArgument(QUEUE_FULL.into()));
-            }
-            Some(
-                sqlx::query_scalar::<_, i64>(
-                    "INSERT INTO gateway_onboarding_jobs
-                 (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
-                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
-                )
-                .bind(&self.guild_id)
-                .bind(self.shard_id)
-                .bind(&session.session_id)
-                .bind(sequence)
-                .bind(job.occurred_at_ms)
-                .bind(match ended {
-                    Some(ended) => with_leave(job.payload, ended),
-                    None => job.payload,
-                })
-                .fetch_one(&mut *tx)
-                .await?,
-            )
-        } else {
-            None
-        };
         let suppressed: HashSet<String> = state.suppressed_members.into_iter().collect();
         let (presence_on, activity_on, voice_on) = match (
             state.presence_enabled,
@@ -1128,6 +1106,37 @@ impl GatewaySessionStore {
                 }
             }
         }
+        let job_id = if let Some(job) = job {
+            let queued: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM gateway_onboarding_jobs
+                 WHERE guild_id = $1 AND shard_id = $2
+                 AND state IN ('pending', 'running', 'failed')",
+            )
+            .bind(&self.guild_id)
+            .bind(self.shard_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if queued >= 32 {
+                return Err(sqlx::Error::InvalidArgument(QUEUE_FULL.into()));
+            }
+            Some(
+                sqlx::query_scalar::<_, i64>(
+                    "INSERT INTO gateway_onboarding_jobs
+                 (guild_id, shard_id, session_id, seq, occurred_at_ms, payload)
+                 VALUES ($1, $2, $3, $4, $5, $6) RETURNING id",
+                )
+                .bind(&self.guild_id)
+                .bind(self.shard_id)
+                .bind(&session.session_id)
+                .bind(sequence)
+                .bind(job.occurred_at_ms)
+                .bind(with_proof(&mut tx, &self.guild_id, job.payload, ended).await?)
+                .fetch_one(&mut *tx)
+                .await?,
+            )
+        } else {
+            None
+        };
         for touch in batch.activity {
             if touch.guild_id.to_string() != self.guild_id {
                 return Err(sqlx::Error::InvalidArgument(

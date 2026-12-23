@@ -1479,7 +1479,6 @@ fn apply_dispatch<I: InviteSource>(
     let timer = crate::gateway_metrics::DispatchTimer::start();
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
-    let mut joined_at = None;
     let mut discord_join = None;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
@@ -1535,11 +1534,6 @@ fn apply_dispatch<I: InviteSource>(
         onboarding_job = writer_onboarding
             .as_ref()
             .and_then(|runtime| runtime.capture(&dispatch.event, pipeline));
-        joined_at = match &dispatch.event {
-            Event::MemberAdd(member) => member.joined_at,
-            Event::MemberUpdate(member) => member.joined_at,
-            _ => None,
-        };
         if let Event::MemberAdd(member) = &dispatch.event {
             discord_join = member
                 .joined_at
@@ -1699,11 +1693,10 @@ fn apply_dispatch<I: InviteSource>(
     let durable_job = match onboarding_job
         .as_ref()
         .map(|job| {
-            job.durable_payload_since(joined_at)
-                .map(|payload| GatewayJob {
-                    payload,
-                    occurred_at_ms: checkpoint.updated_at_ms,
-                })
+            job.durable_payload().map(|payload| GatewayJob {
+                payload,
+                occurred_at_ms: checkpoint.updated_at_ms,
+            })
         })
         .transpose()
     {

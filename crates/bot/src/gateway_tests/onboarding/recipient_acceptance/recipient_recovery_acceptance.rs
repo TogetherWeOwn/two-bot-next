@@ -8,6 +8,17 @@ use super::*;
 
 mod opening_acceptance;
 
+const JOINED_AT: &str = "2026-09-29T12:00:00.000Z";
+const JOINED_AT_MS: i64 = 1_790_683_200_000;
+
+/// The payload that the store keeps, with the start of the proven stay.
+fn stored_welcome() -> String {
+    let payload = queued_welcome().durable_payload().unwrap();
+    let mut job: Value = serde_json::from_str(&payload).unwrap();
+    job["Welcome"]["proven_join_ms"] = JOINED_AT_MS.into();
+    job.to_string()
+}
+
 /// The join and its welcome, in one transaction as the gateway stores them.
 async fn seed(case: &Case, url: &str, seq: u64) {
     let (action, id) = case
@@ -15,7 +26,8 @@ async fn seed(case: &Case, url: &str, seq: u64) {
         .commit_dispatch_with_job(
             &checkpoint(SESSION, seq, url),
             FunnelBatch {
-                events: vec![event(EventType::MemberJoin, "2026-09-29T12:00:00.000Z")],
+                events: vec![event(EventType::MemberJoin, JOINED_AT)],
+                discord_join: Some((77, JOINED_AT.into())),
                 ..Default::default()
             },
             Some(GatewayJob {

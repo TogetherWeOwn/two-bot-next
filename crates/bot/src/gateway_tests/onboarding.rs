@@ -217,9 +217,11 @@ async fn discord(paused: Arc<AtomicBool>, pause_at: PauseAt) -> MockRest {
                 };
                 ScriptedResponse::json(200, json!({"user":{"id":"999"},"roles":roles}))
             }
-            ("GET", "/guilds/2222/members/77") => {
-                ScriptedResponse::json(200, json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],"pending":false}))
-            }
+            ("GET", "/guilds/2222/members/77") => ScriptedResponse::json(
+                200,
+                json!({"user":{"id":"77","bot":false},"roles":[GAME_PICKS[0].role_id],
+                        "pending":false,"joined_at":joined_at_wire(RECEIPT_AT)}),
+            ),
             ("GET", "/channels/10" | "/channels/11" | "/channels/12" | "/channels/13") => {
                 let id = path.strip_prefix("/channels/").unwrap();
                 let mut channel = json!({

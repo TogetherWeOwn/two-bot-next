@@ -193,7 +193,7 @@ async fn onboarding_queue_jobs_that_outlived_a_deletion_send_nothing() {
         let undated = welcome(MEMBER).durable_payload().unwrap();
         let mut dated: Value =
             serde_json::from_str(&welcome(MEMBER + 1).durable_payload().unwrap()).unwrap();
-        dated["Welcome"]["joined_at_ms"] = JOINED_AT.into();
+        dated["Welcome"]["proven_join_ms"] = JOINED_AT.into();
         let left = goodbye(MEMBER + 2).durable_payload().unwrap();
         for (seq, payload) in (2..).zip([undated, dated.to_string(), left]) {
             let job = GatewayJob {
