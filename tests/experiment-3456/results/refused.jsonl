@@ -1,0 +1,18 @@
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"elsewhere","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"elsewhere","when":"allowed after","ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"elsewhere","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"not in voice","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"not in voice","when":"allowed after","ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"not in voice","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"check failed","when":"cold","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"check failed","when":"allowed after","ok":true}
+{"scenario":"refused","player":"base","rtt":40,"round":0,"reason":"check failed","when":"warm","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"elsewhere","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"elsewhere","when":"allowed after","ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"elsewhere","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"not in voice","when":"cold","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"not in voice","when":"allowed after","ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"not in voice","when":"warm","status":403,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"check failed","when":"cold","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"check failed","when":"allowed after","ok":true}
+{"scenario":"refused","player":"head","rtt":40,"round":0,"reason":"check failed","when":"warm","status":503,"joins":0,"plays":0,"packets":0,"ok":true}
