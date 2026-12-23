@@ -154,6 +154,8 @@ TWO_RETENTION_MODE = "execute"
 V12_EFFECTIVE_AT = "2026-12-02T10:21:42Z"
 INTERNAL_ACTIONS_WEB_JOBS_KEY_ID = "web-jobs-production-v1"
 TWO_MUSIC_ENABLED = "1"
+# Boot publishes /attendance and message, voice, join and rules facts start to be stored.
+TWO_COMMUNITY_SCORECARD = "1"
 
 [env.production.observability]
 enabled = true
