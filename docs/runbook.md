@@ -2642,8 +2642,6 @@ Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A n
 
 No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
 
-TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
-
 ### Before migration 0514 and any rollback past it
 
 A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails its health check, the old build comes back [without asking anyone](production-deploy.md#recovery), and the migration stays. So a release that adds `0514` may go out only while a rollback would be safe.
@@ -2765,6 +2763,8 @@ An old build posts its own 90-day notice in any open ticket whose channel is in 
 - Keep `V12_EFFECTIVE_AT` set, or every other cohort returns to its earlier expiry. While it is set, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.
 - Roll forward before `2027-03-02T10:21:42Z`, or before the `transcripts` deadline in the preflight if that is earlier. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
 - Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
+
+TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
 ## Persisted ownership control
 
