@@ -69,16 +69,15 @@ impl LookupTurns {
             .ok()
     }
 
-    /// One attempt of a lookup. It gets what the wait for its turn leaves of `limit`.
+    /// One attempt of a lookup. It gets what the wait for its turn leaves until `deadline`.
     pub(crate) async fn lookup<T, F>(
         &self,
-        limit: Duration,
+        deadline: Instant,
         attempt: impl FnOnce(Duration) -> F,
     ) -> Result<T, DiscordError>
     where
         F: Future<Output = Result<T, DiscordError>>,
     {
-        let deadline = Instant::now() + limit;
         let Ok(_turn) = timeout_at(deadline, self.turn.lock()).await else {
             return Err(DiscordError::Unavailable(
                 AdmissionError::Blocked.to_string(),

@@ -777,7 +777,7 @@ async fn run_retention_core(
                 deletions_completed: selected.eligible.len() as u64,
                 deletions_deferred: deferred,
                 schema_gap_deferrals: if schema_gap { deferred } else { 0 },
-                deletions_overdue: requests_due.missed(),
+                deletions_overdue: requests_due.missed(&mut tx, &[]).await,
                 pending_truncated: selected.truncated,
                 alert_unrecorded: false,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -871,7 +871,7 @@ async fn run_retention_core(
             let schema_gapped = !schema_gaps.is_empty();
             let selected = select_pending(&mut tx, schema_gapped).await?;
             let pendings = selected.eligible;
-            let mut completed = 0u64;
+            let mut completed: Vec<&str> = Vec::new();
             let mut deferred = selected.deferred;
             let mut gap_deferred = if schema_gapped { selected.deferred } else { 0 };
             let mut deferred_ids: Vec<String> = Vec::new();
@@ -884,7 +884,7 @@ async fn run_retention_core(
                         sqlx::query("RELEASE SAVEPOINT retention_pending")
                             .execute(&mut *tx)
                             .await?;
-                        completed += 1;
+                        completed.push(request_id);
                     }
                     Err(err) if is_deferrable_refusal(&err) => {
                         sqlx::query("ROLLBACK TO SAVEPOINT retention_pending")
@@ -905,10 +905,11 @@ async fn run_retention_core(
             if deferred > 0 {
                 let failure =
                     deletion_intake_failure("replay guard or schema gap deferred the request");
+                let overdue = requests_due.missed(&mut tx, &completed).await;
                 tracing::warn!(
                     deferred = deferred,
                     schema_gap_deferrals = gap_deferred,
-                    overdue = requests_due.missed(),
+                    overdue,
                     requests = ?deferred_ids,
                     schema_gaps = ?schema_gaps,
                     class = STORE_UNAVAILABLE_CLASS,
@@ -1011,6 +1012,9 @@ async fn run_retention_core(
                     .await?;
             };
             tx.commit().await?;
+            // First, or a purge that was in time could seem late after a slow count.
+            let guild_purges_overdue = purges_due.missed_except(&checks.inside);
+            let deletions_overdue = requests_due.missed(conn, &completed).await;
             let unconfirmed = checks.held.len() as u64;
             let guild_failed = not_tried + not_dequeued + purges.failed;
             let guild_fenced =
@@ -1029,11 +1033,11 @@ async fn run_retention_core(
                 guild_purges_deferred_oldest_secs: purges.deferred_oldest,
                 guild_purges_fenced: guild_fenced,
                 guild_purges_unconfirmed: unconfirmed,
-                guild_purges_overdue: purges_due.missed_except(&checks.inside),
-                deletions_completed: completed,
+                guild_purges_overdue,
+                deletions_completed: completed.len() as u64,
                 deletions_deferred: deferred,
                 schema_gap_deferrals: gap_deferred,
-                deletions_overdue: requests_due.missed(),
+                deletions_overdue,
                 pending_truncated: selected.truncated,
                 alert_unrecorded: false,
                 duration_ms: started.elapsed().as_millis() as u64,
@@ -2114,43 +2118,77 @@ fn guild_projection_cascade_parents(table: &str) -> &'static [(&'static str, &'s
 /// it finishes, so only this can tell at its end what was finished late.
 struct RequestDeadlines {
     asked: std::time::Instant,
+    /// The same moment on the database's clock.
+    at: OffsetDateTime,
     /// Those that had none left.
     passed: u64,
-    /// The next ones.
+    /// The next ones, at most [`NEXT_DEADLINES`].
     secs_left: Vec<f64>,
 }
 
+const NEXT_DEADLINES: usize = 26;
+
 impl RequestDeadlines {
-    /// However many requests wait, this reads one row with the next 26 deadlines. If more
-    /// than those pass during the run, it counts the 26. The next run counts all that still
-    /// wait, and [`judge_deletions`] each one that this run finished late.
+    /// However many requests wait, this reads one row.
     async fn read(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Self, sqlx::Error> {
         // `statement_timestamp()` is when the query arrived. Together they count the
         // time that the query takes once.
         let asked = std::time::Instant::now();
-        let (passed, secs_left): (i64, Vec<f64>) = sqlx::query_as(
+        let (at, passed, secs_left): (_, i64, _) = sqlx::query_as(
             "WITH waiting AS (
                  SELECT EXTRACT(EPOCH FROM requested_at + make_interval(hours => $1::int)
                      - statement_timestamp())::float8 AS secs_left
                  FROM retention_deletion_requests WHERE status = 'pending')
-             SELECT (SELECT count(*) FROM waiting WHERE secs_left < 0),
+             SELECT statement_timestamp(),
+                    (SELECT count(*) FROM waiting WHERE secs_left < 0),
                     ARRAY(SELECT secs_left FROM waiting WHERE secs_left >= 0
-                          ORDER BY secs_left LIMIT 26)",
+                          ORDER BY secs_left LIMIT $2)",
         )
         .bind(DELETION_SLA_HOURS)
+        .bind(NEXT_DEADLINES as i64)
         .fetch_one(&mut **tx)
         .await?;
         Ok(Self {
             asked,
+            at,
             passed: passed as u64,
             secs_left,
         })
     }
 
-    /// How many deadlines have passed by now.
-    fn missed(&self) -> u64 {
+    /// How many deadlines have passed by now, with those of the requests in `completed`,
+    /// which this run completed. If all that were read have passed, the database counts
+    /// again, because more can have. If it cannot, at least those that were read are late.
+    async fn missed(&self, conn: &mut PgConnection, completed: &[&str]) -> u64 {
         let since = self.asked.elapsed().as_secs_f64();
-        self.passed + self.secs_left.iter().filter(|left| **left < since).count() as u64
+        let next = self.secs_left.iter().filter(|left| **left < since).count();
+        let known = self.passed + next as u64;
+        if next < NEXT_DEADLINES {
+            return known;
+        }
+        let counted: Result<i64, sqlx::Error> = sqlx::query_scalar(
+            "SELECT count(*) FROM retention_deletion_requests
+             WHERE (status = 'pending' OR request_id = ANY($1))
+               AND requested_at + make_interval(hours => $2::int)
+                   < $3::timestamptz + make_interval(secs => $4)",
+        )
+        .bind(completed)
+        .bind(DELETION_SLA_HOURS)
+        .bind(self.at)
+        .bind(since)
+        .fetch_one(conn)
+        .await;
+        match counted {
+            Ok(counted) => counted as u64,
+            Err(error) => {
+                tracing::warn!(
+                    at_least = known,
+                    cause = db_cause(&error),
+                    "late member deletions not counted, there may be more"
+                );
+                known
+            }
+        }
     }
 }
 

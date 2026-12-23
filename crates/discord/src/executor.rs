@@ -2034,17 +2034,19 @@ impl ActionExecutor {
         accept(sent.0, accepted)
     }
 
-    /// One attempt of a lookup about the bot's servers. Calls that it keeps from the lane go
-    /// before the next lookup.
+    /// One attempt of a lookup about the bot's servers, which ends by `deadline`. Of that the
+    /// read itself gets no more than any other. Calls that it keeps from the lane go before
+    /// the next lookup.
     async fn lookup_once(
         &self,
         request: &Request,
         accepted: &[u16],
-        timeout: Duration,
+        deadline: Instant,
     ) -> Result<RawResponse, DiscordError> {
         let turns = &self.inner.transport.turns;
         turns
-            .lookup(timeout, |timeout| {
+            .lookup(deadline, |left| {
+                let timeout = left.min(self.inner.moderation_timeout);
                 self.call_once_raw_lane_for(request, accepted, Some(false), timeout)
             })
             .await
@@ -4078,11 +4080,12 @@ impl ActionExecutor {
         }
         const PAGE: u16 = 200;
         let request = Self::request_of(self.inner.factory.current_user_guilds().limit(PAGE))?;
+        let deadline = Instant::now() + self.inner.moderation_timeout;
         let mut res = self
             .retry_admission_blocked_before(
-                Instant::now() + self.inner.moderation_timeout,
+                deadline,
                 Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS),
-                |timeout| self.lookup_once(&request, &[200], timeout),
+                |_| self.lookup_once(&request, &[200], deadline),
             )
             .await?;
         let page = serde_json::from_slice::<Vec<Listed>>(&res.body);
@@ -4101,14 +4104,15 @@ impl ActionExecutor {
     /// [`Self::retry_blocked_at_boot`]): the gateway's bootstrap races the
     /// supervised jobs' first reads for the single-flight lane, and a dead
     /// predecessor can hold it up to the lease. Failing the gateway on the
-    /// first refusal costs a container restart per attempt.
+    /// first refusal costs a container restart per attempt. A wait behind a lookup
+    /// about the bot's servers takes nothing from the read's own 5 s then either.
     async fn bootstrap_doc(
         &self,
         req: Request,
         accepted: &[u16],
     ) -> Result<(u16, Option<serde_json::Value>), DiscordError> {
         let mut res = self
-            .retry_blocked_at_boot(|timeout| self.lookup_once(&req, accepted, timeout))
+            .retry_blocked_at_boot(|deadline, _| self.lookup_once(&req, accepted, deadline))
             .await?;
         let doc = serde_json::from_slice(&res.body).ok();
         res.complete().await;
@@ -4139,7 +4143,7 @@ impl ActionExecutor {
         loop {
             self.admit(&req, Some(false)).await?;
             let (mut res, global) = if attempts == 0 {
-                self.retry_blocked_at_boot(|timeout| self.send_admitted_within(&req, timeout))
+                self.retry_blocked_at_boot(|_, timeout| self.send_admitted_within(&req, timeout))
                     .await?
             } else {
                 self.send_admitted_within(&req, self.inner.moderation_timeout)
@@ -4319,23 +4323,26 @@ impl ActionExecutor {
     /// ONLY provably pre-wire admission-Blocked refusals for up to
     /// [`BOOT_ADMISSION_BUDGET_MS`]; a Blocked attempt never reached the wire,
     /// so no intent is ever resent. Past the window, or on any other error, it
-    /// is the single bounded attempt every other caller gets.
+    /// is the single bounded attempt every other caller gets. `attempt` gets the end of the
+    /// whole budget and how long one send may take.
     async fn retry_blocked_at_boot<T, F, Fut>(&self, mut attempt: F) -> Result<T, DiscordError>
     where
-        F: FnMut(Duration) -> Fut,
+        F: FnMut(Instant, Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T, DiscordError>>,
     {
-        if tokio::time::Instant::now() >= self.inner.boot_until {
-            return attempt(self.inner.moderation_timeout).await;
+        if Instant::now() >= self.inner.boot_until {
+            let timeout = self.inner.moderation_timeout;
+            return attempt(Instant::now() + timeout, timeout).await;
         }
         let blocked = std::sync::atomic::AtomicU32::new(0);
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(BOOT_ADMISSION_BUDGET_MS);
         let result = self
             .retry_admission_blocked_before(
-                Instant::now() + Duration::from_millis(BOOT_ADMISSION_BUDGET_MS),
+                deadline,
                 Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS),
                 |timeout| {
-                    let pending = attempt(timeout);
+                    let pending = attempt(deadline, timeout);
                     let blocked = &blocked;
                     async move {
                         let outcome = pending.await;
