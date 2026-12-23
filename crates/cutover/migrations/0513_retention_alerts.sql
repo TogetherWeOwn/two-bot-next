@@ -49,3 +49,13 @@ ALTER TABLE retention_deletion_requests
     ADD COLUMN review_id UUID NOT NULL DEFAULT gen_random_uuid();
 UPDATE retention_deletion_requests SET deadline_state = NULL
 WHERE completed_at < requested_at + interval '72 hours' - interval '10 minutes';
+
+-- The bot needs both tables as soon as they exist, and the role plan is not part of a
+-- deploy. The read-only role gets nothing, because removal_id links a check to a server.
+DO $runtime_grants$
+BEGIN
+    IF EXISTS (SELECT FROM pg_roles WHERE rolname = 'two_bot_runtime') THEN
+        GRANT SELECT, INSERT, UPDATE, DELETE ON retention_alerts, retention_purge_checks TO two_bot_runtime;
+    END IF;
+END
+$runtime_grants$;

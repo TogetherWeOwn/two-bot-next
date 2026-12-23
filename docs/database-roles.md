@@ -57,7 +57,8 @@ access it. These grants do not register a collector, install a heat view or
 change the web contract version.
 
 `retention_alerts` and `retention_purge_checks` are `runtime_only`. The runtime has the
-same rights as on an ordinary table. The read-only migrator group has none, because no
+same rights as on an ordinary table. Migration 0513 grants them itself, so the bot can use both
+tables before the plan is applied again. The read-only migrator group has none, because no
 plan, pending deletion count or staging check reads them, and `removal_id` links a check
 to the server in the purge queue. It still reads that queue and the deletion requests.
 After a change of kind, apply the plan again: it takes the old grant away. `verify` finds
