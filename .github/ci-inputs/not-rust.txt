@@ -33,6 +33,7 @@ docs
 :(exclude)docs/observability-event-catalog.md
 :(exclude)docs/privacy.md
 :(exclude)docs/rollback-delta.md
+:(exclude)docs/runbook.md
 scripts
 :(exclude)scripts/cargo_cache.py
 :(exclude)scripts/check-docker-manifests.py

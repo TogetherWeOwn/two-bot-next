@@ -77,7 +77,7 @@ an exact cache took 636 s.
 
 ## A real bug this found
 
-The old routing skipped every Rust test when a pull request only changed files under `docs/`. Eight
+The old routing skipped every Rust test when a pull request only changed files under `docs/`. Nine
 of those pages are read by Rust tests, so such a pull request could merge green and break `main`.
 `docs_gap.sh` shows it: `docs/metrics.md` gives `test=false` before and `test=true` after.
 `scripts/ci/test_ci_inputs.py` keeps it fixed.
