@@ -234,8 +234,8 @@
       "sha256": "950da1329b8943173ef0472681fd104049a622d2bacaf88d7afd31d242ca1a08"
     },
     "crates/cutover/migrations/0514_ticket_transcript_notice.sql": {
-      "sha256": "643dd3fcf68378dcaa5eba8f1afd3b31e88c4e12c2c21d3020b89b2d815a0bf4",
-      "justification": "Record which retention period each ticket's opening notice stated so cleanup honors it (#3487); additive nullable column, existing rows stay NULL and mean the 90 days they were told. A transcript trigger keeps the promise when an older release closes a ticket after a rollback."
+      "sha256": "a4243cfbf0c2366743e889119235b5395defbcc55be4582c2b2298ebc8f49b86",
+      "justification": "Record the retention period each ticket's opening notice stated and Discord's receipt for it, so cleanup honors the promise (#3487). The columns are additive and nullable. Existing rows stay NULL, which means the 90 days that every earlier release stated. A trigger refuses a two-year ticket's transcript from a release that cannot present the receipt. No rule reads message or transcript text."
     },
     "crates/cutover/migrations/0220_automod.sql": {
       "sha256": "c06f98968464e589f937436cf208830efeee2685fcc76a312a70935d1730d2cb",

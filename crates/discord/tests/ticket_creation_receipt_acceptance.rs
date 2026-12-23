@@ -17,6 +17,7 @@ fn request() -> TicketChannelRequest<'static> {
         opener_id: "500",
         username: "Member",
         reservation_id: "receipt-reservation",
+        notice: NinetyDays,
     }
 }
 
@@ -41,7 +42,7 @@ async fn refused(cases: Vec<(&str, ScriptedResponse)>) {
         let executor =
             ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
                 .expect("loopback executor");
-        match executor.create_ticket_channel(&request(), NinetyDays).await {
+        match executor.create_ticket_channel(&request()).await {
             Ok(_) => violations.push(format!("{name}: unproven receipt accepted")),
             Err(error) => {
                 if error.is_safe_pre_mutation() {
@@ -74,10 +75,7 @@ async fn full_private_receipt_keeps_one_create_and_the_requested_permission_cont
     let executor = ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
     assert_eq!(
-        executor
-            .create_ticket_channel(&request(), NinetyDays)
-            .await
-            .unwrap(),
+        executor.create_ticket_channel(&request()).await.unwrap(),
         "600"
     );
     let requests = mock.requests();
@@ -142,12 +140,16 @@ async fn a_new_channel_must_carry_the_topic_of_its_own_notice() {
         for answered in [NinetyDays, TwoYears] {
             let mut doc = receipt();
             doc["topic"] = json!(topic(answered));
-            assert!(request().verify_receipt(&doc).is_ok());
+            let request = TicketChannelRequest {
+                notice: asked,
+                ..request()
+            };
+            assert_eq!(request.verify_receipt(&doc).is_ok(), asked == answered);
             let mock = MockRest::start(vec![], ScriptedResponse::json(201, doc)).await;
             let executor =
                 ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
                     .expect("loopback executor");
-            let created = executor.create_ticket_channel(&request(), asked).await;
+            let created = executor.create_ticket_channel(&request).await;
             assert_eq!(created.is_ok(), asked == answered);
             let sent: Value = serde_json::from_slice(&mock.requests()[0].body).unwrap();
             assert_eq!(sent["topic"], topic(asked));
@@ -266,7 +268,7 @@ async fn incomplete_receipt_can_succeed_only_after_one_matching_private_fetch() 
     .await;
     let executor = ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
-    let result = executor.create_ticket_channel(&request(), NinetyDays).await;
+    let result = executor.create_ticket_channel(&request()).await;
     let requests = mock.requests();
     let corroborated = requests.len() == 2
         && requests[1].method == "GET"
@@ -305,7 +307,7 @@ async fn a_matching_fetch_cannot_launder_a_contradictory_create_receipt() {
     .await;
     let executor = ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
         .expect("loopback executor");
-    let result = executor.create_ticket_channel(&request(), NinetyDays).await;
+    let result = executor.create_ticket_channel(&request()).await;
     let refused_as_uncertain = result.is_err_and(|error| !error.is_safe_pre_mutation());
     assert_eq!(
         mock.requests()

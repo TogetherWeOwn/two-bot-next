@@ -1,9 +1,8 @@
 //! Protected acceptance controls for truthful ticket claim/close replies.
 //! These exercise the public domain API, without Discord or a database.
 use two_bot_core::tickets::{
-    authorize, decide_open, format_transcript, recovery_action, NoticeRecord, OpenDecision,
-    RecoveryAction, Ticket, TicketAction, TicketError, TicketStatus, COOLDOWN_SECONDS,
-    INTERRUPTED_AFTER_MS,
+    authorize, decide_open, format_transcript, recovery_action, OpenDecision, RecoveryAction,
+    Ticket, TicketAction, TicketError, TicketStatus, COOLDOWN_SECONDS, INTERRUPTED_AFTER_MS,
 };
 
 fn open_ticket() -> Ticket {
@@ -17,7 +16,7 @@ fn open_ticket() -> Ticket {
         created_at: 0,
         closing_started_at: None,
         closed_at: None,
-        notice: NoticeRecord::Unrecorded,
+        notice: None,
     }
 }
 

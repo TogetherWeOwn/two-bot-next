@@ -1098,18 +1098,16 @@ impl TicketRuntime {
         self.store.choose_notice(&ticket.id, notice).await?;
         let channel = match self
             .executor
-            .create_ticket_channel(
-                &TicketChannelRequest {
-                    guild_id: &config.guild_id,
-                    category_id: &config.category_id,
-                    staff_role_id: &config.staff_role_id,
-                    bot_id: &bot_id,
-                    opener_id: opener,
-                    username,
-                    reservation_id: &ticket.id,
-                },
+            .create_ticket_channel(&TicketChannelRequest {
+                guild_id: &config.guild_id,
+                category_id: &config.category_id,
+                staff_role_id: &config.staff_role_id,
+                bot_id: &bot_id,
+                opener_id: opener,
+                username,
+                reservation_id: &ticket.id,
                 notice,
-            )
+            })
             .await
         {
             Ok(channel) => channel,
@@ -1137,22 +1135,14 @@ impl TicketRuntime {
                 return Err(error.into());
             }
         };
-        self.store.record_channel(&ticket.id, &channel).await?;
-        self.store.activate(&ticket.id, &channel).await?;
-        let controls = TicketMessage::Controls {
-            opener_id: opener,
-            notice,
-        };
-        if let Err(error) = self.executor.post_ticket_message(&channel, controls).await {
+        let ticket = self.store.start_notice(&ticket.id, &channel).await?;
+        if let Err(error) = self.post_notice(&ticket, &channel).await {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
             self.cleanup(&ticket.id, &channel).await?;
-            return Err(error.into());
+            return Err(error);
         }
-        self.store
-            .record_delivered_notice(&ticket.id, notice)
-            .await?;
         Ok(format!("Your ticket is ready: <#{channel}>."))
     }
 
@@ -1184,46 +1174,21 @@ impl TicketRuntime {
         }
     }
 
-    /// Compare a two-year record with the channel. Controls there prove what the
-    /// opener was told, even when Discord's answer to the post was lost. The
-    /// newest ones decide, because this release reads the channel before it
-    /// states two years again. A channel without controls proves nothing, so the
-    /// record stays as it is.
-    async fn settle_notice(&self, ticket: &Ticket, channel: &str) -> Result<Ticket> {
-        if ticket.notice.wording() == TranscriptNotice::NinetyDays {
-            return Ok(ticket.clone());
-        }
-        let bot = self.bot_id()?;
-        let mut before = None;
-        loop {
-            let page = self
-                .executor
-                .fetch_channel_messages(
-                    channel,
-                    before.map(|id: u64| id.to_string()).as_deref(),
-                    100,
-                )
-                .await?;
-            if let Some(stated) = stated_notice(&bot, &page)? {
-                let settled = self
-                    .store
-                    .record_delivered_notice(&ticket.id, stated)
-                    .await?;
-                return Ok(settled);
-            }
-            if page.len() < 100 {
-                return Ok(ticket.clone());
-            }
-            let mut oldest = u64::MAX;
-            for message in &page {
-                let id = message["id"].as_str().ok_or(Failure::InvalidEvidence)?;
-                oldest = oldest.min(valid_id(id)?);
-            }
-            if before.is_some_and(|cursor| oldest >= cursor) {
-                return Err(Failure::InvalidEvidence);
-            }
-            before = Some(oldest);
-        }
+    /// Post the controls with the ticket's own terms and keep Discord's receipt.
+    /// The first receipt opens a ticket that is still being created.
+    async fn post_notice(&self, ticket: &Ticket, channel: &str) -> Result<()> {
+        let receipt = self
+            .executor
+            .post_ticket_message(
+                channel,
+                TicketMessage::Controls {
+                    opener_id: &ticket.opener_id,
+                    notice: ticket.terms(),
+                },
+            )
+            .await?;
+        self.store.confirm_notice(&ticket.id, &receipt).await?;
+        Ok(())
     }
 
     /// Runs the full close workflow and returns the transcript truncation
@@ -1248,10 +1213,13 @@ impl TicketRuntime {
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingHistoryAccess)))?;
         member_overwrite(&doc, &ticket.opener_id)
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingOpenerAccess)))?;
-        // Without proof of delivery the period is unknown. Recovery posts the
-        // notice again, and then the ticket can close.
-        let settled = self.settle_notice(ticket, channel).await?;
-        let notice = settled.notice.promised().ok_or(Failure::InvalidEvidence)?;
+        // The topic is what kept an older release from posting 90 days here.
+        // Without it a two-year promise is uncertain, so nothing may close.
+        let notice = ticket.promised().ok_or(Failure::InvalidEvidence)?;
+        if notice == TranscriptNotice::TwoYears && doc["topic"] != ticket_topic(&ticket.id, notice)
+        {
+            return Err(Failure::InvalidEvidence);
+        }
         let ticket = self
             .store
             .begin_close(&ticket.id, now_millis_for_test())
@@ -1313,6 +1281,7 @@ impl TicketRuntime {
             opener_id: &ticket.opener_id,
             username: "",
             reservation_id: &ticket.id,
+            notice: ticket.terms(),
         }
         .verify_receipt(doc)?;
         Ok(())
@@ -1321,6 +1290,9 @@ impl TicketRuntime {
     /// A listing or recorded id only selects a candidate. Fetch and prove it
     /// before recording it or advancing rollback state; never launder listing
     /// evidence into authority to delete a different/private-unproven channel.
+    ///
+    /// An unanswered notice may have arrived. Only a channel that never held a
+    /// message proves otherwise. Any other channel gets the same notice again.
     async fn rollback_creating(
         &self,
         ticket: &Ticket,
@@ -1330,6 +1302,13 @@ impl TicketRuntime {
         let present = match self.executor.fetch_ticket_channel(channel).await? {
             ChannelPresence::Present(doc) => {
                 self.verify_creation_channel(&doc, ticket, channel, config)?;
+                let unanswered = ticket
+                    .notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.delivery == NoticeDelivery::Unknown);
+                if unanswered && doc.get("last_message_id") != Some(&Value::Null) {
+                    return self.post_notice(ticket, channel).await;
+                }
                 true
             }
             ChannelPresence::Absent => false,
@@ -1768,32 +1747,24 @@ impl TicketRuntime {
         {
             return Err(Failure::InvalidEvidence);
         }
-        let notice = self.settle_notice(ticket, channel).await?.notice.wording();
         let messages = self
             .executor
             .fetch_channel_messages(channel, None, 50)
             .await?;
         let (panels, isolated) = panels_with_isolation(messages)?;
         let bot = self.bot_id()?;
-        if panels.iter().any(|message| is_controls(&bot, message)) {
+        let attached = panels.iter().any(|message| {
+            message.author_id == bot
+                && message.custom_ids.iter().any(|id| id == TICKET_CLAIM_ID)
+                && message.custom_ids.iter().any(|id| id == TICKET_CLOSE_ID)
+        });
+        if attached {
             return Ok(());
         }
         if isolated > 0 {
             return Err(Failure::InvalidEvidence);
         }
-        self.executor
-            .post_ticket_message(
-                channel,
-                TicketMessage::Controls {
-                    opener_id: &ticket.opener_id,
-                    notice,
-                },
-            )
-            .await?;
-        self.store
-            .record_delivered_notice(&ticket.id, notice)
-            .await?;
-        Ok(())
+        self.post_notice(ticket, channel).await
     }
 
     async fn ensure_panel(&self) -> Result<()> {
@@ -1955,27 +1926,6 @@ fn panels_with_isolation(messages: Vec<Value>) -> Result<(Vec<PanelMessage>, u64
         tracing::debug!(skipped, "ticket panel messages isolated");
     }
     Ok((out, skipped))
-}
-
-/// Members cannot post controls, so quoting a notice changes nothing.
-fn is_controls(bot: &str, message: &PanelMessage) -> bool {
-    message.author_id == bot
-        && [TICKET_CLAIM_ID, TICKET_CLOSE_ID]
-            .iter()
-            .all(|control| message.custom_ids.iter().any(|id| id == control))
-}
-
-/// The shortest period that this bot's controls on one page state.
-fn stated_notice(bot: &str, page: &[Value]) -> Result<Option<TranscriptNotice>> {
-    let stated = page
-        .iter()
-        .filter(|message| {
-            parse_panel_message(message).is_some_and(|(panel, _)| is_controls(bot, &panel))
-        })
-        .map(|message| message["content"].as_str().map(TranscriptNotice::read))
-        .collect::<Option<Vec<_>>>()
-        .ok_or(Failure::InvalidEvidence)?;
-    Ok(stated.into_iter().min())
 }
 
 fn boot_deployment(

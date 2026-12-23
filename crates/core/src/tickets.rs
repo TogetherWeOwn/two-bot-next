@@ -73,15 +73,14 @@ impl TicketStatus {
 }
 
 /// How long a ticket's opening notice says its transcript is kept after close.
-/// The shorter period orders first, because it wins when a ticket was told both.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TranscriptNotice {
     NinetyDays,
     TwoYears,
 }
 
 impl TranscriptNotice {
-    /// The period in the notice and the close reply.
+    /// The period in the notice, the close reply and `tickets.transcript_notice`.
     #[must_use]
     pub fn period(self) -> &'static str {
         match self {
@@ -90,25 +89,20 @@ impl TranscriptNotice {
         }
     }
 
-    /// The ticket controls' text after the opener mention. Migration 0514 looks
-    /// for the 90-day sentence in transcripts from older releases.
+    #[must_use]
+    pub fn from_period(period: &str) -> Option<Self> {
+        [Self::NinetyDays, Self::TwoYears]
+            .into_iter()
+            .find(|notice| notice.period() == period)
+    }
+
+    /// The ticket controls' text after the opener mention.
     #[must_use]
     pub fn opening_text(self) -> String {
         format!(
             "A staff member will help you.\nTranscripts are retained for {} after closing.",
             self.period()
         )
-    }
-
-    /// Read a posted notice. Every wording before the two-year one promised
-    /// 90 days.
-    #[must_use]
-    pub fn read(content: &str) -> Self {
-        if content.contains(&Self::TwoYears.opening_text()) {
-            Self::TwoYears
-        } else {
-            Self::NinetyDays
-        }
     }
 
     /// When the promised period ends. Two years are UTC calendar years, and a
@@ -123,76 +117,31 @@ impl TranscriptNotice {
     }
 }
 
-/// What `tickets.transcript_notice` records about a ticket's opening notice.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum NoticeRecord {
-    /// The ticket is from a release that recorded nothing. Those all said 90 days.
-    Unrecorded,
-    NinetyDays,
-    /// Two years were chosen, but nothing proves yet that the notice arrived.
-    TwoYearsUnconfirmed,
-    /// Discord accepted a two-year notice, and no shorter one was ever seen.
-    TwoYears,
+/// How far the opening notice got. Only Discord's receipt proves that it arrived.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NoticeDelivery {
+    /// No send has started.
+    NotSent,
+    /// A send started, and no answer is recorded. The notice may have arrived.
+    Unknown,
+    /// Discord accepted the message with this id.
+    Delivered(String),
+}
+
+/// The opening notice of one ticket. Its terms are fixed before the channel exists.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NoticeRecord {
+    pub terms: TranscriptNotice,
+    pub delivery: NoticeDelivery,
 }
 
 impl NoticeRecord {
-    /// The record before the first post. A 90-day promise needs no proof.
     #[must_use]
-    pub fn chosen(notice: TranscriptNotice) -> Self {
-        match notice {
-            TranscriptNotice::NinetyDays => Self::NinetyDays,
-            TranscriptNotice::TwoYears => Self::TwoYearsUnconfirmed,
+    pub fn receipt(&self) -> Option<&str> {
+        match &self.delivery {
+            NoticeDelivery::Delivered(message_id) => Some(message_id),
+            NoticeDelivery::NotSent | NoticeDelivery::Unknown => None,
         }
-    }
-
-    /// The record once Discord accepted `notice` or the channel shows it. Two
-    /// years never replace 90 days.
-    #[must_use]
-    pub fn delivered(self, notice: TranscriptNotice) -> Self {
-        match (self, notice) {
-            (_, TranscriptNotice::NinetyDays) => Self::NinetyDays,
-            (Self::Unrecorded | Self::NinetyDays, TranscriptNotice::TwoYears) => self,
-            (Self::TwoYearsUnconfirmed | Self::TwoYears, TranscriptNotice::TwoYears) => {
-                Self::TwoYears
-            }
-        }
-    }
-
-    /// The notice that the ticket's controls state.
-    #[must_use]
-    pub fn wording(self) -> TranscriptNotice {
-        match self {
-            Self::Unrecorded | Self::NinetyDays => TranscriptNotice::NinetyDays,
-            Self::TwoYearsUnconfirmed | Self::TwoYears => TranscriptNotice::TwoYears,
-        }
-    }
-
-    /// The period the opener was promised. `None` while delivery is unproven.
-    #[must_use]
-    pub fn promised(self) -> Option<TranscriptNotice> {
-        (self != Self::TwoYearsUnconfirmed).then(|| self.wording())
-    }
-
-    #[must_use]
-    pub fn column(self) -> Option<&'static str> {
-        match self {
-            Self::Unrecorded => None,
-            Self::NinetyDays => Some("90 days"),
-            Self::TwoYearsUnconfirmed => Some("2 years unconfirmed"),
-            Self::TwoYears => Some("2 years"),
-        }
-    }
-
-    #[must_use]
-    pub fn from_column(value: Option<&str>) -> Option<Self> {
-        [
-            Self::Unrecorded,
-            Self::NinetyDays,
-            Self::TwoYearsUnconfirmed,
-            Self::TwoYears,
-        ]
-        .into_iter()
-        .find(|record| record.column() == value)
     }
 }
 
@@ -228,7 +177,8 @@ pub struct Ticket {
     pub created_at: i64,
     pub closing_started_at: Option<i64>,
     pub closed_at: Option<i64>,
-    pub notice: NoticeRecord,
+    /// `None` is a ticket from a release that recorded no notice.
+    pub notice: Option<NoticeRecord>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -324,7 +274,11 @@ impl Ticket {
         Ok(())
     }
 
+    /// A recorded notice must have arrived before its ticket opens.
     pub fn activate(&mut self, channel_id: &str) -> Result<(), TicketError> {
+        if self.promised().is_none() {
+            return Err(TicketError::InvalidTransition);
+        }
         self.record_channel(channel_id)?;
         self.status = TicketStatus::Open;
         Ok(())
@@ -335,8 +289,67 @@ impl Ticket {
         if self.status != TicketStatus::Creating || self.channel_id.is_some() {
             return Err(TicketError::InvalidTransition);
         }
-        self.notice = NoticeRecord::chosen(notice);
+        self.notice = Some(NoticeRecord {
+            terms: notice,
+            delivery: NoticeDelivery::NotSent,
+        });
         Ok(())
+    }
+
+    /// Store this before the first send, so that a crash never looks like a
+    /// notice that was not sent.
+    pub fn start_notice(&mut self, channel_id: &str) -> Result<(), TicketError> {
+        self.record_channel(channel_id)?;
+        match &mut self.notice {
+            Some(notice) if notice.delivery == NoticeDelivery::NotSent => {
+                notice.delivery = NoticeDelivery::Unknown;
+                Ok(())
+            }
+            _ => Err(TicketError::InvalidTransition),
+        }
+    }
+
+    /// Discord accepted this ticket's notice as `message_id`. The first receipt
+    /// opens the ticket and stays. A ticket without a record was posted 90 days.
+    pub fn confirm_notice(&mut self, message_id: &str) -> Result<(), TicketError> {
+        let delivery = NoticeDelivery::Delivered(message_id.to_owned());
+        match (&mut self.notice, self.status) {
+            (Some(notice), _) if notice.receipt().is_some() => Ok(()),
+            (Some(notice), TicketStatus::Creating)
+                if notice.delivery == NoticeDelivery::Unknown =>
+            {
+                notice.delivery = delivery;
+                let channel = self.channel_id.clone().ok_or(TicketError::MissingChannel)?;
+                self.activate(&channel)
+            }
+            (None, TicketStatus::Open) => {
+                self.notice = Some(NoticeRecord {
+                    terms: TranscriptNotice::NinetyDays,
+                    delivery,
+                });
+                Ok(())
+            }
+            _ => Err(TicketError::InvalidTransition),
+        }
+    }
+
+    /// The period this ticket's notice states whenever it is posted. Releases
+    /// that recorded nothing only ever said 90 days.
+    #[must_use]
+    pub fn terms(&self) -> TranscriptNotice {
+        self.notice
+            .as_ref()
+            .map_or(TranscriptNotice::NinetyDays, |notice| notice.terms)
+    }
+
+    /// The period the opener was promised. `None` while delivery is unproven,
+    /// because neither period can be assumed then.
+    #[must_use]
+    pub fn promised(&self) -> Option<TranscriptNotice> {
+        match &self.notice {
+            Some(notice) if notice.receipt().is_none() => None,
+            _ => Some(self.terms()),
+        }
     }
 
     pub fn claim(&mut self, staff_id: &str) -> Result<(), TicketError> {
@@ -378,10 +391,7 @@ impl Ticket {
     ) -> Result<Transcript, TicketError> {
         self.check_close(expected_started_at)?;
         let channel_id = self.channel_id.clone().ok_or(TicketError::MissingChannel)?;
-        let promised = self
-            .notice
-            .promised()
-            .ok_or(TicketError::InvalidTransition)?;
+        let promised = self.promised().ok_or(TicketError::InvalidTransition)?;
         let transcript = Transcript {
             ticket_id: self.id.clone(),
             guild_id: self.guild_id.clone(),
@@ -392,6 +402,11 @@ impl Ticket {
             message_count: snapshot.message_count,
             created_at: captured_at,
             purge_after: promised.deadline(captured_at),
+            notice_receipt: self
+                .notice
+                .as_ref()
+                .and_then(NoticeRecord::receipt)
+                .map(str::to_owned),
         };
         self.status = TicketStatus::CleanupPending;
         self.closed_at = Some(captured_at);
@@ -555,6 +570,8 @@ pub struct Transcript {
     pub message_count: i32,
     pub created_at: i64,
     pub purge_after: i64,
+    /// The proof of delivery that `purge_after` rests on.
+    pub notice_receipt: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -593,7 +610,7 @@ pub fn recovery_action(ticket: &Ticket, now: i64, transcript_exists: bool) -> Re
                     channel_id: id.clone(),
                 },
                 None => RecoveryAction::FindCreatingChannel {
-                    topic: ticket_topic(&ticket.id, ticket.notice.wording()),
+                    topic: ticket_topic(&ticket.id, ticket.terms()),
                 },
             }
         }
@@ -688,7 +705,7 @@ mod tests {
             created_at: 0,
             closing_started_at: None,
             closed_at: None,
-            notice: NoticeRecord::Unrecorded,
+            notice: None,
         }
     }
 
@@ -712,70 +729,76 @@ mod tests {
         assert_eq!(t.begin_close(40), Err(TicketError::InvalidTransition));
     }
 
+    /// Without a receipt neither period is promised, whichever one was chosen.
     #[test]
-    fn only_a_delivered_two_year_notice_without_a_shorter_one_promises_two_years() {
-        use NoticeRecord as Record;
+    fn only_discords_receipt_opens_a_ticket_and_settles_its_period() {
         use TranscriptNotice::{NinetyDays, TwoYears};
-        for notice in [NinetyDays, TwoYears] {
-            assert_eq!(TranscriptNotice::read(&notice.opening_text()), notice);
-            assert_eq!(Record::chosen(notice).wording(), notice);
-        }
-        assert_eq!(TranscriptNotice::read("no period"), NinetyDays);
-
-        assert_eq!(Record::chosen(NinetyDays).promised(), Some(NinetyDays));
-        assert_eq!(Record::chosen(TwoYears).promised(), None);
-        for (record, after_two_years) in [
-            (Record::Unrecorded, NinetyDays),
-            (Record::NinetyDays, NinetyDays),
-            (Record::TwoYearsUnconfirmed, TwoYears),
-            (Record::TwoYears, TwoYears),
-        ] {
-            assert_eq!(Record::from_column(record.column()), Some(record));
-            let delivered = record.delivered(TwoYears);
-            assert_eq!(delivered.promised(), Some(after_two_years));
-            for shorter in [
-                record.delivered(NinetyDays),
-                delivered.delivered(NinetyDays),
-            ] {
-                assert_eq!(shorter.promised(), Some(NinetyDays));
-                assert_eq!(shorter.delivered(TwoYears), shorter);
-            }
-        }
-        assert_eq!(Record::from_column(Some("3 years")), None);
-    }
-
-    #[test]
-    fn a_notice_is_chosen_before_the_channel_and_proven_before_a_transcript() {
-        use TranscriptNotice::{NinetyDays, TwoYears};
-        let mut t = ticket();
-        for (notice, topic) in [
+        let late = Err(TicketError::InvalidTransition);
+        for (terms, topic) in [
             (NinetyDays, "two-ticket:reservation"),
             (TwoYears, "two-ticket:v2:reservation"),
         ] {
-            t.choose_notice(notice).unwrap();
+            let mut t = ticket();
+            assert_eq!(t.clone().start_notice("channel"), late);
+            t.choose_notice(terms).unwrap();
             assert_eq!(
                 recovery_action(&t, INTERRUPTED_AFTER_MS, false),
                 RecoveryAction::FindCreatingChannel {
                     topic: topic.into()
                 }
             );
+            // Chosen, then sent. Neither is a delivery.
+            for step in [
+                |_: &mut Ticket| Ok(()),
+                |t: &mut Ticket| t.start_notice("channel"),
+            ] {
+                step(&mut t).unwrap();
+                assert_eq!((t.terms(), t.promised()), (terms, None));
+                assert_eq!(t.clone().activate("channel"), late);
+                assert_eq!(t.clone().begin_close(1), late);
+                let mut forced = Ticket {
+                    status: TicketStatus::Closing,
+                    channel_id: Some("channel".into()),
+                    closing_started_at: Some(1),
+                    ..t.clone()
+                };
+                assert!(forced
+                    .capture_close(1, 2, format_transcript(vec![]))
+                    .is_err());
+            }
+            assert_eq!(t.start_notice("channel"), late);
+            assert_eq!(t.choose_notice(NinetyDays), late);
+
+            // An undone opening stays undone when the answer arrives late.
+            let mut undone = t.clone();
+            undone.queue_open_rollback(1).unwrap();
+            assert_eq!(undone.confirm_notice("1001"), late);
+
+            t.confirm_notice("1001").unwrap();
+            assert_eq!(t.status, TicketStatus::Open);
+            assert_eq!(t.promised(), Some(terms));
+            let opened = t.clone();
+            t.confirm_notice("1002").unwrap();
+            assert_eq!(t, opened);
+            t.begin_close(1).unwrap();
+            t.confirm_notice("1003").unwrap();
+            let saved = t.capture_close(1, 2, format_transcript(vec![])).unwrap();
+            assert_eq!(saved.purge_after, terms.deadline(2));
+            assert_eq!(saved.notice_receipt.as_deref(), Some("1001"));
         }
-        t.record_channel("channel").unwrap();
-        let late = Err(TicketError::InvalidTransition);
-        assert_eq!(t.choose_notice(NinetyDays), late);
+    }
+
+    #[test]
+    fn a_ticket_without_a_record_was_only_ever_told_90_days() {
+        use TranscriptNotice::NinetyDays;
+        let mut t = ticket();
+        assert_eq!((t.terms(), t.promised()), (NinetyDays, Some(NinetyDays)));
         t.activate("channel").unwrap();
-        assert_eq!(t.choose_notice(NinetyDays), late);
-        t.begin_close(1).unwrap();
-        let empty = || format_transcript(vec![]);
-        let before = t.clone();
-        assert_eq!(
-            t.capture_close(1, 2, empty()),
-            Err(TicketError::InvalidTransition)
-        );
-        assert_eq!(t, before);
-        t.notice = t.notice.delivered(TwoYears);
-        let saved = t.capture_close(1, 2, empty()).unwrap();
-        assert_eq!(saved.purge_after, TwoYears.deadline(2));
+        t.confirm_notice("1001").unwrap();
+        assert_eq!(t.status, TicketStatus::Open);
+        assert_eq!(t.promised(), Some(NinetyDays));
+        assert_eq!(t.notice.unwrap().receipt(), Some("1001"));
+        assert_eq!(TranscriptNotice::from_period("3 years"), None);
     }
 
     #[test]

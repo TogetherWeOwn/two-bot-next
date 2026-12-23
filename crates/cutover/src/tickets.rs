@@ -10,9 +10,13 @@
 use sqlx::{PgConnection, PgPool, Row};
 use two_bot_core::funnel::{format_iso_millis, parse_iso_millis};
 use two_bot_core::tickets::{
-    decide_open, NoticeRecord, OpenDecision, Ticket, TicketError, TicketStatus, Transcript,
-    TranscriptNotice, TranscriptSnapshot,
+    decide_open, NoticeDelivery, NoticeRecord, OpenDecision, Ticket, TicketError, TicketStatus,
+    Transcript, TranscriptNotice, TranscriptSnapshot,
 };
+
+/// `tickets.transcript_notice_receipt` after a send started and before Discord's
+/// answer is stored. Discord's answer is a message id.
+const UNKNOWN_DELIVERY: &str = "unknown";
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -67,7 +71,7 @@ impl TicketStore {
             .execute(&mut *tx)
             .await?;
         let active = sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND status <> 'closed' ORDER BY created_at::timestamptz DESC LIMIT 1"
+            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND status <> 'closed' ORDER BY created_at::timestamptz DESC LIMIT 1"
         ).bind(&self.guild_id).bind(opener_id).fetch_optional(&mut *tx).await?
             .map(decode_ticket).transpose()?;
         let last: Option<(String,)> = sqlx::query_as(
@@ -82,7 +86,7 @@ impl TicketStore {
             return Ok(OpenResult::Refused(decision));
         }
         let row = sqlx::query(
-            "INSERT INTO tickets (id, guild_id, opener_id, status, created_at) VALUES ($1, $2, $3, 'creating', $4) RETURNING id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice"
+            "INSERT INTO tickets (id, guild_id, opener_id, status, created_at) VALUES ($1, $2, $3, 'creating', $4) RETURNING id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt"
         ).bind(ticket_id).bind(&self.guild_id).bind(opener_id).bind(format_iso_millis(now))
             .fetch_one(&mut *tx).await?;
         let ticket = decode_ticket(row)?;
@@ -92,7 +96,7 @@ impl TicketStore {
 
     pub async fn get(&self, id: &str) -> Result<Option<Ticket>, StoreError> {
         sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice FROM tickets WHERE guild_id = $1 AND id = $2"
+            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND id = $2"
         )
         .bind(&self.guild_id)
         .bind(id)
@@ -104,7 +108,7 @@ impl TicketStore {
 
     pub async fn by_channel(&self, channel_id: &str) -> Result<Option<Ticket>, StoreError> {
         sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice FROM tickets WHERE guild_id = $1 AND channel_id = $2"
+            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND channel_id = $2"
         )
         .bind(&self.guild_id)
         .bind(channel_id)
@@ -117,14 +121,14 @@ impl TicketStore {
     /// Ready loads open tickets as well as interrupted workflows; no runtime
     /// map is authoritative. The pure recovery_action determines the next call.
     pub async fn recoverable(&self) -> Result<Vec<Ticket>, StoreError> {
-        sqlx::query("SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice FROM tickets WHERE guild_id = $1 AND status <> 'closed' ORDER BY created_at::timestamptz, id")
+        sqlx::query("SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND status <> 'closed' ORDER BY created_at::timestamptz, id")
             .bind(&self.guild_id).fetch_all(&self.pool).await?
             .into_iter().map(decode_ticket).collect()
     }
 
     async fn locked(&self, conn: &mut PgConnection, id: &str) -> Result<Ticket, StoreError> {
         let row = sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice FROM tickets WHERE guild_id = $1 AND id = $2 FOR UPDATE"
+            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND id = $2 FOR UPDATE"
         )
         .bind(&self.guild_id)
         .bind(id)
@@ -135,10 +139,16 @@ impl TicketStore {
     }
 
     async fn persist(conn: &mut PgConnection, ticket: &Ticket) -> Result<(), StoreError> {
-        sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = $2, status = $3, closing_started_at = $4, closed_at = $5, transcript_notice = $6 WHERE guild_id = $7 AND id = $8")
+        sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = $2, status = $3, closing_started_at = $4, closed_at = $5, transcript_notice = $6, transcript_notice_receipt = $7 WHERE guild_id = $8 AND id = $9")
             .bind(&ticket.channel_id).bind(&ticket.claimed_by).bind(ticket.status.as_str())
             .bind(ticket.closing_started_at.map(format_iso_millis)).bind(ticket.closed_at.map(format_iso_millis))
-            .bind(ticket.notice.column()).bind(&ticket.guild_id).bind(&ticket.id).execute(conn).await?;
+            .bind(ticket.notice.as_ref().map(|notice| notice.terms.period()))
+            .bind(ticket.notice.as_ref().and_then(|notice| match &notice.delivery {
+                NoticeDelivery::NotSent => None,
+                NoticeDelivery::Unknown => Some(UNKNOWN_DELIVERY),
+                NoticeDelivery::Delivered(message_id) => Some(message_id),
+            }))
+            .bind(&ticket.guild_id).bind(&ticket.id).execute(conn).await?;
         Ok(())
     }
 
@@ -174,17 +184,15 @@ impl TicketStore {
             .await
     }
 
-    /// Call this only once Discord accepted the notice or the channel shows it.
-    pub async fn record_delivered_notice(
-        &self,
-        id: &str,
-        notice: TranscriptNotice,
-    ) -> Result<Ticket, StoreError> {
-        self.transition(id, |ticket| {
-            ticket.notice = ticket.notice.delivered(notice);
-            Ok(())
-        })
-        .await
+    pub async fn start_notice(&self, id: &str, channel_id: &str) -> Result<Ticket, StoreError> {
+        self.transition(id, |ticket| ticket.start_notice(channel_id))
+            .await
+    }
+
+    /// Call this only with the message id that Discord returned for the notice.
+    pub async fn confirm_notice(&self, id: &str, message_id: &str) -> Result<Ticket, StoreError> {
+        self.transition(id, |ticket| ticket.confirm_notice(message_id))
+            .await
     }
 
     pub async fn claim(&self, id: &str, staff_id: &str) -> Result<Ticket, StoreError> {
@@ -207,11 +215,12 @@ impl TicketStore {
         let mut tx = self.pool.begin().await?;
         let mut ticket = self.locked(&mut tx, id).await?;
         let transcript = ticket.capture_close(expected_started_at, captured_at, snapshot)?;
-        sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, claimed_by, content, message_count, created_at, purge_after) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)")
+        sqlx::query("INSERT INTO ticket_transcripts (ticket_id, guild_id, channel_id, opener_id, claimed_by, content, message_count, created_at, purge_after, notice_receipt) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)")
             .bind(&transcript.ticket_id).bind(&transcript.guild_id).bind(&transcript.channel_id)
             .bind(&transcript.opener_id).bind(&transcript.claimed_by).bind(&transcript.content)
             .bind(transcript.message_count).bind(format_iso_millis(transcript.created_at))
-            .bind(format_iso_millis(transcript.purge_after)).execute(&mut *tx).await?;
+            .bind(format_iso_millis(transcript.purge_after)).bind(&transcript.notice_receipt)
+            .execute(&mut *tx).await?;
         Self::persist(&mut tx, &ticket).await?;
         tx.commit().await?;
         Ok(transcript)
@@ -350,12 +359,15 @@ impl TicketStore {
 
     /// Delete each transcript once the period its ticket was promised has passed
     /// since the ticket closed. A ticket without a recorded notice was told 90 days.
+    /// A recorded notice without Discord's receipt sets no deadline at all.
     pub async fn purge_expired(&self, now: i64) -> Result<u64, StoreError> {
         let now = format_iso_millis(now);
         let mut tx = self.pool.begin().await?;
         let expired: Vec<String> = sqlx::query_scalar(
             "SELECT t.id FROM tickets AS t JOIN ticket_transcripts AS tt ON tt.ticket_id = t.id
              WHERE tt.guild_id = $1 AND CASE
+                 WHEN t.transcript_notice IS NOT NULL
+                     AND COALESCE(t.transcript_notice_receipt, $4) = $4 THEN false
                  WHEN t.transcript_notice = $3
                  THEN COALESCE(t.closed_at, tt.created_at)::timestamptz
                      < (($2::timestamptz AT TIME ZONE 'UTC' - interval '2 years') AT TIME ZONE 'UTC')
@@ -366,7 +378,8 @@ impl TicketStore {
         )
         .bind(&self.guild_id)
         .bind(&now)
-        .bind(NoticeRecord::TwoYears.column())
+        .bind(TranscriptNotice::TwoYears.period())
+        .bind(UNKNOWN_DELIVERY)
         .fetch_all(&mut *tx)
         .await?;
         sqlx::query(
@@ -413,7 +426,8 @@ fn decode_ticket(row: sqlx::postgres::PgRow) -> Result<Ticket, StoreError> {
     let created: String = row.try_get("created_at")?;
     let closing: Option<String> = row.try_get("closing_started_at")?;
     let closed: Option<String> = row.try_get("closed_at")?;
-    let notice: Option<String> = row.try_get("transcript_notice")?;
+    let terms: Option<String> = row.try_get("transcript_notice")?;
+    let receipt: Option<String> = row.try_get("transcript_notice_receipt")?;
     Ok(Ticket {
         id: row.try_get("id")?,
         guild_id: row.try_get("guild_id")?,
@@ -428,7 +442,18 @@ fn decode_ticket(row: sqlx::postgres::PgRow) -> Result<Ticket, StoreError> {
         closed_at: closed
             .map(|value| timestamp(&value, "closed_at"))
             .transpose()?,
-        notice: NoticeRecord::from_column(notice.as_deref())
-            .ok_or(StoreError::InvalidRow("transcript_notice"))?,
+        notice: terms
+            .map(|terms| {
+                Ok::<_, StoreError>(NoticeRecord {
+                    terms: TranscriptNotice::from_period(&terms)
+                        .ok_or(StoreError::InvalidRow("transcript_notice"))?,
+                    delivery: match receipt {
+                        None => NoticeDelivery::NotSent,
+                        Some(value) if value == UNKNOWN_DELIVERY => NoticeDelivery::Unknown,
+                        Some(message_id) => NoticeDelivery::Delivered(message_id),
+                    },
+                })
+            })
+            .transpose()?,
     })
 }

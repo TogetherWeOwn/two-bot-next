@@ -35,6 +35,7 @@ pub struct TicketChannelRequest<'a> {
     pub opener_id: &'a str,
     pub username: &'a str,
     pub reservation_id: &'a str,
+    pub notice: TranscriptNotice,
 }
 
 /// Fixed server-owned templates, not arbitrary caller-provided mention policy.
@@ -115,9 +116,7 @@ impl TicketChannelRequest<'_> {
         if doc["type"].as_u64() != Some(0) {
             return Err(invalid_ticket_receipt("channel_type"));
         }
-        let topics = [TranscriptNotice::NinetyDays, TranscriptNotice::TwoYears]
-            .map(|notice| ticket_topic(self.reservation_id, notice));
-        if !topics.iter().any(|topic| doc["topic"] == *topic) {
+        if doc["topic"] != ticket_topic(self.reservation_id, self.notice) {
             return Err(invalid_ticket_receipt("reservation_topic"));
         }
         let expected = self
@@ -159,13 +158,12 @@ impl ActionExecutor {
     pub async fn create_ticket_channel(
         &self,
         input: &TicketChannelRequest<'_>,
-        notice: TranscriptNotice,
     ) -> Result<String, DiscordError> {
         let guild = snowflake(input.guild_id)?;
         let category = snowflake(input.category_id)?;
         let overwrites = input.permission_overwrites()?;
         let name = ticket_channel_name(input.username);
-        let topic = ticket_topic(input.reservation_id, notice);
+        let topic = ticket_topic(input.reservation_id, input.notice);
         let req = Self::request_of(
             self.inner
                 .factory
@@ -177,11 +175,7 @@ impl ActionExecutor {
         )?;
         let res = self.call_once_raw_paced(req, &[200, 201]).await?;
         let doc = ticket_json(&res).map_err(|_| invalid_ticket_receipt("malformed_document"))?;
-        let channel = input.verify_receipt(&doc)?;
-        if doc["topic"] != topic {
-            return Err(invalid_ticket_receipt("reservation_topic"));
-        }
-        Ok(channel)
+        input.verify_receipt(&doc)
     }
 
     /// A successful guild-wide query is required before orphan absence is inferred.

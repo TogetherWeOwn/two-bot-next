@@ -8,9 +8,9 @@
 //! `crates/cutover/tests/tickets_store.rs` on the disposable test database.
 
 use two_bot_core::tickets::{
-    authorize, format_transcript, panel_needed, recovery_action, NoticeRecord, PanelMessage,
-    RecoveryAction, Ticket, TicketAction, TicketError, TicketStatus, INTERRUPTED_AFTER_MS,
-    TICKET_CLAIM_ID, TICKET_CLOSE_ID, TICKET_OPEN_ID,
+    authorize, format_transcript, panel_needed, recovery_action, PanelMessage, RecoveryAction,
+    Ticket, TicketAction, TicketError, TicketStatus, INTERRUPTED_AFTER_MS, TICKET_CLAIM_ID,
+    TICKET_CLOSE_ID, TICKET_OPEN_ID,
 };
 
 fn reservation() -> Ticket {
@@ -24,7 +24,7 @@ fn reservation() -> Ticket {
         created_at: 0,
         closing_started_at: None,
         closed_at: None,
-        notice: NoticeRecord::Unrecorded,
+        notice: None,
     }
 }
 

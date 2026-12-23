@@ -6,6 +6,7 @@
 //! target match each refuse a receipt on their own.
 use serde_json::{json, Value};
 use twilight_model::guild::Permissions;
+use two_bot_core::tickets::TranscriptNotice;
 use two_bot_discord::executor::TicketChannelRequest;
 
 fn request() -> TicketChannelRequest<'static> {
@@ -17,6 +18,7 @@ fn request() -> TicketChannelRequest<'static> {
         opener_id: "500",
         username: "member",
         reservation_id: "reservation",
+        notice: TranscriptNotice::NinetyDays,
     }
 }
 
