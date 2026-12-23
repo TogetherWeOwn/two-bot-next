@@ -450,7 +450,7 @@ async fn an_erasure_and_a_restore_leave_nothing_of_their_own_at_the_checkpoint()
         assert_eq!(mark(&gateway).await, None, "a restore");
 
         gateway.store.load_for_boot().await.unwrap();
-        assert!(mark(&gateway).await.unwrap().ends_with(" replay"));
+        assert!(mark(&gateway).await.unwrap().contains(" replay "));
         gateway.store.end_limited_replay().await.unwrap();
         assert!(mark(&gateway).await.unwrap().ends_with(" gap"));
         gateway.dated_join(minute).await;

@@ -4,6 +4,7 @@
 //! sqlx 0.9 transaction executor: <https://docs.rs/sqlx/0.9.0/sqlx/struct.Transaction.html>
 
 use std::collections::HashSet;
+use std::hash::{BuildHasher, RandomState};
 use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
@@ -54,8 +55,9 @@ enum Trust {
     /// It may have missed some. The next full commit ends the proofs from before.
     Gap,
     /// The record may have changed without the bot. What Discord sends again may be
-    /// older than that change.
-    Replay,
+    /// older than that change. Each start has a random number of its own here, so
+    /// that an earlier one that still runs can no longer save.
+    Replay(u64),
 }
 
 /// What this process last read or wrote in the checkpoint row.
@@ -70,9 +72,9 @@ struct Held {
 impl Held {
     fn new(session_id: &str, sequence: i64, trust: Trust) -> Self {
         let trusted = match trust {
-            Trust::Whole => "",
-            Trust::Gap => " gap",
-            Trust::Replay => " replay",
+            Trust::Whole => String::new(),
+            Trust::Gap => " gap".to_owned(),
+            Trust::Replay(start) => format!(" replay {start}"),
         };
         Self {
             session_id: session_id.to_owned(),
@@ -82,8 +84,12 @@ impl Held {
     }
 
     fn read(session_id: &str, sequence: i64, stored: Option<String>, otherwise: Trust) -> Self {
-        let trust = [Trust::Whole, Trust::Gap, Trust::Replay]
+        let start = stored
+            .as_deref()
+            .and_then(|stored| stored.rsplit_once(" replay ")?.1.parse().ok());
+        let trust = [Trust::Whole, Trust::Gap]
             .into_iter()
+            .chain(start.map(Trust::Replay))
             .find(|trust| Self::new(session_id, sequence, *trust).stored == stored)
             .unwrap_or(otherwise);
         Self {
@@ -97,6 +103,10 @@ impl Held {
     fn trust_in(held: Option<&Self>, session_id: &str) -> Trust {
         held.filter(|held| held.session_id == session_id)
             .map_or(Trust::Gap, |held| held.trust)
+    }
+
+    fn replays(held: Option<&Self>) -> bool {
+        held.is_some_and(|held| matches!(held.trust, Trust::Replay(_)))
     }
 }
 
@@ -748,8 +758,12 @@ impl GatewaySessionStore {
         .fetch_optional(&mut *tx)
         .await?;
         let row = self.checkpoint(&mut tx).await?;
+        let this_start = Trust::Replay(RandomState::new().hash_one(()));
         let loaded = row.map(|(session_id, sequence, stored)| {
-            let trust = Held::read(&session_id, sequence, stored, Trust::Replay).trust;
+            let trust = match Held::read(&session_id, sequence, stored, this_start).trust {
+                Trust::Replay(_) => this_start,
+                trust => trust,
+            };
             Held::new(&session_id, sequence, trust)
         });
         sqlx::query(
@@ -785,7 +799,7 @@ impl GatewaySessionStore {
     /// their erasure.
     pub async fn limits_replay_to(&self) -> Result<Option<HashSet<String>>, sqlx::Error> {
         let held = self.writer.lock().await;
-        if held.as_ref().is_none_or(|held| held.trust != Trust::Replay) {
+        if !Held::replays(held.as_ref()) {
             return Ok(None);
         }
         let on_record: Vec<String> = sqlx::query_scalar(
@@ -806,11 +820,7 @@ impl GatewaySessionStore {
     /// Discord has sent everything that the bot missed. What comes now is new.
     pub async fn end_limited_replay(&self) -> Result<(), sqlx::Error> {
         let mut held = self.writer.lock().await;
-        if held
-            .as_ref()
-            .is_some_and(|held| held.trust == Trust::Replay)
-            && !self.set_trust(&mut held, Trust::Gap).await?
-        {
+        if Held::replays(held.as_ref()) && !self.set_trust(&mut held, Trust::Gap).await? {
             return Err(record_changed());
         }
         Ok(())
@@ -1240,7 +1250,7 @@ impl GatewaySessionStore {
                     event.event_type == EventType::MemberJoin
                         && event.member_id == Some(*member)
                         && event.occurred_at == *at
-                        && trust != Trust::Replay
+                        && !matches!(trust, Trust::Replay(_))
                 }) {
                     // After the new time, because that unsets the column.
                     sqlx::query(
@@ -1389,7 +1399,7 @@ impl GatewaySessionStore {
         }
         let trust = match trust {
             Trust::Whole | Trust::Gap => Trust::Whole,
-            Trust::Replay => Trust::Replay,
+            Trust::Replay(_) => trust,
         };
         let next = Held::new(&session.session_id, sequence, trust);
         let written = sqlx::query(

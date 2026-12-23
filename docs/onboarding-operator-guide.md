@@ -393,7 +393,8 @@ the bot does not resume its session, and what Discord held for it is lost.
 - The next start resumes the session. Until Discord has sent everything that the bot
   missed, the bot passes over each event that names somebody who is not on record. So
   nothing from before the erasure comes back about the erased member. A start that is
-  cut short leaves the rest to the next one.
+  cut short leaves the rest to the next one. If the earlier one still runs then, it
+  can no longer save anything.
 - A member on record who left in the pause is processed as usual. The bot records the
   leave, and deletes their music data and welcome receipt. They get no goodbye,
   because the erasure ended the proof of their stay.
@@ -555,7 +556,7 @@ an import, also let it start once and catch up, until this returns 0:
 
 ```sql
 SELECT count(*) FROM gateway_sessions
-WHERE verified_checkpoint IS NULL OR verified_checkpoint LIKE '% replay';
+WHERE verified_checkpoint IS NULL OR verified_checkpoint LIKE '% replay %';
 ```
 
 If it cannot empty the queue, check for `running` rows whose payload starts with
