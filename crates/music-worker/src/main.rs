@@ -4,7 +4,6 @@ use axum::http::{HeaderValue, StatusCode};
 use futures_util::FutureExt;
 use music_worker::{
     cadence::{ARRIVALS, CADENCE},
-    gateway,
     playback::{listen, play_fixture, Played},
     start_to_audio_ms, Failure, LOG_FILTER,
 };
@@ -28,8 +27,7 @@ async fn main() -> Result<(), Failure> {
     let epoch = valid_epoch(&epoch).ok_or(Failure::Config)?;
     let qualification = std::env::var("MUSIC_QUALIFICATION");
     if !matches!(qualification.as_deref(), Ok("1" | "saturation")) {
-        let env = |name: &str| std::env::var(name).ok();
-        return session::serve(listener, epoch, env, gateway::config).await;
+        return session::serve(listener, epoch, |name| std::env::var(name).ok()).await;
     }
     let playback = async {
         let accepted = Instant::now();

@@ -1,12 +1,8 @@
-use std::{cell::Cell, future::Future, time::Duration};
+use std::{cell::Cell, time::Duration};
 
-use futures_util::FutureExt;
-use tokio::{
-    sync::{oneshot, watch},
-    time::{sleep, timeout},
-};
+use tokio::{sync::watch, time::timeout};
 use twilight_gateway::{
-    Config, ConfigBuilder, Event, EventTypeFlags, Intents, Shard, ShardId, ShardState, StreamExt,
+    Config, ConfigBuilder, Event, EventTypeFlags, Intents, Shard, ShardId, StreamExt,
 };
 use twilight_model::gateway::payload::outgoing::UpdateVoiceState;
 use twilight_model::id::{
@@ -23,8 +19,6 @@ use crate::{
 
 /// Ready, and the credentials for each join, must arrive within this time.
 const JOIN_DEADLINE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
-/// How long a lost connection may take to resume.
-const RESUME_DEADLINE: Duration = Duration::from_secs(2);
 /// How long Discord may take to confirm a leave.
 const LEAVE_DEADLINE: Duration = Duration::from_secs(2);
 /// Join commands one `play` call may send. The first join, one voice resume and
@@ -32,7 +26,6 @@ const LEAVE_DEADLINE: Duration = Duration::from_secs(2);
 const JOIN_BUDGET: u8 = 3;
 
 const EVENTS: EventTypeFlags = EventTypeFlags::RESUMED
-    .union(EventTypeFlags::GATEWAY_INVALIDATE_SESSION)
     .union(EventTypeFlags::READY)
     .union(EventTypeFlags::VOICE_STATE_UPDATE)
     .union(EventTypeFlags::VOICE_SERVER_UPDATE);
@@ -94,7 +87,7 @@ pub(crate) async fn listen_with(
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
     run_with(
-        connect(config),
+        config,
         guild,
         channel,
         |_| Frame::End,
@@ -126,83 +119,6 @@ impl Link {
             }
         }
     }
-}
-
-pub struct SignedIn {
-    link: Link,
-    user: Id<UserMarker>,
-}
-
-pub async fn connect(config: Config) -> Result<SignedIn, Failure> {
-    let mut link = Link {
-        shard: Shard::with_config(ShardId::ONE, config),
-        ended: false,
-    };
-    let ready = async {
-        loop {
-            if let Event::Ready(ready) = link.next().await? {
-                break Ok::<_, Failure>(ready.user.id);
-            }
-        }
-    };
-    let user = timeout(JOIN_DEADLINE, ready)
-        .await
-        .map_err(|_| Failure::Timeout)??;
-    Ok(SignedIn { link, user })
-}
-
-/// Sign in ahead of the first accepted command, so that command only has to join.
-///
-/// The bot shows as online meanwhile, so an unused head start ends after `JOIN_DEADLINE`.
-/// Discord allows one sign-in every five seconds, and a resume is not a sign-in. So a connection
-/// that is lost meanwhile resumes once, and the command signs in again only if that fails.
-pub async fn standby(config: Config, accepted: oneshot::Receiver<()>) -> Result<SignedIn, Failure> {
-    let accepted = accepted.shared();
-    let early = async {
-        let mut ready = connect(config.clone()).await.ok()?;
-        let unused = sleep(JOIN_DEADLINE);
-        tokio::pin!(unused);
-        let mut resumed = false;
-        loop {
-            tokio::select! {
-                biased;
-                _ = ready.link.next() => {
-                    if ready.link.shard.state() == ShardState::Active {
-                        continue;
-                    }
-                    if resumed || !resume(&mut ready.link).await {
-                        return None;
-                    }
-                    resumed = true;
-                }
-                _ = accepted.clone() => return Some(ready),
-                () = &mut unused => return None,
-            }
-        }
-    };
-    let early = tokio::select! {
-        biased;
-        Err(_) = accepted.clone() => None,
-        early = early => early,
-    };
-    accepted.await.map_err(|_| Failure::Gateway)?;
-    match early {
-        Some(ready) => Ok(ready),
-        None => connect(config).await,
-    }
-}
-
-/// Wait while Twilight reconnects and resumes. It drops a session that Discord calls invalid.
-async fn resume(link: &mut Link) -> bool {
-    let resumed = async {
-        while !link.ended && link.shard.session().is_some() {
-            if matches!(link.next().await, Ok(Event::Resumed)) {
-                return true;
-            }
-        }
-        false
-    };
-    timeout(RESUME_DEADLINE, resumed).await.unwrap_or(false)
 }
 
 #[derive(Clone, Copy)]
@@ -277,22 +193,22 @@ pub(crate) async fn play_with(
         return Err(Failure::Config);
     }
     let next = |sent: usize| opus.get(sent).cloned().map_or(Frame::End, Frame::Audio);
-    run(connect(config), guild, channel, next, stats, true).await
+    run(config, guild, channel, next, stats, true).await
 }
 
 pub async fn run(
-    ready: impl Future<Output = Result<SignedIn, Failure>>,
+    config: Config,
     guild: u64,
     channel: u64,
     next: impl FnMut(usize) -> Frame,
     stats: &mut Stats,
     replayable: bool,
 ) -> Result<usize, Failure> {
-    run_with(ready, guild, channel, next, stats, replayable, Role::Play).await
+    run_with(config, guild, channel, next, stats, replayable, Role::Play).await
 }
 
 async fn run_with(
-    ready: impl Future<Output = Result<SignedIn, Failure>>,
+    config: Config,
     guild: u64,
     channel: u64,
     mut next: impl FnMut(usize) -> Frame,
@@ -302,9 +218,11 @@ async fn run_with(
 ) -> Result<usize, Failure> {
     let guild = Id::new_checked(guild).ok_or(Failure::Config)?;
     let channel = Id::new_checked(channel).ok_or(Failure::Config)?;
-    let ready = ready.await?;
     let mut owner = Owner {
-        link: Some(ready.link),
+        link: Some(Link {
+            shard: Shard::with_config(ShardId::ONE, config),
+            ended: false,
+        }),
         joined: None,
     };
     let Owner {
@@ -314,10 +232,20 @@ async fn run_with(
     else {
         return Err(Failure::Gateway);
     };
+    let ready = async {
+        loop {
+            if let Event::Ready(ready) = link.next().await? {
+                break Ok::<_, Failure>(ready.user.id);
+            }
+        }
+    };
+    let user = timeout(JOIN_DEADLINE, ready)
+        .await
+        .map_err(|_| Failure::Timeout)??;
     let target = Target {
         guild,
         channel,
-        user: ready.user,
+        user,
         listening: matches!(role, Role::Listen(..)),
     };
     let joins = Joins(Cell::new(JOIN_BUDGET));

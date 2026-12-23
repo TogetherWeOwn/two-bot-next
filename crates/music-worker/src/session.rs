@@ -35,11 +35,10 @@ use serde_json::json;
 use subtle::ConstantTimeEq;
 use tokio::{
     signal::unix::{signal, SignalKind},
-    sync::{mpsc, oneshot, Notify},
+    sync::{mpsc, Notify},
     task::JoinHandle,
     time::{sleep, timeout, timeout_at, Instant as TurnDeadline},
 };
-use twilight_gateway::ConfigBuilder;
 use two_bot_core::Secret;
 
 use crate::now_playing::{self, CardConfig, Delivery, View};
@@ -1381,7 +1380,6 @@ pub async fn serve(
     listener: tokio::net::TcpListener,
     epoch: HeaderValue,
     env: impl Fn(&str) -> Option<String>,
-    discord: impl FnOnce(&Secret<String>) -> ConfigBuilder,
 ) -> Result<(), Failure> {
     let required = |name| env(name).ok_or(Failure::Config);
     let id = |name| {
@@ -1462,10 +1460,7 @@ pub async fn serve(
         endpoint: "https://music.internal/resume".into(),
         epoch: epoch.clone(),
     };
-    let discord = discord(&token).build();
     let run = async move {
-        let (accept, accepted) = oneshot::channel();
-        let standby = tokio::spawn(gateway::standby(discord, accepted));
         let beats = async {
             loop {
                 let _ = timeout(Duration::from_secs(30), shared.beat_now.notified()).await;
@@ -1499,7 +1494,6 @@ pub async fn serve(
         }) {
             return;
         }
-        let _ = accept.send(());
         let state = shared.clone();
         let client = Arc::new(client);
         if let Ok(mut session) = shared.session.lock() {
@@ -1567,12 +1561,7 @@ pub async fn serve(
                 .build()?;
             let mut stats = Stats::default();
             let result = runtime.block_on(gateway::run(
-                async {
-                    let ready = standby.await.map_err(|_| Failure::Gateway)??;
-                    // A second sign-in can wait five seconds. A stop meanwhile must keep the bot out.
-                    let stopped = state.lock().map_or(true, |session| session.stopped);
-                    (!stopped).then_some(ready).ok_or(Failure::Gateway)
-                },
+                gateway::config(&token).build(),
                 guild,
                 channel,
                 |sent| state.playback_frame(&client, &runner, reports.as_mut(), sent),

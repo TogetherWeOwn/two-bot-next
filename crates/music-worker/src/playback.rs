@@ -99,7 +99,7 @@ async fn soak_fixture(
         Err(TryRecvError::Disconnected) => Frame::End,
     };
     gateway::run(
-        gateway::connect(gateway::config(token).build()),
+        gateway::config(token).build(),
         guild,
         channel,
         next,

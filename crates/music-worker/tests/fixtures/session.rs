@@ -247,15 +247,10 @@ fn env(name: &str) -> Option<String> {
     )
 }
 
-fn unreachable_discord(token: &Secret<String>) -> twilight_gateway::ConfigBuilder {
-    music_worker::gateway::config(token).proxy_url("ws://127.0.0.1:1".into())
-}
-
 pub(super) async fn stop_listener() -> (StatusCode, Result<(), Failure>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/control", listener.local_addr().unwrap());
-    let epoch = HeaderValue::from_static("7");
-    let server = tokio::spawn(serve(listener, epoch, env, unreachable_discord));
+    let server = tokio::spawn(serve(listener, HeaderValue::from_static("7"), env));
     let http = reqwest::Client::builder()
         .no_proxy()
         .timeout(Duration::from_secs(3))
@@ -1290,15 +1285,13 @@ async fn serve_rejects_malformed_launch_configuration() {
         ],
     ] {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let with_overrides = |name: &str| {
+        let server = serve(listener, HeaderValue::from_static("7"), |name| {
             overrides
                 .iter()
                 .find(|(key, _)| *key == name)
                 .map(|(_, value)| (*value).to_owned())
                 .or_else(|| env(name))
-        };
-        let epoch = HeaderValue::from_static("7");
-        let server = serve(listener, epoch, with_overrides, unreachable_discord);
+        });
         assert!(matches!(
             timeout(Duration::from_secs(3), server).await.unwrap(),
             Err(Failure::Config)
