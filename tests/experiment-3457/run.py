@@ -65,21 +65,24 @@ class Box:
     def __init__(self, name, work):
         self.name, self.work = name, work
         self.remove()
+        try:
+            self.start()
+            self.wait_for_postgres()
+        except BaseException:
+            self.remove()
+            raise
+
+    def start(self):
         self.id = sh(
-            "docker", "run", "-d", "--name", name, "--network", "none", "--cpus", CPUS, "--memory", MEMORY,
+            "docker", "run", "-d", "--name", self.name, "--network", "none", "--cpus", CPUS, "--memory", MEMORY,
             "--memory-swap", MEMORY, "--shm-size", "1g", "--ulimit", "nofile=1048576", "--pids-limit", "-1",
             "--cap-add", "SYS_PTRACE",  # lets memory() read Postgres's own pages
-            "-v", f"{work}:/work",
+            "-v", f"{self.work}:/work",
             "-e", "POSTGRES_USER=bot", "-e", "POSTGRES_PASSWORD=bot", "-e", "POSTGRES_DB=two", IMAGE,
             "-c", "listen_addresses=127.0.0.1", "-c", "max_connections=8000", "-c", "shared_buffers=512MB",
             "-c", "max_wal_size=256MB", "-c", "fsync=off",  # the shared disk's speed is not part of the result
         )
         self.cgroup = cgroup(self.id)
-        try:
-            self.wait_for_postgres()
-        except BaseException:
-            self.remove()
-            raise
 
     def wait_for_postgres(self):
         for _ in range(120):
