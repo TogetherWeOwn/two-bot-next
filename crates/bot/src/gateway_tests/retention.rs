@@ -7,6 +7,7 @@ use super::*;
 use crate::gateway::ShardState;
 use crate::membership::Membership;
 use tokio::sync::watch;
+use two_bot_cutover::gateway_session::GatewayCapture;
 use two_bot_cutover::retention::{
     handle_guild_delete, request_user_deletion, run_retention, run_retention_with_cutover,
     RetentionMode, V12Cutover,
@@ -747,6 +748,7 @@ mod returns {
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
     const BYSTANDER: &str = "777777777777777777";
+    const FORMER: &str = "888888888888888888";
     const CANCEL: &str = "UPDATE retention_guild_purge_queue";
     const DEQUEUE: &str = "WITH dequeued AS";
 
@@ -801,6 +803,8 @@ mod returns {
         a_removal_that_never_arrived_is_counted_on_the_second_look
         a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first
         a_replayed_removal_is_queued_and_not_counted
+        a_missed_removal_that_only_raw_captures_show_is_counted_until_it_is_queued
+        raw_captures_that_are_not_read_make_the_count_a_lower_bound
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -2191,6 +2195,7 @@ mod returns {
     async fn a_removal_that_never_arrived_is_counted_on_the_second_look(guild: &str) {
         let Some(db) = database().await else { return };
         let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
         let (process, gateway, peer) = in_two_servers(pool, guild).await;
         assert_eq!(process.unqueued(pool).await, Some(0));
         stop_bot(gateway, peer).await;
@@ -2220,6 +2225,7 @@ mod returns {
     ) {
         let Some(db) = database().await else { return };
         let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
         let (process, gateway, peer) = in_two_servers(pool, guild).await;
         peer.send(at(delete(3, None), guild)).await;
         wait_sequence(&gateway.store, 3).await;
@@ -2244,10 +2250,104 @@ mod returns {
         stop(gateway, peer, db).await;
     }
 
+    async fn index_raw_captures_by_server(pool: &PgPool) {
+        sqlx::raw_sql(include_str!(
+            "../../../cutover/migration-candidates/event_store_guild_index.sql"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// What a bot that is configured for `guild` stores of one voice event.
+    async fn capture(pool: &PgPool, guild: &str) {
+        let store = GatewaySessionStore::new(pool.clone(), guild.to_owned(), 0);
+        let session = GatewaySession {
+            session_id: format!("captured-{guild}"),
+            sequence: 1,
+            resume_url: String::new(),
+            updated_at_ms: time::OffsetDateTime::now_utc().unix_timestamp() * 1000,
+        };
+        let capture = GatewayCapture {
+            event_type: "VOICE_STATE_UPDATE",
+            user_id: Some(RETENTION_MEMBER.to_owned()),
+            ..GatewayCapture::default()
+        };
+        store
+            .commit_dispatch_with_capture(&session, FunnelBatch::default(), None, Some(capture))
+            .await
+            .unwrap();
+        assert_eq!(captures(pool, guild).await, 1);
+    }
+
+    async fn captures(pool: &PgPool, guild: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM event_store WHERE guild_id = $1")
+            .bind(guild)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    }
+
+    /// [`FORMER`] has captures from when this bot was configured for it.
+    async fn a_missed_removal_that_only_raw_captures_show_is_counted_until_it_is_queued(
+        guild: &str,
+    ) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
+        for captured in [FORMER, guild] {
+            capture(pool, captured).await;
+        }
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        let guilds = [guild, FORMER, BYSTANDER];
+        peer.send(ready_in(&peer, "session", &guilds)).await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!(process.unqueued(pool).await, Some(0));
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        assert_eq!(process.unqueued(pool).await, None);
+        assert_eq!(process.unqueued(pool).await, Some(2));
+        for (queued, left) in [(FORMER, 1), (guild, 0)] {
+            assert_eq!(captures(pool, queued).await, 1);
+            handle_guild_delete(pool, queued, None).await.unwrap();
+            assert_eq!(process.unqueued(pool).await, Some(left));
+        }
+        process.retention(pool).await;
+        assert_eq!(
+            captures(pool, guild).await + captures(pool, FORMER).await,
+            0
+        );
+        assert_eq!(process.unqueued(pool).await, Some(0));
+        stop(gateway, peer, db).await;
+    }
+
+    async fn raw_captures_that_are_not_read_make_the_count_a_lower_bound(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        capture(pool, FORMER).await;
+        let (process, gateway, peer) = in_two_servers(pool, guild).await;
+        for _ in 0..2 {
+            assert_eq!(process.unqueued(pool).await, None);
+        }
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        assert_eq!(process.unqueued(pool).await, None);
+        assert_eq!(process.unqueued(pool).await, Some(1));
+        handle_guild_delete(pool, guild, None).await.unwrap();
+        assert_eq!(process.unqueued(pool).await, None);
+        stop(gateway, peer, db).await;
+    }
+
     /// The bot is removed while it is down, and Discord says so when it resumes.
     async fn a_replayed_removal_is_queued_and_not_counted(guild: &str) {
         let Some(db) = database().await else { return };
         let pool = db.pool();
+        index_raw_captures_by_server(pool).await;
         let (_, gateway, peer) = in_two_servers(pool, guild).await;
         stop_bot(gateway, peer).await;
 

@@ -9,6 +9,7 @@ use two_bot_testsupport::TestDatabase;
 
 const LEFT: &str = "555555555555555555";
 const ALSO_LEFT: &str = "666666666666666666";
+const SERVER_INDEX: &str = include_str!("../migration-candidates/event_store_guild_index.sql");
 
 async fn database() -> Option<TestDatabase> {
     let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
@@ -64,12 +65,13 @@ async fn only_a_queued_purge_of_the_same_server_hides_its_data() {
     db.close().await.unwrap();
 }
 
-/// One server for each way in which a purge finds its rows. The last three have none that
-/// a purge deletes, or only raw captures, which this does not read.
+/// One server for each way in which a purge finds its rows. A purge keeps the rows of the
+/// last two.
 #[tokio::test]
 async fn every_kind_of_purgeable_row_counts_and_kept_rows_do_not() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
+    run(pool, SERVER_INDEX).await;
     run(
         pool,
         "INSERT INTO starboard_starrers (guild_id, source_channel_id, source_message_id, user_id)
@@ -80,17 +82,17 @@ async fn every_kind_of_purgeable_row_counts_and_kept_rows_do_not() {
              VALUES ('unban', '100000000000000003', '1', now(), 'fixture', 'completed', now());
          INSERT INTO scheduled_events (guild_id, event_id, name, starts_at, updated_at) VALUES
              ('100000000000000004', 'visited', 'fixture', '2026-01-01', '2026-01-01'),
-             ('100000000000000008', 'empty', 'fixture', '2026-01-01', '2026-01-01');
+             ('100000000000000007', 'empty', 'fixture', '2026-01-01', '2026-01-01');
          INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
              VALUES ('visited', now(), '1', now());
          INSERT INTO moderation_idempotency (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at) VALUES
              ('100000000000000005', 'open', 'ban', 'fixture', 'pending', NULL, now()),
-             ('100000000000000007', 'released', 'ban', 'fixture', 'done', 'operator_released', now());
+             ('100000000000000008', 'released', 'ban', 'fixture', 'done', 'operator_released', now());
          INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
-             VALUES ('VOICE_STATE_UPDATE', '100000000000000009', now(), 'fixture');",
+             VALUES ('VOICE_STATE_UPDATE', '100000000000000006', now(), 'fixture');",
     )
     .await;
-    let expected: Vec<_> = (1..=5).map(|n| format!("10000000000000000{n}")).collect();
+    let expected: Vec<_> = (1..=6).map(|n| format!("10000000000000000{n}")).collect();
     assert_eq!(found(pool).await, expected);
     db.close().await.unwrap();
 }

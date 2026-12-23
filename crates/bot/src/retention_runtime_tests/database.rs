@@ -1308,3 +1308,20 @@ async fn a_stuck_count_of_unqueued_servers_holds_up_no_run_and_is_unknown() {
         .contains("two_bot_retention_unqueued_servers"));
     db.close().await.unwrap();
 }
+
+/// Both jobs keep the phase of their first run.
+#[tokio::test]
+async fn the_count_of_unqueued_servers_starts_between_two_retention_runs() {
+    let pool = PgPool::connect_lazy("postgres://localhost/unused").unwrap();
+    let run = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        RetentionMode::Execute,
+        V12Cutover::default(),
+        Arc::default(),
+    );
+    let count = crate::retention_unqueued::job(pool, Arc::default());
+    assert_eq!(count.cadence, run.cadence);
+    let after = count.startup_jitter.saturating_sub(run.startup_jitter);
+    assert!(after > run.timeout, "{after:?}");
+    assert!(after + count.timeout < run.cadence, "{after:?}");
+}
