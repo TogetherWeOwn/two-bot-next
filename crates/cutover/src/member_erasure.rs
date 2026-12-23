@@ -468,5 +468,17 @@ pub async fn erase_member(
         .await?;
     }
     tx.commit().await?;
+    if matches!(mode, ErasureMode::Execute { .. }) {
+        // PostgreSQL keeps the number of the writing transaction in each row, so the
+        // checkpoint would show which server the receipt belongs to. Another write
+        // replaces it. The erasure stands without this, and the next start writes too.
+        let _ = sqlx::query(
+            "UPDATE gateway_sessions SET verified_checkpoint = NULL
+             WHERE guild_id = $1 AND verified_checkpoint IS NULL",
+        )
+        .bind(guild)
+        .execute(pool)
+        .await;
+    }
     Ok(counts)
 }
