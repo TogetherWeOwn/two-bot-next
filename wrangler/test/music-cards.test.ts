@@ -160,34 +160,91 @@ test("an ended card keeps its buttons and restores once, only for a member in vo
   assert.equal(await press("restore"), ENDED);
 });
 
-test("a staff Start Autoplay whose Join fails leaves the server's autoplay setting as it was", async (t) => {
+/** Two rooms' ended cards, each with a Start Autoplay that a member of server staff can press. */
+async function autoplayStarts(t: TestContext) {
   const USER = "500000000000000001", MANAGE_GUILD = String(1n << 5n);
-  let joined = 403;
+  const rooms = [{ channel: CHANNEL, marker: MARKER, message: ID }, { channel: "200000000000000002", marker: NEWER, message: "300000000000000002" }] as const;
+  let voice: string = CHANNEL;
+  const joins: Record<string, () => Promise<number>> = {};
   const { music, time } = setup(t, ({ method, path }) => {
-    if (method === "PATCH") return Response.json(card(ID, BOT, MARKER));
-    return discordAnswer(`https://discord.com/api/v10${path}`, { guild: GUILD, voice: { [USER]: CHANNEL } }) ?? new Response(null, { status: 500 });
+    if (method === "PATCH") return new Response(null, { status: 204 });
+    return discordAnswer(`https://discord.com/api/v10${path}`, { guild: GUILD, voice: { [USER]: voice } }) ?? new Response(null, { status: 500 });
   }, undefined, {
+    MUSIC_BOT_TOKEN_2: "token-two", MUSIC_BOT_APP_2: OTHER_BOT,
     NNTUNE_API_BASE: "https://api.nntune.com", NNTUNE_API_KEY: "ntk_fixture", NNTUNE_STREAM_ORIGIN: "https://stream.nntune.com",
-    MUSIC_BOT: { getByName: () => ({ join: async () => joined }) },
+    MUSIC_BOT: { getByName: () => ({ join: async (room: { channel: string }) => joins[room.channel]!() }) },
   });
-  await music.lease(GUILD, CHANNEL);
-  await music.cardBegin(1, 1, MARKER);
-  await music.cardSettled(1, 1, MARKER, ID);
-  const body = { components: [{ type: 2, custom_id: `twm:${MARKER}:4:autoplay` }] };
-  assert.equal((await music.publishCard(1, 1, { marker: MARKER, create: false, body, fallback: null, restore: [] })).status, 204);
-  await music.release(1, 1);
-  let presses = 0;
-  const press = () => music.press({ id: String(++presses), until: time.now + MINUTE, identity: 1, guild: GUILD,
-    channel: CHANNEL, message: ID, user: USER, roles: [], permissions: MANAGE_GUILD, customId: `twm:${MARKER}:4:autoplay` });
-  // The player answers 403 when the member moved away or lost permission, 503 when Discord could not confirm.
-  for (const [failure, status] of [["moved", 403], ["denied", 403], ["Discord down", 503]] as const) {
-    joined = status;
-    assert.equal(await press(), UNAVAILABLE, failure);
-    assert.equal((await music.settings()).autoplay_mode, "off", failure);
+  for (const [index, { channel, marker, message }] of rooms.entries()) {
+    await music.lease(GUILD, channel);
+    await music.cardBegin(index + 1, 1, marker);
+    await music.cardSettled(index + 1, 1, marker, message);
+    const body = { components: [{ type: 2, custom_id: `twm:${marker}:4:autoplay` }] };
+    assert.equal((await music.publishCard(index + 1, 1, { marker, create: false, body, fallback: null, restore: [] })).status, 204);
   }
-  joined = 204;
-  assert.deepEqual(await press(), { message: `Autoplay is on: playing members' favorites in <#${CHANNEL}>.` });
-  assert.equal((await music.settings()).autoplay_mode, "radio");
+  for (const index of rooms.keys()) await music.release(index + 1, 1);
+  let presses = 0;
+  /** Presses Start Autoplay in room 0 or 1; `join` is the player's answer, after whatever happens while it starts. */
+  const start = (index: 0 | 1, join: () => Promise<number>) => {
+    const { channel, marker, message } = rooms[index];
+    joins[channel] = join;
+    voice = channel;
+    return music.press({ id: String(++presses), until: time.now + MINUTE, identity: index + 1, guild: GUILD, channel, message, user: USER,
+      roles: [], permissions: MANAGE_GUILD, customId: `twm:${marker}:4:autoplay` });
+  };
+  const mode = async () => (await music.settings()).autoplay_mode;
+  const started = (index: 0 | 1) => ({ message: `Autoplay is on: playing members' favorites in <#${rooms[index].channel}>.` });
+  return { music, start, mode, started };
+}
+
+test("a staff Start Autoplay whose Join fails leaves the server's autoplay setting as it was", async (t) => {
+  const { music, start, mode, started } = await autoplayStarts(t);
+  // The player answers 403 when the member moved away or lost permission, 503 when Discord could not confirm.
+  for (const was of ["off", "similar", "radio"] as const) {
+    await music.updateSettings(GUILD, { autoplay_mode: was });
+    for (const status of [403, 503]) {
+      assert.equal(await start(0, async () => status), UNAVAILABLE);
+      assert.equal(await mode(), was, `${status} from ${was}`);
+    }
+  }
+  await music.updateSettings(GUILD, { autoplay_mode: "off" });
+  assert.deepEqual(await start(0, async () => 204), started(0));
+  assert.equal(await mode(), "radio");
+});
+
+test("a failed Start Autoplay keeps the autoplay choice staff made while its player started", async (t) => {
+  for (const [was, choice] of [["radio", "off"], ["off", "similar"], ["off", "radio"]] as const) {
+    await t.test(`${was}, then staff choose ${choice}`, async (t) => {
+      const { music, start, mode } = await autoplayStarts(t);
+      await music.updateSettings(GUILD, { autoplay_mode: was });
+      assert.equal(await start(0, async () => {
+        await music.updateSettings(GUILD, { autoplay_mode: choice });
+        return 403;
+      }), UNAVAILABLE);
+      assert.equal(await mode(), choice);
+    });
+  }
+});
+
+test("a failed Start Autoplay leaves autoplay on for another room whose start succeeded meanwhile", async (t) => {
+  const { start, mode, started } = await autoplayStarts(t);
+  assert.equal(await start(0, async () => {
+    assert.deepEqual(await start(1, async () => 204), started(1));
+    return 403;
+  }), UNAVAILABLE);
+  assert.equal(await mode(), "radio");
+});
+
+test("overlapping Start Autoplays that all fail put the first setting back", async (t) => {
+  const { start, mode } = await autoplayStarts(t);
+  const failFirst = Promise.withResolvers<number>();
+  let first: ReturnType<typeof start> | undefined;
+  await new Promise<void>((starting) => { first = start(0, () => (starting(), failFirst.promise)); });
+  assert.equal(await start(1, async () => {
+    failFirst.resolve(403);
+    assert.equal(await first, UNAVAILABLE);
+    return 403;
+  }), UNAVAILABLE);
+  assert.equal(await mode(), "off");
 });
 
 test("card publishing fences the lease, records the create and edits with one fallback", async (t) => {
