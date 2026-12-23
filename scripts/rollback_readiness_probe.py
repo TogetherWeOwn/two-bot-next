@@ -53,6 +53,14 @@ READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
 READYZ_PARKED = {"gateway": ("down", "starting")}
+# Sequences of tables that backups exclude. Restore never moves them: an in-place
+# restore keeps the position, but a fresh target counts from the start again. The
+# value says whether an id is visible outside the database, so must not be reused.
+EXCLUDED_SEQUENCES = {
+    ("gateway_onboarding_jobs", "id"): False,
+    ("music_favorites", "id"): True,  # hashed into the music Worker's candidate_version
+    ("music_playlists", "id"): True,  # members type it into /music playlist
+}
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # guild_settings_version_seq (guarded by to_regclass), mirroring the restore
 # (crates/core/src/backup/dump.rs). Also reports whether last_value is readable:
@@ -306,17 +314,22 @@ def check_sequences(manifest, rows):
     modern = "sequenceMarks" in manifest
     marks = sequence_positions(manifest.get("sequenceMarks", []), tables)
     legacy = manifest.get("sequences", {})
-    problems = []
+    problems, exempt = [], []
     for row in rows:
         key = (row["table"], row["column"])
         where = ".".join(key)
         mark, called, increment = marks.get(key, (None, True, 1))
         if not modern:
             mark = legacy.get(key[0], manifest["eventsSequence"] if key == ("events", "id") else None)
-        if row["table"] not in tables:
+        excluded = row["table"] not in tables
+        if excluded and key not in EXCLUDED_SEQUENCES:
             problems.append(f"{where} (table not in the backup)")
         elif not row["readable"]:
             problems.append(f"{where} (no SELECT/USAGE on {row['sequence']})")
+        elif excluded and EXCLUDED_SEQUENCES[key] and row["last_value"] is not None:
+            problems.append(f"{where} (live {row['last_value']}, not in the backup, a fresh target would reuse ids)")
+        elif excluded:
+            exempt.append(where)
         elif mark is None:
             problems.append(f"{where} (no manifest high-water)")
         elif (live := row["last_value"]) is not None and (
@@ -326,7 +339,8 @@ def check_sequences(manifest, rows):
     if problems:
         shown = ", ".join(problems[:3]) + (f", +{len(problems) - 3} more" if len(problems) > 3 else "")
         raise ProbeError(f"{len(problems)} of {len(rows)} live sequences not covered: {shown}")
-    return f"manifest covers all {len(rows)} live sequences"
+    covered = f"manifest covers all {len(rows) - len(exempt)} live sequences"
+    return covered + (f", excluded and safe to restart: {', '.join(exempt)}" if exempt else "")
 
 
 def staging_readyz_url(url):
