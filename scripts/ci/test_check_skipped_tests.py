@@ -1,17 +1,14 @@
 """Each test builds a small workspace with cargo, runs it as the Test job does and checks the result."""
 
 import contextlib
-import datetime
 import io
 import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import check_skipped_tests as check
@@ -20,21 +17,9 @@ sys.path.pop(0)
 ROOT = Path(__file__).resolve().parents[2]
 RUNNER = [sys.executable, str(ROOT / "scripts/ci/side_by_side.py")]
 STORE = "crates/store"
-AUDIT = f"{STORE}/tests/backfill_audit_log.rs"
 OTHER = f"{STORE}/tests/other.rs"
 ADDED = f"{STORE}/tests/added.rs"
-NAME = "audit_rows_hold_ids_timestamps_enums_only"
-PENDING = ('#[ignore = "no backfill_audit_entries table, TOG-22948; '
-           'expires 2027-01-31; approved by pending"]')
-LISTED = f"#[test]\n{PENDING}\nfn {NAME}() {{ panic!() }}\n"
-RUNS = f"#[test]\nfn {NAME}() {{}}\n"
 BUILD = ["--workspace", "--lib", "--bins", "--test", "*"]
-
-
-def suite(path):
-    """The ignored tests of a real backfill file, with their own attributes and empty bodies."""
-    tests = re.findall(r"^(#\[ignore[^\n]*\])\nasync fn (\w+)\(", (ROOT / path).read_text(encoding="utf-8"), re.M)
-    return "".join(f"#[test]\n{attribute}\nfn {name}() {{ panic!() }}\n" for attribute, name in tests)
 
 
 def manifest(*names, options=""):
@@ -43,14 +28,13 @@ def manifest(*names, options=""):
             'autotests = false\nname = "two-bot-store"\nversion = "0.0.0"\nedition = "2021"\n[features]\ndb = []\n')
 
 
-SUITES = [Path(path).stem for path in check.EXCEPTIONS]
 FILES = {
     "Cargo.toml": f'[workspace]\nmembers = ["{STORE}"]\nresolver = "2"\n',
-    f"{STORE}/Cargo.toml": manifest(*SUITES, "other"),
+    f"{STORE}/Cargo.toml": manifest("first", "other"),
     f"{STORE}/src/lib.rs": "/// ```\n/// assert!(true);\n/// ```\npub fn documented() {}\n",
     f"{STORE}/tests/it/main.rs": '#[path = "../integration_tests.rs"]\nmod suites;\n',
     f"{STORE}/tests/integration_tests.rs": "",
-    **{path: suite(path) for path in check.EXCEPTIONS},
+    f"{STORE}/tests/first.rs": "#[test]\nfn starts() {}\n",
     OTHER: "#[test]\nfn runs() {}\n",
 }
 
@@ -98,10 +82,9 @@ class SkippedTests(unittest.TestCase):
         subprocess.run([*RUNNER, "finish"], check=True, stdout=subprocess.DEVNULL, env=os.environ | side_by_side)
         self.cargo("--workspace", "--doc", "--", "--list", "--ignored", report="doc-tests")
 
-    def check(self, today=datetime.date(2026, 12, 23)):
+    def check(self):
         output = io.StringIO()
-        date = type("date", (datetime.date,), {"today": classmethod(lambda _: today)})
-        with patch("datetime.date", date), contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
             try:
                 code = check.main(self.reports / "messages", self.reports / "side-by-side/runs.jsonl",
                                   self.reports / "doc-tests", self.root)
@@ -122,32 +105,16 @@ class SkippedTests(unittest.TestCase):
         for text in expected:
             self.assertIn(text, output)
 
-    def audit(self, new):
-        self.assertEqual(FILES[AUDIT].count(LISTED), 1)
-        return {AUDIT: FILES[AUDIT].replace(LISTED, new)}
-
-    def test_the_backfill_exceptions_pass_and_stay_reported_as_unapproved(self):
+    def test_a_run_of_every_test_passes(self):
         for share in (False, True):
             with self.subTest(share=share):
-                self.assertIn("No maintainer has approved the 15 it left out", self.assert_passes(share=share))
+                self.assertIn("CI ran all 2 tests", self.assert_passes(share=share))
 
-    def test_an_exception_cannot_move_to_the_same_name_in_a_module(self):
-        files = self.audit(f"{RUNS}mod different {{\n{LISTED}}}\n")
+    def test_an_ignored_test_is_refused_alone_and_grouped(self):
         for share in (False, True):
             with self.subTest(share=share):
-                self.assert_refused(files, f"different::{NAME} at {AUDIT}",
-                                    f"{NAME} is in EXCEPTIONS, but 0 tests", share=share)
-
-    def test_an_exception_cannot_move_to_another_file(self):
-        for name in ("unrelated", NAME):
-            with self.subTest(name=name):
-                files = {**self.audit(RUNS), OTHER: LISTED.replace(NAME, name)}
-                self.assert_refused(files, f"{name} at {OTHER}", f"{NAME} is in EXCEPTIONS, but 0 tests")
-
-    def test_an_exception_in_two_programs_is_refused(self):
-        self.assert_refused({OTHER: '#[path = "backfill_audit_log.rs"]\nmod again;\n'}, f"again::{NAME} at {AUDIT}")
-        self.assert_refused({f"{STORE}/tests/integration_tests.rs": '#[path = "backfill_audit_log.rs"]\n'
-                             'mod backfill_audit_log;\n'}, f"{NAME} is in EXCEPTIONS, but 2 tests")
+                self.assert_refused({OTHER: "#[test]\n#[ignore]\nfn runs() {}\n"}, f"runs at {OTHER}:3 never runs",
+                                    share=share)
 
     def test_a_test_included_from_another_file_type_is_refused(self):
         files = {
@@ -155,17 +122,17 @@ class SkippedTests(unittest.TestCase):
             f"{STORE}/tests/fixtures/extra.inc": '#[test]\n#[ignore]\nfn should_run() { panic!("missed"); }\n',
         }
         self.assert_refused(files, f"no program compiles {ADDED}")
-        files[f"{STORE}/Cargo.toml"] = manifest(*SUITES, "other", "added")
+        files[f"{STORE}/Cargo.toml"] = manifest("first", "other", "added")
         self.assert_refused(files, "(test added): extra::should_run at crates/store/tests/fixtures/extra.inc")
 
     def test_every_way_to_ignore_a_test_is_refused(self):
         attributes = {
             "bare": "#[ignore]",
-            "space_before_bracket": PENDING.replace('"]', '" ]'),
-            "space_after_hash": PENDING.replace("#[", "# [ "),
+            "space_before_bracket": '#[ignore = "slow" ]',
+            "space_after_hash": '# [ ignore = "slow"]',
             "raw_identifier": '#[r#ignore = "slow"]',
             "conditional": '#[cfg_attr(all(), doc = "]", ignore)]',
-            "own_approval": '#[ignore = "red, TOG-1; expires 2027-01-31; approved by Sam"]',
+            "old_exception": '#[ignore = "red, TOG-22948; expires 2027-01-31; approved by pending"]',
         }
         source = "".join(f"#[test]\n{attribute}\nfn {name}() {{}}\n" for name, attribute in attributes.items())
         source += ("macro_rules! database_test { ($attribute:ident, $name:ident) => {\n"
@@ -188,28 +155,7 @@ class SkippedTests(unittest.TestCase):
         self.assert_passes(files, runs=[most, [*BUILD, "alone"]])
 
     def test_a_program_that_never_runs_is_refused(self):
-        self.assert_refused({}, f"(test other): runs at {OTHER}", runs=[["--workspace", "--test", "backfill_audit_log"]])
-
-    def test_a_stale_name_is_refused(self):
-        self.assert_refused(self.audit(RUNS), f"{NAME} is in EXCEPTIONS, but 0 tests")
-        self.assert_refused(self.audit(LISTED.replace(NAME, "renamed")), f"{NAME} is in EXCEPTIONS", ": renamed at")
-
-    def test_a_wrong_or_missing_tracking_ref_is_refused(self):
-        for reason in (*(PENDING.replace("TOG-22948", ref) for ref in ("TOG-22951", "TOG-229480", "no ticket")), "#[ignore]"):
-            with self.subTest(reason=reason):
-                self.assert_refused(self.audit(LISTED.replace(PENDING, reason)), f"of {NAME} must end with ', TOG-22948;")
-
-    def test_an_exception_cannot_be_extended_or_approved_in_the_source(self):
-        for old, new in (("2027-01-31", "2027-02-01"), ("pending", "Sam"), ("pending", "pending ")):
-            with self.subTest(new=new):
-                self.assert_refused(self.audit(LISTED.replace(old, new)), f"of {NAME} must end with")
-
-    def test_the_exceptions_end_on_their_date(self):
-        self.run_ci()
-        self.assertEqual(self.check(datetime.date(2027, 1, 31))[0], 0)
-        code, output = self.check(datetime.date(2027, 2, 1))
-        self.assertEqual(code, 1)
-        self.assertIn("had to run in CI by 2027-01-31", output)
+        self.assert_refused({}, f"(test other): runs at {OTHER}", runs=[["--workspace", "--test", "first"]])
 
     def test_an_incomplete_report_is_refused(self):
         self.run_ci()
@@ -230,7 +176,7 @@ class SkippedTests(unittest.TestCase):
                 self.assertIn(expected, output)
 
     def test_a_program_that_does_not_list_every_test_is_refused(self):
-        self.assert_refused({OTHER: "fn main() {}\n", f"{STORE}/Cargo.toml": manifest(*SUITES)
+        self.assert_refused({OTHER: "fn main() {}\n", f"{STORE}/Cargo.toml": manifest("first")
                              .replace("]\n[package]", '    { name = "other", path = "tests/other.rs", harness = false },\n]\n[package]')},
                             "did not list its tests")
         program = self.reports / "program"
