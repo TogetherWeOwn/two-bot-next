@@ -1,0 +1,24 @@
+# Everything that can change the runtime image or its checks, as git pathspecs. A pull request
+# that changes none of these skips the image job. CI deletes every other file before the build.
+.dockerignore
+.github/actions/ci-inputs
+.github/ci-inputs
+.github/workflows/ci.yml
+Cargo.lock
+Cargo.toml
+Dockerfile
+crates/bot
+crates/core
+crates/cutover
+crates/discord
+crates/music-core
+crates/sqlx
+crates/store
+:(glob)crates/*/Cargo.toml
+:(exclude,glob)crates/*/tests/**
+rust-toolchain.toml
+scripts/container-smoke.py
+scripts/script_intake.py
+scripts/test-logging-container.py
+sql
+src

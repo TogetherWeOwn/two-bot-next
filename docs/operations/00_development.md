@@ -27,6 +27,12 @@ tests against a disposable Postgres service, the Worker and deploy-tooling check
 (`worker check`) and the container smoke (`container smoke`). Its aggregate gate is the
 `Check` job. Do not reproduce this workflow as a local full suite.
 
+A pull request skips the Rust jobs when it changes nothing in
+[`.github/ci-inputs/rust.txt`](../../.github/ci-inputs/rust.txt), and the container smoke when it
+changes nothing in [`image.txt`](../../.github/ci-inputs/image.txt). Those jobs delete every file
+that is not on their list before they start. When a Rust test or the image needs a new file outside
+the listed paths, add it to the list in the same change. Pushes to `main` run every job.
+
 Locally, reproduce a single failing test or crate from the failing Actions job. Rust builds
 on the shared development host go through the bounded Cargo pool:
 
