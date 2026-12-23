@@ -84,7 +84,8 @@ struct Doubt {
     removal: u64,
     /// When the bot was last known to be in the server.
     last_in: Instant,
-    /// Discord's API said after the removal that the bot is in the server.
+    /// The last question got the answer that the bot is in the server. An older answer does
+    /// not count.
     inside: bool,
     /// The number of the last question about this server alone.
     asked: u64,
@@ -216,7 +217,9 @@ impl Membership {
         let began = Instant::now();
         let listed = timeout(ANSWER, api.servers()).await.ok().flatten();
         self.seen().listed = listed.clone().unwrap_or_default();
-        let listed = listed.filter(|listed| self.may_be_complete(listed, began));
+        let complete = listed
+            .as_ref()
+            .is_some_and(|listed| self.may_be_complete(listed, began));
         // One at a time: the bot has one lane for its calls, and refuses a second one. The
         // server that has waited longest goes first, so a slow answer about one of them
         // delays the others only once.
@@ -224,7 +227,11 @@ impl Membership {
         for (guild, doubt) in doubts {
             let inside = match &listed {
                 Some(listed) if listed.contains(&guild) => Some(true),
-                Some(_) if began >= doubt.last_in + SETTLED && began.elapsed() < QUESTIONS => {
+                Some(_)
+                    if complete
+                        && began >= doubt.last_in + SETTLED
+                        && began.elapsed() < QUESTIONS =>
+                {
                     self.asks_about(guild);
                     let hidden = timeout(ANSWER, api.hidden(guild)).await.ok().flatten();
                     (hidden == Some(true)).then_some(false)
@@ -263,7 +270,7 @@ impl Membership {
             Some(false) => {
                 seen.doubts.remove(&guild);
             }
-            None => seen.unanswered |= !doubt.inside,
+            None => (doubt.inside, seen.unanswered) = (false, true),
         }
     }
 

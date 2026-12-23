@@ -16,9 +16,12 @@ use crate::executor::{ActionExecutor, DiscordError};
 /// `DiscordError` → `MirrorError`: `Rejected` stays provably-unsent/refused,
 /// `RateLimited` keeps its own verdict, and both `Timeout` and `Unavailable`
 /// collapse into `Uncertain` — the audit protocol treats them identically
-/// (boundary retained, reconcile-only).
+/// (boundary retained, reconcile-only). A refusal by the send lane is
+/// provably unsent as well: a later sweep authorizes and sends it again.
 fn mirror_error(error: DiscordError) -> MirrorError {
+    let lane_refused = error.is_admission_blocked() || error.is_admission_storage();
     match error {
+        DiscordError::Unavailable(detail) if lane_refused => MirrorError::Rejected(detail),
         DiscordError::Rejected(detail) => MirrorError::Rejected(detail),
         DiscordError::Guard(error) => MirrorError::Rejected(error.to_string()),
         DiscordError::RateLimited => MirrorError::RateLimited,
@@ -27,12 +30,14 @@ fn mirror_error(error: DiscordError) -> MirrorError {
     }
 }
 
-/// A local guard refusal is no channel permission or history evidence. Reads
-/// must defer/hold recovery, not quarantine the delivery as a permission loss.
-/// Posts retain the provably-unsent classification in `mirror_error`.
+/// A local guard or send lane refusal is no channel permission or history
+/// evidence. Reads must defer/hold recovery, not quarantine the delivery as a
+/// permission loss. Posts retain the provably-unsent classification in
+/// `mirror_error`.
 fn mirror_read_error(error: DiscordError) -> MirrorError {
     match error {
         DiscordError::Guard(error) => MirrorError::Uncertain(error.to_string()),
+        DiscordError::Unavailable(detail) => MirrorError::Uncertain(detail),
         error => mirror_error(error),
     }
 }

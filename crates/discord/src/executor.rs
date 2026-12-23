@@ -43,7 +43,7 @@ pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
 use crate::help_navigation::DiscoveryCallbackKind;
-use crate::lookup_turns::LookupTurns;
+use crate::lookup_turns::{LookupTurns, Turn};
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
 use std::sync::Arc;
@@ -1835,7 +1835,29 @@ impl ActionExecutor {
         kick_lane: bool,
     ) -> Result<(RawResponse, bool), DiscordError> {
         self.admit(request, Some(kick_lane)).await?;
-        self.send_admitted(request).await
+        self.send_admitted_in_turn(request).await
+    }
+
+    /// [`Self::send_admitted`]. If a lookup about the bot's servers has the lane, it waits for
+    /// its turn. A call that was authorized before must not do that.
+    async fn send_admitted_in_turn(
+        &self,
+        request: &Request,
+    ) -> Result<(RawResponse, bool), DiscordError> {
+        let turns = &self.inner.transport.turns;
+        turns
+            .call(self.turn_wait(), || self.send_admitted(request))
+            .await
+    }
+
+    /// For how long a call without a deadline of its own waits for a lookup.
+    fn turn_wait(&self) -> Duration {
+        2 * self.inner.moderation_timeout
+    }
+
+    /// A turn for a call that may not wait once it is authorized.
+    pub(crate) async fn turn(&self) -> Option<Turn> {
+        self.inner.transport.turns.take(self.turn_wait()).await
     }
 
     /// One attempt. If a lookup about the bot's servers has the lane, it waits for its turn.
@@ -1847,7 +1869,7 @@ impl ActionExecutor {
         let timeout = self.inner.moderation_timeout;
         let turns = &self.inner.transport.turns;
         turns
-            .call(2 * timeout, || {
+            .call(self.turn_wait(), || {
                 self.send_with_timeout_for(request, lane, timeout)
             })
             .await
@@ -1900,7 +1922,11 @@ impl ActionExecutor {
         deadline: Instant,
     ) -> Result<RawResponse, DiscordError> {
         let at = deadline.min(self.preflight_read_cutoff());
-        self.send_with_deadline(request, Some(false), at, CallbackAdmission::RecoverReady)
+        let turns = &self.inner.transport.turns;
+        turns
+            .call(at.saturating_duration_since(Instant::now()), || {
+                self.send_with_deadline(request, Some(false), at, CallbackAdmission::RecoverReady)
+            })
             .await
             .map(|(response, _)| response)
     }
@@ -2560,10 +2586,7 @@ impl ActionExecutor {
             }
             admitted_retry = false;
             let observed_at = two_bot_core::now_iso();
-            let (res, global) = match self
-                .send_admitted_within(&request, self.inner.moderation_timeout)
-                .await
-            {
+            let (res, global) = match self.send_admitted_in_turn(&request).await {
                 Ok(r) => r,
                 Err(detail) => {
                     if attempt >= MAX_HTTP_TRIES - 1 {
@@ -2665,7 +2688,7 @@ impl ActionExecutor {
                     .map_err(|error| error.to_string())?;
             }
             admitted_retry = false;
-            let (res, global) = match self.send_admitted(&request).await {
+            let (res, global) = match self.send_admitted_in_turn(&request).await {
                 Ok(r) => r,
                 Err(detail) => {
                     if attempt >= MAX_HTTP_TRIES - 1 {
@@ -3888,9 +3911,7 @@ impl ActionExecutor {
         )?;
         for attempt in 0..MAX_HTTP_TRIES {
             self.admit(&req, Some(false)).await?;
-            let (res, _) = self
-                .send_admitted_within(&req, self.inner.moderation_timeout)
-                .await?;
+            let (res, _) = self.send_admitted_in_turn(&req).await?;
             match res.status {
                 200..=299 => {
                     return crate::command_registry::decode_guild_commands(&res.body).map_err(
@@ -4221,8 +4242,13 @@ impl ActionExecutor {
                 .create_response(interaction_id, interaction_token, &response),
         )?;
         InteractionAck::callback_started(interaction_id.get());
-        let (mut res, _) = self
-            .send_with_deadline(&req, None, deadline, callback_admission)
+        let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
+        let turns = &self.inner.transport.turns;
+        let (mut res, _) = turns
+            .call(
+                budget.min(deadline.saturating_duration_since(Instant::now())),
+                || self.send_with_deadline(&req, None, deadline, callback_admission),
+            )
             .await?;
         match res.status {
             200 => {

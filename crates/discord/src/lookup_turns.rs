@@ -15,16 +15,39 @@ use std::{
     time::Duration,
 };
 
-use tokio::time::{timeout, timeout_at, Instant};
-use two_bot_core::send_admission::AdmissionError;
+use tokio::{
+    sync::OwnedMutexGuard,
+    time::{timeout, timeout_at, Instant},
+};
+use two_bot_core::send_admission::{
+    AdmissionError, AdmissionFuture, AdmissionPermit, SendCompletion, SendCooldown,
+};
 
-use crate::DiscordError;
+use crate::{executor::RawResponse, DiscordError};
+
+/// Ends when it is dropped.
+pub(crate) type Turn = OwnedMutexGuard<()>;
+
+/// An answer that still has the lane has the turn too, until it gives the lane back.
+struct InTurn(AdmissionPermit, Turn);
+
+impl SendCompletion for InTurn {
+    fn complete(
+        self: Box<Self>,
+        cooldown: Option<SendCooldown>,
+    ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
+        Box::pin(async move {
+            let Self(permit, _turn) = *self;
+            permit.complete(cooldown).await
+        })
+    }
+}
 
 #[derive(Debug, Default)]
 pub(crate) struct LookupTurns {
     /// Held by a lookup while it has the lane, and then by each call that waited for it, in
     /// the order in which they came. The next lookup queues behind them.
-    turn: tokio::sync::Mutex<()>,
+    turn: Arc<tokio::sync::Mutex<()>>,
     /// How many lookups have ended.
     ended: AtomicU64,
 }
@@ -36,6 +59,14 @@ impl LookupTurns {
             LazyLock::new(Mutex::default);
         let mut hosts = HOSTS.lock().unwrap_or_else(PoisonError::into_inner);
         Arc::clone(hosts.entry(host.to_owned()).or_default())
+    }
+
+    /// Wait up to `wait` for a turn. A call that may not wait once it is authorized takes it
+    /// before that, and no lookup can come in between.
+    pub(crate) async fn take(&self, wait: Duration) -> Option<Turn> {
+        timeout(wait, Arc::clone(&self.turn).lock_owned())
+            .await
+            .ok()
     }
 
     /// One attempt of a lookup. It gets what the wait for its turn leaves of `limit`.
@@ -59,13 +90,13 @@ impl LookupTurns {
     }
 
     /// Any other call. If a lookup kept it from the lane, it waits up to `wait` for its turn.
-    pub(crate) async fn call<T, F>(
+    pub(crate) async fn call<F>(
         &self,
         wait: Duration,
         attempt: impl Fn() -> F,
-    ) -> Result<T, DiscordError>
+    ) -> Result<(RawResponse, bool), DiscordError>
     where
-        F: Future<Output = Result<T, DiscordError>>,
+        F: Future<Output = Result<(RawResponse, bool), DiscordError>>,
     {
         let ended = self.ended.load(Ordering::SeqCst);
         let sent = attempt().await;
@@ -76,9 +107,15 @@ impl LookupTurns {
         if !lookup {
             return sent;
         }
-        match timeout(wait, self.turn.lock()).await {
-            Ok(_turn) => attempt().await,
-            Err(_) => sent,
+        let Some(turn) = self.take(wait).await else {
+            return sent;
+        };
+        let mut sent = attempt().await;
+        if let Ok((response, _)) = &mut sent {
+            let permit = response.completion.take();
+            response.completion =
+                permit.map(|permit| AdmissionPermit::new(Box::new(InTurn(permit, turn))));
         }
+        sent
     }
 }

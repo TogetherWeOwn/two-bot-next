@@ -80,11 +80,23 @@ until the durable hold allows it.
   is additional, never the authority. Ungoverned constructor paths accept only
   explicit loopback HTTP fixtures; real Discord is refused.
   One exception to the immediate refusal: before a retention run the bot asks which
-  servers it is in, and Discord may take up to five seconds per answer. A single-attempt
-  call in the same process that such a lookup kept from the lane waits up to ten seconds
-  for its turn and is tried once more. The refused attempt never reached Discord. Calls
-  that waited go one after another, and before the next lookup. Interaction callbacks keep
-  their own 2.5-second budget, and any other holder of the lane still refuses at once.
+  servers it is in, and Discord may take up to five seconds per answer. If such a lookup
+  keeps another `ActionExecutor` call of the same process from the lane, that call waits
+  for its turn and is tried once more. The refused attempt never reached Discord. The
+  wait ends after ten seconds, for a read with a deadline at that deadline, and for an
+  interaction callback after 2.5 seconds. Calls that waited go one after another, before
+  the next lookup. Each starts once the one before it has given the lane back. A self-role
+  call takes its turn first, before the last check that the change is still wanted.
+  Any other holder of the lane still refuses a call at once.
+
+  Some calls never wait for a lookup:
+
+  - A staff audit post, because it goes out right after its permission. A refusal by the
+    lane proves that nothing was sent, so the post stays queued. The next sweep asks for
+    permission again and sends it with the same nonce. Only a post that may have reached
+    Discord is looked up instead of sent again.
+  - A paced kick and the registry publish at boot, which repeat on their own.
+  - Member actions and voice moves from the website, which fail at once.
 - **Website-contract jobs (added to main during this change):** the supervised
   counter/rank/events adapters construct a governed ActionExecutor from the same
   gateway `DATABASE_URL`. Community presence probes reuse that same executor for
