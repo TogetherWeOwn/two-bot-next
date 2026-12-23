@@ -125,18 +125,10 @@ pub struct SharedState {
     pub(crate) statbot_capture_writers: Arc<OnceLock<[CaptureHealth; 2]>>,
     pub(crate) privileged_intent_grants:
         Arc<std::sync::OnceLock<crate::preflight::PrivilegedIntentGrants>>,
-    /// Held while a database login check runs, so at most one runs at a time.
-    database_access_check: Arc<tokio::sync::Mutex<LastAccessCheck>>,
-}
-
-const PASSING_LOGIN_CHECK_REUSED_FOR: std::time::Duration = std::time::Duration::from_secs(10 * 60);
-
-#[derive(Default)]
-struct LastAccessCheck {
-    /// Findings last logged, so `/readyz` polls log a line only when the
-    /// result changes.
-    logged: Option<Vec<String>>,
-    passed: Option<(tokio::time::Instant, String)>,
+    /// Held while a database login check runs, so at most one runs at a
+    /// time. Holds the findings last logged, so `/readyz` polls log a line
+    /// only when the result changes.
+    database_access_check: Arc<tokio::sync::Mutex<Option<Vec<String>>>>,
 }
 
 impl SharedState {
@@ -368,18 +360,9 @@ async fn database_access(state: &SharedState) -> DatabaseAccess {
     };
     // The check opens its own connection, never the pool's, and a probe that
     // arrives while one runs does not open another.
-    let Ok(mut last) = state.database_access_check.try_lock() else {
+    let Ok(mut logged) = state.database_access_check.try_lock() else {
         return DatabaseAccess::Unavailable;
     };
-    if let Some((_, target)) = last
-        .passed
-        .as_ref()
-        .filter(|(at, _)| at.elapsed() < PASSING_LOGIN_CHECK_REUSED_FOR)
-    {
-        return DatabaseAccess::Pass {
-            target: target.clone(),
-        };
-    }
     let checked = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         two_bot_core::database_roles::verify_login(&pool.connect_options()),
@@ -411,11 +394,7 @@ async fn database_access(state: &SharedState) -> DatabaseAccess {
             vec!["check timed out".to_owned()],
         ),
     };
-    last.passed = match &access {
-        DatabaseAccess::Pass { target } => Some((tokio::time::Instant::now(), target.clone())),
-        _ => None,
-    };
-    if last.logged.as_ref() != Some(&findings) {
+    if logged.as_ref() != Some(&findings) {
         if findings.is_empty() {
             tracing::info!(msg = "runtime_database_access", verdict = "pass");
         } else {
@@ -431,7 +410,7 @@ async fn database_access(state: &SharedState) -> DatabaseAccess {
                 findings = %findings.iter().take(20).cloned().collect::<Vec<_>>().join("; "),
             );
         }
-        last.logged = Some(findings);
+        *logged = Some(findings);
     }
     access
 }
@@ -956,35 +935,6 @@ mod tests {
             let (status, body) = readyz_probe(app.clone()).await;
             assert_eq!(&body["database_access"], expected);
             assert_eq!(status, StatusCode::OK, "{body}");
-        }
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn a_passing_login_check_is_repeated_for_ten_minutes_and_no_longer() {
-        let closed = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap();
-        let pool = sqlx::postgres::PgPoolOptions::new()
-            .connect_lazy(&format!("postgres://nobody@{closed}/none?sslmode=disable"))
-            .unwrap();
-        let state = SharedState::new(Arc::new(RwLock::new(GatewayState::Connected)), Some(pool));
-        state.database_access_check.lock().await.passed =
-            Some((tokio::time::Instant::now(), "0123456789abcdef".to_owned()));
-        let app = router(state);
-        let access = || async { readyz_probe(app.clone()).await.1["database_access"].clone() };
-
-        tokio::time::advance(std::time::Duration::from_secs(9 * 60)).await;
-        assert_eq!(
-            access().await,
-            serde_json::json!({"verdict": "pass", "target": "0123456789abcdef"})
-        );
-        tokio::time::advance(std::time::Duration::from_secs(60)).await;
-        for _ in 0..2 {
-            assert_eq!(
-                access().await,
-                serde_json::json!({"verdict": "unavailable"})
-            );
         }
     }
 
