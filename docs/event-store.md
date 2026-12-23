@@ -41,8 +41,9 @@ timestamps per member rather than counting member-update rows as boosts.
 
 Invite creates and deletes keep a SHA-256 code hash and inviter ID for known,
 non-suppressed inviters. Deletes use the existing guild and channel invite
-baseline. Unknown and opted-out attribution leaves both fields blank. Audit
-entries follow the moderation exception. Invite creates and audit entries use
+baseline. Unknown and opted-out attribution leaves both fields blank. Live audit
+entries are a safety exception: they ignore the activity switch and opt-outs.
+[Audit snapshots](#audit-snapshots) are not. Invite creates and audit entries use
 their Discord creation time. Other dispatches use receipt time.
 
 Resume-safe redelivery is first-wins: every insert runs
@@ -119,8 +120,9 @@ with no member identity are still stored.
 
 `MESSAGE_POLL_CREATE` is the stored name for a `MESSAGE_CREATE` that carries a
 poll. The lifecycle and
-channel-activity captures use the activity switch too. The cached audit-log
-capture ignores it, and no family here uses the presence switch.
+channel-activity captures use the activity switch too. Live audit capture
+(`GUILD_AUDIT_LOG_ENTRY_CREATE`) ignores it, [audit snapshots](#audit-snapshots)
+require it, and no family here uses the presence switch.
 
 The collector flags are separate from these guild switches and a row needs
 both. `TWO_EVENT_STORE_VOICE_STATUS` reads only `VOICE_CHANNEL_STATUS_UPDATE`.
@@ -179,8 +181,9 @@ for cutoff headroom, metrics and the per-run limit.
 
 Member erasure matches `guild_id` and any of `user_id`, `actor_id`,
 `target_id` or `inviter_id`. Analytics opt-out uses the same identity
-predicate and preserves cached audit entries. The write trigger checks all
-four identities for guild suppression in read-committed transactions.
+predicate. It preserves live audit entries and deletes audit snapshots. The
+write trigger checks all four identities for guild suppression in read-committed
+transactions, except on live audit entries.
 Identity-free rows still age out and are eligible for guild purge.
 
 Before capture activation, apply the [member identity index](../crates/cutover/migration-candidates/event_store_member_index.sql)
@@ -280,8 +283,9 @@ or beyond that cutoff goes directly to anonymous daily counts per channel with
 no stored author IDs or per-message rows. Backfill excludes authors with current
 opt-outs, prior opt-out receipts, or pending deletion requests. Opting back in
 resumes live capture.
-Backfill also skips history through the completion time of a fulfilled deletion
-request. The retired `backfill_history_messages` table must stay
+Message backfill also skips history through the completion time of a fulfilled
+deletion request. Snapshots are stricter: any deletion request excludes the
+member, pending or completed. The retired `backfill_history_messages` table must stay
 empty. A backfill or repair run may only insert capture rows
 with fresh `dedup_key` values; it must never `UPDATE` or `DELETE` existing
 rows (history is not rewritten) and must never replay an uncertain Discord
@@ -292,6 +296,21 @@ missing. Quiesce capture before member erasure per
 [privacy.md](privacy.md#procedure): live activity, backfills and replays
 after commit can recreate erased rows, and a backfill that would re-insert
 erased data needs fresh authorization first.
+
+### Audit snapshots
+
+`backfill-metadata --snapshot=audit-log` stores past audit entries as
+`SNAPSHOT_AUDIT_LOG`. The safety exception for live audit capture does not
+apply to them:
+
+- The command stops with an error while guild activity is off.
+- An entry is left out when its actor or target is opted out, has ever opted out,
+  or has a deletion request in any state.
+- An opt-out deletes stored snapshots that name the member as actor or target.
+
+Snapshots and live audit entries share one retention window, and full member
+erasure deletes both. See the
+[comparison in privacy.md](privacy.md#audit-entries-live-capture-and-snapshots).
 
 ### Staging verify steps (read-only)
 
