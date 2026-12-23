@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -420,6 +421,24 @@ class RollbackReadinessProbeTests(unittest.TestCase):
             self.fx.write_live([*LIVE, live(jobs, 9)])
             code, results, _ = self.probe()
             self.assert_only_failure("sequences", "gateway_onboarding_jobs.id (no manifest high-water)", code, results)
+
+    def test_cli_refuses_a_missing_last_value_but_accepts_null_for_excluded_sequences(self):
+        argv = [sys.executable, probe.__file__, "--backup-dir", str(self.fx.backups),
+                "--sequences", str(self.fx.sequences), "--config", str(self.fx.config)]
+        for table in ("gateway_onboarding_jobs", "music_favorites", "music_playlists"):
+            row = {"table": table, "column": "id", "sequence": f"public.{table}_id_seq", "readable": True}
+            for label, live, verdict, passed in (("missing", row, "FAIL", 2),
+                                                 ("null", {**row, "last_value": None}, "PASS", 3)):
+                with self.subTest(table=table, last_value=label):
+                    self.fx.write_live([*LIVE, live])
+                    done = subprocess.run(argv, capture_output=True, text=True, env={}, timeout=30)
+                    self.assertEqual((done.returncode, done.stderr), (1, ""))
+                    lines = done.stdout.splitlines()
+                    self.assertEqual([line.split(":", 1)[0] for line in lines[:-1]],
+                                     ["PASS manifest", f"{verdict} sequences", "FAIL readyz", "PASS deploy-config"])
+                    if label == "missing":
+                        self.assertIn("does not match the SEQUENCES_QUERY shape", lines[1])
+                    self.assertEqual(lines[-1], f"rollback readiness: {passed}/4 checks passed")
 
     def assert_invalid_created_at(self, value):
         self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz",
