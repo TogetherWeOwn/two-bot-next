@@ -23,6 +23,7 @@ mod deletion;
 mod gaps;
 mod lost_session;
 mod restart;
+mod round_trips;
 mod stays;
 mod two_leaves;
 
