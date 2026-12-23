@@ -24,3 +24,6 @@ Each rule covers a mistake that happened here more than once. The check fails wh
 | Rule | Enforced by |
 | --- | --- |
 | Do not leave a Rust test out of CI. A new test gets no exception. | `scripts/ci/check_skipped_tests.py`, in `Test` |
+| Set `defaults.run.shell: bash` on a job that runs in a container. Where a step pipes into `tee`, set `shell: bash` or `set -o pipefail`. | `.github/scripts/workflow-policy.test.cjs`, in `Lint` |
+| Change the metrics scrape limit in the Worker, `two_bot_core::metrics` and `scripts/script_intake.py` together. | `scripts/ci/test_script_intake.py`, in `Lint` |
+| Give each supervised job that emits metrics its own label in `two_bot_core::metrics::JOBS`. | `wrangler/test/alert-job-catalog.test.ts`, in `worker check` |

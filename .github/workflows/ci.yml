@@ -117,6 +117,9 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: 'none'
       CARGO_PROFILE_DEV_INCREMENTAL: 'false'
       CARGO_PROFILE_TEST_INCREMENTAL: 'false'
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -230,6 +233,9 @@ jobs:
           --health-interval 5s
           --health-timeout 5s
           --health-retries 12
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -313,8 +319,6 @@ jobs:
 
       - name: Retry Rust toolchain install on transient network failure
         if: steps.toolchain.outcome == 'failure'
-        # Container steps default to sh, where pipefail aborts before any retry.
-        shell: bash
         env:
           RUSTUP_PERMIT_COPY_RENAME: 1
         run: |
