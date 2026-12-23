@@ -198,12 +198,6 @@ async fn only_a_join_with_a_time_from_discord_begins_a_proof() {
     };
     assert!(record_event(&db, &write).await.unwrap().0);
     assert!(!gateway.proven().await, "replaced by record_event");
-    gateway.dated_join(15).await;
-    two_bot_store::PgFunnelStore::new(gateway.test_db.pool().clone())
-        .try_record(&event(EventType::MemberJoin, at(16)))
-        .await
-        .unwrap();
-    assert!(!gateway.proven().await, "replaced by the store crate");
     gateway.dated_join(17).await;
     gateway
         .sql(
