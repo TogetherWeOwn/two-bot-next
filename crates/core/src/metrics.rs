@@ -13,17 +13,6 @@ use std::{
     time::Duration,
 };
 
-/// Deletion work that needs a person, as the last retention run left it.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct RetentionBacklog {
-    /// Server purges held because the bot may be in the server.
-    pub guild_purges_unconfirmed: u64,
-    /// Server purges that missed their deadline.
-    pub guild_purges_overdue: u64,
-    /// Member deletion requests that missed their deadline.
-    pub deletions_overdue: u64,
-}
-
 /// Scrape-time input, not a second retained guard or counter registry.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RestGuardSnapshot {
@@ -40,6 +29,10 @@ pub struct RestGuardSnapshot {
 }
 
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// The largest exposition the Worker reads. `test_script_intake.py` fails when
+/// this differs from the Worker's `MAX_METRICS_BODY_BYTES`.
+pub const MAX_SCRAPE_BYTES: usize = 128 * 1024;
 
 /// Unix seconds; 0 when the clock is unreadable (never in practice).
 fn unix_now() -> u64 {
@@ -160,7 +153,6 @@ pub const JOBS: &[&str] = &[
     "voice_heat",
     "retention",
     "event_social",
-    "retention_alerts",
     "giveaway_countdown",
     "giveaway_draw",
     "other",
@@ -194,7 +186,7 @@ impl JobErrorClass {
     }
 }
 
-/// Complete error-class allowlist. With `JOBS`, this yields 161 fixed series.
+/// Complete error-class allowlist. With `JOBS`, this yields 154 fixed series.
 pub const JOB_ERROR_CLASSES: &[JobErrorClass] = &[
     JobErrorClass::Database,
     JobErrorClass::Rest,
@@ -981,10 +973,6 @@ struct Values {
     /// process restart, so the runbook pairs it with the error log line. No
     /// guild id, SQLSTATE or error text ever becomes a label.
     retention_replay_needed: u64,
-    /// `None` until the first retention run, so a restart cannot read as recovered.
-    retention_backlog: Option<RetentionBacklog>,
-    /// `None` until the first run that may raise an alert has ended.
-    retention_alert_unrecorded: Option<bool>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1832,25 +1820,6 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_replay_needed = values.retention_replay_needed.saturating_add(1);
-    }
-
-    /// Replace the counts after every retention run.
-    pub fn set_retention_backlog(&self, backlog: RetentionBacklog) {
-        let mut values = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.retention_backlog = Some(backlog);
-    }
-
-    /// Could the last retention run not store its alert? The database keeps no trace of
-    /// that, so this must not depend on it.
-    pub fn set_retention_alert_unrecorded(&self, unrecorded: bool) {
-        let mut values = self
-            .0
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.retention_alert_unrecorded = Some(unrecorded);
     }
 
     /// One auxiliary leveling drain skipped for a missing table or grant.
@@ -3059,28 +3028,6 @@ impl Metrics {
             "counter",
             values.retention_replay_needed,
         );
-        if let Some(backlog) = values.retention_backlog {
-            for (name, count) in [
-                (
-                    "two_bot_retention_guild_purges_unconfirmed",
-                    backlog.guild_purges_unconfirmed,
-                ),
-                (
-                    "two_bot_retention_guild_purges_overdue",
-                    backlog.guild_purges_overdue,
-                ),
-                (
-                    "two_bot_retention_deletions_overdue",
-                    backlog.deletions_overdue,
-                ),
-            ] {
-                scalar(&mut out, name, "gauge", count);
-            }
-        }
-        if let Some(unrecorded) = values.retention_alert_unrecorded {
-            let name = "two_bot_retention_alert_unrecorded";
-            scalar(&mut out, name, "gauge", u64::from(unrecorded));
-        }
         scalar(
             &mut out,
             "two_bot_ticket_component_drops_total",
@@ -3355,7 +3302,7 @@ mod tests {
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
         assert!(
-            full.len() < 128 * 1024,
+            full.len() < MAX_SCRAPE_BYTES,
             "must fit the Worker scrape body cap"
         );
         let pending = metrics.render_with_rest_guard(
@@ -3433,7 +3380,7 @@ mod tests {
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
-            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 128 * 1024 - 1024,
+            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < MAX_SCRAPE_BYTES - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
     }
@@ -3645,7 +3592,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 23);
+            assert_eq!(JOBS.len(), 22);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3694,7 +3641,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 23);
+            assert_eq!(JOBS.len(), 22);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -4490,38 +4437,6 @@ mod tests {
         assert_eq!(series.len(), 1);
         let (_, value) = series[0].rsplit_once(' ').unwrap();
         assert!(value.parse::<f64>().is_ok(), "bad sample: {}", series[0]);
-    }
-
-    #[test]
-    fn retention_backlog_gauges_are_absent_until_a_run_reports() {
-        let metrics = Metrics::default();
-        let gauges = |metrics: &Metrics| -> Vec<String> {
-            let text = metrics.render(None);
-            let gauge = |line: &&str| {
-                ["guild_purges", "deletions", "alert"]
-                    .iter()
-                    .any(|name| line.starts_with(&format!("two_bot_retention_{name}_")))
-            };
-            text.lines().filter(gauge).map(str::to_owned).collect()
-        };
-        assert!(gauges(&metrics).is_empty());
-        metrics.set_retention_backlog(RetentionBacklog::default());
-        metrics.set_retention_backlog(RetentionBacklog {
-            guild_purges_unconfirmed: 3,
-            guild_purges_overdue: 2,
-            deletions_overdue: 1,
-        });
-        assert_eq!(gauges(&metrics).len(), 3);
-        metrics.set_retention_alert_unrecorded(true);
-        assert_eq!(
-            gauges(&metrics),
-            [
-                "two_bot_retention_guild_purges_unconfirmed 3",
-                "two_bot_retention_guild_purges_overdue 2",
-                "two_bot_retention_deletions_overdue 1",
-                "two_bot_retention_alert_unrecorded 1",
-            ]
-        );
     }
 
     #[test]

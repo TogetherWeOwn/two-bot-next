@@ -82,6 +82,7 @@ from concurrent.futures import Future
 from urllib.parse import urlsplit
 
 from script_intake import (
+    METRICS_BODY_BYTES,
     decode_legacy_json,
     no_redirect_opener,
     read_with_overflow,
@@ -116,7 +117,6 @@ LIMIT_UNCERTAIN = "room user_limit write was not verified"
 
 MAX_BODY_BYTES = 64 * 1024
 BODY_CAP = MAX_BODY_BYTES
-METRICS_BODY_BYTES = 128 * 1024
 
 TIMING_CAP_SECONDS = 600.0
 TIMING_REFUSAL = ("timing input must be a finite number of seconds above 0 "

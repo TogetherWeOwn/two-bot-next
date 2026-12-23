@@ -34,7 +34,7 @@
 //! agent_test identity. DATABASE_URL is never consulted. Loopback HTTP
 //! doubles only: never staging or production Discord.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test backfill_history -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test backfill_history`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 use std::collections::VecDeque;
 use std::net::SocketAddr;
@@ -427,7 +427,6 @@ impl Fixture {
 const CHANNEL: &str = "123456789012345678";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_pagination_honors_limit_range_and_before_after_around_cursors() {
     let page1 = serde_json::json!([
         history_message(
@@ -528,7 +527,6 @@ async fn history_pagination_honors_limit_range_and_before_after_around_cursors()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_reads_all_pass_through_rate_limit_guard() {
     let page = serde_json::json!([history_message(
         "222222222222222222",
@@ -589,7 +587,6 @@ async fn history_reads_all_pass_through_rate_limit_guard() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_rows_hold_ids_timestamps_counts_only_with_body_tripwire() {
     let f = Fixture::new().await;
     let rows = metadata_of(&[history_message(
@@ -665,7 +662,6 @@ async fn history_rows_hold_ids_timestamps_counts_only_with_body_tripwire() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn history_resume_continues_from_persisted_cursor_after_restart() {
     let mut f = Fixture::new().await;
     let first = metadata_of(&[history_message(

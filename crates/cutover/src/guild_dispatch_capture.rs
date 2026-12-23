@@ -3,15 +3,14 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
-use crate::retention::{CAPTURE_VOICE, PRESENCE_RAW_RETENTION_DAYS};
+use crate::retention::CAPTURE_VOICE;
 
 mod activity;
 const MAX_FRAME_BYTES: usize = 256 * 1024;
-const TYPING_ROLLUP: &str = "TYPING_START_ROLLUP";
 
 type Snowflake = Id<GenericMarker>;
 
@@ -66,7 +65,6 @@ pub struct GuildDispatchCapture {
     user: Option<Snowflake>,
     channel: Option<Snowflake>,
     metadata: Metadata,
-    typing_seconds: Option<i64>,
 }
 
 impl GuildDispatchCapture {
@@ -132,7 +130,6 @@ impl GuildDispatchCapture {
             user,
             channel,
             metadata,
-            typing_seconds: None,
         }))
     }
 
@@ -197,10 +194,7 @@ fn resource(id: Snowflake) -> Metadata {
 }
 
 pub fn is_activity(kind: &str) -> bool {
-    matches!(
-        kind,
-        "TYPING_START" | "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE"
-    )
+    matches!(kind, "MESSAGE_POLL_VOTE_ADD" | "MESSAGE_POLL_VOTE_REMOVE")
 }
 
 fn session_hash(session_id: &str) -> String {
@@ -221,7 +215,6 @@ pub struct ActivityRow {
     at: i64,
     key: String,
     answer: Option<i64>,
-    count: Option<i64>,
 }
 
 impl ActivityRow {
@@ -232,15 +225,7 @@ impl ActivityRow {
         let row = GuildDispatchCapture::project(guild, kind, text)?;
         let (channel, user) = (row.channel?, row.user?);
         let hash = session_hash(&session.session_id);
-        let (at, key) = if let Some(seconds) = row.typing_seconds {
-            let at = typing_day(seconds, session.updated_at_ms)?;
-            (at, format!("typing-rollup:{guild}:{channel}:{user}:{at}"))
-        } else {
-            (
-                session.updated_at_ms,
-                format!("guild-dispatch:{guild}:{hash}:{}", session.sequence),
-            )
-        };
+        let key = format!("guild-dispatch:{guild}:{hash}:{}", session.sequence);
         Some(Self {
             guild,
             session: hash,
@@ -248,10 +233,9 @@ impl ActivityRow {
             kind: row.kind,
             channel,
             user,
-            at,
+            at: session.updated_at_ms,
             key,
             answer: row.metadata.answer_id,
-            count: row.typing_seconds.map(|_| 1),
         })
     }
 }
@@ -263,11 +247,10 @@ pub(crate) async fn insert_activity(
     saved: Option<(&str, u64)>,
 ) -> Result<(), sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
-    let mut combined = BTreeMap::<String, ActivityRow>::new();
+    let mut unique = BTreeMap::<String, ActivityRow>::new();
     let guild_number = guild.parse().ok();
-    let mut seen = BTreeSet::new();
     for row in rows {
-        if guild_number != Some(row.guild) || !seen.insert((row.session.clone(), row.seq)) {
+        if guild_number != Some(row.guild) {
             continue;
         }
         if saved
@@ -276,29 +259,14 @@ pub(crate) async fn insert_activity(
         {
             continue;
         }
-        combined
-            .entry(row.key.clone())
-            .and_modify(|old| {
-                if let Some(count) = &mut old.count {
-                    *count += 1;
-                }
-            })
-            .or_insert(row);
+        unique.entry(row.key.clone()).or_insert(row);
     }
     sqlx::query(r#"INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
-                 dedup_key, dispatch_answer_id, dispatch_count)
-         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer, count
-         FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text, answer bigint, count bigint)
-         ON CONFLICT (dedup_key) DO UPDATE SET dispatch_count = event_store.dispatch_count + EXCLUDED.dispatch_count
-         WHERE EXCLUDED.event_type = 'TYPING_START_ROLLUP' AND event_store.event_type = EXCLUDED.event_type"#)
-        .bind(Json(combined.into_values().collect::<Vec<_>>()))
+                 dedup_key, dispatch_answer_id)
+         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer
+         FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text, answer bigint)
+         ON CONFLICT (dedup_key) DO NOTHING"#)
+        .bind(Json(unique.into_values().collect::<Vec<_>>()))
         .bind(guild).execute(connection).await?;
     Ok(())
-}
-
-fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
-    let sent = seconds.checked_mul(1_000)?;
-    let day = sent / 86_400_000 * 86_400_000;
-    let earliest = observed_ms - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
-    (day >= earliest && sent <= observed_ms).then_some(day)
 }

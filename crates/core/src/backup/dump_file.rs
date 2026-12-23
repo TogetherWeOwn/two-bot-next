@@ -307,8 +307,6 @@ pub const EXCLUDED_TABLES: &[&str] = &[
     "discord_send_admission",
     "live_sequence_watermarks",
     "event_social_deliveries",
-    "retention_alerts",
-    "retention_purge_checks",
     "gateway_onboarding_jobs",
     "automation_command_registry_resync",
     "rollback_journal",
@@ -333,9 +331,6 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // issued before it, as legacy copy does; archiving them would only record
     // values that restore cannot and must not reproduce.
     ("guild_settings", "cas_version"),
-    // Names a row of retention_purge_checks, which is not archived. A restored purge
-    // must raise its alert again rather than count on one that may be lost.
-    ("retention_guild_purge_queue", "removal_id"),
 ];
 
 /// True when `table.column` is allocated by the destination, see

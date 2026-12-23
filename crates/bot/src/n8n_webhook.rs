@@ -50,7 +50,7 @@ impl Destination {
         })
     }
 
-    pub(crate) fn request(
+    fn request(
         &self,
         sign: Signer,
         id: &str,
@@ -89,10 +89,9 @@ mod tests {
         let key = "synthetic-test-key-".repeat(2);
         let target = Destination::parse("https://example.test/hook", key.clone())
             .ok_or("fixture destination is invalid")?;
-        let signers: [(&str, Signer); 3] = [
+        let signers: [(&str, Signer); 2] = [
             ("/game-night/v1", two_bot_core::game_night::sign),
             ("/event-published/v1", two_bot_core::event_social::sign),
-            ("/retention-alert/v1", two_bot_core::retention_alert::sign),
         ];
         for (scope, sign) in signers {
             let request = target

@@ -31,7 +31,7 @@ deletions AS (
 ),
 purges AS (
     SELECT count(*) AS pending, min(enqueued_at) AS oldest, max(enqueued_at) AS newest
-    FROM public.retention_guild_purge_queue WHERE NOT starts_with(guild_id, 'returned:')
+    FROM public.retention_guild_purge_queue
 )
 SELECT to_char(as_of AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"') AS as_of,
     abs(extract(epoch FROM as_of - $1))::float8 AS clock_skew_secs,

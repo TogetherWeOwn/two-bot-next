@@ -130,7 +130,7 @@ import {
   type MetricsAlertState,
   type ScrapeLossState,
 } from "./alert-rules.ts";
-import { parseAlertScrape } from "./metrics-scrape.ts";
+import { MAX_METRICS_BODY_BYTES, parseAlertScrape } from "./metrics-scrape.ts";
 import {
   buildRemediationGuardReceipt,
   evaluateRemediation,
@@ -209,8 +209,6 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_OPS_CONFIG_URL?: string;
   TWO_EVENT_SOCIAL_WEBHOOK_URL?: string;
   TWO_EVENT_SOCIAL_WEBHOOK_SECRET?: string;
-  TWO_RETENTION_ALERT_WEBHOOK_URL?: string;
-  TWO_RETENTION_ALERT_WEBHOOK_SECRET?: string;
   REDIRECT_DB?: Hyperdrive;
   REDIRECT_FALLBACK_CODE?: string;
   REDIRECT_MAPPINGS_JSON?: string;
@@ -345,7 +343,6 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 // container fetch must be bounded well below the 30s DO gate.
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 const MAX_OPS_BODY_BYTES = 64 * 1024;
-const MAX_METRICS_BODY_BYTES = 128 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -608,10 +605,6 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   if (env.TWO_EVENT_SOCIAL_WEBHOOK_URL && env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET) {
     vars["TWO_EVENT_SOCIAL_WEBHOOK_URL"] = env.TWO_EVENT_SOCIAL_WEBHOOK_URL;
     vars["TWO_EVENT_SOCIAL_WEBHOOK_SECRET"] = env.TWO_EVENT_SOCIAL_WEBHOOK_SECRET;
-  }
-  if (env.TWO_RETENTION_ALERT_WEBHOOK_URL && env.TWO_RETENTION_ALERT_WEBHOOK_SECRET) {
-    vars["TWO_RETENTION_ALERT_WEBHOOK_URL"] = env.TWO_RETENTION_ALERT_WEBHOOK_URL;
-    vars["TWO_RETENTION_ALERT_WEBHOOK_SECRET"] = env.TWO_RETENTION_ALERT_WEBHOOK_SECRET;
   }
   if (env.TWO_AUTOMATIONS !== undefined) {
     vars["TWO_AUTOMATIONS"] = env.TWO_AUTOMATIONS;
