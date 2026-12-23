@@ -390,11 +390,14 @@ the bot does not resume its session, and what Discord held for it is lost.
   `gateway_sessions.verified_checkpoint` to `NULL`. The bot then no longer trusts the
   position that it saved. A restore and an import leave the same value. It does not say
   what happened, when, or to whom.
-- The next start resumes the session. Until Discord has sent everything that the bot
-  missed, the bot passes over each event that names somebody who is not on record. So
-  nothing from before the erasure comes back about the erased member. A start that is
-  cut short leaves the rest to the next one. If the earlier one still runs then, it
-  can no longer save anything.
+- The next start resumes the session and gets what the bot missed. It passes over each
+  event that names somebody who is not on record. So nothing from before the erasure
+  comes back about the erased member. This ends only when the bot begins a new session,
+  which it does as soon as it has caught up. A start that is cut short leaves the rest
+  to the next one. If the earlier one still runs then, it can no longer save anything.
+- Discord marks the end of what the bot missed with `RESUMED`. From an older position
+  it can send the one of an earlier start too. The bot begins the new session at the
+  first one, so it does not learn what happened after it.
 - A member on record who left in the pause is processed as usual. The bot records the
   leave, and deletes their music data and welcome receipt. They get no goodbye,
   because the erasure ended the proof of their stay.
@@ -409,7 +412,10 @@ the bot does not resume its session, and what Discord held for it is lost.
   `record changed from outside; checkpoint unchanged`, and it saves nothing that it
   received since. `/readyz` reports the failure for 75 seconds, then the program exits
   with code 1. The next start does the same as after a pause. Still stop the bot
-  first. One that has no saved session yet does not notice the erasure.
+  first. One that has no saved session yet does not notice the erasure. Rows about
+  messages, threads, voice and presence in `event_store` do not wait for the saved
+  position, so they can go on until the program exits. If the bot ran during an
+  erasure, run `erase-member` again before the next start.
 - If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
   not learn who left in it. They stay on record as here and their music data stays,
   until they join and leave again. The bot does not take a member's absence from a
@@ -433,8 +439,8 @@ in memory. It stores, logs and shows nothing about somebody who is not on record
   the member list by join date to see who joined.
 - Where automod is on, it deletes messages and times out members as usual. This
   includes a message that mentions or answers somebody who is not on record. It
-  stores a violation only if the author is on record. Violations of everybody else
-  count together until the bot has caught up, and then start again from zero.
+  stores a violation only if the author is on record. For everybody else it counts
+  them until it has caught up, and then starts again from zero.
 - Where containment is on, it counts bans, kicks and the other actions that it
   watches. It takes roles as usual. The alert names the executor only if they are on
   record, and it never names the target.
@@ -532,7 +538,8 @@ keeps its own later times.
 
 A restored session is resumed only if the backup is at most 15 minutes old. From an
 older one, or if Discord refuses to resume, the bot does not learn who left since, as
-after a long pause.
+after a long pause. If the bot started again between the backup and the restore, it
+does not learn who left since that start.
 
 ### Rollback
 

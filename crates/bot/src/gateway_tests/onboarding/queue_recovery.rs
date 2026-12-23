@@ -401,6 +401,26 @@ impl Bench {
         }
     }
 
+    /// As [`Self::settled`], but only for a job of the session on record. A new
+    /// session counts from the start again, so an earlier one has the same numbers.
+    async fn settled_now(&self, seq: u64) -> (String, i32) {
+        loop {
+            let settled: Option<(String, i32)> = sqlx::query_as(
+                "SELECT job.state, job.attempts FROM gateway_onboarding_jobs job
+                 JOIN gateway_sessions now USING (guild_id, shard_id, session_id)
+                 WHERE job.seq = $1 AND job.state NOT IN ('pending', 'running')",
+            )
+            .bind(seq as i64)
+            .fetch_optional(self.db.pool())
+            .await
+            .unwrap();
+            match settled {
+                Some(settled) => return settled,
+                None => tokio::time::sleep(Duration::from_millis(10)).await,
+            }
+        }
+    }
+
     fn goodbyes(&self) -> usize {
         posts(&self.mock)
             .iter()

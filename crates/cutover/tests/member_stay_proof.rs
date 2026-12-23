@@ -350,9 +350,8 @@ async fn a_proof_lasts_only_while_no_member_event_is_missed() {
     gateway.test_db.close().await.expect("drop the database");
 }
 
-/// What Discord sends again after a restore proves nothing, until it has sent all
-/// of it or begins a new session. A session in which the gateway reported a gap has
-/// no such limit.
+/// What Discord sends again after a restore proves nothing, until it begins a new
+/// session. A session in which the gateway reported a gap has no such limit.
 #[tokio::test]
 async fn a_restore_limits_what_the_next_start_takes_for_new() {
     let mut gateway = Gateway::new().await;
@@ -390,9 +389,9 @@ async fn a_restore_limits_what_the_next_start_takes_for_new() {
     }
     gateway.leave(5).await;
 
-    gateway.store.end_limited_replay().await.unwrap();
+    (gateway.session, gateway.sequence) = ("after-the-replay", 0);
     gateway.dated_join(6).await;
-    assert!(!starts(&gateway).await, "Discord has sent everything");
+    assert!(!starts(&gateway).await, "Discord has begun a new session");
     let (_, joined_at) = gateway.leave(7).await;
     assert_eq!(joined_at, millis(6));
 
@@ -434,7 +433,7 @@ async fn an_erasure_and_a_restore_leave_nothing_of_their_own_at_the_checkpoint()
     gateway.dated_join(1).await;
     assert_eq!(mark(&gateway).await.unwrap(), "first-session:1");
 
-    for minute in [2, 3] {
+    for (minute, next_session) in [(2, "second-session"), (3, "third-session")] {
         let pool = gateway.test_db.pool();
         erase_member(pool, &guild, &member, execute())
             .await
@@ -451,11 +450,9 @@ async fn an_erasure_and_a_restore_leave_nothing_of_their_own_at_the_checkpoint()
 
         gateway.store.load_for_boot().await.unwrap();
         assert!(mark(&gateway).await.unwrap().contains(" replay "));
-        gateway.store.end_limited_replay().await.unwrap();
-        assert!(mark(&gateway).await.unwrap().ends_with(" gap"));
+        (gateway.session, gateway.sequence) = (next_session, 0);
         gateway.dated_join(minute).await;
-        let at = gateway.sequence;
-        assert_eq!(mark(&gateway).await.unwrap(), format!("first-session:{at}"));
+        assert_eq!(mark(&gateway).await, Some(format!("{next_session}:1")));
     }
     gateway.test_db.close().await.expect("drop the database");
 }
@@ -481,6 +478,7 @@ async fn no_older_writer_undoes_what_a_change_did_to_the_checkpoint() {
     gateway.dated_join(1).await;
 
     let mut minute = 1;
+    let mut next_sessions = ["second-session", "third", "fourth", "fifth"].into_iter();
     for erasure in [true, false] {
         for catching_up in [false, true] {
             minute += 3;
@@ -509,7 +507,6 @@ async fn no_older_writer_undoes_what_a_change_did_to_the_checkpoint() {
                     updated_at_ms: NOON,
                 };
                 store.unverify().await.unwrap();
-                let _ = store.end_limited_replay().await;
                 assert!(!store.advance(&next).await.unwrap(), "{case}");
                 let batch = || FunnelBatch {
                     events: vec![event(EventType::MemberJoin, at(minute + 1))],
@@ -541,7 +538,7 @@ async fn no_older_writer_undoes_what_a_change_did_to_the_checkpoint() {
             gateway.store.load_for_boot().await.unwrap();
             let limited = gateway.store.limits_replay_to().await.unwrap();
             assert!(limited.is_some(), "the next start after {case}");
-            gateway.store.end_limited_replay().await.unwrap();
+            (gateway.session, gateway.sequence) = (next_sessions.next().unwrap(), 0);
             gateway.dated_join(minute + 2).await;
         }
     }
@@ -553,8 +550,13 @@ async fn no_older_writer_undoes_what_a_change_did_to_the_checkpoint() {
 #[tokio::test]
 async fn a_checkpoint_from_an_earlier_version_limits_the_next_replay() {
     let mut gateway = Gateway::new().await;
-    let marks = [None, Some("first-session:1 gap"), Some("first-session:1")];
-    for (minute, old) in (1..).zip(marks) {
+    let marks = [
+        ("first-session", None),
+        ("second-session", Some("second-session:1 gap")),
+        ("third-session", Some("third-session:1")),
+    ];
+    for (minute, (session, old)) in (1..).zip(marks) {
+        (gateway.session, gateway.sequence) = (session, 0);
         gateway.dated_join(minute).await;
         sqlx::query("UPDATE gateway_sessions SET seq = seq + 1, verified_checkpoint = $1")
             .bind(old)
@@ -565,7 +567,6 @@ async fn a_checkpoint_from_an_earlier_version_limits_the_next_replay() {
         gateway.store.load_for_boot().await.unwrap();
         let limited = gateway.store.limits_replay_to().await.unwrap();
         assert!(limited.is_some(), "{old:?}");
-        gateway.store.end_limited_replay().await.unwrap();
     }
     gateway.test_db.close().await.expect("drop the database");
 }

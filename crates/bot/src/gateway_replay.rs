@@ -5,7 +5,8 @@
 //! change. An erased member would get back on record with it. Nothing that the bot
 //! may use here says who was erased, so it passes over every event that names
 //! somebody who is not on record. A leave, or anything else about the others, is
-//! processed as usual.
+//! processed as usual. This lasts until the bot begins a new session, which it does
+//! as soon as it is up to date.
 //!
 //! The server still needs its protection from what is passed over. So a raid alert
 //! counts these joins, automod checks these messages and containment counts these

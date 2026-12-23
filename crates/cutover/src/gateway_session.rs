@@ -54,9 +54,10 @@ enum Trust {
     Whole,
     /// It may have missed some. The next full commit ends the proofs from before.
     Gap,
-    /// The record may have changed without the bot. What Discord sends again may be
-    /// older than that change. Each start has a random number of its own here, so
-    /// that an earlier one that still runs can no longer save.
+    /// The record may have changed without the bot. What Discord sends in this session
+    /// may be older than that change, so only a new session ends it. Each start has a
+    /// random number of its own here, so that an earlier one that still runs can no
+    /// longer save.
     Replay(u64),
 }
 
@@ -568,23 +569,19 @@ impl GatewaySessionStore {
     /// every stay that it recorded before.
     pub async fn unverify(&self) -> Result<(), sqlx::Error> {
         let mut held = self.writer.lock().await;
-        if held.as_ref().is_none_or(|held| held.trust == Trust::Whole) {
-            self.set_trust(&mut held, Trust::Gap).await?;
+        if held.as_ref().is_some_and(|held| held.trust != Trust::Whole) {
+            return Ok(());
         }
-        Ok(())
-    }
-
-    /// False if the row is not as this process left it. The next commit refuses then.
-    async fn set_trust(&self, held: &mut Option<Held>, trust: Trust) -> Result<bool, sqlx::Error> {
         let mut tx = self.pool.begin().await?;
         let row = self.checkpoint(&mut tx).await?;
         let Some((session_id, sequence, stored)) = row else {
-            return Ok(held.is_none());
+            return Ok(());
         };
         if held.as_ref().is_some_and(|held| held.stored != stored) {
-            return Ok(false);
+            // The next commit refuses.
+            return Ok(());
         }
-        let next = Held::new(&session_id, sequence, trust);
+        let next = Held::new(&session_id, sequence, Trust::Gap);
         sqlx::query(
             "UPDATE gateway_sessions SET verified_checkpoint = $3
              WHERE guild_id = $1 AND shard_id = $2",
@@ -596,7 +593,7 @@ impl GatewaySessionStore {
         .await?;
         tx.commit().await?;
         *held = Some(next);
-        Ok(true)
+        Ok(())
     }
 
     /// The row, locked until `tx` ends.
@@ -815,15 +812,6 @@ impl GatewaySessionStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(Some(on_record.into_iter().collect()))
-    }
-
-    /// Discord has sent everything that the bot missed. What comes now is new.
-    pub async fn end_limited_replay(&self) -> Result<(), sqlx::Error> {
-        let mut held = self.writer.lock().await;
-        if Held::replays(held.as_ref()) && !self.set_trust(&mut held, Trust::Gap).await? {
-            return Err(record_changed());
-        }
-        Ok(())
     }
 
     /// Arms the next boot of this key to IDENTIFY whatever the checkpoint's

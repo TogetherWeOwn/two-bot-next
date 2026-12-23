@@ -83,12 +83,16 @@ pub(super) fn snapshot(seq: u64, member_since: Option<i64>) -> Value {
 
 /// Wait until the bot saved the snapshot that begins the next session.
 async fn in_the_next_session(bench: &Bench) {
+    in_session(bench, NEXT_SESSION).await;
+}
+
+async fn in_session(bench: &Bench, session: &str) {
     while !bench
         .store()
         .load()
         .await
         .unwrap()
-        .is_some_and(|saved| saved.session_id == NEXT_SESSION && saved.sequence == 2)
+        .is_some_and(|saved| saved.session_id == session && saved.sequence == 2)
     {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
@@ -109,7 +113,11 @@ async fn begin_the_next_session(bench: &Bench, ws: &GatewayFixture, member_since
 }
 
 async fn describe_the_next_session(ws: &GatewayFixture, member_since: Option<i64>) {
-    let mut begins = ready(&ws.mock.url, NEXT_SESSION);
+    describe_session(ws, NEXT_SESSION, member_since).await;
+}
+
+async fn describe_session(ws: &GatewayFixture, session: &str, member_since: Option<i64>) {
+    let mut begins = ready(&ws.mock.url, session);
     begins["d"]["guilds"] = json!([{"id":server().to_string(),"unavailable":true}]);
     ws.send(begins).await;
     ws.send(snapshot(2, member_since)).await;
@@ -117,26 +125,48 @@ async fn describe_the_next_session(ws: &GatewayFixture, member_since: Option<i64
 
 /// One start after the bot was away. Discord replays what the bot `missed` if it
 /// resumes its session, and describes the server as it is now if it begins a new
-/// one. Returns when the queue is empty.
+/// one. The bot does both if it could not trust the saved position. Returns when the
+/// queue is empty.
 pub(super) async fn start_after(bench: &Bench, missed: &[Value]) -> (GatewayFixture, Runner) {
-    let mut ws = gateway(true).await;
-    let runner = run(bench, &ws.mock.url, &ws.mock.url).await;
-    let auth = ws.mock.authentication().await;
-    if auth["op"] == 6 {
+    let trusted: Option<bool> = sqlx::query_scalar(
+        "SELECT verified_checkpoint IN (session_id || ':' || seq, session_id || ':' || seq || ' gap')
+         FROM gateway_sessions",
+    )
+    .fetch_optional(bench.db.pool())
+    .await
+    .unwrap()
+    .flatten();
+    let (mut ws, mut next) = (gateway(true).await, gateway(true).await);
+    let runner = run(bench, &ws.mock.url, &next.mock.url).await;
+    let auth = tokio::select! {
+        auth = ws.mock.authentication() => auth,
+        auth = next.mock.authentication() => auth,
+    };
+    let resumes = auth["op"] == 6;
+    if resumes {
         for event in missed {
             ws.send(event.clone()).await;
         }
         let last = auth["d"]["seq"].as_u64().unwrap() + missed.len() as u64 + 1;
         ws.send(resumed(last)).await;
         saved(bench, last).await;
+    }
+    if resumes && trusted == Some(true) {
+        next = ws;
     } else {
+        if resumes {
+            assert_eq!(next.mock.authentication().await["op"], 2);
+        }
         let member_since = bench.world().here.get(&MEMBER).copied();
-        begin_the_next_session(bench, &ws, member_since).await;
+        // A test can come here more than once, and Discord never uses a name again.
+        let session = format!("session-from-{}", now_millis_for_test());
+        describe_session(&next, &session, member_since).await;
+        in_session(bench, &session).await;
     }
     while bench.open_jobs().await > 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    (ws, runner)
+    (next, runner)
 }
 
 /// The session of the running bot ends. The member may be in another stay by then,

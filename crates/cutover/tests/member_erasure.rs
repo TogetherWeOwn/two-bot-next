@@ -647,9 +647,8 @@ async fn running_bot_saves_nothing_after_an_erasure() {
         assert_eq!(about_member().await, 0, "{case}, the earlier start");
         save(&store, session("before", 6), with_job).await.unwrap();
         assert!(store.limits_replay_to().await.unwrap().is_some(), "{case}");
-        store.end_limited_replay().await.unwrap();
+        save(&store, session("after", 1), with_job).await.unwrap();
         assert!(store.limits_replay_to().await.unwrap().is_none(), "{case}");
-        save(&store, session("before", 7), with_job).await.unwrap();
         store.clear().await.unwrap();
         save(&store, session("own", 1), with_job).await.unwrap();
         store.clear().await.unwrap();

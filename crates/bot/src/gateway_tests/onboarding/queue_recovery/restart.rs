@@ -38,7 +38,7 @@ pub(super) async fn joins(bench: &Bench, ws: &GatewayFixture) {
     bench.world().here.insert(MEMBER, joined_at);
     let seq = bench.sequence().await + 1;
     ws.send(join(seq, MEMBER, joined_at)).await;
-    assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+    assert_eq!(bench.settled_now(seq).await, ("completed".into(), 1));
 }
 
 /// The member leaves. Returns the goodbyes sent by then.
@@ -46,7 +46,7 @@ pub(super) async fn leaves(bench: &Bench, ws: &GatewayFixture) -> usize {
     bench.world().here.remove(&MEMBER);
     let seq = bench.sequence().await + 1;
     ws.send(left(seq, MEMBER)).await;
-    assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+    assert_eq!(bench.settled_now(seq).await, ("completed".into(), 1));
     bench.goodbyes()
 }
 

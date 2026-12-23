@@ -214,7 +214,7 @@ pub(super) async fn join_and_wait(bench: &Bench, ws: &GatewayFixture, member: u6
     bench.world().here.insert(member, joined_at);
     let seq = bench.sequence().await + 1;
     ws.send(join(seq, member, joined_at)).await;
-    assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+    assert_eq!(bench.settled_now(seq).await, ("completed".into(), 1));
 }
 
 /// For a new session, whose sequences an earlier one used too.
@@ -410,7 +410,7 @@ async fn onboarding_queue_newcomer_in_the_pause_is_left_alone() {
                 bench.world().here.remove(&NEWCOMER);
                 let seq = bench.sequence().await + 1;
                 ws.send(left(seq, NEWCOMER)).await;
-                assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+                assert_eq!(bench.settled_now(seq).await, ("completed".into(), 1));
                 assert_eq!(sent(bench), (before.0 + due, goodbyes + due), "{pause:?}");
                 join_and_wait(bench, &ws, NEWCOMER).await;
                 assert_eq!(sent(bench).0, before.0 + due + 1, "{pause:?}");

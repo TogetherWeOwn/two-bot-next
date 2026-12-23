@@ -2168,7 +2168,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 let work: Result<Option<ReceivedWork>, sqlx::Error> = async {
                     if let Some(committed) = bootstrap.take() {
                         // A cold RESUME replayed missed dispatches but cannot
-                        // populate a fresh cache. IDENTIFY only once RESUMED has
+                        // populate a fresh cache, and only a new session ends a
+                        // limited replay. IDENTIFY only once RESUMED has
                         // committed; READY + GuildCreate then rebuild voice state.
                         if committed.await.is_err() {
                             return Ok(None);
@@ -2343,7 +2344,9 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             crate::roster_watch::RosterWatch::global().mark_dirty();
                             disconnect_live(live.as_deref()).await;
                         }
-                        if !same_session || header.t.as_deref() == Some("RESUMED") {
+                        // Not at RESUMED. Discord may send the one of an earlier start
+                        // again, and then more from before the change.
+                        if !same_session {
                             limited_replay = None;
                         }
                         if let Some(replay) = limited_replay.as_mut().filter(|replay| !replay.takes(&text)) {
@@ -2563,7 +2566,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         };
                         let mut committed = None;
                         if let Some(dispatch) = dispatch.as_ref() {
-                            if matches!(dispatch.event, Event::Resumed) && (live.is_some() ||
+                            if matches!(dispatch.event, Event::Resumed) && (limited_replay.is_some() || live.is_some() ||
                                 voice.as_ref().is_some_and(|voice| voice.needs_bootstrap(pipeline.cache()))) {
                                 let (sender, receiver) = tokio::sync::oneshot::channel();
                                 committed = Some(sender);
@@ -2754,9 +2757,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             store.unverify(),
                         ))?;
                     }
-                    let resumed = dispatch
-                        .as_ref()
-                        .is_some_and(|dispatch| matches!(dispatch.event, Event::Resumed));
                     let rebuild_snapshot = committed.is_some();
                     let replay_cursor = restart_replay.as_ref().map(|_| checkpoint.clone());
                     let result = apply_dispatch(
@@ -2790,15 +2790,6 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         tracing::dispatcher::with_default(&dispatch_subscriber, || {
                             replay.committed(&cursor, rebuild_snapshot);
                         });
-                    }
-                    if resumed && result.is_ok() {
-                        return handle.block_on(checkpoint_io(
-                            &worker_state,
-                            &generation,
-                            &checkpoint_failures,
-                            deadline,
-                            store.end_limited_replay(),
-                        ));
                     }
                     result
                 }
