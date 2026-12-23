@@ -12,8 +12,13 @@ use two_bot_core::tickets::{
     format_transcript, NoticeDelivery, TicketStatus, TranscriptMessage, TranscriptNotice,
     TranscriptSnapshot,
 };
-use two_bot_cutover::retention::{handle_guild_delete, run_retention, RetentionMode};
+use two_bot_cutover::backfill_history::read_bounded_page;
+use two_bot_cutover::backfill_metadata::HistoryChannel;
+use two_bot_cutover::retention::{
+    cancel_guild_purge, handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
+};
 use two_bot_cutover::tickets::TicketStore;
+use two_bot_cutover::RestClient;
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "111111111111111111";
@@ -85,9 +90,13 @@ async fn close(tickets: &TicketStore, id: &str, closed: i64, snapshot: Transcrip
     tickets.finish_cleanup(id, closed + 1).await.unwrap();
 }
 
-async fn old_release_open(pool: &PgPool, id: &str, created: i64) {
+async fn old_release_reserve(pool: &PgPool, id: &str, created: i64) {
     sqlx::query("INSERT INTO tickets (id, guild_id, opener_id, status, created_at) VALUES ($1, $2, $1, 'creating', $3)")
         .bind(id).bind(GUILD).bind(format_iso_millis(created)).execute(pool).await.unwrap();
+}
+
+async fn old_release_open(pool: &PgPool, id: &str, created: i64) {
+    old_release_reserve(pool, id, created).await;
     sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = NULL, status = 'open', closing_started_at = NULL, closed_at = NULL WHERE guild_id = $2 AND id = $1")
         .bind(id).bind(GUILD).execute(pool).await.unwrap();
 }
@@ -502,7 +511,7 @@ async fn no_deadline_or_refusal_needs_the_text_of_a_transcript() {
     assert_eq!(refused.code().as_deref(), Some("55000"));
     save("open-90").await.unwrap();
 
-    let counted = preflight(&db, 50, "").await.unwrap();
+    let counted = preflight(&db, 50, "").await.unwrap().transcripts;
     assert!(counted.starts_with("previously_due 1 1 -5 1\nnewly_affected 2 2 "));
     assert_eq!(tickets.purge_expired(now).await.unwrap(), 2);
     for (id, kept) in [
@@ -625,9 +634,17 @@ async fn guild_fence_member_erasure_and_server_cleanup_ignore_the_notice() {
     db.close().await.unwrap();
 }
 
-/// One line per group: transcripts, how many have no receipt, the earliest
-/// deadline in whole days from now, and how many are overdue.
-async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<String, String> {
+/// The preflight's tables, one line per row. A time reads as how far away it is, in
+/// whole days for transcripts and in whole hours elsewhere.
+#[derive(Debug, PartialEq)]
+struct Preflight {
+    transcripts: String,
+    notices: String,
+    deadlines: String,
+    history: String,
+}
+
+async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<Preflight, String> {
     let file = include_str!("../../../sql/ticket_transcript_preflight.sql");
     let file = file.replace("ROLLBACK;", &format!("{write}\nROLLBACK;"));
     let options = db.pool().connect_options();
@@ -653,22 +670,56 @@ async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<
     if !out.status.success() {
         return Err(String::from_utf8(out.stderr).unwrap());
     }
-    let lines = String::from_utf8(out.stdout).unwrap();
-    let lines = lines.lines().map(|line| {
-        let [group, transcripts, unproven, earliest, overdue] =
-            line.split('|').collect::<Vec<_>>()[..]
-        else {
-            panic!("{line}")
+    let printed = String::from_utf8(out.stdout).unwrap();
+    let stored: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM tickets UNION SELECT opener_id FROM tickets
+         UNION SELECT user_id FROM retention_deletion_requests",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    let secrets = [GUILD, OTHER_GUILD, RECEIPT, "hello"].map(str::to_owned);
+    for secret in stored.iter().chain(&secrets) {
+        assert!(!printed.contains(secret), "{secret} in {printed}");
+    }
+
+    let mut lines = printed.lines();
+    let mut table = |rows: usize, unit: i64| {
+        let line = |line: &str| {
+            let cell = |cell: &str| match parse_iso_millis(cell) {
+                Some(at) if cell.contains('T') => (at - now_millis_for_test() + unit / 2)
+                    .div_euclid(unit)
+                    .to_string(),
+                _ if cell.is_empty() => "-".into(),
+                _ => cell.to_owned(),
+            };
+            line.split('|').map(cell).collect::<Vec<_>>().join(" ")
         };
-        let days = parse_iso_millis(earliest).map(|at| {
-            (at - now_millis_for_test() + DAY / 2)
-                .div_euclid(DAY)
-                .to_string()
-        });
-        let days = days.unwrap_or_else(|| "-".into());
-        format!("{group} {transcripts} {unproven} {days} {overdue}")
-    });
-    Ok(lines.collect::<Vec<_>>().join("\n"))
+        let rows = lines.by_ref().take(rows).map(line);
+        rows.collect::<Vec<_>>().join("\n")
+    };
+    let counted = Preflight {
+        transcripts: table(4, DAY),
+        notices: table(6, DAY / 24),
+        deadlines: table(4, DAY / 24),
+        history: table(1, DAY / 24),
+    };
+    assert_eq!(lines.next(), None);
+    Ok(counted)
+}
+
+/// The schema before the release with the notice columns.
+async fn before_the_notice_columns(pool: &PgPool) {
+    sqlx::raw_sql(
+        "DROP TRIGGER trg_ticket_transcript_keep_promise ON ticket_transcripts;
+         DROP FUNCTION ticket_transcript_keep_promise();
+         ALTER TABLE tickets DROP COLUMN transcript_notice,
+           DROP COLUMN transcript_notice_receipt, DROP COLUMN protected_channel_id;
+         ALTER TABLE ticket_transcripts DROP COLUMN notice_receipt;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 /// The preflight separates transcripts that the old release already deletes
@@ -701,9 +752,9 @@ async fn the_preflight_counts_what_cleanup_will_delete_without_writing() {
     .unwrap();
 
     // A guard that failed would leave this one. Cleanup never deletes it.
-    send(&tickets, "undecided", TwoYears).await;
+    send(&tickets, "no proof", TwoYears).await;
     drop_guards(db.pool()).await;
-    old_release_close(db.pool(), "undecided", now - 900 * DAY)
+    old_release_close(db.pool(), "no proof", now - 900 * DAY)
         .await
         .unwrap();
 
@@ -716,8 +767,9 @@ async fn the_preflight_counts_what_cleanup_will_delete_without_writing() {
     let two = format!("2 0 {ended} 1");
     let long_ago = lines("1 1 -11 1", "3 2 -5 1", &two);
     let recent = lines("3 2 -11 2", "1 1 80 0", &two);
-    assert_eq!(preflight(&db, 100, "").await.unwrap(), long_ago);
-    assert_eq!(preflight(&db, 50, "").await.unwrap(), recent);
+    let transcripts = async |v12| preflight(&db, v12, "").await.unwrap().transcripts;
+    assert_eq!(transcripts(100).await, long_ago);
+    assert_eq!(transcripts(50).await, recent);
 
     for write in [
         "DELETE FROM public.ticket_transcripts;",
@@ -726,24 +778,190 @@ async fn the_preflight_counts_what_cleanup_will_delete_without_writing() {
         let refused = preflight(&db, 50, write).await.unwrap_err();
         assert!(refused.contains("read-only transaction"), "{refused}");
     }
-    assert_eq!(preflight(&db, 50, "").await.unwrap(), recent);
+    assert_eq!(transcripts(50).await, recent);
     assert_eq!(tickets.purge_expired(now).await.unwrap(), 2 + 1);
 
     let after = lines("1 1 1 0", "1 1 80 0", &format!("1 0 {kept} 0"));
-    assert_eq!(preflight(&db, 50, "").await.unwrap(), after);
+    assert_eq!(transcripts(50).await, after);
 
     // It also runs before the migration, when no notice is recorded.
-    sqlx::raw_sql(
-        "DROP TRIGGER trg_ticket_transcript_keep_promise ON ticket_transcripts;
-         DELETE FROM ticket_transcripts WHERE ticket_id IN ('2 years, 95 days ago', 'undecided');
-         ALTER TABLE tickets DROP COLUMN transcript_notice, DROP COLUMN transcript_notice_receipt;
-         ALTER TABLE ticket_transcripts DROP COLUMN notice_receipt;",
+    sqlx::query(
+        "DELETE FROM ticket_transcripts WHERE ticket_id IN ('2 years, 95 days ago', 'no proof')",
     )
     .execute(db.pool())
     .await
     .unwrap();
+    before_the_notice_columns(db.pool()).await;
     let before =
         "previously_due 1 1 1 0\nnewly_affected 1 1 80 0\ntwo_years 0 0 - 0\nundecided 0 0 - 0";
+    assert_eq!(transcripts(50).await, before);
+    db.close().await.unwrap();
+}
+
+/// An interrupted opening has no transcript. The preflight counts it all the same,
+/// before and after the migration, until recovery settles it. A ticket an older release
+/// opened has no receipt either, but nothing about it is left to settle.
+#[tokio::test]
+async fn the_preflight_counts_every_unresolved_notice_without_a_transcript() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let now = now_millis_for_test();
+    let hour_ago = now - DAY / 24;
+    before_the_notice_columns(db.pool()).await;
+    old_release_open(db.pool(), "old-open", hour_ago).await;
+    old_release_reserve(db.pool(), "old-interrupted", hour_ago).await;
+    old_release_reserve(db.pool(), "old-in-progress", now).await;
+    let old = "legacy_no_receipt 1 1 0 0\nlegacy_opening 2 2 2 1\nnot_sent 0 0 0 0\nunanswered 0 0 0 0\ndelivered 0 0 0 0\nundone 0 0 0 0";
+    let before = preflight(&db, 50, "").await.unwrap();
+    assert_eq!(before.notices, old);
+    let none =
+        "previously_due 0 0 - 0\nnewly_affected 0 0 - 0\ntwo_years 0 0 - 0\nundecided 0 0 - 0";
+    assert_eq!(before.transcripts, none);
+
+    let migration = include_str!("../migrations/0514_ticket_transcript_notice.sql");
+    sqlx::raw_sql(migration).execute(db.pool()).await.unwrap();
     assert_eq!(preflight(&db, 50, "").await.unwrap(), before);
+
+    for id in ["chosen", "no-answer", "arrived", "given-up"] {
+        tickets.reserve(id, id, hour_ago, 0).await.unwrap();
+        tickets.choose_notice(id, TwoYears).await.unwrap();
+        if id != "chosen" {
+            tickets.start_notice(id, id).await.unwrap();
+        }
+    }
+    tickets.confirm_notice("arrived", RECEIPT).await.unwrap();
+    tickets.queue_open_rollback("given-up", now).await.unwrap();
+    open(&tickets, "saved", Some(TwoYears)).await;
+    close(&tickets, "saved", now, said("hello")).await;
+    let interrupted = "legacy_no_receipt 1 1 0 0\nlegacy_opening 2 2 2 1\nnot_sent 1 1 1 1\nunanswered 1 1 1 1\ndelivered 2 1 0 0\nundone 1 1 0 0";
+    assert_eq!(preflight(&db, 50, "").await.unwrap().notices, interrupted);
+
+    // What recovery does. It repeats a notice that may have arrived, and it drops an
+    // opening that never got a channel.
+    tickets.confirm_notice("no-answer", RECEIPT).await.unwrap();
+    for id in ["chosen", "old-interrupted", "old-in-progress"] {
+        assert!(tickets.abandon_creating(id).await.unwrap());
+    }
+    let settled = "legacy_no_receipt 1 1 0 0\nlegacy_opening 0 0 0 0\nnot_sent 0 0 0 0\nunanswered 0 0 0 0\ndelivered 3 2 0 0\nundone 1 1 0 0";
+    assert_eq!(preflight(&db, 50, "").await.unwrap().notices, settled);
+    db.close().await.unwrap();
+}
+
+/// Every deadline that a rollback can break counts from its original request, removal or
+/// close. Only finishing or cancelling the work clears one. Asking again does not move it.
+#[tokio::test]
+async fn the_preflight_gives_the_earliest_original_deadline() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let now = now_millis_for_test();
+    let member = "666666666666666666";
+    let deadlines = async || preflight(&db, 100, "").await.unwrap().deadlines;
+    for (id, notice) in [("told-90", None), ("told-2y", Some(TwoYears))] {
+        open(&tickets, id, notice).await;
+        close(&tickets, id, now - 89 * DAY, said("hello")).await;
+    }
+    let request = async || request_user_deletion(db.pool(), GUILD, member).await;
+    let removed = async || handle_guild_delete(db.pool(), OTHER_GUILD, None).await;
+    request().await.unwrap();
+    removed().await.unwrap();
+    assert_eq!(
+        deadlines().await,
+        "member_deletions 1 72 0\nserver_purges 1 72 0\ntranscripts 1 24 0\nearliest 3 24 0"
+    );
+
+    sqlx::raw_sql(
+        "UPDATE retention_deletion_requests SET requested_at = now() - interval '71 hours';
+         UPDATE retention_guild_purge_queue SET enqueued_at = now() - interval '73 hours';",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    request().await.unwrap();
+    removed().await.unwrap();
+    assert_eq!(
+        deadlines().await,
+        "member_deletions 2 1 0\nserver_purges 1 -1 1\ntranscripts 1 24 0\nearliest 4 -1 1"
+    );
+
+    cancel_guild_purge(db.pool(), OTHER_GUILD).await.unwrap();
+    assert_eq!(
+        deadlines().await,
+        "member_deletions 2 1 0\nserver_purges 0 - 0\ntranscripts 1 24 0\nearliest 3 1 0"
+    );
+    run_retention(db.pool(), RetentionMode::Execute)
+        .await
+        .unwrap();
+    assert_eq!(
+        deadlines().await,
+        "member_deletions 0 - 0\nserver_purges 0 - 0\ntranscripts 1 24 0\nearliest 1 24 0"
+    );
+    db.close().await.unwrap();
+}
+
+/// Anyone who can edit the channel can make it public, rename it and clear its topic. The
+/// ticket row still keeps history commands out, and the preflight reports a page that got in.
+#[tokio::test]
+async fn history_commands_refuse_a_two_year_ticket_whatever_changed_on_discord() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let [two_years, ninety_days, plain] = [
+        "777777777777777771",
+        "777777777777777772",
+        "777777777777777773",
+    ];
+    open(&tickets, two_years, Some(TwoYears)).await;
+    open(&tickets, ninety_days, None).await;
+
+    // Every channel is public, called "general" and has no topic.
+    let discord = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let origin = format!("http://{}", discord.local_addr().unwrap());
+    let served = tokio::spawn(async move {
+        loop {
+            let (mut stream, _) = discord.accept().await.unwrap();
+            let mut request = vec![0; 4096];
+            let read = stream.read(&mut request).await.unwrap();
+            let request = String::from_utf8_lossy(&request[..read]).into_owned();
+            let path = request.split([' ', '?']).nth(1).unwrap();
+            let body = if path.ends_with("/roles") {
+                format!(r#"[{{"id":"{GUILD}","permissions":"66560"}}]"#)
+            } else if path.ends_with("/messages") {
+                "[]".to_owned()
+            } else {
+                let id = path.rsplit('/').next().unwrap();
+                format!(
+                    r#"{{"id":"{id}","type":0,"guild_id":"{GUILD}","name":"general","permission_overwrites":[]}}"#
+                )
+            };
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(reply.as_bytes()).await.unwrap();
+        }
+    });
+    let rest = RestClient::with_proxy("synthetic".into(), Some(origin));
+    let page = async |channel: &str| {
+        let scope = HistoryChannel {
+            guild: GUILD.parse().unwrap(),
+            channel: channel.parse().unwrap(),
+        };
+        read_bounded_page(db.pool(), &rest, scope, None, 1).await
+    };
+    assert_eq!(page(plain).await.unwrap().len(), 0);
+    for ticket in [two_years, ninety_days] {
+        let refused = page(ticket).await.err().unwrap().to_string();
+        assert!(refused.contains("channel is excluded"), "{refused}");
+    }
+    served.abort();
+
+    let history = async || preflight(&db, 50, "").await.unwrap().history;
+    assert_eq!(history().await, "0 0 -");
+    for channel in [plain, two_years] {
+        sqlx::query("INSERT INTO backfill_cursors (family, cursor) VALUES ('history-metadata:' || $1 || ':' || $2, '1')")
+            .bind(GUILD)
+            .bind(channel)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+    assert_eq!(history().await, "0 1 0");
     db.close().await.unwrap();
 }
