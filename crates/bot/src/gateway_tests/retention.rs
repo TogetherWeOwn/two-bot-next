@@ -734,8 +734,9 @@ fn replay_needed_serial() -> &'static tokio::sync::Mutex<()> {
 /// seeds work that no server purge may hold up.
 mod returns {
     use super::*;
+    use crate::discord_test_common::{MockRest, ScriptedResponse};
     use crate::retention_runtime_tests::database::RUNTIME_LOCK;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::runtime::Handle;
 
     const SECOND_GUILD: &str = "555555555555555555";
@@ -779,6 +780,12 @@ mod returns {
         a_return_that_never_arrived_is_kept_until_a_restart
         an_uncertain_removal_is_reported_even_if_a_restart_and_a_return_clear_it
         a_removal_that_never_arrived_is_purged_once_queued_with_its_time
+        a_removal_delivered_again_after_the_return_is_held
+        a_second_removal_is_purged_and_an_outage_before_it_removes_nothing
+        a_removal_without_an_answer_is_purged_once_discord_confirms_it
+        an_answer_right_after_the_return_is_not_trusted
+        an_answer_about_one_removal_says_nothing_about_a_later_one
+        a_full_list_ends_the_doubt_about_a_removal
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -789,6 +796,14 @@ mod returns {
         fn new() -> Self {
             Self::default()
         }
+
+        /// It could ask Discord's API, but nothing asks yet.
+        fn asking(_: &MockRest) -> Self {
+            Self::new()
+        }
+
+        /// So much time passes that an answer of the API cannot be from before a return.
+        fn settle(&self) {}
 
         async fn connect(&self, pool: &PgPool, peer: &Peer) -> RunningGateway {
             let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
@@ -841,6 +856,26 @@ mod returns {
             .map(|id| json!({"id":id,"unavailable":true}))
             .collect();
         packet
+    }
+
+    /// Discord's API. `answers` gets whether the question is for the full list of the bot's
+    /// servers. The other question is for one server.
+    async fn discord(answers: impl Fn(bool) -> (u16, Value) + Send + Sync + 'static) -> MockRest {
+        MockRest::with_responder(move |request| {
+            let full_list = request.path.contains("/users/@me/guilds");
+            let (status, body) = answers(full_list);
+            ScriptedResponse::json(status, body)
+        })
+        .await
+    }
+
+    /// The bot is out of every server.
+    fn out(full_list: bool) -> (u16, Value) {
+        if full_list {
+            (200, json!([]))
+        } else {
+            (404, json!({"code": 10004, "message": "Unknown Guild"}))
+        }
     }
 
     async fn seed(pool: &PgPool, guild: &str) {
@@ -962,7 +997,8 @@ mod returns {
         let Some(db) = database().await else { return };
         let pool = db.pool();
         seed(pool, guild).await;
-        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let rest = discord(out).await;
+        let (process, mut peer) = (Process::asking(&rest), Peer::new().await);
         let gateway = process.connect(pool, &peer).await;
         assert_eq!(peer.authentication().await["op"], 2);
         peer.send(ready_in(&peer, "session", &[guild])).await;
@@ -975,9 +1011,293 @@ mod returns {
         peer.send(at(delete(4, None), guild)).await;
         wait_sequence(&gateway.store, 4).await;
         assert_eq!(queued_ids(pool).await, [guild]);
+        process.settle();
         process.retention(pool).await;
         assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
         stop(gateway, peer, db).await;
+    }
+
+    /// The bot is removed and comes back, has an outage, and then gets one more removal:
+    /// a second one, or the first one delivered again. The connection shows the same.
+    async fn removed_again(guild: &str, rest: &MockRest) -> Option<RemovedAgain> {
+        removed_again_on(guild, rest, Peer::new().await).await
+    }
+
+    async fn removed_again_on(
+        guild: &str,
+        rest: &MockRest,
+        mut peer: Peer,
+    ) -> Option<RemovedAgain> {
+        let db = database().await?;
+        let pool = db.pool();
+        seed(pool, guild).await;
+        let process = Process::asking(rest);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild])).await;
+        for packet in [create(2, false), delete(3, None), create(4, false)] {
+            peer.send(at(packet, guild)).await;
+        }
+        wait_sequence(&gateway.store, 4).await;
+        assert_eq!(queue(pool).await.len(), 0, "the return ended the removal");
+        peer.send(at(delete(5, Some(true)), guild)).await;
+        wait_sequence(&gateway.store, 5).await;
+        process.settle();
+        process.retention(pool).await;
+        let after_outage = (rows(pool, guild).await, queue(pool).await.len());
+        assert_eq!(after_outage, (3, 0), "an outage is no removal");
+        peer.send(at(create(6, false), guild)).await;
+        peer.send(at(delete(7, None), guild)).await;
+        wait_sequence(&gateway.store, 7).await;
+        let removal = queue(pool).await;
+        assert_eq!(removal.len(), 1, "it is queued");
+        Some(RemovedAgain {
+            db,
+            process,
+            peer,
+            gateway,
+            removal,
+        })
+    }
+
+    struct RemovedAgain {
+        db: TestDatabase,
+        process: Process,
+        peer: Peer,
+        gateway: RunningGateway,
+        /// The last removal as it was queued.
+        removal: Vec<(String, String)>,
+    }
+
+    /// The counts of held and late purges in each alert.
+    async fn alerts(pool: &PgPool) -> Vec<(i64, i64)> {
+        sqlx::query_as(
+            "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts
+             ORDER BY created_at",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    }
+
+    async fn three_days_pass(pool: &PgPool) {
+        sqlx::query(
+            "UPDATE retention_guild_purge_queue SET enqueued_at = enqueued_at - interval '73 hours'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+    }
+
+    /// Discord delivers the removal again after the bot came back. The bot is in the server,
+    /// or no answer says clearly that it is out. Only the second may be a missed deadline.
+    async fn a_removal_delivered_again_after_the_return_is_held(guild: &str) {
+        let here = json!({"id": guild});
+        let shown = json!({"id": guild, "name": "Synthetic"});
+        let hidden = json!({"code": 10004});
+        let nowhere = json!([]);
+        for (case, list, one, inside) in [
+            ("inside", (200, json!([here])), (200, shown.clone()), true),
+            ("down", (503, json!({})), (503, json!({})), false),
+            (
+                "refused",
+                (403, json!({"code": 50001})),
+                (404, hidden.clone()),
+                false,
+            ),
+            (
+                "in an outage",
+                (200, json!([{"id": guild, "unavailable": true}])),
+                (404, hidden),
+                false,
+            ),
+            (
+                "not listed, but shown",
+                (200, nowhere.clone()),
+                (200, shown),
+                false,
+            ),
+            ("no reason", (200, nowhere.clone()), (403, json!({})), false),
+            (
+                "one failed",
+                (200, nowhere),
+                (500, json!({"code": 10004})),
+                false,
+            ),
+        ] {
+            let answers = move |full_list| if full_list { list.clone() } else { one.clone() };
+            let rest = discord(answers).await;
+            let Some(again) = removed_again(guild, &rest).await else {
+                return;
+            };
+            let pool = again.db.pool();
+            again.process.settle();
+            again.process.retention(pool).await;
+            assert_eq!(rows(pool, guild).await, 3, "{case}: the data stays");
+            assert_eq!(queue(pool).await, again.removal, "{case}: with its time");
+            assert_eq!(
+                again.process.0.can_tell_now(),
+                !inside,
+                "{case}: asked again"
+            );
+            assert_eq!(alerts(pool).await, [(1, 0)], "{case}");
+
+            three_days_pass(pool).await;
+            again.process.retention(pool).await;
+            assert_eq!(rows(pool, guild).await, 3, "{case}: still");
+            assert_eq!(queued_ids(pool).await, [guild], "{case}: still");
+            let late = if inside { vec![] } else { vec![(1, 1)] };
+            assert_eq!(alerts(pool).await[1..], late, "{case}: late");
+            let metrics = two_bot_core::metrics::global().render(None);
+            let overdue = u8::from(!inside);
+            let overdue = format!("\ntwo_bot_retention_guild_purges_overdue {overdue}\n");
+            assert!(metrics.contains(&overdue), "{case}: late");
+            stop(again.gateway, again.peer, again.db).await;
+            rest.shutdown().await;
+        }
+    }
+
+    /// Control: the same dispatches, but the bot really is out.
+    async fn a_second_removal_is_purged_and_an_outage_before_it_removes_nothing(guild: &str) {
+        let rest = discord(out).await;
+        let Some(again) = removed_again(guild, &rest).await else {
+            return;
+        };
+        let pool = again.db.pool();
+        again.process.settle();
+        again.process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        assert_eq!(alerts(pool).await, []);
+        stop(again.gateway, again.peer, again.db).await;
+        rest.shutdown().await;
+    }
+
+    async fn a_removal_without_an_answer_is_purged_once_discord_confirms_it(guild: &str) {
+        let up = Arc::new(AtomicBool::new(false));
+        let answers = Arc::clone(&up);
+        let rest = discord(move |full_list| match answers.load(Ordering::SeqCst) {
+            true => out(full_list),
+            false => (502, json!({})),
+        })
+        .await;
+        let Some(again) = removed_again(guild, &rest).await else {
+            return;
+        };
+        let pool = again.db.pool();
+        again.process.settle();
+        three_days_pass(pool).await;
+        let removal = queue(pool).await;
+        again.process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "nobody can tell");
+        assert_eq!(queue(pool).await, removal, "it keeps its time");
+        assert_eq!(alerts(pool).await, [(1, 1)], "it is late");
+
+        up.store(true, Ordering::SeqCst);
+        again.process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        assert_eq!(alerts(pool).await, [(1, 1)], "that is no news");
+        stop(again.gateway, again.peer, again.db).await;
+        rest.shutdown().await;
+    }
+
+    /// Discord's API may be behind and not know of the return yet.
+    async fn an_answer_right_after_the_return_is_not_trusted(guild: &str) {
+        let behind = Arc::new(AtomicBool::new(true));
+        let answers = Arc::clone(&behind);
+        let here = json!([{"id": guild}]);
+        let rest = discord(
+            move |full_list| match (answers.load(Ordering::SeqCst), full_list) {
+                (true, _) => out(full_list),
+                (false, true) => (200, here.clone()),
+                (false, false) => (200, json!({"id": "1", "name": "not asked"})),
+            },
+        )
+        .await;
+        let Some(again) = removed_again(guild, &rest).await else {
+            return;
+        };
+        let pool = again.db.pool();
+        again.process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "it was there a moment ago");
+        assert_eq!(queue(pool).await, again.removal);
+        behind.store(false, Ordering::SeqCst);
+        again.process.settle();
+        again.process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "it is there");
+        assert_eq!(queue(pool).await, again.removal);
+        stop(again.gateway, again.peer, again.db).await;
+        rest.shutdown().await;
+    }
+
+    /// While the API answers that the bot is out, the bot comes back and is removed again.
+    async fn an_answer_about_one_removal_says_nothing_about_a_later_one(guild: &str) {
+        let peer = Peer::new().await;
+        let packets = peer.packets.clone();
+        let later = [at(create(8, false), guild), at(delete(9, None), guild)];
+        let asked = AtomicBool::new(false);
+        let rest = MockRest::with_responder(move |request| {
+            let full_list = request.path.contains("/users/@me/guilds");
+            let (status, body) = out(full_list);
+            let answer = ScriptedResponse::json(status, body);
+            if full_list || asked.swap(true, Ordering::SeqCst) {
+                return answer;
+            }
+            for packet in &later {
+                packets.try_send(packet.clone()).unwrap();
+            }
+            answer.delayed(Duration::from_secs(1))
+        })
+        .await;
+        let Some(again) = removed_again_on(guild, &rest, peer).await else {
+            return;
+        };
+        let pool = again.db.pool();
+        again.process.settle();
+        again.process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3, "the answer was about the other");
+        wait_sequence(&again.gateway.store, 9).await;
+        let waiting = queue(pool).await;
+        assert_eq!(waiting.len(), 1, "the later removal waits");
+        assert_ne!(waiting, again.removal, "with a time of its own");
+
+        again.process.settle();
+        again.process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        stop(again.gateway, again.peer, again.db).await;
+        rest.shutdown().await;
+    }
+
+    /// After a restart Discord lists every server the bot is in. That cancels the purge or
+    /// lets it go, and nobody has to ask.
+    async fn a_full_list_ends_the_doubt_about_a_removal(guild: &str) {
+        for back in [true, false] {
+            let rest = discord(|_| (503, json!({}))).await;
+            let Some(again) = removed_again(guild, &rest).await else {
+                return;
+            };
+            let pool = again.db.pool();
+            again.process.settle();
+            again.process.retention(pool).await;
+            assert_eq!(rows(pool, guild).await, 3, "nobody can tell");
+            assert_eq!(queue(pool).await, again.removal, "it keeps its time");
+            stop_runner(again.gateway.stop, again.gateway.task).await;
+            again.peer.close().await;
+
+            let listed: &[&str] = if back { &[guild] } else { &[] };
+            let (process, gateway, peer) = restart(pool, listed).await;
+            if back {
+                peer.send(at(create(2, false), guild)).await;
+                wait_sequence(&gateway.store, 2).await;
+                assert_eq!(queue(pool).await.len(), 0, "cancelled");
+            }
+            process.retention(pool).await;
+            let left = if back { 3 } else { 0 };
+            assert_eq!(rows(pool, guild).await, left);
+            assert_eq!(queue(pool).await.len(), 0);
+            assert_eq!(alerts(pool).await, [(1, 0)], "nothing was late");
+            stop(gateway, peer, again.db).await;
+            rest.shutdown().await;
+        }
     }
 
     async fn a_return_before_the_run_is_kept(guild: &str) {
@@ -1261,7 +1581,8 @@ mod returns {
         };
         let pool = db.pool();
         let removals = queue(pool).await;
-        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let rest = discord(out).await;
+        let (process, mut peer) = (Process::asking(&rest), Peer::new().await);
         let gateway = process.connect(pool, &peer).await;
         peer.authentication().await;
         peer.send(ready_in(&peer, "session", &[])).await;
