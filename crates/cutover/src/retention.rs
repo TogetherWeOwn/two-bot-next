@@ -214,8 +214,9 @@ pub struct RetentionReport {
     /// exact gaps for this run.
     pub schema_gap_deferrals: u64,
     /// Deletion requests that passed [`DELETION_SLA_HOURS`] before this run
-    /// committed, whether deferred, waiting or completed by it. A nonzero value is
-    /// the signal that the under-72-hour wording does not hold for every request.
+    /// committed, whether deferred, waiting or completed by it, and those completed
+    /// late in the hour before it. A nonzero value is the signal that the
+    /// under-72-hour wording does not hold for every request.
     pub deletions_overdue: u64,
     /// More pending requests remain beyond this run's probed prefix. Pending
     /// rows are read in TOP-25 keyset pages and at most 25 eligible requests
@@ -2048,8 +2049,13 @@ struct Deadlines {
 }
 
 impl Deadlines {
-    const REQUESTS: &str =
-        "SELECT requested_at FROM retention_deletion_requests WHERE status = 'pending'";
+    /// With those completed late in the last hour. The run that completed them may have
+    /// ended before anybody read its report. Only that run can see a deadline that
+    /// passed between the completion and the commit.
+    const REQUESTS: &str = "SELECT requested_at FROM retention_deletion_requests
+                            WHERE status = 'pending'
+                               OR (completed_at > requested_at + make_interval(hours => $1::int)
+                                   AND completed_at > statement_timestamp() - interval '1 hour')";
     /// With the returns that were late.
     const GUILD_PURGES: &str = "SELECT enqueued_at FROM retention_guild_purge_queue
                                 WHERE NOT starts_with(guild_id, 'returned:in-time:')";

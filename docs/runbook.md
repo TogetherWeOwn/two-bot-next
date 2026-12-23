@@ -1841,15 +1841,18 @@ queue rows as evidence, with their original time.
 
 `two_bot_retention_deletions_overdue` is above 0. At least one member deletion
 request passed its 72 hours before the last retention run committed its deletions,
-even if that run completed it. The alert clears after the first run without one.
+even if that run completed it. Later runs count a late one for an hour more, because a
+crash or the timeout can end its own run before the report. The alert clears after the
+first run without one.
 
 First response: read the `retention_run` log line of that run:
 
 - `deletions_deferred` above 0: a replay guard or a schema gap holds the request.
   The line `retention user deletions deferred` in the same run says which.
 - `pending_truncated=true`: more requests are waiting than one run handles.
-- Neither: the run completed the request late. Its row in
-  `retention_deletion_requests` keeps both times.
+- Neither: this run or one in the hour before it completed the request late. Its row
+  in `retention_deletion_requests` keeps both times. After a longer outage, look there
+  too, because no run counts it any more.
 
 Escalate at once. Never change `requested_at`.
 

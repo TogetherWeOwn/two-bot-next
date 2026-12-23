@@ -204,7 +204,7 @@ pub(crate) fn job_with_cutover(
                     };
                 }
                 let report = retention.map_err(|err| {
-                    // No later run can count what this one finished late.
+                    // No later run can count a purge that this one finished late.
                     if let Some(report) = err.settled() {
                         publish(report);
                     }
