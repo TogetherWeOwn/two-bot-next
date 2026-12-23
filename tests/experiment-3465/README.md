@@ -44,6 +44,8 @@ A giveaway counts as held only when the runbook's own SQL lists it, its release 
 
 **When the bot may not read the channel.** `CRASH_HISTORY=empty` is a bot without Read Message History and `denied` one without View Channel. Nothing was repeated, also with two kills. The bot can't find its own message then, so 4 giveaway and 4 LFG posts end wrong again, as before the fix: the post is there and its button or menu refuses everyone. The runbook says what staff do about the giveaway. Winners don't depend on the history.
 
+**When Discord doesn't answer the search.** The kill runs don't cover a 503 or a rate limit while the bot looks for its message. `crates/discord/tests/giveaway_recovery_pins.rs` does. Every other giveaway keeps its countdown edit, the job reports the failure, and a later search finds the message.
+
 **When the restart comes ten minutes late.** Discord no longer recognizes the nonce of a winners post by then. With `CRASH_LATE=1`, 24 of the 68 winners runs were held for staff and the other 44 were done once. Nothing was lost or repeated.
 
 **Can it see a repeat?** Yes. Give each attempt at a winners post its own nonce, and 4 of 36 draws and 8 of 32 announcements of 100 winners are repeated. To see it, send `&claimed_at.unix_timestamp_nanos().to_string()` instead of `&post_nonce(draw, index)` in `crates/discord/src/giveaway.rs`.
@@ -75,7 +77,7 @@ git checkout HEAD -- crates/discord/src crates/bot/src/feed_jobs.rs
 
 ## Still open
 
-- **#3497:** level roles, ticket calls and one message edit keep the send lane for a minute. `release-send-lane.patch` fixes it, and #3523 proposes that fix.
+- **#3497:** level roles and ticket calls keep the send lane for a minute. The public `edit_message_with_components` does too, but nothing in this branch calls it any more. `release-send-lane.patch` fixes all three, and #3523 proposes that fix.
 - **#3498:** a restart during a level-up skips the role until the next level. It waits for #3451.
 - **#3499:** what to do with a post that was saved but never sent. Today it is dropped or held, never sent again. That is a choice for the owner.
 

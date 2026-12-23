@@ -2,8 +2,9 @@
 //! Covers three behaviours the protected acceptance suite does not probe:
 //! a message first bound to an already-closed post re-arms repair, rows
 //! deferred past the sweep clock cannot crowd expiry work out of the shared
-//! 20-row batch, and a lost message is found by its menu or never replaced. Only Discord is doubled; close, repair, locks, migrations
-//! and restart use real stores, as in the protected acceptance target.
+//! 20-row batch, and a lost message is found by its menu or never replaced.
+//! Only Discord is doubled; close, repair, locks, migrations and restart use
+//! real stores, as in the protected acceptance target.
 #![cfg(feature = "db")]
 
 use serde_json::{json, Value};
