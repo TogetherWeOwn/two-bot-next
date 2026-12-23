@@ -46,7 +46,8 @@ pub(crate) fn db_class(error: &sqlx::Error) -> &'static str {
 /// `InvalidArgument` message verbatim, the [`db_class`] token for every
 /// other variant. Every `InvalidArgument` payload constructed on the gateway
 /// path is a string literal naming the failed inner step (never a URL,
-/// token or remote value); keep it that way — any other variant's `Display`
+/// token or remote value), except the retention snowflake refusal, which
+/// quotes the guild id. Keep it that way — any other variant's `Display`
 /// can carry a connection URL or statement detail and must stay unlogged.
 #[must_use]
 pub(crate) fn failure_reason(error: &sqlx::Error) -> std::borrow::Cow<'_, str> {
