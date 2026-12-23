@@ -4,7 +4,8 @@ import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { loadavg } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { addSong, CHANNEL, count, decryptOpus, fault, mark, reset, seen, start, THINK } from "./services.mjs";
+import { orders } from "./orders.mjs";
+import { addSong, CHANNEL, count, decryptOpus, fault, mark, reset, seen, signIns, start, THINK } from "./services.mjs";
 import { internal, state, worker } from "./worker.mjs";
 
 const [scenario, span, rtts, ...players] = process.argv.slice(2);
@@ -33,8 +34,8 @@ const logs = [];
 function launch(name) {
   return (env) => {
     const exited = fetch("http://127.0.0.1:9000/start", { method: "POST", body: JSON.stringify({ name, env }) })
-      .then((response) => response.json()).then((result) => { logs.push(result); return result.code; });
-    return { exited, stop: () => fetch("http://127.0.0.1:9000/stop", { method: "POST" }) };
+      .then((response) => response.json()).then((result) => { logs.push({ ...result, at: performance.now() }); return result.code; });
+    return { exited, kill: () => fetch("http://127.0.0.1:9000/stop", { method: "POST" }) };
   };
 }
 
@@ -77,8 +78,13 @@ async function ask(room, mbid, patience = 40_000) {
 async function fresh(player) {
   // Packets of the last player may still be on their way.
   await sleep(500);
+  signIns.length = 0;
   return worker(launch(player));
 }
+/** The sign-ins so far, and the shortest time between two of them. */
+const signedIn = () => ({ signIns: signIns.length, signInGap: signIns.length > 1 ? Math.min(...signIns.slice(1).map((at, i) => at - signIns[i])) : undefined });
+/** How the player says its transport ended. */
+const outcome = () => logs.at(-1)?.log.match(/transport ended.*?(Ok|Err)\W*(\w+)/)?.slice(1).join(" ");
 const quiet = () => until(() => performance.now() - seen.packets.at(-1).at > 1_000, 90_000, "end of the song");
 
 const scenarios = {
@@ -112,7 +118,7 @@ const scenarios = {
   },
   async refused(player, emit) {
     for (const [reason, change, expected] of [
-      ["elsewhere", { memberChannel: "200000000000000002" }, 403], ["not in voice", { voiceStatus: 404 }, 403], ["check failed", { voiceStatus: 500 }, 503],
+      ["elsewhere", ELSEWHERE, 403], ["not in voice", { voiceStatus: 404 }, 403], ["check failed", { voiceStatus: 500 }, 503],
     ]) {
       const room = await fresh(player);
       await refuse(room, "cold", reason, change, expected, emit);
@@ -131,17 +137,24 @@ const scenarios = {
   },
   async recovery(player, emit) {
     // The first request is refused, so a player that signs in early has a sign-in to keep, to give up after 10 s, or to lose.
-    for (const [name, seconds, close] of [["refused 3 s earlier", 3], ["refused 12 s earlier", 12], ["refused 3 s earlier, sign-in lost", 3, true]]) {
+    for (const [name, seconds, loss] of [
+      ["sign-in kept", 3], ["sign-in unused for 10 s", 12], ["connection lost", 1, "accept"], ["connection lost", 3, "accept"],
+      ["connection lost", 5, "accept"], ["session expired", 3, "expire"], ["resume unanswered", 3, "ignore"],
+    ]) {
       const room = await fresh(player);
-      fault.closeAfterReady = Boolean(close);
-      await refuse(room, "cold", "elsewhere", { memberChannel: "200000000000000002" }, 403, () => {});
-      fault.closeAfterReady = false;
-      await sleep((seconds - 3) * 1_000);
-      const signedIn = count("identify");
-      const { ms } = await ask(room, SHORT);
-      emit({ fault: name, played: true, ms, signIns: signedIn + count("identify") });
+      fault.loss = loss ?? null;
+      let refusal;
+      await refuse(room, "cold", "elsewhere", ELSEWHERE, 403, (result) => { refusal = result; }, seconds);
+      fault.loss = null;
+      const answer = await ask(room, SHORT);
+      await quiet();
+      const { gap, ...audio } = listen();
+      emit({ fault: `${name}, ${seconds} s after a refusal`, refusal, ...answer, ...signedIn(), joins: count("join"), plays: count("play"), ...audio });
       await room.close();
     }
+  },
+  /** The voice connection closes during the second song. */
+  async cut(player, emit) {
     const room = await fresh(player);
     await ask(room, SHORT);
     await quiet();
@@ -151,32 +164,50 @@ const scenarios = {
     fault.cutVoice();
     await quiet();
     const { gap, ...cut } = listen();
-    emit({ fault: "voice closed during a song", played: true, resumes: count("voice resume"), pause: gap.max, sameAudio: cut.sha256 === whole.sha256, ...cut });
+    emit({ fault: "voice closed during a song", resumes: count("voice resume"), pause: gap.max, sameAudio: cut.sha256 === whole.sha256, ...cut });
     await room.close();
   },
+  /** The gateway closes between sign-in and join (#3521). The player's own error comes from its log. */
   async dropped(player, emit) {
     const room = await fresh(player);
-    fault.closeAfterReady = true;
-    const played = await ask(room, SHORT, 20_000).catch(() => null);
-    fault.closeAfterReady = false;
-    emit({ fault: "gateway closed between sign-in and join", played: Boolean(played), ms: played?.ms, signIns: count("identify"), resumes: count("gateway resume") });
+    fault.loss = "accept";
+    const asked = performance.now(), ended = logs.length;
+    const answer = await ask(room, SHORT, 16_000).catch(() => null);
+    const effects = { status: answer?.status, joins: count("join"), joinsLost: count("op 4 after the close"), plays: count("play"), packets: seen.packets.length, resumes: count("gateway resume"), ...signedIn() };
+    const joined = seen.events.find(({ name }) => name === "gateway closed")?.at - asked;
+    const exit = logs.length > ended ? { outcome: outcome(), ended: logs.at(-1).at - asked } : {};
+    fault.loss = null;
+    emit({ fault: "gateway closed between sign-in and join", played: Boolean(answer), audio: answer?.ms, closed: joined, ...effects, ...exit });
+    await room.close();
+  },
+  /** A member stops the song while the player waits to sign in again. */
+  async stopped(player, emit) {
+    const room = await fresh(player);
+    fault.loss = "expire";
+    await refuse(room, "cold", "elsewhere", ELSEWHERE, 403, () => {});
+    fault.loss = null;
+    reset();
+    const { status } = await room.play(SHORT);
+    await sleep(500);
+    const at = performance.now(), stop = await room.stop();
+    await sleep(8_000);
+    const later = (name) => seen.events.filter((event) => event.name === name && event.at > at).length;
+    emit({ fault: "stopped during recovery", status, stop: stop.status, joinsBefore: count("join") - later("join"), joinsAfter: later("join"), ...signedIn() });
     await room.close();
   },
 };
 
+const ELSEWHERE = { memberChannel: "200000000000000002" };
 /** A refused request must not join, start a play or send audio. */
-async function refuse(room, when, reason, change, expected, emit) {
+async function refuse(room, when, reason, change, expected, emit, seconds = 3) {
   reset();
   Object.assign(state, change);
   const { status } = await room.play(SHORT);
-  await sleep(3_000);
+  await sleep(seconds * 1_000);
   Object.assign(state, { memberChannel: CHANNEL, voiceStatus: 200 });
   const effects = { joins: count("join"), plays: count("play"), packets: seen.packets.length };
   emit({ reason, when, status, ...effects, ok: status === expected && Object.values(effects).every((n) => n === 0) });
 }
-
-/** Every order of the players, so that over the rounds each one goes first, second and last equally often. */
-const orders = (list) => list.length < 2 ? [list] : list.flatMap((one) => orders(list.filter((other) => other !== one)).map((rest) => [one, ...rest]));
 
 await start(internal);
 for (const rtt of rtts.split(",").map(Number)) {

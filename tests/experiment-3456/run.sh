@@ -54,7 +54,7 @@ docker run -d --name "$stage-player" --network "container:$stage" --cpus "${CPUS
 until docker logs "$stage-player" 2>&1 | grep -q ready; do sleep 0.2; done
 # Every timed sample is taken under the lock that all timing runs on the machine share. A caller may hold it already.
 case $1 in
-  refused | dropped) HELD='' ;; # counted, not timed
+  refused | dropped | stopped) HELD='' ;; # counted, not timed
   *) if [ -z "${HELD:-}" ]; then
       exec 9>>"${LOCK:=/tmp/experiment-timing.lock}"
       flock 9

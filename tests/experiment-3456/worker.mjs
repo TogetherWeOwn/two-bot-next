@@ -65,16 +65,16 @@ export function worker(launch) {
     GUILD_MUSIC: { idFromName: (name) => ({ name }), getByName: () => guild },
     MUSIC_BOT: { getByName: () => bot, idFromString: (name) => ({ name }), get: () => bot },
   };
-  let stop, exited;
+  let kill, exited;
   const container = {
     running: false,
     start({ env: vars }) {
       container.running = true;
       const booted = sleep(state.boot);
-      exited = booted.then(() => { mark("container up"); return launch(vars); }).then((player) => { stop = player.stop; return player.exited; });
+      exited = booted.then(() => { mark("container up"); return launch(vars); }).then((player) => { kill = player.kill; return player.exited; });
       exited.then(() => { container.running = false; });
     },
-    monitor: () => exited, destroy: async () => { await stop?.(); await exited; }, signal: () => stop?.(),
+    monitor: () => exited, destroy: async () => { await kill?.(); await exited; }, signal: () => kill?.(),
     interceptOutboundHttp: async () => {}, interceptOutboundHttps: async () => {}, interceptAllOutboundHttp: async () => {}, setInactivityTimeout: async () => {},
     getTcpPort: () => ({ fetch: async (url, init) => {
       const { pathname } = new URL(url);
@@ -87,16 +87,17 @@ export function worker(launch) {
   guild = new GuildMusic(context(GUILD), env);
   const control = new MusicControl({}, env);
 
-  const play = (recording_mbid) => {
-    const target = "/internal/session/play", now = Date.now(), time = Math.floor(now / 1000), nonce = randomBytes(16);
-    const body = JSON.stringify({ guild_id: GUILD, channel_id: CHANNEL, member_id: MEMBER, recording_mbid, play_next: false,
-      expires_at_ms: now + 45_000, live: false, requested_at_ms: now });
+  const send = (target, seconds, fields) => {
+    const now = Date.now(), time = Math.floor(now / 1000), nonce = randomBytes(16);
+    const body = JSON.stringify({ guild_id: GUILD, channel_id: CHANNEL, member_id: MEMBER, expires_at_ms: now + seconds * 1_000, ...fields });
     const long = (value) => { const bytes = Buffer.alloc(8); bytes.writeBigUInt64BE(BigInt(value)); return bytes; };
     const signature = createHmac("sha256", HMAC).update(Buffer.concat([Buffer.from("two-music-control-v1\x01"), long(4), Buffer.from("POST"),
       long(target.length), Buffer.from(target), createHash("sha256").update(body).digest(), long(time), nonce])).digest("hex");
     return forwardControl(new Request(`https://two-music.internal${target}`, { method: "POST", body, headers: {
       "x-music-timestamp": String(time), "x-music-nonce": nonce.toString("hex"), "x-music-signature": signature } }), control, "https://two-music.internal");
   };
-  return { play, close: () => container.running && container.destroy() };
+  const play = (recording_mbid) => send("/internal/session/play", 45, { recording_mbid, play_next: false, live: false, requested_at_ms: Date.now() });
+  const stop = () => send("/internal/session/control", 8, { action: "stop" });
+  return { play, stop, close: () => container.running && container.destroy() };
 }
 export const internal = (request) => MusicBot.outboundByHost["music.internal"](request, state.env, { containerId: "bot" });

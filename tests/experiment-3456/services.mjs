@@ -38,16 +38,18 @@ const watch = (server, host) => {
   return server;
 };
 
-/** Faults for the `recovery` scenario. */
-export const fault = { closeAfterReady: false, cutVoice: () => {} };
+/** `loss` closes the gateway after the next READY. It names the answer to the resume: "accept", "expire" or "ignore". */
+export const fault = { loss: null, cutVoice: () => {} };
+/** When the bot signed in. Discord refuses a sign-in within five seconds of the last one. */
+export const signIns = [];
 
 async function gateway() {
-  let room = null;
+  let room = null, onResume, session = [];
   const server = watch(createServer(tls), "gateway.discord.gg");
   new WebSocketServer({ server, perMessageDeflate: false }).on("connection", (socket) => {
     // One zlib stream for the connection, flushed at each message, as `compress=zlib-stream` asks.
     const deflate = createDeflate({ flush: constants.Z_SYNC_FLUSH });
-    let tail = Promise.resolve(), s = 0;
+    let tail = Promise.resolve();
     const send = (message) => tail = tail.then(() => new Promise((resolve) => {
       const chunks = [];
       const take = (chunk) => chunks.push(chunk);
@@ -58,29 +60,41 @@ async function gateway() {
         resolve();
       }));
     }));
-    const dispatch = (t, d) => send({ op: 0, s: ++s, t, d });
+    const dispatch = (t, d) => {
+      const event = { op: 0, s: session.length + 1, t, d };
+      session.push(event);
+      return send(event);
+    };
     socket.on("error", () => {});
     socket.on("message", async (raw) => {
       const { op, d } = JSON.parse(raw);
+      if (socket.readyState !== WebSocket.OPEN) return mark(`op ${op} after the close`);
       if (op === 1) return send({ op: 11, d: null });
       if (op === 2) {
-        mark("identify");
+        const early = performance.now() - signIns.at(-1) < 4_900; // some slack for the network
+        signIns.push(performance.now());
+        mark(early ? "identify refused" : "identify");
+        if (early) return send({ op: 9, d: false });
         room = null;
+        session = [];
         await sleep(THINK.identify);
         dispatch("READY", {
           v: 10, user: { id: BOT, username: "music", discriminator: "0", mfa_enabled: false }, session_id: "gateway-session",
           resume_gateway_url: "wss://gateway.discord.gg", guilds: [], application: { id: BOT, flags: 0 },
         });
-        if (!fault.closeAfterReady) return;
-        fault.closeAfterReady = false;
+        onResume = fault.loss ?? "accept";
+        if (!fault.loss) return;
+        fault.loss = null;
         await tail;
         await sleep(10);
         mark("gateway closed");
-        return socket.close(4000);
+        return socket.close(onResume === "expire" ? 4009 : 4000);
       }
       if (op === 6) {
         mark("gateway resume");
-        s = d.seq;
+        if (onResume === "ignore") return;
+        if (onResume === "expire") return send({ op: 9, d: false });
+        session.slice(d.seq).forEach(send);
         return dispatch("RESUMED", {});
       }
       if (op === 4) {
