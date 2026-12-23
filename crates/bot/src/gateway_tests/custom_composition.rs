@@ -39,6 +39,8 @@ use crate::discord_test_common::{MockRest, ScriptedResponse};
 use crate::gateway_commands::GatewayCommandConfig;
 
 const EVENT: &str = "1546451670500642999";
+/// Retention refuses an ID that is too short for Discord, such as [`GUILD`].
+const REMOVED_GUILD: &str = "222222222222222222";
 
 fn vars() -> HashMap<String, String> {
     HashMap::from([
@@ -48,8 +50,12 @@ fn vars() -> HashMap<String, String> {
 }
 
 fn gates() -> RouterGates {
+    gates_for(GUILD)
+}
+
+fn gates_for(guild: &str) -> RouterGates {
     RouterGates {
-        configured_guild: Some(GUILD.parse().unwrap()),
+        configured_guild: Some(guild.parse().unwrap()),
         announcements: true,
         scorecard: true,
         automations: true,
@@ -109,10 +115,14 @@ async fn composition_rest(seen: Arc<AtomicBool>, hold: Duration) -> MockRest {
 }
 
 async fn seed_faq(db: &TestDb) {
+    seed_faq_for(GUILD, db).await;
+}
+
+async fn seed_faq_for(guild: &str, db: &TestDb) {
     two_bot_core::custom_command_service::put(
         &db.pool,
         true,
-        GUILD,
+        guild,
         "3333",
         &two_bot_core::custom_commands::PutCommandInput {
             name: "faq".into(),
@@ -137,11 +147,24 @@ async fn spawn_governed_with_commands(
     token: &str,
     shutdown: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> JoinHandle<Result<(), sqlx::Error>> {
+    let state = Arc::new(RwLock::new(GatewayState::Armed)).into();
+    spawn_governed_for(GUILD, db, url, rest, token, shutdown, state).await
+}
+
+async fn spawn_governed_for(
+    guild: &str,
+    db: &TestDb,
+    url: &str,
+    rest: &MockRest,
+    token: &str,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+    state: crate::gateway::ShardState,
+) -> JoinHandle<Result<(), sqlx::Error>> {
     ensure_crypto_provider();
     let admission: Arc<dyn SendAdmission> =
         Arc::new(PgSendAdmission::new(db.pool.clone(), token).unwrap());
     let ordered = Arc::new(InteractionRuntime::with_router(
-        InteractionRouter::new(gates()),
+        InteractionRouter::new(gates_for(guild)),
         db.pool.clone(),
         ActionExecutor::with_admission(token.into(), Some(rest.origin()), Arc::clone(&admission))
             .unwrap(),
@@ -151,13 +174,14 @@ async fn spawn_governed_with_commands(
     let commands = crate::command_runtime::CommandRuntime::new(
         db.pool.clone(),
         ActionExecutor::with_admission(token.into(), Some(rest.origin()), admission).unwrap(),
-        crate::command_runtime::router_with_commands(gates()),
-        GUILD.parse().unwrap(),
+        crate::command_runtime::router_with_commands(gates_for(guild)),
+        guild.parse().unwrap(),
         true,
     );
     commands
         .initialize_custom_commands(
-            GatewayCommandConfig::from_map_for_activation(2222, &vars(), true).unwrap(),
+            GatewayCommandConfig::from_map_for_activation(guild.parse().unwrap(), &vars(), true)
+                .unwrap(),
         )
         .await
         .expect("custom-command bootstrap");
@@ -167,7 +191,7 @@ async fn spawn_governed_with_commands(
     tokio::spawn(run_shard(
         shard,
         Arc::new(build_pipeline(db.store.milestones().await.unwrap(), None)),
-        Arc::new(RwLock::new(GatewayState::Armed)),
+        state,
         db.store.clone(),
         Some(ordered),
         None,
@@ -298,7 +322,9 @@ fn registry_puts(rest: &MockRest) -> Vec<crate::discord_test_common::RestRequest
         .into_iter()
         .filter(|request| {
             request.method == "PUT"
-                && request.path == "/api/v10/applications/1111/guilds/2222/commands"
+                && [GUILD, REMOVED_GUILD].into_iter().any(|guild| {
+                    request.path == format!("/api/v10/applications/1111/guilds/{guild}/commands")
+                })
         })
         .collect()
 }
@@ -371,4 +397,73 @@ async fn resumed_republishes_full_set_when_registry_resync_pending() {
     assert_one_retry_then_clear(&db, &rest).await;
     rest.shutdown().await;
     db.close().await;
+}
+
+/// The bot was removed from its configured server and starts again. Discord refuses
+/// everything that the start asks about that server. Only a connection can tell where the
+/// bot is, so the start must get that far.
+#[tokio::test]
+#[ignore = "requires the explicit agent-testdb/CI test URL"]
+async fn a_bot_outside_its_configured_server_still_connects_and_can_return() {
+    for (status, code) in [(403, 50001), (404, 10004)] {
+        let mut db = TestDb::new().await;
+        db.store = GatewaySessionStore::new(db.pool.clone(), REMOVED_GUILD.to_owned(), 0);
+        seed_faq_for(REMOVED_GUILD, &db).await;
+        let inside = Arc::new(AtomicBool::new(false));
+        let answers = Arc::clone(&inside);
+        let rest = MockRest::with_responder(move |request| {
+            if request.path.ends_with("/applications/@me") {
+                ScriptedResponse::json(200, json!({"id":"1111"}))
+            } else if !answers.load(Ordering::Acquire) {
+                ScriptedResponse::json(status, json!({"code":code,"message":"synthetic"}))
+            } else if request.method == "PUT" {
+                ScriptedResponse::status(200)
+            } else {
+                ScriptedResponse::json(200, json!({"id":REMOVED_GUILD,"name":"Bootstrap guild"}))
+            }
+        })
+        .await;
+        let mut gateway = super::commands::CommandGateway::start(45000).await;
+        let membership = Arc::new(crate::membership::Membership::default());
+        let readiness = Arc::new(RwLock::new(GatewayState::Armed));
+        let mut state = crate::gateway::ShardState::from(Arc::clone(&readiness));
+        state.membership = Some(Arc::clone(&membership));
+        let confirmed = || {
+            !membership
+                .confirmed_absent(&[REMOVED_GUILD.to_owned()])
+                .is_empty()
+        };
+
+        let token = format!("mock-token-outside-{status}");
+        let url = &gateway.url;
+        let runner = spawn_governed_for(REMOVED_GUILD, &db, url, &rest, &token, None, state).await;
+        assert_eq!(gateway.authentication().await["op"], 2);
+        assert!(!confirmed(), "a refusal does not say where the bot is");
+        gateway.send(ready(&gateway.url, "outside")).await;
+        wait_connected(&readiness).await;
+        assert!(confirmed(), "READY names every server the bot is in");
+
+        // One at boot, and one that READY repeats.
+        let refused = 2;
+        wait_put_count(&rest, refused).await;
+        inside.store(true, Ordering::Release);
+        let guild = include_str!("../../tests/fixtures/voice_guild.json")
+            .replace("\"100\"", &format!("\"{REMOVED_GUILD}\""));
+        let guild: Value = serde_json::from_str(&guild).unwrap();
+        gateway
+            .send(json!({"op":0,"s":2,"t":"GUILD_CREATE","d":guild}))
+            .await;
+        wait_put_count(&rest, refused + 1).await;
+        assert!(!confirmed(), "it is back");
+        assert_merged_registry(&registry_puts(&rest)[refused].body);
+        wait_sequence(&db.store, 2).await;
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert_eq!(registry_puts(&rest).len(), refused + 1, "published once");
+        assert_eq!(pending_markers(&db).await, 0);
+        runner.abort();
+        let _ = runner.await;
+        gateway.stop().await;
+        rest.shutdown().await;
+        db.close().await;
+    }
 }

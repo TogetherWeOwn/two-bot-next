@@ -120,15 +120,15 @@ fn resumed(sequence: u64) -> Value {
 
 /// Channel-driven dispatch like deadline.rs: no race with READY checkpointing,
 /// no sleeps to inject events, and heartbeat ACKs remain live while waiting.
-struct CommandGateway {
-    url: String,
+pub(super) struct CommandGateway {
+    pub(super) url: String,
     dispatch: mpsc::Sender<Value>,
     auth: mpsc::Receiver<Value>,
     task: JoinHandle<()>,
 }
 
 impl CommandGateway {
-    async fn start(heartbeat_ms: u64) -> Self {
+    pub(super) async fn start(heartbeat_ms: u64) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("ws://{}", listener.local_addr().unwrap());
         let (dispatch, mut incoming) = mpsc::channel::<Value>(4);
@@ -167,21 +167,21 @@ impl CommandGateway {
         }
     }
 
-    async fn authentication(&mut self) -> Value {
+    pub(super) async fn authentication(&mut self) -> Value {
         tokio::time::timeout(BOUND, self.auth.recv())
             .await
             .expect("authentication deadline")
             .expect("authentication")
     }
 
-    async fn send(&self, event: Value) {
+    pub(super) async fn send(&self, event: Value) {
         tokio::time::timeout(BOUND, self.dispatch.send(event))
             .await
             .expect("dispatch deadline")
             .expect("dispatch receiver");
     }
 
-    async fn stop(self) {
+    pub(super) async fn stop(self) {
         self.task.abort();
         let _ = self.task.await;
     }
