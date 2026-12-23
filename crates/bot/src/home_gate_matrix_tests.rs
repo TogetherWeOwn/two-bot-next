@@ -11,8 +11,8 @@ use two_bot_core::{
 use crate::activation::fixtures::{self, live};
 use crate::{
     audit_runtime, automod_gateway, community_jobs, event_social, feed_jobs, giveaway_runtime,
-    lfg_jobs, member_count, member_runtime, retention_alerts, retention_jobs, scheduled_jobs,
-    self_role_handlers, steam_jobs, voice_snapshot::heat, website_jobs,
+    lfg_jobs, member_count, member_runtime, retention_alerts, retention_jobs, retention_unqueued,
+    scheduled_jobs, self_role_handlers, steam_jobs, voice_snapshot::heat, website_jobs,
 };
 
 const DOC: &str = include_str!("../../../docs/home-gate-matrix.md");
@@ -24,7 +24,7 @@ const MAIN: &str = include_str!("main.rs");
 const WEB: &str = include_str!("website_jobs.rs");
 
 /// Compiled job names and the files that read their gate or apply their fence.
-const JOB_SOURCES: [(&[&str], &[&str]); 15] = [
+const JOB_SOURCES: [(&[&str], &[&str]); 16] = [
     (&website_jobs::NAMES, &[WEB]),
     (&community_jobs::NAMES, &[include_str!("community_jobs.rs")]),
     (&audit_runtime::NAMES, &[include_str!("audit_runtime.rs")]),
@@ -54,6 +54,13 @@ const JOB_SOURCES: [(&[&str], &[&str]); 15] = [
     (
         &[retention_alerts::NAME],
         &[include_str!("retention_alerts.rs")],
+    ),
+    (
+        &[retention_unqueued::NAME],
+        &[
+            include_str!("retention_unqueued.rs"),
+            include_str!("retention_jobs.rs"),
+        ],
     ),
     (
         &[automod_gateway::JOB_NAME],

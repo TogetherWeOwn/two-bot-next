@@ -863,7 +863,8 @@ mod returns {
         /// Look once for servers with data and no queued purge that the bot is not in, and
         /// return what the bot reports. `None` is unknown.
         async fn unqueued(&self, pool: &PgPool) -> Option<u64> {
-            self.retention(pool).await;
+            let job = crate::retention_unqueued::job(pool.clone(), Arc::clone(&self.0));
+            (job.action)().await.unwrap();
             unqueued_servers()
         }
 

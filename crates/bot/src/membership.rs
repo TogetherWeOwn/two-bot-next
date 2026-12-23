@@ -76,6 +76,9 @@ struct Seen {
     /// has the removal that they ended, even if the bot is out again. A return whose
     /// write fails stays here: the process ends then, and Discord sends it again.
     unwritten: HashMap<u64, u32>,
+    /// Servers that the bot was out of when [`Membership::removals_missed`] last could
+    /// tell, although no purge was queued. A return ends that absence.
+    suspected: HashSet<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -112,13 +115,16 @@ impl Membership {
         match event {
             Event::Ready(ready) => {
                 let listed = ready.guilds.iter().map(|guild| (guild.id.get(), now));
-                seen.servers = Some(listed.collect());
+                let servers: HashMap<_, _> = listed.collect();
+                seen.suspected.retain(|guild| !servers.contains_key(guild));
+                seen.servers = Some(servers);
                 seen.doubts.clear();
                 seen.current = true;
             }
             Event::Resumed => seen.current = true,
             Event::GuildCreate(created) => {
                 seen.doubts.remove(&created.id().get());
+                seen.suspected.remove(&created.id().get());
                 if let Some(servers) = &mut seen.servers {
                     servers.insert(created.id().get(), now);
                 }
@@ -326,6 +332,33 @@ impl Membership {
         }
     }
 
+    /// Of these servers, which have data and no queued purge, how many is the bot out of?
+    /// Only a server that the last answer also found counts: the removal of one that is new
+    /// here can still be on its way to the queue. `None` is unknown, never zero: nobody can
+    /// tell, or a server is new here, has a return that is not written yet, or has no
+    /// Discord ID.
+    pub(crate) fn removals_missed(&self, unqueued: &[String]) -> Option<u64> {
+        let mut seen = self.seen();
+        let (true, Some(servers)) = (seen.current, &seen.servers) else {
+            return None;
+        };
+        let mut absent = HashSet::new();
+        let mut unclear = false;
+        for guild in unqueued {
+            match guild.parse() {
+                Ok(guild) if servers.contains_key(&guild) => {}
+                Ok(guild) if !seen.unwritten.contains_key(&guild) => {
+                    absent.insert(guild);
+                }
+                _ => unclear = true,
+            }
+        }
+        let missed = absent.intersection(&seen.suspected).count();
+        unclear |= missed < absent.len();
+        seen.suspected = absent;
+        (missed > 0 || !unclear).then_some(missed as u64)
+    }
+
     /// Connected, and READY listed no server.
     #[cfg(test)]
     pub(crate) fn outside_every_server() -> Self {
@@ -369,6 +402,7 @@ mod tests {
 
     const HERE: &str = "111111111111111111";
     const OTHER: &str = "222222222222222222";
+    const THIRD: &str = "333333333333333333";
 
     fn dispatch(kind: &str, data: serde_json::Value) -> Event {
         let packet = json!({"op":0,"s":1,"t":kind,"d":data}).to_string();
@@ -397,6 +431,13 @@ mod tests {
             data["unavailable"] = json!(unavailable);
         }
         dispatch("GUILD_DELETE", data)
+    }
+
+    fn available(guild: &str) -> Event {
+        let mut data: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
+        data["id"] = json!(guild);
+        dispatch("GUILD_CREATE", data)
     }
 
     fn absent(membership: &Membership) -> [bool; 2] {
@@ -519,10 +560,7 @@ mod tests {
     #[test]
     fn a_return_holds_the_purge_until_it_is_written() {
         let membership = Membership::default();
-        let mut guild: serde_json::Value =
-            serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
-        guild["id"] = json!(HERE);
-        let back = dispatch("GUILD_CREATE", guild);
+        let back = available(HERE);
         membership.observe(&ready(&[]));
         assert_eq!(absent(&membership), [true, true]);
         for _ in 0..2 {
@@ -698,6 +736,92 @@ mod tests {
         }
         assert_eq!(absent(&membership), [true, true]);
         assert!(membership.confirmed_absent(&silent).is_empty());
+    }
+
+    fn missed(membership: &Membership, unqueued: &[&str]) -> Option<u64> {
+        let unqueued: Vec<_> = unqueued.iter().map(|guild| (*guild).to_owned()).collect();
+        membership.removals_missed(&unqueued)
+    }
+
+    #[test]
+    fn a_missed_removal_needs_the_same_server_twice() {
+        let membership = Membership::default();
+        membership.observe(&ready(&[HERE]));
+        assert_eq!(missed(&membership, &[]), Some(0));
+        assert_eq!(missed(&membership, &[HERE]), Some(0), "the bot is in it");
+        assert_eq!(missed(&membership, &[HERE, OTHER]), None);
+        assert_eq!(
+            missed(&membership, &[HERE, THIRD]),
+            None,
+            "not the same one"
+        );
+        assert_eq!(
+            missed(&membership, &[OTHER, THIRD]),
+            Some(1),
+            "only the third"
+        );
+        assert_eq!(missed(&membership, &[OTHER, THIRD]), Some(2));
+        assert_eq!(missed(&membership, &[]), Some(0), "both are queued");
+        assert_eq!(missed(&membership, &[OTHER]), None, "it starts again");
+    }
+
+    #[test]
+    fn a_return_ends_a_missed_removal() {
+        let membership = Membership::default();
+        let back = |unavailable| {
+            let data = json!({"id":HERE,"unavailable":unavailable});
+            membership.observe(&dispatch("GUILD_CREATE", data));
+        };
+        membership.observe(&ready(&[]));
+        assert_eq!(missed(&membership, &[HERE]), None);
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
+        back(true);
+        assert_eq!(missed(&membership, &[HERE]), Some(0));
+        membership.observe(&left(HERE, None));
+        assert_eq!(missed(&membership, &[HERE]), None);
+        back(true);
+        membership.observe(&left(HERE, None));
+        assert_eq!(missed(&membership, &[HERE]), None, "back in between");
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&ready(&[]));
+        assert_eq!(missed(&membership, &[HERE]), None, "listed in between");
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
+    }
+
+    #[test]
+    fn what_nobody_can_tell_is_neither_zero_nor_a_look() {
+        let membership = Membership::default();
+        assert_eq!(missed(&membership, &[]), None, "no READY yet");
+        membership.observe(&ready(&[HERE]));
+        assert_eq!(missed(&membership, &[OTHER]), None);
+        membership.disconnected();
+        assert_eq!(missed(&membership, &[OTHER]), None, "disconnected");
+        membership.observe(&Event::Resumed);
+        assert_eq!(missed(&membership, &[OTHER]), Some(1), "seen before that");
+        membership.lost_dispatches();
+        assert_eq!(missed(&membership, &[OTHER]), None, "lost a dispatch");
+
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&left(HERE, Some(true)));
+        assert_eq!(missed(&membership, &[HERE]), Some(0), "an outage");
+        assert_eq!(missed(&membership, &["not a server"]), None);
+        assert_eq!(missed(&membership, &["not a server", OTHER]), None);
+        assert_eq!(missed(&membership, &["not a server", OTHER]), Some(1));
+    }
+
+    #[test]
+    fn a_return_that_is_not_written_yet_is_no_missed_removal() {
+        let membership = Membership::default();
+        let back = available(HERE);
+        membership.observe(&ready(&[]));
+        membership.observe(&back);
+        membership.observe(&left(HERE, None));
+        for _ in 0..2 {
+            assert_eq!(missed(&membership, &[HERE]), None);
+        }
+        membership.return_written(written_return(&back).unwrap());
+        assert_eq!(missed(&membership, &[HERE]), None);
+        assert_eq!(missed(&membership, &[HERE]), Some(1));
     }
 
     /// The bot moves between two servers and is always in one of them, so an

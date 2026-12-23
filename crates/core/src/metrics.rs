@@ -166,6 +166,7 @@ pub const JOBS: &[&str] = &[
     "event_social",
     "retention_alerts",
     "member_count",
+    "retention_unqueued",
     "giveaway_countdown",
     "giveaway_draw",
     "other",
@@ -993,6 +994,8 @@ struct Values {
     retention_returns_unrecorded: u64,
     /// `None` until this process has read it from the database.
     retention_deletions_missed: Option<u64>,
+    /// `None` while unknown, also again after a known count.
+    retention_unqueued_servers: Option<u64>,
     /// `None` until READY has listed the servers.
     configured_guild_absent: Option<bool>,
     /// Ticket component interactions refused before spawning because the
@@ -1893,6 +1896,16 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_deletions_missed = Some(missed);
+    }
+
+    /// Servers that the bot is not in, with data and no queued purge. `None` is unknown
+    /// and takes the last count away.
+    pub fn set_retention_unqueued_servers(&self, servers: Option<u64>) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_unqueued_servers = servers;
     }
 
     /// Is the connected bot outside its configured server?
@@ -3140,6 +3153,10 @@ impl Metrics {
             let name = "two_bot_retention_deletions_missed";
             scalar(&mut out, name, "gauge", missed);
         }
+        if let Some(servers) = values.retention_unqueued_servers {
+            let name = "two_bot_retention_unqueued_servers";
+            scalar(&mut out, name, "gauge", servers);
+        }
         scalar(
             &mut out,
             "two_bot_ticket_component_drops_total",
@@ -3704,7 +3721,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 24);
+            assert_eq!(JOBS.len(), 25);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -3753,7 +3770,7 @@ mod tests {
                     count
                 );
             }
-            assert_eq!(JOBS.len(), 24);
+            assert_eq!(JOBS.len(), 25);
             assert!(!text.contains("unknown_job"));
         }
     }
@@ -4583,6 +4600,24 @@ mod tests {
                 "two_bot_retention_deletions_missed 4",
             ]
         );
+    }
+
+    #[test]
+    fn an_unknown_count_of_unqueued_servers_is_not_zero() {
+        let metrics = Metrics::default();
+        let gauge = |servers| {
+            metrics.set_retention_unqueued_servers(servers);
+            let text = metrics.render(None);
+            let value = |line: &str| {
+                let value = line.strip_prefix("two_bot_retention_unqueued_servers ")?;
+                Some(value.to_owned())
+            };
+            text.lines().find_map(value)
+        };
+        assert_eq!(gauge(None), None);
+        assert_eq!(gauge(Some(0)).as_deref(), Some("0"));
+        assert_eq!(gauge(Some(2)).as_deref(), Some("2"));
+        assert_eq!(gauge(None), None, "the last count is gone");
     }
 
     #[test]

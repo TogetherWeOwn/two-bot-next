@@ -1,0 +1,114 @@
+//! Which servers have data that a purge would delete, and no queued purge (#3534).
+
+use std::time::Duration;
+
+use sqlx::PgPool;
+use two_bot_cutover::retention::{cancel_guild_purge, handle_guild_delete};
+use two_bot_cutover::retention_unqueued::servers;
+use two_bot_testsupport::TestDatabase;
+
+const LEFT: &str = "555555555555555555";
+const ALSO_LEFT: &str = "666666666666666666";
+
+async fn database() -> Option<TestDatabase> {
+    let Ok(url) = std::env::var("TWO_TEST_DATABASE_URL") else {
+        assert_ne!(
+            std::env::var("GITHUB_ACTIONS").as_deref(),
+            Ok("true"),
+            "CI must configure the retention database suite"
+        );
+        eprintln!("SKIP unqueued servers: TWO_TEST_DATABASE_URL not set");
+        return None;
+    };
+    let db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"));
+    Some(db.await.unwrap())
+}
+
+async fn run(pool: &PgPool, sql: &'static str) {
+    sqlx::raw_sql(sql).execute(pool).await.unwrap();
+}
+
+async fn member(pool: &PgPool, guild: &str) {
+    sqlx::query("INSERT INTO members (guild_id, member_id) VALUES ($1, '444444444444444444')")
+        .bind(guild)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+async fn found(pool: &PgPool) -> Vec<String> {
+    let mut found = servers(pool).await.unwrap();
+    found.sort();
+    found
+}
+
+/// The note of a return has no server, so it stands for none.
+#[tokio::test]
+async fn only_a_queued_purge_of_the_same_server_hides_its_data() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    assert!(found(pool).await.is_empty());
+    for guild in [LEFT, ALSO_LEFT] {
+        member(pool, guild).await;
+    }
+    assert_eq!(found(pool).await, [LEFT, ALSO_LEFT]);
+    handle_guild_delete(pool, LEFT, None).await.unwrap();
+    assert_eq!(found(pool).await, [ALSO_LEFT]);
+    assert!(cancel_guild_purge(pool, LEFT, None).await.unwrap());
+    let queue = "SELECT guild_id FROM retention_guild_purge_queue";
+    let notes: Vec<String> = sqlx::query_scalar(queue).fetch_all(pool).await.unwrap();
+    assert!(matches!(&notes[..], [note] if note.starts_with("returned:")));
+    assert_eq!(found(pool).await, [LEFT, ALSO_LEFT]);
+    let after: Vec<String> = sqlx::query_scalar(queue).fetch_all(pool).await.unwrap();
+    assert_eq!(after, notes, "the read changes nothing");
+    db.close().await.unwrap();
+}
+
+/// One server for each way in which a purge finds its rows. The last three have none that
+/// a purge deletes, or only raw captures, which this does not read.
+#[tokio::test]
+async fn every_kind_of_purgeable_row_counts_and_kept_rows_do_not() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    run(
+        pool,
+        "INSERT INTO starboard_starrers (guild_id, source_channel_id, source_message_id, user_id)
+             VALUES (100000000000000001, 1, 1, 1);
+         INSERT INTO lfg_posts (id, guild_id, channel_id, title, starts_at, status, created_by, created_at)
+             VALUES ('lfg', '100000000000000002', '1', 'fixture', now(), 'open', '1', now());
+         INSERT INTO moderation_scheduled_unbans (request_id, guild_id, user_id, execute_at, reason, state, created_at)
+             VALUES ('unban', '100000000000000003', '1', now(), 'fixture', 'completed', now());
+         INSERT INTO scheduled_events (guild_id, event_id, name, starts_at, updated_at) VALUES
+             ('100000000000000004', 'visited', 'fixture', '2026-01-01', '2026-01-01'),
+             ('100000000000000008', 'empty', 'fixture', '2026-01-01', '2026-01-01');
+         INSERT INTO event_voice_presence (event_id, instance, user_id, joined_at)
+             VALUES ('visited', now(), '1', now());
+         INSERT INTO moderation_idempotency (guild_id, idempotency_key, action, request_hash, state, outcome, claimed_at) VALUES
+             ('100000000000000005', 'open', 'ban', 'fixture', 'pending', NULL, now()),
+             ('100000000000000007', 'released', 'ban', 'fixture', 'done', 'operator_released', now());
+         INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
+             VALUES ('VOICE_STATE_UPDATE', '100000000000000009', now(), 'fixture');",
+    )
+    .await;
+    let expected: Vec<_> = (1..=5).map(|n| format!("10000000000000000{n}")).collect();
+    assert_eq!(found(pool).await, expected);
+    db.close().await.unwrap();
+}
+
+/// A table that is locked for good must not keep the read, and its own locks, waiting.
+#[tokio::test]
+async fn a_read_that_cannot_go_on_gives_up() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    member(pool, LEFT).await;
+    let mut migration = pool.begin().await.unwrap();
+    sqlx::query("LOCK TABLE members IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *migration)
+        .await
+        .unwrap();
+    let read = tokio::time::timeout(Duration::from_secs(4), servers(pool)).await;
+    assert!(read.expect("the read ends by itself").is_err());
+    migration.rollback().await.unwrap();
+    assert_eq!(found(pool).await, [LEFT]);
+    db.close().await.unwrap();
+}

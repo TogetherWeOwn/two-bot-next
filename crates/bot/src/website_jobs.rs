@@ -500,6 +500,10 @@ pub async fn serve(
     }
 
     let member_count_cache = voice_cache.clone();
+    registered.extend(crate::retention_unqueued::register(
+        config,
+        Arc::clone(&membership),
+    ));
     if let RetentionRegistration::Active(job, heat) = retention_registration(config, membership) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
@@ -646,6 +650,7 @@ async fn registered_statuses(
         crate::event_social::NAME,
         crate::retention_alerts::NAME,
         crate::member_count::NAME,
+        crate::retention_unqueued::NAME,
     ] {
         if registered.iter().any(|job| job.name == name) {
             names.push(name);

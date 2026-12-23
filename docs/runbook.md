@@ -1991,6 +1991,56 @@ SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id = '<server id
 
 Escalate at once if there is no row.
 
+#### Alert: retention unqueued servers
+
+`two_bot_retention_unqueued_servers` is above 0. It counts servers that the bot is not in,
+that have data a purge would delete, and that have no queued purge. The check runs every
+15 minutes. Two checks that could tell found each of these servers, and the bot was not
+back in between. Most likely Discord never delivered the removal, so nothing deletes the
+data.
+
+**Escalate to the Operator and Privacy & Legal at once, in private.** Nobody knows when
+the bot left, so treat the 72 hours as over. Do not wait for another check, and do not
+look for the server first. Give them the count and the time of the first alert.
+
+Then:
+
+1. Save the bot's log since its last start. Container logs expire after seven days.
+   Every `gateway_missed_events` line and every restart in it is a moment at which a
+   removal can have been lost.
+2. Look for an active [`configured_guild_absent`](#alert-configured-guild-absent). The
+   count includes the configured server.
+3. Let the Operator and Privacy & Legal decide how to find the server. The bot does not
+   write its ID to a log, a metric or an alert. No query for this is approved on
+   production. On staging, use
+   [the absence check](#staging-check-for-servers-the-bot-left) once it is set up.
+4. Once they know the server, follow
+   [a removal that never arrived](#recovery-after-missed-discord-events). That is the only
+   way to queue it.
+
+The count is a suspicion. Do not queue a purge, delete data or change a time because of
+it. Keep server IDs out of issues, pull requests and channels.
+
+| Reading | Meaning |
+| --- | --- |
+| Above 0 | At least this many removals look missed. The alert fires on the first sample. |
+| 0 | The last check knew the answer for every server it found, and no removal looks missed. The alert clears. |
+| No series | Unknown, never 0. No check has ended since the start, one is running, or the last one could not tell. An active alert stays active. |
+
+A check cannot tell while the bot is not connected, while a return is not written yet, or
+if a stored ID is not a Discord ID. It also cannot tell the first time it finds a server,
+because the removal can still be on its way to the queue. A restart forgets what was found
+before, so the count then needs two new checks, about half an hour.
+
+Each check logs `retention_unqueued` with the count, or `None` for unknown. No alert fires
+for a count that stays unknown. If the read itself fails, the line is
+`retention_unqueued_failed`, and `job_consecutive_failures:retention_unqueued` fires after
+three in a row.
+
+The check does not see everything. It runs only while `TWO_RETENTION_MODE` is `execute`.
+It does not read `event_store`, which is the largest table and has no index on the server.
+A server with data in no other table is not counted.
+
 #### Alert: retention alert unrecorded
 
 `two_bot_retention_alert_unrecorded` is 1. The last retention run could not store what
@@ -2084,9 +2134,11 @@ the bot is in. If the purge already ran, the bot cannot bring the data back.
 Escalate.
 
 **A removal that never arrived.** Nothing queues it. For the configured server,
-[an alert](#alert-configured-guild-absent) shows it. For any other server none does. On
-staging, [the absence check](#staging-check-for-servers-the-bot-left) can find it once it
-is set up. Production has no approved check, so nobody notices it there.
+[an alert](#alert-configured-guild-absent) shows it. For any server,
+[the count of unqueued servers](#alert-retention-unqueued-servers) shows that a removal is
+missing, but not which one. On staging,
+[the absence check](#staging-check-for-servers-the-bot-left) can find the server once it
+is set up. Production has no approved way to find it.
 
 1. Confirm that the bot is out. It must be connected and have logged `READY` since
    the removal, and Discord must not list the server for it. An outage is not a
