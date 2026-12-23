@@ -3668,9 +3668,10 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     .expect("newer claim")
     .expect("window free after release");
     assert_eq!(grant.body, "remember this");
+    let nonce = now_millis_for_test().unsigned_abs();
     let refused = runtime
         .executor()
-        .post_sticky("not-a-channel", "text", 1, "stale-unrelated")
+        .post_sticky("not-a-channel", "text", nonce, "stale-unrelated")
         .await
         .expect_err("the channel id is refused before sending");
     let not_posted = refused.not_posted.expect("nothing was sent");

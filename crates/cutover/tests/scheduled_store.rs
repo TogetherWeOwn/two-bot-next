@@ -28,9 +28,10 @@ use two_bot_discord::ActionExecutor;
 async fn refused_post(claim_token: &str) -> NotPosted {
     let _ = two_bot_testsupport::rustls_provider().install_default();
     let nowhere = Some("http://127.0.0.1:9".to_owned());
+    let nonce = two_bot_core::funnel::now_millis_for_test().unsigned_abs();
     ActionExecutor::with_proxy("fixture-token".to_owned(), nowhere)
         .unwrap()
-        .post_sticky("not-a-channel", "text", 1, claim_token)
+        .post_sticky("not-a-channel", "text", nonce, claim_token)
         .await
         .unwrap_err()
         .not_posted
