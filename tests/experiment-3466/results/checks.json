@@ -1,0 +1,20 @@
+[
+{"build": "main", "check": "login", "step": "access granted", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "main", "check": "login", "step": "one privilege revoked", "readyz_status": 200, "verdict": "fail", "operator_exit": 1, "operator_message": "runtime database access: fail; read msg=runtime_database_access in the container logs", "correct": true},
+{"build": "main", "check": "login", "step": "privilege granted again", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "main", "check": "login", "step": "login refused", "readyz_status": 200, "verdict": "unavailable", "operator_exit": 1, "operator_message": "runtime database access could not be checked; read msg=runtime_database_access in the container logs", "correct": true},
+{"build": "main", "check": "login", "step": "login allowed again", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "main", "check": "metrics", "encodings": [null, null], "families": 99, "characters": [87608, 87608], "correct": true},
+{"build": "old", "check": "login", "step": "access granted", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "old", "check": "login", "step": "one privilege revoked", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": false},
+{"build": "old", "check": "login", "step": "privilege granted again", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "old", "check": "login", "step": "login refused", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": false},
+{"build": "old", "check": "login", "step": "login allowed again", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "old", "check": "metrics", "encodings": [null, "gzip"], "families": 99, "characters": [87615, 87615], "correct": true},
+{"build": "new", "check": "login", "step": "access granted", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "new", "check": "login", "step": "one privilege revoked", "readyz_status": 200, "verdict": "fail", "operator_exit": 1, "operator_message": "runtime database access: fail; read msg=runtime_database_access in the container logs", "correct": true},
+{"build": "new", "check": "login", "step": "privilege granted again", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "new", "check": "login", "step": "login refused", "readyz_status": 200, "verdict": "unavailable", "operator_exit": 1, "operator_message": "runtime database access could not be checked; read msg=runtime_database_access in the container logs", "correct": true},
+{"build": "new", "check": "login", "step": "login allowed again", "readyz_status": 200, "verdict": "pass", "operator_exit": 0, "operator_message": "runtime database access: pass", "correct": true},
+{"build": "new", "check": "metrics", "encodings": [null, "gzip"], "families": 99, "characters": [87616, 87616], "correct": true}
+]

@@ -12,6 +12,7 @@ import argparse
 import base64
 import contextlib
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -125,7 +126,7 @@ class Pod:
         name = f"{prefix}-{build}-{index}"
         self.work = work / f"{build}-{index}"
         self.work.mkdir()
-        db = f"pod_{build}_{index}".replace("-", "_")
+        self.database = db = f"pod_{build}_{index}".replace("-", "_")
         database.psql(f"CREATE DATABASE {db} TEMPLATE template_bot", "postgres")
         self.fixture = container(cleanup, name + "-fixture", PYTHON, "python3", "-I", "/fixture.py", options=[
             "--network", "none", "-v", f"{HERE / 'fixture.py'}:/fixture.py:ro", "-v", f"{self.work}:/work",
@@ -160,10 +161,14 @@ class Pod:
             link.settimeout(60)
             link.connect(str(self.work / "control"))
             link.sendall(json.dumps(request).encode() + b"\n")
-            return json.loads(link.makefile().readline())
+            answer = link.makefile().readline()
+        if not answer:
+            raise RuntimeError(f"the fixture of {self.build} {self.index} failed on {request}:\n"
+                               f"{self.logs(self.fixture)[-3000:]}\n{self.logs()[-3000:]}")
+        return json.loads(answer)
 
-    def logs(self):
-        done = subprocess.run(["docker", "logs", self.bot], capture_output=True, check=False)
+    def logs(self, container=None):
+        done = subprocess.run(["docker", "logs", container or self.bot], capture_output=True, check=False)
         return (done.stdout + done.stderr).decode()
 
     def sample(self):
@@ -172,6 +177,8 @@ class Pod:
         stat = (self.cgroup / "cpu.stat").read_text()
         return {"rss_kib": field("Rss"), "anon_kib": field("Anonymous"), "swap_kib": field("Swap"),
                 "cpu_us": int(re.search(r"^usage_usec (\d+)", stat, re.M)[1]),
+                "user_us": int(re.search(r"^user_usec (\d+)", stat, re.M)[1]),
+                "stall_us": int(re.search(r"^some .*total=(\d+)", (self.cgroup / "memory.pressure").read_text(), re.M)[1]),
                 "cgroup_kib": int((self.cgroup / "memory.current").read_text()) // 1024}
 
     def snapshot(self):
@@ -193,13 +200,14 @@ def difference(before, after):
 def window_row(pod, before, after, memory):
     seconds = after["at"] - before["at"]
     count = difference(before["count"], after["count"])
+    per_sample = lambda key: [b[key] - a[key] for a, b in zip([before, *memory], memory)]
     return {
         "build": pod.build, "pod": pod.index, "seconds": round(seconds, 3), "ready_seconds": round(pod.ready_seconds, 3),
-        "cpu_us": after["cpu_us"] - before["cpu_us"], "switches": after["switches"] - before["switches"],
+        "cpu_us": after["cpu_us"] - before["cpu_us"], "user_us": after["user_us"] - before["user_us"], "switches": after["switches"] - before["switches"],
         "threads": after["threads"], "rss_kib": statistics.median(m["rss_kib"] for m in memory),
         "anon_kib": statistics.median(m["anon_kib"] for m in memory),
         "owned_kib": statistics.median(m["anon_kib"] + m["swap_kib"] for m in memory),
-        "cpu_us_per_sample": [b["cpu_us"] - a["cpu_us"] for a, b in zip([before, *memory], memory)],
+        "cpu_us_per_sample": per_sample("cpu_us"), "stall_us_per_sample": per_sample("stall_us"),
         "cgroup_kib": statistics.median(m["cgroup_kib"] for m in memory),
         "wire_bytes": after["lo"]["bytes"] - before["lo"]["bytes"],
         "wire_packets": after["lo"]["packets"] - before["lo"]["packets"],
@@ -229,7 +237,14 @@ def main():
              "fixture": [part for item in args.fixture_env for part in ("-e", item)],
              "limit": ["--cpus", args.cpus] if args.cpus else []}
     prefix = "idle3466-" + secrets.token_hex(3)
-    rows = []
+    result = {"builds": {name: {"bytes": path.stat().st_size, "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                         for name, path in builds.items()},
+              "warmup": args.warmup, "window": args.window, "cpus": args.cpus, "env": extra["env"]}
+
+    def save():
+        text = json.dumps(result, indent=1, sort_keys=True)
+        args.out.write_text(text + "\n") if args.out else print(text)
+
     with tempfile.TemporaryDirectory(prefix="idle3466-", ignore_cleanup_errors=True) as directory, contextlib.ExitStack() as cleanup:
         work = Path(directory)
         work.chmod(0o755)
@@ -243,6 +258,7 @@ def main():
         print(f"{len(pods)} bots ready, warming up {args.warmup:.0f} s", file=sys.stderr, flush=True)
         time.sleep(args.warmup)
         with ThreadPoolExecutor(len(pods)) as pool:
+            load = [os.getloadavg()]
             before = list(pool.map(Pod.snapshot, pods))
             memory = [[] for _ in pods]
             end = time.monotonic() + args.window
@@ -251,11 +267,14 @@ def main():
                 for samples, sample in zip(memory, pool.map(Pod.sample, pods)):
                     samples.append(sample)
             after = list(pool.map(Pod.snapshot, pods))
+            load.append(os.getloadavg())
+        result |= {"load_average": load, "rows": [window_row(*parts) for parts in zip(pods, before, after, memory)]}
+        if args.out:
+            save()  # A failed event check must not lose the window.
         if args.timing_lock:
             lock = cleanup.enter_context(args.timing_lock.open("a"))
             fcntl.flock(lock, fcntl.LOCK_EX)
-        for pod, *rest in zip(pods, before, after, memory):
-            row = window_row(pod, *rest)
+        for pod, row in zip(pods, result["rows"]):
             if pod.build not in args.no_events:
                 row["first_command_ms"] = pod.ask(do="command", name="help")["ms"]
                 row["next_command_ms"] = []
@@ -268,14 +287,10 @@ def main():
                 row["login"] = json.loads(answer["body"])["database_access"]["verdict"]
                 jobs = json.loads(answer["body"]).get("jobs", {})
                 row["failing_jobs"] = sorted(name for name, job in jobs.items() if job["consecutive_failures"])
-            rows.append(row)
             if args.logs:
                 args.logs.mkdir(parents=True, exist_ok=True)
                 (args.logs / f"{pod.build}-{pod.index}.log").write_text(pod.logs())
-    result = {"builds": {name: {"bytes": path.stat().st_size} for name, path in builds.items()},
-              "warmup": args.warmup, "window": args.window, "cpus": args.cpus, "env": extra["env"], "rows": rows}
-    text = json.dumps(result, indent=1, sort_keys=True)
-    args.out.write_text(text + "\n") if args.out else print(text)
+    save()
 
 
 if __name__ == "__main__":
