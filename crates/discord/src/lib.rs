@@ -65,6 +65,8 @@ pub mod realtime_gateway;
 pub mod realtime_member_baseline;
 pub mod realtime_roster;
 #[cfg(feature = "db")]
+pub mod repost;
+#[cfg(feature = "db")]
 pub mod rsvp;
 #[cfg(any(test, feature = "test-support"))]
 pub mod staging_slash_smoke;

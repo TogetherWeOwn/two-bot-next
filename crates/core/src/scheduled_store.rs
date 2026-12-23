@@ -281,35 +281,6 @@ pub async fn begin_scheduled_delivery(
     Ok(result.rows_affected() == 1)
 }
 
-/// Re-queue a claimed occurrence: only the claim holder rewrites the row,
-/// always clearing the claim. `preserve_nonce = true` retains both identity and
-/// any uncertainty fence; it NEVER authorizes another POST of a fenced row.
-/// Pass `false` only after proven no effect or confirmed orphan cleanup.
-pub async fn retry_scheduled(
-    pool: &Pool<Postgres>,
-    guild_id: &str,
-    id: &str,
-    claim_token: &str,
-    next_run_at_iso: &str,
-    preserve_nonce: bool,
-) -> Result<bool, sqlx::Error> {
-    let result = sqlx::query(
-        "UPDATE scheduled_messages
-            SET next_run_at = $4, claim_token = NULL, claimed_at = NULL,
-                occurrence_nonce = CASE WHEN $5 THEN occurrence_nonce ELSE NULL END,
-                delivery_uncertain = CASE WHEN $5 THEN delivery_uncertain ELSE FALSE END
-          WHERE guild_id = $1 AND id = $2 AND claim_token = $3",
-    )
-    .bind(guild_id)
-    .bind(id)
-    .bind(claim_token)
-    .bind(next_run_at_iso)
-    .bind(preserve_nonce)
-    .execute(pool)
-    .await?;
-    Ok(result.rows_affected() > 0)
-}
-
 /// Insert or replace a scheduled-message definition (legacy `putScheduled`
 /// upsert). Like legacy, a replace clears any live claim and nonce — the old
 /// occurrence is cancelled by definition — and preserves the original

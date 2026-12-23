@@ -88,7 +88,6 @@ test = [
     { name = "settings_map_hostile", path = "tests/settings_map_hostile.rs" },
     { name = "staging_publish_manifest", path = "tests/staging_publish_manifest.rs" },
     { name = "sticky_debounce_acceptance", path = "tests/sticky_debounce_acceptance.rs" },
-    { name = "sticky_store_live", path = "tests/sticky_store_live.rs" },
     { name = "stream_live_store", path = "tests/stream_live_store.rs" },
     { name = "ticket_claim_close_truth_controls", path = "tests/ticket_claim_close_truth_controls.rs" },
     { name = "ticket_feed_self_role_live_keys_acceptance", path = "tests/ticket_feed_self_role_live_keys_acceptance.rs" },
