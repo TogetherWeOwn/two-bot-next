@@ -19,7 +19,7 @@ enum Rule {
     /// Last Sunday of March to the last Sunday of October, 01:00 UTC.
     Europe,
     /// [`Rule::UnitedStates`] until the 2026-11-01 change, then permanent
-    /// daylight time (British Columbia and Alberta, tzdata 2026c).
+    /// daylight time (British Columbia, Alberta and Manitoba, tzdata 2026f).
     UnitedStatesThenPermanentDaylight,
     /// First Sunday of October 02:00 standard to the first Sunday of April
     /// 03:00 daylight (southern hemisphere).
@@ -35,7 +35,11 @@ const ZONES: &[(&str, i32, Rule)] = &[
     ("America/Detroit", -300, Rule::UnitedStates),
     ("America/Toronto", -300, Rule::UnitedStates),
     ("America/Chicago", -360, Rule::UnitedStates),
-    ("America/Winnipeg", -360, Rule::UnitedStates),
+    (
+        "America/Winnipeg",
+        -360,
+        Rule::UnitedStatesThenPermanentDaylight,
+    ),
     ("America/Denver", -420, Rule::UnitedStates),
     (
         "America/Edmonton",
