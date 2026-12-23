@@ -2998,6 +2998,8 @@ Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A n
 
 No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
 
+If another call of the bot has the send lane, an opening waits up to 6 seconds before each of its calls. It sends nothing after that. Without a channel it gives its reservation up. With a channel it deletes the channel as soon as the lane is free. An opening that was undone starts no cooldown, so the member can press again at once.
+
 ### Before migration 0514 and any rollback past it
 
 A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails, the [rollback job](production-deploy.md#recovery) can put back the Worker version and the container image that served before, without asking anyone. That is an old build, and the migration stays. The job does not recover from every failure, so check what production serves after a failed deploy. A release that adds `0514` may therefore go out only while a rollback would be safe.
