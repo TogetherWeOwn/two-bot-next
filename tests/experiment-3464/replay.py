@@ -255,9 +255,11 @@ class Replay:
                 sequence = connection.dispatch(*event)
                 for _ in range(copies - 1):
                     connection.dispatch(*event, **({"seq": sequence} if kind == "resume" else {}))
-            # Batched kinds save the cursor only at their next flush, so do not insist here.
-            self.settle([c for _, c in self.connections], timeout=0.5)
-            self.quiet(roles, event[0] in ("GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE"))
+            # Batched kinds save the cursor only at their next flush, so do not insist for them. A join must be
+            # saved before the leave goes out: nobody is welcomed after they left.
+            members = event[0] in ("GUILD_MEMBER_ADD", "GUILD_MEMBER_REMOVE")
+            self.settle([c for _, c in self.connections], timeout=15 if members else 0.5)
+            self.quiet(roles, members)
 
         held = [case for case in self.cases if case.hold]
         for case in held:

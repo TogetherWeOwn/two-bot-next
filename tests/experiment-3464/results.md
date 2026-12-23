@@ -3,16 +3,16 @@
 
 ### Delivered twice, compared with once
 
-| Delivery | Compared with | Events affected, of 81 | Doubled | Lost | Changed |
+| Delivery | Compared with | Events affected, of 82 | Doubled | Lost | Changed |
 |---|---|---|---|---|---|
 | once again | once | 0 | 0 | 0 | 0 |
 | resume | once | 0 | 0 | 0 | 0 |
-| back to back | once | 68 | 70 to 71 | 0 | 0 |
-| later | once | 70 | 80 | 0 | 0 |
-| restart | once | 71 | 83 | 0 | 1 |
-| two bots | once | 69 | 93 to 94 | 0 | 0 |
-| real repeat, back to back | real repeat | 69 | 198 | 1 | 0 |
-| real repeat, two bots | real repeat | 71 to 72 | 201 | 1 to 3 | 0 |
+| back to back | once | 71 | 74 | 1 to 2 | 0 to 1 |
+| later | once | 71 | 81 | 0 | 0 |
+| restart | once | 72 | 84 | 0 | 1 |
+| two bots | once | 70 | 106 to 112 | 0 | 0 |
+| real repeat, back to back | real repeat | 70 | 202 to 203 | 0 | 0 to 2 |
+| real repeat, two bots | real repeat | 70 | 230 to 237 | 0 | 0 to 1 |
 
 ### By event
 
@@ -23,6 +23,7 @@
 | member updated | doubled: event_store GUILD_MEMBER_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | message edited | doubled: event_store MESSAGE_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | message edited without a time | doubled: event_store MESSAGE_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| message deleted | doubled: event_store MESSAGE_DELETE | back to back, later, restart, two bots, real repeat, two bots |
 | messages bulk deleted | doubled: event_store MESSAGE_DELETE_BULK | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | reaction added | doubled: event_store MESSAGE_REACTION_ADD; doubled: event_store MESSAGE_REACTION_REMOVE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | reaction removed | doubled: event_store MESSAGE_REACTION_ADD; doubled: event_store MESSAGE_REACTION_REMOVE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
@@ -76,27 +77,26 @@
 | stage opened | doubled: event_store STAGE_INSTANCE_CREATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | stage updated | doubled: event_store STAGE_INSTANCE_CREATE; doubled: event_store STAGE_INSTANCE_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | stage closed | doubled: event_store STAGE_INSTANCE_DELETE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
-| voice joined | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
-| voice left | doubled: event_store VOICE_STATE_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
-| voice left after a minute | doubled: event_store VOICE_STATE_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
-| voice moved | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
-| own room requested | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| voice joined | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| voice left | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| voice left after a minute | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| voice moved | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| own room requested | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | voice status set | doubled: event_store VOICE_CHANNEL_STATUS_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | voice effect sent | doubled: event_store VOICE_CHANNEL_EFFECT_SEND | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | presence changed | doubled: event_store PRESENCE_UPDATE; doubled: event_store VOICE_STATE_UPDATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | typing | doubled: event_store TYPING_START_ROLLUP | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| typing, older second last | doubled: event_store MESSAGE_REACTION_ADD; doubled: event_store TYPING_START_ROLLUP | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| ticket opened | changed: Discord POST /guilds/guild/channels; changed: tickets; doubled: Discord PATCH /webhooks/bot/token079.interaction1/messages/@original; doubled: Discord PATCH /webhooks/bot/token079.interaction2/messages/@original; lost: Discord POST /guilds/guild/channels | back to back, restart, real repeat, back to back |
 | server unavailable and back | doubled: event_store GUILD_CREATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
-| message in a sticky channel | doubled: Discord DELETE /channels/sticky/messages/<new id>; doubled: Discord POST /channels/sticky/messages; doubled: automation_audit_log sticky.run; lost: events second_message | later, restart, real repeat, two bots |
-| message deleted | doubled: event_store MESSAGE_DELETE | later, restart, two bots, real repeat, two bots |
+| message in a sticky channel | doubled: Discord DELETE /channels/sticky/messages/<new id>; doubled: Discord POST /channels/sticky/messages; doubled: automation_audit_log sticky.run | later, restart, real repeat, back to back |
 | (shared) | doubled: Discord DELETE /channels/<new id>; doubled: event_store INVITE_DELETE | later, restart |
-| ticket opened | changed: tickets; doubled: Discord PATCH /webhooks/bot/token078.interaction1/messages/@original; lost: Discord POST /interactions/078.interaction2/token078.interaction2/callback | restart, real repeat, back to back, real repeat, two bots |
-| short message sent | lost: events second_message | real repeat, two bots |
 
 ### Real repeats that leave no second effect
 
 | Event | Why |
 |---|---|
-| voice left after a minute | voice XP has a 60 second cooldown; the short voice cases cover a real second visit |
+| ticket opened | one open ticket for each member, so the second request is refused |
 | command permissions changed |  |
 | bot user updated |  |
 | server unavailable and back | sent again after an outage; the roster is merged, not added |
@@ -105,16 +105,16 @@
 
 ### Delivered twice, compared with once
 
-| Delivery | Compared with | Events affected, of 81 | Doubled | Lost | Changed |
+| Delivery | Compared with | Events affected, of 82 | Doubled | Lost | Changed |
 |---|---|---|---|---|---|
 | once again | once | 0 | 0 | 0 | 0 |
 | resume | once | 0 | 0 | 0 | 0 |
-| back to back | once | 12 | 12 | 0 | 0 |
+| back to back | once | 12 to 13 | 12 to 13 | 0 to 2 | 0 |
 | later | once | 15 | 19 | 0 | 0 |
-| restart | once | 20 | 27 | 0 | 1 |
-| two bots | once | 18 | 22 to 23 | 0 | 0 |
-| real repeat, back to back | real repeat | 13 to 14 | 29 | 0 to 1 | 0 |
-| real repeat, two bots | real repeat | 21 to 23 | 49 to 50 | 2 to 4 | 0 |
+| restart | once | 22 | 29 | 0 | 1 |
+| two bots | once | 20 | 42 to 44 | 0 | 0 |
+| real repeat, back to back | real repeat | 14 | 30 to 31 | 0 | 0 to 2 |
+| real repeat, two bots | real repeat | 22 to 23 | 83 to 84 | 1 to 2 | 0 |
 
 ### By event
 
@@ -132,27 +132,24 @@
 | filter rule blocked a message | doubled: event_store AUTO_MODERATION_ACTION_EXECUTION | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | voice effect sent | doubled: event_store VOICE_CHANNEL_EFFECT_SEND | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
 | server unavailable and back | doubled: event_store GUILD_CREATE | back to back, later, restart, two bots, real repeat, back to back, real repeat, two bots |
+| ticket opened | changed: tickets; doubled: Discord PATCH /webhooks/bot/token079.interaction1/messages/@original; lost: Discord POST /guilds/guild/channels; lost: Discord POST /interactions/079.interaction2/token079.interaction2/callback; lost: tickets | back to back, restart, real repeat, back to back, real repeat, two bots |
 | message in a sticky channel | doubled: Discord DELETE /channels/sticky/messages/<new id>; doubled: Discord POST /channels/sticky/messages; doubled: automation_audit_log sticky.run | later, restart |
-| voice moved | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | later, restart, two bots, real repeat, two bots |
-| own room requested | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | later, restart, two bots, real repeat, two bots |
-| voice joined | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | restart, two bots, real repeat, two bots |
-| voice left | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | restart, two bots, real repeat, two bots |
-| voice left after a minute | doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end | restart, two bots, real repeat, two bots |
-| ticket opened | changed: tickets; lost: Discord POST /interactions/078.interaction2/token078.interaction2/callback | restart, real repeat, back to back, real repeat, two bots |
+| voice moved | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | later, restart, two bots, real repeat, two bots |
+| own room requested | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | later, restart, two bots, real repeat, two bots |
+| voice joined | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | restart, two bots, real repeat, two bots |
+| voice left | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | restart, two bots, real repeat, two bots |
+| voice left after a minute | doubled: community_facts voice_session_ended; doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_end; doubled: events voice_session_start | restart, two bots, real repeat, two bots |
+| typing | doubled: event_store TYPING_START_ROLLUP | restart, two bots, real repeat, two bots |
+| typing, older second last | doubled: event_store TYPING_START_ROLLUP | restart, two bots, real repeat, two bots |
 | (shared) | doubled: Discord DELETE /channels/<new id> | restart |
-| presence changed | doubled: event_store VOICE_STATE_UPDATE | two bots, real repeat, two bots |
+| presence changed | doubled: community_facts voice_session_started; doubled: event_store VOICE_STATE_UPDATE; doubled: events voice_session_start | two bots, real repeat, two bots |
 | reaction added again after a clear | doubled: event_store MESSAGE_REACTION_ADD | real repeat, back to back, real repeat, two bots |
-| message deleted | lost: events second_message | real repeat, two bots |
-| messages bulk deleted | lost: events third_message | real repeat, two bots |
-| short message sent | lost: events second_message | real repeat, two bots |
-| custom command | doubled: Discord POST /channels/command/messages; doubled: automation_audit_log command.run; doubled: automation_audit_log command.text_attempt; lost: events second_message | real repeat, two bots |
+| message sent | lost: events second_message | real repeat, two bots |
 
 ### Real repeats that leave no second effect
 
 | Event | Why |
 |---|---|
-| voice left after a minute | voice XP has a 60 second cooldown; the short voice cases cover a real second visit |
-| ticket opened | one open ticket for each member, so the second request is refused |
 | command permissions changed |  |
 | bot user updated |  |
 | server unavailable and back | sent again after an outage; the roster is merged, not added |
@@ -161,13 +158,13 @@
 
 ### Totals
 
-| Delivery | Compared with | Events affected, of 81 | Doubled | Lost | Changed |
+| Delivery | Compared with | Events affected, of 82 | Doubled | Lost | Changed |
 |---|---|---|---|---|---|
 | once | before | 0 | 0 | 0 | 0 |
-| real repeat | before | 0 to 1 | 0 | 0 to 1 | 0 |
+| real repeat | before | 0 to 1 | 0 to 1 | 0 | 0 |
 
 ### By event
 
 | Event | What doubled, was lost or changed | In |
 |---|---|---|
-| ticket opened | lost: Discord POST /interactions/078.interaction2/token078.interaction2/callback | real repeat |
+| ticket opened | doubled: Discord POST /interactions/079.interaction2/token079.interaction2/callback | real repeat |
