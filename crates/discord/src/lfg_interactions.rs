@@ -345,12 +345,7 @@ impl LfgInteractions {
                 }
                 if post.status != LfgStatus::Open {
                     if post.message_id.is_none() && bot_user_id != 0 {
-                        if let Some(message_id) = executor
-                            .recover_message_by_nonce(
-                                &post.channel_id,
-                                &lfg::lfg_nonce(&id),
-                                bot_user_id,
-                            )
+                        if let Some(message_id) = find_card(executor, &post, bot_user_id)
                             .await
                             .map_err(|_| LfgError::Uncertain)?
                         {
@@ -376,8 +371,7 @@ impl LfgInteractions {
                     let recovered = if fresh {
                         None
                     } else {
-                        executor
-                            .recover_message_by_nonce(&post.channel_id, &nonce, bot_user_id)
+                        find_card(executor, &post, bot_user_id)
                             .await
                             .map_err(|_| LfgError::Uncertain)?
                     };
@@ -403,15 +397,12 @@ impl LfgInteractions {
                                             "accepted message missing id".into(),
                                         )
                                     });
-                                    let recovered = if error.is_safe_pre_mutation() {
+                                    let never_sent = error.is_safe_pre_mutation()
+                                        || error.is_admission_blocked();
+                                    let recovered = if never_sent {
                                         None
                                     } else {
-                                        executor
-                                            .recover_message_by_nonce(
-                                                &post.channel_id,
-                                                &nonce,
-                                                bot_user_id,
-                                            )
+                                        find_card(executor, &post, bot_user_id)
                                             .await
                                             .map_err(|_| LfgError::Uncertain)?
                                     };
@@ -772,17 +763,19 @@ impl LfgInteractions {
         }
         let mut unrecovered = false;
         if post.message_id.is_none() {
-            match executor
-                .recover_message_by_nonce(&post.channel_id, &lfg::lfg_nonce(id), bot_user_id)
-                .await
-            {
+            match find_card(executor, &post, bot_user_id).await {
                 Ok(Some(message_id)) => {
                     store::save_lfg_message_id(&self.pool, guild_id, id, &message_id).await?;
                 }
                 Ok(None) => unrecovered = true,
-                Err(_) => {
+                Err(DiscordError::Rejected(_)) => {
                     unrecovered = true;
-                    lifecycle_warning("lfg orphan recovery unreadable; closing retained row");
+                    lifecycle_warning("lfg orphan recovery refused; closing retained row");
+                }
+                // The card may be live, so keep the row until a read answers.
+                Err(error) if !expired => return Err(error.into()),
+                Err(_) => {
+                    lifecycle_warning("lfg orphan recovery unreadable; closing expired row");
                 }
             }
         }
@@ -891,7 +884,7 @@ impl LfgInteractions {
         let signups = store::list_lfg_signups(&self.pool, id).await?;
         let payload = message_payload(&post, &roles, &signups);
         executor
-            .edit_message_with_components(
+            .edit_own_message(
                 &post.channel_id,
                 message_id,
                 payload["content"].as_str().unwrap_or_default(),
@@ -938,6 +931,28 @@ impl LfgInteractions {
         .await?;
         Ok(())
     }
+}
+
+/// The message of a post whose id was never saved, by its role menu.
+async fn find_card(
+    executor: &ActionExecutor,
+    post: &LfgPost,
+    bot_user_id: u64,
+) -> Result<Option<String>, DiscordError> {
+    let created_at = time::OffsetDateTime::parse(
+        &post.created_at,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .map_err(|_| DiscordError::Unavailable("invalid saved LFG timestamp".into()))?;
+    executor
+        .find_own_card(
+            &post.channel_id,
+            bot_user_id,
+            created_at,
+            &lfg::lfg_custom_id(&post.id),
+            &lfg::lfg_nonce(&post.id),
+        )
+        .await
 }
 
 fn lifecycle_warning(message: &'static str) {

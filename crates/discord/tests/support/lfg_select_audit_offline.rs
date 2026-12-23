@@ -17,10 +17,15 @@ pub struct Error;
 pub enum DiscordError {
     #[error("offline Discord unavailable")]
     Unavailable(String),
+    #[error("offline Discord refusal")]
+    Rejected(String),
 }
 
 impl DiscordError {
     pub fn is_safe_pre_mutation(&self) -> bool {
+        false
+    }
+    pub fn is_admission_blocked(&self) -> bool {
         false
     }
 }
@@ -658,7 +663,7 @@ impl ActionExecutor {
     pub fn with_proxy(_token: String, _proxy: Option<String>) -> Result<Self, DiscordError> {
         Ok(Self::default())
     }
-    pub async fn edit_message_with_components(
+    pub async fn edit_own_message(
         &self,
         channel: &str,
         message: &str,
@@ -685,11 +690,13 @@ impl ActionExecutor {
     ) -> crate::CloseRefreshEdit {
         panic!("close repair is outside this offline acceptance slice")
     }
-    pub async fn recover_message_by_nonce(
+    pub async fn find_own_card(
         &self,
         _channel: &str,
-        _nonce: &str,
         _bot: u64,
+        _since: time::OffsetDateTime,
+        _custom_id: &str,
+        _nonce: &str,
     ) -> Result<Option<String>, DiscordError> {
         panic!("create is outside this offline acceptance slice")
     }

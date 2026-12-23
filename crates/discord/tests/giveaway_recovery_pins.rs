@@ -19,7 +19,7 @@ mod common;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 
 use common::{MockRest, RestRequest, ScriptedResponse};
@@ -30,7 +30,9 @@ use two_bot_core::{
     commands::PERM_MANAGE_GUILD, giveaway_store, ClassifierConfig, InteractionRouter, RouterGates,
 };
 use two_bot_discord::{
-    giveaway::GiveawayJobError, interactions::InteractionRuntime, ActionExecutor,
+    giveaway::{GiveawayJobError, GiveawayRuntime},
+    interactions::InteractionRuntime,
+    ActionExecutor,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -695,5 +697,93 @@ async fn announce_skips_a_pending_entry_message() {
         }),
         "the winners post is delivered for a pending row"
     );
+    fixture.close().await;
+}
+
+/// A stop between Discord accepting the entry message and the save of its id
+/// leaves a button that refuses everyone. The bot looks for that message, and
+/// it never posts a second one, whatever Discord lets it read.
+#[tokio::test]
+async fn a_lost_entry_message_is_attached_or_left_to_staff() {
+    let Some(fixture) = pool().await else {
+        return;
+    };
+    let card = |gid: &str, author: &str| {
+        json!([{
+            "id": "700", "channel_id": CHANNEL, "author": {"id": author},
+            "components": [{"type": 1, "components": [
+                {"type": 2, "custom_id": format!("gw:{gid}")}
+            ]}],
+        }])
+    };
+    // What Discord answers, and the saved message after that.
+    let cases = [
+        ("found", "700"),
+        ("someone else's copy", "pending"),
+        ("no Read Message History", "pending"),
+        ("no View Channel", "pending"),
+        ("outage", "pending"),
+    ];
+    for (number, (case, saved)) in (701..).zip(cases) {
+        let answers = Arc::new(Mutex::new(ScriptedResponse::status(503)));
+        let history = Arc::clone(&answers);
+        let mock = MockRest::with_responder(move |request: &RestRequest| {
+            if request.path.contains("/interactions/") {
+                ScriptedResponse::status(204)
+            } else if request.path.ends_with("/users/@me") {
+                ScriptedResponse::json(200, json!({"id": "99", "bot": true}))
+            } else if request.method == "GET" {
+                history.lock().unwrap().clone()
+            } else {
+                ScriptedResponse::json(200, json!({"id": "99"}))
+            }
+        })
+        .await;
+        let giveaways = GiveawayRuntime::new(fixture.pool().clone(), executor(&mock));
+        let gid = create_giveaway(fixture.pool(), &mock, number, case, 60, 1).await;
+        sqlx::query(
+            "UPDATE giveaways SET message_id = 'pending', created_at = now() - interval '3 minutes'
+              WHERE guild_id = $1 AND id = $2",
+        )
+        .bind(GUILD)
+        .bind(&gid)
+        .execute(fixture.pool())
+        .await
+        .expect("stop before the save");
+        *answers.lock().unwrap() = match case {
+            "found" => ScriptedResponse::json(200, card(&gid, "99")),
+            "someone else's copy" => ScriptedResponse::json(200, card(&gid, "98")),
+            "no Read Message History" => ScriptedResponse::json(200, json!([])),
+            "no View Channel" => ScriptedResponse::status(403),
+            _ => ScriptedResponse::status(503),
+        };
+
+        let look = giveaways.refresh(GUILD).await;
+        assert_eq!(look.is_err(), case == "outage", "{case}: {look:?}");
+        let _ = giveaways.refresh(GUILD).await;
+        let row = giveaway_row(fixture.pool(), &gid).await;
+        assert_eq!(row.message_id, saved, "{case}");
+        let looks = |request: &&RestRequest| {
+            request.method == "GET" && request.path.starts_with(&channel_path())
+        };
+        let count = mock.requests().iter().filter(looks).count();
+        assert_eq!(count, if case == "outage" { 2 } else { 1 }, "{case}");
+
+        *answers.lock().unwrap() = ScriptedResponse::json(200, card(&gid, "99"));
+        let _ = giveaways.refresh(GUILD).await;
+        let row = giveaway_row(fixture.pool(), &gid).await;
+        let found = matches!(case, "found" | "outage");
+        assert_eq!(row.message_id == "700", found, "{case}: after an answer");
+        let posts = mock
+            .requests()
+            .iter()
+            .filter(|request| request.method == "POST" && request.path == channel_path())
+            .count();
+        assert_eq!(posts, 1, "{case}: only the create posts");
+        sqlx::query("DELETE FROM giveaways")
+            .execute(fixture.pool())
+            .await
+            .expect("next case");
+    }
     fixture.close().await;
 }
