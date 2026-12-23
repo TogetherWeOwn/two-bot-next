@@ -6,7 +6,9 @@ use two_bot_core::{gateway_funnel::FunnelBatch, gateway_session::GatewaySession}
 use two_bot_cutover::{
     deletion_intake::request_member_deletion,
     gateway_session::{GatewayCapture, GatewaySessionStore},
-    guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture},
+    guild_dispatch_capture::{
+        event_identity::EventIdentity, is_activity, ActivityRow, GuildDispatchCapture,
+    },
     privacy::{opt_out_member, set_analytics_settings},
     retention::{fulfill_user_deletion, run_retention, RetentionMode},
     rollback_delta::report,
@@ -396,6 +398,96 @@ async fn events_that_cannot_be_told_apart_are_all_kept() {
         );
         feed(&store, &[frame.clone(), frame], &mut cursor).await;
         assert_eq!(stored(&pool, "WEBHOOKS_UPDATE").await, 2);
+    })
+    .await;
+}
+
+const AUTOMOD: &str = "AUTO_MODERATION_ACTION_EXECUTION";
+
+/// Commits each AutoMod action under the next sequence and returns the row count after each.
+async fn automod_rows(pool: &PgPool, session_id: &str, actions: &[Value]) -> Vec<i64> {
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+    let mut cursor = session(session_id, 0, now_ms());
+    let mut rows = Vec::new();
+    for action in actions {
+        let frame = (AUTOMOD.into(), action.clone(), None, json!({}));
+        feed(&store, &[frame], &mut cursor).await;
+        rows.push(stored(pool, AUTOMOD).await);
+    }
+    rows
+}
+
+/// An AutoMod action with the fields in `changed` set, by their path in the payload.
+fn automod(changed: &[(&str, Value)]) -> Value {
+    let mut action = json!({
+        "message_id": "400000000000000001", "rule_id": "7", "rule_trigger_type": 1,
+        "action": {"type": 1, "metadata": {"custom_message": "made up notice"}},
+        "user_id": MEMBER, "channel_id": CHANNEL, "alert_system_message_id": null,
+        "content": "alpha beta", "matched_content": "alpha", "matched_keyword": "alpha",
+    });
+    for (path, value) in changed {
+        *action.pointer_mut(path).unwrap() = value.clone();
+    }
+    action
+}
+
+/// The key of a stored row holds its identity, so no text may change it.
+#[tokio::test]
+async fn automod_text_is_not_part_of_the_stored_identity() {
+    with_fixture(|pool| async move {
+        let actions = [
+            automod(&[]),
+            automod(&[("/content", json!("alpha beta gamma"))]),
+            automod(&[
+                ("/content", json!("alpha beta gamma")),
+                ("/matched_content", json!("beta")),
+            ]),
+            automod(&[("/matched_keyword", json!("b*"))]),
+            automod(&[("/action/metadata/custom_message", json!("another notice"))]),
+        ];
+        let rows = automod_rows(&pool, "sentinel-automod-text", &actions).await;
+        assert_eq!(rows, [1; 5]);
+        let identity = EventIdentity::of(AUTOMOD, &actions[0]).unwrap();
+        for action in &actions {
+            assert_eq!(EventIdentity::of(AUTOMOD, action).as_ref(), Some(&identity));
+        }
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn different_automod_actions_are_all_kept() {
+    with_fixture(|pool| async move {
+        let different = [
+            automod(&[]),
+            automod(&[("/message_id", json!("400000000000000002"))]),
+            automod(&[("/rule_id", json!("8"))]),
+            automod(&[("/action/type", json!(3))]),
+            automod(&[("/alert_system_message_id", json!("400000000000000003"))]),
+        ];
+        let twice: Vec<_> = different
+            .iter()
+            .flat_map(|action| [action.clone(), action.clone()])
+            .collect();
+        let rows = automod_rows(&pool, "sentinel-automod-different", &twice).await;
+        assert_eq!(rows, [1, 1, 2, 2, 3, 3, 4, 4, 5, 5]);
+    })
+    .await;
+}
+
+/// A blocked message has no ID, and a member can be blocked twice for the same words.
+#[tokio::test]
+async fn automod_actions_without_a_message_id_are_all_kept() {
+    with_fixture(|pool| async move {
+        let blocked = automod(&[("/message_id", json!(null))]);
+        assert_eq!(EventIdentity::of(AUTOMOD, &blocked), None);
+        let rows = automod_rows(
+            &pool,
+            "sentinel-automod-blocked",
+            &[blocked.clone(), blocked],
+        )
+        .await;
+        assert_eq!(rows, [1, 2]);
     })
     .await;
 }
