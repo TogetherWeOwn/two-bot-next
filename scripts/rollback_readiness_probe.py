@@ -53,13 +53,11 @@ READYZ_STATES = ("ready", "starting", "down")
 READYZ_REQUIRED = ("process", "gateway", "database", "token_invalid")
 READYZ_ALLOWED = frozenset({"process", "gateway", "database", "token_invalid"})
 READYZ_PARKED = {"gateway": ("down", "starting")}
-# Sequences of tables that backups exclude. Restore never moves them: an in-place
-# restore keeps the position, but a fresh target counts from the start again. The
-# value says whether an id is visible outside the database, so must not be reused.
-EXCLUDED_SEQUENCES = {
+# Sequences of tables that backups exclude. A fresh restore target restarts them.
+EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
     ("gateway_onboarding_jobs", "id"): False,
-    ("music_favorites", "id"): True,  # hashed into the music Worker's candidate_version
-    ("music_playlists", "id"): True,  # members type it into /music playlist
+    ("music_favorites", "id"): True,
+    ("music_playlists", "id"): True,
 }
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
 # guild_settings_version_seq (guarded by to_regclass), mirroring the restore
@@ -284,7 +282,8 @@ def load_live_sequences(path):
         if (not isinstance(row, dict)
                 or not all(isinstance(row.get(k), str) for k in ("table", "column", "sequence"))
                 or not isinstance(row.get("readable"), bool)
-                or not (row.get("last_value") is None or is_int(row["last_value"], low=-I64_MAX - 1))):
+                or "last_value" not in row
+                or not (row["last_value"] is None or is_int(row["last_value"], low=-I64_MAX - 1))):
             raise ProbeError(f"{path} row {row!r:.80} does not match the SEQUENCES_QUERY shape")
     if not rows:
         raise ProbeError("live query returned no sequences: wrong database, schema or role")
@@ -322,11 +321,11 @@ def check_sequences(manifest, rows):
         if not modern:
             mark = legacy.get(key[0], manifest["eventsSequence"] if key == ("events", "id") else None)
         excluded = row["table"] not in tables
-        if excluded and key not in EXCLUDED_SEQUENCES:
+        if excluded and key not in EXCLUDED_ID_USED_OUTSIDE_DATABASE:
             problems.append(f"{where} (table not in the backup)")
         elif not row["readable"]:
             problems.append(f"{where} (no SELECT/USAGE on {row['sequence']})")
-        elif excluded and EXCLUDED_SEQUENCES[key] and row["last_value"] is not None:
+        elif excluded and EXCLUDED_ID_USED_OUTSIDE_DATABASE[key] and row["last_value"] is not None:
             problems.append(f"{where} (live {row['last_value']}, not in the backup, a fresh target would reuse ids)")
         elif excluded:
             exempt.append(where)

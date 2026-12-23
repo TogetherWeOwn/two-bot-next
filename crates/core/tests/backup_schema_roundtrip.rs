@@ -893,7 +893,7 @@ fn readiness_probe(arguments: &[&std::ffi::OsStr]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// The probe's `sequences` line for the archive in `directory` and every live sequence.
+/// The probe's `sequences` line for the archive in `directory` and its own live query.
 async fn sequences_verdict(pool: &PgPool, directory: &ArchiveDirectory) -> String {
     let query = readiness_probe(&["--print-sequences-query".as_ref()]);
     let live: String = sqlx::query_scalar(audited(format!(
