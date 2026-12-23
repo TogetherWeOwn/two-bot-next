@@ -346,7 +346,6 @@ fn assert_no_success_markers(content: &str) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_games_menu_opens_privately_with_current_role_defaults() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -397,7 +396,6 @@ async fn reopen_games_menu_opens_privately_with_current_role_defaults() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_games_rereads_roles_on_every_open() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -447,7 +445,6 @@ async fn reopen_games_rereads_roles_on_every_open() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_malformed_options_name_both_choices() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -496,7 +493,6 @@ async fn reopen_malformed_options_name_both_choices() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_unconfirmed_ack_never_retries_and_claims_nothing() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -538,7 +534,6 @@ async fn reopen_unconfirmed_ack_never_retries_and_claims_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_then_existing_game_selection_reuses_the_picker_path() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -589,7 +584,6 @@ async fn reopen_then_existing_game_selection_reuses_the_picker_path() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_wrong_guild_stays_silent_control() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -616,7 +610,6 @@ async fn reopen_wrong_guild_stays_silent_control() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn reopen_bot_and_memberless_invocations_stay_silent_control() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -648,7 +641,6 @@ async fn reopen_bot_and_memberless_invocations_stay_silent_control() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn existing_game_selection_still_grants_and_records_control() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

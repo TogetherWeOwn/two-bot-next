@@ -81,7 +81,6 @@ fn last_reply(mock: &MockRest) -> String {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_member_connect_deny_withholds_link_and_route_fact() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -131,7 +130,6 @@ async fn onboarding_session_join_voice_member_connect_deny_withholds_link_and_ro
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_everyone_connect_deny_still_routes_text_pick() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -168,7 +166,6 @@ async fn onboarding_session_join_voice_everyone_connect_deny_still_routes_text_p
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_role_connect_allow_routes() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {
@@ -198,7 +195,6 @@ async fn onboarding_session_join_voice_role_connect_allow_routes() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_session_join_voice_view_deny_withholds_link_and_route_fact() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

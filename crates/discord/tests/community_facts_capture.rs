@@ -142,7 +142,6 @@ impl Fixture {
 /// carrying its invite attribution; a redelivered burst dedupes to zero, and
 /// a bot join is captured as `bot`.
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn member_join_drains_one_fact_and_dedupes_repeats() {
     let fx = Fixture::new().await;
 

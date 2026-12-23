@@ -49,7 +49,6 @@ async fn assert_unknown_fences_restart(db: &TestDatabase, mock: &MockDiscord) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_action_uncertain_status_and_invalid_receipts_keep_cross_pool_fence() {
     for (status, body) in [
         (500, r#"{"message":"uncertain"}"#),
@@ -82,7 +81,6 @@ async fn admission_action_uncertain_status_and_invalid_receipts_keep_cross_pool_
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_valid_mutation_receipts_release_for_other_transports() {
     let db = database().await;
     let mock = MockDiscord::start(Reply::success()).await;
@@ -122,7 +120,6 @@ async fn admission_valid_mutation_receipts_release_for_other_transports() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_read_only_complete_5xx_does_not_hold_mutation_lane() {
     let db = database().await;
     let mock = MockDiscord::start(Reply::new(500, "unavailable")).await;
@@ -157,7 +154,6 @@ async fn admission_read_only_complete_5xx_does_not_hold_mutation_lane() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_caller_authorization_cannot_bypass_another_tokens_held_lane() {
     let db = database().await;
     let mock = MockDiscord::start(Reply::success()).await;

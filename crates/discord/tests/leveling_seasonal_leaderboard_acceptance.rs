@@ -34,7 +34,7 @@
 //! Run (disposable test DB only):
 //! TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_local \
 //! python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db \
-//!   --test leveling_seasonal_leaderboard_acceptance -- --ignored --test-threads=1
+//!   --test leveling_seasonal_leaderboard_acceptance -- --test-threads=1
 #[path = "support/rest_capture.rs"]
 mod rest_capture;
 
@@ -204,7 +204,6 @@ fn entry(member_id: u64, seasonal_xp: u64, rank: u64) -> LeaderboardEntry {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn routed_leaderboard_ranks_current_season_not_lifetime_or_prior_season() {
     let db = TestDb::new().await;
     let current = current_season();
@@ -255,7 +254,6 @@ async fn routed_leaderboard_ranks_current_season_not_lifetime_or_prior_season() 
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn routed_leaderboard_empty_current_season_never_falls_back_to_lifetime() {
     let db = TestDb::new().await;
     let current = current_season();
@@ -293,7 +291,6 @@ async fn routed_leaderboard_empty_current_season_never_falls_back_to_lifetime() 
 /// passing after the seasonal switch. `/rank` stays lifetime-based, and the
 /// guild fence still refuses foreign-guild leveling interactions.
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn routed_rank_stays_lifetime_and_foreign_guild_stays_fenced() {
     let db = TestDb::new().await;
     let current = current_season();

@@ -26,7 +26,10 @@ fn test_options(url: &str) -> Result<PgConnectOptions, &'static str> {
         || options.get_socket().is_some()
         || options.get_username() != "agent_test"
         || options.get_options().is_some()
-        || options.get_database() != Some("agent_test")
+        || !matches!(
+            options.get_database(),
+            Some("agent_test" | "two_bot_test_ci")
+        )
         || options
             .to_url_lossy()
             .password()
@@ -83,7 +86,6 @@ async fn seed_member(pool: &sqlx::PgPool, seed: SeedMember<'_>) {
 }
 
 #[tokio::test]
-#[ignore = "requires explicit agent-testdb / CI service-container URL"]
 async fn list_is_guild_scoped_selector_shaped_and_read_only() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test-container URL required");
     let options = test_options(&url).expect("refusing non-test database");

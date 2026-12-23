@@ -14,7 +14,6 @@ use two_bot_cutover::voice_rooms::{JoinGrantIntent, PgRoomStore};
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 #[tokio::test]
-#[ignore = "requires agent-testdb:5432 with agent_test and an empty password"]
 async fn voice_rooms_store_round_trip_and_idempotency() -> TestResult {
     let options = PgConnectOptions::new()
         .host("agent-testdb")

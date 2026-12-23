@@ -220,7 +220,6 @@ async fn rejected_prefix_inputs_never_access_database_or_discord() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn explicitly_accepted_prefixes_render_audit_and_suppress_mentions() {
     use AutomationMessageAcceptance::*;
     let pool = test_pool().await;
@@ -298,7 +297,6 @@ async fn explicitly_accepted_prefixes_render_audit_and_suppress_mentions() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
     use AutomationMessageAcceptance::Unmatched;
     let pool = test_pool().await;
@@ -341,7 +339,6 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn prefix_uncertain_delivery_remains_unresolved_and_never_reposts() {
     use two_bot_discord::custom_commands::CustomCommandError;
     use AutomationMessageAcceptance::Unmatched;
@@ -395,7 +392,6 @@ async fn prefix_uncertain_delivery_remains_unresolved_and_never_reposts() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn prefix_storage_failure_never_permits_an_untracked_or_repeated_post() {
     use AutomationMessageAcceptance::Unmatched;
     let pool = test_pool().await;
@@ -465,7 +461,6 @@ async fn permissions_and_disabled_management_refuse_before_database_access() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn collision_and_audit_failure_do_not_mutate_and_publish_failure_is_honest() {
     let pool = test_pool().await;
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
@@ -565,7 +560,6 @@ async fn command_run_row_count(pool: &sqlx::PgPool) -> i64 {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn refused_slash_defer_leaves_failed_command_run_row() {
     let pool = test_pool().await;
     seed_text_command(&pool, "audit marker xyzzy {user}").await;
@@ -619,7 +613,6 @@ async fn refused_slash_defer_leaves_failed_command_run_row() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn ambiguous_slash_defer_leaves_no_command_run_row() {
     let pool = test_pool().await;
     seed_text_command(&pool, "audit marker xyzzy {user}").await;
@@ -672,7 +665,6 @@ async fn ambiguous_slash_defer_leaves_no_command_run_row() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn prefix_empty_args_only_template_refuses_as_render_failed() {
     use AutomationMessageAcceptance::Unmatched;
     let pool = test_pool().await;
@@ -710,7 +702,6 @@ async fn prefix_empty_args_only_template_refuses_as_render_failed() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn slash_args_validation_refuses_before_defer_with_no_audit() {
     let pool = test_pool().await;
     seed_text_command(&pool, "Says {args}").await;

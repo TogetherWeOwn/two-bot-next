@@ -395,7 +395,6 @@ mod tests {
     use twilight_model::gateway::payload::incoming::GuildCreate;
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn worker_posts_updates_and_reconciles_a_restored_card() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let db = two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate::Migrator::DEFAULT)

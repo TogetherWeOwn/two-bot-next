@@ -1,5 +1,5 @@
 //! Hermetic refusals plus one disposable database on agent-testdb only.
-//! python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test dedupe_events_cli -- --include-ignored
+//! python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test dedupe_events_cli
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use sqlx::PgPool;
 use std::process::{Command, Output};
