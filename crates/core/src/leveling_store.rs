@@ -41,7 +41,7 @@
 //! access is async, so the bot-wiring slice owns the async bridge and calls
 //! these primitives.
 
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
 
 use super::funnel::{format_iso_millis, parse_iso_millis};
 use super::leveling::{
@@ -67,6 +67,19 @@ fn validate_at(at_iso: &str) -> Result<i64, LevelingStoreError> {
     parse_iso_millis(at_iso).ok_or_else(|| LevelingStoreError::InvalidTimestamp(at_iso.to_owned()))
 }
 
+/// Lock every table an award writes, in the alphabetical order the retention
+/// sweep uses. Otherwise an award and a sweep can each wait for the other.
+async fn begin_award(pool: &PgPool) -> Result<Transaction<'static, Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query(
+        "LOCK TABLE member_levels, member_season_xp, xp_awards, xp_cooldowns
+         IN ROW EXCLUSIVE MODE",
+    )
+    .execute(&mut *tx)
+    .await?;
+    Ok(tx)
+}
+
 /// Core award path (legacy private `award`): cooldown-claim → XP upsert →
 /// `xp_awards` row, all in one transaction. `amount == 0` short-circuits to
 /// the current award before any write (legacy early return), and
@@ -85,7 +98,7 @@ pub async fn award(
     if amount == 0 || amount > MAX_STORED_XP {
         return current_award(pool, guild_id, member_id).await;
     }
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_award(pool).await?;
 
     let cutoff_iso = format_iso_millis(at_ms - AWARD_COOLDOWN_SECONDS as i64 * 1000);
     let claimed: Option<(String,)> = sqlx::query_as(
@@ -499,7 +512,7 @@ pub async fn award_message(
 ) -> Result<XpAward, LevelingStoreError> {
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_award(pool).await?;
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let previous_xp = total_in_tx(&mut tx, guild_id, member_id).await?;
     let since =
@@ -686,7 +699,7 @@ pub async fn award_voice(
     }
     let at_ms = validate_at(at_iso)?;
     let at_norm = format_iso_millis(at_ms);
-    let mut tx = pool.begin().await?;
+    let mut tx = begin_award(pool).await?;
     lock_member_row(&mut tx, guild_id, member_id).await?;
     let since =
         seconds_since_last_award(&mut tx, guild_id, member_id, XpSource::Voice, at_ms).await?;
