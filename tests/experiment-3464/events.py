@@ -371,6 +371,9 @@ def build(now_ms):
     typing = lambda new, at: {"guild_id": GUILD, "channel_id": s["general"], "user_id": new("member", True),
                               "timestamp": now // 1000 - 60 + at, "member": member(new("member", True))}
     simple("typing", "TYPING_START", lambda new: typing(new, 0), lambda new: typing(new, 10))
+    # The reaction makes the bot store the first second before the other one arrives.
+    add("typing, older second last", lambda new: {"event": ("TYPING_START", typing(new, 10)), "again": [
+        on(new, s["general"], None, "👍"), ("TYPING_START", typing(new, 0))]})
 
     def interaction(new, n, kind, data, **extra):
         return {"id": new(f"interaction{n}"), "application_id": APP, "type": kind, "data": data, "guild_id": GUILD,
