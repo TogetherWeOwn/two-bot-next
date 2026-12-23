@@ -75,14 +75,19 @@ class Box:
             "-c", "max_wal_size=256MB", "-c", "fsync=off",  # the shared disk's speed is not part of the result
         )
         self.cgroup = cgroup(self.id)
-        for _ in range(120):
-            if subprocess.run(["docker", "exec", name, "psql", "-h", "127.0.0.1", "-U", "bot", "two", "-c", "select 1"],
-                              capture_output=True, env={**os.environ, "PGPASSWORD": "bot"}).returncode == 0:
-                break
-            time.sleep(1)
-        else:
+        try:
+            self.wait_for_postgres()
+        except BaseException:
             self.remove()
-            raise RuntimeError("Postgres did not start")
+            raise
+
+    def wait_for_postgres(self):
+        for _ in range(120):
+            if subprocess.run(["docker", "exec", self.name, "psql", "-h", "127.0.0.1", "-U", "bot", "two", "-c", "select 1"],
+                              capture_output=True, env={**os.environ, "PGPASSWORD": "bot"}).returncode == 0:
+                return
+            time.sleep(1)
+        raise RuntimeError("Postgres did not start")
 
     def exec(self, *args):
         return sh("docker", "exec", self.name, *args)
@@ -149,7 +154,7 @@ def point(bot, label, servers, out, lock=True):
     work = out / "work"
     sh("rm", "-rf", work)
     (work / "logs").mkdir(parents=True)
-    work.chmod(0o777), (work / "logs").chmod(0o777)
+    work.chmod(0o777)  # PgBouncer logs here as another user. main() keeps the folder above private.
     sh("cp", bot, work / "two-bot")
     sh("cp", os.environ.get("RIG", HERE / "target/release/rig"), work / "rig")
     box = Box(f"experiment-3457-{os.getpid()}", work)
@@ -236,6 +241,8 @@ def verdict(result):
         why.append(f"slow: p95 first response {first['p95_ms']} ms")
     if first["over_3s"]:
         why.append(f"slow: {first['over_3s']} commands answered after 3 s")
+    if result["command_finished"]["over_3s"]:
+        why.append(f"slow: {result['command_finished']['over_3s']} commands finished after 3 s")
     if result["event_saved"]["over_3s"]:
         why.append(f"slow: {result['event_saved']['over_3s']} events saved after 3 s")
     return not why, why
@@ -252,7 +259,7 @@ def main():
     parser.add_argument("--no-lock", action="store_true", help="skip the lock that keeps timed runs apart on a shared host")
     args = parser.parse_args()
     args.out = args.out.resolve()
-    args.out.mkdir(parents=True, exist_ok=True)
+    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
     runs = []
     for run in args.run:
         label, bot = run.split("=", 1)

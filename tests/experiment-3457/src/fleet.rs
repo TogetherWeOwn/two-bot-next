@@ -69,9 +69,9 @@ pub async fn run(servers: u64, bot: &str, logs: &str, database: &str) -> Result<
             && (bots.len() as u64) < servers
             && next_start <= tokio::time::Instant::now()
         {
-            next_start += start_every;
             let server = bots.len() as u64;
             bots.push(start(server, bot, logs, database)?);
+            next_start = tokio::time::Instant::now() + start_every;
             waiting.push((server, tokio::time::Instant::now()));
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
