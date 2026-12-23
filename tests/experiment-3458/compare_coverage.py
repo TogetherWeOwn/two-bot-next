@@ -1,14 +1,11 @@
 #!/usr/bin/env python3
-"""List surviving source lines that tests ran before the cuts and not after.
+"""List surviving source lines whose tests stopped or started running them.
 
-usage: compare_coverage.py REPO BASE_COMMIT HEAD_COMMIT BASE_LCOV HEAD_LCOV...
+usage: compare_coverage.py REPO BASE_COMMIT HEAD_COMMIT BASE_LCOV HEAD_LCOV
 
 Lines are matched through `git diff`, so a line that only moved is still the
-same line. A deleted line is not reported. Exits 1 when any line is listed.
-
-Some tests draw random input, so two runs of one commit reach slightly
-different lines. Pass several runs of the head commit: a line is listed only
-when none of them reached it.
+same line. A deleted line is not reported. Give the same commit twice to see
+what differs between two runs of one version. Exits 1 when a line was lost.
 """
 import collections
 import re
@@ -53,26 +50,27 @@ def survivors(repo, base, head):
     return move
 
 
-def main(repo, base, head, base_lcov, *head_lcovs):
-    before, move = read(base_lcov), survivors(repo, base, head)
-    after = [read(path) for path in head_lcovs]
-    kept = lost = 0
+def main(repo, base, head, base_lcov, head_lcov):
+    before, after, move = read(base_lcov), read(head_lcov), survivors(repo, base, head)
+    kept, changes = 0, collections.Counter()
     for name in sorted(before):
         if "/src/" not in name and not name.startswith("src/"):
             continue
         for number, hits in sorted(before[name].items()):
             target = move(name, number)
-            if not hits or target is None:
+            if target is None:
                 continue
-            kept += 1
-            if not any(run.get(name, {}).get(target) for run in after):
-                lost += 1
-                print(f"{name}:{target}")
-    print(f"{kept} surviving lines ran before, {lost} of them no longer run", file=sys.stderr)
-    return 1 if lost else 0
+            now = after.get(name, {}).get(target, 0)
+            kept += bool(hits)
+            if bool(hits) != bool(now):
+                change = "lost" if hits else "gained"
+                changes[change] += 1
+                print(change, f"{name}:{target}", hits, now, sep="\t")
+    print(f"{kept} surviving lines ran before, {changes['lost']} lost, {changes['gained']} gained", file=sys.stderr)
+    return 1 if changes["lost"] else 0
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 6:
+    if len(sys.argv) != 6:
         sys.exit(__doc__)
     sys.exit(main(*sys.argv[1:]))

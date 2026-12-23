@@ -5,8 +5,10 @@
 //! cut   REPO DEAD.json    delete the reported items from REPO
 //! unnamed REPO DEAD.json  keep only the reported items whose name appears nowhere
 //!                         else, tests included, as JSON for `weigh` and `cut`
-//! copies REPO [TOKENS]    production tokens that repeat an earlier run of at
-//!                         least TOKENS tokens (default 50), as TSV
+//! copies REPO DEAD.json [TOKENS]
+//!                         production tokens that repeat an earlier run of at
+//!                         least TOKENS tokens (default 50), and the lines they
+//!                         are on, alone and together with DEAD.json, as TSV
 //!
 //! A code line is a line with at least one token on it. Blank lines, comments
 //! and doc comments do not count. Tokens are counted too, because joining or
@@ -313,6 +315,14 @@ fn production_files(repo: &Path) -> BTreeSet<PathBuf> {
     seen
 }
 
+fn is_generated(file: &Path) -> bool {
+    std::fs::read_to_string(file)
+        .unwrap()
+        .lines()
+        .take(5)
+        .any(|line| line.contains("DO NOT EDIT: generated"))
+}
+
 fn count(repo: &Path) {
     let production = production_files(repo);
     let mut files = Vec::new();
@@ -331,12 +341,7 @@ fn count(repo: &Path) {
             first.into()
         };
         let (live, test, _) = measure(&load(file), !production.contains(file));
-        let text = std::fs::read_to_string(file).unwrap();
-        let sizes = if text
-            .lines()
-            .take(5)
-            .any(|line| line.contains("DO NOT EDIT: generated"))
-        {
+        let sizes = if is_generated(file) {
             [Size::default(), Size::default(), live]
         } else {
             [live, test, Size::default()]
@@ -619,7 +624,10 @@ fn cut(repo: &Path, dead: &Path) {
 /// run that already appeared is counted, as if a shared helper cost nothing.
 /// `shape` treats all names and literals as equal, so it also finds copies that
 /// were renamed, and code that only looks alike.
-fn copies(repo: &Path, window: usize) {
+/// Production lines that hold a repeated token, against the lines `dead` reports.
+/// The line counts bound what deleting every later copy could save. They count
+/// nothing for the call that would replace a copy.
+fn copies(repo: &Path, dead: &Path, window: usize) {
     fn leaves(stream: TokenStream, shape: bool, out: &mut Vec<(String, LineColumn)>) {
         for tree in stream {
             match tree {
@@ -634,18 +642,18 @@ fn copies(repo: &Path, window: usize) {
             }
         }
     }
-    println!("match\tproduction_tokens\trepeated_tokens\tshare");
+    let removals = removals(repo, dead);
+    println!("match\tproduction_tokens\trepeated_tokens\tshare\tlines_only_repeated\tlines_with_any_repeated\tlines_with_any_repeated_or_unreachable");
     for (label, shape) in [("same tokens", false), ("same shape", true)] {
         let (mut seen, mut total, mut repeated) = (HashSet::new(), 0, 0);
+        let (mut only, mut any, mut either) = (0, 0, 0);
         for file in production_files(repo) {
+            let source = load(&file);
             let text = std::fs::read_to_string(&file).unwrap();
-            let test = load(&file).test;
             let mut found = Vec::new();
             leaves(text.parse().unwrap(), shape, &mut found);
-            let mut code = Vec::new();
-            tokens(text.parse().unwrap(), &mut code);
-            let code: BTreeSet<LineColumn> = code.into_iter().map(|(start, _)| start).collect();
-            found.retain(|(_, at)| code.contains(at) && !test.holds(*at));
+            let ends: BTreeMap<LineColumn, LineColumn> = source.tokens.iter().copied().collect();
+            found.retain(|(_, at)| ends.contains_key(at) && !source.test.holds(*at));
             total += found.len();
             let mut covered = vec![false; found.len()];
             let words: Vec<&str> = found.iter().map(|(word, _)| word.as_str()).collect();
@@ -657,9 +665,25 @@ fn copies(repo: &Path, window: usize) {
                 }
             }
             repeated += covered.iter().filter(|c| **c).count();
+            if is_generated(&file) {
+                continue;
+            }
+            let none = Vec::new();
+            let ranges = removals.get(&file).unwrap_or(&none);
+            let (mut copied, mut unique, mut dead) = (Lines::new(), Lines::new(), Lines::new());
+            for ((_, start), covered) in found.iter().zip(covered) {
+                let lines = start.line..=ends[start].line;
+                if ranges.iter().any(|(a, b)| a <= start && start < b) {
+                    dead.extend(lines.clone());
+                }
+                if covered { &mut copied } else { &mut unique }.extend(lines);
+            }
+            only += copied.difference(&unique).count();
+            any += copied.len();
+            either += copied.union(&dead).count();
         }
         println!(
-            "{label}\t{total}\t{repeated}\t{:.1}%",
+            "{label}\t{total}\t{repeated}\t{:.1}%\t{only}\t{any}\t{either}",
             100.0 * repeated as f64 / total as f64
         );
     }
@@ -672,14 +696,16 @@ fn main() {
     match args[..] {
         ["count", path] => count(&repo(path)),
         ["weigh", path, dead] => weigh(&repo(path), Path::new(dead)),
-        ["copies", path] => copies(&repo(path), 50),
-        ["copies", path, window] => {
-            copies(&repo(path), window.parse().expect("a number of tokens"))
-        }
+        ["copies", path, dead] => copies(&repo(path), Path::new(dead), 50),
+        ["copies", path, dead, window] => copies(
+            &repo(path),
+            Path::new(dead),
+            window.parse().expect("a number of tokens"),
+        ),
         ["unnamed", path, dead] => unnamed(&repo(path), Path::new(dead)),
         ["cut", path, dead] => cut(&repo(path), Path::new(dead)),
         _ => {
-            eprintln!("usage: count REPO | weigh REPO DEAD.json | cut REPO DEAD.json | unnamed REPO DEAD.json | copies REPO [TOKENS]");
+            eprintln!("usage: count REPO | weigh REPO DEAD.json | cut REPO DEAD.json | unnamed REPO DEAD.json | copies REPO DEAD.json [TOKENS]");
             std::process::exit(2);
         }
     }

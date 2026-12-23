@@ -1,0 +1,84 @@
+WARN two_bot_core::command_permissions: command_permission_denied command="giveaway" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="giveaway" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="welcome-preview" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="welcome-preview" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="game-mix" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="game-mix" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="ban" guild_id="1111" required_permissions=4
+WARN two_bot_core::command_permissions: command_permission_denied command="ban" guild_id="1111" required_permissions=4 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="tempban" guild_id="1111" required_permissions=4
+WARN two_bot_core::command_permissions: command_permission_denied command="tempban" guild_id="1111" required_permissions=4 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="tempban-list" guild_id="1111" required_permissions=4
+WARN two_bot_core::command_permissions: command_permission_denied command="tempban-list" guild_id="1111" required_permissions=4 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="kick" guild_id="1111" required_permissions=2
+WARN two_bot_core::command_permissions: command_permission_denied command="kick" guild_id="1111" required_permissions=2 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="timeout" guild_id="1111" required_permissions=1099511627776
+WARN two_bot_core::command_permissions: command_permission_denied command="timeout" guild_id="1111" required_permissions=1099511627776 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="warn" guild_id="1111" required_permissions=1099511627776
+WARN two_bot_core::command_permissions: command_permission_denied command="warn" guild_id="1111" required_permissions=1099511627776 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="purge" guild_id="1111" required_permissions=8192
+WARN two_bot_core::command_permissions: command_permission_denied command="purge" guild_id="1111" required_permissions=8192 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="slowmode" guild_id="1111" required_permissions=16
+WARN two_bot_core::command_permissions: command_permission_denied command="slowmode" guild_id="1111" required_permissions=16 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="lockdown" guild_id="1111" required_permissions=16
+WARN two_bot_core::command_permissions: command_permission_denied command="lockdown" guild_id="1111" required_permissions=16 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="unlock" guild_id="1111" required_permissions=16
+WARN two_bot_core::command_permissions: command_permission_denied command="unlock" guild_id="1111" required_permissions=16 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="purge-preview" guild_id="1111" required_permissions=8192
+WARN two_bot_core::command_permissions: command_permission_denied command="purge-preview" guild_id="1111" required_permissions=8192 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="channel-inspect" guild_id="1111" required_permissions=16
+WARN two_bot_core::command_permissions: command_permission_denied command="channel-inspect" guild_id="1111" required_permissions=16 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="lockdown-preview" guild_id="1111" required_permissions=16
+WARN two_bot_core::command_permissions: command_permission_denied command="lockdown-preview" guild_id="1111" required_permissions=16 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="automod-preview" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="automod-preview" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="moderation-recent" guild_id="1111" required_permissions=1099511627776
+WARN two_bot_core::command_permissions: command_permission_denied command="moderation-recent" guild_id="1111" required_permissions=1099511627776 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="attendance" guild_id="1111" required_permissions=8589934592
+WARN two_bot_core::command_permissions: command_permission_denied command="attendance" guild_id="1111" required_permissions=8589934592 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-remove" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-remove" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-list" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-list" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-inspect" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-inspect" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-disable" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-disable" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-enable" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-enable" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-edit" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-edit" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="command-clone" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="command-clone" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="schedule" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="schedule" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="schedule-remove" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="schedule-remove" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="schedule-list" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="schedule-list" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="sticky" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="sticky" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="sticky-remove" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="sticky-remove" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg" guild_id="1111" required_permissions=8589934592
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg" guild_id="1111" required_permissions=8589934592 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg-close" guild_id="1111" required_permissions=8589934592
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg-close" guild_id="1111" required_permissions=8589934592 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg-edit" guild_id="1111" required_permissions=8589934592
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg-edit" guild_id="1111" required_permissions=8589934592 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg-list" guild_id="1111" required_permissions=8589934592
+WARN two_bot_core::command_permissions: command_permission_denied command="lfg-list" guild_id="1111" required_permissions=8589934592 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-add" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-add" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-remove" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-remove" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-list" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-list" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-inspect" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-inspect" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-pause" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-pause" guild_id="1111" required_permissions=32 actor_permissions="0"
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-resume" guild_id="1111" required_permissions=32
+WARN two_bot_core::command_permissions: command_permission_denied command="feed-resume" guild_id="1111" required_permissions=32 actor_permissions="0"

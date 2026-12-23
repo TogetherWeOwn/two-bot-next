@@ -1,12 +1,12 @@
 # Can half of the TWO Bot code go? (#3458)
 
-**No, not by deleting code that does nothing.** Every line that no shipped
-program can reach, plus every exact copy, is at most 11.3% of the handwritten
-production Rust. The rest of a half would be about 76,000 lines of code that
-runs. Those can only go by removing features or rewriting working code.
+**Missed.** Four pull requests delete 2,922 production lines that nothing
+runs. That is 1.5%, not 50%.
 
-**Smaller proven gain:** four pull requests delete 2,922 production lines
-(1.5%) that nothing runs, and 2,278 lines of tests.
+Deleting everything that no shipped program can reach, plus every later copy of
+the same 50 tokens, touches 10.9% of the lines. That limit holds for these two
+methods only. It does not prove that half is impossible, because
+rewriting code that runs was not tried.
 
 | Handwritten Rust at `8110ad0bb` | Before | After | Change |
 | --- | ---: | ---: | ---: |
@@ -30,43 +30,114 @@ comments and doc comments do not. Counts per crate are in
 | #3495 functions nothing calls | 466 | Nothing in the repository names them, not even a test. |
 | #3496 second writer of member events | 747 | The bot writes these tables through `crates/cutover`. Only tests called this one. |
 
-## Why half is out of reach
+## How far these two methods reach
 
-| Limit on what can go without losing a feature | Lines | Share |
+| Handwritten production lines at `8110ad0bb`, all counted | Lines | Share |
 | --- | ---: | ---: |
-| Code no shipped program, example or script can reach | 16,779 | 8.5% |
-| Exact repeats of at least 50 tokens | about 5,300 | 2.7% |
-| Together, at most | about 22,100 | 11.3% |
-| Needed for half | 98,249 | 50% |
+| No shipped program, example or script can reach them | 16,779 | 8.5% |
+| They hold part of a later copy of at least 50 identical tokens | 5,113 | 2.6% |
+| Either of the two | 21,463 | 10.9% |
+| Half | 98,249 | 50% |
 
-The repeats are measured in tokens (36,912) and shown here as lines at the
-average line length. Another 12% of tokens have the same shape with other
-names. Those are lookalikes. Merging them would swap repeated code for generic
-code, so they are not counted as removable.
+The first version of this report said "about 5,300" lines of copies and 11.3%
+together. That was an estimate: 36,912 copied tokens divided by the average of
+6.9 tokens per line. The numbers above count the lines themselves. 4,438 of the
+5,113 lines hold nothing but copied tokens.
+
+What the numbers do not say:
+
+- Deleting a copy needs a call in its place, so the real saving is smaller.
+- A looser idea of "copy" covers more. Runs of 25 tokens with the same shape,
+  whatever the names, touch 101,704 lines. Merging those means rewriting working
+  code into shared code. How much that would save was not measured.
+- "Can reach" is what the compiler can prove. Code that could run but never does
+  is not in the first row.
+
+[copies.tsv](evidence/copies.tsv) has all four counts.
 
 ## Same behavior and coverage
 
-The tests of `core`, `store` and `cutover` ran before and after all four cuts
-together, with the store's opt-in database tests, on CI's pinned images.
+Both versions ran again from scratch, with the same script, images, random seed
+and an empty database server, one test at a time.
+[reconstruct.sh](reconstruct.sh) builds them from public commits: `8110ad0bb`,
+and `8110ad0bb` plus the final commits of the four pull requests, without the
+changes of #3482. The first version of this report tested an earlier commit.
 
-- **Tests:** 2,628 results before and 2,587 after. 35 tests are gone and 3 are
-  new, one of them a renamed test ([tests-changed.tsv](evidence/tests-changed.tsv)).
-  Every other test gives the same result. The same 20 fail before and after
-  ([list](evidence/tests-failing-before-and-after.txt)): 15 opt-in backfill
-  tests that already fail on `main`, and 5 that need something this setup lacks.
-- **Coverage:** 74,809 surviving lines ran before. All but 12 ran after
-  ([coverage-differences.tsv](evidence/coverage-differences.tsv)), and no
-  deleted test reaches those 12:
-  - 10 are in `voice_naming.rs`, hit 2 to 12 times per run by random
-    templates. Two runs of the same old commit also differ from each other there.
-  - 2 are in `router.rs` and only format a log message. The permission check
-    around them ran 7,985 times and refused 3,058 times in all three runs. The
-    likely reason, not reproduced, is timing: the arguments are only formatted
-    while another test in the same process is listening to the log.
+### Tests
 
-Not measured: the release programs were not compared byte for byte. The "after"
-run used the four cuts before their last fixes, which changed three comments and
-`fuzz/Cargo.lock`. CI builds and tests each pull request in its final form.
+2,628 results before, 2,587 after
+([tests-totals.txt](evidence/tests-totals.txt)). A result is one line per test
+and run. The store's opt-in tests count twice, as ignored in the default run and
+with their real outcome in the opt-in run.
+
+| Run | Outcome | Before | Removed | Added | After |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Default | passed | 2,356 | 25 | 2 | 2,333 |
+| Default | failed | 5 | 0 | 0 | 5 |
+| Default | ignored | 222 | 10 | 1 | 213 |
+| Opt-in | passed | 30 | 10 | 1 | 21 |
+| Opt-in | failed | 15 | 0 | 0 | 15 |
+| All | | 2,628 | 45 | 4 | 2,587 |
+
+- The 45 removed results are 35 deleted tests. 10 of them are opt-in tests, so
+  they count twice.
+- The 4 added results are 3 tests. One is opt-in. It replaces a deleted test of
+  the same rule.
+- [tests-changed.tsv](evidence/tests-changed.tsv) names all of them. Every other
+  result is the same, matched by run, test program, test name and outcome.
+- The same 20 tests fail before and after, each with the same message
+  ([list](evidence/tests-failing-in-both.tsv)). 5 refuse this setup or time out
+  in it. The other 15 are opt-in backfill tests that already fail on `main`.
+
+### Coverage
+
+| Compared | Surviving lines that ran before | Lost | Gained |
+| --- | ---: | ---: | ---: |
+| Before and before again | 76,738 | 0 | 0 |
+| After and after again | 74,838 | 0 | 0 |
+| **Before and after** | **74,794** | **0** | **24** |
+
+The new tests run the 24 gained lines
+([coverage-changed.tsv](evidence/coverage-changed.tsv)).
+
+### Why the first comparison lost 12 lines
+
+It ran tests side by side with random seeds. Two things then changed from run to
+run, in either version
+([old-runs.tsv](evidence/controlled/old-runs.tsv)). [controlled.sh](controlled.sh)
+repeats both.
+
+**Two lines that format a log message, `router.rs:804` and `806`.** They only run
+while something in the same process listens to the log. The first report blamed
+the wrong test for that. The listener is in `database_url_acceptance`, and the
+test beside it refuses 2,400 commands. In both old runs before the cuts those two
+finished within five tests of each other. In the old run after the cuts, the
+refusing test finished ten tests before the listener test.
+
+| Schedule | Refusals | Line 804, before | Line 804, after |
+| --- | ---: | ---: | ---: |
+| A listener is on during every refusal | 84 | 84 | 84 |
+| Listener test first, then the refusals | 2,400 | 0 | 0 |
+| Refusals first, then the listener test | 2,400 | 0 | 0 |
+| Side by side, 40 runs | 2,400 | 2,382 to 2,393 | 2,382 to 2,393 |
+
+In the first row the bot logs the same 84 lines before and after
+([permission-log.txt](evidence/controlled/permission-log.txt), made-up ids). The
+side-by-side range depends on timing. The cuts do not change `router.rs`.
+
+**Ten lines in `voice_naming.rs`.** One test draws random templates. For each of
+128 fixed seeds it runs these lines equally often before and after
+([naming-seeds.tsv](evidence/controlled/naming-seeds.tsv)). 37 to 62 of the 128
+seeds reach a given line and 34 reach none of the ten, so a run that misses
+all ten is ordinary.
+
+### What this does not cover
+
+- The tests of `bot`, `discord` and the music crates did not run here. The cuts
+  change 4 files there: 31 lines go and one comment changes. CI runs those tests
+  on each pull request.
+- The release programs were not compared byte for byte.
+- The four cuts were tested together. CI tests each one alone.
 
 ## Left for later
 
@@ -90,22 +161,33 @@ Deleting it here would remove a feature someone still expects.
 
 ## Repeat it
 
-Needs the pinned Rust toolchain, Docker, and the `llvm-tools` component. `BASE`
-is a clone at `8110ad0bb`. `HEAD` is the same clone with the changes of the four
-pull requests, without the changes of #3482, which two of them build on.
+Needs git, Docker, Python 3 and the Rust toolchain in `rust-toolchain.toml`.
+Run it from the repository root. The two test runs share one build folder of
+about 5 GB.
 
 ```sh
-cargo build --release --manifest-path tests/experiment-3458/Cargo.toml
-tool=tests/experiment-3458/target/release/experiment-3458
-$tool count BASE                                    # before
-$tool count HEAD                                    # after
-$tool copies BASE                                   # repeated code
-python3 tests/experiment-3458/dead_code.py BASE WORK --out dead.json
-$tool weigh BASE dead.json                          # unreachable lines per file
+proof=tests/experiment-3458
 
-tests/experiment-3458/coverage.sh BASE cov-base BUILD LLVM_BIN two-bot-core two-bot-store two-bot-cutover
-tests/experiment-3458/coverage.sh HEAD cov-head BUILD LLVM_BIN two-bot-core two-bot-store two-bot-cutover
-python3 tests/experiment-3458/compare_coverage.py HEAD 8110ad0bb HEAD_COMMIT cov-base/lines.lcov cov-head/lines.lcov
+# Both versions, from public commits. Stops if the result is not the tree
+# this report measured.
+$proof/reconstruct.sh versions
+
+# Size, unreachable code and copies
+cargo build --release --manifest-path $proof/Cargo.toml
+tool=$proof/target/release/experiment-3458
+$tool count versions/base
+$tool count versions/head
+python3 $proof/dead_code.py versions/base work --out dead.json
+$tool weigh versions/base dead.json
+$tool copies versions/base dead.json 50
+$tool copies versions/base dead.json 25
+
+# Tests, coverage and the two controlled experiments, for both versions
+$proof/coverage.sh versions/base results/base build
+$proof/coverage.sh versions/head results/head build
+$proof/compare_tests.py results/base/run-1 results/head/run-1
+$proof/compare_coverage.py versions/head HEAD~1 HEAD results/base/run-1/lines.lcov results/head/run-1/lines.lcov
+diff -r results/base/controlled results/head/controlled   # side by side may vary
 ```
 
 `dead_code.py` joins every library, program and example into one throwaway
