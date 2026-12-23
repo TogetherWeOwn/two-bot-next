@@ -13,20 +13,20 @@ use super::lost_session::{start_after, wait_too_long};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
-enum Kind {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) enum Kind {
     Archive,
     RollbackExport,
 }
 
 /// What the bot had recorded at one time.
-enum Backup {
+pub(super) enum Backup {
     Archive(PathBuf),
     RollbackExport(String),
 }
 
 impl Backup {
-    async fn take(kind: Kind, bench: &Bench) -> Self {
+    pub(super) async fn take(kind: Kind, bench: &Bench) -> Self {
         match kind {
             Kind::Archive => Self::archive(bench).await,
             Kind::RollbackExport => Self::rollback_export(bench).await,
@@ -57,7 +57,7 @@ impl Backup {
         Self::RollbackExport(lines)
     }
 
-    async fn bring_back(&self, bench: &Bench) {
+    pub(super) async fn bring_back(&self, bench: &Bench) {
         match self {
             Self::Archive(path) => assert!(restore(bench.db.pool(), path).await.unwrap().ok),
             Self::RollbackExport(lines) => {

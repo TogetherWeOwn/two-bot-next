@@ -22,6 +22,7 @@ use two_bot_testsupport::TestDatabase;
 use super::*;
 
 mod deletion;
+mod departures;
 mod erasure;
 mod gaps;
 mod lost_session;
