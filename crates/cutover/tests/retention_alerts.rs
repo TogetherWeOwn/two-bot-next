@@ -593,7 +593,7 @@ async fn a_return_goes_through_whatever_takes_its_word() {
             if reported {
                 assert_eq!(raised(pool).await, [(1, 1)]);
             }
-            two_bot_core::metrics::global().set_retention_alert_unrecorded(false);
+            two_bot_core::metrics::global().set_retention_alert_unrecorded(false, u64::MAX);
             let refuse = format!(
                 "CREATE TRIGGER refuse BEFORE {refused} ON retention_guild_purge_queue
                  FOR EACH ROW EXECUTE FUNCTION refuse()"

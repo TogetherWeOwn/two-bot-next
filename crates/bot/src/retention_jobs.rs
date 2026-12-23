@@ -138,13 +138,13 @@ pub(crate) fn pool_from_url(url: &str) -> Result<PgPool, ErrorClass> {
         .map_err(|_| ErrorClass::Configuration)
 }
 
-/// Whether a run could not store its alert. Reported when the run ends, and also when
-/// the job's timeout or a panic ends it.
-struct AlertUnrecorded(bool);
+/// Whether a run could not store its alert, and how many returns had left no word when it
+/// began. Reported when the run ends, and also when the job's timeout or a panic ends it.
+struct AlertUnrecorded(bool, u64);
 
 impl Drop for AlertUnrecorded {
     fn drop(&mut self) {
-        metrics::global().set_retention_alert_unrecorded(self.0);
+        metrics::global().set_retention_alert_unrecorded(self.0, self.1);
     }
 }
 
@@ -195,7 +195,9 @@ pub(crate) fn job_with_cutover(
                     });
                 };
                 // A dry run raises no alert, so it has nothing to say here.
-                let unrecorded = (mode == RetentionMode::Execute).then(|| AlertUnrecorded(true));
+                let unrecorded = (mode == RetentionMode::Execute).then(|| {
+                    AlertUnrecorded(true, metrics::global().retention_returns_unrecorded())
+                });
                 let retention = retention.await;
                 if let Some(mut unrecorded) = unrecorded {
                     unrecorded.0 = match &retention {

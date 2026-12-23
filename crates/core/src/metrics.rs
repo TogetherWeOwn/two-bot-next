@@ -985,6 +985,7 @@ struct Values {
     retention_backlog: Option<RetentionBacklog>,
     /// `None` until the first run that may raise an alert has ended.
     retention_alert_unrecorded: Option<bool>,
+    retention_returns_unrecorded: u64,
     /// `None` until this process has read it from the database.
     retention_deletions_missed: Option<u64>,
     /// Ticket component interactions refused before spawning because the
@@ -1846,13 +1847,35 @@ impl Metrics {
     }
 
     /// Could the last retention run not store its alert? The database keeps no trace of
-    /// that, so this must not depend on it.
-    pub fn set_retention_alert_unrecorded(&self, unrecorded: bool) {
+    /// that, so this must not depend on it. `returns` is what
+    /// [`Self::retention_returns_unrecorded`] said when the run began. The run knows
+    /// nothing of a later one.
+    pub fn set_retention_alert_unrecorded(&self, unrecorded: bool, returns: u64) {
         let mut values = self
             .0
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        values.retention_alert_unrecorded = Some(unrecorded);
+        values.retention_alert_unrecorded =
+            Some(unrecorded || values.retention_returns_unrecorded > returns);
+    }
+
+    /// A server came back late, and nothing took that down.
+    pub fn retention_return_unrecorded(&self) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.retention_returns_unrecorded = values.retention_returns_unrecorded.saturating_add(1);
+        values.retention_alert_unrecorded = Some(true);
+    }
+
+    /// How often that has happened.
+    #[must_use]
+    pub fn retention_returns_unrecorded(&self) -> u64 {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .retention_returns_unrecorded
     }
 
     /// Member deletions that ever missed their deadline or may have. The database keeps
@@ -4528,7 +4551,7 @@ mod tests {
             deletions_overdue: 1,
         });
         assert_eq!(gauges(&metrics).len(), 3);
-        metrics.set_retention_alert_unrecorded(true);
+        metrics.set_retention_alert_unrecorded(true, 0);
         metrics.set_retention_deletions_missed(4);
         assert_eq!(
             gauges(&metrics),

@@ -1581,7 +1581,8 @@ const RETURNED_LATE: &str = "enqueued_at + make_interval(hours => $2::int)
 ///
 /// If the queue does not even let the purge go, that is an error: the gateway holds its
 /// cursor, and Discord sends the return again after the restart. If only the word finds no
-/// place, the purge stays queued, because nothing else would show a breach.
+/// place, a late purge stays queued, because nothing else would show the breach. One in
+/// time goes, or a later removal of the bot would get its time.
 async fn cancel_by_check(
     pool: &PgPool,
     guild_id: &str,
@@ -1604,9 +1605,10 @@ async fn cancel_by_check(
     let Some((removal_id, late)) = removal else {
         return Ok(false);
     };
-    let noted = async move {
+    let noted = async {
+        let mut word = tx.begin().await?;
         sqlx::query("SET LOCAL lock_timeout = '1s'")
-            .execute(&mut *tx)
+            .execute(&mut *word)
             .await?;
         sqlx::query(
             "INSERT INTO retention_purge_checks AS known (removal_id, due_at, finished, unconfirmed)
@@ -1618,11 +1620,19 @@ async fn cancel_by_check(
         )
         .bind(removal_id)
         .bind(late)
-        .execute(&mut *tx)
+        .execute(&mut *word)
         .await?;
+        word.commit().await
+    };
+    let noted = noted.await;
+    let stays = late && noted.is_err();
+    let stored = if stays {
+        drop(tx);
+        noted
+    } else {
         tx.commit().await
     };
-    let Err(error) = noted.await else {
+    let Err(error) = stored else {
         return Ok(true);
     };
     let queued = sqlx::query("SELECT 1 FROM retention_guild_purge_queue WHERE guild_id = $1")
@@ -1630,10 +1640,13 @@ async fn cancel_by_check(
         .fetch_optional(pool)
         .await?
         .is_some();
+    if queued && !stays {
+        return Err(error);
+    }
     if queued {
         // The run holds and reports it while the bot is in the server, and the next
         // `GUILD_CREATE` cancels it.
-        two_bot_core::metrics::global().set_retention_alert_unrecorded(true);
+        two_bot_core::metrics::global().retention_return_unrecorded();
         tracing::warn!(
             cause = db_cause(&error),
             "retention return not noted, the purge stays queued and is held"

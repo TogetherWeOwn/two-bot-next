@@ -1905,7 +1905,9 @@ First response:
    is out of reach.
 3. Repair that. The next run raises the missing alert by itself. After
    `retention return not noted`, restart the bot too. The return is then noted with the
-   time from Discord. Until then every run holds that purge and reports it.
+   time from Discord, unless that server is unavailable or the write fails again. Look for
+   its row in `retention_guild_purge_queue`. As long as it is there, every run holds that
+   purge and reports it.
 
 Never delete rows from `retention_purge_checks`, or queue rows that start with
 `returned:`. They are what the next run needs. If the run cannot write to
@@ -3383,12 +3385,14 @@ not from when the bot heard of it.
 
 If the queue refuses that write, the return deletes its row and says the same in
 `retention_purge_checks`. The row there is `finished`, and its `due_at` is `-infinity`
-for a late return and `infinity` for one in time. If that fails too, the queue row stays
-as it is, because nothing else would show the breach, and the log has
+for a late return and `infinity` for one in time. If that fails too, a return in time
+only deletes its row. A later removal then gets its own 72 hours. For a late return the
+row stays as it is, because nothing else would show the breach, and the log has
 `retention return not noted`. No run purges a server while the bot is in it. Each run
-holds the purge, raises its alert and keeps the row. The next start of the bot cancels it.
-If the queue does not even let the row go, the gateway stops without moving on, and
-Discord sends the return again after the restart.
+holds the purge, raises its alert and keeps the row. The next start of the bot cancels it
+if Discord lists the server as available. If the bot is removed before that, the purge
+runs with the time of the first removal. If the queue does not even let the row go, the
+gateway stops without moving on, and Discord sends the return again after the restart.
 
 Execute runs never overlap, not even in two processes. The second one waits until the
 first has ended. If the first one's process hangs, the database lets the next run start
