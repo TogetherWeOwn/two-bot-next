@@ -212,6 +212,147 @@ async fn a_member_request_that_finishes_late_is_reported_and_one_on_time_is_not(
     db.close().await.unwrap();
 }
 
+/// 35 member requests in the order in which a run takes them, 25 at a time. Of the first 25
+/// two are overdue, 22 are due in a moment and one has time. Of the last ten it is one, eight
+/// and one.
+async fn many_requests(pool: &PgPool, left: Duration) -> Due {
+    sqlx::query("DELETE FROM retention_deletion_requests")
+        .execute(pool)
+        .await
+        .unwrap();
+    let before = Instant::now();
+    sqlx::query(
+        "INSERT INTO retention_deletion_requests (request_id, guild_id, user_id, requested_at)
+         SELECT 'many-' || to_char(n, 'FM00'),
+                CASE WHEN n IN (0, 20, 34) THEN $1 WHEN n IN (1, 33) THEN $2 ELSE $3 END,
+                (444444444444444400 + n)::text,
+                clock_timestamp() - interval '72 hours'
+                    + CASE WHEN n IN (0, 20, 34) THEN interval '-1 hour'
+                           WHEN n IN (1, 33) THEN interval '1 minute'
+                           ELSE make_interval(secs => $4) END
+         FROM generate_series(0, 34) AS n",
+    )
+    .bind(UNKNOWN)
+    .bind(ON_TIME)
+    .bind(LATE)
+    .bind(left.as_secs_f64())
+    .execute(pool)
+    .await
+    .unwrap();
+    (before + left, Instant::now() + left)
+}
+
+/// Requests by what the runs found out about their deadline, and the reviews of them.
+async fn reviewed(pool: &PgPool) -> (Vec<(String, i64)>, Vec<(String, String)>) {
+    let states = sqlx::query_as(
+        "SELECT deadline_state, count(*) FROM retention_deletion_requests GROUP BY 1 ORDER BY 1",
+    );
+    let reviews = deletion_reviews(pool, None).await.unwrap();
+    (states.fetch_all(pool).await.unwrap(), reviews)
+}
+
+/// However many deadlines pass while a run works or commits, it counts each of them once:
+/// those of the 25 requests that it completes and those that still wait.
+#[tokio::test]
+async fn every_deadline_that_passes_during_a_run_is_counted() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let mut counted = Vec::new();
+
+    let due = many_requests(pool, Duration::from_secs(2)).await;
+    let look = |guilds: &[String]| -> HashSet<String> {
+        assert!(Instant::now() < due.0, "the run started on time");
+        std::thread::sleep(due.1.saturating_duration_since(Instant::now()));
+        guilds.iter().cloned().collect()
+    };
+    let dry = run_retention_with_cutover(pool, RetentionMode::DryRun, V12Cutover::default(), look);
+    let report = dry.await.unwrap();
+    counted.push((report.deletions_completed, report.deletions_overdue));
+
+    for in_the_commit in [false, true] {
+        let report = if in_the_commit {
+            commits_past_the_deadline(pool).await;
+            let due = many_requests(pool, Duration::from_secs(3)).await;
+            let report = run(pool).await.unwrap();
+            assert!(Instant::now() > due.0);
+            let in_time_by_its_own_times: i64 = sqlx::query_scalar(
+                "SELECT count(*) FROM retention_deletion_requests
+                 WHERE guild_id = $1 AND completed_at < requested_at + interval '72 hours'",
+            )
+            .bind(LATE)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(in_time_by_its_own_times, 22, "only the commit was late");
+            report
+        } else {
+            let due = many_requests(pool, SOON).await;
+            run_across(pool, due, true).await
+        };
+        assert!(report.pending_truncated);
+        counted.push((report.deletions_completed, report.deletions_overdue));
+        let (states, reviews) = reviewed(pool).await;
+        let known: i64 = states.iter().map(|(_, count)| count).sum();
+        assert_eq!((known, reviews.len()), (35, 33), "{states:?}");
+
+        let next = run(pool).await.unwrap();
+        counted.push((next.deletions_completed, next.deletions_overdue));
+        assert_eq!(reviewed(pool).await.1, reviews, "no second review");
+    }
+    let (first, next) = ((25, 33), (10, 9));
+    assert_eq!(counted, [first, first, next, first, next]);
+    db.close().await.unwrap();
+}
+
+/// The connection is lost right after the commit, so the database cannot count. The run says
+/// that at least those are late that it read before. The reviews have all of them.
+#[tokio::test]
+async fn a_count_that_fails_after_the_commit_hides_no_late_request() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    commits_past_the_deadline(pool).await;
+    many_requests(pool, Duration::from_secs(3)).await;
+    let watch = db.independent_pool().await.unwrap();
+    let lost = async {
+        let waits_for = async |what: &str| -> i32 {
+            loop {
+                let pid = sqlx::query_scalar(
+                    "SELECT pid FROM pg_stat_activity WHERE datname = current_database()
+                     AND state = 'active' AND pid <> pg_backend_pid() AND query LIKE $1",
+                );
+                if let Some(pid) = pid.bind(what).fetch_optional(&watch).await.unwrap() {
+                    return pid;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        waits_for("COMMIT").await;
+        // It gets the lock with the commit, so the count waits.
+        let mut held = watch.begin().await.unwrap();
+        sqlx::query("LOCK TABLE retention_deletion_requests IN ACCESS EXCLUSIVE MODE")
+            .execute(&mut *held)
+            .await
+            .unwrap();
+        let counting = waits_for("SELECT count(*) FROM retention_deletion_requests%").await;
+        let killed: bool = sqlx::query_scalar("SELECT pg_terminate_backend($1)")
+            .bind(counting)
+            .fetch_one(&mut *held)
+            .await
+            .unwrap();
+        assert!(killed);
+        held.rollback().await.unwrap();
+    };
+    let lost = tokio::time::timeout(Duration::from_secs(10), lost);
+    let (report, lost) = tokio::join!(run(pool), lost);
+    lost.expect("the run counts after its commit");
+    let report = report.unwrap();
+    assert_eq!(report.deletions_completed, 25);
+    assert_eq!(report.deletions_overdue, 3 + 26);
+    assert_eq!(reviewed(pool).await.1.len(), 33);
+    watch.close().await;
+    db.close().await.unwrap();
+}
+
 /// What the runs found out about the deadline of each request, by server.
 async fn judged(pool: &PgPool) -> Vec<(String, Option<String>)> {
     sqlx::query_as("SELECT guild_id, deadline_state FROM retention_deletion_requests ORDER BY 1")
@@ -243,13 +384,8 @@ async fn run(
     run_retention_with_cutover(pool, RetentionMode::Execute, V12Cutover::default(), out).await
 }
 
-/// `completed_at` is from before the commit. Here the database takes so long over the
-/// commit that the deadline passes, and the process may be gone by the end of it. The
-/// next one starts hours later.
-#[tokio::test]
-async fn a_deletion_that_may_have_committed_late_is_kept_for_review() {
-    let Some(db) = database().await else { return };
-    let pool = db.pool();
+/// The database takes so long over each commit that the deadlines of [`LATE`] pass in it.
+async fn commits_past_the_deadline(pool: &PgPool) {
     sqlx::raw_sql(
         "CREATE FUNCTION slow_commit() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
              PERFORM pg_sleep(extract(epoch FROM
@@ -263,6 +399,16 @@ async fn a_deletion_that_may_have_committed_late_is_kept_for_review() {
     .execute(pool)
     .await
     .unwrap();
+}
+
+/// `completed_at` is from before the commit. Here the database takes so long over the
+/// commit that the deadline passes, and the process may be gone by the end of it. The
+/// next one starts hours later.
+#[tokio::test]
+async fn a_deletion_that_may_have_committed_late_is_kept_for_review() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    commits_past_the_deadline(pool).await;
     for process_dies in [false, true] {
         sqlx::query("DELETE FROM retention_deletion_requests")
             .execute(pool)

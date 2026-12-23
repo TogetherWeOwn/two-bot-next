@@ -396,6 +396,57 @@ async fn a_lookup_does_not_cost_a_ticket_its_channel_or_its_first_message() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
 }
 
+/// A start reads its application and its server. A lookup can have the lane first. That wait
+/// takes nothing from the read's own five seconds, and the read is sent once. It comes a
+/// moment after the lookup, so its five seconds would end just after a silent one.
+#[tokio::test]
+async fn a_start_has_its_full_time_after_it_waited_for_a_lookup() {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    let mut starts = Vec::new();
+    for (lookup, read, works) in [
+        (4_500, 800, true),
+        (60_000, 200, true),
+        (4_500, 4_500, true),
+        (60_000, 60_000, false),
+    ] {
+        for path in [APPLICATION_PATH, GUILD_PATH] {
+            let mock = MockRest::with_responder(move |request| {
+                let (body, delay) = match request.path.as_str() {
+                    LIST => (json!([]), lookup),
+                    APPLICATION_PATH => (json!({"id": APP_ID.to_string()}), read),
+                    _ => (json!({"id": GUILD_ID.to_string(), "name": "TWO"}), read),
+                };
+                ScriptedResponse::json(200, body).delayed(Duration::from_millis(delay))
+            })
+            .await;
+            // A client takes a while to build, so they are all ready before the first lookup.
+            let (membership, start, _) = two_clients(&mock);
+            starts.push(async move {
+                let reads = async {
+                    wait_for(&mock, LIST).await;
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                    let began = Instant::now();
+                    let error = match path {
+                        APPLICATION_PATH => start.current_application_id().await.err(),
+                        _ => start.guild_name(GUILD_ID).await.err(),
+                    };
+                    (error, began.elapsed())
+                };
+                let (_, (error, took)) = tokio::join!(membership.servers(), reads);
+                let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+                mock.shutdown().await;
+                let limit = Duration::from_millis(lookup.min(5_000) + read.min(5_000) + 900);
+                let right = error.is_none() == works && took < limit && paths == [LIST, path];
+                let case = format!("{lookup} ms, then {path} in {read} ms");
+                (!right).then(|| format!("{case}: {error:?} after {took:?}, sent {paths:?}"))
+            });
+        }
+    }
+    let starts: tokio::task::JoinSet<_> = starts.into_iter().collect();
+    let failed: Vec<_> = starts.join_all().await.into_iter().flatten().collect();
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
 /// Calls that a lookup kept waiting go one after another, and before the next lookup.
 #[tokio::test]
 async fn the_calls_that_waited_for_a_lookup_all_go_before_the_next_one() {

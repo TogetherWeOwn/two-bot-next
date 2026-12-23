@@ -735,8 +735,10 @@ fn replay_needed_serial() -> &'static tokio::sync::Mutex<()> {
 mod returns {
     use super::*;
     use crate::discord_test_common::{MockRest, ScriptedResponse};
+    use crate::gateway_commands::{GatewayCommandConfig, GatewayCommands};
     use crate::onboarding::OnboardingRuntime;
     use crate::retention_runtime_tests::database::RUNTIME_LOCK;
+    use std::collections::HashMap;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::runtime::Handle;
     use two_bot_core::send_admission::PgSendAdmission;
@@ -1476,10 +1478,17 @@ mod returns {
     }
 
     /// After a restart the first run asks for the list while the bot still starts, and both
-    /// share the send lane. Discord takes seconds to answer or never does. The bot starts.
+    /// share the send lane. Discord takes seconds to answer or never does. The bot starts: it
+    /// learns its application, its configured server and who it is, and asks for each once.
     async fn a_slow_answer_does_not_stop_a_start(guild: &str) {
         const TOKEN: &str = "retention-start-token";
-        for (delay, late) in [(4_500, vec![]), (60_000, vec![(1, 1)])] {
+        const READS: [&str; 3] = [
+            "/api/v10/applications/@me",
+            "/api/v10/guilds/111111111111111111",
+            "/api/v10/users/@me",
+        ];
+        let mut stopped = Vec::new();
+        for (delay, read, late) in [(4_500, 800, vec![]), (60_000, 200, vec![(1, 1)])] {
             let quick = discord_lists(guild).await;
             let Some(db) = held_past_the_deadline(guild, &quick).await else {
                 return;
@@ -1488,10 +1497,13 @@ mod returns {
             let pool = db.pool();
             let list = json!([{"id": guild}]);
             let rest = MockRest::with_responder(move |request| {
-                if request.path.ends_with("/users/@me") {
-                    return ScriptedResponse::json(200, json!({"id": "1", "bot": true}));
-                }
-                ScriptedResponse::json(200, list.clone()).delayed(Duration::from_millis(delay))
+                let (body, delay) = match READS.iter().position(|path| *path == request.path) {
+                    Some(0) => (json!({"id": "1"}), read),
+                    Some(1) => (json!({"id": RETENTION_GUILD, "name": "Configured"}), read),
+                    Some(_) => (json!({"id": "1", "bot": true}), read),
+                    None => (list.clone(), delay),
+                };
+                ScriptedResponse::json(200, body).delayed(Duration::from_millis(delay))
             })
             .await;
             let client = || {
@@ -1501,18 +1513,33 @@ mod returns {
             };
             let process = Process::new();
             process.0.ask(client());
+            // A client takes a while to build, so this one is ready before the question.
+            let start = client();
             let starts = async {
                 until("the question", async || !rest.requests().is_empty()).await;
-                let guild = guild.parse().unwrap();
-                OnboardingRuntime::from_env(pool.clone(), client(), guild).await
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let (vars, id) = (HashMap::new(), RETENTION_GUILD_ID);
+                let commands = GatewayCommandConfig::from_map_for_activation(id, &vars, false);
+                GatewayCommands::bootstrap(pool.clone(), start.clone(), commands.unwrap())
+                    .await
+                    .map_err(|error| format!("{error:?}"))?;
+                OnboardingRuntime::from_env(pool.clone(), start, id)
+                    .await
+                    .map_err(|error| format!("{error:?}"))
             };
             let ((), started) = tokio::join!(process.retention(pool), starts);
-            assert!(started.is_ok(), "{delay} ms: the bot stops itself");
+            if let Err(error) = started {
+                stopped.push(format!("{delay} ms: {error}"));
+            } else {
+                let asked: Vec<_> = rest.requests().into_iter().map(|r| r.path).collect();
+                assert_eq!(asked[1..], READS, "{delay} ms");
+            }
             assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 1));
             assert_eq!(alerts(pool).await[1..], late, "{delay} ms");
             db.close().await.unwrap();
             rest.shutdown().await;
         }
+        assert!(stopped.is_empty(), "the bot stops itself, {stopped:?}");
     }
 
     /// Discord takes its time over four removed servers and never answers about two of them.

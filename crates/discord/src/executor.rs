@@ -5450,6 +5450,32 @@ mod tests {
         }
     }
 
+    /// The gateway waits for its reads, so a wait for the turn has an end. After the start it
+    /// is part of the read's own five seconds.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_start_waits_longer_than_one_read_for_its_turn() {
+        for (starting, limit) in [
+            (true, BOOT_ADMISSION_BUDGET_MS),
+            (false, MODERATION_TIMEOUT_MS),
+        ] {
+            let _ = two_bot_testsupport::rustls_provider().install_default();
+            let token = "fixture-boot-turn-token";
+            let origin = Some("http://127.0.0.1:9".to_owned());
+            let admission = never_send_admission(token);
+            let mut executor =
+                ActionExecutor::with_admission(token.to_owned(), origin, admission).unwrap();
+            if !starting {
+                Arc::get_mut(&mut executor.inner).unwrap().boot_until = Instant::now();
+            }
+            let _turn = executor.turn().await.unwrap();
+            let began = Instant::now();
+            let refused = executor.guild_name(1).await.unwrap_err();
+            assert_eq!(refused.cause(), "admission_blocked");
+            let waited = began.elapsed().as_millis() as u64;
+            assert!((limit..limit + 5).contains(&waited), "{waited} ms");
+        }
+    }
+
     #[test]
     fn current_user_read_accepts_only_the_exact_route() {
         assert!(matches!(
