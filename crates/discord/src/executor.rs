@@ -3408,6 +3408,26 @@ impl ActionExecutor {
         .await
     }
 
+    /// [`Self::post_message`], but wait for a busy send lane. Only a refusal
+    /// that proves nothing was sent ([`DiscordError::is_admission_blocked`]) is
+    /// tried again, and no new attempt starts after
+    /// [`RECEIPT_ADMISSION_BUDGET_MS`]. A lane that stays busy returns that
+    /// refusal. The budget does not shorten an attempt: a send cut off on the
+    /// wire would have an unknown outcome.
+    pub async fn post_message_with_blocked_retry(
+        &self,
+        channel_id: &str,
+        content: &str,
+        nonce: Option<u64>,
+    ) -> Result<String, DiscordError> {
+        self.retry_admission_blocked_before(
+            Instant::now() + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS),
+            Duration::from_millis(BLOCKED_RETRY_SLEEP_MS),
+            |_| self.post_message(channel_id, content, nonce),
+        )
+        .await
+    }
+
     /// Audit callers already hold the paced lane and a fresh DB authorization.
     /// Refuse a newly closed guard instead of sleeping after that fence.
     pub(crate) async fn post_message_after_authorization(

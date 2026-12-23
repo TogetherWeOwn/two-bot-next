@@ -90,7 +90,9 @@ until the durable hold allows it.
   call takes its turn first, before the last check that the change is still wanted.
   Any other holder of the lane still refuses a call at once. A ticket opening then tries
   the call again for up to six seconds. An attempt that gets the lane after that gives it
-  back unused.
+  back unused. Interaction callbacks, interaction edits and answers to text commands such
+  as `!faq` try again for up to 2.5 seconds. If the lane stays busy, a text command writes
+  a `failed` audit row with the reason `not_sent`.
 
   Some calls never wait for a lookup:
 
