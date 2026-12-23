@@ -9,8 +9,6 @@
 //!   form (matching only; display strings are never touched).
 //! - [`resolve_alias`] matches a normalized name against the alias table
 //!   with exact-then-longest-prefix semantics.
-//! - [`applies_to`] answers whether a template token or condition head is
-//!   alias-subject.
 //!
 //! Storage owns the table. V7a ([TOG-12015]) owns the alias table shape
 //! (`AliasTable` with add/edit/remove plus `/nick`); this core deliberately

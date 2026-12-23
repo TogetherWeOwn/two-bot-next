@@ -155,7 +155,7 @@ pub struct MessageAwardInput {
 /// (`day_total_xp` at/above cap → 0) → ladder (index < 5 → 15, < 10 → 5,
 /// else 0) → burst halving (same-channel history >= 2 → halve, floor) →
 /// ceiling (`amount > headroom` → 0). Lifetime XP is never decayed here;
-/// seasonal decay is [`seasonal_xp_after_decay`].
+/// seasonal decay is [`seasonal_xp_after_decay_weeks`].
 #[must_use]
 pub fn adjudicate_message_award(input: MessageAwardInput) -> XpAward {
     let previous_level = level_for_xp(input.previous_xp);
