@@ -735,9 +735,12 @@ fn replay_needed_serial() -> &'static tokio::sync::Mutex<()> {
 mod returns {
     use super::*;
     use crate::discord_test_common::{MockRest, ScriptedResponse};
+    use crate::onboarding::OnboardingRuntime;
     use crate::retention_runtime_tests::database::RUNTIME_LOCK;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::runtime::Handle;
+    use two_bot_core::send_admission::PgSendAdmission;
+    use two_bot_discord::ActionExecutor;
 
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
@@ -789,6 +792,8 @@ mod returns {
         a_full_list_after_the_deadline_is_no_breach_if_the_bot_never_left
         a_run_before_the_full_list_is_no_breach_while_the_bot_is_in
         a_restart_after_the_deadline_hides_no_breach
+        an_old_answer_hides_no_breach
+        a_slow_answer_does_not_stop_a_start
         slow_answers_hold_up_no_other_work
     }
 
@@ -805,7 +810,7 @@ mod returns {
         fn asking(rest: &MockRest) -> Self {
             let process = Self::new();
             let token = "retention-membership-token".to_owned();
-            let rest = two_bot_discord::ActionExecutor::with_proxy(token, Some(rest.origin()));
+            let rest = ActionExecutor::with_proxy(token, Some(rest.origin()));
             process.0.ask(rest.unwrap());
             process
         }
@@ -1096,9 +1101,15 @@ mod returns {
     }
 
     async fn three_days_pass(pool: &PgPool) {
+        hours_pass(pool, 73).await;
+    }
+
+    async fn hours_pass(pool: &PgPool, hours: i32) {
         sqlx::query(
-            "UPDATE retention_guild_purge_queue SET enqueued_at = enqueued_at - interval '73 hours'",
+            "UPDATE retention_guild_purge_queue
+             SET enqueued_at = enqueued_at - make_interval(hours => $1)",
         )
+        .bind(hours)
         .execute(pool)
         .await
         .unwrap();
@@ -1408,6 +1419,98 @@ mod returns {
             assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
             assert_eq!(alerts(pool).await, [(1, 0), (1, 1)], "once");
             stop(gateway, peer, db).await;
+            rest.shutdown().await;
+        }
+    }
+
+    /// Discord lists the server after a removal that came again. From then on the list lacks it
+    /// and nothing comes back about it alone. After 72 hours that is a missed deadline, and
+    /// never a reason to delete. A new list or a clear answer settles it.
+    async fn an_old_answer_hides_no_breach(guild: &str) {
+        const LISTED: usize = 0;
+        const SILENT: usize = 1;
+        const OUT: usize = 2;
+        let now = Arc::new(AtomicUsize::new(LISTED));
+        let (answers, list) = (Arc::clone(&now), json!([{"id": guild}]));
+        let rest = MockRest::with_responder(move |request| {
+            let full_list = request.path.contains("/users/@me/guilds");
+            let (status, body) = out(full_list);
+            let answer = ScriptedResponse::json(status, body);
+            match answers.load(Ordering::SeqCst) {
+                LISTED if full_list => ScriptedResponse::json(200, list.clone()),
+                SILENT if !full_list => answer.delayed(Duration::from_secs(60)),
+                _ => answer,
+            }
+        })
+        .await;
+        let Some(again) = removed_again(guild, &rest).await else {
+            return;
+        };
+        let pool = again.db.pool();
+        let run = async |says: usize, late: u8, seen: &[(i64, i64)], why: &str| {
+            now.store(says, Ordering::SeqCst);
+            again.process.settle();
+            let removal = queue(pool).await;
+            again.process.retention(pool).await;
+            assert_eq!(rows(pool, guild).await, 3, "{why}: the data stays");
+            assert_eq!(queue(pool).await, removal, "{why}: with its time");
+            assert_eq!(alerts(pool).await, seen, "{why}");
+            let metrics = two_bot_core::metrics::global().render(None);
+            let overdue = format!("\ntwo_bot_retention_guild_purges_overdue {late}\n");
+            assert!(metrics.contains(&overdue), "{why}: {late} late");
+        };
+        run(LISTED, 0, &[(1, 0)], "listed").await;
+        hours_pass(pool, 36).await;
+        run(SILENT, 0, &[(1, 0)], "36 hours").await;
+        hours_pass(pool, 37).await;
+        run(SILENT, 1, &[(1, 0), (1, 1)], "73 hours").await;
+        run(SILENT, 1, &[(1, 0), (1, 1)], "still").await;
+        run(LISTED, 0, &[(1, 0), (1, 1)], "listed again").await;
+
+        now.store(OUT, Ordering::SeqCst);
+        again.process.settle();
+        again.process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        stop(again.gateway, again.peer, again.db).await;
+        rest.shutdown().await;
+    }
+
+    /// After a restart the first run asks for the list while the bot still starts, and both
+    /// share the send lane. Discord takes seconds to answer or never does. The bot starts.
+    async fn a_slow_answer_does_not_stop_a_start(guild: &str) {
+        const TOKEN: &str = "retention-start-token";
+        for (delay, late) in [(4_500, vec![]), (60_000, vec![(1, 1)])] {
+            let quick = discord_lists(guild).await;
+            let Some(db) = held_past_the_deadline(guild, &quick).await else {
+                return;
+            };
+            quick.shutdown().await;
+            let pool = db.pool();
+            let list = json!([{"id": guild}]);
+            let rest = MockRest::with_responder(move |request| {
+                if request.path.ends_with("/users/@me") {
+                    return ScriptedResponse::json(200, json!({"id": "1", "bot": true}));
+                }
+                ScriptedResponse::json(200, list.clone()).delayed(Duration::from_millis(delay))
+            })
+            .await;
+            let client = || {
+                let lane = PgSendAdmission::new(pool.clone(), TOKEN).unwrap();
+                let rest = Some(rest.origin());
+                ActionExecutor::with_admission(TOKEN.to_owned(), rest, Arc::new(lane)).unwrap()
+            };
+            let process = Process::new();
+            process.0.ask(client());
+            let starts = async {
+                until("the question", async || !rest.requests().is_empty()).await;
+                let guild = guild.parse().unwrap();
+                OnboardingRuntime::from_env(pool.clone(), client(), guild).await
+            };
+            let ((), started) = tokio::join!(process.retention(pool), starts);
+            assert!(started.is_ok(), "{delay} ms: the bot stops itself");
+            assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 1));
+            assert_eq!(alerts(pool).await[1..], late, "{delay} ms");
+            db.close().await.unwrap();
             rest.shutdown().await;
         }
     }

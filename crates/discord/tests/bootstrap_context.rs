@@ -12,6 +12,8 @@ use std::time::{Duration, Instant};
 
 use common::{MockRest, ScriptedResponse, APP_ID, GUILD_ID};
 use serde_json::{json, Value};
+use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
+use two_bot_core::action_outcomes::KickOutcome;
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
     TokenKey,
@@ -249,7 +251,7 @@ async fn the_server_list_waits_for_a_held_lane_but_not_for_long() {
     }
 }
 
-/// One call at a time, like the real lane: it is taken until its holder completes.
+/// One call at a time, like the real lane: it is taken until its holder has given it back.
 #[derive(Debug)]
 struct OneAtATime {
     key: TokenKey,
@@ -263,8 +265,12 @@ impl SendCompletion for GiveBack {
         self: Box<Self>,
         _cooldown: Option<SendCooldown>,
     ) -> AdmissionFuture<'static, Result<(), AdmissionError>> {
-        self.0.store(false, Ordering::SeqCst);
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            // The real lane writes to the database.
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            self.0.store(false, Ordering::SeqCst);
+            Ok(())
+        })
     }
 }
 
@@ -287,6 +293,13 @@ impl SendAdmission for OneAtATime {
 const LIST: &str = "/api/v10/users/@me/guilds?limit=200";
 const CREATE: &str = "/api/v10/guilds/2222/channels";
 const NOTICE: &str = "/api/v10/channels/600/messages";
+const MESSAGE: &str = "/api/v10/channels/44444444444444444/messages/66666666666666666";
+/// The server, the member and the role of a role change. Its client takes only full-length ids.
+const ROLE: [&str; 3] = [
+    "22222222222222222",
+    "55555555555555555",
+    "33333333333333333",
+];
 
 /// Discord answers a lookup after `delay` and everything else at once.
 async fn slow_about_servers(delay: Duration) -> MockRest {
@@ -301,7 +314,14 @@ async fn slow_about_servers(delay: Duration) -> MockRest {
             ScriptedResponse::json(201, channel)
         }
         NOTICE => ScriptedResponse::json(200, json!({"id": "700"})),
-        _ => ScriptedResponse::json(200, json!({"id": "4444", "type": 0})),
+        MESSAGE => ScriptedResponse::json(
+            200,
+            json!({"id": "66666666666666666", "channel_id": "44444444444444444"}),
+        ),
+        _ if request.method == "GET" => {
+            ScriptedResponse::json(200, json!({"id": "4444", "type": 0}))
+        }
+        _ => ScriptedResponse::status(204),
     })
     .await
 }
@@ -399,6 +419,147 @@ async fn the_calls_that_waited_for_a_lookup_all_go_before_the_next_one() {
     let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
     let channel = "/api/v10/channels/4444";
     assert_eq!(paths, [LIST, channel, channel, channel, GUILD_PATH]);
+    mock.shutdown().await;
+}
+
+/// A write gives the lane back only once its answer is checked. The next call waits for that.
+#[tokio::test]
+async fn writes_that_waited_for_a_lookup_do_not_refuse_each_other() {
+    let mock = slow_about_servers(Duration::from_secs(1)).await;
+    let (membership, rest, _) = two_clients(&mock);
+    let calls = async {
+        wait_for(&mock, LIST).await;
+        tokio::join!(
+            rest.ban("2222", "500", "synthetic"),
+            rest.kick_member("2222", "600", "synthetic"),
+            rest.unban("2222", "700", "synthetic"),
+        )
+    };
+    let (_, sent) = tokio::join!(membership.servers(), calls);
+    assert_eq!(sent, (Ok(()), Ok(()), Ok(())));
+    let paths: Vec<_> = mock.requests().into_iter().map(|r| r.path).collect();
+    let [ban, kick, unban] =
+        ["bans/500", "members/600", "bans/700"].map(|p| format!("{GUILD_PATH}/{p}"));
+    assert_eq!(paths, [LIST, &ban, &kick, &unban]);
+    mock.shutdown().await;
+}
+
+type Sent<'a> = std::pin::Pin<Box<dyn std::future::Future<Output = bool> + 'a>>;
+type OtherCall = (&'static str, fn(&ActionExecutor) -> Sent<'_>);
+
+/// Every other way in which the bot talks to Discord.
+const OTHER_CALLS: [OtherCall; 7] = [
+    ("the answer to a button", |rest| {
+        let kind = InteractionResponseType::DeferredChannelMessageWithSource;
+        let later = InteractionResponse { kind, data: None };
+        Box::pin(async move { rest.answer_interaction(1, "token", &later).await.is_ok() })
+    }),
+    ("a checked read", |rest| {
+        Box::pin(async { matches!(rest.get_json_strict("/channels/4444").await, Ok(Some(_))) })
+    }),
+    ("a single read", |rest| {
+        Box::pin(async { matches!(rest.get_json_once("/channels/4444").await, Ok(Some(_))) })
+    }),
+    ("a repeated read", |rest| {
+        Box::pin(async { matches!(rest.get_json("/channels/4444").await, Ok(Some(_))) })
+    }),
+    ("a role read", |rest| {
+        Box::pin(async {
+            let (channel, message) = ("44444444444444444", "66666666666666666");
+            rest.fetch_self_role_message(channel, message).await.is_ok()
+        })
+    }),
+    ("a role", |rest| {
+        let mine = || async { Ok(true) };
+        Box::pin(async move {
+            let [guild, member, role] = ROLE;
+            let step = rest.self_role_step(guild, member, role, true, mine).await;
+            step.is_ok_and(|step| step.result.is_ok())
+        })
+    }),
+    ("a kick", |rest| {
+        Box::pin(async {
+            let kick = rest.kick_paced("2222", "500", "synthetic").await;
+            kick.outcome == KickOutcome::Kicked
+        })
+    }),
+];
+
+/// Discord takes two seconds to answer a lookup. No other call is lost, and none is sent
+/// before that answer or twice.
+#[tokio::test]
+async fn a_lookup_costs_no_other_call_its_answer() {
+    let mut failed = Vec::new();
+    for (what, call) in OTHER_CALLS {
+        let mock = slow_about_servers(Duration::from_secs(2)).await;
+        let (membership, rest, _) = two_clients(&mock);
+        let other = async {
+            wait_for(&mock, LIST).await;
+            call(&rest).await
+        };
+        let (listed, sent) = tokio::join!(membership.servers(), other);
+        assert!(listed.is_ok());
+        let requests = mock.requests();
+        if !sent || requests.len() != 2 {
+            failed.push(format!("{what}: {} sent", requests.len() - 1));
+        }
+        mock.shutdown().await;
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Discord takes the answer to a button for three seconds, and a checked read has five. A
+/// lookup that takes longer costs them that call, and it is not sent later.
+#[tokio::test]
+async fn a_call_waits_for_a_lookup_only_until_its_own_deadline() {
+    let ([button, read, ..], mut failed) = (OTHER_CALLS, Vec::new());
+    for ((what, call), lookup, sent, limit) in [
+        (button, 2_200, true, 3_000),
+        (button, 4_500, false, 3_000),
+        (button, 60_000, false, 3_000),
+        (read, 4_500, true, 5_500),
+        (read, 60_000, false, 5_500),
+    ] {
+        let mock = slow_about_servers(Duration::from_millis(lookup)).await;
+        let (membership, rest, _) = two_clients(&mock);
+        let other = async {
+            wait_for(&mock, LIST).await;
+            let began = Instant::now();
+            (call(&rest).await, began.elapsed())
+        };
+        let (_, (answered, took)) = tokio::join!(membership.servers(), other);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let calls = mock.requests().len() - 1;
+        let in_time = took < Duration::from_millis(limit);
+        if (answered, calls, in_time) != (sent, usize::from(sent), true) {
+            failed.push(format!(
+                "{what}, {lookup} ms: {answered}, {calls} sent, {took:?}"
+            ));
+        }
+        mock.shutdown().await;
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+}
+
+/// Ownership of a role change is checked right before it is sent. A lookup that starts at
+/// that moment does not come between the two.
+#[tokio::test]
+async fn a_lookup_does_not_come_between_a_role_and_its_last_check() {
+    let mock = slow_about_servers(Duration::from_secs(1)).await;
+    let (membership, rest, _) = two_clients(&mock);
+    let mine = || async { Ok(true) };
+    let lookup = std::cell::RefCell::new(None);
+    let journal = || async {
+        *lookup.borrow_mut() = Some(tokio::spawn(async move { membership.servers().await }));
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        Ok(())
+    };
+    let [guild, member, role] = ROLE;
+    let step = rest.self_role_step_journaled(guild, member, role, true, mine, journal);
+    let step = step.await.unwrap();
+    assert_eq!(step.result, Ok(()), "the role is given");
+    let lookup = lookup.take().unwrap().await.unwrap();
+    assert!(lookup.is_ok(), "and the lookup comes after it");
     mock.shutdown().await;
 }
 

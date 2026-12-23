@@ -585,8 +585,7 @@ mod tests {
         assert_eq!(inside(&membership), [true, true], "on the list");
         assert!(!membership.can_tell_now(), "nothing to hurry for");
         *api.0.servers.lock().unwrap() = None;
-        membership.confirm_removals(false).await;
-        assert_eq!(inside(&membership), [true, true], "no news");
+        doubted("it was on the list before, but nobody can tell now").await;
         api.lists(&[OTHER]);
         *api.0.shown.lock().unwrap() = None;
         membership.confirm_removals(false).await;
@@ -598,6 +597,56 @@ mod tests {
         tokio::time::advance(SETTLED).await;
         membership.confirm_removals(false).await;
         assert_eq!(absent(&membership), [true, false]);
+    }
+
+    /// Discord's list had the server once. Later the list lacks it, and nothing comes back
+    /// about it alone. The old answer neither shows that the bot is in it nor that it is out.
+    #[tokio::test(start_paused = true)]
+    async fn an_old_answer_does_not_say_where_the_bot_is_now() {
+        // Whether the bot is known to be in the server, and to be out of it.
+        const IN: (bool, bool) = (true, false);
+        const OUT: (bool, bool) = (false, true);
+        const UNKNOWN: (bool, bool) = (false, false);
+        let (membership, api) = asking();
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&left(HERE, None));
+        let run = async || {
+            membership.retention_run_begins();
+            membership.confirm_removals(false).await;
+            (inside(&membership)[0], absent(&membership)[0])
+        };
+        api.lists(&[HERE]);
+        assert_eq!(run().await, IN, "listed");
+        api.lists(&[]);
+        api.0.silent.lock().unwrap().insert(HERE.parse().unwrap());
+        for _ in 0..3 {
+            tokio::time::advance(SETTLED).await;
+            assert_eq!(run().await, UNKNOWN, "no answer");
+            assert!(membership.can_tell_now(), "asked again soon");
+        }
+        api.lists(&[HERE]);
+        assert_eq!(run().await, IN, "listed again");
+        api.lists(&[]);
+        api.0.silent.lock().unwrap().clear();
+        assert_eq!(run().await, UNKNOWN, "it was there a moment ago");
+        tokio::time::advance(SETTLED).await;
+        assert_eq!(run().await, OUT, "both answers say so");
+    }
+
+    /// A list that lacks a server the bot is in proves no removal. The bot is still in every
+    /// server on it.
+    #[tokio::test(start_paused = true)]
+    async fn an_incomplete_list_shows_only_where_the_bot_is() {
+        let (membership, api) = asking();
+        membership.observe(&ready(&[HERE, OTHER]));
+        membership.observe(&left(HERE, None));
+        tokio::time::advance(SETTLED).await;
+        for (list, there) in [(&[HERE][..], true), (&[], false)] {
+            api.lists(list);
+            membership.confirm_removals(false).await;
+            assert_eq!(inside(&membership), [there, true], "{list:?}");
+            assert_eq!(absent(&membership), [false, false], "{list:?}");
+        }
     }
 
     /// The list then shows where the bot is, and never that it is out.
