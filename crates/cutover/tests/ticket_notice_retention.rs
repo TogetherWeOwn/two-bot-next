@@ -1228,10 +1228,7 @@ async fn history_commands_refuse_a_two_year_ticket_whatever_changed_on_discord()
                     r#"{{"id":"{id}","type":0,"guild_id":"{GUILD}","name":"general","permission_overwrites":[]}}"#
                 )
             };
-            let reply = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
+            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
             stream.write_all(reply.as_bytes()).await.unwrap();
         }
     });
