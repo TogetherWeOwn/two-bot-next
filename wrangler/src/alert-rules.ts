@@ -1726,11 +1726,13 @@ export function transitionMessages(
 ): string[] {
   const out: string[] = [];
   const suffix = alertContextSuffix(context);
+  const unverified = after.includes("retention_purge_unconfirmed");
   for (const key of after.filter((k) => !before.includes(k))) {
     const rule = ruleFor(key);
     const runbook = rule ? runbookUrl(rule) : `${RUNBOOK_BASE_URL}runbook.md`;
     const errorClass = jobErrorClassForAlert(key, afterJobErrorClasses);
-    const classSuffix = errorClass ? ` (last error class: ${errorClass})` : "";
+    const classSuffix = errorClass ? ` (last error class: ${errorClass})`
+      : unverified && key === "retention_purge_overdue" ? " (at least one removal is unverified, the bot may still be in that server)" : "";
     const severity = rule?.severity ? ` (${rule.severity})` : "";
     out.push(`two-bot-next ALERT ${key}${classSuffix}${severity}: ${rule?.summary ?? key}. Runbook: ${runbook}.${suffix}`);
   }

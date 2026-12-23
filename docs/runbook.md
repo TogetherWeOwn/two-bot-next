@@ -1859,10 +1859,17 @@ passed its 72 hours before the last retention run committed its deletions. That
 includes a purge which the run finished late, and not one that waits because the bot is
 known to be in the server. The alert clears after the first run without one.
 
+The alert says that a deadline passed, not that the bot left. If it says `at least one
+removal is unverified`, nobody has confirmed that removal, for example because Discord
+does not answer. It fires once, however long that takes, and nothing is deleted meanwhile.
+
 First response: read the `retention_run` log line of that run and follow the count
 that is above 0:
 
 - `guild_purges_unconfirmed`: see [retention purge unconfirmed](#alert-retention-purge-unconfirmed).
+  If the connection then lists the server and the bot had joined it before that removal,
+  the purge is cancelled and nothing was late. If Discord confirms the removal, the next
+  run deletes the data, and the deadline was missed. Neither raises a second alert.
 - `guild_purges_deferred`: member deletions or a hold must finish first.
 - `guild_purges_failed`: the purge hit an error or a schema gap, or the run
   [could not write it down](#alert-retention-alert-unrecorded) and did not try it.
@@ -3548,8 +3555,10 @@ waits for the receiver.
 {"guild_purges_unconfirmed":1,"guild_purges_overdue":2}
 ```
 
-Both counts are for the whole run, and at least one is above 0. Use the Game Night
-headers and signing rules above with `/retention-alert/v1` as the signing scope.
+Both counts are for the whole run, and at least one is above 0. A late purge does not mean
+that the bot left the server. If both are above 0, the late one can be a removal that
+nobody has confirmed, and then its data is still there. Use the Game Night headers and
+signing rules above with `/retention-alert/v1` as the signing scope.
 `Idempotency-Key` is a random UUIDv4 and is not in the body. An alert keeps its ID and
 its exact body on every attempt. The receiver must store it before it accepts it,
 start one review for each ID, and refuse a known ID with another body.
