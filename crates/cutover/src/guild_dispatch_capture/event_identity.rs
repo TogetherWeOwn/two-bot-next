@@ -6,10 +6,10 @@
 //! twice in a row there happened once. A real second time has something different in between: a member
 //! who leaves again joined first.
 
-use serde_json::Value;
+use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use sqlx::PgConnection;
-use twilight_model::gateway::event::Event;
+use twilight_model::{gateway::event::Event, util::Timestamp};
 
 /// Two equal events further apart than this both count, in case the one between them was missed.
 pub const REDELIVERY_WINDOW_SECONDS: f64 = 300.0;
@@ -111,6 +111,21 @@ fn subject_fields(kind: &str) -> Option<&'static [&'static str]> {
     })
 }
 
+/// What tells the edits of one message apart without anything a member wrote. Discord sends the old edit time
+/// again when a link preview or a pin changes, so the time is not enough.
+///
+/// `None` without a valid edit time. Then a second pin or preview can look like a repeat of the first.
+fn edit_metadata(message: &Value) -> Option<Value> {
+    let edited = Timestamp::parse(message.get("edited_timestamp")?.as_str()?).ok()?;
+    let pinned = message.get("pinned").and_then(Value::as_bool);
+    let flags = message.get("flags").and_then(Value::as_u64);
+    let embeds = message
+        .get("embeds")
+        .and_then(Value::as_array)
+        .map(Vec::len);
+    Some(json!([edited.as_micros(), pinned, flags, embeds]))
+}
+
 impl EventIdentity {
     pub fn of(kind: &str, payload: &Value) -> Option<Self> {
         let mut names = subject_fields(kind)?.iter().map(|choices| {
@@ -130,10 +145,13 @@ impl EventIdentity {
         } else {
             short_hash(&names.collect::<Option<Vec<_>>>()?.join("/"), 4)
         };
-        let mut said = payload.clone();
+        let mut said = match kind {
+            "MESSAGE_UPDATE" => edit_metadata(payload)?,
+            _ => payload.clone(),
+        };
         if let Some(fields) = said.as_object_mut() {
-            // The hash is stored. The message's own text and an inviter who may have opted out stay out of it. Edits
-            // are told apart by their time and invites by their code.
+            // The hash is stored, so an inviter who may have opted out stays out of it. Invites are told
+            // apart by their code.
             fields.remove("content");
             fields.remove("inviter");
             if kind == AUTOMOD_ACTION {
