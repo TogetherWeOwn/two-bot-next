@@ -2504,7 +2504,7 @@ test("container_error during a probe fetch stamps unknown, not the previous rele
   ));
   t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
     const path = new URL(typeof input === "string" ? input : input.url).pathname;
-    if (path === "/metrics") return new Response(liveMetricsBody(0));
+    if (path !== "/readyz") return new Response(liveMetricsBody(0));
     // The SDK awaits onError from startup/port checks inside containerFetch
     // (SDK 0.3.7 waitForPort), before the fetch settles; handler errors are
     // ignored and the original failure propagates.
@@ -3741,16 +3741,16 @@ for (const failure of ["http", "fetch", "body", "missing", "invalid"] as const) 
 }
 
 for (const forwarding of ["on", "off"] as const) {
-  test(`DO held purges, missed deletion deadlines and unrecorded alerts page on the first sample with forwarding ${forwarding}`, async (t) => {
+  test(`DO held purges, missed deadlines, unrecorded alerts and an absent server page on the first sample with forwarding ${forwarding}`, async (t) => {
     const h = await alertHarness(t, { ...ALERT_ENV, OPS_ALERT_FORWARDING: forwarding });
-    const gauges = ["two_bot_retention_guild_purges_unconfirmed", "two_bot_retention_guild_purges_overdue", "two_bot_retention_deletions_overdue", "two_bot_retention_alert_unrecorded"];
+    const gauges = ["two_bot_retention_guild_purges_unconfirmed", "two_bot_retention_guild_purges_overdue", "two_bot_retention_deletions_overdue", "two_bot_retention_alert_unrecorded", "two_bot_configured_guild_absent"];
     const counts = (...values: number[]) => values.map((value, i) => `${gauges[i]} ${value}\n`).join("");
     let rows = "";
     t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
       const path = new URL(typeof input === "string" ? input : input.url).pathname;
       if (path !== "/metrics") return new Response(null, { status: 200 });
       if (rows === "unreachable") throw new Error("synthetic scrape failure");
-      return new Response(liveMetricsBody().replace(counts(0, 0, 0, 0), rows));
+      return new Response(liveMetricsBody().replace(counts(0, 0, 0, 0, 0), rows));
     });
     const alerts = () => h.events().filter((event) => event.event === "metrics_alert").map((event) => event.content);
     const steps = [
@@ -3759,12 +3759,14 @@ for (const forwarding of ["on", "off"] as const) {
       { rows: counts(1, 1, 0, 0), alert: /ALERT retention_purge_overdue: .*#alert-retention-purge-overdue/ },
       { rows: counts(1, 1, 1, 0), alert: /ALERT retention_deletion_overdue: .*#alert-retention-deletion-overdue/ },
       { rows: counts(1, 1, 1, 1), alert: /ALERT retention_alert_unrecorded: .*#alert-retention-alert-unrecorded/ },
+      { rows: counts(1, 1, 1, 1, 1), alert: /ALERT configured_guild_absent: .*#alert-configured-guild-absent/ },
       { rows: "unreachable", alert: undefined },
       { rows: "", alert: undefined },
-      { rows: counts(0, 1, 1, 1), alert: /RESOLVED retention_purge_unconfirmed\./ },
-      { rows: counts(0, 0, 1, 1), alert: /RESOLVED retention_purge_overdue\./ },
-      { rows: counts(0, 0, 0, 1), alert: /RESOLVED retention_deletion_overdue\./ },
-      { rows: counts(0, 0, 0, 0), alert: /RESOLVED retention_alert_unrecorded\./ },
+      { rows: counts(0, 1, 1, 1, 1), alert: /RESOLVED retention_purge_unconfirmed\./ },
+      { rows: counts(0, 0, 1, 1, 1), alert: /RESOLVED retention_purge_overdue\./ },
+      { rows: counts(0, 0, 0, 1, 1), alert: /RESOLVED retention_deletion_overdue\./ },
+      { rows: counts(0, 0, 0, 0, 1), alert: /RESOLVED retention_alert_unrecorded\./ },
+      { rows: counts(0, 0, 0, 0, 0), alert: /RESOLVED configured_guild_absent\./ },
     ];
     for (const step of steps) {
       const before = alerts().length;
@@ -3774,47 +3776,9 @@ for (const forwarding of ["on", "off"] as const) {
       assert.equal(sent.length, step.alert ? 1 : 0, `${JSON.stringify(rows)}: ${sent}`);
       if (step.alert) assert.match(sent[0], step.alert);
     }
-    assert.equal(h.posts.length, forwarding === "on" ? 8 : 0);
+    assert.equal(h.posts.length, forwarding === "on" ? 10 : 0);
   });
 }
-
-test("DO every missed member deletion alerts once, also while an earlier one is open", async (t) => {
-  const h = await alertHarness(t, { ...ALERT_ENV, OPS_ALERT_FORWARDING: "on" });
-  const gauges = ["two_bot_retention_deletions_overdue", "two_bot_retention_deletions_missed"];
-  let sample: number[] | "unreachable" = [];
-  t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
-    const path = new URL(typeof input === "string" ? input : input.url).pathname;
-    if (path !== "/metrics") return new Response(null, { status: 200 });
-    if (sample === "unreachable") throw new Error("synthetic scrape failure");
-    let body = liveMetricsBody();
-    for (const [i, name] of gauges.entries()) body = body.replace(`${name} 0\n`, sample.length ? `${name} ${sample[i]}\n` : "");
-    return new Response(body);
-  });
-  const restarted: number[] = [];
-  const steps: [number[] | "unreachable", string[]][] = [
-    [[0, 0], []],
-    [[1, 1], ["ALERT retention_deletion_overdue:", "ALERT retention_deletion_missed:1:"]],
-    [[1, 1], []],
-    [[1, 2], ["ALERT retention_deletion_missed:2:"]],
-    [[1, 3], ["ALERT retention_deletion_missed:3:"]],
-    ["unreachable", []],
-    [restarted, []],
-    [[0, 3], ["RESOLVED retention_deletion_overdue."]],
-    [restarted, []],
-    [[0, 4], ["ALERT retention_deletion_missed:4:"]],
-    [[0, 2], ["ALERT retention_deletion_missed:2:"]],
-    [[0, 2], []],
-    [[0, 0], []],
-  ];
-  for (const [next, expected] of steps) {
-    const before = h.posts.length;
-    sample = next;
-    await h.tick();
-    const sent = h.posts.slice(before).map((post) => JSON.stringify(post));
-    assert.equal(sent.length, expected.length, `${next}: ${sent}`);
-    for (const [i, text] of expected.entries()) assert.ok(sent[i]!.includes(text), `${next}: ${sent[i]}`);
-  }
-});
 
 for (const failure of ["missing", "invalid", "fetch"] as const) {
   for (const forwarding of ["on", "off"] as const) {

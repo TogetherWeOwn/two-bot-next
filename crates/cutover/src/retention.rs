@@ -2136,6 +2136,32 @@ async fn judge_deletions(pool: &PgPool) -> Result<u64, sqlx::Error> {
     Ok(missed as u64)
 }
 
+/// How many reviews [`deletion_reviews`] returns at once.
+pub const DELETION_REVIEWS_PAGE: i64 = 500;
+
+/// Member deletions that missed their deadline or may have, by the random name of their
+/// review. The next page starts after the last one. The first page judges anew, so a
+/// breach shows even if no run ever comes.
+pub async fn deletion_reviews(
+    pool: &PgPool,
+    after: Option<&str>,
+) -> Result<Vec<(String, String)>, sqlx::Error> {
+    if after.is_none() {
+        let missed = judge_deletions(pool).await?;
+        two_bot_core::metrics::global().set_retention_deletions_missed(missed);
+    }
+    sqlx::query_as(
+        "SELECT review_id::text, deadline_state FROM retention_deletion_requests
+         WHERE deadline_state IN ('missed', 'unknown')
+           AND ($1::uuid IS NULL OR review_id > $1::uuid)
+         ORDER BY retention_deletion_requests.review_id LIMIT $2",
+    )
+    .bind(after)
+    .bind(DELETION_REVIEWS_PAGE)
+    .fetch_all(pool)
+    .await
+}
+
 const GUILD_PENDING_DELETIONS: &str = "guild has pending deletion requests";
 
 async fn guild_purge_waits_for_deletions(

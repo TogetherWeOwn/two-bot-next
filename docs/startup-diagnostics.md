@@ -137,6 +137,12 @@ that still fails logs `gateway bootstrap read failed` with the read (`step`) and
 fixed `cause` token (`admission_blocked`, `timeout`, `rate_limited`,
 `unavailable`, `rejected`, `guard_*`).
 
+If Discord answers that the bot cannot see its configured server, the gateway connects
+without it and logs `configured server is not visible, gateway connects without it`. The
+command registry is published once the bot is in the server. Only the connection can
+tell whether the bot was removed, and server retention waits for that. See
+[configured guild absent](runbook.md#alert-configured-guild-absent).
+
 The shard runner also logs `startup_phase_finished` timings for its checkpoint read,
 command registry publication, and gateway opening through the first authenticated
 dispatch. Correlate phase lines with `gateway_started` and the cold resume commit

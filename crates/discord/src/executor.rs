@@ -3981,7 +3981,7 @@ impl ActionExecutor {
     /// <https://docs.rs/twilight-http/0.17.1/twilight_http/request/struct.GetUserApplicationInfo.html>
     pub async fn current_application_id(&self) -> Result<u64, DiscordError> {
         let req = Self::request_of(self.inner.factory.current_user_application())?;
-        let doc = self.bootstrap_doc(req).await?;
+        let (_, doc) = self.bootstrap_doc(req, &[200]).await?;
         doc.as_ref()
             .and_then(|doc| doc.get("id"))
             .and_then(|id| id.as_str())
@@ -3991,14 +3991,23 @@ impl ActionExecutor {
     }
 
     /// Bootstrap guild context via `GET /guilds/{id}`: one attempt with the
-    /// shared 5 s abort and only 200 accepted. Requires the requested nonzero
-    /// identity and a nonblank name; malformed metadata never reaches errors.
+    /// shared 5 s abort. Requires the requested nonzero identity and a nonblank
+    /// name; malformed metadata never reaches errors. `None` if Discord answers
+    /// Missing Access or Unknown Guild. The gateway must still connect then: only
+    /// READY can tell whether the bot is out of the server.
     /// <https://docs.rs/twilight-http/0.17.1/twilight_http/request/guild/struct.GetGuild.html>
-    pub async fn guild_name(&self, guild_id: u64) -> Result<String, DiscordError> {
+    pub async fn guild_name(&self, guild_id: u64) -> Result<Option<String>, DiscordError> {
         let guild = Id::<GuildMarker>::new_checked(guild_id)
             .ok_or_else(|| DiscordError::Rejected("bad guild id".to_owned()))?;
         let req = Self::request_of(self.inner.factory.guild(guild))?;
-        let doc = self.bootstrap_doc(req).await?;
+        let (status, doc) = self.bootstrap_doc(req, &[200, 403, 404]).await?;
+        if status != 200 {
+            let code = doc.as_ref().and_then(|doc| doc["code"].as_u64());
+            return match (status, code) {
+                (403, Some(50001)) | (404, Some(10004)) => Ok(None),
+                _ => Err(DiscordError::Rejected(format!("HTTP {status}"))),
+            };
+        }
         doc.as_ref()
             .filter(|doc| {
                 doc.get("id")
@@ -4009,27 +4018,31 @@ impl ActionExecutor {
             .and_then(|doc| doc.get("name"))
             .and_then(|name| name.as_str())
             .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
+            .map(|name| Some(name.to_owned()))
             .ok_or_else(|| DiscordError::Rejected("invalid guild metadata".to_owned()))
     }
 
-    /// One paced, bounded bootstrap read: only 200 accepted; an unreadable
-    /// body is `None` so callers can refuse with their own fixed error.
+    /// One paced, bounded bootstrap read with its status: an unreadable body
+    /// is `None` so callers can refuse with their own fixed error.
     ///
     /// Inside the boot window a held send lane is waited out (see
     /// [`Self::retry_blocked_at_boot`]): the gateway's bootstrap races the
     /// supervised jobs' first reads for the single-flight lane, and a dead
     /// predecessor can hold it up to the lease. Failing the gateway on the
     /// first refusal costs a container restart per attempt.
-    async fn bootstrap_doc(&self, req: Request) -> Result<Option<serde_json::Value>, DiscordError> {
+    async fn bootstrap_doc(
+        &self,
+        req: Request,
+        accepted: &[u16],
+    ) -> Result<(u16, Option<serde_json::Value>), DiscordError> {
         let mut res = self
             .retry_blocked_at_boot(|timeout| {
-                self.call_once_raw_lane_for(&req, &[200], Some(false), timeout)
+                self.call_once_raw_lane_for(&req, accepted, Some(false), timeout)
             })
             .await?;
         let doc = serde_json::from_slice(&res.body).ok();
         res.complete().await;
-        Ok(doc)
+        Ok((res.status, doc))
     }
 
     /// Publish the router's full guild command set in one send

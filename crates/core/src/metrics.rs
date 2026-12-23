@@ -988,6 +988,8 @@ struct Values {
     retention_returns_unrecorded: u64,
     /// `None` until this process has read it from the database.
     retention_deletions_missed: Option<u64>,
+    /// `None` until READY has listed the servers.
+    configured_guild_absent: Option<bool>,
     /// Ticket component interactions refused before spawning because the
     /// runtime or the member was saturated. Label-free counter; resets on
     /// process restart, so the runbook pairs it with the sampled saturation
@@ -1886,6 +1888,15 @@ impl Metrics {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         values.retention_deletions_missed = Some(missed);
+    }
+
+    /// Is the connected bot outside its configured server?
+    pub fn set_configured_guild_absent(&self, absent: bool) {
+        let mut values = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        values.configured_guild_absent = Some(absent);
     }
 
     /// One auxiliary leveling drain skipped for a missing table or grant.
@@ -3115,6 +3126,10 @@ impl Metrics {
         if let Some(unrecorded) = values.retention_alert_unrecorded {
             let name = "two_bot_retention_alert_unrecorded";
             scalar(&mut out, name, "gauge", u64::from(unrecorded));
+        }
+        if let Some(absent) = values.configured_guild_absent {
+            let name = "two_bot_configured_guild_absent";
+            scalar(&mut out, name, "gauge", u64::from(absent));
         }
         if let Some(missed) = values.retention_deletions_missed {
             let name = "two_bot_retention_deletions_missed";
@@ -4563,6 +4578,24 @@ mod tests {
                 "two_bot_retention_deletions_missed 4",
             ]
         );
+    }
+
+    #[test]
+    fn configured_guild_gauge_is_absent_until_ready() {
+        let metrics = Metrics::default();
+        let gauge = |metrics: &Metrics| {
+            let text = metrics.render(None);
+            let value = |line: &str| {
+                let value = line.strip_prefix("two_bot_configured_guild_absent ")?;
+                Some(value.to_owned())
+            };
+            text.lines().find_map(value)
+        };
+        assert_eq!(gauge(&metrics), None);
+        for (absent, value) in [(true, "1"), (false, "0")] {
+            metrics.set_configured_guild_absent(absent);
+            assert_eq!(gauge(&metrics).as_deref(), Some(value));
+        }
     }
 
     #[test]

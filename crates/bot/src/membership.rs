@@ -71,6 +71,13 @@ impl Membership {
         self.seen().servers.is_some()
     }
 
+    /// Is this server missing from READY's list, as later dispatches left it? `None`
+    /// before READY. A removal that Discord never delivered shows only here.
+    pub(crate) fn absent_from(&self, guild: &str) -> Option<bool> {
+        let guild = guild.parse().ok()?;
+        Some(!self.seen().servers.as_ref()?.contains(&guild))
+    }
+
     /// The servers that the bot knows it is not in, and none unless it is
     /// connected. The whole answer is from one moment: a return or a lost
     /// connection comes before all of it or after all of it.
@@ -147,20 +154,26 @@ mod tests {
     fn only_a_listed_and_connected_bot_confirms_that_it_is_out() {
         let membership = Membership::default();
         assert_eq!(absent(&membership), [false, false], "not connected yet");
+        assert_eq!(membership.absent_from(HERE), None);
         membership.observe(&ready(&[HERE]));
         assert_eq!(absent(&membership), [false, true]);
+        assert_eq!(membership.absent_from(HERE), Some(false));
+        assert_eq!(membership.absent_from(OTHER), Some(true));
         let unknown = ["not a server".to_owned()];
         assert!(membership.confirmed_absent(&unknown).is_empty());
 
         membership.observe(&left(HERE, Some(true)));
         assert_eq!(absent(&membership), [false, true], "an outage");
+        assert_eq!(membership.absent_from(HERE), Some(false), "an outage");
         membership.observe(&left(HERE, None));
         assert_eq!(absent(&membership), [true, true], "a removal");
+        assert_eq!(membership.absent_from(HERE), Some(true), "a removal");
         membership.observe(&dispatch(
             "GUILD_CREATE",
             json!({"id":HERE,"unavailable":true}),
         ));
         assert_eq!(absent(&membership), [false, true], "a return in an outage");
+        assert_eq!(membership.absent_from(HERE), Some(false), "a return");
     }
 
     #[test]

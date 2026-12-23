@@ -68,7 +68,7 @@ use twilight_model::{
         application_command::CommandOptionValue, Interaction, InteractionData, InteractionType,
     },
     channel::message::{Message, MessageFlags},
-    gateway::GatewayReaction,
+    gateway::{payload::incoming::GuildCreate, GatewayReaction},
     http::interaction::{InteractionResponse, InteractionResponseData, InteractionResponseType},
 };
 use two_bot::voice_rooms::voice_claims_custom_id;
@@ -812,6 +812,16 @@ impl CommandRuntime {
                     runtime.publish_registry_if_resync_pending(None).await;
                 });
                 return true;
+            }
+            // The boot publication failed if the bot was not in the server.
+            Event::GuildCreate(created)
+                if created.id().get() == self.guild_id
+                    && matches!(created.as_ref(), GuildCreate::Available(_)) =>
+            {
+                let runtime = Arc::clone(self);
+                self.spawn(LANE_REGISTRY, async move {
+                    runtime.publish_registry(None).await;
+                });
             }
             Event::InteractionCreate(interaction)
                 if self

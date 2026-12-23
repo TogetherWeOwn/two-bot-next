@@ -1859,18 +1859,32 @@ Escalate at once. Never change `requested_at`.
 
 #### Alert: retention deletion missed
 
-`two_bot_retention_deletions_missed` has changed. One more member deletion missed its 72
-hours, or may have. The alert name ends in the total so far. The database keeps the
-count, so an outage delays this alert and does not lose it. Each new total fires once,
-also while other alerts are active. Nothing says RESOLVED, because a missed deadline
-stays missed.
+At least one member deletion missed its 72 hours, or may have. The alert ends in the
+review ID of each, up to 20 in one alert. An ID is random and names nobody. The Worker
+reads the list from the bot about once a minute and keeps its own copy, so a restore of
+the database loses no open review. It repeats a notice until Discord has it.
 
-First response: the Operator lists them without naming anybody.
+First response: the Operator lists the reviews.
+
+```sh
+curl -H "Authorization: Bearer $OPS_CONTROL_TOKEN" "$WORKER_URL/ops/deletion-reviews"
+```
+
+The path answers 404 while the Worker has no `OPS_CONTROL_TOKEN`. Until then, take the IDs
+from the `metrics_alert` lines in the Worker log. Nobody can close a review.
+
+| Field | What it says |
+| --- | --- |
+| `state` | `missed` or `unknown`, see below. |
+| `inDatabase` | `false`: a restore took the database back to before this request or its breach. The member may have to be asked again, or the deletion repeated. |
+| `notice` | `none`: not sent. `uncertain`: sent, and nobody knows yet whether it arrived. The Worker looks for it in the channel before it repeats it, which needs the right to read the channel. Until then it logs `deletion_notices_uncertain` on every turn. `sent`: Discord has it. That does not mean that anybody read it. |
+| `reviewedAt` | When a person closed the review. Only this ends it. |
+
+If `inDatabase` is `true`, the Operator looks the request up without naming anybody.
 
 ```sql
 SELECT deadline_state, status, requested_at, completed_at
-FROM retention_deletion_requests
-WHERE deadline_state IN ('missed', 'unknown') ORDER BY requested_at DESC;
+FROM retention_deletion_requests WHERE review_id = '<ID>';
 ```
 
 - `missed`: the deadline came first. If `status` is `pending`, the request still waits.
@@ -1880,12 +1894,55 @@ WHERE deadline_state IN ('missed', 'unknown') ORDER BY requested_at DESC;
   a review of the logs and the database from that time shows otherwise. Never report it
   as in time.
 
-The responsible person reviews every row that no earlier review covered. The rows stay
-as long as the requests do, so compare them with the last review. If this alert follows
-a restore, the total can be lower than before. An archive from before migration 0513 has
-no `deadline_state`, so all its completed requests turn `unknown`.
+The responsible person reviews each ID. The Operator then closes it, and a restore does
+not raise it again:
 
-Escalate at once. Never change `requested_at`, `completed_at` or `deadline_state`.
+```sh
+curl -X POST -H "Authorization: Bearer $OPS_CONTROL_TOKEN" \
+  -d '{"id":"<ID>","actor":"<who reviewed it>"}' "$WORKER_URL/ops/deletion-reviews"
+```
+
+A restore can still hide a request that a member made after the backup, and a breach that
+the Worker had not read yet. Only the members' own receipts show those. An archive from
+before migration 0513 has neither `deadline_state` nor `review_id`. Its completed requests
+all turn `unknown` under new IDs. Before the bot starts, run the `UPDATE` at the end of
+that migration again.
+
+Escalate at once. Never change `requested_at`, `completed_at`, `deadline_state` or
+`review_id`.
+
+#### Alert: retention deletion reviews unread
+
+The database has missed member deletions, and the Worker could not read their list for
+three turns, which is about three minutes. New ones have no notice and no copy outside
+the database. Reviews that the Worker already has stay open. The alert clears after the
+next turn that reads the list.
+
+First response: check that the bot answers and that its database is in reach. Then look
+for `deletion_reviews_failed` in the Worker log. If only this list fails, the bot and the
+Worker may be from different releases.
+
+Escalate when the alert is still active after an hour.
+
+#### Alert: configured guild absent
+
+`two_bot_configured_guild_absent` is 1. The bot is connected, and Discord does not list
+the configured server for it. An outage does not count. The alert clears when the bot is
+back in the server.
+
+First response: check whether the purge is queued.
+
+```sql
+SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id = '<server id>';
+```
+
+- A row: the removal is known, and the next runs purge the server. If the bot should be
+  there, invite it again before that. A return cancels the purge.
+- No row: Discord never delivered the removal, so nothing deletes the data. Follow
+  [a removal that never arrived](#recovery-after-missed-discord-events). If the setting
+  names the wrong server, correct it instead.
+
+Escalate at once if there is no row.
 
 #### Alert: retention alert unrecorded
 
@@ -1924,6 +1981,8 @@ Two routes exist, and neither reaches a person today.
   it clears. It tries to send it to Discord once and only while
   `OPS_ALERT_FORWARDING` is `on`. It is `off` in every environment. A failed send is
   not repeated, and turning forwarding on does not send alerts that already fired.
+  [Missed member deletions](#alert-retention-deletion-missed) are the exception. Each
+  stays open until a person closes it, and its notice is repeated until Discord has it.
 - **[The retention alert webhook](#retention-alert-webhook)** covers held and overdue
   server purges, but not member deletions. It repeats a send until its receiver has
   the alert. It is off until both of its settings exist.
@@ -1945,8 +2004,8 @@ A bot that is down sends no new retention alert, but it loses none that still
 needs work. The queues keep their original times, and the first run after the start
 reports what is held or overdue. A run can finish work late and end before the Worker
 reads the count, about a minute later. The webhook still sends that alert for a server
-purge. For a member deletion, the next run reads it from the database, however late that
-run is.
+purge. The Worker reads a late member deletion from the database once the bot is up,
+however late that is.
 
 #### Recovery after missed Discord events
 
@@ -1971,7 +2030,8 @@ Do not delete anything to meet the deadline, because no purge is due for a serve
 the bot is in. If the purge already ran, the bot cannot bring the data back.
 Escalate.
 
-**A removal that never arrived.** Nothing queues it, and no alert shows it. On
+**A removal that never arrived.** Nothing queues it. For the configured server,
+[an alert](#alert-configured-guild-absent) shows it. For any other server none does. On
 staging, [the absence check](#staging-check-for-servers-the-bot-left) finds it.
 Production has no approved check.
 

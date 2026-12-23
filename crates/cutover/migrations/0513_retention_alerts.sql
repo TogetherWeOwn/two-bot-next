@@ -39,9 +39,13 @@ CREATE TABLE retention_purge_checks (
 -- NULL is a request that was completed in time, by its own times, before this column
 -- existed. One that was late, or less than ten minutes early, stays 'open' for the first
 -- run. The job stopped a run after two minutes.
--- Rollback: older builds ignore this column.
+--
+-- review_id is the name of a request in the reviews of missed deadlines, which leave the
+-- database. It is random and names no server or member. The row keeps it in a backup.
+-- Rollback: older builds ignore both columns.
 ALTER TABLE retention_deletion_requests
     ADD COLUMN deadline_state TEXT DEFAULT 'open'
-        CHECK (deadline_state IN ('open', 'met', 'missed', 'unknown'));
+        CHECK (deadline_state IN ('open', 'met', 'missed', 'unknown')),
+    ADD COLUMN review_id UUID NOT NULL DEFAULT gen_random_uuid();
 UPDATE retention_deletion_requests SET deadline_state = NULL
 WHERE completed_at < requested_at + interval '72 hours' - interval '10 minutes';

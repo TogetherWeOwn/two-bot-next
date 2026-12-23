@@ -10,13 +10,14 @@ use std::time::{Duration, Instant};
 
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention_with_cutover, RetentionMode,
-    RetentionReport, V12Cutover,
+    deletion_reviews, handle_guild_delete, request_user_deletion, run_retention_with_cutover,
+    RetentionMode, RetentionReport, V12Cutover,
 };
 use two_bot_testsupport::TestDatabase;
 
 const LATE: &str = "111111111111111111";
 const ON_TIME: &str = "555555555555555555";
+const UNKNOWN: &str = "222222222222222222";
 const MEMBER: &str = "444444444444444444";
 const SOON: Duration = Duration::from_secs(5);
 
@@ -305,6 +306,41 @@ async fn a_request_past_its_deadline_is_missed_even_if_the_run_fails() {
         judged(pool).await,
         [state(LATE, "missed"), state(ON_TIME, "met")]
     );
+    db.close().await.unwrap();
+}
+
+/// The Worker keeps these reviews outside the database. A restore can take a request back
+/// to before its breach. The same review must come back then, not a second one.
+#[tokio::test]
+async fn a_missed_deadline_has_one_review_that_no_run_and_no_restore_changes() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    for guild in [LATE, ON_TIME, UNKNOWN] {
+        request_user_deletion(pool, guild, MEMBER).await.unwrap();
+    }
+    assert_eq!(deletion_reviews(pool, None).await.unwrap(), []);
+    due_in(pool, REQUEST_DUE_IN, LATE, Duration::ZERO).await;
+    due_in(pool, REQUEST_DUE_IN, UNKNOWN, Duration::ZERO).await;
+    let backup = "UPDATE retention_deletion_requests SET deadline_state = 'open';
+                  UPDATE retention_deletion_requests
+                  SET status = 'completed', receipt_id = 'r', completed_at = requested_at
+                  WHERE guild_id = '222222222222222222'";
+    sqlx::raw_sql(backup).execute(pool).await.unwrap();
+    let reviews = deletion_reviews(pool, None).await.unwrap();
+    let mut states: Vec<_> = reviews.iter().map(|(_, state)| state.as_str()).collect();
+    states.sort_unstable();
+    assert_eq!(states, ["missed", "unknown"], "without any run");
+    let rest = deletion_reviews(pool, Some(&reviews[0].0)).await.unwrap();
+    assert_eq!(rest, reviews[1..], "the next page");
+    assert_eq!(
+        deletion_reviews(pool, Some(&reviews[1].0)).await.unwrap(),
+        []
+    );
+
+    run(pool).await.unwrap();
+    assert_eq!(deletion_reviews(pool, None).await.unwrap(), reviews);
+    sqlx::raw_sql(backup).execute(pool).await.unwrap();
+    assert_eq!(deletion_reviews(pool, None).await.unwrap(), reviews);
     db.close().await.unwrap();
 }
 

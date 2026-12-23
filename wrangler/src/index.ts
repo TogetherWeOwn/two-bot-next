@@ -99,6 +99,7 @@ import {
 import {
   OPS_AUDIT_PATH,
   OPS_CONFIG_PATH,
+  OPS_DELETION_REVIEWS_PATH,
   OPS_ENFORCEMENT_PENDING,
   OPS_KILLSWITCH_PATH,
   OpsControl,
@@ -112,8 +113,12 @@ import {
   readOpsBody,
 } from "./ops-control.ts";
 import {
+  CHANNEL_PAGE, DeletionReviews, MAX_REVIEWS_PAGE_BYTES, parseClosing, type Message, type Posted,
+} from "./deletion-reviews.ts";
+import {
   EMPTY_SCRAPE_LOSS,
   EMPTY_STATE,
+  FAILURE_THRESHOLD,
   LOG_QUERY_URL,
   SCRAPE_LOSS_THRESHOLD,
   alertContextSuffix,
@@ -323,6 +328,7 @@ interface KeepaliveNotification {
 // leave twelve seconds for ownership/storage/scheduling in the 30-second gate.
 // Clip forwarding further if essential work has already used that headroom.
 const NOTIFICATION_TIMEOUT_MS = 6000;
+const DELETION_REVIEWS_TIMEOUT_MS = 3000;
 const KEEPALIVE_FORWARDING_CUTOFF_MS = 24_000;
 
 const SINGLETON_NAME = "two-bot";
@@ -331,6 +337,7 @@ const DEFAULT_UNREADY_SECONDS = 120;
 const READINESS_KEY = "two-bot:readiness";
 const METRICS_ALERT_KEY = "two-bot:metrics-alerts";
 const SCRAPE_LOSS_KEY = "two-bot:metrics-scrape-loss";
+const REVIEWS_UNREAD_KEY = "two-bot:deletion-reviews-unread";
 const REMEDIATION_KEY = "two-bot:remediation";
 const OPS_METRICS_PATH = "/ops/metrics";
 const OPS_SUMMARY_PATH = "/ops/summary";
@@ -346,6 +353,7 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 const MAX_OPS_BODY_BYTES = 64 * 1024;
 const MAX_METRICS_BODY_BYTES = 128 * 1024;
+const MAX_CHANNEL_PAGE_BYTES = 2 * 1024 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.
 const SUMMARY_FETCH_TIMEOUT_MS = 6000;
@@ -492,6 +500,22 @@ async function readBoundedBytes(response: Response, limit: number, signal?: Abor
     if (!complete) void reader.cancel().catch(() => {});
     reader.releaseLock();
   }
+}
+
+function alertMessagesUrl(channelId: string): URL {
+  if (channelId !== channelId.trim() || !/^[1-9][0-9]{0,19}$/.test(channelId) || !isSnowflake(channelId)) {
+    throw new Error("invalid_alert_channel");
+  }
+  return new URL(`https://discord.com/api/v10/channels/${channelId}/messages`);
+}
+
+/** The next turn tries again. After three turns that cannot read the list, an alert says so. */
+function deletionReviewsFailed(): void {
+  console.warn(JSON.stringify({ event: "deletion_reviews_failed" }));
+}
+
+function deletionNotice(ids: string[], context?: AlertContext): string {
+  return transitionMessages([], [`retention_deletion_missed:${ids.join(",")}`], undefined, undefined, context)[0]!;
 }
 
 async function readBoundedText(response: Response, limit: number, signal?: AbortSignal,
@@ -699,6 +723,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   private readonly ownership = new OwnershipFence(this.ctx.storage);
   private readonly stagingUse = new StagingLifecycle(this.ctx.storage);
   private readonly automodRecovery = new StagingAutomodRecovery(this.ctx.storage);
+  private readonly deletionReviews = new DeletionReviews(this.ctx.storage.sql);
   // The build-compiled plan and in-DO effects for the protected AutoMod
   // bridge. Instance fields are not Durable Object RPC methods.
   private automodPlan: StagingAutomodPlan = STAGING_AUTOMOD_PLAN;
@@ -1203,7 +1228,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     if (url.pathname.startsWith(MUSIC_CALLBACK_PREFIX)) return this.musicCallback(request);
     const mcpAuditRead = url.origin === "http://c" && url.pathname === OPS_AUDIT_PATH
       && !url.search && request.method === "GET" && request.headers.get(MCP_AUDIT_READ_HEADER) === "1";
-    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH
+    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_DELETION_REVIEWS_PATH
       || (url.pathname === OPS_AUDIT_PATH && !mcpAuditRead)) {
       return this.opsControl(request);
     }
@@ -1536,7 +1561,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         if (typeof last === "number" && now - last < OPS_ALERT_WINDOWS[alert.event]) return new Response(null, { status: 204 });
         await this.ctx.storage.put(key, now);
         const notification = { content: opsAlertContent(alert), failureEvent: "music_ops_alert_webhook_failed" };
-        if (await this.postDiscordAlert(notification, channelId, token, AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS))) {
+        if (await this.postDiscordAlert(notification, channelId, token, AbortSignal.timeout(NOTIFICATION_TIMEOUT_MS)) === "sent") {
           return new Response(null, { status: 204 });
         }
         if (last === undefined) await this.ctx.storage.delete(key);
@@ -1853,13 +1878,14 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     const isConfig = url.pathname === OPS_CONFIG_PATH;
     const isKillswitch = url.pathname === OPS_KILLSWITCH_PATH;
     const isAudit = url.pathname === OPS_AUDIT_PATH;
+    const isReviews = url.pathname === OPS_DELETION_REVIEWS_PATH;
     if (!isOpsPath(request, url.pathname)) {
       return new Response("not found", { status: 404, headers: withSecurityHeaders() });
     }
     if (isConfig && request.method !== "GET" && request.method !== "PUT") {
       return new Response("method not allowed", { status: 405, headers: withSecurityHeaders({ allow: "GET, PUT" }) });
     }
-    if (isKillswitch && request.method !== "GET" && request.method !== "POST") {
+    if ((isKillswitch || isReviews) && request.method !== "GET" && request.method !== "POST") {
       return new Response("method not allowed", { status: 405, headers: withSecurityHeaders({ allow: "GET, POST" }) });
     }
     if (isAudit && request.method !== "GET") {
@@ -1872,7 +1898,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       return new Response("not found", { status: 404, headers: withSecurityHeaders() });
     }
     let put: unknown = null;
-    if ((isConfig && request.method === "PUT") || (isKillswitch && request.method === "POST")) {
+    if ((isConfig && request.method === "PUT") || ((isKillswitch || isReviews) && request.method === "POST")) {
       put = await readOpsBody(request);
       if (put === null || put === undefined) {
         return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
@@ -1883,6 +1909,19 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
         const id = this.id();
         if (request.headers.get(DEPLOYMENT_HEADER) !== id) throw new OwnershipRefused("deployment_mismatch");
         if (request.method !== "GET") await this.requireCompetingStagingUse();
+        if (isReviews) {
+          if (request.method === "POST") {
+            const closing = parseClosing(put);
+            if (!closing) return new Response("invalid ops change", { status: 400, headers: withSecurityHeaders() });
+            if (!this.deletionReviews.close(closing.id)) {
+              return new Response("not found", { status: 404, headers: withSecurityHeaders() });
+            }
+            console.log(JSON.stringify({ event: "deletion_review_closed", id: closing.id, actor: closing.actor }));
+          }
+          return Response.json({ deploymentId: id, reviews: this.deletionReviews.all() }, {
+            headers: withSecurityHeaders({ "cache-control": "no-store" }),
+          });
+        }
         const ops = new OpsControl(this.ctx.storage, this.env as unknown as Record<string, unknown>);
         if (isConfig && request.method === "GET") {
           const config = await ops.readConfig();
@@ -2012,6 +2051,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       await this.owned(async () => {
         const turnStartedAt = Date.now();
         const notifications: KeepaliveNotification[] = [];
+        let context: AlertContext | undefined;
         const owner = await this.ownership.require(this.id());
         if (payload?.deploymentId !== this.id() || payload.epoch !== owner.epoch) {
           throw new OwnershipRefused("stale_keepalive");
@@ -2096,14 +2136,15 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
               log_url: LOG_QUERY_URL,
             }));
           }
-          const context: AlertContext = {
+          context = {
             buildRevision: probe.buildRevision ?? "unknown",
             failedStep: probe.failure?.failedStep,
             errorCode: probe.failure?.errorCode,
           };
           // A retried task was already sampled: its metrics must not advance streaks twice.
           if (await this.recordReadiness(schedule.taskId, status, notifications, context)) {
-            await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
+            const scraped = await this.evaluateMetricsAlerts(notifications, context, probe.gatewayReady);
+            if (scraped) await this.readDeletionReviews(scraped, notifications, context).catch(deletionReviewsFailed);
           }
         } finally {
           let successor = false;
@@ -2118,6 +2159,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
           if (!successor) this.deleteSchedules("keepalive");
         }
         await this.forwardNotifications(notifications, turnStartedAt);
+        await this.tellDeletionReviews(turnStartedAt, context).catch(deletionReviewsFailed);
         await this.exportCommandAnalytics(turnStartedAt);
       });
     } catch (error) {
@@ -2193,7 +2235,8 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
     return true;
   }
 
-  private async evaluateMetricsAlerts(notifications: KeepaliveNotification[], context?: AlertContext, gatewayReady?: boolean): Promise<void> {
+  /** Nothing if the bot could not be read. */
+  private async evaluateMetricsAlerts(notifications: KeepaliveNotification[], context?: AlertContext, gatewayReady?: boolean): Promise<MetricsAlertState | undefined> {
     try {
       const previous = (await this.ctx.storage.get<MetricsAlertState>(METRICS_ALERT_KEY)) ?? EMPTY_STATE;
       const scrapeLoss = sanitizeScrapeLossState(await this.ctx.storage.get<ScrapeLossState>(SCRAPE_LOSS_KEY));
@@ -2345,8 +2388,86 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       } catch {
         console.warn("two-bot remediation guard failed; alerts already recorded");
       }
+      return state;
     } catch {
       console.warn("two-bot metrics scrape failed");
+    }
+  }
+
+  private logMetricsAlert(content: string, context?: AlertContext): void {
+    console.warn(JSON.stringify({
+      event: "metrics_alert",
+      service: "two-bot-next",
+      content,
+      build_revision: context?.buildRevision ?? "unknown",
+      release: releaseTag(this.lastRelease),
+      worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
+      log_url: LOG_QUERY_URL,
+    }));
+  }
+
+  /** Copy the bot's list of late member deletions. The copy does not depend on its database. */
+  private async readDeletionReviews(scraped: MetricsAlertState, notifications: KeepaliveNotification[], context?: AlertContext): Promise<void> {
+    const signal = AbortSignal.timeout(DELETION_REVIEWS_TIMEOUT_MS);
+    // The bot's own count says whether there is something to read.
+    let unread = Boolean(scraped.retentionDeletionsMissed);
+    try {
+      const added = await this.deletionReviews.read(async (path) => {
+        const response = await deadlineFetch(this.containerFetch(`http://c${path}`, { signal }), signal);
+        if (!response.ok) {
+          releaseBody(response);
+          throw new Error("deletion_reviews_unavailable");
+        }
+        const body = await readBoundedText(response, MAX_REVIEWS_PAGE_BYTES, signal);
+        if (body === null || signal.aborted) throw new Error("deletion_reviews_unavailable");
+        return body;
+      });
+      for (const id of added) this.logMetricsAlert(deletionNotice([id], context), context);
+      unread = false;
+    } catch {
+      if (unread) deletionReviewsFailed();
+    }
+    const before = sanitizeScrapeLossState(await this.ctx.storage.get<ScrapeLossState>(REVIEWS_UNREAD_KEY));
+    const streak = unread ? Math.min(before.streak + 1, FAILURE_THRESHOLD) : 0;
+    const firing = unread && (before.firing || streak >= FAILURE_THRESHOLD);
+    if (streak === before.streak && firing === before.firing) return;
+    await this.ctx.storage.put(REVIEWS_UNREAD_KEY, { streak, firing } satisfies ScrapeLossState);
+    const keys = (on: boolean) => on ? ["retention_deletion_reviews_unread"] : [];
+    for (const content of transitionMessages(keys(before.firing), keys(firing), undefined, undefined, context)) {
+      this.logMetricsAlert(content, context);
+      notifications.push({ content });
+    }
+  }
+
+  private async tellDeletionReviews(turnStartedAt: number, context?: AlertContext): Promise<void> {
+    const { OPS_ALERT_FORWARDING, OPS_ALERT_CHANNEL_ID: channelId, DISCORD_TOKEN: token } = this.env;
+    const allowance = Math.min(DELETION_REVIEWS_TIMEOUT_MS, KEEPALIVE_FORWARDING_CUTOFF_MS - (Date.now() - turnStartedAt));
+    if (OPS_ALERT_FORWARDING !== "on" || !channelId || !token || allowance <= 0) return;
+    const deadline = Date.now() + allowance;
+    const signal = AbortSignal.timeout(allowance);
+    const uncertain = await this.deletionReviews.tell({
+      post: (content) => this.postDiscordAlert({ content }, channelId, token, signal),
+      after: (id) => this.discordAlertsAfter(id, channelId, token, signal),
+    }, (ids) => deletionNotice(ids, context), deadline);
+    if (uncertain) console.warn(JSON.stringify({ event: "deletion_notices_uncertain", count: uncertain }));
+  }
+
+  private async discordAlertsAfter(id: string, channelId: string, token: string, signal: AbortSignal): Promise<Message[] | null> {
+    try {
+      const url = alertMessagesUrl(channelId);
+      url.search = new URLSearchParams({ after: id, limit: String(CHANNEL_PAGE) }).toString();
+      const response = await deadlineFetch(fetch(url, {
+        headers: { authorization: `Bot ${token}` }, redirect: "error", signal,
+      }), signal);
+      if (!response.ok) {
+        releaseBody(response);
+        return null;
+      }
+      const page: unknown = JSON.parse(await readBoundedText(response, MAX_CHANNEL_PAGE_BYTES, signal) ?? "null");
+      const valid = Array.isArray(page) && page.every((message) => isSnowflake(message?.id) && typeof message.content === "string");
+      return valid && !signal.aborted ? page as Message[] : null;
+    } catch {
+      return null;
     }
   }
 
@@ -2402,16 +2523,12 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
 
   private async postDiscordAlert(
     notification: KeepaliveNotification, channelId: string, token: string, signal: AbortSignal,
-  ): Promise<boolean> {
+  ): Promise<Posted> {
     let status: number | null = null;
     try {
       // The traced URL contains only a canonical snowflake. Cloudflare's
       // fetch spans omit Authorization. Never follow a Discord redirect.
-      if (channelId !== channelId.trim() || !/^[1-9][0-9]{0,19}$/.test(channelId) || !isSnowflake(channelId)) {
-        throw new Error("invalid_alert_channel");
-      }
-      const url = new URL(`https://discord.com/api/v10/channels/${channelId}/messages`);
-      const response = await deadlineFetch(fetch(url, {
+      const response = await deadlineFetch(fetch(alertMessagesUrl(channelId), {
         method: "POST",
         headers: { authorization: `Bot ${token}`, "content-type": "application/json" },
         redirect: "error",
@@ -2420,7 +2537,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       }), signal);
       status = response.status;
       await abortable(response.body?.cancel() ?? Promise.resolve(), signal);
-      if (response.ok && !signal.aborted) return true;
+      if (response.ok && !signal.aborted) return "sent";
     } catch {
     }
     console.warn(JSON.stringify({
@@ -2432,7 +2549,7 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
       worker_version: workerVersionTag(this.env.CF_VERSION_METADATA?.id),
       log_url: LOG_QUERY_URL,
     }));
-    return false;
+    return status !== null && status >= 400 && status < 500 && status !== 408 ? "refused" : "unknown";
   }
 
   override async onStart(): Promise<void> {
@@ -2617,7 +2734,8 @@ const worker = {
       });
     }
 
-    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_AUDIT_PATH) {
+    if (url.pathname === OPS_CONFIG_PATH || url.pathname === OPS_KILLSWITCH_PATH || url.pathname === OPS_AUDIT_PATH
+      || url.pathname === OPS_DELETION_REVIEWS_PATH) {
       const gate = await gateOpsRequest(request, env);
       if (gate) return gate;
       try {

@@ -2013,10 +2013,16 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     .await
                     .map_err(registry_error)?;
                 ordered.set_application_id(application_id);
-                commands
+                let published = commands
                     .publish_registry_checked(Some(application_id))
-                    .await
-                    .map_err(registry_error)
+                    .await;
+                // Discord takes no commands for a server that the bot is not in. The
+                // connection must not wait for them: it alone can tell that the bot is out.
+                if published.is_err() && commands.guild_unseen() {
+                    tracing::warn!("command registry waits for the configured server");
+                    return Ok(());
+                }
+                published.map_err(registry_error)
             } else {
                 ordered.publish_current().await.map_err(|_| {
                     sqlx::Error::InvalidArgument("interaction registry boot sync failed".into())
@@ -2375,6 +2381,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         let parsed = parsed.map(Event::from);
                         if let (Some(membership), Some(event)) = (&membership, &parsed) {
                             membership.observe(event);
+                            if matches!(event, Event::Ready(_) | Event::GuildCreate(_) | Event::GuildDelete(_)) {
+                                if let Some(absent) = membership.absent_from(refresh_store.guild_id()) {
+                                    two_bot_core::metrics::global().set_configured_guild_absent(absent);
+                                }
+                            }
                         }
                         let (parsed, foreign_return) = match parsed {
                             Some(event) if is_foreign_return(&event, refresh_store.guild_id()) => {

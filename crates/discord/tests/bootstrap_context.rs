@@ -76,6 +76,33 @@ async fn invalid_or_absent_application_metadata_returns_only_a_fixed_error() {
     mock.shutdown().await;
 }
 
+/// Discord names the reason when the bot cannot see a server. Any other failure says
+/// nothing about the server and must stop the start.
+#[tokio::test]
+async fn only_a_named_refusal_means_that_the_guild_is_not_visible() {
+    let answers = [
+        (403, json!({"code": 50001}), true),
+        (404, json!({"code": 10004}), true),
+        (403, json!({"code": 10004}), false),
+        (404, json!({"code": 50001}), false),
+        (403, json!({"code": 40333}), false),
+        (404, json!({"message": "404: Not Found", "code": 0}), false),
+        (403, json!(null), false),
+        (500, json!({"code": 50001}), false),
+        (200, json!({"code": 50001}), false),
+    ];
+    for (status, body, not_visible) in answers {
+        let answer = ScriptedResponse::json(status, body.clone());
+        let mock = MockRest::start(vec![answer], ScriptedResponse::status(500)).await;
+        let executor = executor_for(&mock);
+        let name = executor.guild_name(GUILD_ID).await;
+        assert_eq!(name == Ok(None), not_visible, "{status} {body}: {name:?}");
+        assert_eq!(name.is_ok(), not_visible, "{status} {body}: {name:?}");
+        assert_gets(&mock, &executor, &[GUILD_PATH]);
+        mock.shutdown().await;
+    }
+}
+
 const TOKEN: &str = "bootstrap-test-token";
 
 /// A lane that refuses its first `blocked` admissions and then admits, the way
@@ -145,7 +172,8 @@ async fn boot_reads_wait_out_a_held_lane_instead_of_failing_the_gateway() {
     let (executor, lane) = governed_executor(&mock, 3);
 
     assert_eq!(executor.current_application_id().await.unwrap(), APP_ID);
-    assert_eq!(executor.guild_name(GUILD_ID).await.unwrap(), "TWO");
+    let name = executor.guild_name(GUILD_ID).await.unwrap();
+    assert_eq!(name.as_deref(), Some("TWO"));
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 2, "one wire request per read");

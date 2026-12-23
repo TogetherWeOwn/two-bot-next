@@ -937,6 +937,8 @@ test("fired packets carry the shared rule-id spelling (TOG-12100)", () => {
     "retention_purge_overdue",
     "retention_deletion_overdue",
     "retention_deletion_missed",
+    "retention_deletion_reviews_unread",
+    "configured_guild_absent",
     "retention_alert_unrecorded",
   ]);
   assert.equal(packetFilename("job_stale:rank", window), `evidence-job_stale-${window}.json`);
@@ -996,6 +998,8 @@ test("fired packets carry the shared rule-id spelling (TOG-12100)", () => {
   assert.equal(packetFilename("retention_purge_overdue", window), `evidence-retention_purge_overdue-${window}.json`);
   assert.equal(packetFilename("retention_deletion_overdue", window), `evidence-retention_deletion_overdue-${window}.json`);
   assert.equal(packetFilename("retention_deletion_missed:2", window), `evidence-retention_deletion_missed-${window}.json`);
+  assert.equal(packetFilename("retention_deletion_reviews_unread", window), `evidence-retention_deletion_reviews_unread-${window}.json`);
+  assert.equal(packetFilename("configured_guild_absent", window), `evidence-configured_guild_absent-${window}.json`);
   assert.equal(packetFilename("retention_alert_unrecorded", window), `evidence-retention_alert_unrecorded-${window}.json`);
   assert.equal(packetFilename("no_such_rule", window), undefined);
   assert.equal(packetFilename("rest_429_rate", "2026-10-09T20:11:06Z"), "evidence-rest_429_rate-2026-10-09T20-11-06Z.json");
@@ -1203,7 +1207,9 @@ test("every fired packet carries a runbook deep link that resolves in checked-in
   }
   firing.push(...prefix.firing);
   firing.push(...ev(["two_bot_voice_worker_halted 1"]).firing);
-  firing.push(...ev(["two_bot_retention_guild_purges_unconfirmed 1", "two_bot_retention_guild_purges_overdue 1", "two_bot_retention_deletions_overdue 1", "two_bot_retention_deletions_missed 1", "two_bot_retention_alert_unrecorded 1"]).firing);
+  firing.push(...ev(["two_bot_retention_guild_purges_unconfirmed 1", "two_bot_retention_guild_purges_overdue 1", "two_bot_retention_deletions_overdue 1", "two_bot_configured_guild_absent 1", "two_bot_retention_alert_unrecorded 1"]).firing);
+  // deletion-reviews.ts raises these two from the bot's list.
+  firing.push("retention_deletion_missed:id", "retention_deletion_reviews_unread");
   firing.push(
     ...ev(
       [`two_bot_voice_live_self_heal_total 6`],

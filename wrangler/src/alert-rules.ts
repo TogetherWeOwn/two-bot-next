@@ -180,7 +180,9 @@ export const RULES: readonly RuleDef[] = [
   { id: "retention_purge_unconfirmed", summary: `server purge held because the bot may be in the server`, runbook: "runbook.md#alert-retention-purge-unconfirmed" },
   { id: "retention_purge_overdue", summary: `server purge past its 72 h deadline`, runbook: "runbook.md#alert-retention-purge-overdue" },
   { id: "retention_deletion_overdue", summary: `member deletion request past its 72 h deadline`, runbook: "runbook.md#alert-retention-deletion-overdue" },
-  { id: "retention_deletion_missed", summary: `member deletion missed its 72 h deadline or may have, the number is the total so far`, runbook: "runbook.md#alert-retention-deletion-missed", event: true },
+  { id: "retention_deletion_missed", summary: `member deletion missed its 72 h deadline or may have, review each ID`, runbook: "runbook.md#alert-retention-deletion-missed", event: true },
+  { id: "retention_deletion_reviews_unread", summary: `list of missed member deletions unread for ${FAILURE_THRESHOLD} turns`, runbook: "runbook.md#alert-retention-deletion-reviews-unread" },
+  { id: "configured_guild_absent", summary: `bot is connected but not in its configured server`, runbook: "runbook.md#alert-configured-guild-absent" },
   { id: "retention_alert_unrecorded", summary: `retention run could not store its alert`, runbook: "runbook.md#alert-retention-alert-unrecorded" },
 ];
 
@@ -1259,15 +1261,14 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     ["retention_purge_overdue", gauge("two_bot_retention_guild_purges_overdue")],
     ["retention_deletion_overdue", gauge("two_bot_retention_deletions_overdue")],
     ["retention_alert_unrecorded", gauge("two_bot_retention_alert_unrecorded")],
+    ["configured_guild_absent", gauge("two_bot_configured_guild_absent")],
   ] as const) {
     const count = exactSeries(rows, {});
     if (count === undefined ? prev.firing.includes(rule) : count > 0) firing.push(rule);
   }
 
-  // The database keeps this total. Any change is news, a lower one follows a restore. The
-  // key has the total, so the next one alerts even while others are active.
+  // deletion-reviews.ts alerts for each of them. A total hides a restore that swaps two.
   const retentionDeletionsMissed = exactSeries(gauge("two_bot_retention_deletions_missed"), {}) ?? prev.retentionDeletionsMissed;
-  if (retentionDeletionsMissed && retentionDeletionsMissed !== prev.retentionDeletionsMissed) firing.push(`retention_deletion_missed:${retentionDeletionsMissed}`);
 
   const drainSkipsNow = exactSeries(gauge("two_bot_gateway_drain_skips_total"), {});
   const prevDrainSkips = prev.gatewayDrainSkips ?? 0;
