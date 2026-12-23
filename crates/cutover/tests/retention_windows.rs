@@ -120,6 +120,41 @@ async fn count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
+#[tokio::test]
+async fn guild_delete_names_the_bad_snowflake_and_accepts_the_valid_range() {
+    let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").unwrap();
+    for (bad, expected) in [
+        (
+            "not-a-snowflake",
+            r#"invalid snowflake "not-a-snowflake": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "1234567890123456",
+            r#"invalid snowflake "1234567890123456": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "0123456789012345678",
+            r#"invalid snowflake "0123456789012345678": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "18446744073709551616",
+            r#"invalid snowflake "18446744073709551616": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+    ] {
+        match handle_guild_delete(&pool, bad, Some(true)).await {
+            Err(sqlx::Error::InvalidArgument(message)) => assert_eq!(message, expected),
+            other => panic!("{bad} must be refused, got {other:?}"),
+        }
+    }
+    for valid in [
+        "10000000000000000",
+        "9999999999999999999",
+        "18446744073709551615",
+    ] {
+        assert!(!handle_guild_delete(&pool, valid, Some(true)).await.unwrap());
+    }
+}
+
 /// Presence raw rows older than 30 days roll off; rows inside the window stay.
 #[tokio::test]
 async fn presence_raw_older_than_30d_purges_while_fresh_rows_survive() {
@@ -292,11 +327,11 @@ async fn cancelled_guild_purge_keeps_guild_rows() {
         "a real removal enqueues a purge"
     );
     assert!(
-        cancel_guild_purge(pool, GONE_GUILD, None).await.unwrap(),
+        cancel_guild_purge(pool, GONE_GUILD).await.unwrap(),
         "a rejoin cancels the queued purge"
     );
     assert!(
-        !cancel_guild_purge(pool, GONE_GUILD, None).await.unwrap(),
+        !cancel_guild_purge(pool, GONE_GUILD).await.unwrap(),
         "a second cancel removes nothing"
     );
 

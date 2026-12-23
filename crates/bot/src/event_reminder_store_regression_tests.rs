@@ -429,11 +429,9 @@ async fn host_event_writes_refuse_a_purge_and_an_old_membership() {
         .execute(pool)
         .await
         .unwrap();
-    assert!(
-        two_bot_cutover::retention::cancel_guild_purge(pool, guild, None)
-            .await
-            .unwrap()
-    );
+    assert!(two_bot_cutover::retention::cancel_guild_purge(pool, guild)
+        .await
+        .unwrap());
     assert!(host_write().await.is_none());
     join_host(pool, guild, T0 + 1).await;
     assert!(host_write().await.is_none());

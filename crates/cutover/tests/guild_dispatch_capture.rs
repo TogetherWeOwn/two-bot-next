@@ -15,7 +15,6 @@ use two_bot_cutover::{
 const GUILD: &str = "100000000000000001";
 const GUILD_NUMBER: u64 = 100_000_000_000_000_001;
 const MEMBER: &str = "200000000000000002";
-const DAY_MS: i64 = 86_400_000;
 
 type Frame = (String, Value, Option<String>, Value);
 
@@ -51,14 +50,10 @@ fn now_ms() -> i64 {
     OffsetDateTime::now_utc().unix_timestamp() * 1_000
 }
 
-/// The projection's wire text for a fixture frame in `guild`, with typing
-/// stamped one UTC day before the gateway clock so it is always accepted.
-fn frame_text(kind: &str, fields: &Value, guild: &str, observed_ms: i64) -> String {
+/// The projection's wire text for a fixture frame in `guild`.
+fn frame_text(fields: &Value, guild: &str) -> String {
     let mut fields = fields.clone();
     fields["guild_id"] = json!(guild);
-    if kind == "TYPING_START" {
-        fields["timestamp"] = json!((observed_ms / DAY_MS - 1) * 86_400 + 3_600);
-    }
     json!({"d": fields}).to_string()
 }
 
@@ -105,10 +100,6 @@ async fn exercise(pool: PgPool) {
             if fields.get("guild_id").is_none() {
                 fields["guild_id"] = json!(guild);
             }
-            if kind == "TYPING_START" {
-                let day = (session.updated_at_ms / 86_400_000 - 1) * 86_400;
-                fields["timestamp"] = json!(day + 3_600);
-            }
             let text = json!({"d":fields}).to_string();
             if !fields["guild_id"].is_null() {
                 assert!(GuildDispatchCapture::project(guild_number + 1, kind, &text).is_none());
@@ -145,7 +136,6 @@ async fn exercise(pool: PgPool) {
             .map(|(kind, _, user, metadata)| {
                 let event_type = match kind.as_str() {
                     "MESSAGE_CREATE" => "MESSAGE_POLL_CREATE",
-                    "TYPING_START" => "TYPING_START_ROLLUP",
                     kind => kind,
                 };
                 (event_type.to_owned(), user.clone(), metadata.clone())
@@ -195,7 +185,7 @@ async fn exercise(pool: PgPool) {
 async fn feed(store: &GatewaySessionStore, frames: &[Frame], session: &mut GatewaySession) {
     let mut activity = Vec::new();
     for (kind, fields, _, _) in frames {
-        let text = frame_text(kind, fields, GUILD, session.updated_at_ms);
+        let text = frame_text(fields, GUILD);
         session.sequence += 1;
         if is_activity(kind) {
             activity.push(ActivityRow::project(GUILD_NUMBER, kind, &text, session).unwrap());
@@ -250,7 +240,6 @@ async fn analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor() 
                 .filter(|(kind, ..)| if is_voice(kind) { voice } else { activity })
                 .map(|(kind, ..)| match kind.as_str() {
                     "MESSAGE_CREATE" => "MESSAGE_POLL_CREATE",
-                    "TYPING_START" => "TYPING_START_ROLLUP",
                     kind => kind,
                 })
                 .map(str::to_owned)
@@ -284,14 +273,13 @@ async fn analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor() 
 
 #[test]
 fn malformed_frames_project_nothing_for_every_supported_dispatch() {
-    let at = now_ms();
-    let cursor = session("sentinel-malformed", 1, at);
+    let cursor = session("sentinel-malformed", 1, now_ms());
     let project = |kind: &str, text: &str| {
         GuildDispatchCapture::project(GUILD_NUMBER, kind, text).is_some()
             || ActivityRow::project(GUILD_NUMBER, kind, text, &cursor).is_some()
     };
     for (kind, fields, ..) in frames() {
-        let valid = frame_text(&kind, &fields, GUILD, at);
+        let valid = frame_text(&fields, GUILD);
         assert!(project(&kind, &valid), "{kind} fixture must project");
         let base: Value = serde_json::from_str(&valid).unwrap();
         let mut wrong_type = base["d"].clone();

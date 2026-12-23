@@ -1,0 +1,48 @@
+diff --git a/tests/experiment-3460/fake_discord.py b/tests/experiment-3460/fake_discord.py
+index c8c8c9c..4f62855 100644
+--- a/tests/experiment-3460/fake_discord.py
++++ b/tests/experiment-3460/fake_discord.py
+@@ -35,8 +35,6 @@ from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+ OUT = Path("/out/fake.json")
+ PUBLIC_MEDIA_IP = "25.77.34.1"
+ MODE = "aead_xchacha20_poly1305_rtpsize"
+-# UDP audio can overtake the Speaking and leave messages sent over TLS.
+-RELAY_DELAY = 0.25
+ GUILD, CHANNEL = 222200000000000001, 333300000000000001
+ USERS = {"player": 444400000000000001, "listener": 444400000000000002, "bot": 999}
+ SSRCS = {USERS["player"]: 1001, USERS["listener"]: 1002}
+@@ -312,12 +310,8 @@ class Media(asyncio.DatagramProtocol):
+         SEEN["dave_marked"] += frame.endswith(b"\xfa\xfa")
+         listener = self.peers.get(SSRCS[USERS["listener"]])
+         if listener:
+-            asyncio.get_running_loop().call_later(RELAY_DELAY, self.relay, data, listener)
+-        record()
+-
+-    def relay(self, data, listener):
+-        SEEN["relayed"] += 1
+-        self.transport.sendto(data, listener)
++            SEEN["relayed"] += 1
++            self.transport.sendto(data, listener)
+         record()
+ 
+ 
+@@ -370,7 +364,6 @@ async def voice(reader, writer):
+             SEEN["dave_group"] = True
+     for member in [other for other, value in MEMBERS.items() if value["link"] is link]:
+         del MEMBERS[member]
+-        await asyncio.sleep(2 * RELAY_DELAY)
+         for value in MEMBERS.values():
+             await value["link"].op(13, {"user_id": str(member)})
+     writer.close()
+diff --git a/tests/experiment-3460/run.py b/tests/experiment-3460/run.py
+index 134309c..f019c9e 100644
+--- a/tests/experiment-3460/run.py
++++ b/tests/experiment-3460/run.py
+@@ -178,7 +178,6 @@ def music(image):
+         receipt = json.loads(body)
+         require(status == 200 and receipt["failure"] is None, f"/receipt answered {status} {body}")
+         require(receipt["opus_frames_sent"] == FRAMES, f"sent {receipt['opus_frames_sent']} frames, not {FRAMES}")
+-        poll(lambda: at.seen()["relayed"] == FRAMES + SILENCE, lambda: f"the voice server relayed {at.seen()['relayed']}", 10)
+         listened = at.stop(listener)
+         heard = json.loads(docker("logs", listener).splitlines()[-1])["listener"]
+         seen = at.seen()

@@ -7,7 +7,7 @@
 //!    resolution, gate short-circuits, router-refusal answers, the detached
 //!    `dispatch` path, and READY registry publication — all through a compact
 //!    mock REST double.
-//! 2. `#[ignore]` agent-testdb acceptance: burst coalescing to one re-post,
+//! 2. agent-testdb acceptance: burst coalescing to one re-post,
 //!    previous-sticky retirement, `/sticky-remove` clearing state + message,
 //!    claim collision, debounce hold, REST-failure cleanup, the feed slice's
 //!    CRUD + `announcements_audit_log` journeys, and the schedule slice's
@@ -1524,7 +1524,6 @@ async fn member_refusal_database() -> two_bot_testsupport::TestDatabase {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1555,7 +1554,6 @@ async fn member_verbs_reach_executor_facts_then_fail_closed_with_audit() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_refuse_unknown_bot_hierarchy_before_claim_or_mutation() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1654,7 +1652,6 @@ fn timed_member_slash(name: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_effects() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1717,7 +1714,6 @@ async fn member_verbs_that_need_a_present_target_refuse_a_departed_one_without_e
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn a_completed_kick_replays_after_its_target_left_without_a_denial() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -1810,7 +1806,6 @@ async fn member_ban_refuses_without_ban_permission() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb for refusal audits"]
 async fn sweep_tick_reports_a_failed_unban_as_a_rest_job_failure() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = member_refusal_database().await;
@@ -2891,7 +2886,6 @@ async fn staging_preview_survives_both_runtime_registry_publishers(
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn shared_runtime_routes_leveling_once_with_legacy_visibility_and_guild_fence() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db =
@@ -3211,7 +3205,6 @@ impl TestDb {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn channel_sticky_and_feed_commands_share_one_runtime_and_complete_registry() {
     let db = TestDb::new().await;
     let (mock, origin) = MockRest::start(Vec::new()).await;
@@ -3304,7 +3297,6 @@ async fn channel_sticky_and_feed_commands_share_one_runtime_and_complete_registr
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn disabled_channel_commands_defer_audit_and_refuse_without_channel_effects() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3352,7 +3344,6 @@ async fn db_runtime_script(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn failed_defer_leaves_set_and_remove_state_untouched() {
     let db = TestDb::new().await;
     db.seed(Some("8888"), 120_000, 5).await;
@@ -3378,7 +3369,6 @@ async fn failed_defer_leaves_set_and_remove_state_untouched() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn unusable_success_receipt_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8888"), 120_000, 5).await;
@@ -3460,7 +3450,6 @@ async fn unusable_success_receipt_retains_uncertainty_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn burst_coalesces_to_one_repost_and_retires_previous() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000001"), 120_000, 5).await;
@@ -3511,7 +3500,6 @@ async fn burst_coalesces_to_one_repost_and_retires_previous() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn held_claim_blocks_the_second_attempt() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000002"), 120_000, 5).await;
@@ -3540,7 +3528,6 @@ async fn held_claim_blocks_the_second_attempt() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn debounce_window_holds_the_repost() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000003"), 1_000, 5).await;
@@ -3557,7 +3544,6 @@ async fn debounce_window_holds_the_repost() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn post_transport_failure_retains_uncertainty_fence() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000004"), 120_000, 5).await;
@@ -3594,7 +3580,6 @@ async fn post_transport_failure_retains_uncertainty_fence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000012"), 120_000, 5).await;
@@ -3682,7 +3667,6 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_remove_clears_state_and_deletes_the_message() {
     let db = TestDb::new().await;
     db.seed(Some("8000000000000000005"), 120_000, 5).await;
@@ -3710,7 +3694,6 @@ async fn sticky_remove_clears_state_and_deletes_the_message() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_remove_absent_reports_absent_without_delete() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3731,7 +3714,6 @@ async fn sticky_remove_absent_reports_absent_without_delete() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_writes_row_audits_and_confirms() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3770,7 +3752,6 @@ async fn sticky_set_writes_row_audits_and_confirms() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_rejection_audits_rejected_and_still_replies() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -3887,7 +3868,6 @@ fn sticky_set_interaction() -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn sticky_set_create_store_failure_audits_one_rejected_row_per_refusal() {
     let db = TestDb::new().await;
     fail_sticky_writes(&db).await;
@@ -3973,7 +3953,6 @@ async fn sticky_store_failures_on_dead_pool_reply_safely() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audits() {
     use two_bot_core::automation_quota::AutomationQuota;
 
@@ -4041,7 +4020,6 @@ async fn automation_quota_refusals_reply_with_a_remedy_and_write_no_rows_or_audi
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_persists_relay_for_the_invoking_channel_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4090,7 +4068,6 @@ async fn feed_add_persists_relay_for_the_invoking_channel_and_audits() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_deletes_present_and_reports_missing() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-keep", "rss").await;
@@ -4204,7 +4181,6 @@ async fn feed_remove_reply(db: &TestDb, id: &str) -> (String, MockRest) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_with_pending_delivery_refuses_and_retains_evidence() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-pending", "rss").await;
@@ -4252,7 +4228,6 @@ async fn feed_remove_with_pending_delivery_refuses_and_retains_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_with_only_delivered_delivery_still_removes() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-settled", "rss").await;
@@ -4279,7 +4254,6 @@ async fn feed_remove_with_only_delivered_delivery_still_removes() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_foreign_id_reports_missing_and_retains_foreign_pending() {
     let db = TestDb::new().await;
     db.seed_feed("9999", "feed-foreign", "rss").await;
@@ -4316,7 +4290,6 @@ async fn feed_remove_foreign_id_reports_missing_and_retains_foreign_pending() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_list_is_scoped_to_the_configured_guild() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -4365,7 +4338,6 @@ fn patch_contents(mock: &MockRest) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_add_plan_errors_write_nothing() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4496,7 +4468,6 @@ fn feed_inspect_interaction(id: &str) -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_remove_delete_store_failure_audits_one_rejected_row() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-drop", "rss").await;
@@ -4544,7 +4515,6 @@ async fn feed_remove_delete_store_failure_audits_one_rejected_row() {
 /// finds nothing either way, and the copy must not oracle foreign relays.
 /// Invalid ids and store failures refuse distinctly (see below).
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_inspect_absent_and_foreign_ids_refuse_without_mutation() {
     let db = TestDb::new().await;
     db.seed_feed(GUILD_S, "feed-own", "rss").await;
@@ -4575,7 +4545,6 @@ async fn feed_inspect_absent_and_foreign_ids_refuse_without_mutation() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn feed_failed_defer_leaves_store_untouched() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, vec![404]).await;
@@ -4609,7 +4578,6 @@ async fn feed_failed_defer_leaves_store_untouched() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4655,7 +4623,6 @@ async fn schedule_create_persists_one_shot_for_the_invoking_channel_and_audits()
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_create_rejects_invalid_input_and_audits_rejected() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -4747,7 +4714,6 @@ async fn invoke_schedule_list(runtime: &Arc<CommandRuntime>, page: Option<i64>) 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_deletes_by_unique_prefix_and_refuses_ambiguous() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "abc111").await;
@@ -4921,7 +4887,6 @@ async fn schedule_remove_invalid_ids_refuse_before_database_access() {
 /// disposable database. Stored rows and audit rows are unchanged until the
 /// valid-prefix control deletes exactly one row.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_invalid_ids_leave_store_untouched() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "keep111").await;
@@ -5183,7 +5148,6 @@ fn schedule_create_interaction() -> Interaction {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_remove_delete_store_failure_audits_one_rejected_row() {
     let db = TestDb::new().await;
     db.seed_schedule(GUILD_S, "xyz999").await;
@@ -5289,7 +5253,6 @@ async fn schedule_store_failures_on_dead_pool_reply_safely() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn schedule_failed_defer_leaves_store_untouched() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, vec![404]).await;
@@ -5643,7 +5606,6 @@ async fn worker_trigger_gate_observes_sticky_http_and_state() {
 /// Requires the disposable agent-testdb/CI Postgres service (same as the
 /// gateway suite — never the runtime DATABASE_URL).
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn worker_verdict_drives_prefix_trigger_from_call_site() {
     use std::collections::HashMap;
 
@@ -5940,7 +5902,6 @@ fn deletion_status_and_receipt_accept_only_a_nested_request_id_string() {
 /// switches; `opt-in` clears suppression; the other member's rows survive
 /// throughout. Every step defers once and completes with one ephemeral edit.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispatch() {
     use two_bot_cutover::db::{CutoverDb, FunnelWrite};
 
@@ -6163,7 +6124,6 @@ async fn privacy_command_purges_suppresses_receipts_and_reenables_through_dispat
 /// the completed receipt. Completion is synthesized only inside this disposable
 /// database so the test does not enable retention execution or run the scheduler.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db =
@@ -6346,7 +6306,6 @@ async fn privacy_deletion_dispatch_binds_request_status_and_receipt_to_invoker()
 /// cooldown restores the full purge. Receipt count is the observable proxy:
 /// every purge writes exactly one receipt, every skipped purge writes none.
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn privacy_command_repeat_opt_out_skips_purge_and_cooldown_blocks_rapid_reopt() {
     use two_bot_cutover::db::{CutoverDb, FunnelWrite};
 
@@ -6784,7 +6743,6 @@ async fn music_ingress_decision_survives_a_republication() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
     use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;
@@ -6878,7 +6836,6 @@ async fn event_tools_host_settings_use_private_dispatch_and_respect_purge() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn event_tools_schedule_checks_voice_permissions_and_replays_receipts() {
     use crate::guild_event_tools::execute;
     use two_bot_core::guild_event_tools::COMMAND;

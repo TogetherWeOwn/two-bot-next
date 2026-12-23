@@ -3,6 +3,8 @@ import math
 import re
 import urllib.request
 
+METRICS_BODY_BYTES = 128 * 1024
+
 _JSON_TOKEN = re.compile(r'"(?:[^"\\]|\\.)*(?:"|\\?\Z)|[\[\]{}]', re.DOTALL)
 
 

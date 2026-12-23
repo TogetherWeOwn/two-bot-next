@@ -357,10 +357,9 @@ Committed tests behind this guide (all offline except where noted):
 - `crates/core/tests/feeds_connector.rs` — pinned-request/body policy
   without sockets.
 - `crates/core/tests/feeds_store.rs` — migration coexistence, fencing
-  (ignored by default; the required `core-feeds_store` coverage leg runs them
-  against its disposable Postgres service).
+  (against a disposable Postgres service).
 - `crates/bot/src/feed_jobs_tests.rs` — managed-poller journeys on REST
-  doubles and disposable databases, plus non-ignored deadline tests.
+  doubles and disposable databases, plus deadline tests.
 - `crates/core/tests/reference_docs.rs` — pins `docs/configuration.md`
   catalog rows cited above.
 

@@ -245,12 +245,12 @@ Only generated fake tokens and loopback mock HTTP are used.
 
 ```sh
 # Controller compiling commands MUST use the approved cache wrapper.
-python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test send_admission -- --ignored
-python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db-tests --lib admission_ -- --ignored
-python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test send_admission -- --ignored
+python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test send_admission
+python3 scripts/cargo_cache.py run -- test -p two-bot-discord --features db --lib admission_
+python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --test send_admission
 ```
 
-The existing hosted `check` service lane runs these explicitly. The core cases
+The CI `Test` job runs these. The core cases
 cover atomic cross-pool admission, restart/claim persistence, monotonic finite
 extension, indefinite/overflow holds, storage failures, cancellation, stale
 completion and finite expiry. Mock transport cases cover successful release,

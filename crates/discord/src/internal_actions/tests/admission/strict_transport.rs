@@ -56,7 +56,6 @@ async fn assert_fenced(gate: &PgSendAdmission, strict: &PgSendAdmission) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_strict_transport_connection_error_settles_only_reads() {
     for bounded in [false, true] {
         let db = database().await;
@@ -106,7 +105,6 @@ async fn admission_strict_transport_connection_error_settles_only_reads() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_strict_transport_blocked_lane_sends_zero_requests() {
     let db = database().await;
     let mock = MockDiscord::start(Reply::success()).await;
@@ -130,7 +128,6 @@ async fn admission_strict_transport_blocked_lane_sends_zero_requests() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn admission_strict_transport_429_stalled_settlement_fences_past_lease() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();

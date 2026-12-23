@@ -50,7 +50,6 @@ pub mod raid_tools;
 pub mod reengagement;
 pub mod rest;
 pub mod retention;
-pub mod retention_alerts;
 pub mod rollback_candidate;
 pub mod rollback_delta;
 pub mod rollback_import;

@@ -1,0 +1,76 @@
+[
+  {
+    "image": "exp3460-bot:base",
+    "platform": "linux/amd64",
+    "layers": 17,
+    "compressed": 16067215,
+    "unpacked": 38827008,
+    "files": 37488098,
+    "file_count": 1255,
+    "groups": {
+      "program": 21771464,
+      "charset converters": 8070846,
+      "shared libraries": 4876008,
+      "time zones": 1313919,
+      "docs and licenses": 1014209,
+      "CA certificates": 222073,
+      "package records": 113014,
+      "other": 106565
+    }
+  },
+  {
+    "image": "exp3460-bot:trim",
+    "platform": "linux/amd64",
+    "layers": 3,
+    "compressed": 11883302,
+    "unpacked": 25820160,
+    "files": 25773126,
+    "file_count": 35,
+    "groups": {
+      "program": 21771464,
+      "shared libraries": 3424520,
+      "docs and licenses": 349033,
+      "CA certificates": 222073,
+      "package records": 4968,
+      "other": 1068
+    }
+  },
+  {
+    "image": "exp3460-music:base",
+    "platform": "linux/amd64",
+    "layers": 22,
+    "compressed": 17630541,
+    "unpacked": 47300096,
+    "files": 39959919,
+    "file_count": 1288,
+    "groups": {
+      "program": 14648720,
+      "shared libraries": 12791744,
+      "charset converters": 8086702,
+      "libdave": 1623616,
+      "time zones": 1314970,
+      "docs and licenses": 934472,
+      "CA certificates": 224449,
+      "other": 220190,
+      "package records": 115056
+    }
+  },
+  {
+    "image": "exp3460-music:trim",
+    "platform": "linux/amd64",
+    "layers": 3,
+    "compressed": 9347986,
+    "unpacked": 21568512,
+    "files": 21511885,
+    "file_count": 44,
+    "groups": {
+      "shared libraries": 10151208,
+      "program": 9540512,
+      "libdave": 1333960,
+      "docs and licenses": 254502,
+      "CA certificates": 224449,
+      "package records": 6183,
+      "other": 1071
+    }
+  }
+]

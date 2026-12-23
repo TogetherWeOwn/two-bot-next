@@ -211,7 +211,8 @@ music-staging` only, with `joins` (1 to 50) and a TWO Staging voice
 `channel_id`. Production serves one identity, S1, so a one-room run never reads
 S1's token: staging's identity 1 plays as S2 and S3 listens. It refuses unless
 Cloudflare shows `two-music-production` absent or serving `MUSIC_POOL_SIZE` 1 or less
-and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`); the
+and `main` commits no more than 1 (`music-deploy.py qualify --production-holds 1`), or when
+[its Discord apps](production-deploy.md#when-staging-refuses-to-start-a-player) are unknown or shared; the
 shared `deploy-music` queue keeps a production upload from landing mid-run. The
 saturation rehearsal needs all three apps, so it still requires production never
 uploaded. It uploads staging armed (pool 1, a per-run `MUSIC_SMOKE_AUTH` and workers.dev on).
@@ -489,8 +490,8 @@ purpose, and a drain discards. Periodic saves also cover a crash or a SIGKILL,
 where no last word is sent. A lease reaped without an exit is not restored.
 
 - New Worker code goes live before the old container is replaced, and either
-  side may be a release older after a rollback. A field added to the save needs
-  a default, and the Worker passes the save through unread.
+  side may be a release older after a rollback. The Worker passes the save
+  through unread.
 - A replaced player says `replaced` after leaving voice, and the Worker ends the
   lease then rather than waiting for the process to exit.
 - The Worker restores only when two-bot confirms a listener; an unverifiable

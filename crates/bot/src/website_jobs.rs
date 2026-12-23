@@ -411,7 +411,6 @@ pub async fn serve(
     eventsub_receiver: Option<crate::eventsub_http::BoundEventsubReceiver>,
     member: Option<Arc<MemberRuntime>>,
     voice_cache: Arc<two_bot_discord::SharedCache>,
-    membership: Arc<crate::membership::Membership>,
 ) -> std::io::Result<()> {
     let mut registered = Vec::new();
     let mut parked = Vec::new();
@@ -512,7 +511,7 @@ pub async fn serve(
         tracing::info!("website jobs parked: gateway prerequisites missing");
     }
 
-    if let RetentionRegistration::Active(job, heat) = retention_registration(config, membership) {
+    if let RetentionRegistration::Active(job, heat) = retention_registration(config) {
         if let Some((pool, guild)) = heat {
             registered.push(heat::job(pool, guild, voice_cache, gateway.gateway.clone()));
         }
@@ -523,7 +522,6 @@ pub async fn serve(
         registered.push(service.recovery_job());
     }
     registered.extend(crate::event_social::register(config));
-    registered.extend(crate::retention_alerts::register(config));
     registered.extend(crate::steam_jobs::register(config, |key| {
         std::env::var(key).ok()
     }));
@@ -570,13 +568,9 @@ enum RetentionRegistration {
 
 /// Resolve the retention scheduler registration from the process environment
 /// and the database binding alone: the job never needs a Discord token or
-/// guild. Without a gateway it holds every guild purge and still expires the
-/// rest. Anything but the exact `execute` opt-in is dry run or parked, and
+/// guild. Anything but the exact `execute` opt-in is dry run or parked, and
 /// a missing/unusable database parks without attempting destructive work.
-fn retention_registration(
-    config: &Config,
-    membership: Arc<crate::membership::Membership>,
-) -> RetentionRegistration {
+fn retention_registration(config: &Config) -> RetentionRegistration {
     let setting = std::env::var(crate::retention_jobs::MODE_SETTING).ok();
     let mode = match crate::retention_jobs::mode_from_setting(setting.as_deref()) {
         Ok(mode) => mode,
@@ -606,8 +600,7 @@ fn retention_registration(
                 }
                 _ => None,
             };
-            let job = crate::retention_jobs::job(pool, mode, membership);
-            RetentionRegistration::Active(job, heat)
+            RetentionRegistration::Active(crate::retention_jobs::job(pool, mode), heat)
         }
         Err(_) => {
             tracing::warn!("retention parked: invalid database configuration");
@@ -653,10 +646,11 @@ async fn registered_statuses(
                 .filter(|&name| name == crate::steam_jobs::NAME),
         )
         .collect();
-    for name in [crate::event_social::NAME, crate::retention_alerts::NAME] {
-        if registered.iter().any(|job| job.name == name) {
-            names.push(name);
-        }
+    if registered
+        .iter()
+        .any(|job| job.name == crate::event_social::NAME)
+    {
+        names.push(crate::event_social::NAME);
     }
     if crate::automod_gateway::enabled() {
         names.push(crate::automod_gateway::JOB_NAME);

@@ -261,7 +261,6 @@ async fn check_uncertain(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn moved_live_destinations_keep_in_flight_tickets_uncertain() {
     let mut failures = Vec::new();
     for (id, channel, category, staff, setup) in [

@@ -9,9 +9,6 @@ use axum::{http::header, routing::get, Router};
 use sqlx::PgPool;
 use two_bot_core::metrics;
 
-#[cfg(test)]
-pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 128 * 1024;
-
 fn pool_slot() -> &'static RwLock<Option<PgPool>> {
     static POOL: OnceLock<RwLock<Option<PgPool>>> = OnceLock::new();
     POOL.get_or_init(|| RwLock::new(None))

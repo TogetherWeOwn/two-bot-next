@@ -4,7 +4,6 @@ export const EVENT_STORE_CAPTURE_FLAGS = [
   "TWO_EVENT_STORE_CHANNEL_ACTIVITY",
   "TWO_EVENT_STORE_GUILD_METADATA",
   "TWO_EVENT_STORE_POLLS",
-  "TWO_EVENT_STORE_TYPING",
   "TWO_EVENT_STORE_VOICE_STATUS",
   "TWO_VOICE_PRESENCE_CAPTURE",
 ] as const;
@@ -210,8 +209,6 @@ export const NOT_FORWARDED: Readonly<Record<string, string>> = {
   TWO_EVENTSUB_RELOAD_KEY: "EventSub no-restart rotation HMAC key; reaches the Container only through an explicit containerEnvVars line while the EventSub receiver is forwarded, never this flag allowlist",
   TWO_EVENT_SOCIAL_WEBHOOK_URL: "event promotion destination; explicitly forwarded only with the signing secret",
   TWO_EVENT_SOCIAL_WEBHOOK_SECRET: "event promotion signing secret; explicitly forwarded only with the destination",
-  TWO_RETENTION_ALERT_WEBHOOK_URL: "retention alert destination; explicitly forwarded only with the signing secret",
-  TWO_RETENTION_ALERT_WEBHOOK_SECRET: "retention alert signing secret; explicitly forwarded only with the destination",
   TWO_EVENT_PERMISSION_READBACK: "dormant permission readback gate that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_BOT_ID: "dormant permission readback scope that the Worker never forwards",
   TWO_EVENT_PERMISSION_READBACK_KEY: SECRET,

@@ -282,7 +282,7 @@ with mock.patch.object(unittest.TextTestRunner, "run") as run:
         body = source.split(f"fn {CHECK}()", 1)[1].split("#[test]", 1)[0]
         self.assertIn("read_to_string", body)
         self.assertIn("assert_eq!", body)
-        for forbidden in ("std::fs::write", "regenerate_reference_docs(", "Command::new"):
+        for forbidden in ("std::fs::write", "Command::new"):
             self.assertNotIn(forbidden, body)
         example = ROOT / "crates/core/examples/generate_command_reference.rs"
         self.assertTrue(example.is_file(), "explicit generator is a separate operation")

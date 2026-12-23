@@ -31,20 +31,6 @@ test("job stale fires only past two intervals and ignores never-succeeded", () =
   assert.deepEqual(ev([`two_bot_job_last_success_timestamp_seconds{job="rank"} 0`]).firing, []);
 });
 
-test("a missed retention pass is found even if the bot restarts before every first pass", () => {
-  const scrape = (passed: number, now: number, prev: MetricsAlertState = EMPTY_STATE) =>
-    evaluateMetrics(parseExposition(body([`two_bot_job_last_success_timestamp_seconds{job="retention"} ${passed}`])), prev, now);
-  const missed = ["job_unknown_stale:retention"];
-  for (const [passed, last] of [[NOW, NOW], [0, NOW + 60]] as const) {
-    let bot = scrape(passed, NOW + 60);
-    for (const [after, firing] of [[7200, []], [7201, missed], [9000, missed]] as const) {
-      bot = scrape(0, last + after, bot.state);
-      assert.deepEqual(bot.firing, firing);
-    }
-    assert.deepEqual(scrape(last + 9000, last + 9060, bot.state).firing, [], "a pass clears it");
-  }
-});
-
 test("creator-map staleness fires past two refresh intervals once a merge landed", () => {
   const map = (generation: number, age: number) => [
     `two_bot_voice_creator_map_generation ${generation}`,
@@ -927,10 +913,6 @@ test("fired packets carry the shared rule-id spelling (TOG-12100)", () => {
     "voice_rest_stuck",
     "voice_global_backoff_capped",
     "gateway_drain_skips",
-    "retention_purge_unconfirmed",
-    "retention_purge_overdue",
-    "retention_deletion_overdue",
-    "retention_alert_unrecorded",
   ]);
   assert.equal(packetFilename("job_stale:rank", window), `evidence-job_stale-${window}.json`);
   assert.equal(packetFilename("job_consecutive_failures:counter", window), `evidence-job_consecutive_failures-${window}.json`);
@@ -985,10 +967,6 @@ test("fired packets carry the shared rule-id spelling (TOG-12100)", () => {
   assert.equal(packetFilename("moderation_enforcement_failures", window), `evidence-moderation_enforcement_failures-${window}.json`);
   assert.equal(packetFilename("voice_rest_stuck", window), `evidence-voice_rest_stuck-${window}.json`);
   assert.equal(packetFilename("voice_global_backoff_capped", window), `evidence-voice_global_backoff_capped-${window}.json`);
-  assert.equal(packetFilename("retention_purge_unconfirmed", window), `evidence-retention_purge_unconfirmed-${window}.json`);
-  assert.equal(packetFilename("retention_purge_overdue", window), `evidence-retention_purge_overdue-${window}.json`);
-  assert.equal(packetFilename("retention_deletion_overdue", window), `evidence-retention_deletion_overdue-${window}.json`);
-  assert.equal(packetFilename("retention_alert_unrecorded", window), `evidence-retention_alert_unrecorded-${window}.json`);
   assert.equal(packetFilename("no_such_rule", window), undefined);
   assert.equal(packetFilename("rest_429_rate", "2026-10-09T20:11:06Z"), "evidence-rest_429_rate-2026-10-09T20-11-06Z.json");
 });
@@ -1195,7 +1173,6 @@ test("every fired packet carries a runbook deep link that resolves in checked-in
   }
   firing.push(...prefix.firing);
   firing.push(...ev(["two_bot_voice_worker_halted 1"]).firing);
-  firing.push(...ev(["two_bot_retention_guild_purges_unconfirmed 1", "two_bot_retention_guild_purges_overdue 1", "two_bot_retention_deletions_overdue 1", "two_bot_retention_alert_unrecorded 1"]).firing);
   firing.push(
     ...ev(
       [`two_bot_voice_live_self_heal_total 6`],

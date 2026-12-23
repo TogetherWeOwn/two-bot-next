@@ -7,7 +7,7 @@
 //! and abandons the interaction. On that baseline every ordering, failure and
 //! ownership test in this file FAILS behaviorally: no acknowledgement precedes
 //! the read, failures send nothing, and a rejected or uncertain callback still
-//! costs a store read. The two ignored disposable-DB tests fail the same way
+//! costs a store read. The two disposable-DB tests fail the same way
 //! (immediate type-4 reply, no completion edit).
 //!
 //! Builder contract (this file is preserved verbatim; see the manifest on the
@@ -203,7 +203,6 @@ async fn rejected_rank_defer_performs_zero_store_reads() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and mock REST only"]
 async fn leaderboard_success_completes_via_edit_with_current_season_values() {
     let url = std::env::var("TWO_TEST_DATABASE_URL").expect("explicit test bootstrap URL");
     let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))

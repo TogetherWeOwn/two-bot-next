@@ -135,7 +135,7 @@ only when `GITHUB_ACTIONS=true`. It builds empty-password connection options
 without `.pgpass`; app URLs and URL overrides are rejected before networking.
 It creates two unique scratch **databases**, seeds synthetic source text versus
 target native types, and drops only those databases (also after assertion panics).
-The `check` workflow runs it explicitly against its disposable Postgres service.
+The CI `Test` job runs it against its disposable Postgres service.
 
 ```sh
 cargo fmt --all -- --check
@@ -144,7 +144,7 @@ python3 scripts/cargo_cache.py run -- test -p two-bot-cutover --bin legacy_verif
 TWO_TEST_DATABASE_URL=postgres://agent_test@agent-testdb:5432/agent_test \
   TWO_DATABASE_TLS=local-only \
   python3 scripts/cargo_cache.py run -- test -p two-bot-cutover \
-  --test legacy_verify_db -- --ignored
+  --test legacy_verify_db
 python3 scripts/cargo_cache.py run -- clippy -p two-bot-cutover --all-targets -- -D warnings
 ```
 
