@@ -2648,6 +2648,8 @@ A build without migration `0514`, called an old build here, does not know where 
 
 Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead.
 
+The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, #3482 has to be on `main`, and a test on synthetic data with the combined build has to show that a return cancels the cleanup of the configured server and of a second one. Link that test in the release record.
+
 #### 1. Suspend every history command
 
 An old build's `backfill-metadata` looks for tickets in `tickets.channel_id` only. After that it goes by the channel's permissions, name and topic. Once someone has changed all three, it reads an open two-year ticket like a public channel and stores what it finds. What counts is the commit the command was built from, not the bot that is running. A command from an old checkout stays unsafe after the release.
@@ -2659,27 +2661,39 @@ These have to stay stopped until step 4 is done:
 - `--snapshot=` with `active-threads`, `archived-threads`, `pins`, `reaction-users` or `poll-voters`
 - the workflow `production-statbot-backfill.yml`, which runs the preview and the apply
 - any schedule, container, script or terminal that runs one of these
-- `backfill` and `backfill-messages`, which choose channels by name and never check for tickets, in any build
+- `backfill` and `backfill-messages`, also with `--dry-run`. They choose channels by name and never check for tickets, in any build. These two do not start again in step 4 either.
 
 1. Disable the workflow with `gh workflow disable production-statbot-backfill.yml`.
 2. Cancel its unfinished runs with `gh run cancel <run id>`. Disabling does not stop a run that has started or waits for approval.
-3. The Operator stops every other history command and makes sure nothing can start one. It is safe to stop one at any moment, because a page and its cursor are stored together. A command that is stopped in the middle of a request keeps the bot's send lane for up to a minute.
+3. The Operator stops every other history command. It is safe to stop one at any moment, because a page and its cursor are stored together. A command that is stopped in the middle of a request keeps the bot's send lane for up to a minute.
+4. The Operator makes sure that nobody starts one. GitHub and the database show nothing about commands outside the workflow, so this needs people. List every machine, container, scheduler and old checkout that can run a history command, and everyone who holds both a bot token and a database login. Each of these people confirms in writing that they run none until step 4 is done.
 
-History is suspended only if all of this is true:
+History is suspended only if all of this is true. Any other output, an error or no output means that it is not.
 
-- This prints `disabled_manually`:
+- This prints `disabled_manually`. Check it first, so that no new run can start after the next check:
 
   ```sh
   gh api repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml --jq .state
   ```
 
-- This prints `0`:
+- This then prints one line that starts with `drained`. It reads every page of runs. It fails if a page is missing or unreadable, or if one run is not completed:
 
   ```sh
-  gh api 'repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml/runs?per_page=100' --jq '[.workflow_runs[] | select(.status != "completed")] | length'
+  answer=$(gh api --paginate --slurp 'repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml/runs?per_page=100') &&
+    jq -er '
+      (map(.workflow_runs[]) | unique_by(.id)) as $runs
+      | if map(.total_count) | unique != [$runs | length] then error("incomplete answer") else . end
+      | [$runs[] | select(.status != "completed") | "\(.id) \(.status)"]
+      | if . == [] then "drained, \($runs | length) runs read" else error("not drained: \(join(", "))") end' <<< "$answer"
   ```
 
-- The Operator has confirmed point 3 in the release record. The database does not show a command that someone started by hand.
+- On every machine and in every container on the list, this prints only `exit 1`, which means that no history command runs there. Its schedulers start none either:
+
+  ```sh
+  pgrep -af '(^|[/ ])backfill(-metadata|-messages)?( |$)'; echo "exit $?"
+  ```
+
+- The release record holds the list, each confirmation, and each output with its time in UTC and the name of who ran it. Someone other than the Operator has checked that the list is complete.
 - `last_history_page` in the preflight below is older than the moment you suspended history. A newer time means that something still runs. An old time does not prove that nothing does, because previews and snapshots do not change it.
 
 If one of these is missing, the suspension is not assured and the rollback is not allowed.
@@ -2729,21 +2743,24 @@ Roll forward at once if one of these happens:
 - `overdue` is above 0 in any row. For `transcripts` that means that the old build has already kept one past its 90 days.
 - `earliest` is less than 2 hours away.
 
-In every build, a server's return cancels its cleanup only once the bot has handled it, and [today only for the configured server](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). A rollback does not change that.
+A server's return cancels its cleanup only once the bot has handled it. A build without [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482) never does that for any server but the configured one, so do not roll back to one.
 
 #### 4. Roll forward and start history again
 
 1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
-2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved` and `overdue` are 0 and `ticket_channels_read` is still 0. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
-3. Rebuild every history command from a commit where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Delete older builds and checkouts of it.
-4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds from `main`.
+2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved`, `undecided` and `overdue` are 0 and `ticket_channels_read` is still 0. History stays off until then. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
+3. Only `backfill-metadata` may start again, and only from a reviewed commit on `main` where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Nobody runs an older build or checkout of it again. Leave those where they are, and note in the release record which ones exist.
+4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds `backfill-metadata` from `main`.
 5. Run a preview first. Then apply with the cursor that the preview printed. A stopped command continues from its stored cursor and counts no message twice. If the first request is refused, wait a minute for the send lane.
+6. Keep `backfill` and `backfill-messages` off on every server that uses tickets or has used them. They read ticket channels in every build, also in one with `0514`, and `--dry-run` only stops them from writing. That holds until a reviewed build of both checks for tickets.
 
 #### If the rollback is not allowed
 
 Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so deletions go on while the bot restarts. If it logs no `retention_run` line at all and `earliest` is less than 2 hours away, escalate to the Operator and Privacy & Legal. Do not move a deadline, and do not roll back to gain time.
 
-If you cannot be sure that every history command is stopped, close the database to them. This works for every build, for `backfill-metadata` in all the forms above. A command that is running stops at its next page. It is a production write, so it needs the Operator's approval. It also stops [live channel activity](event-store.md#live-channel-activity) for that server until you undo it. Note the old value first:
+There is an emergency stop for `backfill-metadata`, in all the forms above and in every build. It cannot cover every command. `backfill` and `backfill-messages` ignore it and go on reading. So it never replaces step 1, and it never makes a rollback allowed. Use it to limit the damage while an old build already runs and someone may still start a `backfill-metadata`. One that is running stops at its next page.
+
+It is a production write, so it needs the Operator's approval. It also stops [live channel activity](event-store.md#live-channel-activity) for that server until you undo it. Note the old value first:
 
 ```sql
 SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = '<server>';
@@ -2751,7 +2768,7 @@ INSERT INTO public.guild_analytics_settings (guild_id, activity_enabled) VALUES 
 ON CONFLICT (guild_id) DO UPDATE SET activity_enabled = false, updated_at = clock_timestamp();
 ```
 
-Set the old value again after step 4. If there was no row, set `true`, which is the default. This stop does not replace the suspension in step 1, because `backfill` and `backfill-messages` ignore it.
+Set the old value again after step 4. If there was no row, set `true`, which is the default.
 
 #### What an old build does with two-year tickets
 
