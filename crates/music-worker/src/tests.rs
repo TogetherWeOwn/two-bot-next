@@ -478,6 +478,22 @@ fn counter_overflow_is_an_invalid_measurement() {
 #[path = "../tests/fixtures/gateway.rs"]
 mod gateway_server;
 
+#[tokio::test]
+async fn voice_setup_messages_leave_without_waiting_for_an_acknowledgement() {
+    use tokio_websockets::MaybeTlsStream;
+    let server = voice_server::VoiceServer::bind().await;
+    let url = endpoint::voice_url(&server.endpoint).unwrap();
+    let (socket, _) = tokio::join!(
+        voice::connect(&url),
+        server.run(vec![voice_server::Step::Accept])
+    );
+    let socket = socket.unwrap();
+    let MaybeTlsStream::Plain(stream) = socket.get_ref() else {
+        panic!("the scripted server has no TLS");
+    };
+    assert!(stream.nodelay().unwrap());
+}
+
 use gateway_server::After;
 
 #[tokio::test]
