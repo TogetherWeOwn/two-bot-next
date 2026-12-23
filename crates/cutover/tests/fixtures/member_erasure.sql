@@ -125,7 +125,8 @@ BEGIN
       INSERT INTO community_facts
         (guild_id, event_type, source_event_id, actor_id, occurred_at, source, classifier_version,
          classification, matched_rule, metadata, idempotency_key)
-        VALUES (g, 'member_joined', k, u, '2026-10-01T00:00:00Z', 'fixture', 'fixture',
+        VALUES (g, 'member_joined', k, u,
+          to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS"Z"'), 'fixture', 'fixture',
           'eligible_human', 'fixture', '{}', k);
       INSERT INTO community_scorecard_runs
         (guild_id, week_start, week_end, classifier_version, watermark, input_count, input_hash,

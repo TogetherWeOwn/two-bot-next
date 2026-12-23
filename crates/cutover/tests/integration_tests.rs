@@ -18,6 +18,7 @@ mod raid_audit_read_cap_acceptance;
 mod raid_removal;
 mod retention_alerts;
 mod retention_commit;
+mod retention_community_facts;
 mod retention_deadline;
 mod retention_deferral_dry_run_acceptance;
 mod retention_dry_run_projection;
