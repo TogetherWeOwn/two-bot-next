@@ -186,9 +186,10 @@ can remove them on request.
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
-`/privacy opt-out` deletes your solo totals, streaks, badges, closed card records and every Spark that names you
-in either role, then stops new ones. The other member keeps their own totals. Your open card closes on Discord and
-its record is deleted when it closes. While opted out you start no new cards.
+A completed [analytics opt-out](#member-opt-out-per-user-per-guild) deletes your solo totals, streaks, badges,
+closed card records and every Spark that names you in either role, then stops new ones. A request under review
+deletes nothing. The other member keeps their own totals. Your open card closes on Discord and its record is
+deleted when it closes. While opted out you start no new cards.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.
 Use `/quiet` to control lobby cards.
@@ -202,8 +203,9 @@ Individual data stays in TWO's bot and member-only surfaces, outside ad platform
 
 ## Member opt-out (per-user, per-guild)
 
-**For members:** you can opt out of analytics persistence for one server
-(guild) at a time. Opting out in guild A changes nothing in guild B.
+**For members:** in production, `/privacy opt-out` asks for a review and changes
+nothing by itself. See [Asking for a review](#privacy-opt-out-asks-for-a-review).
+An approved opt-out covers one server (guild). It changes nothing in another one.
 When your opt-out runs, the bot:
 
 1. Deletes analytics records that identify you in that guild: your `events` rows
@@ -254,15 +256,17 @@ Opting back in removes the suppression entry only; it does not restore
 already-purged rows. XP, streaks and badges start again from zero. New
 activity persists, but XP and Voice Seeding refuse activity that began before
 the latest opt-out receipt, so a late or replayed write cannot bring deleted
-data back. The event attendance writer, which nothing calls yet, still accepts
-a join seen up to one minute earlier. The MEE6 import and
-`backfill-metadata` still leave the member out. The re-enable itself writes no
+data back. An operator's `rollback-delta import` is an exception: it does not
+check opt-outs and can bring XP and other deleted rows back. The event
+attendance writer, which nothing calls yet, still accepts a join seen up to one
+minute earlier. The MEE6 import and `backfill-metadata` still leave the member out. The re-enable itself writes no
 purge receipt (the receipt table records purges, one row per purge).
 
-Members run this themselves with `/privacy opt-out` (`opt-in` to resume,
-`status` to check). The command acts only on the invoker in the invoking
-guild and writes the receipt with the fixed `member:self-serve` actor label.
-A server operator can still execute an assisted opt-out through the reviewed
+Members resume with `/privacy opt-in` and check with `/privacy status`. Where the
+opt-out policy is off, `/privacy opt-out` runs this at once. The command acts only
+on the invoker in the invoking guild and writes the receipt with the fixed
+`member:self-serve` actor label.
+A server operator can execute an approved opt-out through the reviewed
 `opt_out_member` service with an explicit operator actor label, against a
 disposable/staging binding first per the rollout gates. Either actor label
 carries attribution only: never put a member ID, content, count or secret
@@ -289,11 +293,12 @@ purge stays in force and keeps its rows until normal retention or
 `/privacy delete` removes them. They are hidden from `/rank` and the
 leaderboards while the member stays opted out.
 
-### The next opt-out policy (off)
+### `/privacy opt-out` asks for a review
 
-`OPT_OUT_POLICY_EFFECTIVE_AT` holds the one instant from which `/privacy opt-out`
-follows the next policy. No environment sets it. Missing, invalid or not in UTC means
-off, and everything above applies unchanged. What counts is when the member sent the
+`OPT_OUT_POLICY_EFFECTIVE_AT` holds the one instant from which `/privacy opt-out` asks for
+a review, as Privacy Policy version 16 says. Production sets it to `2026-12-23T23:18:33Z`.
+Staging does not set it. Missing, invalid or not in UTC means off, and `/privacy opt-out`
+then opts the member out at once. What counts is when the member sent the
 command. The instant does not divide stored data into old and new, and nothing is deleted
 because of it. No other `/privacy` command changes, and `/privacy delete` stays the same
 for everyone.

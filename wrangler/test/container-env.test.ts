@@ -466,7 +466,7 @@ test("the v12 publication instant comes only from deployment configuration", () 
   assert.equal(Object.hasOwn(forwardedFlagVars(configured), "V12_EFFECTIVE_AT"), false);
 });
 
-test("the next opt-out policy starts only from deployment configuration", () => {
+test("the opt-out policy starts only from deployment configuration", () => {
   const key = "OPT_OUT_POLICY_EFFECTIVE_AT";
   const instant = "2027-01-11T12:00:00Z";
   assert.equal(containerEnv({})[key], undefined);

@@ -12,7 +12,7 @@ const HELP: &str = "Usage:
   privacy-opt-out --guild <ID> --member <ID> [--allow-live-guild]
       Show whether the member is opted out. Changes nothing.
   privacy-opt-out --guild <ID> --member <ID> --actor <label> --execute [--allow-live-guild]
-      Delete the member's stored analytics and stop new ones, as /privacy opt-out does.
+      Delete the member's stored analytics and stop new ones.
 TWO_DATABASE_URL required.";
 
 #[tokio::main]
