@@ -6,19 +6,19 @@
 //! no notice columns, so they stand in for that release before the rollout,
 //! during a rolling upgrade and after a rollback.
 
-use sqlx::{postgres::PgPoolOptions, PgPool};
+use sqlx::{PgPool, postgres::PgPoolOptions};
 use two_bot_core::funnel::{format_iso_millis, now_millis_for_test, parse_iso_millis};
 use two_bot_core::tickets::{
-    format_transcript, NoticeDelivery, TicketStatus, TranscriptMessage, TranscriptNotice,
-    TranscriptSnapshot,
+    NoticeDelivery, TicketStatus, TranscriptMessage, TranscriptNotice, TranscriptSnapshot,
+    format_transcript,
 };
+use two_bot_cutover::RestClient;
 use two_bot_cutover::backfill_history::read_bounded_page;
 use two_bot_cutover::backfill_metadata::HistoryChannel;
 use two_bot_cutover::retention::{
-    handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
+    RetentionMode, handle_guild_delete, request_user_deletion, run_retention,
 };
 use two_bot_cutover::tickets::TicketStore;
-use two_bot_cutover::RestClient;
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "111111111111111111";
@@ -315,9 +315,11 @@ async fn older_releases_cannot_find_the_channel_of_an_open_two_year_ticket() {
     };
     send(&tickets, "ticket", TwoYears).await;
     assert!(found("ticket").await.unwrap().is_some());
-    assert!(set("transcript_notice_receipt = '1', status = 'open'")
-        .await
-        .is_err());
+    assert!(
+        set("transcript_notice_receipt = '1', status = 'open'")
+            .await
+            .is_err()
+    );
 
     tickets.confirm_notice("ticket", RECEIPT).await.unwrap();
     tickets.claim("ticket", "staff").await.unwrap();
@@ -620,9 +622,11 @@ async fn guild_fence_member_erasure_and_server_cleanup_ignore_the_notice() {
     assert!(!here.transcript_exists("here-2y").await.unwrap());
     assert!(here.transcript_exists("here-2y-kept").await.unwrap());
 
-    assert!(handle_guild_delete(db.pool(), OTHER_GUILD, None)
-        .await
-        .unwrap());
+    assert!(
+        handle_guild_delete(db.pool(), OTHER_GUILD, None)
+            .await
+            .unwrap()
+    );
     run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
@@ -977,7 +981,9 @@ async fn the_preflight_has_no_deadline_for_a_server_that_came_back() {
             let mut expect = async |step: &str, purges: &str, late: &str| {
                 let read = preflight(&db, 100, "").await.unwrap();
                 let printed = (read.deadlines, read.late_returns);
-                let deadlines = format!("member_deletions 0 - 0\nserver_purges {purges}\ntranscripts 0 - 0\nearliest {purges}");
+                let deadlines = format!(
+                    "member_deletions 0 - 0 -\nserver_purges {purges}\ntranscripts 0 - 0 -\nearliest {purges}"
+                );
                 let expected = (deadlines, late.to_owned());
                 if printed != expected {
                     wrong.push(format!(
@@ -987,20 +993,20 @@ async fn the_preflight_has_no_deadline_for_a_server_that_came_back() {
             };
             removed(second, 10).await;
             removed(first, 71).await;
-            expect("both wait", "2 1 0", "0").await;
+            expect("both wait", "2 1 0 1", "0").await;
             come_back(db.pool(), first).await;
-            expect("back in time", "1 62 0", "0").await;
+            expect("back in time", "1 62 0 62", "0").await;
             removed(first, 73).await;
-            expect("removed again and late", "2 -1 1", "0").await;
+            expect("removed again and late", "2 -1 1 62", "0").await;
             come_back(db.pool(), first).await;
-            expect("back late", "1 62 0", "1").await;
+            expect("back late", "1 62 0 62", "1").await;
             come_back(db.pool(), second).await;
-            expect("both back", "0 - 0", "1").await;
+            expect("both back", "0 - 0 -", "1").await;
             sqlx::query("DELETE FROM retention_guild_purge_queue")
                 .execute(db.pool())
                 .await
                 .unwrap();
-            expect("after the next run", "0 - 0", "0").await;
+            expect("after the next run", "0 - 0 -", "0").await;
         }
     }
     assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
@@ -1026,7 +1032,7 @@ async fn the_preflight_gives_the_earliest_original_deadline() {
     removed().await.unwrap();
     assert_eq!(
         deadlines().await,
-        "member_deletions 1 72 0\nserver_purges 1 72 0\ntranscripts 1 24 0\nearliest 3 24 0"
+        "member_deletions 1 72 0 72\nserver_purges 1 72 0 72\ntranscripts 1 24 0 24\nearliest 3 24 0 24"
     );
 
     sqlx::raw_sql(
@@ -1040,21 +1046,154 @@ async fn the_preflight_gives_the_earliest_original_deadline() {
     removed().await.unwrap();
     assert_eq!(
         deadlines().await,
-        "member_deletions 2 1 0\nserver_purges 1 -1 1\ntranscripts 1 24 0\nearliest 4 -1 1"
+        "member_deletions 2 1 0 1\nserver_purges 1 -1 1 -\ntranscripts 1 24 0 24\nearliest 4 -1 1 1"
     );
 
     come_back(db.pool(), OTHER_GUILD).await;
     assert_eq!(
         deadlines().await,
-        "member_deletions 2 1 0\nserver_purges 0 - 0\ntranscripts 1 24 0\nearliest 3 1 0"
+        "member_deletions 2 1 0 1\nserver_purges 0 - 0 -\ntranscripts 1 24 0 24\nearliest 3 1 0 1"
     );
     run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
     assert_eq!(
         deadlines().await,
-        "member_deletions 0 - 0\nserver_purges 0 - 0\ntranscripts 1 24 0\nearliest 1 24 0"
+        "member_deletions 0 - 0 -\nserver_purges 0 - 0 -\ntranscripts 1 24 0 24\nearliest 1 24 0 24"
     );
+    db.close().await.unwrap();
+}
+
+/// A review can accept a transcript that is overdue, and it stays there until a release deletes
+/// it. An old build would break the next deadline too, so the same reading has to show that one,
+/// for each kind and for all of them together. A deadline has passed at its own instant.
+#[tokio::test]
+async fn an_overdue_transcript_does_not_hide_the_next_deadline() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let reviewed = "2027-05-31T12:00:00.000Z";
+    let next = "2027-06-01T12:01:00.000Z";
+    let [first, second] = ["2027-06-01T14:00:00.000Z", "2027-06-01T15:00:00.000Z"];
+    for (id, notice, ninety_days) in [
+        ("reviewed", None, reviewed),
+        ("next", Some(NinetyDays), next),
+        ("told-2y", Some(TwoYears), "2027-06-01T12:00:30.000Z"),
+    ] {
+        open(&tickets, id, notice).await;
+        close(&tickets, id, at(ninety_days) - 90 * DAY, said("hello")).await;
+    }
+    let mut wrong = Vec::new();
+    let mut expect = async |step: &str, clock: &str, rows: [(i32, &str, i32, &str); 4]| {
+        let file = PREFLIGHT.replace("now()", &format!("timestamptz '{clock}'"));
+        let printed = psql(&db, V12, &file).await.unwrap();
+        let names = [
+            "member_deletions",
+            "server_purges",
+            "transcripts",
+            "earliest",
+        ];
+        for (name, (pending, earliest, overdue, next)) in names.into_iter().zip(rows) {
+            let line = printed
+                .lines()
+                .find(|line| line.starts_with(&format!("{name}|")));
+            let expected = format!("{name}|{pending}|{earliest}|{overdue}|{next}");
+            if line != Some(&expected) {
+                wrong.push(format!("{step}: {line:?}, expected {expected}"));
+            }
+        }
+        let as_of = format!("{}Z|", &clock[..23]);
+        assert!(
+            printed.lines().any(|line| line.starts_with(&as_of)),
+            "{printed}"
+        );
+    };
+    for (migrated, member, server) in [(true, first, second), (false, second, first)] {
+        if !migrated {
+            sqlx::query("DELETE FROM ticket_transcripts WHERE ticket_id = 'told-2y'")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            before_the_notice_columns(db.pool()).await;
+        }
+        for (queue, deadline) in [
+            (
+                "retention_deletion_requests (request_id, guild_id, user_id, requested_at) VALUES ('synthetic', $1, $1,",
+                member,
+            ),
+            (
+                "retention_guild_purge_queue (guild_id, enqueued_at) VALUES ($1,",
+                server,
+            ),
+        ] {
+            let table = queue.split(' ').next().unwrap();
+            sqlx::raw_sql(sqlx::AssertSqlSafe(format!("DELETE FROM {table}")))
+                .execute(db.pool())
+                .await
+                .unwrap();
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "INSERT INTO {queue} $2::timestamptz - interval '72 hours')"
+            )))
+            .bind(OTHER_GUILD)
+            .bind(deadline)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        for (step, clock, overdue, transcript, all) in [
+            (
+                "two hours before",
+                "2027-06-01T10:01:00.000Z",
+                1,
+                next,
+                next,
+            ),
+            ("a minute before", "2027-06-01T12:00:00.000Z", 1, next, next),
+            (
+                "the last microsecond",
+                "2027-06-01T12:00:59.999999Z",
+                1,
+                next,
+                next,
+            ),
+            ("the next deadline", next, 2, "", first),
+            ("the first queue's deadline", first, 2, "", second),
+            ("the last deadline", second, 2, "", ""),
+        ] {
+            let queue = |deadline| {
+                if clock < deadline {
+                    (1, deadline, 0, deadline)
+                } else {
+                    (1, deadline, 1, "")
+                }
+            };
+            let (member, server) = (queue(member), queue(server));
+            let transcripts = (2, reviewed, overdue, transcript);
+            let together = (4, reviewed, overdue + member.2 + server.2, all);
+            let step = format!("0514 {migrated}, {step}");
+            expect(&step, clock, [member, server, transcripts, together]).await;
+        }
+    }
+    sqlx::raw_sql(
+        "DELETE FROM retention_deletion_requests; DELETE FROM retention_guild_purge_queue;
+         DELETE FROM ticket_transcripts WHERE ticket_id = 'next';",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+    let none = (0, "", 0, "");
+    let left = (1, reviewed, 1, "");
+    expect(
+        "only the reviewed one is left",
+        next,
+        [none, none, left, left],
+    )
+    .await;
+    sqlx::query("DELETE FROM ticket_transcripts")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    expect("nothing is left", next, [none; 4]).await;
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
     db.close().await.unwrap();
 }
 
@@ -1093,7 +1232,10 @@ async fn history_commands_refuse_a_two_year_ticket_whatever_changed_on_discord()
                     r#"{{"id":"{id}","type":0,"guild_id":"{GUILD}","name":"general","permission_overwrites":[]}}"#
                 )
             };
-            let reply = format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            let reply = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
             stream.write_all(reply.as_bytes()).await.unwrap();
         }
     });
