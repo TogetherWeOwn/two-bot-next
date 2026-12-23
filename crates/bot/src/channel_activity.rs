@@ -10,7 +10,11 @@ use twilight_model::{
     util::Timestamp,
 };
 use two_bot_core::metrics::{self, ChannelActivityDropReason, Metrics};
-use two_bot_cutover::{privacy::lock_analytics_settings, retention::ANALYTICS_RAW_RETENTION_DAYS};
+use two_bot_cutover::{
+    guild_dispatch_capture::event_identity::{self, EventIdentity, Incoming},
+    privacy::lock_analytics_settings,
+    retention::ANALYTICS_RAW_RETENTION_DAYS,
+};
 
 use crate::event_capture::{CaptureHealth, CaptureLoss, CaptureWriter};
 
@@ -43,6 +47,13 @@ impl Kind {
     pub fn from_dispatch(name: &str) -> Self {
         Self::deserialize(serde::de::value::StrDeserializer::<serde::de::value::Error>::new(name))
             .unwrap_or(Self::Other)
+    }
+
+    fn name(self) -> String {
+        serde_json::to_value(self)
+            .ok()
+            .and_then(|name| name.as_str().map(str::to_owned))
+            .unwrap_or_default()
     }
 }
 
@@ -94,6 +105,8 @@ struct Row {
     dedup_key: String,
     #[serde(flatten)]
     state: Option<ThreadState>,
+    #[serde(skip)]
+    identity: Option<EventIdentity>,
 }
 
 pub struct Capture {
@@ -196,19 +209,32 @@ fn project(
         d.threads
             .into_iter()
             .filter(|thread| thread.guild_id.is_none_or(|id| id == guild))
-            .filter_map(|thread| row(guild, kind, thread, &delivery, at_ms))
+            .filter_map(|thread| row(guild, kind, thread, &delivery, at_ms, None))
             .collect()
     } else {
         let Envelope { d }: Envelope<Metadata> = serde_json::from_str(text).ok()?;
         if d.guild_id != Some(guild) {
             return None;
         }
-        vec![row(guild, kind, d, &delivery, at_ms)?]
+        // The two creations carry their own id as the key.
+        let identity = if matches!(kind, Kind::MessageCreate | Kind::ThreadCreate) {
+            None
+        } else {
+            EventIdentity::of_dispatch(&kind.name(), text)
+        };
+        vec![row(guild, kind, d, &delivery, at_ms, identity)?]
     };
     Some(rows.into_iter())
 }
 
-fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) -> Option<Row> {
+fn row(
+    guild: Snowflake,
+    kind: Kind,
+    d: Metadata,
+    delivery: &str,
+    at_ms: i64,
+    identity: Option<EventIdentity>,
+) -> Option<Row> {
     use Kind::*;
     let (channel, message, thread, user) = match kind {
         MessageCreate => (d.channel_id?, d.id, None, Some(d.author.as_ref()?.id)),
@@ -228,7 +254,7 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
         MessageCreate => format!("activity:message:{guild}:{channel}:{}", message?),
         ThreadCreate => format!("activity:thread:{guild}:{channel}"),
         ThreadListSync => format!("{delivery}:{channel}"),
-        _ => delivery.to_owned(),
+        _ => event_identity::dedup_key(delivery.to_owned(), identity.as_ref()),
     };
     Some(Row {
         event_type: kind,
@@ -240,6 +266,7 @@ fn row(guild: Snowflake, kind: Kind, d: Metadata, delivery: &str, at_ms: i64) ->
         event_us,
         dedup_key,
         state: d.thread_metadata.filter(|_| thread.is_some()),
+        identity,
     })
 }
 
@@ -300,6 +327,23 @@ async fn insert(pool: &PgPool, guild: &str, rows: &[Row]) -> Result<(), sqlx::Er
         .begin_with("BEGIN ISOLATION LEVEL READ COMMITTED")
         .await?;
     lock_analytics_settings(&mut tx, guild).await?;
+    event_identity::take_turns(&mut tx, guild).await?;
+    let names: Vec<_> = rows.iter().map(|row| row.event_type.name()).collect();
+    let incoming: Vec<_> = rows
+        .iter()
+        .zip(&names)
+        .map(|(row, name)| Incoming {
+            event_type: name,
+            identity: row.identity.as_ref(),
+            at_us: row.event_us,
+        })
+        .collect();
+    let repeated = event_identity::repeats(&mut tx, guild, &incoming).await?;
+    let rows: Vec<_> = rows
+        .iter()
+        .zip(repeated)
+        .filter_map(|(row, repeated)| (!repeated).then_some(row))
+        .collect();
     sqlx::query(
         "WITH batch AS (
            SELECT *, LEAST(to_timestamp(event_us / 1000000.0), statement_timestamp()) AS event_time

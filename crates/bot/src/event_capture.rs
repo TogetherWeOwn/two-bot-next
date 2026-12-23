@@ -17,6 +17,7 @@ use twilight_model::gateway::{
 };
 use twilight_model::id::Id;
 use two_bot_core::{gateway_session::GatewaySession, voice_rooms::VoiceRoom};
+use two_bot_cutover::guild_dispatch_capture::event_identity::{self, EventIdentity, Incoming};
 
 const CAPACITY: usize = 2048;
 const BATCH: usize = 256;
@@ -130,6 +131,8 @@ struct Row {
     observed_ms: i64,
     #[serde(flatten)]
     fields: Fields,
+    #[serde(skip)]
+    identity: Option<EventIdentity>,
 }
 
 #[derive(Serialize)]
@@ -266,14 +269,20 @@ impl Capture {
             _ => return,
         };
         let session = hex::encode(Sha256::digest(checkpoint.session_id.as_bytes()));
+        let mut identity = EventIdentity::of_event(event);
+        if matches!(fields, Fields::VoiceStateUpdate { .. }) {
+            identity = identity.map(|id| id.on_connection(&session));
+        }
+        let delivery = format!(
+            "voice-presence:{}:{session}:{}",
+            self.guild, checkpoint.sequence
+        );
         let row = Row {
             user_id: user.to_string(),
-            dedup_key: format!(
-                "voice-presence:{}:{session}:{}",
-                self.guild, checkpoint.sequence
-            ),
+            dedup_key: event_identity::dedup_key(delivery, identity.as_ref()),
             observed_ms: checkpoint.updated_at_ms,
             fields,
+            identity,
         };
         if let Err(error) = self.sender.try_send(row) {
             self.health.invalidate(CaptureLoss::from(&error));
@@ -322,6 +331,7 @@ impl Capture {
                 target_id,
                 occupants,
             },
+            identity: None,
         });
     }
 }
@@ -453,9 +463,25 @@ async fn insert(pool: &PgPool, guild: &str, batch: &[Row]) -> Result<Option<f64>
         .execute(&mut *tx)
         .await?;
     two_bot_cutover::privacy::lock_analytics_settings(&mut tx, guild).await?;
-    sqlx::query("LOCK TABLE event_store IN ROW EXCLUSIVE MODE")
-        .execute(&mut *tx)
-        .await?;
+    event_identity::take_turns(&mut tx, guild).await?;
+    let incoming: Vec<_> = batch
+        .iter()
+        .map(|row| Incoming {
+            event_type: match row.fields {
+                Fields::PresenceUpdate { .. } => "PRESENCE_UPDATE",
+                Fields::VoiceStateUpdate { .. } => "VOICE_STATE_UPDATE",
+                Fields::Room { .. } => "room",
+            },
+            identity: row.identity.as_ref(),
+            at_us: row.observed_ms * 1_000,
+        })
+        .collect();
+    let repeated = event_identity::repeats(&mut tx, guild, &incoming).await?;
+    let batch: Vec<_> = batch
+        .iter()
+        .zip(repeated)
+        .filter_map(|(row, repeated)| (!repeated).then_some(row))
+        .collect();
     let lag = sqlx::query_scalar(
         "WITH inserted AS (
             INSERT INTO event_store (

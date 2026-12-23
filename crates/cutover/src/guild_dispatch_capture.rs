@@ -3,13 +3,16 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
 use crate::retention::{CAPTURE_VOICE, PRESENCE_RAW_RETENTION_DAYS};
+use event_identity::{EventIdentity, Incoming};
 
 mod activity;
+pub mod event_identity;
+
 const MAX_FRAME_BYTES: usize = 256 * 1024;
 const TYPING_ROLLUP: &str = "TYPING_START_ROLLUP";
 
@@ -67,12 +70,19 @@ pub struct GuildDispatchCapture {
     channel: Option<Snowflake>,
     metadata: Metadata,
     typing_seconds: Option<i64>,
+    identity: Option<EventIdentity>,
 }
 
 impl GuildDispatchCapture {
     /// Read only the supported dispatches, with a byte cap before allocating
     /// inventories. Unknown fields are skipped by serde.
     pub fn project(guild: u64, kind: &str, text: &str) -> Option<Box<Self>> {
+        let mut row = Self::project_metadata(guild, kind, text)?;
+        row.identity = EventIdentity::of_dispatch(kind, text);
+        Some(row)
+    }
+
+    fn project_metadata(guild: u64, kind: &str, text: &str) -> Option<Box<Self>> {
         let project: fn(Payload) -> Option<(Option<Snowflake>, Metadata)> = match kind {
             "GUILD_EMOJIS_UPDATE" => |d| Some((None, inventory(d.emojis?))),
             "GUILD_STICKERS_UPDATE" => |d| Some((None, inventory(d.stickers?))),
@@ -133,6 +143,7 @@ impl GuildDispatchCapture {
             channel,
             metadata,
             typing_seconds: None,
+            identity: None,
         }))
     }
 
@@ -150,7 +161,15 @@ impl GuildDispatchCapture {
             return Ok(());
         }
         let session_hash = session_hash(&session.session_id);
-        let dedup = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let delivery = format!("guild-dispatch:{guild}:{session_hash}:{}", session.sequence);
+        let incoming = Incoming {
+            event_type: &self.kind,
+            identity: self.identity.as_ref(),
+            at_us: session.updated_at_ms * 1_000,
+        };
+        if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
                                       dedup_key, dispatch_ids, dispatch_trigger_type, action_type,
@@ -164,7 +183,7 @@ impl GuildDispatchCapture {
         .bind(self.user.map(|id| id.to_string()))
         .bind(self.channel.map(|id| id.to_string()))
         .bind(session.updated_at_ms)
-        .bind(dedup)
+        .bind(event_identity::dedup_key(delivery, self.identity.as_ref()))
         .bind(
             self.metadata
                 .ids
@@ -221,7 +240,10 @@ pub struct ActivityRow {
     at: i64,
     key: String,
     answer: Option<i64>,
-    count: Option<i64>,
+    /// When the member typed, in Unix seconds. Set only for typing.
+    typed_at: Option<i64>,
+    #[serde(skip)]
+    identity: Option<EventIdentity>,
 }
 
 impl ActivityRow {
@@ -238,7 +260,10 @@ impl ActivityRow {
         } else {
             (
                 session.updated_at_ms,
-                format!("guild-dispatch:{guild}:{hash}:{}", session.sequence),
+                event_identity::dedup_key(
+                    format!("guild-dispatch:{guild}:{hash}:{}", session.sequence),
+                    row.identity.as_ref(),
+                ),
             )
         };
         Some(Self {
@@ -251,7 +276,8 @@ impl ActivityRow {
             at,
             key,
             answer: row.metadata.answer_id,
-            count: row.typing_seconds.map(|_| 1),
+            typed_at: row.typing_seconds,
+            identity: row.identity,
         })
     }
 }
@@ -263,36 +289,53 @@ pub(crate) async fn insert_activity(
     saved: Option<(&str, u64)>,
 ) -> Result<(), sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
-    let mut combined = BTreeMap::<String, ActivityRow>::new();
     let guild_number = guild.parse().ok();
     let mut seen = BTreeSet::new();
-    for row in rows {
-        if guild_number != Some(row.guild) || !seen.insert((row.session.clone(), row.seq)) {
-            continue;
-        }
-        if saved
-            .as_ref()
-            .is_some_and(|(hash, seq)| row.session == *hash && row.seq <= *seq)
-        {
-            continue;
-        }
-        combined
-            .entry(row.key.clone())
-            .and_modify(|old| {
-                if let Some(count) = &mut old.count {
-                    *count += 1;
-                }
-            })
-            .or_insert(row);
-    }
-    sqlx::query(r#"INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
-                 dedup_key, dispatch_answer_id, dispatch_count)
-         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer, count
-         FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text, answer bigint, count bigint)
-         ON CONFLICT (dedup_key) DO UPDATE SET dispatch_count = event_store.dispatch_count + EXCLUDED.dispatch_count
-         WHERE EXCLUDED.event_type = 'TYPING_START_ROLLUP' AND event_store.event_type = EXCLUDED.event_type"#)
-        .bind(Json(combined.into_values().collect::<Vec<_>>()))
-        .bind(guild).execute(connection).await?;
+    let mut rows = rows;
+    rows.retain(|row| {
+        guild_number == Some(row.guild)
+            && seen.insert((row.session.clone(), row.seq))
+            && saved
+                .as_ref()
+                .is_none_or(|(hash, seq)| row.session != *hash || row.seq > *seq)
+    });
+    let incoming: Vec<_> = rows
+        .iter()
+        .map(|row| Incoming {
+            event_type: &row.kind,
+            identity: row.identity.as_ref(),
+            at_us: row.at * 1_000,
+        })
+        .collect();
+    let mut repeated = event_identity::repeats(connection, guild, &incoming)
+        .await?
+        .into_iter();
+    rows.retain(|_| repeated.next() == Some(false));
+    // Typing adds up in one row for each member, channel and day. That row's `received_at` is the newest
+    // typing it counted, so an older or equal one was counted already.
+    sqlx::query(
+        r#"WITH incoming AS (
+             SELECT DISTINCT * FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint,
+                                                                key text, answer bigint, typed_at bigint)
+         )
+         INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time, received_at,
+                                  dedup_key, dispatch_answer_id, dispatch_count)
+         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000),
+                COALESCE(to_timestamp(max(typed_at)), now()), key, answer, NULLIF(count(typed_at), 0)
+         FROM incoming
+         WHERE typed_at IS NULL OR NOT EXISTS (
+             SELECT FROM event_store AS counted
+             WHERE counted.dedup_key = key AND counted.received_at >= to_timestamp(typed_at))
+         GROUP BY kind, "user", channel, at, key, answer
+         ON CONFLICT (dedup_key) DO UPDATE
+         SET dispatch_count = event_store.dispatch_count + EXCLUDED.dispatch_count,
+             received_at = EXCLUDED.received_at
+         WHERE EXCLUDED.event_type = 'TYPING_START_ROLLUP' AND event_store.event_type = EXCLUDED.event_type"#,
+    )
+    .bind(Json(rows))
+    .bind(guild)
+    .execute(connection)
+    .await?;
     Ok(())
 }
 

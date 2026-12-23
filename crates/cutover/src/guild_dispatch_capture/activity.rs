@@ -54,6 +54,7 @@ impl GuildDispatchCapture {
             channel: d.channel_id,
             metadata: Metadata::default(),
             typing_seconds: None,
+            identity: None,
         };
         row.metadata = match kind {
             "TYPING_START" => {

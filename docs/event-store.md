@@ -53,10 +53,26 @@ by guild and entry ID. Later slices
 add columns with `ADD COLUMN IF NOT EXISTS` and reuse that index rather than
 adding a second unique constraint.
 
+Discord can also send an event again under a new sequence, or to a second
+connection. Those have a different delivery key, so the key also ends in two short
+hashes: what the event is about, and what it says. Message text and inviters stay out
+of the hashes, and the hashes are deleted with the row. Before an insert, the writer
+looks at the events about the same thing in time order. An event equal to the one
+right before it, within 300 seconds, is the same event and is not stored again.
+A real second time has something different in between: a member who is banned twice
+was unbanned first.
+
+For some kinds a repeat and a real second event look the same with nothing recorded in
+between. They keep one row for each delivery, so a real one is never lost:
+webhook and integration list changes, pin changes, voice effects, thread list
+syncs, server snapshots, automod actions without a message ID, reaction clears, and
+reactions on a message that was cleared within the 300 seconds. Voice states are
+compared within one connection only, because voice time is added up along a connection.
+
 Live voice and presence capture requires `TWO_VOICE_PRESENCE_CAPTURE=1` and
 `TWO_RETENTION_MODE=execute`.
 Presence also needs `TWO_VOICE=1` and `TWO_VOICE_PRESENCE=1`. The guild-scoped writer
-deduplicates by session digest and sequence, queuing 2,048 rows and writing 256 per five seconds.
+deduplicates as described above, queuing 2,048 rows and writing 256 per five seconds.
 
 Capture also covers `room_created`, `room_renamed`, `room_deleted` and `room_peak`.
 Peaks count up to 256 eligible occupants. Opt-out removes rows attributed to the
@@ -94,7 +110,7 @@ Edits and deletes keep erasable IDs and edit metadata, use receipt time, and sha
 All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until the published policy covers each category.
 `TWO_EVENT_STORE_GUILD_METADATA=1` adds voice effects, bulk-delete counts and reaction clears to the server operations and moderation signals.
 `TWO_EVENT_STORE_POLLS=1` captures visible polls and internal per-member votes.
-`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day.
+`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day. That row's `received_at` is the newest typing it counted, so a repeat is not counted again.
 `TWO_EVENT_STORE_VOICE_STATUS=1` records channel status changes.
 Use the [one-shot IDENTIFY directive](runbook.md#force-fresh-identify-first-production-boot-only) when changing subscriptions.
 

@@ -20,6 +20,7 @@ use two_bot_core::privacy::{inviter_in_metadata, scrubbed_member_join_metadata};
 use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
 use crate::db::{project_event, FunnelWrite};
+use crate::guild_dispatch_capture::event_identity::{self, EventIdentity, Incoming};
 use crate::music_member::DeparturePurge;
 use crate::retention::CAPTURE_AUDIT;
 
@@ -146,6 +147,7 @@ pub struct GatewayCapture {
     pub actor_id: Option<String>,
     pub target_id: Option<String>,
     pub event_time_ms: Option<i64>,
+    pub identity: Option<EventIdentity>,
 }
 
 impl GatewayCapture {
@@ -174,6 +176,15 @@ impl GatewayCapture {
                 format!("gateway:{guild}:{session_hash}:{}", session.sequence)
             }
         };
+        let at_ms = self.event_time_ms.unwrap_or(session.updated_at_ms);
+        let incoming = Incoming {
+            event_type: self.event_type,
+            identity: self.identity.as_ref(),
+            at_us: at_ms * 1_000,
+        };
+        if event_identity::repeats(tx, guild, &[incoming]).await? == [true] {
+            return Ok(());
+        }
         sqlx::query(
             "INSERT INTO event_store (
                 event_type, guild_id, user_id, event_time, received_at, dedup_key, roles, premium_since,
@@ -188,9 +199,9 @@ impl GatewayCapture {
         .bind(self.event_type)
         .bind(guild)
         .bind(self.user_id)
-        .bind(self.event_time_ms.unwrap_or(session.updated_at_ms))
+        .bind(at_ms)
         .bind(session.updated_at_ms)
-        .bind(key)
+        .bind(event_identity::dedup_key(key, self.identity.as_ref()))
         .bind(self.roles.map(sqlx::types::Json))
         .bind(self.premium_since)
         .bind(self.channel_id)
@@ -222,6 +233,31 @@ pub struct LifecycleCapture {
     pub target_id: Option<String>,
     pub message_edited: Option<bool>,
     pub edited_at_ms: Option<i64>,
+    #[serde(skip)]
+    pub identity: Option<Box<EventIdentity>>,
+}
+
+impl LifecycleCapture {
+    /// One delivery can carry several thread members, so those keys name the member too.
+    fn dedup_key(&self, delivery: &str) -> String {
+        let key = match self.event_type {
+            "MESSAGE_UPDATE" | "MESSAGE_DELETE" | "THREAD_MEMBER_UPDATE" => {
+                format!("activity:dispatch:{delivery}")
+            }
+            kind => match (self.thread_id, self.user_id) {
+                (Some(_), Some(member)) => format!("lifecycle:{delivery}:{kind}:{member}"),
+                _ => format!("lifecycle:{delivery}"),
+            },
+        };
+        event_identity::dedup_key(key, self.identity.as_deref())
+    }
+}
+
+#[derive(serde::Serialize)]
+struct LifecycleRow<'a> {
+    #[serde(flatten)]
+    capture: &'a LifecycleCapture,
+    dedup_key: String,
 }
 
 async fn insert_lifecycle(
@@ -232,11 +268,29 @@ async fn insert_lifecycle(
 ) -> Result<(), sqlx::Error> {
     let hash = hex::encode(Sha256::digest(session.session_id.as_bytes()));
     let delivery = format!("{guild}:{hash}:{}", session.sequence);
+    let incoming: Vec<_> = rows
+        .iter()
+        .map(|row| Incoming {
+            event_type: row.event_type,
+            identity: row.identity.as_deref(),
+            at_us: session.updated_at_ms * 1_000,
+        })
+        .collect();
+    let repeated = event_identity::repeats(tx, guild, &incoming).await?;
+    let rows: Vec<_> = rows
+        .iter()
+        .zip(repeated)
+        .filter(|(_, repeated)| !repeated)
+        .map(|(capture, _)| LifecycleRow {
+            capture,
+            dedup_key: capture.dedup_key(&delivery),
+        })
+        .collect();
     sqlx::query(
         "WITH attributed AS (
            SELECT b.*, COALESCE(b.user_id, known.user_id) AS member
-           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text,
-                thread_id text, user_id text, target_id text, message_edited boolean, edited_at_ms bigint)
+           FROM jsonb_to_recordset($1) AS b(event_type text, channel_id text, message_id text, thread_id text,
+                user_id text, target_id text, message_edited boolean, edited_at_ms bigint, dedup_key text)
            LEFT JOIN LATERAL (
                SELECT user_id FROM event_store
                WHERE b.user_id IS NULL AND b.message_id IS NOT NULL
@@ -251,20 +305,14 @@ async fn insert_lifecycle(
                                   user_id, target_id, message_edited, message_edited_at, event_time, dedup_key)
          SELECT event_type, $2, channel_id, message_id, thread_id, member, target_id,
                 message_edited, to_timestamp(edited_at_ms::double precision / 1000),
-                to_timestamp($4::double precision / 1000),
-                CASE WHEN event_type IN ('MESSAGE_UPDATE', 'MESSAGE_DELETE', 'THREAD_MEMBER_UPDATE')
-                     THEN 'activity:dispatch:' || $3
-                     WHEN thread_id IS NOT NULL
-                     THEN 'lifecycle:' || $3 || ':' || event_type || ':' || member
-                     ELSE 'lifecycle:' || $3 END
+                to_timestamp($3::double precision / 1000), dedup_key
          FROM attributed
          WHERE (message_id IS NULL OR member IS NOT NULL)
-           AND to_timestamp($4::double precision / 1000) >= statement_timestamp() - $5 * interval '24 hours'
+           AND to_timestamp($3::double precision / 1000) >= statement_timestamp() - $4 * interval '24 hours'
          ON CONFLICT (dedup_key) DO NOTHING",
     )
     .bind(sqlx::types::Json(rows))
     .bind(guild)
-    .bind(delivery)
     .bind(session.updated_at_ms)
     .bind(f64::from(crate::retention::ANALYTICS_RAW_RETENTION_DAYS))
     .execute(tx)
@@ -682,8 +730,8 @@ impl GatewaySessionStore {
     pub async fn commit_dispatch_with_music_departure(
         &self,
         session: &GatewaySession,
-        batch: FunnelBatch,
-        job: Option<GatewayJob>,
+        mut batch: FunnelBatch,
+        mut job: Option<GatewayJob>,
         mut capture: Option<GatewayCapture>,
         lifecycle: &[LifecycleCapture],
         music_departure: Option<MusicDeparture>,
@@ -750,6 +798,7 @@ impl GatewaySessionStore {
         #[derive(sqlx::FromRow)]
         struct DispatchState {
             duplicate: bool,
+            already_left: bool,
             session_id: Option<String>,
             seq: Option<i64>,
             suppressed_members: Vec<String>,
@@ -757,6 +806,12 @@ impl GatewaySessionStore {
             activity_enabled: Option<bool>,
             voice_enabled: Option<bool>,
         }
+        let leaving = batch
+            .events
+            .iter()
+            .find(|event| event.event_type == EventType::MemberLeave)
+            .and_then(|event| event.member_id)
+            .map(|member| member.to_string());
         let state: DispatchState = sqlx::query_as(
             "WITH checkpoint AS (
                 SELECT prior.session_id, prior.seq,
@@ -765,6 +820,10 @@ impl GatewaySessionStore {
                 LEFT JOIN gateway_sessions prior ON prior.guild_id = $1 AND prior.shard_id = $2
              )
              SELECT duplicate, checkpoint.session_id, checkpoint.seq,
+                    EXISTS (
+                        SELECT FROM members WHERE guild_id = $1 AND member_id = $5
+                          AND left_at >= to_timestamp($6::double precision / 1000) - $7 * interval '1 second'
+                    ) AS already_left,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
                     ) END AS suppressed_members,
@@ -776,11 +835,21 @@ impl GatewaySessionStore {
         .bind(self.shard_id)
         .bind(&session.session_id)
         .bind(sequence)
+        .bind(leaving)
+        .bind(session.updated_at_ms)
+        .bind(event_identity::REDELIVERY_WINDOW_SECONDS)
         .fetch_one(&mut *tx)
         .await?;
         if state.duplicate {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
+        }
+        if state.already_left {
+            // Joining again clears `left_at`, so this is the same leave: no second goodbye.
+            batch
+                .events
+                .retain(|event| event.event_type != EventType::MemberLeave);
+            job = None;
         }
         if let Some((purge, member)) = music_purge {
             purge
