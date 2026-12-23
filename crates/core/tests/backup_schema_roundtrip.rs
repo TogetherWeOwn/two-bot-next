@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::{json, Value};
 use sqlx::migrate::Migrator;
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
-use sqlx::{PgPool, Row};
+use sqlx::{PgConnection, PgPool, Row};
 use two_bot_core::backup::dump::{dump, restore, DbDumpError};
 use two_bot_core::backup::dump_file::{
     finish_gzip, inspect, is_destination_owned, new_encoder, write_line, DumpContents,
@@ -893,18 +893,42 @@ fn readiness_probe(arguments: &[&std::ffi::OsStr]) -> String {
     String::from_utf8(output.stdout).unwrap()
 }
 
-/// The probe's `sequences` line for the archive in `directory` and its own live query.
-async fn sequences_verdict(pool: &PgPool, directory: &ArchiveDirectory) -> String {
+/// The probe's own live query result.
+async fn live_sequences(connection: &mut PgConnection) -> Value {
     let query = readiness_probe(&["--print-sequences-query".as_ref()]);
-    let live: String = sqlx::query_scalar(audited(format!(
-        "SELECT live::text FROM ({}) AS result(live)",
+    sqlx::query_scalar(audited(format!(
+        "SELECT live::jsonb FROM ({}) AS result(live)",
         query.trim().trim_end_matches(';')
     )))
-    .fetch_one(pool)
+    .fetch_one(connection)
     .await
-    .unwrap();
+    .unwrap()
+}
+
+/// `(table, column)` of each entry, sorted, with repeats kept.
+fn allocators(entries: &Value) -> Vec<(String, String)> {
+    let mut keys: Vec<_> = entries
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| {
+            let text = |key: &str| entry[key].as_str().unwrap().to_owned();
+            (text("table"), text("column"))
+        })
+        .collect();
+    keys.sort();
+    keys
+}
+
+/// The probe's `sequences` line for the archive in `directory` and its own live query.
+async fn sequences_verdict(pool: &PgPool, directory: &ArchiveDirectory) -> String {
+    let live = live_sequences(&mut pool.acquire().await.unwrap()).await;
+    verdict_for(&live, directory)
+}
+
+fn verdict_for(live: &Value, directory: &ArchiveDirectory) -> String {
     let path = directory.path("live-sequences.json");
-    std::fs::write(&path, live).unwrap();
+    std::fs::write(&path, live.to_string()).unwrap();
     readiness_probe(&[
         "--backup-dir".as_ref(),
         directory.0.as_os_str(),
@@ -968,6 +992,107 @@ async fn readiness_probe_agrees_with_restore_on_excluded_allocators() {
 
     source.close().await.unwrap();
     fresh.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn readiness_probe_reports_a_backup_older_than_the_settings_cas_allocator() {
+    let Some(db) = database().await else {
+        return;
+    };
+    let pool = db.pool();
+    seed(pool).await;
+    let saved = ArchiveDirectory::new();
+    let path = saved.path("two-funnel-saved.ndjson.gz");
+    dump(pool, &path).await.unwrap();
+    let contents = inspect(&path).unwrap();
+    let cas = ("guild_settings".to_owned(), "cas_version".to_owned());
+
+    // The query lists each allocator restore moves once, and otherwise only excluded tables.
+    let live = live_sequences(&mut pool.acquire().await.unwrap()).await;
+    let mut listed = allocators(&live);
+    assert_eq!(listed.iter().filter(|key| **key == cas).count(), 1);
+    listed.retain(|(table, _)| !EXCLUDED_TABLES.contains(&table.as_str()));
+    let marks = serde_json::to_value(&contents.manifest.sequence_marks).unwrap();
+    assert_eq!(listed, allocators(&marks));
+    let verdict = verdict_for(&live, &saved);
+    assert!(verdict.starts_with("PASS "), "{verdict}");
+
+    let mark: i64 = sqlx::query_scalar("SELECT last_value FROM guild_settings_cas_seq")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let advanced: i64 = sqlx::query_scalar("SELECT nextval('guild_settings_cas_seq')")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let verdict = sequences_verdict(pool, &saved).await;
+    let total = allocators(&live).len();
+    assert_eq!(
+        verdict,
+        format!(
+            "FAIL sequences: 1 of {total} live sequences not covered: guild_settings.cas_version \
+             (live {advanced} < manifest {mark}, would rewind, take a new backup)"
+        )
+    );
+
+    let renewed = ArchiveDirectory::new();
+    let path = renewed.path("two-funnel-renewed.ndjson.gz");
+    dump(pool, &path).await.unwrap();
+    let verdict = sequences_verdict(pool, &renewed).await;
+    assert!(verdict.starts_with("PASS "), "{verdict}");
+
+    let mut unmarked = inspect(&path).unwrap();
+    unmarked
+        .manifest
+        .sequence_marks
+        .retain(|mark| mark.column != "cas_version");
+    let markless = ArchiveDirectory::new();
+    write_archive(&markless.path("two-funnel-markless.ndjson.gz"), &unmarked);
+    let verdict = sequences_verdict(pool, &markless).await;
+    assert!(
+        verdict.ends_with(": guild_settings.cas_version (no manifest high-water)"),
+        "{verdict}"
+    );
+
+    // Roles belong to the whole server, so this one never leaves its transaction.
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::raw_sql(
+        "CREATE ROLE readiness_probe_reader;
+         GRANT SELECT ON ALL TABLES IN SCHEMA public TO readiness_probe_reader;
+         GRANT SELECT ON ALL SEQUENCES IN SCHEMA public TO readiness_probe_reader;
+         REVOKE ALL ON SEQUENCE guild_settings_cas_seq FROM readiness_probe_reader;
+         SET LOCAL ROLE readiness_probe_reader;",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let unreadable = live_sequences(&mut tx).await;
+    tx.rollback().await.unwrap();
+    let verdict = verdict_for(&unreadable, &renewed);
+    assert!(
+        verdict.ends_with(
+            ": guild_settings.cas_version (no SELECT/USAGE on public.guild_settings_cas_seq)"
+        ),
+        "{verdict}"
+    );
+
+    // Before migration 0334 neither the column nor its sequence existed.
+    sqlx::raw_sql(
+        "ALTER TABLE guild_settings DROP COLUMN cas_version; DROP SEQUENCE guild_settings_cas_seq;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let older = ArchiveDirectory::new();
+    dump(pool, &older.path("two-funnel-older.ndjson.gz"))
+        .await
+        .unwrap();
+    let live = live_sequences(&mut pool.acquire().await.unwrap()).await;
+    assert!(!allocators(&live).contains(&cas));
+    let verdict = verdict_for(&live, &older);
+    assert!(verdict.starts_with("PASS "), "{verdict}");
+
+    db.close().await.unwrap();
 }
 
 #[tokio::test]

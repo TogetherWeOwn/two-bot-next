@@ -60,7 +60,7 @@ EXCLUDED_ID_USED_OUTSIDE_DATABASE = {
     ("music_playlists", "id"): True,
 }
 # Owned serial/identity sequences via pg_get_serial_sequence, plus the standalone
-# guild_settings_version_seq (guarded by to_regclass), mirroring the restore
+# allocators that exist, mirroring STANDALONE_SEQUENCES of the restore
 # (crates/core/src/backup/dump.rs). Also reports whether last_value is readable:
 # pg_sequences reports NULL both for "never called" and "no privilege".
 SEQUENCES_QUERY = """\
@@ -75,9 +75,11 @@ FROM (SELECT table_name, column_name,
       FROM information_schema.columns
       WHERE table_schema = current_schema()
       UNION ALL
-      SELECT 'guild_settings' AS table_name, 'version' AS column_name,
-             format('%I.%I', current_schema(), 'guild_settings_version_seq') AS seq
-      WHERE to_regclass('guild_settings_version_seq') IS NOT NULL) t
+      SELECT table_name, column_name, format('%I.%I', current_schema(), seq)
+      FROM (VALUES ('guild_settings', 'version', 'guild_settings_version_seq'),
+                   ('guild_settings', 'cas_version', 'guild_settings_cas_seq'))
+           AS standalone (table_name, column_name, seq)
+      WHERE to_regclass(seq) IS NOT NULL) t
 JOIN pg_sequences s ON format('%I.%I', s.schemaname, s.sequencename) = t.seq
 WHERE t.seq IS NOT NULL;
 """
@@ -318,7 +320,8 @@ def check_sequences(manifest, rows):
         key = (row["table"], row["column"])
         where = ".".join(key)
         mark, called, increment = marks.get(key, (None, True, 1))
-        if not modern:
+        # Legacy marks never go below zero, and the CAS allocator counts down from -1.
+        if not modern and key != ("guild_settings", "cas_version"):
             mark = legacy.get(key[0], manifest["eventsSequence"] if key == ("events", "id") else None)
         excluded = row["table"] not in tables
         if excluded and key not in EXCLUDED_ID_USED_OUTSIDE_DATABASE:
@@ -334,7 +337,7 @@ def check_sequences(manifest, rows):
         elif (live := row["last_value"]) is not None and (
                 (live - mark) * increment > 0 or (live == mark and not called)):
             direction = "=" if live == mark else (">" if increment > 0 else "<")
-            problems.append(f"{where} (live {row['last_value']} {direction} manifest {mark}, would rewind)")
+            problems.append(f"{where} (live {row['last_value']} {direction} manifest {mark}, would rewind, take a new backup)")
     if problems:
         shown = ", ".join(problems[:3]) + (f", +{len(problems) - 3} more" if len(problems) > 3 else "")
         raise ProbeError(f"{len(problems)} of {len(rows)} live sequences not covered: {shown}")
