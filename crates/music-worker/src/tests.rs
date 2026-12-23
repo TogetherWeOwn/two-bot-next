@@ -512,6 +512,21 @@ async fn gateway_joins_self_deafened_plays_and_confirms_the_leave() {
 }
 
 #[tokio::test]
+async fn a_song_stopped_during_the_sign_in_never_joins() {
+    use gateway_server::{Gateway, CHANNEL, GUILD};
+    let discord = Gateway::bind().await;
+    let config = gateway::config(&two_bot_core::Secret::new("token".into()))
+        .proxy_url(discord.url.clone())
+        .build();
+    let joins = tokio::spawn(discord.run("127.0.0.1:1".into(), After::Nothing));
+    let (next, stopped) = (|_| voice::Frame::End, || true);
+    let mut stats = Stats::default();
+    let played = gateway::run(config, GUILD, CHANNEL, next, stopped, &mut stats, false).await;
+    assert_eq!(format!("{played:?}"), "Ok(0)");
+    assert_eq!(joins.await.unwrap(), []);
+}
+
+#[tokio::test]
 async fn gateway_reports_an_unconfirmed_leave_after_a_finished_play() {
     use voice_server::Step::*;
     let script = |ready| voice_server::keyed(ready, [Frames(6), Until]);

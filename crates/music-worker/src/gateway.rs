@@ -86,11 +86,13 @@ pub(crate) async fn listen_with(
     player: u64,
     stats: &mut Stats,
 ) -> Result<usize, Failure> {
+    let stopped = stop.clone();
     run_with(
         config,
         guild,
         channel,
         |_| Frame::End,
+        || *stopped.borrow(),
         stats,
         true,
         Role::Listen(stop, player),
@@ -193,25 +195,39 @@ pub(crate) async fn play_with(
         return Err(Failure::Config);
     }
     let next = |sent: usize| opus.get(sent).cloned().map_or(Frame::End, Frame::Audio);
-    run(config, guild, channel, next, stats, true).await
+    run(config, guild, channel, next, || false, stats, true).await
 }
 
+/// `stopped` is asked just before each join, so a stop during the sign-in keeps the bot out.
 pub async fn run(
     config: Config,
     guild: u64,
     channel: u64,
     next: impl FnMut(usize) -> Frame,
+    stopped: impl Fn() -> bool,
     stats: &mut Stats,
     replayable: bool,
 ) -> Result<usize, Failure> {
-    run_with(config, guild, channel, next, stats, replayable, Role::Play).await
+    run_with(
+        config,
+        guild,
+        channel,
+        next,
+        stopped,
+        stats,
+        replayable,
+        Role::Play,
+    )
+    .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_with(
     config: Config,
     guild: u64,
     channel: u64,
     mut next: impl FnMut(usize) -> Frame,
+    stopped: impl Fn() -> bool,
     stats: &mut Stats,
     replayable: bool,
     role: Role,
@@ -251,7 +267,7 @@ async fn run_with(
     let joins = Joins(Cell::new(JOIN_BUDGET));
     let mut retried = false;
     loop {
-        if matches!(&role, Role::Listen(stop, _) if *stop.borrow()) {
+        if stopped() {
             return Ok(0);
         }
         joins.spend();

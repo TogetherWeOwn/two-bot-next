@@ -1565,6 +1565,7 @@ pub async fn serve(
                 guild,
                 channel,
                 |sent| state.playback_frame(&client, &runner, reports.as_mut(), sent),
+                || state.lock().map_or(true, |session| session.stopped),
                 &mut stats,
                 false,
             ));
