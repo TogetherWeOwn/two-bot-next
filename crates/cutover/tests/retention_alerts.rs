@@ -852,7 +852,8 @@ async fn a_return_counts_from_when_the_bot_joined() {
         for (joined, alerts) in [
             (Some("2 minutes"), vec![]),
             (Some("30 seconds"), vec![(0, 1)]),
-            (Some("80 hours"), vec![(0, 1)]),
+            // It joined before the removal, so it never left.
+            (Some("80 hours"), vec![]),
             (Some("-1 hour"), vec![(0, 1)]),
             (None, vec![(0, 1)]),
         ] {

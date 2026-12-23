@@ -786,6 +786,10 @@ mod returns {
         an_answer_right_after_the_return_is_not_trusted
         an_answer_about_one_removal_says_nothing_about_a_later_one
         a_full_list_ends_the_doubt_about_a_removal
+        a_full_list_after_the_deadline_is_no_breach_if_the_bot_never_left
+        a_run_before_the_full_list_is_no_breach_while_the_bot_is_in
+        a_restart_after_the_deadline_hides_no_breach
+        slow_answers_hold_up_no_other_work
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -935,6 +939,12 @@ mod returns {
             seed(pool, removed).await;
             handle_guild_delete(pool, removed, None).await.unwrap();
         }
+        unrelated_work(pool).await;
+        Some(db)
+    }
+
+    /// A member deletion and an old record, both in [`BYSTANDER`].
+    async fn unrelated_work(pool: &PgPool) {
         seed(pool, BYSTANDER).await;
         request_user_deletion(pool, BYSTANDER, RETENTION_MEMBER)
             .await
@@ -944,7 +954,6 @@ mod returns {
             .execute(pool)
             .await
             .unwrap();
-        Some(db)
     }
 
     /// The member deletion finished and the old record expired in the same run.
@@ -1304,6 +1313,164 @@ mod returns {
             stop(gateway, peer, again.db).await;
             rest.shutdown().await;
         }
+    }
+
+    /// Discord delivers a removal again after the return, and the process ends without a full
+    /// list. The 72 hours are over when the next one starts.
+    async fn held_past_the_deadline(guild: &str, rest: &MockRest) -> Option<TestDatabase> {
+        let again = removed_again(guild, rest).await?;
+        let pool = again.db.pool();
+        again.process.settle();
+        again.process.retention(pool).await;
+        assert_eq!(rows(pool, guild).await, 3);
+        assert_eq!(queue(pool).await, again.removal, "it keeps its time");
+        assert_eq!(alerts(pool).await, [(1, 0)]);
+        stop_runner(again.gateway.stop, again.gateway.task).await;
+        again.peer.close().await;
+        three_days_pass(pool).await;
+        Some(again.db)
+    }
+
+    /// The bot is in the server.
+    async fn discord_lists(guild: &str) -> MockRest {
+        let list = json!([{"id": guild}]);
+        discord(move |full_list| match full_list {
+            true => (200, list.clone()),
+            false => (500, json!({})),
+        })
+        .await
+    }
+
+    /// The first run comes after the server has loaded. Discord says that the bot joined it
+    /// before the removal was queued, so the bot was in it for all of the 72 hours.
+    async fn a_full_list_after_the_deadline_is_no_breach_if_the_bot_never_left(guild: &str) {
+        let rest = discord_lists(guild).await;
+        let Some(db) = held_past_the_deadline(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        let process = Process::asking(&rest);
+        let (gateway, peer) = reconnect(&process, pool, &[guild]).await;
+        let joined: String = sqlx::query_scalar(
+            "SELECT to_char((now() - interval '80 hours') AT TIME ZONE 'UTC',
+                            'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mut loaded = at(create(2, false), guild);
+        loaded["d"]["joined_at"] = json!(joined);
+        peer.send(loaded).await;
+        wait_sequence(&gateway.store, 2).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        assert_eq!(alerts(pool).await, [(1, 0)], "nothing was late");
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
+    }
+
+    /// The first run starts within five seconds, often before the full list.
+    async fn a_run_before_the_full_list_is_no_breach_while_the_bot_is_in(guild: &str) {
+        let rest = discord_lists(guild).await;
+        let Some(db) = held_past_the_deadline(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        let removal = queue(pool).await;
+        let process = Process::asking(&rest);
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await), (3, removal));
+        assert_eq!(alerts(pool).await, [(1, 0)], "nothing is late");
+        assert!(!process.confirms(guild), "and nothing may be deleted");
+        db.close().await.unwrap();
+        rest.shutdown().await;
+    }
+
+    /// Control: the bot really is out, or nobody can tell. That is a missed deadline, also
+    /// before the full list, which then lets the purge go.
+    async fn a_restart_after_the_deadline_hides_no_breach(guild: &str) {
+        for list in [(200, json!([])), (503, json!({}))] {
+            let rest = discord(move |full_list| match full_list {
+                true => list.clone(),
+                false => (500, json!({})),
+            })
+            .await;
+            let Some(db) = held_past_the_deadline(guild, &rest).await else {
+                return;
+            };
+            let pool = db.pool();
+            let process = Process::asking(&rest);
+            process.retention(pool).await;
+            assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 1));
+            assert_eq!(alerts(pool).await, [(1, 0), (1, 1)], "it is late");
+            let (gateway, peer) = reconnect(&process, pool, &[]).await;
+            process.retention(pool).await;
+            assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+            assert_eq!(alerts(pool).await, [(1, 0), (1, 1)], "once");
+            stop(gateway, peer, db).await;
+            rest.shutdown().await;
+        }
+    }
+
+    /// Discord takes its time over four removed servers and never answers about two of them.
+    /// A member deletion with 40 seconds left and an old record finish in the same run, and
+    /// the servers with an answer do not wait for the silent ones.
+    async fn slow_answers_hold_up_no_other_work(guild: &str) {
+        const SILENT: [&str; 2] = ["888888888888888881", "888888888888888882"];
+        let rest = MockRest::with_responder(|request| {
+            let (status, body) = out(request.path.contains("/users/@me/guilds"));
+            let silent = SILENT.iter().any(|guild| request.path.contains(guild));
+            let delay = Duration::from_millis(if silent { 60_000 } else { 700 });
+            ScriptedResponse::json(status, body).delayed(delay)
+        })
+        .await;
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        let (process, mut peer) = (Process::asking(&rest), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        let removed = [SILENT[0], guild, SILENT[1], GONE];
+        peer.send(ready_in(&peer, "session", &removed)).await;
+        for (seq, guild) in (2..).zip(removed) {
+            seed(pool, guild).await;
+            peer.send(at(delete(seq, None), guild)).await;
+        }
+        wait_sequence(&gateway.store, 5).await;
+        unrelated_work(pool).await;
+        sqlx::query(
+            "UPDATE retention_deletion_requests
+             SET requested_at = now() - interval '72 hours' + interval '40 seconds'",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        process.settle();
+        let mut waiting = queue(pool).await;
+        assert_eq!(waiting.len(), 4);
+
+        let began = std::time::Instant::now();
+        process.retention(pool).await;
+        let took = began.elapsed();
+        assert!(took > Duration::from_secs(5), "nobody was silent: {took:?}");
+        assert!(took < Duration::from_secs(20), "it asked for {took:?}");
+        assert_unrelated_work_ran(pool).await;
+        let deletion: Vec<String> =
+            sqlx::query_scalar("SELECT deadline_state FROM retention_deletion_requests")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(deletion, ["met"]);
+
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, rows(pool, GONE).await), (0, 0));
+        waiting.retain(|(guild, _)| SILENT.contains(&guild.as_str()));
+        assert_eq!(queue(pool).await, waiting, "they keep their time");
+        for guild in SILENT {
+            assert_eq!(rows(pool, guild).await, 3);
+        }
+        assert!(alerts(pool).await.iter().all(|(_, late)| *late == 0));
+        stop(gateway, peer, db).await;
+        rest.shutdown().await;
     }
 
     async fn a_return_before_the_run_is_kept(guild: &str) {
@@ -1682,7 +1849,17 @@ mod returns {
     /// A new bot process: Discord resumes the session, then names every server the
     /// bot is in.
     async fn restart(pool: &PgPool, guilds: &[&str]) -> (Process, RunningGateway, Peer) {
-        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let process = Process::new();
+        let (gateway, peer) = reconnect(&process, pool, guilds).await;
+        (process, gateway, peer)
+    }
+
+    async fn reconnect(
+        process: &Process,
+        pool: &PgPool,
+        guilds: &[&str],
+    ) -> (RunningGateway, Peer) {
+        let mut peer = Peer::new().await;
         let gateway = process.connect(pool, &peer).await;
         let resume = peer.authentication().await;
         assert_eq!(resume["op"], 6);
@@ -1692,7 +1869,7 @@ mod returns {
         assert_eq!(peer.authentication().await["op"], 2);
         peer.send(ready_in(&peer, "restarted", guilds)).await;
         wait_sequence(&gateway.store, 1).await;
-        (process, gateway, peer)
+        (gateway, peer)
     }
 
     /// Discord never sends the return, only the event after it. The bot sees the
