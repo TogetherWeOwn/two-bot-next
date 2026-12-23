@@ -27,6 +27,9 @@ pub(super) async fn delete_member(bench: &Bench, interaction: &str) {
     fulfill_user_deletion(bench.db.pool(), &request.request_id)
         .await
         .unwrap();
+    // The bot compares whole milliseconds, and a tie proves nothing. So the next
+    // join has to come later than that.
+    tokio::time::sleep(Duration::from_millis(2)).await;
 }
 
 /// The member joins, and Discord says when.
