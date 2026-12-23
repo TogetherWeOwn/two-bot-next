@@ -101,7 +101,6 @@ fn created(result: OpenResult) -> Ticket {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn concurrent_reservations_claims_and_closes_have_one_winner() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -166,7 +165,6 @@ async fn concurrent_reservations_claims_and_closes_have_one_winner() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn restart_recovers_open_tickets_and_fences_stale_close_snapshot() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -235,7 +233,6 @@ async fn restart_recovers_open_tickets_and_fences_stale_close_snapshot() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn transcript_insert_failure_rolls_back_state_and_body() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -273,7 +270,6 @@ async fn transcript_insert_failure_rolls_back_state_and_body() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn interrupted_create_and_legacy_saved_close_remain_recoverable() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -310,7 +306,6 @@ async fn interrupted_create_and_legacy_saved_close_remain_recoverable() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn unsaved_close_with_confirmed_absent_channel_completes_and_unblocks_opener() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -355,7 +350,6 @@ async fn unsaved_close_with_confirmed_absent_channel_completes_and_unblocks_open
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn purge_reconciles_captured_close_before_deleting_body() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -389,7 +383,6 @@ async fn purge_reconciles_captured_close_before_deleting_body() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn cooldown_orders_legacy_offsets_by_instant_not_text() {
     let db = TestDb::new(false).await;
     let store = db.store("guild");
@@ -418,7 +411,6 @@ async fn cooldown_orders_legacy_offsets_by_instant_not_text() {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_deadlines() {
     for timezone in ["UTC", "Asia/Tokyo", "America/New_York"] {
         let db = TestDb::new(false).await;
@@ -498,7 +490,6 @@ async fn full_legacy_upgrade_clamps_populated_expiry_without_extending_shorter_d
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or a CI service container"]
 async fn purge_uses_90_day_boundary_and_all_operations_are_guild_fenced() {
     let db = TestDb::new(false).await;
     let a = db.store("a");

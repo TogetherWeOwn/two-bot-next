@@ -1,0 +1,16 @@
+crate	own files changed	changed crates it depends on	outside paths it names	of those, changed
+music-core	0	none	0	none
+music-nntune	0	none	0	none
+music-worker	0	two-bot-core	2	none
+music-worker-dave	0	none	0	none
+two-bot	2	two-bot-core two-bot-cutover two-bot-discord two-bot-store	40	. crates crates/core/src/commands.rs crates/core/src/moderation.rs
+two-bot-core	60	none	47	. crates
+two-bot-cutover	5	two-bot-core two-bot-discord two-bot-store	14	none
+two-bot-discord	2	two-bot-core two-bot-cutover two-bot-store	11	none
+two-bot-music-audio	0	none	0	none
+two-bot-next	0	none	0	none
+two-bot-sqlx	0	none	0	none
+two-bot-store	13	two-bot-core two-bot-cutover two-bot-discord	1	none
+two-bot-testsupport	0	none	0	none
+two-bot-voice-probe	0	none	0	none
+dependency versions changed: no

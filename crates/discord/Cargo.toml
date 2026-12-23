@@ -36,6 +36,7 @@ test = [
     { name = "executor_regressions", path = "tests/executor_regressions.rs" },
     { name = "funnel_replay", path = "tests/funnel_replay.rs" },
     { name = "giveaway_actor_audit_acceptance", path = "tests/giveaway_actor_audit_acceptance.rs" },
+    { name = "giveaway_announcement", path = "tests/giveaway_announcement.rs" },
     { name = "giveaway_inspect_acceptance", path = "tests/giveaway_inspect_acceptance.rs" },
     { name = "giveaway_options_acceptance", path = "tests/giveaway_options_acceptance.rs" },
     { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs" },
@@ -88,6 +89,7 @@ test = [
     { name = "send_lane_release", path = "tests/send_lane_release.rs" },
     { name = "ticket_creation_receipt_acceptance", path = "tests/ticket_creation_receipt_acceptance.rs" },
     { name = "ticket_executor", path = "tests/ticket_executor.rs" },
+    { name = "sticky_store_live", path = "tests/sticky_store_live.rs" },
 ]
 
 [package]
@@ -101,8 +103,6 @@ license.workspace = true
 [features]
 default = []
 db = ["two-bot-core/db", "dep:sqlx"]
-# Explicit service-DB acceptance lane; no credentialed Discord traffic.
-db-tests = ["db"]
 # Loopback-only origin seam for downstream acceptance tests; never enabled by runtime.
 test-support = []
 

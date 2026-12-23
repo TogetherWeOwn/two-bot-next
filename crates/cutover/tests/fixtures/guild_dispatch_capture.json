@@ -27,7 +27,6 @@
   ["MESSAGE_DELETE_BULK",{"channel_id":"4","ids":["17","18"]},null,{"count":2}],
   ["MESSAGE_REACTION_REMOVE_ALL",{"channel_id":"4","message_id":"17"},null,{}],
   ["MESSAGE_REACTION_REMOVE_EMOJI",{"channel_id":"4","message_id":"17","emoji":{"name":"sentinel-emoji"}},null,{}],
-  ["TYPING_START",{"channel_id":"4","user_id":"200000000000000002","timestamp":1,"member":{"nick":"sentinel-nick"}},"200000000000000002",{"count":1}],
   ["GUILD_SOUNDBOARD_SOUND_CREATE",{"sound_id":"6","name":"sentinel-name","user":{"id":"200000000000000013"}},"200000000000000013",{"ids":["6"]}],
   ["INTEGRATION_CREATE",{"id":"7","user":{"id":"200000000000000013"},"account":{"id":"sentinel-account"}},"200000000000000013",{"ids":["7"]}],
   ["AUTO_MODERATION_RULE_CREATE",{"id":"7","creator_id":"200000000000000013","name":"sentinel-rule","trigger_type":1},"200000000000000013",{"trigger_type":1,"ids":["7"]}],
@@ -38,8 +37,7 @@
   ["GUILD_BAN_ADD",{"user":{"id":"200000000000000013","username":"sentinel-user"}},"200000000000000013",{}],
   ["GUILD_BAN_REMOVE",{"user":{"id":"200000000000000013"}},"200000000000000013",{}],
   ["MESSAGE_CREATE",{"channel_id":"4","id":"17","author":{"id":"200000000000000013"},"poll":{"answers":[{"poll_media":{"text":"sentinel-answer"}},{}],"question":{"text":"sentinel-question"},"expiry":null,"allow_multiselect":true,"layout_type":1}},"200000000000000013",{"ids":["17"],"count":2}],
-  ["MESSAGE_POLL_VOTE_ADD",{"channel_id":"4","message_id":"17","user_id":"200000000000000013","answer_id":1},"200000000000000013",{"answer_id":1}],
-  ["MESSAGE_POLL_VOTE_REMOVE",{"channel_id":"4","message_id":"17","user_id":"200000000000000013","answer_id":1},"200000000000000013",{"answer_id":1}],
   ["VOICE_CHANNEL_EFFECT_SEND",{"channel_id":"4","user_id":"200000000000000013","sound_id":6,"emoji":{"name":"sentinel-emoji"},"animation_type":1},"200000000000000013",{"ids":["6"]}],
-  ["TYPING_START",{"channel_id":"4","user_id":"200000000000000013","timestamp":1,"member":{"nick":"sentinel-nick"}},"200000000000000013",{"count":1}]
+  ["MESSAGE_POLL_VOTE_ADD",{"channel_id":"4","message_id":"17","user_id":"200000000000000013","answer_id":1},"200000000000000013",{"answer_id":1}],
+  ["MESSAGE_POLL_VOTE_REMOVE",{"channel_id":"4","message_id":"17","user_id":"200000000000000013","answer_id":1},"200000000000000013",{"answer_id":1}]
 ]

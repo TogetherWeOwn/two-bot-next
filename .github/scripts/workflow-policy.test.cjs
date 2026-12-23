@@ -64,6 +64,17 @@ for (const { file, text } of workflows) {
     }
   });
 
+  test(`${file}: a job in a container runs its steps with bash`, () => {
+    for (const [name, block] of Object.entries(jobs(text))) {
+      if (!/^ {4}container:/m.test(header(block))) continue;
+      assert.match(
+        header(block),
+        /^ {4}defaults:\n {6}run:\n {8}shell: bash$/m,
+        `${name} runs its steps with sh, which has no pipefail or $SECONDS; set \`defaults.run.shell: bash\` on the job`,
+      );
+    }
+  });
+
   test(`${file}: a command piped into tee still fails its step`, () => {
     const keepsFailure = /^\s*shell: bash\s*$|\bset -[a-z]*o pipefail\b/m;
     const top = text.split(/^jobs:\n/m)[0];

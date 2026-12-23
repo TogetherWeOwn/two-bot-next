@@ -199,7 +199,6 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn restores_receipts_and_settles_guild_scoped_cards_and_preferences() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let fixture =
@@ -303,7 +302,6 @@ mod tests {
     }
 
     #[tokio::test]
-    #[ignore = "requires a disposable test database"]
     async fn reservation_is_unique_and_ping_and_member_cooldowns_are_independent() {
         let url = std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database");
         let fixture =

@@ -134,6 +134,63 @@ deletes saves, which hold requester IDs, so reverting it first can strand them. 
 hand dispatch of a commit older than the Worker change rolls both back at once
 and leaves saves stored until a release with it returns, so keep that short.
 
+### When a release refuses because of a staging player
+
+Staging and production share the Discord player apps, so `promote` stops before
+it touches production while a staging player might still be running. A player is
+known when its object holds stored data or Cloudflare lists an instance for it.
+
+- **It has an instance record:** the record must show that it stopped. `promote`
+  can wait up to 10 minutes for a new record to settle.
+- **It has no record (HTTP 404):** this is normal. Cloudflare removes the record
+  of a stopped player after a while, but the object keeps its stored data. The
+  staging player that last ran on December 10, 2026 had no record left on
+  December 22. `promote` then asks Cloudflare how many players of the staging
+  application run, which is `active` plus `assigned`, and goes on when that is 0.
+  Staging serves pool 0 during the check, so none can start.
+
+A release is never a diagnostic. Each attempt uploads `main` to staging again,
+and ships it to production if the check passes. Do not dispatch `release` to see
+what the check says now. A merge to `main` is also an attempt. While production
+lacks a Music change, `deploy-music-auto` dispatches `release` for every push to
+`main` that passes CI. Those runs show `github-actions[bot]` as the actor.
+
+| `Refusing music promote` says | Meaning | Before any further attempt |
+| --- | --- | --- |
+| `Cloudflare counts N running staging music players` | A staging player runs, and at least one known player has no record. | Find what started it and let it stop. |
+| `is active or lacks current exit evidence (state ...)` | The player runs, or its record does not show an exit. | Find what started the player, let it stop, and read its record again. |
+| `readback is unavailable (HTTP ...)` or `(no answer)` | Cloudflare failed, or refused the token (401 or 403). | For 401 or 403, check that the production token can read Durable Objects and Containers. |
+| `readback is malformed`, `count of running staging music players is malformed`, `not that player's record`, `inventory is malformed`, `inventory is incomplete`, or `invalid timestamp` | The answer does not match Cloudflare's API reference. | Compare the two and correct `music-deploy.py`. |
+| `stale staging player exit evidence` or `serving staging version changed` | Cloudflare's answers changed during the check. | Find what changed staging. |
+
+To see when a player last ran, query `containersMetricsAdaptiveGroups` in
+Cloudflare's GraphQL API for the staging application, newest minute first.
+
+### When staging refuses to start a player
+
+Before a staging run uploads or starts anything, `music-deploy.py qualify` asks
+Discord which app each of the run's tokens logs in as. It reads production's app
+from the `MUSIC_BOT_APP_1` variable that the production Worker serves. It refuses
+when an app is unknown, when two are the same, or when production changes during
+the check. An answer from Discord or Cloudflare that is cut short, does not say
+once where it ends, or gives one value twice counts as no answer. So does a
+Cloudflare answer that contradicts itself, such as a 404 that reports success or
+carries settings. A `release` uploads staging at pool 0, starts no player and
+skips it.
+
+`Refusing music qualify: production does not serve one readable Discord app ID`
+means that this variable is missing, repeated, not a possible Discord ID, or
+stored as a secret, whose value Cloudflare never returns. `music.wrangler.toml`
+does not declare it, and a release removes a plain-text variable that the file
+does not declare. So these runs stay refused until a reviewed change adds the ID
+to `[env.production.vars]`. Get the ID from Discord, with the token that
+production uses. Do not take it from a token's name. If a secret with that name
+exists, Wrangler warns and then replaces it.
+
+The check compares what production declares. It does not prove that production's
+stored token belongs to that app, and it cannot see an upload made outside these
+workflows. It is not proof of an exit, and `promote` does not read it.
+
 ## Migration rules
 
 Migrations must be expand/contract and rollback-safe: the previous release

@@ -33,8 +33,7 @@
 //! Boundary with the sibling member-truthfulness slice: this file never pins
 //! claim/close reply text, only the counter, the log and the durable state.
 //!
-//! Database tests use ONLY agent-testdb disposable schemas and are ignored
-//! without the test service, like the existing ticket suites. Counter
+//! Database tests use ONLY agent-testdb disposable schemas. Counter
 //! assertions use `>=` because the registry is process-global and sibling
 //! suites drive the same runtime paths concurrently; exactness is pinned
 //! where attribution is exact (per-ticket-id log lines, `deleted` counts,
@@ -115,7 +114,6 @@ impl TestDb {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn cooldown_decisions_are_unchanged() {
     let db = TestDb::new().await;
     let store = TicketStore::new(db.pool.clone(), "100".into()).unwrap();

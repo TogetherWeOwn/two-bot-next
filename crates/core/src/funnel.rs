@@ -360,6 +360,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_stored_event_name_reads_back() {
+        for kind in [
+            EventType::InviteClick,
+            EventType::MemberJoin,
+            EventType::GateCleared,
+            EventType::OnboardingPrompted,
+            EventType::GameRolesSelected,
+            EventType::ChannelRouted,
+            EventType::FirstMessage,
+            EventType::SecondMessage,
+            EventType::ThirdMessage,
+            EventType::FirstVoiceSession,
+            EventType::VoiceSessionStart,
+            EventType::VoiceSessionEnd,
+            EventType::MemberInactive,
+            EventType::MemberLeave,
+        ] {
+            assert_eq!(EventType::from_wire(kind.as_str()), Some(kind));
+        }
+        assert_eq!(EventType::from_wire("not_an_event"), None);
+    }
+
+    #[test]
     fn repeatable_key_carries_time_and_voice_channel() {
         let e = FunnelEvent {
             guild_id: 1,

@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
 
 //! Opt-in database proof, restricted to agent-testdb or the CI service container.
-//! Run: cargo test -p two-bot-core --features db --test custom_command_store -- --ignored
+//! Run: cargo test -p two-bot-core --features db --test custom_command_store
 //! No DATABASE_URL or inherited application credentials are consulted.
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
@@ -30,7 +30,6 @@ fn definition(guild_id: &str, name: &str, trigger: Option<&str>) -> StoredComman
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn store_round_trip_and_transaction_guards() -> Result<(), sqlx::Error> {
     let ci_service = std::env::var("CI").as_deref() == Ok("true")
         && std::env::var("TWO_CUSTOM_COMMAND_TEST_CI").as_deref() == Ok("1");
@@ -246,7 +245,6 @@ async fn store_round_trip_and_transaction_guards() -> Result<(), sqlx::Error> {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the credential-free CI Postgres service"]
 async fn registry_resync_marker_is_one_row_per_guild_until_cleared() -> Result<(), sqlx::Error> {
     let ci_service = std::env::var("CI").as_deref() == Ok("true")
         && std::env::var("TWO_CUSTOM_COMMAND_TEST_CI").as_deref() == Ok("1");

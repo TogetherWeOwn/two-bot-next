@@ -67,7 +67,6 @@ fn panel_key(audit: &SelfRoleAudit) -> PanelKey {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn leases_recovery_ordering_and_atomic_settlement() -> TestResult {
     with_isolated_schema(|pool| async move { exercise(&pool).await }).await
 }
@@ -2608,26 +2607,22 @@ async fn exercise_atomic_finish_wait(pool: &PgPool) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_writers_degrade_ahead_of_acknowledgement_migration() -> TestResult {
     with_isolated_schema(|pool| async move { exercise_settlement_legacy_fallback(&pool).await })
         .await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_link_guards_refuse_self_and_cross_event_links() -> TestResult {
     with_isolated_schema(|pool| async move { exercise_settlement_link_guards(&pool).await }).await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_settled_rows_reject_further_writes() -> TestResult {
     with_isolated_schema(|pool| async move { exercise_settlement_row_guards(&pool).await }).await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_note_then_complete_sequences() -> TestResult {
     with_isolated_schema(|pool| async move { exercise_settlement_note_then_complete(&pool).await })
         .await
