@@ -3350,11 +3350,15 @@ If the queue refuses that write, the return deletes its row and says the same in
 for a late return and `infinity` for one in time. Only if that fails too, the return
 deletes its queue row without a word and logs `retention return not noted`.
 
+Execute runs never overlap, not even in two processes. The second one waits until the
+first has ended. If the first one's process hangs, the database lets the next run start
+after three minutes.
+
 In an alert, `guild_purges_unconfirmed` also counts a purge when nobody can tell whether
 it met its deadline. Its 72 hours are over by then and it is gone, but no run and no
 return said when. The bot stopped right after it finished, or an older build purged or
 cancelled it, or the return could leave no word. An answer that was lost counts there
-too. Two runs at the same time can both raise an alert.
+too.
 
 One case raises none: no run ever wrote the purge down, and the return could leave no
 word in either table. Only the Worker alert `retention_alert_unrecorded` and the log line show it.

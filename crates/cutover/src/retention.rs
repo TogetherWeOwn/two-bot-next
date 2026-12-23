@@ -431,6 +431,21 @@ pub async fn run_retention(
     run_retention_with_cutover(pool, mode, V12Cutover::from_env(), all).await
 }
 
+/// Wait until no other Execute run is going, and keep others out while this connection is
+/// open. A second run would take what the first one is asking for an answer that was lost,
+/// and both could raise the same breach. The run needs the pool's connections itself.
+async fn only_run(pool: &PgPool) -> Result<PgConnection, sqlx::Error> {
+    let mut only = PgConnection::connect_with(&pool.connect_options()).await?;
+    // A run gets two minutes. If its process hangs, the server lets the next one start.
+    sqlx::raw_sql(
+        "BEGIN; SET LOCAL idle_in_transaction_session_timeout = '3min';
+         SELECT pg_advisory_xact_lock(hashtextextended('two-bot-next:retention-run', 0))",
+    )
+    .execute(&mut only)
+    .await?;
+    Ok(only)
+}
+
 async fn run_retention_inner(
     pool: &PgPool,
     mode: RetentionMode,
@@ -456,6 +471,10 @@ async fn run_retention_inner(
     let next_sweep_deadline = at + Duration::seconds(RETENTION_CADENCE_SECONDS as i64);
     let cutoffs = RawCutoffs::new(effective, at, next_sweep_deadline);
     let core = async {
+        let only = match mode {
+            RetentionMode::DryRun => None,
+            RetentionMode::Execute => Some(only_run(pool).await?),
+        };
         let mut conn = pool.acquire().await?;
         let mut checks = Checks::default();
         let begun = match mode {
@@ -492,6 +511,9 @@ async fn run_retention_inner(
                     tracing::warn!(cause = db_cause(&error), "retention alert not recorded");
                 }
             }
+        }
+        if let Some(only) = only {
+            only.close().await.ok();
         }
         report
     };

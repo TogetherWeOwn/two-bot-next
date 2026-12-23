@@ -713,6 +713,32 @@ async fn a_run_that_begins_during_a_return_keeps_its_word() {
     db.close().await.unwrap();
 }
 
+/// The second run would take the question of the first one for one that nobody answered.
+#[tokio::test]
+async fn a_run_waits_until_the_one_before_it_has_ended() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    for (left, alerts) in [("71 hours", vec![]), ("-1 minute", vec![(0, 1)])] {
+        removed(pool, LEFT, left).await;
+        let mut busy = pool.begin().await.unwrap();
+        sqlx::query("LOCK TABLE members IN ROW EXCLUSIVE MODE")
+            .execute(&mut *busy)
+            .await
+            .unwrap();
+        let other = async {
+            waiting_for_a_lock(pool, 1).await;
+            let release = async {
+                waiting_for_a_lock(pool, 2).await;
+                busy.rollback().await.unwrap();
+            };
+            tokio::join!(run(pool), release);
+        };
+        tokio::join!(run(pool), other);
+        assert_eq!(after_clean_runs(pool).await, alerts, "{left}");
+    }
+    db.close().await.unwrap();
+}
+
 /// Its connection dies while the row is locked. The next one can still leave the word.
 #[tokio::test]
 async fn a_late_return_that_loses_its_connection_raises_one_alert() {
