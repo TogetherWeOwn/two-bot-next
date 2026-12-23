@@ -144,6 +144,10 @@ fn thread_member(
 }
 
 #[cfg(test)]
+#[path = "gateway_edit_capture_tests.rs"]
+mod edit_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;

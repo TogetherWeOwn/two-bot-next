@@ -492,6 +492,28 @@ async fn automod_actions_without_a_message_id_are_all_kept() {
     .await;
 }
 
+#[tokio::test]
+async fn poll_text_is_not_part_of_the_stored_identity() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-poll", 0, now_ms());
+        let poll = |id: &str, text: &str| {
+            json!({"id": id, "channel_id": CHANNEL, "author": {"id": MEMBER}, "content": text,
+                "poll": {"question": {"text": text}, "answers": [{"poll_media": {"text": text}}]}})
+        };
+        let mut rows = Vec::new();
+        for (id, text) in [("17", "a"), ("17", "b"), ("18", "b")] {
+            let frame = ("MESSAGE_CREATE".into(), poll(id, text), None, json!({}));
+            feed(&store, &[frame], &mut cursor).await;
+            rows.push(stored(&pool, "MESSAGE_POLL_CREATE").await);
+        }
+        assert_eq!(rows, [1, 1, 2]);
+        let identity = |text| EventIdentity::of("MESSAGE_CREATE", &poll("17", text)).unwrap();
+        assert_eq!(identity("a"), identity("b"));
+    })
+    .await;
+}
+
 const CHANNEL: &str = "300000000000000003";
 
 /// Noon yesterday (UTC) in Unix seconds, so seconds around it share a day.

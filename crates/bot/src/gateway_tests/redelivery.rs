@@ -32,7 +32,13 @@ fn history() -> Vec<(&'static str, Value)> {
             "self_stream":false,"suppress":false,"request_to_speak_timestamp":null})
     };
     let typing = |at: i64| json!({"guild_id":GUILD,"channel_id":"43","user_id":MEMBER,"timestamp":at,"member":member});
+    let edit = |at: &str| {
+        json!({"guild_id":GUILD,"channel_id":"43","id":"47","author":user,"content":"x",
+            "edited_timestamp":at,"embeds":[]})
+    };
     vec![
+        ("MESSAGE_UPDATE", edit("2026-01-01T00:00:00.000001+00:00")),
+        ("MESSAGE_UPDATE", edit("2026-01-01T00:00:00.000002+00:00")),
         ("GUILD_ROLE_UPDATE", role("a")),
         ("GUILD_ROLE_UPDATE", role("b")),
         ("GUILD_ROLE_UPDATE", role("a")),
