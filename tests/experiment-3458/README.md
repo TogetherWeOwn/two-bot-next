@@ -29,7 +29,7 @@ of this report missed those, 108 lines in both columns. Counts per crate are in
 | --- | ---: | --- |
 | #3493 staging read encoders | 801 | No program or script calls them. |
 | #3494 command restoration rehearsal | 908 | It ran the original cutover against a pretend Discord. Only its own tests called it. |
-| #3495 functions nothing calls | 466 | Nothing in the repository names them, not even a test. |
+| #3495 functions nothing calls | 466 | No code names them, not even in a test. One design note and comments in two test files do. |
 | #3496 second writer of member events | 747 | The bot writes these tables through `crates/cutover`. Only tests called this one. |
 
 ## How far these two methods reach
@@ -64,8 +64,10 @@ Discord and the music worker, with the same script, images, random seed and an
 empty database server. Every version ran twice. Test programs run one after
 another, one test at a time.
 [reconstruct.sh](reconstruct.sh) builds both versions from public commits:
-`8110ad0bb`, and `8110ad0bb` plus the final commits of the four pull requests,
-without the changes of #3482.
+`8110ad0bb`, and `8110ad0bb` plus the measured commits of the four pull requests,
+without the changes of #3482. #3495 later got one more commit, which corrects
+`docs/music-voice-node-spike.md`. It changes no code or test and is not part of
+the measured version.
 
 **Every remaining test gives the same result. Three surviving lines lost their only
 test.**
