@@ -14,6 +14,7 @@ mod mee6_intake_bounds_acceptance;
 mod member_stay_proof;
 mod music_erasure_fences;
 mod privacy_gateway_activity_family_acceptance;
+mod privacy_restored;
 mod privacy_seams;
 mod raid_audit_read_cap_acceptance;
 mod raid_removal;

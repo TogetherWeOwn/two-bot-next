@@ -33,6 +33,7 @@
 //! skips the purge locks and writes no new receipt; a first opt-out still
 //! writes a receipt even when there are no stored rows to purge.
 
+pub mod restored;
 pub mod steam_import;
 
 use sqlx::{PgConnection, Postgres, Transaction};
@@ -185,22 +186,6 @@ async fn opt_out(
     if !valid_actor(actor) {
         return Err(sqlx::Error::InvalidArgument("invalid opt-out actor".into()));
     }
-    let reviewed = plan();
-    let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
-    for table in PURGE_TABLES {
-        let entry = reviewed.tables.iter().find(|entry| entry.table == table);
-        let Some(entry) = entry else {
-            return Err(sqlx::Error::InvalidArgument(
-                "opt-out purge table missing from erasure plan".into(),
-            ));
-        };
-        let predicate = if table == "event_store" {
-            format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate)
-        } else {
-            entry.predicate.clone()
-        };
-        predicates.push((table, predicate));
-    }
     let mut tx = begin_member_change(db, guild, member).await?;
     let suppressed: bool = sqlx::query_scalar(SUPPRESSED_SQL)
         .bind(guild)
@@ -223,6 +208,47 @@ async fn opt_out(
             return Ok(OptOutOutcome::Cooldown);
         }
     }
+    let counts = purge(&mut tx, guild, member).await?;
+    sqlx::query(
+        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(guild)
+    .bind(member)
+    .execute(&mut *tx)
+    .await?;
+    write_receipt(&mut tx, guild, member, actor).await?;
+    tx.commit().await?;
+    Ok(OptOutOutcome::OptedOut(counts))
+}
+
+/// Each purge table with the reviewed erasure predicate for `(guild, member)`.
+fn purge_predicates() -> Result<Vec<(&'static str, String)>, sqlx::Error> {
+    let reviewed = plan();
+    let mut predicates = Vec::with_capacity(PURGE_TABLES.len());
+    for table in PURGE_TABLES {
+        let entry = reviewed.tables.iter().find(|entry| entry.table == table);
+        let Some(entry) = entry else {
+            return Err(sqlx::Error::InvalidArgument(
+                "opt-out purge table missing from erasure plan".into(),
+            ));
+        };
+        let predicate = if table == "event_store" {
+            format!("({}) AND event_type <> '{CAPTURE_AUDIT}'", entry.predicate)
+        } else {
+            entry.predicate.clone()
+        };
+        predicates.push((table, predicate));
+    }
+    Ok(predicates)
+}
+
+/// Delete what an opt-out deletes, under the locks that keep new rows out.
+async fn purge(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    member: &str,
+) -> Result<Vec<TableCount>, sqlx::Error> {
+    let predicates = purge_predicates()?;
     let mut locked: Vec<&str> = Vec::with_capacity(PURGE_TABLES.len() + 2);
     locked.extend(PURGE_TABLES.iter().copied());
     locked.push("privacy_opt_outs");
@@ -233,7 +259,7 @@ async fn opt_out(
         locked.join(", ")
     );
     sqlx::query(sqlx::AssertSqlSafe(lock))
-        .execute(&mut *tx)
+        .execute(&mut **tx)
         .await?;
     let mut counts = Vec::with_capacity(predicates.len());
     for (table, predicate) in &predicates {
@@ -241,7 +267,7 @@ async fn opt_out(
         let rows = sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
-            .fetch_one(&mut *tx)
+            .fetch_one(&mut **tx)
             .await?;
         counts.push(TableCount {
             table: (*table).to_owned(),
@@ -253,7 +279,7 @@ async fn opt_out(
         let deleted = sqlx::query(sqlx::AssertSqlSafe(sql))
             .bind(guild)
             .bind(member)
-            .execute(&mut *tx)
+            .execute(&mut **tx)
             .await?
             .rows_affected();
         if deleted != count.rows as u64 {
@@ -262,13 +288,15 @@ async fn opt_out(
             ));
         }
     }
-    sqlx::query(
-        "INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-    )
-    .bind(guild)
-    .bind(member)
-    .execute(&mut *tx)
-    .await?;
+    Ok(counts)
+}
+
+async fn write_receipt(
+    tx: &mut Transaction<'_, Postgres>,
+    guild: &str,
+    member: &str,
+    actor: &str,
+) -> Result<(), sqlx::Error> {
     sqlx::query(
         "INSERT INTO privacy_opt_out_audit (guild_id, member_id, actor, opted_out_at)
          VALUES ($1, $2, $3, clock_timestamp())",
@@ -276,10 +304,9 @@ async fn opt_out(
     .bind(guild)
     .bind(member)
     .bind(actor)
-    .execute(&mut *tx)
+    .execute(&mut **tx)
     .await?;
-    tx.commit().await?;
-    Ok(OptOutOutcome::OptedOut(counts))
+    Ok(())
 }
 
 /// Whether the pair has a purge receipt younger than `cooldown_minutes`.

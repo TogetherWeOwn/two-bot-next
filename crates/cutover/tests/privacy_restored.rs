@@ -1,0 +1,458 @@
+//! What the operator repeats after a restore, with the real archive, export and
+//! import. Each story says what a member did before the backup and after it.
+
+use std::path::PathBuf;
+
+use sqlx::PgPool;
+use two_bot_core::backup::dump::{dump, restore};
+use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
+use two_bot_cutover::member_erasure::{erase_member, ErasureMode};
+use two_bot_cutover::privacy::restored::{repeat_after_restore, RepeatError, Repeated};
+use two_bot_cutover::privacy::{is_opted_out, opt_back_in, opt_out_member};
+use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+use two_bot_cutover::rollback_delta::export_delta;
+use two_bot_cutover::rollback_import::{apply_import, parse_import};
+use two_bot_testsupport::TestDatabase;
+
+const GUILD: &str = "1773000000000000001";
+const OTHER_GUILD: &str = "1773000000000000002";
+/// Erased by an operator after the backup.
+const ERASED: &str = "123456789012345600";
+const EXECUTE: ErasureMode = ErasureMode::Execute { actor: "test" };
+
+#[derive(Clone, Copy)]
+enum Step {
+    Joins,
+    OptsOut,
+    OptsIn,
+    AsksForDeletion,
+    IsDeleted,
+}
+use Step::*;
+
+struct Story {
+    member: &'static str,
+    before: &'static [Step],
+    after: &'static [Step],
+    /// Whether the rows from before the backup stay.
+    keeps: bool,
+    opted_out: bool,
+}
+
+const fn story(
+    member: &'static str,
+    before: &'static [Step],
+    after: &'static [Step],
+    keeps: bool,
+    opted_out: bool,
+) -> Story {
+    Story {
+        member,
+        before,
+        after,
+        keeps,
+        opted_out,
+    }
+}
+
+const OPTED_OUT: Story = story("123456789012345601", &[Joins], &[OptsOut], false, true);
+const OUT_AND_IN: Story = story(
+    "123456789012345602",
+    &[Joins],
+    &[OptsOut, OptsIn, Joins],
+    false,
+    false,
+);
+const OUT_TWICE: Story = story(
+    "123456789012345603",
+    &[Joins, OptsOut],
+    &[OptsIn, Joins, OptsOut],
+    false,
+    true,
+);
+const BACK_IN: Story = story(
+    "123456789012345604",
+    &[Joins, OptsOut],
+    &[OptsIn, Joins],
+    false,
+    false,
+);
+const DELETED: Story = story(
+    "123456789012345605",
+    &[Joins],
+    &[AsksForDeletion, IsDeleted],
+    false,
+    false,
+);
+const ASKED_BEFORE: Story = story(
+    "123456789012345606",
+    &[Joins, AsksForDeletion],
+    &[IsDeleted],
+    false,
+    false,
+);
+const NOT_DELETED_YET: Story = story(
+    "123456789012345607",
+    &[Joins],
+    &[AsksForDeletion],
+    false,
+    false,
+);
+/// Nothing to repeat for these.
+const SETTLED: [Story; 5] = [
+    story("123456789012345611", &[Joins], &[], true, false),
+    story("123456789012345612", &[Joins, OptsOut], &[], false, true),
+    story(
+        "123456789012345613",
+        &[Joins, OptsOut, OptsIn, Joins],
+        &[],
+        true,
+        false,
+    ),
+    // The bot deletes them after its next start, as it would have without the restore.
+    story(
+        "123456789012345614",
+        &[Joins, AsksForDeletion],
+        &[],
+        true,
+        false,
+    ),
+    story(
+        "123456789012345615",
+        &[Joins, AsksForDeletion, IsDeleted, Joins],
+        &[],
+        true,
+        false,
+    ),
+];
+
+fn stories() -> Vec<Story> {
+    let mut stories = vec![
+        OPTED_OUT,
+        OUT_AND_IN,
+        OUT_TWICE,
+        BACK_IN,
+        DELETED,
+        ASKED_BEFORE,
+        NOT_DELETED_YET,
+    ];
+    stories.extend(SETTLED);
+    stories
+}
+
+const TO_REPEAT: Repeated = Repeated {
+    opt_outs: 3,
+    opt_ins: 1,
+    deletions: 3,
+    operator_erasures: 1,
+};
+
+struct Database {
+    test_db: TestDatabase,
+    db: CutoverDb,
+}
+
+impl Database {
+    async fn new() -> Self {
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let test_db = TestDatabase::create(&url, &sqlx::migrate!("./migrations"))
+            .await
+            .expect("disposable migrated database");
+        let db = CutoverDb::from_pool(test_db.pool().clone());
+        Self { test_db, db }
+    }
+
+    fn pool(&self) -> &PgPool {
+        self.test_db.pool()
+    }
+
+    async fn joins(&self, guild: &str, member: &str) {
+        let at: String = sqlx::query_scalar(
+            "SELECT to_char(clock_timestamp() AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"')",
+        )
+        .fetch_one(self.pool())
+        .await
+        .unwrap();
+        let join = FunnelWrite {
+            member_id: Some(member.to_owned()),
+            guild_id: guild.to_owned(),
+            event_type: "member_join".to_owned(),
+            occurred_at: at,
+            source: "test".to_owned(),
+            metadata: None,
+        };
+        assert!(record_event(&self.db, &join).await.unwrap().0, "recorded");
+    }
+
+    async fn does(&self, member: &str, step: Step) {
+        match step {
+            Joins => self.joins(GUILD, member).await,
+            OptsOut => {
+                opt_out_member(&self.db, GUILD, member, "member:self-serve")
+                    .await
+                    .unwrap();
+            }
+            OptsIn => assert!(opt_back_in(&self.db, GUILD, member).await.unwrap()),
+            AsksForDeletion => {
+                request_user_deletion(self.pool(), GUILD, member)
+                    .await
+                    .unwrap();
+            }
+            IsDeleted => {
+                let request: String = sqlx::query_scalar(
+                    "SELECT request_id FROM retention_deletion_requests
+                     WHERE user_id = $1 AND status = 'pending'",
+                )
+                .bind(member)
+                .fetch_one(self.pool())
+                .await
+                .unwrap();
+                fulfill_user_deletion(self.pool(), &request).await.unwrap();
+            }
+        }
+    }
+
+    async fn before_the_backup(&self) {
+        self.joins(OTHER_GUILD, OPTED_OUT.member).await;
+        self.joins(GUILD, ERASED).await;
+        for story in stories() {
+            for step in story.before {
+                self.does(story.member, *step).await;
+            }
+        }
+    }
+
+    async fn after_the_backup(&self) {
+        erase_member(
+            self.pool(),
+            GUILD,
+            ERASED,
+            ErasureMode::Execute { actor: "1" },
+        )
+        .await
+        .unwrap();
+        for story in stories() {
+            for step in story.after {
+                self.does(story.member, *step).await;
+            }
+        }
+    }
+
+    /// The joins of a member on record, the first one first.
+    async fn joined(&self, guild: &str, member: &str) -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT occurred_at::text FROM events WHERE guild_id = $1 AND member_id = $2
+             ORDER BY occurred_at",
+        )
+        .bind(guild)
+        .bind(member)
+        .fetch_all(self.pool())
+        .await
+        .unwrap()
+    }
+
+    async fn bring_back(&self, archive: &Archive) {
+        assert!(restore(self.pool(), &archive.0).await.unwrap().ok);
+    }
+
+    async fn close(self) {
+        self.db.close().await;
+        self.test_db.close().await.expect("drop the database");
+    }
+}
+
+struct Archive(PathBuf);
+
+impl Archive {
+    async fn of(database: &Database) -> Self {
+        let name = format!("two-bot-restored-{}.ndjson.gz", database.test_db.name());
+        let path = std::env::temp_dir().join(name);
+        dump(database.pool(), &path).await.unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for Archive {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// The database that was in use, and one that an archive from earlier brought back.
+async fn restored_and_previous() -> (Database, Database) {
+    let (previous, restored) = (Database::new().await, Database::new().await);
+    previous.before_the_backup().await;
+    let archive = Archive::of(&previous).await;
+    previous.after_the_backup().await;
+    restored.bring_back(&archive).await;
+    (restored, previous)
+}
+
+#[tokio::test]
+async fn a_restored_database_gets_the_later_opt_outs_and_deletions() {
+    let (restored, previous) = restored_and_previous().await;
+    let mut had = Vec::new();
+    for story in stories() {
+        had.push(restored.joined(GUILD, story.member).await);
+    }
+    assert!(!had[0].is_empty() && !had[4].is_empty(), "they are back");
+
+    let dry_run = repeat_after_restore(&restored.db, &previous.db, ErasureMode::DryRun).await;
+    assert_eq!(dry_run.unwrap(), TO_REPEAT);
+    for (story, had) in std::iter::zip(stories(), &had) {
+        assert_eq!(restored.joined(GUILD, story.member).await, *had, "dry run");
+    }
+    assert!(!is_opted_out(&restored.db, GUILD, OPTED_OUT.member)
+        .await
+        .unwrap());
+
+    let repeated = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(repeated.unwrap(), TO_REPEAT);
+    for (story, mut had) in std::iter::zip(stories(), had) {
+        let member = story.member;
+        if !story.keeps {
+            had.clear();
+        }
+        assert_eq!(restored.joined(GUILD, member).await, had, "{member}");
+        let opted_out = is_opted_out(&restored.db, GUILD, member).await.unwrap();
+        assert_eq!(opted_out, story.opted_out, "{member}");
+    }
+    let elsewhere = restored.joined(OTHER_GUILD, OPTED_OUT.member).await;
+    assert_eq!(elsewhere.len(), 1, "another server keeps its record");
+
+    let again = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    let only_by_hand = Repeated {
+        operator_erasures: 1,
+        ..Default::default()
+    };
+    assert_eq!(again.unwrap(), only_by_hand);
+    restored.close().await;
+    previous.close().await;
+}
+
+/// The database from before a cutover gets the rows since then from a file. Repeating
+/// comes first, because the file also brings the receipts, and then the older one
+/// looks as if it had done the purges itself.
+#[tokio::test]
+async fn an_older_database_gets_them_before_a_rollback_import() {
+    for repeat_first in [true, false] {
+        let (older, newer) = (Database::new().await, Database::new().await);
+        older.before_the_backup().await;
+        newer.bring_back(&Archive::of(&older).await).await;
+        let since: String = sqlx::query_scalar("SELECT to_json(clock_timestamp()) #>> '{}'")
+            .fetch_one(newer.pool())
+            .await
+            .unwrap();
+        newer.after_the_backup().await;
+        let mut lines = String::new();
+        let mut keep = |line: String| {
+            lines.push_str(&line);
+            lines.push('\n');
+            Ok(())
+        };
+        export_delta(newer.pool(), &since, &mut keep).await.unwrap();
+
+        if repeat_first {
+            let repeated = repeat_after_restore(&older.db, &newer.db, EXECUTE).await;
+            assert_eq!(repeated.unwrap(), TO_REPEAT);
+        }
+        let imported = apply_import(older.pool(), &parse_import(&lines).unwrap())
+            .await
+            .unwrap();
+        for key in &imported.divergent_keys {
+            // The older database keeps its own, later cutoffs.
+            assert!(!repeat_first || key.contains("_erasure_fences"), "{key}");
+        }
+        let then = repeat_after_restore(&older.db, &newer.db, EXECUTE).await;
+        let then = then.unwrap();
+        if repeat_first {
+            assert_eq!(then, Repeated::default());
+            for story in stories().iter().filter(|story| !story.keeps) {
+                let member = story.member;
+                let mut current = newer.joined(GUILD, member).await;
+                if member == NOT_DELETED_YET.member {
+                    current.clear();
+                }
+                assert_eq!(older.joined(GUILD, member).await, current, "{member}");
+                assert_eq!(
+                    is_opted_out(&older.db, GUILD, member).await.unwrap(),
+                    story.opted_out,
+                    "{member}"
+                );
+            }
+        } else {
+            assert!(older.joined(GUILD, OPTED_OUT.member).await.is_empty());
+            for missed in [OUT_AND_IN, DELETED] {
+                let joined = older.joined(GUILD, missed.member).await;
+                let current = newer.joined(GUILD, missed.member).await;
+                assert_eq!(joined.len(), current.len() + 1, "too late to tell");
+            }
+        }
+        older.close().await;
+        newer.close().await;
+    }
+}
+
+#[tokio::test]
+async fn the_wrong_databases_are_refused_and_change_nothing() {
+    let (restored, previous) = restored_and_previous().await;
+    let same = CutoverDb::from_pool(restored.pool().clone());
+    let result = repeat_after_restore(&restored.db, &same, EXECUTE).await;
+    assert!(
+        matches!(result, Err(RepeatError::SameDatabase)),
+        "{result:?}"
+    );
+
+    let current = previous.joined(GUILD, OUT_AND_IN.member).await;
+    let result = repeat_after_restore(&previous.db, &restored.db, EXECUTE).await;
+    assert!(matches!(result, Err(RepeatError::NotLater)), "{result:?}");
+    assert_eq!(previous.joined(GUILD, OUT_AND_IN.member).await, current);
+
+    sqlx::query("ALTER TABLE privacy_opt_out_audit RENAME TO gone")
+        .execute(previous.pool())
+        .await
+        .unwrap();
+    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert!(
+        matches!(result, Err(RepeatError::Database(_))),
+        "{result:?}"
+    );
+    assert_eq!(restored.joined(GUILD, OPTED_OUT.member).await.len(), 1);
+    restored.close().await;
+    previous.close().await;
+}
+
+/// A deletion waits for a moderation step that is not settled. The rest is done, and
+/// the result says that one is missing. The next run does it.
+#[tokio::test]
+async fn what_could_not_be_repeated_is_reported() {
+    let (restored, previous) = restored_and_previous().await;
+    sqlx::query(
+        "INSERT INTO moderation_idempotency
+             (guild_id, idempotency_key, action, request_hash, state, claimed_at)
+         VALUES ($1, 'ban-' || $2, 'ban', 'hash', 'in_progress', clock_timestamp())",
+    )
+    .bind(GUILD)
+    .bind(DELETED.member)
+    .execute(restored.pool())
+    .await
+    .unwrap();
+    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert!(
+        matches!(result, Err(RepeatError::Unconfirmed(1))),
+        "{result:?}"
+    );
+    assert_eq!(restored.joined(GUILD, DELETED.member).await.len(), 1);
+    assert!(restored.joined(GUILD, OPTED_OUT.member).await.is_empty());
+
+    sqlx::query("UPDATE moderation_idempotency SET state = 'done', completed_at = claimed_at")
+        .execute(restored.pool())
+        .await
+        .unwrap();
+    let result = repeat_after_restore(&restored.db, &previous.db, EXECUTE).await;
+    assert_eq!(result.unwrap().deletions, 1);
+    assert!(restored.joined(GUILD, DELETED.member).await.is_empty());
+    restored.close().await;
+    previous.close().await;
+}
