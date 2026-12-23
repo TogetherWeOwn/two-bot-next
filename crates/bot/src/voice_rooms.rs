@@ -9979,7 +9979,8 @@ async fn run_actor_inner<S: RoomPersistence, H: RoomWrites + 'static>(
                     last_active = now;
                 }
                 if now.saturating_duration_since(last_active) >= limits.rest_after {
-                    timer.reset_after(limits.resting_tick);
+                    let repair_due = start + Duration::from_millis(ev_repair_due_ms);
+                    timer.reset_at(repair_due.min(now + limits.resting_tick));
                     resting.send_replace(true);
                 }
             }
