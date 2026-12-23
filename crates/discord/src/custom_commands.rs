@@ -39,7 +39,7 @@ use two_bot_core::{
 };
 
 use crate::{
-    automation_admission::ActorCooldowns,
+    automation_admission::{ActorCooldowns, COOLDOWN},
     custom_command_prefix_render::{render_prefix_response, PrefixRenderRefusal},
     interactions::{
         publish_commands, refusal_response, route_interaction, text_response, RoutedInteraction,
@@ -71,7 +71,8 @@ pub enum TextCommandOutcome {
     /// Telemetry counts this separately from [`Self::Ignored`]; dispatch
     /// still sends nothing, like ignored.
     Refused,
-    /// A distinct candidate from this actor is within the local window.
+    /// A distinct candidate from this actor is within the window, here or in
+    /// another process that shares the database.
     CoolingDown,
     /// A prior invocation may have sent a reply. Never resend automatically.
     AlreadyAttempted,
@@ -537,6 +538,9 @@ impl CustomCommandRuntime {
         ) {
             return Ok(TextCommandOutcome::CoolingDown);
         }
+        // Read the clock here, so the stored window starts with the local one
+        // and a slow lookup below cannot make it end later.
+        let admitted_at = two_bot_core::now_iso();
         let guild = guild_id.to_string();
         let Some(row) = store::find_text_trigger(&self.pool, &guild, &trigger)
             .await
@@ -548,18 +552,18 @@ impl CustomCommandRuntime {
             return Ok(TextCommandOutcome::Ignored);
         }
         let actor = message.author.id.to_string();
-        if !store::claim_text_attempt(
-            &self.pool,
-            &guild,
-            &actor,
-            &row.name,
-            message.id.get(),
-            &two_bot_core::now_iso(),
-        )
-        .await
-        .map_err(|_| CustomCommandError::Storage)?
+        if let Some(refusal) = self
+            .claim_text_attempt(&guild, &actor, &row.name, message.id.get(), &admitted_at)
+            .await
+            .map_err(|_| CustomCommandError::Storage)?
         {
-            return Ok(TextCommandOutcome::AlreadyAttempted);
+            // The stored attempt holds the window that applies.
+            self.text_cooldowns.lock().await.release(
+                guild_id,
+                message.author.id.get(),
+                message.id.get(),
+            );
+            return Ok(refusal);
         }
         let user_mention = format!("<@{}>", message.author.id);
         let channel_mention = format!("<#{}>", message.channel_id);
@@ -618,6 +622,30 @@ impl CustomCommandRuntime {
         .await?;
         result?;
         Ok(TextCommandOutcome::Delivered)
+    }
+
+    /// Commit the attempt that permits one send, or say why there is none.
+    async fn claim_text_attempt(
+        &self,
+        guild: &str,
+        actor: &str,
+        name: &str,
+        message: u64,
+        at: &str,
+    ) -> Result<Option<TextCommandOutcome>, sqlx::Error> {
+        let mut tx = self.pool.begin().await?;
+        let refusal =
+            if store::text_attempt_is_cooling_down(&mut tx, guild, actor, message, at, COOLDOWN)
+                .await?
+            {
+                Some(TextCommandOutcome::CoolingDown)
+            } else if store::claim_text_attempt(&mut *tx, guild, actor, name, message, at).await? {
+                None
+            } else {
+                Some(TextCommandOutcome::AlreadyAttempted)
+            };
+        tx.commit().await?;
+        Ok(refusal)
     }
 
     /// One bounded fixed-text ephemeral reply for a failed definition lookup.

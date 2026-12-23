@@ -5,7 +5,9 @@
 //! Capacity reads, writes and audit can share a transaction holding the guild
 //! advisory lock. Audit records contain ids/outcomes, never member content.
 
-use sqlx::{Executor, Postgres, Row};
+use std::time::Duration;
+
+use sqlx::{Executor, PgConnection, Postgres, Row};
 
 use super::custom_commands::{AuditRecord, StoredCommand};
 
@@ -75,14 +77,14 @@ pub async fn load_audit(
 
 /// Permanently reserve one text invocation before any Discord POST. The audit
 /// primary key excludes concurrent/replayed attempts even after Discord's nonce
-/// window expires. Call with the pool (autocommit), NOT a transaction that could
-/// roll back after sending. An error/unknown commit result never permits a send.
+/// window expires. Commit before sending, NOT in a transaction that could roll
+/// back afterwards. An error/unknown commit result never permits a send.
 ///
 /// This append-only attempt is intentionally not a lease: crashes may lose a
 /// reply, but must never replay an unknown external mutation. The caller appends
 /// a separate command.run result when known; an attempt alone means unknown.
-pub async fn claim_text_attempt(
-    pool: &sqlx::PgPool,
+pub async fn claim_text_attempt<'c>(
+    executor: impl Executor<'c, Database = Postgres>,
     guild_id: &str,
     actor_id: &str,
     name: &str,
@@ -99,9 +101,42 @@ pub async fn claim_text_attempt(
     .bind(actor_id)
     .bind(name)
     .bind(at_iso)
-    .execute(pool)
+    .execute(executor)
     .await?;
     Ok(result.rows_affected() == 1)
+}
+
+/// Whether this actor has another text attempt less than `cooldown` away.
+///
+/// Each process keeps its own cooldown in memory. A restart clears it, and two
+/// connected processes do not share it. The lock makes processes take turns until
+/// `tx` ends, so claim the attempt in the same transaction.
+pub async fn text_attempt_is_cooling_down(
+    tx: &mut PgConnection,
+    guild_id: &str,
+    actor_id: &str,
+    message_id: u64,
+    at_iso: &str,
+    cooldown: Duration,
+) -> Result<bool, sqlx::Error> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("custom:text:attempt:{guild_id}:{actor_id}"))
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+            SELECT FROM automation_audit_log
+            WHERE guild_id = $1 AND actor_id = $2 AND action = 'command.text_attempt' AND id <> $3
+              AND created_at > $4::text::timestamptz - make_interval(secs => $5)
+              AND created_at < $4::text::timestamptz + make_interval(secs => $5))",
+    )
+    .bind(guild_id)
+    .bind(actor_id)
+    .bind(format!("custom:text:attempt:{message_id}"))
+    .bind(at_iso)
+    .bind(cooldown.as_secs_f64())
+    .fetch_one(tx)
+    .await
 }
 
 fn map_command(row: &sqlx::postgres::PgRow) -> StoredCommand {

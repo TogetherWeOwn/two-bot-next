@@ -81,11 +81,22 @@ fn message(id: u64, content: &str) -> Message {
     .expect("valid Twilight message fixture")
 }
 
-async fn expire_actor_window() {
+async fn expire_actor_window(pool: &sqlx::PgPool) {
+    age_stored_attempts(pool).await;
     // Pause only between calls: a paused clock auto-advances during socket I/O.
     tokio::time::pause();
     tokio::time::advance(std::time::Duration::from_secs(5)).await;
     tokio::time::resume();
+}
+
+async fn age_stored_attempts(pool: &sqlx::PgPool) {
+    sqlx::query(
+        "UPDATE automation_audit_log SET created_at = created_at - interval '5 seconds'
+         WHERE action = 'command.text_attempt'",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
 }
 
 async fn seed_text_command(pool: &sqlx::PgPool, template: &str) {
@@ -227,7 +238,7 @@ async fn explicitly_accepted_prefixes_render_audit_and_suppress_mentions() {
     let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
     let runtime = runtime(pool.clone(), &mock, true);
     for (id, acceptance) in [(51, AutomodDisabled), (52, Unmatched), (53, Exempt)] {
-        expire_actor_window().await;
+        expire_actor_window(&pool).await;
         assert_eq!(
             runtime
                 .handle_message(
@@ -241,7 +252,7 @@ async fn explicitly_accepted_prefixes_render_audit_and_suppress_mentions() {
             TextCommandOutcome::Delivered
         );
     }
-    expire_actor_window().await;
+    expire_actor_window(&pool).await;
     assert_eq!(
         runtime
             .handle_message(
@@ -254,7 +265,7 @@ async fn explicitly_accepted_prefixes_render_audit_and_suppress_mentions() {
             .unwrap(),
         TextCommandOutcome::Ignored
     );
-    expire_actor_window().await;
+    expire_actor_window(&pool).await;
     sqlx::query("UPDATE automation_commands SET enabled = FALSE WHERE name = 'faq'")
         .execute(&pool)
         .await
@@ -320,7 +331,7 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
             .unwrap(),
         TextCommandOutcome::AlreadyAttempted
     );
-    expire_actor_window().await;
+    expire_actor_window(&pool).await;
     assert!(
         store::claim_text_attempt(&pool, "2222", "3333", "faq", 61, &two_bot_core::now_iso())
             .await
@@ -338,6 +349,106 @@ async fn prefix_attempt_survives_concurrency_restart_and_unknown_outcomes() {
     pool.close().await;
 }
 
+/// Two processes with one database, each with its own pool and its own memory.
+#[tokio::test]
+async fn two_processes_answer_an_actor_once_per_cooldown() {
+    use AutomationMessageAcceptance::Unmatched;
+    let url = std::env::var("TWO_TEST_DATABASE_URL")
+        .expect("TWO_TEST_DATABASE_URL must name the disposable test bootstrap; never skip");
+    let db =
+        two_bot_testsupport::TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("isolated migrated disposable DB");
+    let other_pool = db.independent_pool().await.expect("second process pool");
+    let pool = db.pool().clone();
+    seed_text_command(&pool, "hello").await;
+    let mock = MockRest::start(vec![], ScriptedResponse::json(200, json!({"id": "9000"}))).await;
+    let send = |runtime: CustomCommandRuntime, input: Message| async move {
+        runtime
+            .handle_message(&input, Unmatched, true, Some("Test guild"))
+            .await
+            .unwrap()
+    };
+
+    // Different messages at the same moment, one to each process.
+    for round in 0..20 {
+        let old = runtime(pool.clone(), &mock, true);
+        let new = runtime(other_pool.clone(), &mock, true);
+        let id = 1000 + round * 10;
+        let sent = mock.requests().len();
+        let (a, b) = tokio::join!(
+            send(old.clone(), message(id, "!faq")),
+            send(new.clone(), message(id + 1, "!faq")),
+        );
+        let outcomes = [a, b];
+        assert!(
+            outcomes.contains(&TextCommandOutcome::Delivered),
+            "{outcomes:?}"
+        );
+        assert!(
+            outcomes.contains(&TextCommandOutcome::CoolingDown),
+            "{outcomes:?}"
+        );
+        assert_eq!(
+            mock.requests().len(),
+            sent + 1,
+            "one answer in round {round}"
+        );
+        age_stored_attempts(&pool).await;
+    }
+
+    // One after the other, and the refusal starts no window of its own.
+    let old = runtime(pool.clone(), &mock, true);
+    let new = runtime(other_pool.clone(), &mock, true);
+    assert_eq!(
+        send(old, message(2000, "!faq")).await,
+        TextCommandOutcome::Delivered
+    );
+    assert_eq!(
+        send(new.clone(), message(2001, "!faq")).await,
+        TextCommandOutcome::CoolingDown
+    );
+    let mut someone_else = message(2002, "!faq");
+    someone_else.author.id = Id::new(4444);
+    assert_eq!(
+        send(new.clone(), someone_else).await,
+        TextCommandOutcome::Delivered
+    );
+    age_stored_attempts(&pool).await;
+    assert_eq!(
+        send(new, message(2003, "!faq")).await,
+        TextCommandOutcome::Delivered
+    );
+
+    // The answered message again, to the other process: no answer, no window.
+    age_stored_attempts(&pool).await;
+    let old = runtime(pool.clone(), &mock, true);
+    let new = runtime(other_pool.clone(), &mock, true);
+    assert_eq!(
+        send(old.clone(), message(3000, "!faq")).await,
+        TextCommandOutcome::Delivered
+    );
+    for again in [&new, &old] {
+        assert_eq!(
+            send(again.clone(), message(3000, "!faq")).await,
+            TextCommandOutcome::AlreadyAttempted
+        );
+        assert_eq!(
+            send(again.clone(), message(3001, "!faq")).await,
+            TextCommandOutcome::CoolingDown
+        );
+    }
+    age_stored_attempts(&pool).await;
+    assert_eq!(
+        send(new, message(3002, "!faq")).await,
+        TextCommandOutcome::Delivered
+    );
+
+    mock.shutdown().await;
+    other_pool.close().await;
+    db.close().await.expect("drop only the owned test database");
+}
+
 #[tokio::test]
 async fn prefix_uncertain_delivery_remains_unresolved_and_never_reposts() {
     use two_bot_discord::custom_commands::CustomCommandError;
@@ -353,6 +464,7 @@ async fn prefix_uncertain_delivery_remains_unresolved_and_never_reposts() {
                 .delayed(std::time::Duration::from_secs(6)),
         ),
     ] {
+        age_stored_attempts(&pool).await;
         let mock = MockRest::start(vec![], response).await;
         let runtime = runtime(pool.clone(), &mock, true);
         assert!(matches!(
@@ -409,7 +521,7 @@ async fn prefix_storage_failure_never_permits_an_untracked_or_repeated_post() {
         .execute(&pool)
         .await
         .unwrap();
-    expire_actor_window().await;
+    expire_actor_window(&pool).await;
     sqlx::query("ALTER TABLE automation_audit_log ADD CONSTRAINT refuse_result CHECK (action <> 'command.run')")
         .execute(&pool).await.unwrap();
     assert!(runtime
@@ -672,7 +784,7 @@ async fn prefix_empty_args_only_template_refuses_as_render_failed() {
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
     let runtime = runtime(pool.clone(), &mock, true);
     for id in [162u64, 163] {
-        expire_actor_window().await;
+        expire_actor_window(&pool).await;
         let content = if id == 162 { "!faq" } else { "!faq   " };
         assert!(matches!(
             runtime
