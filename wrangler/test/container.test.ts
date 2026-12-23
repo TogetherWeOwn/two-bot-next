@@ -3756,7 +3756,7 @@ for (const forwarding of ["on", "off"] as const) {
     const steps = [
       { rows: "", alert: undefined },
       { rows: counts(1, 0, 0, 0), alert: /ALERT retention_purge_unconfirmed: .*#alert-retention-purge-unconfirmed/ },
-      { rows: counts(1, 1, 0, 0), alert: /ALERT retention_purge_overdue: .*#alert-retention-purge-overdue/ },
+      { rows: counts(1, 1, 0, 0), alert: /ALERT retention_purge_overdue \(.* unverified, .*#alert-retention-purge-overdue/ },
       { rows: counts(1, 1, 1, 0), alert: /ALERT retention_deletion_overdue: .*#alert-retention-deletion-overdue/ },
       { rows: counts(1, 1, 1, 1), alert: /ALERT retention_alert_unrecorded: .*#alert-retention-alert-unrecorded/ },
       { rows: counts(1, 1, 1, 1, 1), alert: /ALERT configured_guild_absent: .*#alert-configured-guild-absent/ },

@@ -219,6 +219,27 @@ test("transitions notify once on fire and once on resolve", () => {
   assert.match(transitionMessages(["job_stale:rank"], [])[0]!, /RESOLVED/);
 });
 
+test("one overdue purge alert says that a removal is unverified, and only if one is", () => {
+  const sample = (unconfirmed: number, overdue: number, prev: MetricsAlertState) => {
+    const next = ev([`two_bot_retention_guild_purges_unconfirmed ${unconfirmed}`, `two_bot_retention_guild_purges_overdue ${overdue}`], prev).state;
+    return { state: next, sent: transitionMessages(prev.firing, next.firing) };
+  };
+  const held = sample(1, 0, EMPTY_STATE);
+  const silent = sample(1, 1, held.state);
+  assert.equal(silent.sent.length, 1);
+  assert.match(silent.sent[0]!, /ALERT retention_purge_overdue \(at least one removal is unverified, the bot may still be in that server\): server purge past its 72 h deadline\. Runbook: /);
+  assert.deepEqual(sample(1, 1, silent.state).sent, [], "once, while the silence lasts");
+
+  const back = sample(0, 0, silent.state).sent;
+  assert.deepEqual(back.map((message) => message.split(".")[0]), ["two-bot-next RESOLVED retention_purge_unconfirmed", "two-bot-next RESOLVED retention_purge_overdue"]);
+  const both = sample(1, 1, EMPTY_STATE).sent;
+  assert.equal(both.filter((message) => /ALERT retention_purge_overdue \(.* unverified/.test(message)).length, 1, "after a missed sample");
+
+  const confirmed = sample(0, 1, EMPTY_STATE).sent;
+  assert.equal(confirmed.length, 1);
+  assert.match(confirmed[0]!, /ALERT retention_purge_overdue: server purge past its 72 h deadline\. Runbook: /);
+});
+
 test("db errors fire on a burst, ignore trickles and restarts", () => {
   const base = ev([`two_bot_db_errors_total{op="admission"} 0`, `two_bot_db_errors_total{op="other"} 0`]);
   assert.deepEqual(base.firing, []);

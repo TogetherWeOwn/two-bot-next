@@ -795,6 +795,7 @@ mod returns {
         a_run_before_the_full_list_is_no_breach_while_the_bot_is_in
         a_restart_after_the_deadline_hides_no_breach
         an_old_answer_hides_no_breach
+        a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing
         a_slow_answer_does_not_stop_a_start
         slow_answers_hold_up_no_other_work
     }
@@ -1354,6 +1355,20 @@ mod returns {
         .await
     }
 
+    /// The server loads after READY. The bot joined it before the removal was queued.
+    async fn joined_long_ago(pool: &PgPool, guild: &str) -> Value {
+        let joined: String = sqlx::query_scalar(
+            "SELECT to_char((now() - interval '80 hours') AT TIME ZONE 'UTC',
+                            'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        let mut loaded = at(create(2, false), guild);
+        loaded["d"]["joined_at"] = json!(joined);
+        loaded
+    }
+
     /// The first run comes after the server has loaded. Discord says that the bot joined it
     /// before the removal was queued, so the bot was in it for all of the 72 hours.
     async fn a_full_list_after_the_deadline_is_no_breach_if_the_bot_never_left(guild: &str) {
@@ -1364,16 +1379,7 @@ mod returns {
         let pool = db.pool();
         let process = Process::asking(&rest);
         let (gateway, peer) = reconnect(&process, pool, &[guild]).await;
-        let joined: String = sqlx::query_scalar(
-            "SELECT to_char((now() - interval '80 hours') AT TIME ZONE 'UTC',
-                            'YYYY-MM-DD\"T\"HH24:MI:SS.US\"+00:00\"')",
-        )
-        .fetch_one(pool)
-        .await
-        .unwrap();
-        let mut loaded = at(create(2, false), guild);
-        loaded["d"]["joined_at"] = json!(joined);
-        peer.send(loaded).await;
+        peer.send(joined_long_ago(pool, guild).await).await;
         wait_sequence(&gateway.store, 2).await;
         process.retention(pool).await;
         assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
@@ -1473,7 +1479,46 @@ mod returns {
         again.process.settle();
         again.process.retention(pool).await;
         assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
+        assert_eq!(alerts(pool).await, [(1, 0), (1, 1)], "no second alert");
         stop(again.gateway, again.peer, again.db).await;
+        rest.shutdown().await;
+    }
+
+    /// The bot never left, but Discord's API gives no answer until the 72 hours are over, also
+    /// not after restarts. One alert says that a purge is late and that nobody has confirmed
+    /// the removal. The next full list cancels the purge.
+    async fn a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing(guild: &str) {
+        let rest = MockRest::with_responder(|_| {
+            ScriptedResponse::json(200, json!([])).delayed(Duration::from_secs(60))
+        })
+        .await;
+        let Some(db) = held_past_the_deadline(guild, &rest).await else {
+            return;
+        };
+        let pool = db.pool();
+        let removal = queue(pool).await;
+        for restart in 1..=2 {
+            let process = Process::asking(&rest);
+            process.retention(pool).await;
+            assert!(!process.confirms(guild), "{restart}: silence is no proof");
+            let kept = (rows(pool, guild).await, queue(pool).await);
+            assert_eq!(kept, (3, removal.clone()), "{restart}: with its time");
+            assert_eq!(alerts(pool).await, [(1, 0), (1, 1)], "{restart}: once");
+        }
+
+        let process = Process::asking(&rest);
+        let (gateway, peer) = reconnect(&process, pool, &[guild]).await;
+        peer.send(joined_long_ago(pool, guild).await).await;
+        wait_sequence(&gateway.store, 2).await;
+        process.retention(pool).await;
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        assert_eq!(alerts(pool).await, [(1, 0), (1, 1)], "no second alert");
+        let metrics = two_bot_core::metrics::global().render(None);
+        for gauge in ["unconfirmed", "overdue"] {
+            let none = format!("\ntwo_bot_retention_guild_purges_{gauge} 0\n");
+            assert!(metrics.contains(&none), "{gauge}: over");
+        }
+        stop(gateway, peer, db).await;
         rest.shutdown().await;
     }
 
