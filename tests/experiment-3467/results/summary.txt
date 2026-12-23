@@ -1,0 +1,14 @@
+same batch, nothing expired yet                seed 1   1679.56 ->  42.80 bytes per dispatch    39.2 times slower  (blocks 11.06)
+same batch, nothing expired yet                seed 3   1675.06 ->  40.76 bytes per dispatch    41.1 times slower  (blocks 11.06)
+same batch, nothing expired yet                seed 4   1667.07 ->  43.83 bytes per dispatch    38.0 times slower  (blocks 11.06)
+  ceiling: also rows live SQL must read        seed 1   1679.56 ->  16.18 bytes per dispatch   103.8 times slower  (blocks 11.06)
+  ceiling: also rows live SQL must read        seed 3   1675.06 ->  15.77 bytes per dispatch   106.2 times slower  (blocks 11.06)
+  ceiling: also rows live SQL must read        seed 4   1667.07 ->  16.79 bytes per dispatch    99.3 times slower  (blocks 11.06)
+after retention, policy v12                    seed 1   1450.39 ->  42.19 bytes per dispatch    34.4 times slower  (blocks 10.44)
+after retention, policy v12                    seed 3   1445.89 ->  40.14 bytes per dispatch    36.0 times slower  (blocks 10.44)
+after retention, policy v12                    seed 4   1441.79 ->  43.42 bytes per dispatch    33.2 times slower  (blocks 10.65)
+after retention, older policy                  seed 1    845.82 ->  39.32 bytes per dispatch    21.5 times slower  (blocks  7.78)
+after retention, older policy                  seed 3    841.93 ->  37.27 bytes per dispatch    22.6 times slower  (blocks  7.78)
+after retention, older policy                  seed 4    840.70 ->  39.94 bytes per dispatch    21.1 times slower  (blocks  7.58)
+plain VACUUM, day 8 to 24                      seed 1   1989.38 -> 139.52 bytes per dispatch    14.3 times slower
+  and two tables reindexed every 8th night     seed 1   1989.38 ->  41.98 bytes per dispatch    47.4 times slower

@@ -1,0 +1,39 @@
+[package]
+name = "experiment-3467"
+version = "0.0.0"
+edition = "2021"
+license = "BUSL-1.1"
+publish = false
+
+# Separate workspace, like fuzz/: the root manifest, lock file and CI never see this crate.
+[workspace]
+members = ["."]
+resolver = "2"
+
+# The replay borrows a few bot modules whose own unit tests only build inside the bot crate.
+[[bin]]
+name = "replay"
+test = false
+
+[dependencies]
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.11"
+hex = "0.4"
+serde = { version = "1", features = ["derive"] }
+sqlx = { package = "two-bot-sqlx", path = "../../crates/sqlx" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+tracing = "0.1"
+twilight-cache-inmemory = { version = "0.18", default-features = false }
+twilight-gateway = { version = "0.18", default-features = false, features = ["rustls-platform-verifier", "zlib"] }
+twilight-model = "0.18"
+two-bot = { path = "../../crates/bot" }
+two-bot-core = { path = "../../crates/core", features = ["db"] }
+two-bot-cutover = { path = "../../crates/cutover" }
+two-bot-discord = { path = "../../crates/discord", features = ["db"] }
+two-bot-store = { path = "../../crates/store" }
+two-bot-testsupport = { path = "../../crates/testsupport" }
+
+[profile.dev]
+opt-level = 1
+debug = 0
