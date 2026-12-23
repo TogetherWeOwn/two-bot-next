@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import rollback_readiness_probe as probe  # noqa: E402
 
 STAGING = "https://two-bot-next-staging.example-sub.workers.dev"
+DUMP_WRITER = Path(__file__).resolve().parents[1] / "crates/core/src/backup/dump_file.rs"
 def readyz_body(*components):
     return json.dumps({"components": [list(c) for c in components], "jobs": {},
                        "build_revision": "unknown", "build_id": "unknown"}).encode()
@@ -346,6 +347,21 @@ class RollbackReadinessProbeTests(unittest.TestCase):
         code, results, _ = self.probe()
         self.assertEqual(code, 0, results)
         self.assertIn("two-funnel-20261002T051700Z.ndjson.gz v16", results["PASS manifest"])
+
+    def test_accepts_exactly_the_versions_the_rust_writer_and_reader_support(self):
+        [written] = re.findall(r"^pub const DUMP_VERSION: u32 = (\d+);$", DUMP_WRITER.read_text(), re.M)
+        written = int(written)
+        for version in range(2, written + 2):
+            with self.subTest(version=version):
+                self.fx.write_archive("two-funnel-20261002T041700Z.ndjson.gz",
+                                      archive_lines(manifest(version=version)))
+                code, results, _ = self.probe()
+                if 3 <= version <= written:
+                    self.assertEqual(code, 0, results)
+                    self.assertIn(f" v{version}, ", results["PASS manifest"])
+                else:
+                    self.assertEqual(code, 1, results)
+                    self.assertIn(f"manifest version {version} is not one of", results["FAIL manifest"])
 
     def test_v18_writer_sequence_marks_cover_only_the_matching_allocator(self):
         head = manifest(version=18)
