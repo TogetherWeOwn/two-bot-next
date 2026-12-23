@@ -50,7 +50,8 @@ fn history_of(kind: &str) -> Option<&str> {
 /// Where a payload names the thing it is about. `a|b` takes the first that is present.
 ///
 /// `None` when two real events can look the same with nothing recorded between them, as when two
-/// webhooks are added to one channel. Those keep one row for each delivery, so no real one is lost.
+/// webhooks are added to one channel. A server snapshot lies between two removals of the bot, but a
+/// restart records one too. Those keep one row for each delivery, so no real one is lost.
 fn subject_fields(kind: &str) -> Option<&'static [&'static str]> {
     Some(match kind {
         "GUILD_MEMBER_ADD"
@@ -103,7 +104,6 @@ fn subject_fields(kind: &str) -> Option<&'static [&'static str]> {
         // A blocked message has no id, and the same member can be blocked twice for the same words.
         AUTOMOD_ACTION => &["/message_id", "/rule_id", "/action/type"],
         "GUILD_UPDATE"
-        | "GUILD_DELETE"
         | "GUILD_EMOJIS_UPDATE"
         | "GUILD_STICKERS_UPDATE"
         | "GUILD_SOUNDBOARD_SOUNDS_UPDATE" => &[],
@@ -177,7 +177,6 @@ impl EventIdentity {
             Event::ChannelUpdate(e) => serde_json::to_string(e),
             Event::ChannelDelete(e) => serde_json::to_string(e),
             Event::GuildUpdate(e) => serde_json::to_string(e),
-            Event::GuildDelete(e) => serde_json::to_string(e),
             Event::GuildScheduledEventCreate(e) => serde_json::to_string(e),
             Event::GuildScheduledEventUpdate(e) => serde_json::to_string(e),
             Event::GuildScheduledEventDelete(e) => serde_json::to_string(e),

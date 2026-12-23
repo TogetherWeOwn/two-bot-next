@@ -72,10 +72,11 @@ was unbanned first.
 For some kinds a repeat and a real second event look the same with nothing recorded in
 between. They keep one row for each delivery, so a real one is never lost:
 webhook and integration list changes, pin changes, voice effects, thread list
-syncs, server snapshots, automod actions without a message ID, message updates without
-an edit time, reaction clears, and reactions on a message that was cleared within the
-300 seconds. Voice states are compared within one connection only, because voice time is
-added up along a connection.
+syncs, server snapshots, removals of the bot from the server, automod actions without a
+message ID, message updates without an edit time, reaction clears, and reactions on a
+message that was cleared within the 300 seconds. A server snapshot lies between two
+removals, but a restart records one too, so it cannot tell them apart. Voice states are
+compared within one connection only, because voice time is added up along a connection.
 
 Discord sends the old edit time again when something else about a message changes. So
 two updates in a row count as one if they have the same edit time, pinned state, flags
