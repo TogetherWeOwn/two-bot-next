@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
-"""Show how small the bot program can get, against 5% of today's image.
+"""Compare the compressed bot program with 5% of the image at commit 8110ad0bb.
 
     python3 floor.py UNSTRIPPED_TWO_BOT
 
-Build the input with `CARGO_PROFILE_RELEASE_STRIP=none cargo build --release
---locked -p two-bot`. Prints the stripped program under each compressor, then
-the machine code of this repository's own functions alone, with every
-dependency, the standard library, all data and the whole base image left out.
+README.md has the build command for the input. Prints the stripped program under
+each compressor, then `own_functions`: the machine code of the functions whose
+symbol names mention this repository's crates. That includes library code
+compiled for this repository's types. All other functions, all data and the
+whole base image are left out. The numbers describe the program you pass in.
+They are not a limit for others.
 """
 
 import json

@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Start an image with no network and check start, readiness, music and shutdown.
+"""Start an image with no network and check start, readiness, music transport and shutdown.
 
     python3 run.py bot IMAGE
     python3 run.py music IMAGE
 
 Every container shares one namespace that has only a loopback interface, so an
-image that fetched anything later would fail here. The peer is fake_discord.py.
+image cannot fetch anything later. The peer is fake_discord.py. The music check
+counts encrypted packets. It does not decode or play audio.
 Prints one JSON object. Exits nonzero on the first failed check. Removes only
 the containers it started; the `exp3460-fake` helper image stays.
 """

@@ -4,11 +4,12 @@
     python3 measure.py [--platform linux/amd64] IMAGE [IMAGE ...]
 
 Reads `docker image save`, so it needs no registry. `compressed` is the sum of
-the layer blobs a registry stores and a host pulls. It is only meaningful when
-the daemon keeps the original blobs (containerd image store, or a BuildKit
-export), so an uncompressed layer blob is refused. `unpacked` is the sum of the
-layer tar streams, and `files` is the regular-file bytes left in the merged
-filesystem. A file replaced by a later layer counts in `unpacked`, not `files`.
+the gzip layer blobs. It is not a measured download, because a host skips the
+layers it already has. It is only meaningful when the daemon keeps the original
+blobs (containerd image store, or a BuildKit export), so an uncompressed layer
+blob is refused. `unpacked` is the sum of the layer tar streams, and `files` is
+the regular-file bytes left in the merged filesystem. A file replaced by a later
+layer counts in `unpacked`, not `files`.
 """
 
 import argparse
