@@ -93,23 +93,47 @@ async fn every_kind_of_purgeable_row_counts_and_kept_rows_do_not() {
 }
 
 #[tokio::test]
-async fn raw_captures_are_read_only_through_a_valid_index() {
+async fn raw_captures_are_read_only_through_a_usable_index_on_their_server() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    let raw_only = "INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
-                    VALUES ('VOICE_STATE_UPDATE', '555555555555555555', now(), 'fixture')";
+    member(pool, ALSO_LEFT).await;
+    run(
+        pool,
+        "INSERT INTO event_store (event_type, guild_id, event_time, dedup_key)
+         VALUES ('VOICE_STATE_UPDATE', '555555555555555555', now(), 'fixture')",
+    )
+    .await;
+    let index = |on: &str| format!("CREATE INDEX idx_event_store_guild_id ON {on}");
     let interrupted = "UPDATE pg_index SET indisvalid = false
                        WHERE indexrelid = 'idx_event_store_guild_id'::regclass";
-    let steps: [(_, _, &[&str]); 3] = [
-        (raw_only, false, &[]),
-        (SERVER_INDEX, true, &[LEFT]),
-        (interrupted, false, &[]),
-    ];
-    for (sql, complete, servers) in steps {
-        run(pool, sql).await;
-        let unqueued = read(pool).await.unwrap();
-        assert_eq!(unqueued.complete, complete);
-        assert_eq!(unqueued.servers, servers);
+    for (build, complete) in [
+        (String::new(), false),
+        (SERVER_INDEX.to_owned(), true),
+        (index("event_store (guild_id, event_time)"), true),
+        (index("event_store (guild_id)") + "; " + interrupted, false),
+        (index("members (guild_id)"), false),
+        (index("event_store (event_type)"), false),
+        (index("event_store (event_type, guild_id)"), false),
+        (index("event_store ((guild_id || ''))"), false),
+        (index("event_store (guild_id) WHERE id > 0"), false),
+        (index("event_store USING brin (guild_id)"), false),
+        (index("event_store (guild_id text_pattern_ops)"), false),
+        (index("event_store (guild_id COLLATE \"C\")"), false),
+    ] {
+        run(pool, "DROP INDEX IF EXISTS idx_event_store_guild_id").await;
+        sqlx::raw_sql(sqlx::AssertSqlSafe(build.clone()))
+            .execute(pool)
+            .await
+            .unwrap();
+        let mut unqueued = read(pool).await.unwrap();
+        unqueued.servers.sort();
+        let servers: &[&str] = if complete {
+            &[LEFT, ALSO_LEFT]
+        } else {
+            &[ALSO_LEFT]
+        };
+        assert_eq!(unqueued.complete, complete, "{build}");
+        assert_eq!(unqueued.servers, servers, "{build}");
     }
     db.close().await.unwrap();
 }

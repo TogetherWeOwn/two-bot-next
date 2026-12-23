@@ -2332,6 +2332,10 @@ mod returns {
             assert_eq!(process.count_missed(pool).await, None);
         }
         stop_bot(gateway, peer).await;
+        sqlx::raw_sql("CREATE INDEX idx_event_store_guild_id ON event_store (event_type)")
+            .execute(pool)
+            .await
+            .unwrap();
 
         let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
         assert_eq!(process.count_missed(pool).await, None);
