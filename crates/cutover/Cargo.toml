@@ -26,6 +26,7 @@ test = [
     { name = "pipeline_durability", path = "tests/pipeline_durability.rs" },
     { name = "privacy_concurrent_taps_acceptance", path = "tests/privacy_concurrent_taps_acceptance.rs" },
     { name = "privacy_opt_out", path = "tests/privacy_opt_out.rs" },
+    { name = "privacy_opt_out_analytics", path = "tests/privacy_opt_out_analytics.rs" },
     { name = "privacy_service", path = "tests/privacy_service.rs" },
     { name = "raid_audit_capacity_acceptance", path = "tests/raid_audit_capacity_acceptance.rs" },
     { name = "raid_audit_lock", path = "tests/raid_audit_lock.rs" },
