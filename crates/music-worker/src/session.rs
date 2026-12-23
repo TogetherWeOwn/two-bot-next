@@ -1567,7 +1567,12 @@ pub async fn serve(
                 .build()?;
             let mut stats = Stats::default();
             let result = runtime.block_on(gateway::run(
-                async { standby.await.map_err(|_| Failure::Gateway)? },
+                async {
+                    let ready = standby.await.map_err(|_| Failure::Gateway)??;
+                    // A second sign-in can wait five seconds. A stop meanwhile must keep the bot out.
+                    let stopped = state.lock().map_or(true, |session| session.stopped);
+                    (!stopped).then_some(ready).ok_or(Failure::Gateway)
+                },
                 guild,
                 channel,
                 |sent| state.playback_frame(&client, &runner, reports.as_mut(), sent),
