@@ -298,15 +298,15 @@ id. Interaction callbacks are never replayed after a process restart
 without its message. Do not reset the row. Its `reason` is one of:
 
 - `no proof that it is for the current stay`: the bot has no
-  [recorded join](#a-message-needs-a-recorded-join) for the stay the member is in,
-  they left since, or the stay began before a deletion they asked for. A rejoin has
-  a row of its own.
+  [proof](#a-message-needs-proof-of-the-stay) of the stay the member is in, Discord
+  gives another join time or none, they left since, or the stay began before a
+  deletion they asked for. A rejoin has a row of its own.
 - `the member may be back`: Discord still finds them in the server, and does not
   give the join time of the stay that ended. The leave still ends the old stay, so a
   rejoin gets its welcome.
 - `it does not say who left`: a goodbye from a version before 21 October 2026.
 - `no proof of the stay that ended`: the bot has no
-  [proof](#a-goodbye-needs-proof-of-the-stay) of that stay, its record is gone, a
+  [proof](#a-message-needs-proof-of-the-stay) of that stay, its record is gone, a
   later join or leave replaced it, or the stay began before a deletion that the
   member asked for.
 
@@ -315,10 +315,11 @@ without its message. Do not reset the row. Its `reason` is one of:
 The bot sends a welcome or a goodbye only for a stay whose join it saw, and only
 while that join is on record.
 
-- For a welcome, Discord has to give the same join time for the member now. If it
-  gives none, or one that is up to a second off, the stay also needs
-  [proof](#a-goodbye-needs-proof-of-the-stay).
-- A goodbye always needs proof of the stay.
+- Both need [proof of the stay](#a-message-needs-proof-of-the-stay). It is stored with
+  the message when the message goes into the queue.
+- For a welcome, Discord also has to give exactly the same join time for the member
+  now. A time that is a little off, or none, does not count.
+- For a goodbye, the join and the leave of that stay still have to be on record.
 
 An erasure and an opt-out delete the record, and nothing tells the stay from an
 older one afterwards. So the rest of that stay brings no message, also after the
@@ -328,10 +329,10 @@ button work as before. The next join is a normal one.
 `backfill` also writes join times, from the member list and from old logs. Those do
 not count.
 
-### A goodbye needs proof of the stay
+### A message needs proof of the stay
 
-The bot says goodbye to a member only if it saw their whole stay: a join with the
-time that Discord gave, every member event since, and the leave. Otherwise a leave
+The bot names a member in a welcome or a goodbye only if it saw the stay so far: a
+join with the time that Discord gave and every member event since. Otherwise a leave
 or a rejoin may be missing, and it cannot tell the stay from an older one. Then it
 sends nothing. After a completed `/privacy delete` request, the join also has to be
 later than the deletion.
@@ -340,22 +341,25 @@ The proof is `members.stay_proven`. It is true from the join on, and a restart t
 resumes the gateway session keeps it. The member list that Discord sends at the
 start of a session proves nothing. These end the proof:
 
-- A new gateway session. The bot starts one after each `erase-member` in the server.
-  It also starts one after each resumed start if voice rooms, `/music` or live
-  snapshots for the website are on. So with one of those on, a member who joined
-  before the last restart gets no goodbye until they join again.
+- A new gateway session. The bot begins one at each start. If the saved session is at
+  most 15 minutes old, it first takes from that one what it missed. So a member who
+  joined before the last restart gets no goodbye until they join again, and no welcome
+  if they accept the rules only after it. The bot still records that they left.
 - A gap in the sequence numbers, or Discord reporting that the server is
   unavailable.
-- An erasure or an opt-out. Opting in again does not bring the proof back.
-- A restore from an archive, or a rollback import. These also end the proof of a
-  goodbye that is in the queue.
+- An opt-out. Opting in again does not bring the proof back.
+- `erase-member`, for everybody in the server and not only for the erased member. A
+  message that is already in the queue keeps its proof.
+- A restore from an archive, or a rollback import. These also end the proof of the
+  messages in the queue.
 - An earlier version that ran in between.
 
 Only a new join with a time from Discord starts a new proof. Joins from before
-migration 0509 have none, so after the update only new members get a goodbye. A
-goodbye that is already in the queue otherwise keeps the proof it was queued with. It
-still needs its leave and join on record. So if the member joins again before it is
-sent, only the goodbye of the later stay can go out.
+migration 0509 have none, so after the update only new members get a message. A
+welcome that an earlier version put in the queue has none either and is not sent.
+Otherwise a message in the queue keeps the proof it was queued with. It still needs
+its join on record, and a goodbye its leave. So if the member joins again before it
+is sent, only the message of the later stay can go out.
 
 Do not set `members.stay_proven` or `gateway_sessions.verified_checkpoint` by hand.
 A wrong value can post the name of a member whose data was deleted.
@@ -363,7 +367,8 @@ A wrong value can post the name of a member whose data was deleted.
 ### Queued messages and `erase-member`
 
 Follow [the erasure procedure](privacy.md#procedure). Neither the command nor the
-bot checks that the gateway is paused.
+bot checks that the gateway is paused. Keep the pause under 15 minutes. After that,
+the bot does not resume its session, and what Discord held for it is lost.
 
 - An erasure waits for a message that is on its way. If that takes longer than its
   5-second lock timeout, the erasure fails and changes nothing. Run it again. The
@@ -381,25 +386,152 @@ bot checks that the gateway is paused.
   `/privacy delete` request the bot compares the time of the join with the time of
   the deletion and sends nothing for an older stay.
 - `erase-member` leaves nothing to compare with. It also deletes the member's own
-  completed request. So it ends the saved gateway session of the server in the same
-  transaction. The next start begins a new session, and Discord delivers nothing from
-  before it.
-- This also costs other members of the server. The new session ends the
-  [proof](#a-goodbye-needs-proof-of-the-stay) of every stay in it, and what Discord
-  still held for the old session is lost. A member who joined in the pause has no
-  [recorded join](#a-message-needs-a-recorded-join), so they get no welcome and later
-  no goodbye. They can open the picker themselves. A member who left in the pause
-  gets no goodbye, and the bot does not record the leave. Keep the pause short.
+  completed request. So in the same transaction it sets
+  `gateway_sessions.verified_checkpoint` to `NULL`. The bot then no longer trusts the
+  position that it saved. A restore and an import leave the same value. It does not say
+  what happened, when, or to whom.
+- The next start resumes the session. Until Discord has sent everything that the bot
+  missed, the bot passes over each event that names somebody who is not on record. So
+  nothing from before the erasure comes back about the erased member. A start that is
+  cut short leaves the rest to the next one.
+- A member on record who left in the pause is processed as usual. The bot records the
+  leave, and deletes their music data and welcome receipt. They get no goodbye,
+  because the erasure ended the proof of their stay.
+- A member who joined in the pause is not on record, and nothing that the bot may use
+  tells them from the erased member. The bot passes over their join and what they wrote
+  in the pause. They get no welcome, and later no goodbye. They can open the picker
+  themselves. The server is
+  [still protected](#what-is-passed-over-still-counts-for-safety).
+- A member on record who left and joined again in the pause stays on record as here,
+  with the new join time. They get no welcome for that join.
 - If the bot runs during the erasure, its next save stops it with
-  `saved gateway session is gone; checkpoint unchanged`. It stores nothing from the
-  old session and begins a new one when it starts again.
+  `record changed from outside; checkpoint unchanged`, and it saves nothing that it
+  received since. `/readyz` reports the failure for 75 seconds, then the program exits
+  with code 1. The next start does the same as after a pause. Still stop the bot
+  first. One that has no saved session yet does not notice the erasure.
+- If the pause was longer than 15 minutes, or Discord refuses to resume, the bot does
+  not learn who left in it. They stay on record as here and their music data stays,
+  until they join and leave again. The bot does not take a member's absence from a
+  member list as a leave. Run `erase-member` for them too if they asked for it.
 - An erased member who never left gets no message for that stay, whatever they do.
-- A restore or a rollback import can bring back the old session and the member's
-  recorded join, and with it a welcome. Repeat the erasure before the gateway starts,
-  as [the privacy guide](privacy.md) says for restored records.
-- Versions before this one leave the session in place, and save it again if they run
+- A restore or a rollback import can bring the member's record back. See
+  [below](#restored-databases).
+- Versions before this one leave the position as it is, and save it again if they run
   during the erasure. Run the command again with this version before its gateway
   starts.
+- The first start after an earlier version also passes over people who are not on
+  record, because that version saved a position without `verified_checkpoint`.
+
+### What is passed over still counts for safety
+
+The bot checks the events that it passes over in the same way as any other, but only
+in memory. It stores, logs and shows nothing about somebody who is not on record.
+
+- Joins count for the raid alert. If one of them is not on record, the alert has only
+  the number of accounts. It then lists no IDs, also not of members on record. Sort
+  the member list by join date to see who joined.
+- Where automod is on, it deletes messages and times out members as usual. This
+  includes a message that mentions or answers somebody who is not on record. It
+  stores a violation only if the author is on record. Violations of everybody else
+  count together until the bot has caught up, and then start again from zero.
+- Where containment is on, it counts bans, kicks and the other actions that it
+  watches. It takes roles as usual. The alert names the executor only if they are on
+  record, and it never names the target.
+
+These are lost for the events that the bot passes over:
+
+- The staff audit row for a ban, kick or other action. Its Discord entry ID would lead
+  back to the person. Discord keeps its own audit log for 45 days.
+- The join-risk flag of a new account.
+- Joins, messages and voice time in statistics, levels and facts.
+- After a crash, the counts in memory. An alert can then come twice. A containment
+  that was under way is not taken up again.
+
+### Restored databases
+
+A restored database can hold members who were erased or opted out after the backup was
+made. `two-bot restore` and `rollback-delta import` end the
+[proof](#a-message-needs-proof-of-the-stay) of every stay and of every message in the
+queue. They also set `gateway_sessions.verified_checkpoint` to `NULL`, as
+`erase-member` does. So a member who came back with the backup gets no welcome or
+goodbye for that stay, and the next start still processes who left since. Their other
+data is back until you erase it again.
+
+What members asked for since the backup is on record only in the database that was in
+use until the restore. So restore into another database. A restore in place replaces
+that evidence. Use the previous database only to read from, and only as long as you may
+keep it anyway. Do not copy or export it. If you no longer have it, or cannot read it,
+you cannot know who was erased or opted out since. Keep the restored database offline
+then, or leave the members' data out and start with an empty database.
+
+Before the gateway starts on the restored database:
+
+1. Stop the bot on the previous database, and let nobody write to it.
+2. After a native PostgreSQL restore, import an empty rollback file. Such a restore
+   brings back the queue, the proofs and a position that the bot would trust. The
+   import adds no rows, but it ends the proofs and the trust. Run it from an operator
+   checkout, with `TWO_DATABASE_URL` set to the restored database:
+
+   ```sh
+   : > empty.ndjson
+   cargo run -p two-bot-cutover --bin rollback-delta --locked -- \
+     import --file empty.ndjson --apply --allow-live-target
+   ```
+
+3. See what is left to repeat. `TWO_DATABASE_URL` is the restored database, and
+   `TWO_PREVIOUS_DATABASE_URL` the one before it. The command only reads the second one:
+
+   ```sh
+   two-bot repeat-privacy
+   ```
+
+   It prints four totals and `DRY RUN: no changes`, but no IDs.
+4. Set `TWO_ERASURE_ACTOR` as for `erase-member`, and repeat them:
+
+   ```sh
+   two-bot repeat-privacy --execute
+   ```
+
+   Go on only if it ends with `REPEATED AND VERIFIED` and exit code 0.
+5. Repeat the operator erasures by hand with
+   [`erase-member`](privacy.md#procedure). `operator erasures to repeat by hand` is how
+   many of them the restored database does not have. Their receipts do not name the
+   members, so take them from the requests. If you cannot name each one, keep the
+   database offline.
+6. Check that the queue has no open rows if you also go back to an older version. See
+   [Rollback](#rollback).
+
+Then start the gateway. After that, do not run `repeat-privacy` again, because it takes
+the choices in the previous database for the latest.
+
+`repeat-privacy` does this:
+
+- It repeats the opt-out purge of each member who has a later receipt in
+  `privacy_opt_out_audit` of the previous database, also if they opted in again since.
+- It also repeats the purge if a member is opted out and the restored database still
+  has rows about them. Do not add a row to `privacy_opt_outs` by hand. The bot takes
+  such a member for opted out already and deletes nothing.
+- It then leaves the member opted out or opted in, as in the previous database.
+- It erases each member whose `/privacy delete` request came after the backup, or was
+  completed after it. A request that was open then and is still open stays with the
+  bot.
+- It checks everything again at the end. If something is left, it fails with the
+  number. An unsettled moderation action can cause that, as for `erase-member`. Settle
+  it and run the command again. A second run repeats only what is left.
+- It refuses to run if both URLs name one database, or if the restored database has
+  later opt-outs than the previous one.
+
+For a rollback to a database from before a cutover, run steps 3 to 5 **before**
+`rollback-delta import`. The import also brings the later receipts and completed
+requests, and then nothing shows that the older database still has the data. Import
+after that, and run step 3 again. It must show no opt-outs and no requested deletions.
+The import reports rows of `steam_member_erasure_fences` and
+`music_member_erasure_fences` as divergent. That is expected, because the database
+keeps its own later times.
+
+A restored session is resumed only if the backup is at most 15 minutes old. From an
+older one, or if Discord refuses to resume, the bot does not learn who left since, as
+after a long pause.
 
 ### Rollback
 
@@ -409,19 +541,29 @@ these checks:
 - They send a queued welcome into a later stay, a goodbye to a member who is back
   and a goodbye that does not say who left.
 - They send a message for a member whose record is absent, also after an erasure.
-- They send a goodbye without proof of the stay.
+- They send a welcome or a goodbye without proof of the stay.
 - They send an uncertain message again, and record no marker for it.
-- Their erasures leave the member's queue rows and the saved gateway session in place.
-- They end the [proof](#a-goodbye-needs-proof-of-the-stay) of every stay. After you
-  return to this version, only members who join from then on get a goodbye.
+- Their erasures leave the member's queue rows in place, and leave the saved position
+  trusted.
+- They do not check whether the position is trusted. They take back an erased member
+  from what Discord still holds, and may send them a welcome or a goodbye.
+- They end the [proof](#a-message-needs-proof-of-the-stay) of every stay. After you
+  return to this version, only members who join from then on get a message.
 
-Let this version empty the queue before you roll back. If it cannot, check for
-`running` rows whose payload starts with `{"interrupted_interaction":"send"`. A
-version that does not write the `onboarding message outcome unknown; not sent again`
-warning sends such a message again. On the third attempt it marks the row `failed`
-and stops, and so does every later start. The message may already have arrived, so
-the authorized correction sets the row to `interrupted` and its payload to `NULL`,
-never back to `pending`.
+Let this version empty the queue before you roll back. After an erasure, a restore or
+an import, also let it start once and catch up, until this returns 0:
+
+```sql
+SELECT count(*) FROM gateway_sessions
+WHERE verified_checkpoint IS NULL OR verified_checkpoint LIKE '% replay';
+```
+
+If it cannot empty the queue, check for `running` rows whose payload starts with
+`{"interrupted_interaction":"send"`. A version that does not write the
+`onboarding message outcome unknown; not sent again` warning sends such a message
+again. On the third attempt it marks the row `failed` and stops, and so does every
+later start. The message may already have arrived, so the authorized correction sets
+the row to `interrupted` and its payload to `NULL`, never back to `pending`.
 
 ## Operator commands
 

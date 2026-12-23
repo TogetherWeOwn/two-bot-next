@@ -455,10 +455,16 @@ matters beyond the database: `community_scorecard_runs.watermark` is a
 `community_facts.id`. Exhaustion, or a mark running the other way from the
 target, refuses and rolls back.
 
-A restore ends every [proof of a stay](onboarding-operator-guide.md#a-goodbye-needs-proof-of-the-stay).
-`members.stay_proven` is not archived, and the goodbyes in the target's queue lose
-theirs. The archive can bring back the record of a member who was erased or opted out
-after it was written.
+A restore ends every [proof of a stay](onboarding-operator-guide.md#a-message-needs-proof-of-the-stay).
+`members.stay_proven` and `gateway_sessions.verified_checkpoint` are not archived, and
+the welcomes and goodbyes in the target's queue lose their proof. The archive can
+bring back the record of a member who was erased or opted out after it was written.
+It also holds the gateway session. If the archive is at most 15 minutes old, the next
+start resumes that session and processes who left since, but records nobody new from
+it. Before the gateway starts, repeat the later erasures and opt-outs, as
+[the operator guide](onboarding-operator-guide.md#restored-databases) says. You need the
+database that was in use until the restore. The guide also has the extra step for a
+native PostgreSQL restore.
 
 The CAS allocator (`guild_settings.cas_version`, descending) moves past the
 archive's mark **before** the inserts assign fresh tokens, so no restored row
