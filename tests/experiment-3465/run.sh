@@ -4,20 +4,23 @@
 # user namespaces. Nothing leaves this machine: the run has no outside network.
 #
 #   tests/experiment-3465/run.sh OUT_DIR [JOB]
-#   CRASH_TWICE=1          also kill the recovery at each of its own changes
-#   CRASH_HISTORY_NONCE=1  let the fake Discord return `nonce` in history
+#   CRASH_TWICE=1    also kill the recovery at each of its own changes
+#   CRASH_LATE=1     start the bot again only ten minutes after the kill
+#   CRASH_HISTORY=nonce|empty|denied
+#                    return the nonce in history, or hide the history as for a
+#                    bot without Read Message History or without View Channel
 #   DISCORD_TESTS, BOT_TESTS  run these saved test programs instead of building
 set -euo pipefail
 cd "$(dirname "$0")/../.."
-root=$PWD
 mkdir -p "$1"
 out=$(realpath "$1")
 export JOB=${2:-}
 
-built() { sed -n 's/.*Executable.*(\(.*\))$/\1/p' | tail -1; }
-export DISCORD_TESTS=${DISCORD_TESTS:-$root/$(cargo test -p two-bot-discord \
+# Cargo prints a full path when its build folder is outside the checkout.
+built() { realpath "$(sed -n 's/.*Executable.*(\(.*\))$/\1/p' | tail -1)"; }
+export DISCORD_TESTS=${DISCORD_TESTS:-$(cargo test -p two-bot-discord \
   --features db,two-bot-core/db --locked --no-run --test crash_recovery 2>&1 | built)}
-export BOT_TESTS=${BOT_TESTS:-$root/$(cargo test -p two-bot --bin two-bot \
+export BOT_TESTS=${BOT_TESTS:-$(cargo test -p two-bot --bin two-bot \
   --features two-bot-core/db --locked --no-run 2>&1 | built)}
 
 data=$(mktemp -d /dev/shm/crash-recovery.XXXXXX)

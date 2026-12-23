@@ -1,16 +1,34 @@
-giveaway_many_winners	runs 14	{Lost: 14}	send lane after a clean run: taken
+giveaway_many_winners	runs 32	{Once: 32}	send lane after a clean run: free
 kill	kill in recovery	outcome
-none	none	Lost
-another job, holding the send lane	none	Lost
-0 Before UPDATE giveaways	none	Lost
-0 After UPDATE giveaways	none	Lost
-1 Before INSERT automation_audit_log	none	Lost
-1 After INSERT automation_audit_log	none	Lost
-2 Before INSERT discord_send_admission	none	Lost
-2 After INSERT discord_send_admission	none	Lost
-3 Before PATCH /channels/:id/messages/:id	none	Lost
-3 After PATCH /channels/:id/messages/:id	none	Lost
-4 Before INSERT discord_send_admission	none	Lost
-4 After INSERT discord_send_admission	none	Lost
-5 Before UPDATE discord_send_admission	none	Lost
-5 After UPDATE discord_send_admission	none	Lost
+none	none	Once
+another job, holding the send lane	none	Once
+0 Before UPDATE giveaways	none	Once
+0 After UPDATE giveaways	none	Once
+1 Before INSERT automation_audit_log	none	Once
+1 After INSERT automation_audit_log	none	Once
+2 Before INSERT discord_send_admission	none	Once
+2 After INSERT discord_send_admission	none	Once
+3 Before PATCH /channels/:id/messages/:id	none	Once
+3 After PATCH /channels/:id/messages/:id	none	Once
+4 Before UPDATE discord_send_admission	none	Once
+4 After UPDATE discord_send_admission	none	Once
+5 Before UPDATE giveaways	none	Once
+5 After UPDATE giveaways	none	Once
+6 Before INSERT discord_send_admission	none	Once
+6 After INSERT discord_send_admission	none	Once
+7 Before POST /channels/:id/messages	none	Once
+7 After POST /channels/:id/messages	none	Once
+8 Before UPDATE discord_send_admission	none	Once
+8 After UPDATE discord_send_admission	none	Once
+9 Before UPDATE giveaways	none	Once
+9 After UPDATE giveaways	none	Once
+10 Before UPDATE giveaways	none	Once
+10 After UPDATE giveaways	none	Once
+11 Before INSERT discord_send_admission	none	Once
+11 After INSERT discord_send_admission	none	Once
+12 Before POST /channels/:id/messages	none	Once
+12 After POST /channels/:id/messages	none	Once
+13 Before UPDATE discord_send_admission	none	Once
+13 After UPDATE discord_send_admission	none	Once
+14 Before UPDATE giveaways	none	Once
+14 After UPDATE giveaways	none	Once

@@ -1,15 +1,16 @@
 //! Builder-owned pins for the durable close-refresh repair contract.
-//! Covers two behaviours the protected acceptance suite does not probe:
-//! a message first bound to an already-closed post re-arms repair, and rows
+//! Covers three behaviours the protected acceptance suite does not probe:
+//! a message first bound to an already-closed post re-arms repair, rows
 //! deferred past the sweep clock cannot crowd expiry work out of the shared
-//! 20-row batch. Only Discord is doubled; close, repair, locks, migrations
-//! and restart use real stores, as in the protected acceptance target.
+//! 20-row batch, and a lost message is found by its menu or never replaced.
+//! Only Discord is doubled; close, repair, locks, migrations and restart use
+//! real stores, as in the protected acceptance target.
 #![cfg(feature = "db")]
 
 use serde_json::{json, Value};
 use std::sync::{
     atomic::{AtomicU16, Ordering},
-    Arc,
+    Arc, Mutex,
 };
 use time::{Duration, OffsetDateTime};
 use two_bot_core::{
@@ -90,6 +91,7 @@ struct Fixture {
     rest: MockRest,
     executor: ActionExecutor,
     status: Arc<AtomicU16>,
+    history: Arc<Mutex<ScriptedResponse>>,
 }
 
 impl Fixture {
@@ -101,12 +103,14 @@ impl Fixture {
             .expect("migrated disposable database");
         let status = Arc::new(AtomicU16::new(status));
         let mode = status.clone();
+        let history = Arc::new(Mutex::new(ScriptedResponse::json(200, history)));
+        let answer = Arc::clone(&history);
         let rest = MockRest::with_responder(move |r| {
             if is_edit(r) {
                 let code = mode.load(Ordering::SeqCst);
                 ScriptedResponse::json(code, json!({"id": "5001"}))
             } else if r.method == "GET" {
-                ScriptedResponse::json(200, history.clone())
+                answer.lock().unwrap().clone()
             } else if r.path.starts_with("/api/v10/interactions/") {
                 ScriptedResponse::status(204)
             } else {
@@ -121,6 +125,7 @@ impl Fixture {
             rest,
             executor,
             status,
+            history,
         }
     }
 
@@ -239,4 +244,63 @@ async fn recovery_bound_message_rearms_repair_after_a_failed_closed_edit() {
     );
     assert!(quiet, "confirmed repair clears the rearmed intent");
     assert_only_closed_edits(&requests, &["5001"]);
+}
+
+/// The bot stopped between Discord accepting the message and the save of its
+/// id. History returns no nonce here, because Discord does not promise one.
+/// The post is closed only when Discord says that the message is not there or
+/// that the bot may not look, and it is never posted again.
+#[tokio::test]
+async fn a_lost_message_is_found_by_its_menu_and_never_posted_again() {
+    let menu = |id: &str, author: u64| {
+        let menu = json!({"type": 3, "custom_id": lfg::lfg_custom_id(id)});
+        let row = json!({"type": 1, "components": [menu]});
+        let message = json!({"id": "5001", "channel_id": CHANNEL,
+            "author": {"id": author.to_string(), "bot": true}, "components": [row]});
+        ScriptedResponse::json(200, json!([message]))
+    };
+    let id = "lfg-97801";
+    let cases = [
+        ("found", menu(id, BOT), LfgStatus::Open, Some("5001")),
+        ("copied", menu(id, 9_999), LfgStatus::Closed, None),
+        (
+            "no Read Message History",
+            ScriptedResponse::json(200, json!([])),
+            LfgStatus::Closed,
+            None,
+        ),
+        (
+            "no View Channel",
+            ScriptedResponse::status(403),
+            LfgStatus::Closed,
+            None,
+        ),
+        (
+            "outage",
+            ScriptedResponse::status(503),
+            LfgStatus::Open,
+            None,
+        ),
+    ];
+    for (case, answer, status, message) in cases {
+        let f = Fixture::with_history(200, json!([])).await;
+        f.seed(&post(id, None, "2199-01-01T00:00:00.000Z")).await;
+        *f.history.lock().unwrap() = answer;
+        f.tick(clock(), 20).await;
+        let saved = f.saved(id).await;
+        assert_eq!(saved.status, status, "{case}");
+        assert_eq!(saved.message_id.as_deref(), message, "{case}");
+        if case == "outage" {
+            *f.history.lock().unwrap() = menu(id, BOT);
+            f.tick(clock(), 20).await;
+            let saved = f.saved(id).await;
+            assert_eq!(saved.status, LfgStatus::Open, "{case}");
+            assert_eq!(saved.message_id.as_deref(), Some("5001"), "{case}");
+        }
+        let requests = f.finish().await;
+        assert!(
+            requests.iter().all(|r| r.method != "POST"),
+            "{case}: a lost message is never replaced"
+        );
+    }
 }

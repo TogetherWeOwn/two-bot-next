@@ -1,9 +1,9 @@
 //! Edit the bot's own messages, and find one it sent just before it stopped.
 //!
 //! A kill between Discord accepting a message and the save of its id leaves a
-//! message the bot does not know. Match it on what Discord returns for every
-//! message, its text or its buttons: `nonce` is only promised in the reply to
-//! the send, so a lookup by nonce alone can miss a message that is there.
+//! message the bot does not know. Match it on its button or menu, which Discord
+//! returns for every message: `nonce` is only promised in the reply to the
+//! send, so a lookup by nonce alone can miss a message that is there.
 
 use serde_json::Value;
 use time::OffsetDateTime;
@@ -44,7 +44,7 @@ impl ActionExecutor {
     /// with an empty list when the bot may not read the history. An answer that
     /// is no message list is `Rejected`, because asking again would not change
     /// it.
-    pub(crate) async fn messages_since(
+    async fn messages_since(
         &self,
         channel_id: &str,
         since: OffsetDateTime,
@@ -55,6 +55,7 @@ impl ActionExecutor {
         let mut path = newest_page.clone();
         let mut messages = Vec::new();
         for _ in 0..PAGES {
+            self.let_waiting_calls_go_first().await;
             let Some(Value::Array(page)) = self.get_json_strict(&path).await? else {
                 return Err(unreadable());
             };

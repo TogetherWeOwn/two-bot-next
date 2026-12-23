@@ -1,4 +1,5 @@
 # Keep separate targets for named commands, process isolation and suites with local fixtures.
+# `test = true` is the default. It keeps a file out of the shared program that CI builds.
 test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "attendance_bot_flag_refusal", path = "tests/attendance_bot_flag_refusal.rs" },
@@ -37,9 +38,11 @@ test = [
     { name = "executor_regressions", path = "tests/executor_regressions.rs" },
     { name = "funnel_replay", path = "tests/funnel_replay.rs" },
     { name = "giveaway_actor_audit_acceptance", path = "tests/giveaway_actor_audit_acceptance.rs" },
+    { name = "giveaway_announcement", path = "tests/giveaway_announcement.rs" },
+    { name = "giveaway_global_limit_pins", path = "tests/giveaway_global_limit_pins.rs", test = true },
     { name = "giveaway_inspect_acceptance", path = "tests/giveaway_inspect_acceptance.rs" },
     { name = "giveaway_options_acceptance", path = "tests/giveaway_options_acceptance.rs" },
-    { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs" },
+    { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs", test = true },
     { name = "giveaway_repeat_resume_acceptance", path = "tests/giveaway_repeat_resume_acceptance.rs" },
     { name = "governed_read_cancellation_acceptance", path = "tests/governed_read_cancellation_acceptance.rs" },
     { name = "interaction_reference", path = "tests/interaction_reference.rs" },

@@ -47,8 +47,14 @@ const CHILD_DISCORD: &str = "CRASH_DISCORD";
 pub const TWICE: &str = "CRASH_TWICE";
 /// A folder that receives one TSV file per lane.
 pub const REPORT: &str = "CRASH_REPORT_DIR";
-/// Set to `1` to let the fake Discord return `nonce` in channel history.
-pub const HISTORY_NONCE: &str = "CRASH_HISTORY_NONCE";
+/// What the fake Discord returns for channel history: `nonce` adds the nonce to
+/// every message, `empty` is a bot without Read Message History, and `denied`
+/// is one without View Channel. Otherwise history has everything but the nonce.
+pub const HISTORY: &str = "CRASH_HISTORY";
+/// `1` starts the bot again only ten minutes after the kill, when Discord no
+/// longer recognizes a nonce. It is meant for the giveaway lanes: the event of
+/// the reminder lane has begun by then.
+pub const LATE: &str = "CRASH_LATE";
 
 pub type Work<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -62,6 +68,9 @@ pub struct Lane {
     pub act: fn(Process) -> Work<'static, ()>,
     /// Runs in a fresh child after every restart.
     pub recover: fn(Process) -> Work<'static, ()>,
+    /// What staff do after the last restart, if the runbook has steps for this
+    /// job. Returns whether there was something to settle.
+    pub settle: Option<for<'a> fn(&'a PgPool, &'a Discord) -> Work<'a, bool>>,
     pub judge: for<'a> fn(&'a PgPool, &'a Discord) -> Work<'a, Outcome>,
     /// Also kill the recovery at each of its changes.
     pub twice: bool,
@@ -79,7 +88,8 @@ pub enum Outcome {
     Once,
     /// Not done. The request left no record that a restart could use.
     Unsaved,
-    /// Not done, and an operator can see that it was not.
+    /// Not done, and staff can see that it was not. With [`Lane::settle`], those
+    /// steps then did it exactly once.
     Held,
     /// Not done, and nothing says so.
     Lost,
@@ -388,7 +398,7 @@ pub struct Message {
 #[derive(Default)]
 pub struct Discord {
     state: Mutex<DiscordState>,
-    history_nonce: bool,
+    history: String,
 }
 
 #[derive(Default)]
@@ -456,7 +466,7 @@ impl Discord {
             "tts": false, "pinned": false, "mention_everyone": false, "mentions": [],
             "mention_roles": [], "attachments": [], "embeds": [],
         });
-        if self.history_nonce {
+        if self.history == "nonce" {
             row["nonce"] = json!(message.nonce);
         }
         row
@@ -478,6 +488,10 @@ impl Discord {
                 let mut row = self.row(found.unwrap());
                 row["nonce"] = body["nonce"].clone();
                 (200, row)
+            }
+            ("GET", ["channels", _, "messages"]) if self.history == "empty" => (200, json!([])),
+            ("GET", ["channels", _, "messages"]) if self.history == "denied" => {
+                (403, json!({"code": 50001, "message": "Missing Access"}))
             }
             ("GET", ["channels", channel, "messages"]) => {
                 let bound = |name: &str| {
@@ -698,7 +712,7 @@ impl World {
             .await
             .expect("disposable test database");
         let discord = Arc::new(Discord {
-            history_nonce: std::env::var(HISTORY_NONCE).is_ok_and(|value| value == "1"),
+            history: std::env::var(HISTORY).unwrap_or_default(),
             ..Discord::default()
         });
         let gate = Arc::new(Gate::default());
@@ -845,6 +859,8 @@ const RESTARTS: [Duration; 4] = [
     Duration::from_secs(600),
     Duration::from_secs(3_600),
 ];
+/// The same with [`LATE`].
+const LATE_RESTARTS: [Duration; 2] = [Duration::from_secs(600), Duration::from_secs(3_600)];
 /// One more restart when the last of those was itself killed. It outlasts
 /// every lease and comes before an hourly job is due again.
 const AFTER_LAST_KILL: Duration = Duration::from_secs(900);
@@ -874,8 +890,10 @@ async fn run_once(lane: &Lane, test: &str, url: &str, migrations: &Migrator, pla
             .unwrap();
     world.gate.arm(plan.second.as_ref());
     let mut killed = false;
-    for wait in RESTARTS {
-        world.age(lane, wait).await;
+    let late = std::env::var(LATE).is_ok_and(|value| value == "1");
+    let restarts: &[Duration] = if late { &LATE_RESTARTS } else { &RESTARTS };
+    for wait in restarts {
+        world.age(lane, *wait).await;
         world.run(test, "recover").await;
         killed = world.gate.was_cut();
         world.gate.reopen();
@@ -885,7 +903,18 @@ async fn run_once(lane: &Lane, test: &str, url: &str, migrations: &Migrator, pla
         world.run(test, "recover").await;
     }
     let recovery = world.gate.seen();
-    let outcome = (lane.judge)(world.db.pool(), &world.discord).await;
+    let settled = match lane.settle {
+        Some(settle) => settle(world.db.pool(), &world.discord).await,
+        None => false,
+    };
+    if settled {
+        world.age(lane, AFTER_LAST_KILL).await;
+        world.run(test, "recover").await;
+    }
+    let outcome = match (lane.judge)(world.db.pool(), &world.discord).await {
+        Outcome::Once if settled => Outcome::Held,
+        outcome => outcome,
+    };
     world.stop().await;
     Ran {
         outcome,
@@ -988,6 +1017,12 @@ pub async fn sweep(
     };
     sweep.report();
     Some(sweep)
+}
+
+/// Whether the fake Discord keeps the bot from reading its own messages.
+#[must_use]
+pub fn history_hidden() -> bool {
+    std::env::var(HISTORY).is_ok_and(|value| matches!(value.as_str(), "empty" | "denied"))
 }
 
 async fn child_process() -> Process {

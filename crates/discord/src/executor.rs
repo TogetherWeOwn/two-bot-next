@@ -85,6 +85,27 @@ pub const MODERATION_TIMEOUT_MS: u64 = 5_000;
 pub const RECEIPT_ADMISSION_BUDGET_MS: u64 = 2_500;
 /// Backoff between admission-Blocked retries, ms.
 pub const BLOCKED_RETRY_SLEEP_MS: u64 = 20;
+
+/// Calls of this process that try again while the send lane is taken, such as
+/// the receipt of a click. The lane has no queue, so a job that sends one call
+/// after the other would keep them out until they give up.
+static LANE_WAITERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+struct LaneWaiter;
+
+impl LaneWaiter {
+    fn new() -> Self {
+        LANE_WAITERS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for LaneWaiter {
+    fn drop(&mut self) {
+        LANE_WAITERS.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 /// Boot window, ms after the executor is built, in which the registry reads
 /// and publish that gate gateway startup wait out a held send lane instead of
 /// failing the gateway on the first refusal.
@@ -3472,6 +3493,16 @@ impl ActionExecutor {
         }
     }
 
+    /// Whether a rate limit that this process knows of would delay
+    /// [`Self::edit_message_for_close_refresh`]. Sends nothing.
+    pub(crate) fn edit_would_wait(&self, channel_id: &str, message_id: &str) -> bool {
+        let Ok(edit) = Self::update_message_request(channel_id, message_id, "", &[]) else {
+            return false;
+        };
+        let guard = &self.inner.transport.guard;
+        guard.check_route_now(&bucket_route_key(&edit), false) == Err(GuardError::GlobalPaused)
+    }
+
     /// Bounded nonce reconciliation. An unreadable/denied history is NOT an empty history.
     /// Only messages from this bot in the target channel can establish acceptance.
     pub async fn recover_message_by_nonce(
@@ -4209,6 +4240,7 @@ impl ActionExecutor {
         F: FnMut(Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T, DiscordError>>,
     {
+        let _waiter = LaneWaiter::new();
         let mut blocked: Option<DiscordError> = None;
         loop {
             let remaining = deadline.saturating_duration_since(Instant::now());
@@ -4223,6 +4255,16 @@ impl ActionExecutor {
                 }
                 Err(error) => return Err(error),
             }
+        }
+    }
+
+    /// For a job between two of its calls. Wait until no other call is trying
+    /// for the send lane any more, for at most as long as a receipt waits.
+    pub(crate) async fn let_waiting_calls_go_first(&self) {
+        let until = Instant::now() + Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
+        while LANE_WAITERS.load(std::sync::atomic::Ordering::Relaxed) > 0 && Instant::now() < until
+        {
+            tokio::time::sleep(Duration::from_millis(BLOCKED_RETRY_SLEEP_MS)).await;
         }
     }
 

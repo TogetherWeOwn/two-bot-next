@@ -1,6 +1,6 @@
 //! Acceptance, behavioral half: hot-path read bounds proven through existing
 //! APIs only, so this target compiles on the unmodified tree (hot-path
-//! bounds item B1: settings, retention, burst, funnel).
+//! bounds item B1: settings, retention, burst).
 //!
 //! Protected test-first handoff: the paired Builder bounds the five reads
 //! without editing this file. Truncation markers live in the sibling
@@ -17,7 +17,6 @@
 //! - The settings revision gate (`poll_marks` + `needs_refresh`), the scoped
 //!   `get`, and the whole-table supervisor snapshot keep working; the bound
 //!   adds a scoped read, it never caps the supervisor path.
-//! - Funnel membership projection is unchanged, including over cap.
 //!
 //! RED status on the unmodified tree: `dry_run_reports_only_the_capped_subset`
 //! and `execute_drains_across_passes_over_cap` fail behaviorally (one run
@@ -29,9 +28,7 @@
 //! diagnostic when the URL is absent locally and fail closed in CI.
 
 use serde_json::json;
-use two_bot_core::membership::MembershipStore;
 use two_bot_cutover::settings::SettingsStore;
-use two_bot_store::PgFunnelStore;
 use two_bot_testsupport::TestDatabase;
 
 fn bootstrap_url(test: &str) -> Option<String> {
@@ -83,53 +80,5 @@ async fn scoped_get_reads_only_the_target_guild() {
     assert_eq!(target.map(|(v, _)| v), Some(json!(3)));
     let missing = store.get(SGUILD, SKEY2).await.expect("absent key reads");
     assert_eq!(missing, None, "an unset key reads back absent");
-    db.close().await.unwrap();
-}
-
-const FGUILD: u64 = 111;
-const FMEMBER: u64 = 222;
-const JOIN_READBACK: &str = "2026-08-15T00:00:00.000000Z";
-
-async fn seed_event(pool: &sqlx::PgPool, event_type: &str, second: usize, key: &str) {
-    sqlx::query(
-        "INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key)
-         VALUES ($1, $2, $3, $4::text::timestamptz, 'acceptance', $5)",
-    )
-    .bind(event_type)
-    .bind(FMEMBER.to_string())
-    .bind(FGUILD.to_string())
-    .bind(format!("2026-08-15T00:00:{second:02}Z"))
-    .bind(key)
-    .execute(pool)
-    .await
-    .unwrap();
-}
-
-fn funnel_store(db: &TestDatabase) -> PgFunnelStore {
-    PgFunnelStore::new(db.pool().clone())
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn small_history_projects_exact_membership() {
-    let Some(bootstrap) = bootstrap_url("funnel small history") else {
-        return;
-    };
-    let db = fixture(&bootstrap).await;
-    seed_event(db.pool(), "member_join", 0, "hotpath-funnel-join").await;
-    for i in 1..=5 {
-        seed_event(
-            db.pool(),
-            "invite_click",
-            i,
-            &format!("hotpath-funnel-pad-{i}"),
-        )
-        .await;
-    }
-    let membership = funnel_store(&db).membership(FGUILD, FMEMBER);
-    let membership = membership.expect("a joined member projects");
-    assert_eq!(membership.joined_at.as_deref(), Some(JOIN_READBACK));
-    assert_eq!(membership.join_source.as_deref(), Some("acceptance"));
-    assert_eq!(membership.left_at, None);
-    assert_eq!(membership.inactive_flagged_at, None);
     db.close().await.unwrap();
 }

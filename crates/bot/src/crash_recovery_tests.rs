@@ -81,6 +81,7 @@ static SCHEDULE_ONCE: Lane = Lane {
     seed: |pool, _| Box::pin(seed_schedule(pool, None)),
     act: schedule_tick,
     recover: schedule_tick,
+    settle: None,
     judge: |pool, discord| Box::pin(judge_schedule(pool, discord, 1)),
     twice: false,
 };
@@ -101,6 +102,7 @@ static SCHEDULE_HOURLY: Lane = Lane {
     seed: |pool, _| Box::pin(seed_schedule(pool, Some(3_600))),
     act: schedule_tick,
     recover: schedule_tick,
+    settle: None,
     judge: |pool, discord| Box::pin(judge_schedule(pool, discord, 2)),
     twice: false,
 };
@@ -145,6 +147,7 @@ static REMINDER: Lane = Lane {
     },
     act: schedule_tick,
     recover: schedule_tick,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let tried: bool = sqlx::query_scalar(
@@ -213,6 +216,7 @@ static FEED: Lane = Lane {
     },
     act: feed_poll,
     recover: feed_poll,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let held: bool = sqlx::query_scalar(
