@@ -865,6 +865,111 @@ async fn music_restore_preserves_newer_fences_without_replaying_member_data() {
     db.close().await.unwrap();
 }
 
+const EXCLUDED_ALLOCATORS: [&str; 3] = [
+    "gateway_onboarding_jobs_id_seq",
+    "music_favorites_id_seq",
+    "music_playlists_id_seq",
+];
+
+async fn excluded_next(pool: &PgPool) -> Vec<i64> {
+    let mut next = Vec::new();
+    for sequence in EXCLUDED_ALLOCATORS {
+        next.push(sequence_next(pool, sequence).await);
+    }
+    next
+}
+
+fn readiness_probe(arguments: &[&std::ffi::OsStr]) -> String {
+    let script =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/rollback_readiness_probe.py");
+    let output = Command::new("python3")
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .env_remove("STAGING_WORKER_URL")
+        .arg(script)
+        .args(arguments)
+        .output()
+        .unwrap();
+    assert!(output.stderr.is_empty(), "{output:?}");
+    String::from_utf8(output.stdout).unwrap()
+}
+
+/// The probe's `sequences` line for the archive in `directory` and its own live query.
+async fn sequences_verdict(pool: &PgPool, directory: &ArchiveDirectory) -> String {
+    let query = readiness_probe(&["--print-sequences-query".as_ref()]);
+    let live: String = sqlx::query_scalar(audited(format!(
+        "SELECT live::text FROM ({}) AS result(live)",
+        query.trim().trim_end_matches(';')
+    )))
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    let path = directory.path("live-sequences.json");
+    std::fs::write(&path, live).unwrap();
+    readiness_probe(&[
+        "--backup-dir".as_ref(),
+        directory.0.as_os_str(),
+        "--sequences".as_ref(),
+        path.as_os_str(),
+    ])
+    .lines()
+    .find(|line| line.contains(" sequences: "))
+    .unwrap()
+    .to_owned()
+}
+
+#[tokio::test]
+async fn readiness_probe_agrees_with_restore_on_excluded_allocators() {
+    let (Some(source), Some(fresh)) = (database().await, database().await) else {
+        return;
+    };
+    let pool = source.pool();
+    seed(pool).await;
+    sqlx::query(
+        "INSERT INTO gateway_onboarding_jobs (guild_id, shard_id, session_id, seq, occurred_at_ms)
+         SELECT '1', 0, 'session', seq, 0 FROM generate_series(1, 3) seq",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let directory = ArchiveDirectory::new();
+    let path = directory.path("two-funnel-excluded.ndjson.gz");
+    dump(pool, &path).await.unwrap();
+    let verdict = sequences_verdict(pool, &directory).await;
+    assert!(verdict.starts_with("PASS "), "{verdict}");
+
+    sqlx::raw_sql(
+        "INSERT INTO music_favorites (guild_id, member_user_id, recording_mbid)
+            SELECT '1', '2', gen_random_uuid() FROM generate_series(1, 4);
+         INSERT INTO music_playlists (guild_id, owner_user_id, name)
+            SELECT '1', '2', 'list ' || n FROM generate_series(1, 5) n;
+         DELETE FROM music_playlists;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let verdict = sequences_verdict(pool, &directory).await;
+    assert!(verdict.starts_with("FAIL "), "{verdict}");
+    assert!(verdict.contains("music_favorites.id (live 4,"), "{verdict}");
+    assert!(verdict.contains("music_playlists.id (live 5,"), "{verdict}");
+    assert!(!verdict.contains("gateway_onboarding_jobs"), "{verdict}");
+
+    let restored = restore(fresh.pool(), &path).await.unwrap();
+    assert!(restored.ok);
+    assert_eq!(excluded_next(fresh.pool()).await, [1, 1, 1]);
+
+    forget_moderation_history(pool).await;
+    assert!(restore(pool, &path).await.unwrap().ok);
+    assert_eq!(excluded_next(pool).await, [4, 5, 6]);
+    let kept: i64 = sqlx::query_scalar("SELECT count(*) FROM gateway_onboarding_jobs")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(kept, 3, "restore leaves the queue and its allocator alone");
+
+    source.close().await.unwrap();
+    fresh.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn migrated_tables_are_explicitly_classified_and_catalog_fks_are_parent_first() {
     let Some(db) = database().await else {
