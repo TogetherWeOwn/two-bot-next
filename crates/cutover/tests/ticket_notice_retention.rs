@@ -15,7 +15,7 @@ use two_bot_core::tickets::{
 use two_bot_cutover::backfill_history::read_bounded_page;
 use two_bot_cutover::backfill_metadata::HistoryChannel;
 use two_bot_cutover::retention::{
-    cancel_guild_purge, handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
+    handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
 };
 use two_bot_cutover::tickets::TicketStore;
 use two_bot_cutover::RestClient;
@@ -642,13 +642,13 @@ struct Preflight {
     notices: String,
     deadlines: String,
     history: String,
+    late_returns: String,
 }
 
-async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<Preflight, String> {
-    let file = include_str!("../../../sql/ticket_transcript_preflight.sql");
-    let file = file.replace("ROLLBACK;", &format!("{write}\nROLLBACK;"));
+const PREFLIGHT: &str = include_str!("../../../sql/ticket_transcript_preflight.sql");
+
+async fn psql(db: &TestDatabase, v12: &str, file: &str) -> Result<String, String> {
     let options = db.pool().connect_options();
-    let v12 = format_iso_millis(now_millis_for_test() - v12_days_ago * DAY);
     let mut psql = tokio::process::Command::new("psql")
         .args(["-X", "-q", "-A", "-t", "-w", "-v"])
         .arg(format!("v12_effective_at={v12}"))
@@ -656,6 +656,7 @@ async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<
         .env("PGPORT", options.get_port().to_string())
         .env("PGUSER", options.get_username())
         .env("PGDATABASE", options.get_database().unwrap())
+        .env("PGTZ", "America/New_York")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -670,7 +671,13 @@ async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<
     if !out.status.success() {
         return Err(String::from_utf8(out.stderr).unwrap());
     }
-    let printed = String::from_utf8(out.stdout).unwrap();
+    Ok(String::from_utf8(out.stdout).unwrap())
+}
+
+async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<Preflight, String> {
+    let v12 = format_iso_millis(now_millis_for_test() - v12_days_ago * DAY);
+    let file = PREFLIGHT.replace("ROLLBACK;", &format!("{write}\nROLLBACK;"));
+    let printed = psql(db, &v12, &file).await?;
     let stored: Vec<String> = sqlx::query_scalar(
         "SELECT id FROM tickets UNION SELECT opener_id FROM tickets
          UNION SELECT user_id FROM retention_deletion_requests",
@@ -703,6 +710,7 @@ async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<
         notices: table(6, DAY / 24),
         deadlines: table(4, DAY / 24),
         history: table(1, DAY / 24),
+        late_returns: table(1, DAY),
     };
     assert_eq!(lines.next(), None);
     Ok(counted)
@@ -847,6 +855,158 @@ async fn the_preflight_counts_every_unresolved_notice_without_a_transcript() {
     db.close().await.unwrap();
 }
 
+/// At its last instant cleanup keeps a transcript, and one millisecond later it deletes it.
+/// The preflight prints the deadline that was stored at the close, and it counts as overdue
+/// only what cleanup deletes at that instant.
+#[tokio::test]
+async fn the_preflight_agrees_with_cleanup_at_every_deadline() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let mut wrong = Vec::new();
+    for (notice, closed, deadline, last) in [
+        (
+            TwoYears,
+            "2026-02-28T12:00:00.000Z",
+            "2028-02-28T12:00:00.000Z",
+            "2028-02-28T12:00:00.000Z",
+        ),
+        (
+            TwoYears,
+            "2028-02-28T23:59:59.999Z",
+            "2030-02-28T23:59:59.999Z",
+            "2030-02-28T23:59:59.999Z",
+        ),
+        (
+            TwoYears,
+            "2028-02-29T00:00:00.000Z",
+            "2030-03-01T00:00:00.000Z",
+            "2030-02-28T23:59:59.999Z",
+        ),
+        (
+            TwoYears,
+            "2028-02-29T12:00:00.000Z",
+            "2030-03-01T00:00:00.000Z",
+            "2030-02-28T23:59:59.999Z",
+        ),
+        (
+            TwoYears,
+            "2028-02-29T23:59:59.999Z",
+            "2030-03-01T00:00:00.000Z",
+            "2030-02-28T23:59:59.999Z",
+        ),
+        (
+            TwoYears,
+            "2028-03-01T00:00:00.000Z",
+            "2030-03-01T00:00:00.000Z",
+            "2030-03-01T00:00:00.000Z",
+        ),
+        (
+            NinetyDays,
+            "2028-02-29T12:00:00.000Z",
+            "2028-05-29T12:00:00.000Z",
+            "2028-05-29T11:59:59.999Z",
+        ),
+    ] {
+        let id = format!("{}, {closed}", notice.period());
+        open(&tickets, &id, Some(notice)).await;
+        close(&tickets, &id, at(closed), said("hello")).await;
+        let stored: String = sqlx::query_scalar("SELECT purge_after FROM ticket_transcripts")
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(stored, deadline);
+        // Cleanup reads its clock in whole milliseconds. The database's is finer.
+        let within = last.replace('Z', "999Z");
+        let after = format_iso_millis(at(last) + 1);
+        for (instant, cleanup, due) in [(last, last, 0), (&within, last, 0), (&after, &after, 1)] {
+            let file = PREFLIGHT.replace("now()", &format!("timestamptz '{instant}'"));
+            let printed = psql(&db, V12, &file).await.unwrap();
+            let name = match notice {
+                TwoYears => "two_years|1|",
+                NinetyDays => "newly_affected|1|",
+            };
+            let line = printed.lines().find(|line| line.starts_with(name));
+            let expected = format!("{name}0|{deadline}|{due}");
+            if line != Some(&expected) {
+                wrong.push(format!("at {instant}: {line:?}, expected {expected}"));
+            }
+            let deleted = tickets.purge_expired(at(cleanup)).await.unwrap();
+            assert_eq!(deleted, due, "{id} at {instant}");
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    db.close().await.unwrap();
+}
+
+/// What a server's return leaves in the queue once #3482 is in: a row without the server's
+/// name that says whether the 72 hours had passed. The next retention run deletes it.
+async fn come_back(pool: &PgPool, guild: &str) {
+    let renamed = sqlx::query(
+        "UPDATE retention_guild_purge_queue
+         SET guild_id = CASE WHEN enqueued_at + interval '72 hours' < statement_timestamp()
+             THEN 'returned:late:' ELSE 'returned:in-time:' END || gen_random_uuid()
+         WHERE guild_id = $1",
+    )
+    .bind(guild)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(renamed.rows_affected(), 1);
+}
+
+/// A server that came back has no deadline any more, whichever server it is. Only a return
+/// after the 72 hours leaves something to report.
+#[tokio::test]
+async fn the_preflight_has_no_deadline_for_a_server_that_came_back() {
+    let Some(db) = database().await else { return };
+    let removed = async |guild: &str, hours_ago: i32| {
+        handle_guild_delete(db.pool(), guild, None).await.unwrap();
+        sqlx::query("UPDATE retention_guild_purge_queue SET enqueued_at = now() - make_interval(hours => $2) WHERE guild_id = $1")
+            .bind(guild)
+            .bind(hours_ago)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    };
+    let mut wrong = Vec::new();
+    for migrated in [true, false] {
+        if !migrated {
+            before_the_notice_columns(db.pool()).await;
+        }
+        for (first, second) in [(GUILD, OTHER_GUILD), (OTHER_GUILD, GUILD)] {
+            let mut expect = async |step: &str, purges: &str, late: &str| {
+                let read = preflight(&db, 100, "").await.unwrap();
+                let printed = (read.deadlines, read.late_returns);
+                let deadlines = format!("member_deletions 0 - 0\nserver_purges {purges}\ntranscripts 0 - 0\nearliest {purges}");
+                let expected = (deadlines, late.to_owned());
+                if printed != expected {
+                    wrong.push(format!(
+                        "0514 {migrated}, {first}, {step}: {printed:?}, expected {expected:?}"
+                    ));
+                }
+            };
+            removed(second, 10).await;
+            removed(first, 71).await;
+            expect("both wait", "2 1 0", "0").await;
+            come_back(db.pool(), first).await;
+            expect("back in time", "1 62 0", "0").await;
+            removed(first, 73).await;
+            expect("removed again and late", "2 -1 1", "0").await;
+            come_back(db.pool(), first).await;
+            expect("back late", "1 62 0", "1").await;
+            come_back(db.pool(), second).await;
+            expect("both back", "0 - 0", "1").await;
+            sqlx::query("DELETE FROM retention_guild_purge_queue")
+                .execute(db.pool())
+                .await
+                .unwrap();
+            expect("after the next run", "0 - 0", "0").await;
+        }
+    }
+    assert!(wrong.is_empty(), "\n{}", wrong.join("\n"));
+    db.close().await.unwrap();
+}
+
 /// Every deadline that a rollback can break counts from its original request, removal or
 /// close. Only finishing or cancelling the work clears one. Asking again does not move it.
 #[tokio::test]
@@ -883,7 +1043,7 @@ async fn the_preflight_gives_the_earliest_original_deadline() {
         "member_deletions 2 1 0\nserver_purges 1 -1 1\ntranscripts 1 24 0\nearliest 4 -1 1"
     );
 
-    cancel_guild_purge(db.pool(), OTHER_GUILD).await.unwrap();
+    come_back(db.pool(), OTHER_GUILD).await;
     assert_eq!(
         deadlines().await,
         "member_deletions 2 1 0\nserver_purges 0 - 0\ntranscripts 1 24 0\nearliest 3 1 0"
