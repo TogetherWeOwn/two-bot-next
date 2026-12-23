@@ -95,7 +95,7 @@ pub const TICKET_OPEN_ID: &str = "two:tickets:open";
 pub const TICKET_CLAIM_ID: &str = "two:tickets:claim";
 /// Ticket close button.
 pub const TICKET_CLOSE_ID: &str = "two:tickets:close";
-/// The two choices that `/privacy opt-out` offers under the next opt-out policy.
+/// The two choices that `/privacy opt-out` offers under the opt-out policy.
 pub const PRIVACY_OPT_OUT_KEEP_ID: &str = "two:privacy:opt-out:keep";
 pub const PRIVACY_OPT_OUT_REVIEW_ID: &str = "two:privacy:opt-out:review";
 /// LFG signup select prefix (`src/announcements/discord.ts`).

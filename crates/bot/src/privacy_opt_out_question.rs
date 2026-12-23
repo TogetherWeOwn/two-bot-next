@@ -1,4 +1,4 @@
-//! `/privacy opt-out` once the next opt-out policy is in effect.
+//! `/privacy opt-out` once the opt-out policy is in effect.
 //!
 //! The bot privately offers two choices: keep counting, or have the server owner review a
 //! right to stop it. Neither writes anything to the database. Only a person can opt the
@@ -45,7 +45,7 @@ const NOT_REFERRED_REPLY: &str = "We couldn't pass your request on, so nobody ha
 
 const EXPIRED_REPLY: &str = "This question is no longer open. Use `/privacy opt-out` again.";
 
-/// When the next opt-out policy starts. Missing or unusable configuration means never. It
+/// When the opt-out policy starts. Missing or unusable configuration means never. It
 /// decides which commands get the question and never which data is kept.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct OptOutPolicy(V12Cutover);
@@ -69,7 +69,7 @@ impl OptOutPolicy {
             .is_some_and(|sent_at| self.0.active_at(sent_at).is_some())
     }
 
-    /// Whether this command gets the question instead of the opt-out it has today.
+    /// Whether this command gets the question instead of the immediate opt-out.
     pub(crate) fn asks(self, interaction: &Interaction) -> bool {
         self.covers(interaction) && privacy_action(interaction) == PrivacyAction::OptOut
     }

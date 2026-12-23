@@ -339,7 +339,7 @@ pub struct CommandRuntime {
     voice_kick_vote: Mutex<Option<VoiceKickVote>>,
     voice_beacons: Mutex<Option<Arc<DismissMemberBeacon>>>,
     game_price: OnceLock<two_bot::game_price::PriceLookup>,
-    /// When the next opt-out policy starts; read from the environment on first use.
+    /// When the opt-out policy starts; read from the environment on first use.
     pub(crate) opt_out_policy: OnceLock<crate::privacy_opt_out_question::OptOutPolicy>,
     /// Test-only live-settings override: per-instance reader for consumer
     /// acceptance. Production stays `None` and reads the poller snapshot.
