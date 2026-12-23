@@ -3387,6 +3387,8 @@ for a late return and `infinity` for one in time. If that fails too, the queue r
 as it is, because nothing else would show the breach, and the log has
 `retention return not noted`. No run purges a server while the bot is in it. Each run
 holds the purge, raises its alert and keeps the row. The next start of the bot cancels it.
+If the queue does not even let the row go, the gateway stops without moving on, and
+Discord sends the return again after the restart.
 
 Execute runs never overlap, not even in two processes. The second one waits until the
 first has ended. If the first one's process hangs, the database lets the next run start

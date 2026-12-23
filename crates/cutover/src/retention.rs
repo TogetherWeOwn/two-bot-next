@@ -1547,7 +1547,7 @@ pub async fn cancel_guild_purge(
 ) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
     // This needs no new row, no other table and no column that an older schema lacks.
-    let rename = async || {
+    let rename = async || -> Result<bool, sqlx::Error> {
         let renamed = sqlx::query(sqlx::AssertSqlSafe(format!(
             "UPDATE retention_guild_purge_queue
              SET guild_id = CASE WHEN {RETURNED_LATE} THEN 'returned:late:'
@@ -1561,38 +1561,15 @@ pub async fn cancel_guild_purge(
         .await?;
         Ok(renamed.rows_affected() > 0)
     };
-    let mut cancelled = rename().await;
-    if cancelled.is_err() {
+    let mut renamed = rename().await;
+    if renamed.is_err() {
         // The connection may be all that failed.
-        cancelled = rename().await;
+        renamed = rename().await;
     }
-    if cancelled.is_err() {
-        cancelled = cancel_by_check(pool, guild_id, joined_at).await;
+    match renamed {
+        Ok(renamed) => Ok(renamed),
+        Err(_) => cancel_by_check(pool, guild_id, joined_at).await,
     }
-    let error = match cancelled {
-        Ok(cancelled) => return Ok(cancelled),
-        Err(error) => error,
-    };
-    let queued = sqlx::query("SELECT 1 FROM retention_guild_purge_queue WHERE guild_id = $1")
-        .bind(guild_id)
-        .fetch_optional(pool)
-        .await?
-        .is_some();
-    let code = error.as_database_error().and_then(|error| error.code());
-    if queued && code.as_deref() == Some("42501") {
-        // The gateway holds its cursor for a missing grant.
-        return Err(error);
-    }
-    if queued {
-        // The row is all that shows a breach, so it stays. The run holds and reports it
-        // while the bot is in the server, and the next `GUILD_CREATE` cancels it.
-        two_bot_core::metrics::global().set_retention_alert_unrecorded(true);
-        tracing::warn!(
-            cause = db_cause(&error),
-            "retention return not noted, the purge stays queued and is held"
-        );
-    }
-    Ok(false)
 }
 
 /// Whether the deadline had passed when the server came back.
@@ -1601,6 +1578,10 @@ const RETURNED_LATE: &str = "enqueued_at + make_interval(hours => $2::int)
 
 /// For a queue that lets the purge go but takes no word about it. The word goes where a
 /// run writes that a purge finished. A breach that an alert has counted is no news.
+///
+/// If the queue does not even let the purge go, that is an error: the gateway holds its
+/// cursor, and Discord sends the return again after the restart. If only the word finds no
+/// place, the purge stays queued, because nothing else would show a breach.
 async fn cancel_by_check(
     pool: &PgPool,
     guild_id: &str,
@@ -1623,23 +1604,42 @@ async fn cancel_by_check(
     let Some((removal_id, late)) = removal else {
         return Ok(false);
     };
-    sqlx::query("SET LOCAL lock_timeout = '1s'")
+    let noted = async move {
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO retention_purge_checks AS known (removal_id, due_at, finished, unconfirmed)
+             VALUES ($1::uuid, CASE WHEN $2 THEN '-infinity'::timestamptz ELSE 'infinity' END,
+                     TRUE, 'no')
+             ON CONFLICT (removal_id) DO UPDATE SET
+                 finished = TRUE,
+                 due_at = CASE WHEN known.overdue_alerted THEN 'infinity' ELSE excluded.due_at END",
+        )
+        .bind(removal_id)
+        .bind(late)
         .execute(&mut *tx)
         .await?;
-    sqlx::query(
-        "INSERT INTO retention_purge_checks AS known (removal_id, due_at, finished, unconfirmed)
-         VALUES ($1::uuid, CASE WHEN $2 THEN '-infinity'::timestamptz ELSE 'infinity' END,
-                 TRUE, 'no')
-         ON CONFLICT (removal_id) DO UPDATE SET
-             finished = TRUE,
-             due_at = CASE WHEN known.overdue_alerted THEN 'infinity' ELSE excluded.due_at END",
-    )
-    .bind(removal_id)
-    .bind(late)
-    .execute(&mut *tx)
-    .await?;
-    tx.commit().await?;
-    Ok(true)
+        tx.commit().await
+    };
+    let Err(error) = noted.await else {
+        return Ok(true);
+    };
+    let queued = sqlx::query("SELECT 1 FROM retention_guild_purge_queue WHERE guild_id = $1")
+        .bind(guild_id)
+        .fetch_optional(pool)
+        .await?
+        .is_some();
+    if queued {
+        // The run holds and reports it while the bot is in the server, and the next
+        // `GUILD_CREATE` cancels it.
+        two_bot_core::metrics::global().set_retention_alert_unrecorded(true);
+        tracing::warn!(
+            cause = db_cause(&error),
+            "retention return not noted, the purge stays queued and is held"
+        );
+    }
+    Ok(false)
 }
 
 /// Queue a user deletion request. Returns the request id.
