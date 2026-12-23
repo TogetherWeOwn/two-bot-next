@@ -6,9 +6,48 @@ import subprocess
 import tempfile
 import unittest
 
+import yaml
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ".github/actions/ci-inputs/inputs.sh"
 WORKFLOW = (ROOT / ".github/workflows/ci.yml").read_text()
+# A changed file, then whether the Rust jobs and the image job must run and keep it.
+CHANGES = (
+    ("crates/bot/src/main.rs", True, True),
+    ("crates/bot/tests/it/main.rs", True, False),
+    ("crates/store/migrations/0001_new.sql", True, True),
+    ("crates/music-worker/src/main.rs", True, False),
+    ("crates/music-worker/Cargo.toml", True, True),
+    ("Dockerfile", True, True),
+    (".github/workflows/ci.yml", True, True),
+    ("wrangler/src/worker.ts", True, False),
+    # Rust tests read this page, so a change to it alone can break them.
+    ("docs/metrics.md", True, False),
+    ("docs/README.md", False, False),
+    ("scripts/ci/flake_ledger.py", False, False),
+    ("wrangler/wrangler.toml", False, False),
+    (".github/workflows/release.yml", False, False),
+    # Cargo, rustup, rustfmt and clippy find these by their place. Nothing names them, so nothing
+    # else fails when they are gone.
+    ("tests/root_probe.rs", True, False),
+    ("tests/probe/main.rs", True, False),
+    ("tests/probe/support.rs", True, False),
+    ("tests/probe/data/answer.txt", True, False),
+    ("build.rs", True, True),
+    ("src/bin/probe.rs", True, True),
+    ("examples/probe.rs", True, True),
+    ("examples/probe/main.rs", True, True),
+    ("benches/probe.rs", True, True),
+    ("crates/new/Cargo.toml", True, True),
+    ("crates/new/src/lib.rs", True, True),
+    (".cargo/config.toml", True, True),
+    (".cargo/config", True, True),
+    ("rust-toolchain", True, True),
+    (".rustfmt.toml", True, True),
+    (".clippy.toml", True, True),
+    ("wrangler/.npmrc", True, False),
+    ("a new folder/a file no list knows é.txt", True, True),
+)
 
 
 class CiInputsTests(unittest.TestCase):
@@ -42,23 +81,37 @@ class CiInputsTests(unittest.TestCase):
     def affected(self):
         return tuple(self.inputs("changed", name, "HEAD^1").stdout.strip() for name in ("rust", "image"))
 
-    def test_a_change_runs_the_jobs_that_read_it(self):
-        for path, expected in (
-            ("crates/bot/src/main.rs", ("true", "true")),
-            ("crates/store/migrations/0001_new.sql", ("true", "true")),
-            ("crates/music-worker/src/main.rs", ("true", "false")),
-            ("Dockerfile", ("true", "true")),
-            (".github/workflows/ci.yml", ("true", "true")),
-            ("crates/bot/tests/it/main.rs", ("true", "false")),
-            # Rust tests read this page, so a change to it alone can break them.
-            ("docs/metrics.md", ("true", "false")),
-            ("docs/README.md", ("false", "false")),
-            ("a new folder/notes.txt", ("false", "false")),
-        ):
+    def kept(self, path):
+        found = []
+        for name in ("rust", "image"):
+            self.assertEqual(self.inputs("keep-only", name).returncode, 0)
+            found.append((self.repo / path).exists())
+            self.git("checkout", "--force", "HEAD")
+        return tuple(found)
+
+    def test_a_change_runs_the_jobs_that_can_read_it_and_stays_in_their_checkout(self):
+        for path, *expected in CHANGES:
             with self.subTest(path):
                 self.write(path, "changed\n")
                 self.commit()
-                self.assertEqual(self.affected(), expected)
+                self.assertEqual(self.affected(), tuple("true" if job else "false" for job in expected))
+                self.assertEqual(self.kept(path), tuple(expected))
+
+    def test_a_push_runs_every_job_with_its_whole_checkout(self):
+        self.write("docs/README.md", "changed\n")
+        self.commit()
+        action = yaml.safe_load((ROOT / ".github/actions/ci-inputs/action.yml").read_text())
+        for event, affected in (("pull_request", "false"), ("push", "true")):
+            output = self.repo / "output"
+            output.write_text("")
+            subprocess.run(["bash", "-eo", "pipefail", "-c", action["runs"]["steps"][0]["run"]],
+                           cwd=self.repo, check=True, capture_output=True,
+                           env={"PATH": "/usr/bin:/bin", "EVENT_NAME": event, "GITHUB_OUTPUT": str(output)})
+            self.assertEqual(output.read_text(), f"rust={affected}\nimage={affected}\n", event)
+        jobs = yaml.safe_load(WORKFLOW)["jobs"]
+        for name in ("rust", "test", "container"):
+            narrowing = [step for step in jobs[name]["steps"] if "keep-only" in step.get("run", "")]
+            self.assertEqual([step.get("if") for step in narrowing], ["github.event_name == 'pull_request'"], name)
 
     def test_moving_or_deleting_an_input_counts_as_a_change(self):
         self.git("mv", "crates/bot/src/main.rs", "docs/old-main.rs")
@@ -73,12 +126,11 @@ class CiInputsTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertEqual(result.stdout, "")
 
-    def test_files_missing_from_a_list_are_missing_from_its_checkout(self):
+    def test_files_a_job_made_itself_stay(self):
         self.write("docs/generated/commands.md")
         self.assertEqual(self.inputs("keep-only", "rust").returncode, 0)
-        for path, kept in (("docs/metrics.md", True), ("crates/bot/src/main.rs", True), (SCRIPT, True),
-                           ("docs/generated/commands.md", True), ("docs/README.md", False)):
-            self.assertEqual((self.repo / path).exists(), kept, path)
+        self.assertTrue((self.repo / "docs/generated/commands.md").exists())
+        self.assertFalse((self.repo / "docs/README.md").exists())
 
 
 class CheckTests(unittest.TestCase):
