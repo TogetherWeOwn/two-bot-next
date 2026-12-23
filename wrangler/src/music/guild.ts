@@ -196,6 +196,8 @@ export class GuildMusic extends DurableObject<MusicEnv> {
   readonly #scrobbler: Scrobbler;
   #historyTail: Promise<unknown> = Promise.resolve();
   #switchWriters = 0;
+  /** Start Autoplays still waiting on their player, and the setting to put back if they all fail. A newer choice drops it. */
+  #autoplayStarts: { pending: number; was: number } | undefined;
   readonly #restoring = new Map<string, Promise<void>>();
 
   constructor(ctx: DurableObjectState, env: MusicEnv) {
@@ -618,16 +620,13 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     this.sql.exec("UPDATE cards SET restore = NULL WHERE marker = ?", marker);
     let done: string | undefined;
     let refusal = UNAVAILABLE;
-    let autoplayWas: AutoplayMode | undefined;
+    let settleStart: ((started: boolean) => Promise<void>) | undefined;
     try {
       await this.#restoreFirst(channel, Math.min(press.until, Date.now() + RESTORE_WAIT_MS));
       const grant = await this.lease(press.guild, channel);
       if ("busy" in grant) refusal = BUSY;
       else {
-        if (action === "autoplay") {
-          autoplayWas = (await this.settings()).autoplay_mode;
-          await this.updateSettings(press.guild, { autoplay_mode: "radio" });
-        }
+        if (action === "autoplay") settleStart = await this.#startAutoplay();
         const room = { guild: press.guild, channel, ...grant }, expires = Date.now() + ENDED_PRESS_MS;
         const bot = this.#bot(grant.identity);
         if (action !== "restore") {
@@ -646,7 +645,7 @@ export class GuildMusic extends DurableObject<MusicEnv> {
         }
       }
     } catch { }
-    if (!done && autoplayWas) await this.updateSettings(press.guild, { autoplay_mode: autoplayWas }).catch(() => {});
+    await settleStart?.(!!done).catch(() => {});
     if (done) this.sql.exec("UPDATE cards SET due = ? WHERE marker = ?", Date.now(), marker);
     else this.sql.exec("UPDATE cards SET restore = ? WHERE marker = ?", card.restore, marker);
     await this.#arm();
@@ -951,6 +950,38 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     await new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, turn.expires - Date.now())));
   }
 
+  /** Resolves once no autoplay turn relies on the switch. Change it before waiting again. */
+  async #switchFree() {
+    const turn = this.#autoplayTurn();
+    if (turn) {
+      this.#switchWriters++;
+      try { await this.#waitForTurn(turn); } finally { this.#switchWriters--; }
+    }
+    if (this.#autoplayTurn()) throw RangeError("another autoplay turn");
+  }
+
+  #switchAutoplay(mode: number) {
+    this.sql.exec("UPDATE settings SET revision = revision + (autoplay IS NOT ?), autoplay = ?", mode, mode);
+  }
+
+  /** Turns autoplay on for a player that may still refuse. Call the result with whether it started. */
+  async #startAutoplay(): Promise<(started: boolean) => Promise<void>> {
+    await this.#switchFree();
+    const starts = this.#autoplayStarts ??= { pending: 0, was: this.sql.exec<{ autoplay: number }>("SELECT autoplay FROM settings").one().autoplay };
+    starts.pending++;
+    this.#switchAutoplay(AUTOPLAY_SETTING.radio);
+    return async (started) => {
+      starts.pending--;
+      if (!started) {
+        if (starts.pending) return;
+        await this.#switchFree();
+        if (starts.pending || this.#autoplayStarts !== starts) return;
+        this.#switchAutoplay(starts.was);
+      }
+      if (this.#autoplayStarts === starts) this.#autoplayStarts = undefined;
+    };
+  }
+
   async toggleSetting(guild: string, setting: "stay_247" | "pause_when_empty" | "small_art", press: Pick<Press, "id" | "until">, to?: boolean): Promise<MusicSettings> {
     if (!this.#claimPress({ ...press, guild })) return this.settings();
     return this.updateSettings(guild, { [setting]: to ?? !(await this.settings())[setting] });
@@ -966,12 +997,10 @@ export class GuildMusic extends DurableObject<MusicEnv> {
     if (pause_when_empty !== undefined && typeof pause_when_empty !== "boolean") throw RangeError("invalid pause mode");
     if (small_art !== undefined && typeof small_art !== "boolean") throw RangeError("invalid art size");
     if (accent !== undefined && accent !== "cover" && accent !== "off") throw RangeError("invalid accent");
-    const turn = autoplay_mode === undefined ? undefined : this.#autoplayTurn();
-    if (turn) {
-      this.#switchWriters++;
-      try { await this.#waitForTurn(turn); } finally { this.#switchWriters--; }
+    if (autoplay_mode !== undefined) {
+      await this.#switchFree();
+      this.#autoplayStarts = undefined;
     }
-    if (autoplay_mode !== undefined && this.#autoplayTurn()) throw RangeError("another autoplay turn");
     const mode = autoplay_mode === undefined ? null : AUTOPLAY_SETTING[autoplay_mode];
     this.sql.exec(`UPDATE settings SET revision = revision + (autoplay IS NOT coalesce(?, autoplay)),
       autoplay = coalesce(?, autoplay), stay_247 = coalesce(?, stay_247),
