@@ -83,7 +83,7 @@ async fn in_the_next_session(bench: &Bench) {
 }
 
 /// The saved session is too old to resume at the next start.
-async fn wait_too_long(bench: &Bench) {
+pub(super) async fn wait_too_long(bench: &Bench) {
     sqlx::query("UPDATE gateway_sessions SET updated_at = updated_at - interval '16 minutes'")
         .execute(bench.db.pool())
         .await

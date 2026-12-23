@@ -5,7 +5,7 @@
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_core::onboarding::START_BUTTON_ID;
 
-use super::lost_session::start_after;
+use super::lost_session::{start_after, wait_too_long};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
 use super::*;
 
@@ -220,7 +220,8 @@ async fn onboarding_queue_unreadable_request_sends_nothing_and_keeps_the_job() {
             .execute(bench.db.pool())
             .await
             .unwrap();
-        let (_ws, runner) = bench.start().await;
+        let (ws, runner) = bench.start().await;
+        ws.send(resumed(3)).await;
         let reason = failure(runner).await;
         assert!(
             reason.contains("onboarding worker failed (store)"),
@@ -289,6 +290,8 @@ async fn onboarding_queue_new_events_after_an_operator_erasure_follow_the_same_r
         bench.store_dispatch(2, known, None).await;
         bench.world().here.insert(MEMBER, JOINED_AT);
         bench.erase(MEMBER).await;
+        // The bot notices the accepted rules only if this start describes the server.
+        wait_too_long(&bench).await;
         let (ws, runner) = start_after(&bench, &[]).await;
         nothing_is_known_or_sent(&bench, "before they do anything").await;
         let seq = bench.sequence().await;
