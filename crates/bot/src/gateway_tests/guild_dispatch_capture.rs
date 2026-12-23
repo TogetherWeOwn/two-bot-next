@@ -65,7 +65,6 @@ async fn reaches(db: &TestDb, runner: &mut JoinHandle<Result<(), sqlx::Error>>, 
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
     let db = TestDb::new().await;
     let guild = json!({"guild_id": GUILD});
@@ -101,7 +100,6 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn malformed_typed_dispatch_holds_the_cursor_and_stops_the_runner() {
     let db = TestDb::new().await;
     // Twilight types WEBHOOKS_UPDATE and refuses this payload, so the frame

@@ -267,7 +267,7 @@ async fn voice_patch_settles_a_strict_acknowledgement_at_cutoff() {
     assert_no_socket(&listener).await;
 }
 
-#[cfg(feature = "db-tests")]
+#[cfg(feature = "db")]
 mod postgres {
     use super::*;
     use two_bot_core::send_admission::PgSendAdmission;

@@ -2,7 +2,7 @@
 //! restorable point queryable. Only agent-testdb or a CI service container is
 //! admitted, with the agent_test identity. DATABASE_URL is never consulted.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test journal -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test journal`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,7 +113,6 @@ fn delete(table: &str, row: &str) -> JournalEntry {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() {
     let f = Fixture::new().await;
     assert_eq!(watermark_for(&f.pool, "members").await.unwrap(), None);
@@ -149,7 +148,6 @@ async fn journal_captures_insert_update_delete_and_returns_a_restorable_point() 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn watermark_stays_monotonic_under_concurrent_stale_advances() {
     let f = Fixture::new().await;
     let row = identity(&["42", "999"]);
@@ -197,7 +195,6 @@ async fn watermark_stays_monotonic_under_concurrent_stale_advances() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn validation_refuses_uncovered_and_imageless_writes_before_any_sql() {
     let f = Fixture::new().await;
     let bad_table = JournalEntry {

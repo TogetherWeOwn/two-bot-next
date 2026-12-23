@@ -239,7 +239,6 @@ fn roles(state: &Arc<Mutex<DiscordState>>) -> HashSet<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn onboarding_runtime_unknown_only_picker_preserves_roles_and_controls_still_apply() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

@@ -82,7 +82,7 @@
 //! only: no database beyond the disposable test DB, never staging or
 //! production.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test backfill_event_users_reactions_pins -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test backfill_event_users_reactions_pins`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 
 use std::collections::{HashSet, VecDeque};
@@ -603,7 +603,7 @@ fn limit_of(path: &str) -> Option<u64> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
+#[ignore = "the rate-limit client has no event-users, reactions or pins route yet, TOG-22951; expires 2027-01-31; approved by pending"]
 async fn event_users_paginate_through_rate_limit_client_with_max_100() {
     let mock = FakeRest::start(
         vec![
@@ -676,7 +676,7 @@ async fn event_users_paginate_through_rate_limit_client_with_max_100() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
+#[ignore = "the rate-limit client has no event-users, reactions or pins route yet, TOG-22951; expires 2027-01-31; approved by pending"]
 async fn reaction_users_paginate_through_rate_limit_client() {
     let mock = FakeRest::start(
         vec![
@@ -744,7 +744,7 @@ async fn reaction_users_paginate_through_rate_limit_client() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
+#[ignore = "the rate-limit client has no event-users, reactions or pins route yet, TOG-22951; expires 2027-01-31; approved by pending"]
 async fn pins_list_through_rate_limit_client_persists_metadata_only() {
     let mock = FakeRest::start(
         vec![
@@ -826,7 +826,7 @@ async fn pins_list_through_rate_limit_client_persists_metadata_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
+#[ignore = "the rate-limit client has no event-users, reactions or pins route yet, TOG-22951; expires 2027-01-31; approved by pending"]
 async fn blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_counting() {
     let blocklisted: HashSet<String> = [BLOCKED_USER.to_owned()].into_iter().collect();
 
@@ -916,7 +916,7 @@ async fn blocklisted_users_skipped_for_per_user_rows_while_aggregates_keep_count
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
+#[ignore = "the rate-limit client has no event-users, reactions or pins route yet, TOG-22951; expires 2027-01-31; approved by pending"]
 async fn persisted_rows_hold_ids_timestamps_enums_only() {
     let f = Fixture::new().await;
     put_event_user(&f.pool, USER_A).await;
@@ -997,7 +997,7 @@ async fn persisted_rows_hold_ids_timestamps_enums_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22951"]
+#[ignore = "the rate-limit client has no event-users, reactions or pins route yet, TOG-22951; expires 2027-01-31; approved by pending"]
 async fn resume_continues_from_persisted_cursors_per_family() {
     use two_bot_store::backfill_cursors::{get_backfill_cursor, put_backfill_cursor};
 

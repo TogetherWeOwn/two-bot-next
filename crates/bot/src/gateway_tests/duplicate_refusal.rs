@@ -80,7 +80,6 @@ impl RawGateway {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn duplicate_updates_commit_without_dispatching_to_automod() {
     let db = TestDb::new().await;
     let rest = MockRest::with_responder(|request| {

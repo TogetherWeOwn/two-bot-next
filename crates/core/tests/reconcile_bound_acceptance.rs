@@ -16,8 +16,7 @@
 //!
 //! DB access is only the fixed approved disposable test services, empty test
 //! password, isolated schema per test. Doubles never contact Discord.
-//! Controller run: `python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test reconcile_bound_acceptance --locked -- --include-ignored --test-threads=1`
-//! `--include-ignored` runs both legacy opt-in controls and new unskipped tests.
+//! Controller run: `python3 scripts/cargo_cache.py run -- test -p two-bot-core --features db --test reconcile_bound_acceptance --locked`
 #![cfg(feature = "db")]
 
 use std::collections::{HashMap, VecDeque};
@@ -299,7 +298,6 @@ async fn drive_to_ambiguous(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI Postgres service"]
 async fn marker_within_bound_still_reconciles() -> TestResult {
     let db = TestDb::new().await?;
     let (store, service, mirror) = service_for(&db.pool);

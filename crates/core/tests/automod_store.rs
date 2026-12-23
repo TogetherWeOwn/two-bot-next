@@ -48,7 +48,6 @@ async fn acquire(store: &AutomodStore, key: &DeliveryKey) -> DeliveryClaim {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb, or the opt-in CI Postgres service container"]
 async fn durable_claims_ledger_concurrency_and_recovery() {
     let admin = PgPoolOptions::new()
         .max_connections(1)

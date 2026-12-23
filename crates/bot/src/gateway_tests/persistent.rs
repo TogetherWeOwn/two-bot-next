@@ -18,7 +18,6 @@ fn invite(uses: u64) -> InviteState {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn snapshot_bot_activity_and_checkpoint_commit_or_roll_back_together() {
     let db = TestDb::new().await;
     let result =
@@ -132,7 +131,6 @@ async fn snapshot_case(db: &TestDb) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn persistent_pipeline_hydrates_invites_and_stages_bot_departure_on_restart() {
     let db = TestDb::new().await;
     db.store

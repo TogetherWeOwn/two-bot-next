@@ -63,7 +63,7 @@
 //! agent_test identity. DATABASE_URL is never consulted. Loopback HTTP
 //! doubles only: never staging or production Discord.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test backfill_bans_invites_onboarding -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test backfill_bans_invites_onboarding`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 //!
 //! The fixture guild `444444444444444444` and every user/channel id below
@@ -427,7 +427,7 @@ async fn apply_ban_page(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
+#[ignore = "the rate-limit client has no bans, invites or onboarding route yet, TOG-22952; expires 2027-01-31; approved by pending"]
 async fn bans_fetch_applies_blocklist_and_counts_everyone() {
     let page = serde_json::json!([
         ban_entry("111111111111111111", "spam"),
@@ -494,7 +494,7 @@ async fn bans_fetch_applies_blocklist_and_counts_everyone() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
+#[ignore = "the rate-limit client has no bans, invites or onboarding route yet, TOG-22952; expires 2027-01-31; approved by pending"]
 async fn invite_rows_hold_metadata_only() {
     let invites = serde_json::json!([
         {"code": "abc123", "uses": 7, "max_uses": 10, "created_at": "2026-09-01T10:00:00.000Z",
@@ -579,7 +579,7 @@ async fn invite_rows_hold_metadata_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
+#[ignore = "the rate-limit client has no bans, invites or onboarding route yet, TOG-22952; expires 2027-01-31; approved by pending"]
 async fn onboarding_rows_hold_ids_enums_metadata_only() {
     let onboarding = serde_json::json!({
         "guild_id": GUILD,
@@ -707,7 +707,7 @@ async fn onboarding_rows_hold_ids_enums_metadata_only() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL; quarantined red, tracked by TOG-22952"]
+#[ignore = "the rate-limit client has no bans, invites or onboarding route yet, TOG-22952; expires 2027-01-31; approved by pending"]
 async fn bans_invites_onboarding_resume_continues_from_persisted_cursors() {
     let bans_p1 = serde_json::json!([
         ban_entry("111111111111111111", "spam"),

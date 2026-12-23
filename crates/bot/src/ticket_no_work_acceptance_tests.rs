@@ -174,7 +174,6 @@ fn assert_no_storage_details(reply: &str) {
 /// `closing` lifecycle state that recovery planning really does act on, so
 /// the existing recovery guidance stays accurate and must be preserved.
 #[tokio::test]
-#[ignore = "requires agent-testdb or CI service container"]
 async fn interrupted_close_keeps_recovery_guidance_and_stored_state() {
     let db = TestDb::new().await;
     let mock = MockRest::start(

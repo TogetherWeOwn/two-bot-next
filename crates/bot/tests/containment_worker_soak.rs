@@ -47,7 +47,7 @@
 //! these tests in the existing CI containment lane:
 //!
 //! ```text
-//! cargo test -p two-bot --locked --test containment_worker_soak -- --ignored
+//! cargo test -p two-bot --locked --test containment_worker_soak
 //! ```
 //!
 //! The only database touched is the hard-coded disposable
@@ -408,7 +408,6 @@ async fn discord_managed() -> MockRest {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_worker_soak_dry_run_claims_once_across_redelivery_and_restart() {
     let db = TestSchema::new().await;
     let mock = discord_open().await;
@@ -484,7 +483,6 @@ async fn containment_runtime_worker_soak_dry_run_claims_once_across_redelivery_a
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_worker_soak_armed_happy_path_contains_and_persists() {
     let db = TestSchema::new().await;
     let mock = discord_open().await;
@@ -525,7 +523,6 @@ async fn containment_runtime_worker_soak_armed_happy_path_contains_and_persists(
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_worker_soak_preflight_refusal_persists_without_delete() {
     let db = TestSchema::new().await;
     let mock = discord_managed().await;
@@ -556,7 +553,6 @@ async fn containment_runtime_worker_soak_preflight_refusal_persists_without_dele
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_runtime_worker_soak_partial_failure_uncertain_never_retried() {
     let db = TestSchema::new().await;
     let mock = discord_partial().await;

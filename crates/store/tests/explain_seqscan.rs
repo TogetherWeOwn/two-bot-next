@@ -17,7 +17,7 @@
 //! Only agent-testdb or a CI service container is admitted, with the
 //! agent_test identity. DATABASE_URL is never consulted.
 //!
-//! Run: `cargo test -p two-bot-store --locked --test explain_seqscan -- --ignored`
+//! Run: `cargo test -p two-bot-store --locked --test explain_seqscan`
 //! with `TEST_DATABASE_URL` pointed at the authorized test database.
 use std::collections::BTreeSet;
 
