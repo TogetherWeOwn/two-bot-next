@@ -1,0 +1,16 @@
+giveaway_many_winners	runs 14	{Lost: 14}	send lane after a clean run: taken
+kill	kill in recovery	outcome
+none	none	Lost
+another job, holding the send lane	none	Lost
+0 Before UPDATE giveaways	none	Lost
+0 After UPDATE giveaways	none	Lost
+1 Before INSERT automation_audit_log	none	Lost
+1 After INSERT automation_audit_log	none	Lost
+2 Before INSERT discord_send_admission	none	Lost
+2 After INSERT discord_send_admission	none	Lost
+3 Before PATCH /channels/:id/messages/:id	none	Lost
+3 After PATCH /channels/:id/messages/:id	none	Lost
+4 Before INSERT discord_send_admission	none	Lost
+4 After INSERT discord_send_admission	none	Lost
+5 Before UPDATE discord_send_admission	none	Lost
+5 After UPDATE discord_send_admission	none	Lost

@@ -144,11 +144,13 @@ static GIVEAWAY_CREATE: Lane = Lane {
             }
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn giveaway_create() {
     if let Some(sweep) = sweep(&GIVEAWAY_CREATE, "giveaway_create", &MIGRATIONS).await {
+        // #3499: a card that was never sent waits for staff.
         sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Held]);
         assert!(!sweep.blocks_lane);
     }
@@ -185,6 +187,7 @@ static GIVEAWAY_DRAW: Lane = Lane {
             Outcome::of(winners.count(), 1, false)
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
@@ -245,6 +248,7 @@ static GIVEAWAY_MANY_WINNERS: Lane = Lane {
             )
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
@@ -351,11 +355,13 @@ static LFG_CREATE_LANE: Lane = Lane {
             }
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn lfg_create_survives() {
     if let Some(sweep) = sweep(&LFG_CREATE_LANE, "lfg_create_survives", &MIGRATIONS).await {
+        // #3499: a post that was never sent is closed.
         sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Lost]);
         assert!(!sweep.blocks_lane);
         assert_eq!(sweep.after_another_kill(), Outcome::Unsaved);
@@ -389,11 +395,13 @@ static LFG_JOIN: Lane = Lane {
             }
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn lfg_join() {
     if let Some(sweep) = sweep(&LFG_JOIN, "lfg_join", &MIGRATIONS).await {
+        // #3499: the card shows the old list until the next change.
         sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Stray]);
         assert!(!sweep.blocks_lane);
     }
@@ -423,6 +431,7 @@ static LFG_CLOSE: Lane = Lane {
             }
         })
     },
+    twice: true,
 };
 
 #[tokio::test]
@@ -496,11 +505,13 @@ static LEVEL_ROLE_LANE: Lane = Lane {
             Outcome::of(discord.roles(MEMBER).len(), 1, false)
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn level_role() {
     if let Some(sweep) = sweep(&LEVEL_ROLE_LANE, "level_role", &MIGRATIONS).await {
+        // #3498: a replay skips the role. #3497: a role keeps the send lane.
         sweep.assert_only(&[Outcome::Once, Outcome::Lost]);
     }
 }
@@ -531,11 +542,13 @@ static GO_LIVE: Lane = Lane {
     judge: |_, discord| {
         Box::pin(async move { Outcome::of(discord.visible(CHANNEL).len(), 1, false) })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn go_live_survives() {
     if let Some(sweep) = sweep(&GO_LIVE, "go_live_survives", &MIGRATIONS).await {
+        // #3499: a post that may have been sent is never sent again.
         sweep.assert_only(&[Outcome::Once, Outcome::Lost]);
         assert!(!sweep.blocks_lane);
     }

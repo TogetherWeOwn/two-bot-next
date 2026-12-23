@@ -20,7 +20,7 @@ const DISCORD_EPOCH_MS: i64 = 1_420_070_400_000;
 
 impl ActionExecutor {
     /// Edit a message and free the send lane for the next call.
-    /// [`Self::edit_message_with_components`] keeps the lane for a minute.
+    /// [`Self::edit_message_with_components`] keeps it for a minute (#3497).
     pub(crate) async fn edit_own_message(
         &self,
         channel_id: &str,

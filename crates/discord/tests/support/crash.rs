@@ -13,6 +13,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::future::Future;
+use std::io::Write;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::{Arc, Mutex};
@@ -41,7 +42,8 @@ const CHILD: &str = "CRASH_CHILD";
 const CHILD_DATABASE_PORT: &str = "CRASH_DATABASE_PORT";
 const CHILD_DATABASE_NAME: &str = "CRASH_DATABASE_NAME";
 const CHILD_DISCORD: &str = "CRASH_DISCORD";
-/// Set to `1` to also kill the recovery at each of its own changes.
+/// `1` also kills the recovery of every lane at each of its changes, `0` of
+/// none. Otherwise [`Lane::twice`] decides.
 pub const TWICE: &str = "CRASH_TWICE";
 /// A folder that receives one TSV file per lane.
 pub const REPORT: &str = "CRASH_REPORT_DIR";
@@ -61,6 +63,8 @@ pub struct Lane {
     /// Runs in a fresh child after every restart.
     pub recover: fn(Process) -> Work<'static, ()>,
     pub judge: for<'a> fn(&'a PgPool, &'a Discord) -> Work<'a, Outcome>,
+    /// Also kill the recovery at each of its changes.
+    pub twice: bool,
 }
 
 /// What a freshly started bot process can reach.
@@ -193,9 +197,13 @@ impl Gate {
         self.state.lock().unwrap().closed = false;
     }
 
+    /// Wakes the parent once per cut. A second wake-up would stay behind and
+    /// kill the next restart before it did anything.
     fn close(&self) {
-        self.state.lock().unwrap().closed = true;
-        self.cut.notify_one();
+        let was_closed = std::mem::replace(&mut self.state.lock().unwrap().closed, true);
+        if !was_closed {
+            self.cut.notify_one();
+        }
     }
 
     fn arrive(&self, change: Option<String>) -> Pass {
@@ -837,6 +845,9 @@ const RESTARTS: [Duration; 4] = [
     Duration::from_secs(600),
     Duration::from_secs(3_600),
 ];
+/// One more restart when the last of those was itself killed. It outlasts
+/// every lease and comes before an hourly job is due again.
+const AFTER_LAST_KILL: Duration = Duration::from_secs(900);
 
 struct Ran {
     outcome: Outcome,
@@ -862,10 +873,16 @@ async fn run_once(lane: &Lane, test: &str, url: &str, migrations: &Migrator, pla
             .await
             .unwrap();
     world.gate.arm(plan.second.as_ref());
+    let mut killed = false;
     for wait in RESTARTS {
         world.age(lane, wait).await;
         world.run(test, "recover").await;
+        killed = world.gate.was_cut();
         world.gate.reopen();
+    }
+    if killed {
+        world.age(lane, AFTER_LAST_KILL).await;
+        world.run(test, "recover").await;
     }
     let recovery = world.gate.seen();
     let outcome = (lane.judge)(world.db.pool(), &world.discord).await;
@@ -922,9 +939,9 @@ async fn run_all(
 }
 
 /// Run `lane` once without a kill, once right after another job's kill, then
-/// once per change and side with a kill there. Restart it after each and judge the result. `test` is the full name
-/// of the calling test, which the child runs again. Returns nothing in the
-/// child.
+/// once per change and side with a kill there. Restart it after each and judge
+/// the result. `test` is the full name of the calling test, which the child
+/// runs again. Returns nothing in the child.
 pub async fn sweep(
     lane: &'static Lane,
     test: &'static str,
@@ -952,7 +969,7 @@ pub async fn sweep(
         ..Plan::default()
     });
     runs.extend(run_all(lane, test, &url, migrations, kills.collect()).await);
-    if std::env::var(TWICE).is_ok_and(|value| value == "1") {
+    if std::env::var(TWICE).map_or(lane.twice, |value| value == "1") {
         let mut plans = Vec::new();
         for (point, ran) in &runs {
             for second in cuts(&ran.recovery) {
@@ -1013,7 +1030,8 @@ impl Sweep {
             self.points.len(),
             self.tally()
         );
-        eprint!("{summary}");
+        // Past the test runner's capture, so that CI shows the counts of a pass.
+        let _ = std::io::stderr().write_all(summary.as_bytes());
         let Ok(folder) = std::env::var(REPORT) else {
             return;
         };
@@ -1084,6 +1102,16 @@ mod tests {
         assert!(gate.arrive(Some("second".into())) == Pass::Stop);
         assert!(gate.arrive(None) == Pass::Stop);
         assert_eq!(gate.seen(), ["first", "second"]);
+    }
+
+    #[tokio::test]
+    async fn one_cut_wakes_the_parent_once() {
+        let gate = Gate::default();
+        gate.close();
+        gate.close();
+        gate.cut.notified().await;
+        let again = tokio::time::timeout(Duration::from_millis(10), gate.cut.notified());
+        assert!(again.await.is_err());
     }
 
     #[test]
