@@ -99,7 +99,7 @@ Every `sslmode`/`ssl-mode` occurrence counts, case-insensitively, as in SQLx.
 Decision for F6: under `Required`, the effective mode is `verify-full`,
 whatever the URL spells (`database_tls::apply`).
 
-- The lockfile pins `sqlx-postgres 0.9.0` with `tls-rustls-aws-lc-rs` (bundled
+- The lockfile pins `sqlx-postgres 0.9.1` with `tls-rustls-aws-lc-rs` (bundled
   `webpki-roots`; the aws-lc-rs provider offers hybrid X25519MLKEM768 first
   and falls back to X25519). In
   `src/connection/tls.rs`, `require` sets `accept_invalid_certs` and
