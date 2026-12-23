@@ -44,7 +44,9 @@ A giveaway counts as held only when the runbook's own SQL lists it, its release 
 
 **When the bot may not read the channel.** `CRASH_HISTORY=empty` is a bot without Read Message History and `denied` one without View Channel. Nothing was repeated, also with two kills. The bot can't find its own message then, so 4 giveaway and 4 LFG posts end wrong again, as before the fix: the post is there and its button or menu refuses everyone. The runbook says what staff do about the giveaway. Winners don't depend on the history.
 
-**When Discord doesn't answer the search.** The kill runs don't cover a 503 or a rate limit while the bot looks for its message. `crates/discord/tests/giveaway_recovery_pins.rs` does. Every other giveaway keeps its countdown edit, the job reports the failure, and a later search finds the message.
+**When the search for a giveaway's message is disturbed.** The kill runs don't cover this. `giveaway_recovery_pins.rs` and `giveaway_global_limit_pins.rs` in `crates/discord/tests` do. After a 503 or a rate limit, the job reports the failure and a later search finds the message. A failed search, or a limit on one channel, costs no giveaway in another channel its countdown edit. A message found during a pause is attached after the resume. When the giveaway is cancelled or drawn during the search, the bot turns the button off.
+
+**A slow reply can cost a click.** The bot makes one Discord call at a time, and a click waits 2.5 seconds for its turn. While a slower reply is on its way, the click gets no answer and is not counted, so the member has to click again. The search adds up to ten such reads for each lost message. Any slow read does the same, on main too, and nothing here fixes it.
 
 **When the restart comes ten minutes late.** Discord no longer recognizes the nonce of a winners post by then. With `CRASH_LATE=1`, 24 of the 68 winners runs were held for staff and the other 44 were done once. Nothing was lost or repeated.
 

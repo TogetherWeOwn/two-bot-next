@@ -92,6 +92,15 @@ fn rest_failure(error: DiscordError) -> GiveawayJobError {
     GiveawayJobError::Rest(error.to_string())
 }
 
+fn log_failure(row: &GiveawayRow, error: &DiscordError, message: &'static str) {
+    tracing::warn!(
+        guild_id = row.guild_id.as_str(),
+        giveaway_id = row.id.as_str(),
+        cause = error.cause(),
+        "{message}"
+    );
+}
+
 /// What one claimed row produced: a fresh draw, a lost race, or a skip to
 /// announce because a draw row already exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -131,18 +140,25 @@ enum DrawError {
 static EFFECTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// This process's search for the entry message of a pending giveaway.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug)]
 enum Search {
-    /// Discord answered. Only a restart or a lost reply leaves a giveaway
-    /// pending, so one answer is enough.
-    Answered,
     /// Tries without an answer so far.
     Unanswered(u32),
+    /// The message that was found. It stays here until it is attached, or
+    /// closed because its giveaway ended first. A paused giveaway can wait.
+    Found(String),
+    /// Nothing left to do. Only a restart or a lost reply leaves a giveaway
+    /// pending, so one answer is enough.
+    Settled,
 }
 
 /// Searches by giveaway id. Lock this before [`EFFECTS`], never after it.
 static SEARCHES: tokio::sync::Mutex<BTreeMap<String, Search>> =
     tokio::sync::Mutex::const_new(BTreeMap::new());
+
+/// What Discord said. The outer error is the database's, which ends a job at
+/// once. A Discord failure touches one giveaway, and the others go on.
+type Sent = Result<Result<(), DiscordError>, sqlx::Error>;
 
 #[derive(Debug)]
 pub struct GiveawayRuntime {
@@ -591,8 +607,7 @@ impl GiveawayRuntime {
         self.edit_card(row).await?.map_err(rest_failure)
     }
 
-    /// Edit the entry message. The outer error is the database's.
-    async fn edit_card(&self, row: &GiveawayRow) -> Result<Result<(), DiscordError>, sqlx::Error> {
+    async fn edit_card(&self, row: &GiveawayRow) -> Sent {
         let count = store::entry_count(&self.pool, &row.guild_id, &row.id).await?;
         Ok(self
             .executor
@@ -608,48 +623,76 @@ impl GiveawayRuntime {
     /// Countdown text itself is rendered by Discord. At most one edit per
     /// durable 1h/10m/1m/30s bucket, never one edit per supervisor tick. The
     /// search for a lost entry message comes last, so its failure costs no
-    /// countdown edit, and without the effects lock, so no member waits for it.
+    /// countdown edit, and it does not hold the effects lock. Every failure is
+    /// logged, and the first one is returned after the other work is done.
     pub async fn refresh(&self, guild: &str) -> Result<(), GiveawayJobError> {
         let effects = EFFECTS.lock().await;
         let rows = store::list_active(&self.pool, guild).await?;
-        let now = OffsetDateTime::now_utc();
-        for row in &rows {
-            self.refresh_countdown(row, now).await?;
-        }
+        let edited = self.refresh_countdowns(&rows).await?;
         drop(effects);
-        self.find_lost_card(&rows, now).await
+        let mut searches = SEARCHES.lock().await;
+        let searched = self.find_lost_card(&rows, &mut searches).await;
+        let settled = self.settle_found_cards(guild, &mut searches).await?;
+        edited.and(searched).and(settled).map_err(rest_failure)
     }
 
-    async fn refresh_countdown(
-        &self,
-        row: &GiveawayRow,
-        now: OffsetDateTime,
-    ) -> Result<(), GiveawayJobError> {
-        let remaining = (row.ends_at - now).whole_seconds();
+    /// An edit that a rate limit would delay goes last. The first one that
+    /// waits in vain ends the round, so a limit costs one wait per tick. The
+    /// rest is due again on the next tick.
+    async fn refresh_countdowns(&self, rows: &[GiveawayRow]) -> Sent {
+        let (mut sent, mut limited) = (Ok(()), Vec::new());
+        for row in rows {
+            if self
+                .executor
+                .edit_would_wait(&row.channel_id, &row.message_id)
+            {
+                limited.push(row);
+            } else {
+                sent = sent.and(self.refresh_countdown(row).await?);
+            }
+        }
+        for row in limited {
+            let edit = self.refresh_countdown(row).await?;
+            let in_vain = matches!(edit, Err(DiscordError::Guard(_)));
+            sent = sent.and(edit);
+            if in_vain {
+                break;
+            }
+        }
+        Ok(sent)
+    }
+
+    async fn refresh_countdown(&self, row: &GiveawayRow) -> Sent {
+        let remaining = (row.ends_at - OffsetDateTime::now_utc()).whole_seconds();
         if row.status != "open" || row.message_id == "pending" || remaining <= 0 {
-            return Ok(());
+            return Ok(Ok(()));
         }
         let threshold = [30, 60, 600, 3600]
             .into_iter()
             .find(|threshold| remaining <= *threshold);
         let Some(threshold) = threshold else {
-            return Ok(());
+            return Ok(Ok(()));
         };
         if !store::claim_refresh(&self.pool, row, threshold).await? {
-            return Ok(());
+            return Ok(Ok(()));
         }
-        let Err(error) = self.edit_card(row).await? else {
-            return Ok(());
-        };
-        // Refused before it was sent, for example while a rate limit holds the
-        // send lane. The bucket keeps its edit.
-        if matches!(error, DiscordError::Guard(_))
-            || error.is_admission_blocked()
-            || error.is_admission_storage()
-        {
-            store::release_refresh(&self.pool, row, threshold).await?;
+        let edit = self.edit_card(row).await?;
+        if let Err(error) = &edit {
+            log_failure(
+                row,
+                error,
+                "giveaway countdown edit failed; details withheld",
+            );
+            // Refused before it was sent, for example while a rate limit holds
+            // the send lane. The bucket keeps its edit.
+            if matches!(error, DiscordError::Guard(_))
+                || error.is_admission_blocked()
+                || error.is_admission_storage()
+            {
+                store::release_refresh(&self.pool, row, threshold).await?;
+            }
         }
-        Err(rest_failure(error))
+        Ok(edit)
     }
 
     /// Look for the entry message of one pending giveaway, the one with the
@@ -658,9 +701,9 @@ impl GiveawayRuntime {
     async fn find_lost_card(
         &self,
         rows: &[GiveawayRow],
-        now: OffsetDateTime,
-    ) -> Result<(), GiveawayJobError> {
-        let mut searches = SEARCHES.lock().await;
+        searches: &mut BTreeMap<String, Search>,
+    ) -> Result<(), DiscordError> {
+        let now = OffsetDateTime::now_utc();
         let next = rows
             .iter()
             .filter(|row| {
@@ -671,7 +714,7 @@ impl GiveawayRuntime {
             .filter_map(|row| match searches.get(&row.id) {
                 None => Some((0, row)),
                 Some(Search::Unanswered(tries)) => Some((*tries, row)),
-                Some(Search::Answered) => None,
+                Some(Search::Found(_) | Search::Settled) => None,
             })
             .min_by_key(|(tries, _)| *tries);
         let Some((tries, row)) = next else {
@@ -679,32 +722,60 @@ impl GiveawayRuntime {
         };
         // Counted first, because the job's timeout can cut the search off.
         searches.insert(row.id.clone(), Search::Unanswered(tries + 1));
-        self.attach_found_card(row).await?;
-        searches.insert(row.id.clone(), Search::Answered);
+        let answer = match self.find_card(row).await {
+            Ok(Some(message)) => Search::Found(message),
+            Ok(None) | Err(DiscordError::Rejected(_)) => Search::Settled,
+            Err(error) => {
+                log_failure(
+                    row,
+                    &error,
+                    "giveaway message search failed; details withheld",
+                );
+                return Err(error);
+            }
+        };
+        searches.insert(row.id.clone(), answer);
         Ok(())
     }
 
-    /// Attach the entry message of a create that stopped between the POST and
-    /// the save of its id. Its button refuses everyone until then. A create
+    /// Attach every found message, or close it when its giveaway ended during
+    /// the search. A create that stopped between the POST and the save of the
+    /// message id leaves a button that refuses everyone until then. A create
     /// that never reached Discord stays pending for staff.
-    async fn attach_found_card(&self, row: &GiveawayRow) -> Result<(), GiveawayJobError> {
-        match self.find_card(row).await {
-            Ok(Some(id)) => {
-                let _effects = EFFECTS.lock().await;
-                store::attach_message(&self.pool, &row.guild_id, &row.id, &id).await?;
-                Ok(())
+    async fn settle_found_cards(
+        &self,
+        guild: &str,
+        searches: &mut BTreeMap<String, Search>,
+    ) -> Sent {
+        let mut sent = Ok(());
+        for (id, search) in searches {
+            let Search::Found(message) = search else {
+                continue;
+            };
+            let effects = EFFECTS.lock().await;
+            let attached = store::attach_message(&self.pool, guild, id, message).await?;
+            let row = store::get_giveaway(&self.pool, guild, id).await?;
+            drop(effects);
+            let Some(mut row) = row else { continue };
+            if attached || row.message_id != "pending" {
+                *search = Search::Settled;
+                continue;
             }
-            Ok(None) | Err(DiscordError::Rejected(_)) => Ok(()),
-            Err(error) => {
-                tracing::warn!(
-                    guild_id = row.guild_id.as_str(),
-                    giveaway_id = row.id.as_str(),
-                    cause = error.cause(),
-                    "giveaway message search failed; details withheld"
-                );
-                Err(rest_failure(error))
+            if !matches!(&*row.status, "cancelled" | "drawn") {
+                continue;
             }
+            // The saved row stays as it is. Only its message still looks open.
+            row.message_id = message.clone();
+            let edit = self.edit_card(&row).await?;
+            if let Err(error) = &edit {
+                log_failure(&row, error, "giveaway message not closed; details withheld");
+            }
+            if matches!(edit, Ok(()) | Err(DiscordError::Rejected(_))) {
+                *search = Search::Settled;
+            }
+            sent = sent.and(edit);
         }
+        Ok(sent)
     }
 
     async fn find_card(&self, row: &GiveawayRow) -> Result<Option<String>, DiscordError> {

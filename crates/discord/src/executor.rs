@@ -3472,6 +3472,16 @@ impl ActionExecutor {
         }
     }
 
+    /// Whether a rate limit that this process knows of would delay
+    /// [`Self::edit_message_for_close_refresh`]. Sends nothing.
+    pub(crate) fn edit_would_wait(&self, channel_id: &str, message_id: &str) -> bool {
+        let Ok(edit) = Self::update_message_request(channel_id, message_id, "", &[]) else {
+            return false;
+        };
+        let guard = &self.inner.transport.guard;
+        guard.check_route_now(&bucket_route_key(&edit), false) == Err(GuardError::GlobalPaused)
+    }
+
     /// Bounded nonce reconciliation. An unreadable/denied history is NOT an empty history.
     /// Only messages from this bot in the target channel can establish acceptance.
     pub async fn recover_message_by_nonce(

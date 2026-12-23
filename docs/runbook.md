@@ -3796,18 +3796,25 @@ off, as it is in production today, nothing looks for the message.
 
 Each tick looks for one giveaway, after the countdown edits. If Discord does not
 answer, the job fails, the log says `giveaway message search failed` with the
-giveaway's id, and a later tick tries again. If the button still refuses entries
-and the log has no such line, the bot did not find the message. It misses one in
-a channel where it lacks View Channel or Read Message History, or under more than
-1,000 newer messages. Correct the permission and restart the bot to make it look
-again. Otherwise delete the message if there is one, and cancel the recorded id,
-which holds an active slot.
+giveaway's id, and a later tick tries again. If staff pause the giveaway during
+the search, the bot attaches the message after the resume. If the giveaway is
+cancelled or drawn during the search, the bot turns the message's button off and
+leaves the recorded row as it is.
+
+If the button of an open giveaway still refuses entries and the log has no such
+line, the bot did not find the message. It misses one in a channel where it lacks
+View Channel or Read Message History, or under more than 1,000 newer messages.
+Correct the permission and restart the bot to make it look again. Otherwise
+delete the message if there is one, and cancel the recorded id, which holds an
+active slot.
 
 `giveaway_countdown` ticks every 15 seconds; durable claims permit at most
 one cosmetic refresh at each 1h, 10min, 1min and ending-soon threshold
 through the shared REST pacing guard. A refresh refused before it was sent, for
-example during a rate limit, is tried again on the next tick. Count edits are
-best-effort; the entry row stays authoritative when a display edit fails.
+example during a rate limit, is tried again on the next tick. A failed refresh
+stops no other giveaway. The job still fails, and the log says `giveaway
+countdown edit failed` with the giveaway's id. Count edits are best-effort; the
+entry row stays authoritative when a display edit fails.
 
 `giveaway_draw` ticks every 15 seconds: it claims giveaways that ended in the
 last 72 hours under a 10-minute lease, re-validates eligibility from fresh
