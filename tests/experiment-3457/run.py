@@ -1,14 +1,16 @@
 #!/usr/bin/env python3
 """Run the bot for many simulated Discord servers inside one small box. See README.md.
 
-    run.py search --run direct=BOT --start 100 --out DIR
-    run.py repeat --run direct=BOT@200 --run lean=OTHER_BOT@1000 --repeat 3 --out DIR
+    run.py search --run direct=BOT --start 100 --out NEW_DIR
+    run.py repeat --run direct=BOT@200 --run lean=OTHER_BOT@1000 --repeat 3 --out NEW_DIR
 
 The box is one container with no outside network that holds the bots and their Postgres. Discord is
 played from a second container on the same loopback, so its cost is not charged to the box.
 """
 import argparse
+import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pathlib
@@ -44,6 +46,33 @@ def sh(*args, check=True):
     if check and done.returncode:
         raise RuntimeError(f"{' '.join(map(str, args))}: {done.stderr.strip() or done.stdout.strip()}")
     return done.stdout.strip()
+
+
+def now():
+    return datetime.datetime.now(datetime.timezone.utc).isoformat(timespec="seconds")
+
+
+def sha256(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def private_folder(out):
+    """Create `out`. It must be new, and no other user may be able to swap a folder above it."""
+    parent = out.parent.resolve(strict=True)
+    for folder in (parent, *parent.parents):
+        info = folder.stat()
+        others_can_write = info.st_mode & 0o022 and not info.st_mode & 0o1000  # sticky, like /tmp
+        if info.st_uid not in (0, os.getuid()) or others_can_write:
+            raise PermissionError(f"other users can change {folder}. Use a folder from mktemp -d")
+    out = parent / out.name
+    out.mkdir(mode=0o700)
+    return out
+
+
+def other_boxes(name):
+    """Boxes on this machine besides `name`. Runs that overlap share its load, so they are not independent."""
+    names = sh("docker", "ps", "--filter", "name=experiment-3457-", "--format", "{{.Names}}").split()
+    return {other for other in names if other != name and not other.endswith("-discord")}
 
 
 def cgroup(container_id):
@@ -83,6 +112,7 @@ class Box:
             "-c", "max_wal_size=256MB", "-c", "fsync=off",  # the shared disk's speed is not part of the result
         )
         self.cgroup = cgroup(self.id)
+        self.image = sh("docker", "inspect", "-f", "{{.Image}}", self.id)
 
     def wait_for_postgres(self):
         for _ in range(120):
@@ -152,17 +182,19 @@ def wait_for(seen, text, process, limit, each_minute=lambda: None):
         time.sleep(0.1)
 
 
-def point(bot, label, servers, out, lock=True):
+def point(bot, label, servers, out, group, lock=True):
     """One box, one server count. Returns the result with its verdict."""
     work = out / "work"
     sh("rm", "-rf", work)
     (work / "logs").mkdir(parents=True)
     sh("cp", bot, work / "two-bot")
     sh("cp", os.environ.get("RIG", HERE / "target/release/rig"), work / "rig")
+    result = {"setup": label, "servers": servers, "group": group, "started_at": now(),
+              "bot_sha256": sha256(work / "two-bot"), "rig_sha256": sha256(work / "rig")}
     box = Box(f"experiment-3457-{os.getpid()}", work)
     setup = SETUPS[label]
-    result = {"setup": label, "servers": servers, "load_average_before": os.getloadavg()[0]}
-    said, booted = [], []
+    result |= {"box": box.name, "image": box.image, "load_average_before": os.getloadavg()[0]}
+    said, booted, beside = [], [], set()
     try:
         sh("docker", "exec", "-e", "TWO_DATABASE_TLS=local-only", box.name, "/work/rig", "migrate")
         box.query("ALTER ROLE bot SET statement_timeout = '15s'")
@@ -194,11 +226,14 @@ def point(bot, label, servers, out, lock=True):
         with open(LOCK, "a") as turn:
             if lock:
                 fcntl.flock(turn, fcntl.LOCK_EX)
+            beside |= other_boxes(box.name)
             (work / "go").touch()
             wait_for(said, "measuring", discord, 120 + SETTLE)
+            result["measured_from"] = now()
             before = box.usage()
             wait_for(said, "measured", discord, 60 + MEASURE, lambda: held.append(box.held_or_fail()))
             after = box.usage()
+            result["measured_until"] = now()
         seconds = after.pop("at") - before.pop("at")
         result |= {name: round((after[name] - before[name]) / 1e6 / seconds, 3) for name in after}
         result["memory"] = box.memory()
@@ -222,6 +257,8 @@ def point(bot, label, servers, out, lock=True):
         logs = [work / "logs" / f"bot-{line.split()[1]}.log" for line in booted if line.startswith("stopped")]
         sh("cp", work / "postgres.log", *logs, kept)
     result["load_average_after"] = os.getloadavg()[0]
+    result["other_boxes"] = sorted(beside | other_boxes(box.name))
+    result["ended_at"] = now()
     return result
 
 
@@ -258,11 +295,14 @@ def main():
                         help=f"setup ({', '.join(SETUPS)}) and release build of two-bot; give once per version")
     parser.add_argument("--start", type=int, default=100)
     parser.add_argument("--repeat", type=int, default=1)
-    parser.add_argument("--out", type=pathlib.Path, required=True)
+    parser.add_argument("--out", type=pathlib.Path, required=True, help="folder to create; an existing one is refused")
+    parser.add_argument("--group", default=f"{now()}-{os.getpid()}", help="name to store with runs you start together")
     parser.add_argument("--no-lock", action="store_true", help="skip the lock that keeps timed runs apart on a shared host")
     args = parser.parse_args()
-    args.out = args.out.resolve()
-    args.out.mkdir(parents=True, exist_ok=True)
+    try:
+        args.out = private_folder(args.out)
+    except OSError as error:
+        parser.error(f"--out: {error}")
     runs = []
     for run in args.run:
         label, bot = run.split("=", 1)
@@ -270,7 +310,7 @@ def main():
         runs.append((label, bot, int(servers or 0)))
 
     def measure(label, bot, servers):
-        result = {"bot": pathlib.Path(bot).name} | point(bot, label, servers, args.out, not args.no_lock)
+        result = {"bot": pathlib.Path(bot).name} | point(bot, label, servers, args.out, args.group, not args.no_lock)
         with open(args.out / "results.jsonl", "a") as file:
             file.write(json.dumps(result) + "\n")
         print(f"{label} {servers}: {'pass' if result['passed'] else 'fail ' + '; '.join(result['why'])}", flush=True)
