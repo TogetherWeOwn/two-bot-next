@@ -6,19 +6,19 @@
 //! no notice columns, so they stand in for that release before the rollout,
 //! during a rolling upgrade and after a rollback.
 
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{postgres::PgPoolOptions, PgPool};
 use two_bot_core::funnel::{format_iso_millis, now_millis_for_test, parse_iso_millis};
 use two_bot_core::tickets::{
-    NoticeDelivery, TicketStatus, TranscriptMessage, TranscriptNotice, TranscriptSnapshot,
-    format_transcript,
+    format_transcript, NoticeDelivery, TicketStatus, TranscriptMessage, TranscriptNotice,
+    TranscriptSnapshot,
 };
-use two_bot_cutover::RestClient;
 use two_bot_cutover::backfill_history::read_bounded_page;
 use two_bot_cutover::backfill_metadata::HistoryChannel;
 use two_bot_cutover::retention::{
-    RetentionMode, handle_guild_delete, request_user_deletion, run_retention,
+    handle_guild_delete, request_user_deletion, run_retention, RetentionMode,
 };
 use two_bot_cutover::tickets::TicketStore;
+use two_bot_cutover::RestClient;
 use two_bot_testsupport::TestDatabase;
 
 const GUILD: &str = "111111111111111111";
@@ -315,11 +315,9 @@ async fn older_releases_cannot_find_the_channel_of_an_open_two_year_ticket() {
     };
     send(&tickets, "ticket", TwoYears).await;
     assert!(found("ticket").await.unwrap().is_some());
-    assert!(
-        set("transcript_notice_receipt = '1', status = 'open'")
-            .await
-            .is_err()
-    );
+    assert!(set("transcript_notice_receipt = '1', status = 'open'")
+        .await
+        .is_err());
 
     tickets.confirm_notice("ticket", RECEIPT).await.unwrap();
     tickets.claim("ticket", "staff").await.unwrap();
@@ -622,11 +620,9 @@ async fn guild_fence_member_erasure_and_server_cleanup_ignore_the_notice() {
     assert!(!here.transcript_exists("here-2y").await.unwrap());
     assert!(here.transcript_exists("here-2y-kept").await.unwrap());
 
-    assert!(
-        handle_guild_delete(db.pool(), OTHER_GUILD, None)
-            .await
-            .unwrap()
-    );
+    assert!(handle_guild_delete(db.pool(), OTHER_GUILD, None)
+        .await
+        .unwrap());
     run_retention(db.pool(), RetentionMode::Execute)
         .await
         .unwrap();
