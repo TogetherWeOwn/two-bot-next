@@ -540,6 +540,69 @@ async fn only_a_90_day_ticket_has_the_topic_older_releases_post_under() {
     }
 }
 
+/// Every ticket as release 8110ad0bb reads it. That release knows no notice
+/// columns and gives each ticket 90 days, like a ticket without a record.
+async fn read_by_older_release(db: &TestDatabase) -> Vec<Ticket> {
+    type Row = (String, Option<String>, String, String);
+    let rows: Vec<Row> = sqlx::query_as(
+        "SELECT id, channel_id, opener_id, status FROM tickets WHERE guild_id = '100' AND status <> 'closed'",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap();
+    rows.into_iter()
+        .map(|(id, channel_id, opener_id, status)| Ticket {
+            id,
+            guild_id: "100".into(),
+            channel_id,
+            opener_id,
+            claimed_by: None,
+            status: TicketStatus::parse(&status).unwrap(),
+            created_at: 0,
+            closing_started_at: None,
+            closed_at: None,
+            notice: None,
+        })
+        .collect()
+}
+
+/// Anyone who can manage channels can edit a topic and put it back. An older
+/// release that restarts in between must still not promise 90 days in a two-year
+/// ticket, because nothing would show that promise afterwards.
+#[tokio::test]
+async fn an_older_release_never_promises_90_days_in_a_two_year_ticket() {
+    for (v12, notice, repeated) in [(V12, TwoYears, 0), (None, NinetyDays, 1)] {
+        for deleted in [false, true] {
+            let Some(db) = database().await else { return };
+            let channel = Channel::default();
+            let mock = channel.discord().await;
+            press(&runtime(&db, &mock, v12), TicketAction::Open).await;
+            let (topic, opened) = (channel.topic(), record(&db).await);
+            channel.chat(OUT_OF_VIEW);
+
+            for _ in 0..2 {
+                let older = runtime(&db, &mock, None);
+                for ticket in read_by_older_release(&db).await {
+                    channel.set_topic(&format!("two-ticket:{}", ticket.id));
+                    assert!(older.recover_ticket(&ticket).await.is_ok());
+                }
+            }
+            let mut expected = vec![notice];
+            expected.extend(vec![NinetyDays; repeated]);
+            assert_eq!(channel.notices(), expected);
+            if deleted {
+                channel.delete_bot_messages();
+            }
+
+            channel.set_topic(&topic);
+            assert_eq!(record(&db).await, opened);
+            assert_closes_with(&db, &mock, notice).await;
+            mock.shutdown().await;
+            db.close().await.unwrap();
+        }
+    }
+}
+
 /// Someone edited the topic of a two-year ticket, so an older release could have
 /// posted 90 days there. No period is certain, so nothing is posted or closed.
 #[tokio::test]
