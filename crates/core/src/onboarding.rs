@@ -1731,6 +1731,30 @@ mod tests {
     }
 
     #[test]
+    fn anchor_welcome_says_happening_now_only_while_the_event_runs() {
+        const RUN_2: i64 = 1_788_134_400;
+        for (moment, now, next) in [
+            ("119 minutes early", RUN_1 - 119 * 60, Some(RUN_1)),
+            ("last second before the start", RUN_1 - 1, Some(RUN_1)),
+            ("start", RUN_1, None),
+            ("last live second", RUN_1 + 3599, None),
+            ("end", RUN_1 + 3600, Some(RUN_2)),
+            ("a minute after the end", RUN_1 + 3660, Some(RUN_2)),
+        ] {
+            let text = anchor_welcome_text(MEMBER, now, SUNDAY_SQUAD);
+            let named = text
+                .split_once("Next one is <t:")
+                .and_then(|(_, rest)| rest.split_once(":R>."))
+                .map(|(start, _)| start.parse().expect("epoch"));
+            assert_eq!(
+                (text.contains("is happening right now"), named),
+                (next.is_none(), next),
+                "{moment}: {text}"
+            );
+        }
+    }
+
+    #[test]
     fn welcome_posts_picker_per_mode_and_skips_without_a_channel() {
         let legacy = adjudicate_welcome(
             OnboardingMode::Legacy,
