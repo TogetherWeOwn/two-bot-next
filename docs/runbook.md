@@ -2710,7 +2710,7 @@ The rows mean:
 
 #### 3. Check the deadlines
 
-The third table of the preflight gives the first deadline of each kind. It is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time.
+The third table of the preflight gives the first deadline of each kind. It is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time. `transcripts` covers only the 90-day transcripts that an old build keeps too long. Both builds delete the others on time, and the first table has their deadlines.
 
 A release or a rollback is allowed only if all of this is true:
 
