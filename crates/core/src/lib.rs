@@ -438,10 +438,10 @@ pub use router::{
 };
 pub use rsvp::{
     attendance_totals_text, checkin_classification, checkin_idempotency_key, checkin_metadata_json,
-    checkin_not_recorded_text, checkin_occurrence_full_text, checkin_recorded_text, checkin_source,
-    checkin_source_event_id, is_snowflake, normalize_event_link, parse_attendance_occurrence,
-    partition_rsvps, require_manage_events, rsvp_event_full_text, rsvp_rate_limited_text,
-    rsvp_saved_text, rsvp_saved_text_for_transition, rsvp_saved_text_for_transition_with_event,
+    checkin_not_recorded_text, checkin_recorded_text, checkin_source, checkin_source_event_id,
+    is_snowflake, normalize_event_link, parse_attendance_occurrence, partition_rsvps,
+    require_manage_events, rsvp_event_full_text, rsvp_rate_limited_text, rsvp_saved_text,
+    rsvp_saved_text_for_transition, rsvp_saved_text_for_transition_with_event,
     rsvp_saved_text_with_event, validate_event_id, validate_occurrence_id,
     AttendanceClassification, AttendanceOccurrence, AttendanceProof, CheckinError, RsvpAudit,
     RsvpError, RsvpRecord, RsvpStatus, RsvpTotals, RsvpTransition, ATTENDANCE_EVENT_TYPE,

@@ -13,13 +13,13 @@ use twilight_model::{
 };
 use two_bot_core::{
     attendance_totals_text, checkin_idempotency_key, checkin_not_recorded_text,
-    checkin_occurrence_full_text, checkin_recorded_text, classify, compensate_checkin_write,
-    compensate_rsvp_write, list_rsvps, live_gate_announcements_slash, normalize_event_link,
-    now_iso, parse_attendance_occurrence, partition_rsvps, put_rsvp_with_audit,
-    record_checkin_with_audit, require_manage_events, rsvp_event_full_text, rsvp_rate_limited_text,
-    rsvp_saved_text_for_transition, rsvp_saved_text_for_transition_with_event, validate_event_id,
-    validate_occurrence_id, AttendanceProof, CheckinWrite, ClassifierConfig, ClassifyInput,
-    HandlerId, InteractionRouter, RsvpAudit, RsvpRecord, RsvpStatus, RsvpStoreError, SlashOutcome,
+    checkin_recorded_text, classify, compensate_checkin_write, compensate_rsvp_write, list_rsvps,
+    live_gate_announcements_slash, normalize_event_link, now_iso, parse_attendance_occurrence,
+    partition_rsvps, put_rsvp_with_audit, record_checkin_with_audit, require_manage_events,
+    rsvp_event_full_text, rsvp_rate_limited_text, rsvp_saved_text_for_transition,
+    rsvp_saved_text_for_transition_with_event, validate_event_id, validate_occurrence_id,
+    AttendanceProof, CheckinWrite, ClassifierConfig, ClassifyInput, HandlerId, InteractionRouter,
+    RsvpAudit, RsvpRecord, RsvpStatus, RsvpStoreError, SlashOutcome,
 };
 
 use crate::{
@@ -597,20 +597,18 @@ async fn execute(
                 ),
             )
             .await
-            .map_err(|err| match err {
-                RsvpStoreError::OccurrenceAtCapacity => checkin_occurrence_full_text(),
-                err => {
-                    let error_class = match &err {
-                        RsvpStoreError::Db(error) | RsvpStoreError::AuditDb(error) => {
-                            lookup_error_class(Some(error))
-                        }
-                        _ => "other",
-                    };
-                    // WARN without `failure`: marking the flow failed would add a
-                    // `Ref:` line and set this reply apart from the opted-out one.
-                    tracing::warn!(msg = "checkin_write_failed", error_class);
-                    checkin_not_recorded_text(&member_id_str, &resolved.canonical_id)
-                }
+            .map_err(|err| {
+                let error_class = match &err {
+                    RsvpStoreError::OccurrenceAtCapacity => "occurrence_full",
+                    RsvpStoreError::Db(error) | RsvpStoreError::AuditDb(error) => {
+                        lookup_error_class(Some(error))
+                    }
+                    _ => "other",
+                };
+                // WARN without `failure`: marking the flow failed would add a
+                // `Ref:` line and set this reply apart from the opted-out one.
+                tracing::warn!(msg = "checkin_write_failed", error_class);
+                checkin_not_recorded_text(&member_id_str, &resolved.canonical_id)
             })?;
             if !inserted {
                 return Err(checkin_not_recorded_text(

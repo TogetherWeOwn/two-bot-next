@@ -313,8 +313,7 @@ async fn recorded_checkins_write_one_audit_row_each_and_duplicates_none() {
     mock.shutdown().await;
 }
 
-/// Everything Discord sees for one command that stored nothing: each request's
-/// method, path and body.
+/// Every request one no-write command sends to Discord.
 async fn no_write_exchange(
     pool: &Pool<Postgres>,
     id: u64,
@@ -349,8 +348,16 @@ async fn no_write_exchange(
     exchange
 }
 
-/// Staff cannot tell an opted-out member from a duplicate or a failed write:
-/// Discord receives the same bytes for each, and none of them stores a row.
+async fn opt_out(pool: &Pool<Postgres>) {
+    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
+        .bind(GUILD)
+        .bind(OTHER)
+        .execute(pool)
+        .await
+        .unwrap();
+}
+
+/// Opted out, duplicate, full and failed check-ins send Discord the same bytes.
 #[tokio::test]
 async fn opted_out_checkin_stores_nothing_and_reads_like_any_other_no_write() {
     let Some(fixture) = pool().await else {
@@ -358,12 +365,7 @@ async fn opted_out_checkin_stores_nothing_and_reads_like_any_other_no_write() {
     };
     let pool = fixture.pool();
     let occ = anchored("2026-09-30");
-    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
-        .bind(GUILD)
-        .bind(OTHER)
-        .execute(pool)
-        .await
-        .unwrap();
+    opt_out(pool).await;
     let opted_out = no_write_exchange(pool, 910, &occ).await;
     assert_eq!(counts(pool).await, (0, 0, 0), "first check-in, opted out");
     assert_eq!(no_write_exchange(pool, 911, &occ).await, opted_out);
@@ -398,10 +400,31 @@ async fn opted_out_checkin_stores_nothing_and_reads_like_any_other_no_write() {
     assert_eq!(no_write_exchange(pool, 913, &occ).await, opted_out);
     assert_eq!(counts(pool).await, (0, 1, 1), "duplicate");
 
+    // Fill the occurrence without OTHER, who then has no fact of their own.
+    sqlx::query(
+        "WITH gone AS (DELETE FROM community_facts)
+         INSERT INTO community_facts
+           (guild_id, event_type, source_event_id, actor_id, occurred_at, source,
+            classifier_version, classification, matched_rule, idempotency_key)
+         SELECT $1, 'event_attended', 'full:' || n, 'member-' || n,
+                '2026-09-02T10:00:00.000Z', $2, 'v1', 'eligible_human', 'fixture', 'full:' || n
+         FROM generate_series(1, $3) n",
+    )
+    .bind(GUILD)
+    .bind(two_bot_core::checkin_source(&occ))
+    .bind(two_bot_core::MAX_CHECKINS_PER_OCCURRENCE)
+    .execute(pool)
+    .await
+    .unwrap();
+    assert_eq!(no_write_exchange(pool, 914, &occ).await, opted_out);
+    opt_out(pool).await;
+    assert_eq!(no_write_exchange(pool, 915, &occ).await, opted_out);
+    assert_eq!(counts(pool).await, (0, 1, 1_000), "full occurrence");
+
     sqlx::query("ALTER TABLE community_facts RENAME TO community_facts_gone")
         .execute(pool)
         .await
         .unwrap();
-    assert_eq!(no_write_exchange(pool, 914, &occ).await, opted_out);
+    assert_eq!(no_write_exchange(pool, 916, &occ).await, opted_out);
     fixture.close().await;
 }

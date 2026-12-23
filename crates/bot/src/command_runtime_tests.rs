@@ -7333,8 +7333,7 @@ mod game_price_two_examples {
     }
 }
 
-/// A check-in that could not be saved keeps the plain no-write reply. A `Ref:`
-/// would set it apart from the reply for an opted-out member.
+/// A `Ref:` would set a failed check-in apart from an opted-out one.
 #[tokio::test]
 async fn checkin_write_failure_adds_no_reference_to_the_shared_no_write_reply() {
     const EVENT: u64 = 555_555_555_555_555_555;

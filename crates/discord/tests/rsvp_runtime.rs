@@ -1675,7 +1675,11 @@ async fn checkin_at_capacity_refuses_without_new_facts() {
         &attendance(807, MANAGE_EVENTS, USER, &occ),
     )
     .await;
-    assert_reply(&mock, &two_bot_core::checkin_occurrence_full_text(), true);
+    assert_reply(
+        &mock,
+        &two_bot_core::checkin_not_recorded_text(USER, &occ),
+        true,
+    );
     assert_eq!(mock.requests().len(), 4);
     assert_eq!(counts(fixture.pool()).await, (0, 0, 1000));
     mock.shutdown().await;
