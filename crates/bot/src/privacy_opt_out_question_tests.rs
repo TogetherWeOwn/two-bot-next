@@ -1,4 +1,4 @@
-//! `/privacy opt-out` under the next opt-out policy, through the real dispatcher, a
+//! `/privacy opt-out` under the opt-out policy, through the real dispatcher, a
 //! migrated disposable database and a mock Discord.
 #![cfg(test)]
 
@@ -24,8 +24,9 @@ const MEMBER: u64 = 100000000000000463;
 const OTHER: u64 = 100000000000000464;
 const STAFF_CHANNEL: &str = "100000000000000465";
 const ROOM: u64 = 100000000000000466;
-const START: &str = "2027-01-11T12:00:00Z";
-const START_MS: u64 = 1_799_668_800_000;
+/// The production value in `wrangler/wrangler.toml`.
+const START: &str = "2026-12-23T23:18:33Z";
+const START_MS: u64 = 1_798_067_913_000;
 const MINUTE_MS: u64 = 60_000;
 const ANSWERS: [&str; 2] = [PRIVACY_OPT_OUT_KEEP_ID, PRIVACY_OPT_OUT_REVIEW_ID];
 
@@ -257,7 +258,7 @@ fn assert_no_place(text: &str, source: &str) {
 }
 
 #[tokio::test]
-async fn without_a_start_or_before_it_opt_out_works_as_it_does_today() {
+async fn without_a_start_or_before_it_opt_out_acts_at_once() {
     for (start, at_ms) in [
         (None, START_MS + 1),
         (Some(""), START_MS + 1),
@@ -431,6 +432,30 @@ async fn an_opted_out_member_is_not_asked_and_an_old_question_changes_nothing() 
     }
     assert!(fixture.blocked(MEMBER).await);
     assert_eq!(fixture.everything_stored().await, before);
+    fixture.close().await;
+}
+
+/// Declining needs no step in the bot, so the member has to be as they were before asking.
+#[tokio::test]
+async fn a_declined_request_leaves_the_member_as_they_were() {
+    let fixture = Fixture::new(Some(START), Some(STAFF_CHANNEL), Vec::new()).await;
+    let before = fixture.everything_stored().await;
+    fixture.command("opt-out", START_MS).await;
+    let requests = fixture.press(MEMBER, PRIVACY_OPT_OUT_REVIEW_ID).await;
+    assert_eq!(staff_posts(&requests).len(), 1);
+    // The operator tool without `--execute` does this one read.
+    assert!(!fixture.blocked(MEMBER).await);
+    assert_eq!(fixture.everything_stored().await, before);
+
+    fixture.take_part(OTHER, 120).await;
+    assert_eq!(fixture.count("voice_spark_events").await, 2);
+    assert_eq!(fixture.count("events").await, 2);
+    let status = reply(&fixture.command("status", START_MS + 2).await);
+    assert!(!status.contains("You are opted out"), "{status}");
+
+    // They can ask again.
+    let requests = fixture.command("opt-out", START_MS + 3).await;
+    assert!(json(&requests[1]).get("components").is_some());
     fixture.close().await;
 }
 
