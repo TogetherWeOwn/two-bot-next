@@ -4,6 +4,7 @@
 import contextlib
 from datetime import datetime, timedelta, timezone
 import hmac
+from http.client import BadStatusLine, HTTPResponse, IncompleteRead
 import importlib.util
 import io
 import json
@@ -81,7 +82,449 @@ def player_evidence():
             f"{APP_PATH}/instances/{S2}": envelope(player(S2))}
 
 
+def direct(actor):
+    return f"{APP_PATH}/instances/{actor}"
+
+
+def settled(actor, **overrides):
+    return player(actor, state="inactive", **overrides)
+
+
+REPLACED = "the serving version changes before the final read"
+NO_RECORD = "Cloudflare has no instance record (HTTP 404) for {} of {} known staging music players"
+# What Cloudflare answers, on top of two stopped players, and what promote must say about it.
+# An answer is a JSON envelope, raw bytes, an HTTP error status or a transport error.
+HANDOFFS = {
+    "both stopped": ({}, None),
+    "both reviewed inactive": ({INSTANCES: envelope([settled(S1), settled(S2)]),
+                                direct(S1): envelope(settled(S1)), direct(S2): envelope(settled(S2))}, None),
+    "one stopped, one reviewed inactive": ({INSTANCES: envelope([player(S1), settled(S2)]),
+                                            direct(S2): envelope(settled(S2))}, None),
+    "unlisted, but its own record is stopped": ({INSTANCES: envelope([player(S1)])}, None),
+    "one stopped, one without a record": ({INSTANCES: envelope([player(S1)]), direct(S2): 404}, NO_RECORD.format(1, 2)),
+    "the only player without a record": ({OBJECTS: envelope([{"id": S1, "hasStoredData": True}]), INSTANCES: envelope([]),
+                                          direct(S1): 404}, NO_RECORD.format(1, 1)),
+    "no player has a record": ({INSTANCES: envelope([]), direct(S1): 404, direct(S2): 404}, NO_RECORD.format(2, 2)),
+    "listed as stopped, then no record": ({direct(S2): 404}, NO_RECORD.format(1, 2)),
+    "one without a record, one running": ({INSTANCES: envelope([]), direct(S1): 404,
+                                           direct(S2): envelope(player(S2, state="running", started_at=STOP, location="canary"))},
+                                          "active or lacks current exit evidence (state running, started, placed, updated "),
+    "unknown state text": ({INSTANCES: envelope([player(S1), player(S2, state="canary")])},
+                           "active or lacks current exit evidence (state unrecognized, not started, not placed, updated "),
+    "player lookup unavailable": ({direct(S2): 503}, "readback is unavailable (HTTP 503)"),
+    "player lookup refused": ({direct(S2): 403}, "readback is unavailable (HTTP 403)"),
+    "player lookup unanswered": ({direct(S2): urllib.error.URLError("canary")}, "readback is unavailable (no answer)"),
+    "player lookup is not JSON": ({direct(S2): b"<html>canary"}, "readback is malformed"),
+    "player lookup reports failure": ({direct(S2): {"success": False, "errors": [{"code": 1000, "message": "canary"}]}},
+                                      "readback is malformed"),
+    "player lookup without a record": ({direct(S2): envelope(None)}, "is not that player's record"),
+    "player lookup answers for another player": ({direct(S2): envelope(player(S1))}, "is not that player's record"),
+    "player record of another application": ({direct(S2): envelope(player(S2, application_id="canary"))},
+                                            "is not that player's record"),
+    "older direct record": ({direct(S2): envelope(player(S2, stopped="2026-01-01T00:00:00Z"))}, "stale"),
+    "undated record": ({direct(S2): envelope(player(S2, stopped="canary"))}, "invalid timestamp"),
+    "endless player list": ({INSTANCES: envelope([player(S1)], next_page_token="canary"),
+                             f"{INSTANCES}&page_token=canary": envelope([player(S2)], page_token="canary", next_page_token="canary")},
+                            "inventory is incomplete"),
+    "endless stored player list": ({OBJECTS: envelope([], cursor="canary"), f"{OBJECTS}&cursor=canary": envelope([], cursor="canary")},
+                                   "inventory is incomplete"),
+    "player list unavailable": ({INSTANCES: 404}, "readback is unavailable (HTTP 404)"),
+    "stored player list unavailable": ({OBJECTS: 500}, "readback is unavailable (HTTP 500)"),
+    "nothing listed anywhere": ({OBJECTS: envelope([]), INSTANCES: envelope([])}, "missing exit evidence"),
+    "replaced staging version": ({REPLACED: True}, "serving staging version changed"),
+}
+
+
+def promote(changes, later=None):
+    """Run the real promote command against synthetic Cloudflare answers, which become `later` once it waits. Returns its exit code and output."""
+    env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "CLOUDFLARE_API_TOKEN": "token-" + "t" * 40}
+    root = f"https://api.cloudflare.com/client/v4/accounts/{env['CLOUDFLARE_ACCOUNT_ID']}"
+    answers = player_evidence() | changes
+
+    def read(request):
+        answer = answers[request.full_url.removeprefix(root)]
+        if isinstance(answer, int):
+            raise urllib.error.HTTPError(request.full_url, answer, "canary", {}, io.BytesIO(b"canary"))
+        if isinstance(answer, Exception):
+            raise answer
+        response = io.BytesIO(answer if isinstance(answer, bytes) else json.dumps(answer).encode())
+        response.status = 200
+        return response
+
+    serving = staging(pool("0"))
+    final = serving | {"id": APP} if REPLACED in changes else serving
+    output = io.StringIO()
+    with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=read), \
+            mock.patch.object(music, "served", side_effect=[serving, final]), \
+            mock.patch.object(music, "proven", return_value="42"), mock.patch.object(music, "verify_followups"), \
+            mock.patch.object(music, "committed_pool", return_value=1), \
+            mock.patch.object(music.time, "sleep", side_effect=lambda _: answers.update(later or {})), \
+            mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")), \
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        code = music.main(["promote", "--sha", SHA, "--repo", REPO])
+    return code, output.getvalue()
+
+
+PRODUCTION_APP, PLAYER_APP, LISTENER_APP = "1" * 18, "2" * 18, "3" * 18
+# Discord IDs are unsigned 64-bit integers. The last impossible one is production's app plus 2^64.
+LARGEST_ID = str(2 ** 64 - 1)
+IMPOSSIBLE_IDS = str(2 ** 64), "9" * 20, str(2 ** 64 + int(PRODUCTION_APP))
+PLAYER, LISTENER = "cGxheWVy.synthetic.player", "bGlzdGVu.synthetic.listener"
+
+
+def says(body, *headers, status=200):
+    """The bytes of an answer. It declares its true length unless `headers` says otherwise."""
+    headers = headers or (f"Content-Length: {len(body)}",)
+    return "\r\n".join((f"HTTP/1.1 {status} canary", *headers, "", "")).encode() + body
+
+
+def discord_says(*headers, body=b'{"id":"%s"}' % PLAYER_APP.encode(), status=200):
+    """A change to QUALIFICATIONS in which Discord answers for the player with exactly these bytes."""
+    return {"discord": {PLAYER: says(body, *headers, status=status)}}
+
+
+def in_chunks(whole, *headers, sizes=None, end=b"\r\n", last=b"0\r\n\r\n", status=200):
+    """The bytes of a chunked answer. By default it is one chunk, and that chunk and its ending are complete."""
+    body = b""
+    for size in sizes or (b"%x" % len(whole),):
+        part, whole = whole[:int(size, 16)], whole[int(size, 16):]
+        body += size + b"\r\n" + part + end
+    return says(body + last, "Transfer-Encoding: chunked", *headers, status=status)
+
+
+def discord_chunks(*headers, **parts):
+    """A change to QUALIFICATIONS in which Discord answers for the player with 27 bytes in chunks."""
+    return {"discord": {PLAYER: in_chunks(b'{"id":"%s"}' % PLAYER_APP.encode(), *headers, **parts)}}
+
+
+def app(app_id, slot=1, kind="plain_text"):
+    return {"name": f"MUSIC_BOT_APP_{slot}", "type": kind, "text": app_id}
+
+
+def production(*bindings, success=True):
+    return {"success": success, "result": {"bindings": [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}, *bindings]}}
+
+
+LIVE = production(pool("1"), app(PRODUCTION_APP))
+NEVER_UPLOADED = 404
+NO_APP = "production does not serve one readable Discord app ID for music slot 1"
+SHARED = "shares its Discord app with production or with another staging token"
+HELD = "two-music-production exists"
+CHANGED = "production changed while"
+CUT_SHORT = "404 for the production music Worker did not arrive in full"
+ABSENT = b'{"success":false,"errors":[{"code":10007,"message":"canary"}],"messages":[],"result":null}'
+
+
+GONE = says(ABSENT, status=404)
+SETTINGS = json.dumps(LIVE).encode()
+# Cloudflare serves production's main Worker from the account that the token reads.
+ACCOUNT = {"success": True, "errors": [], "result": {"bindings": [{"name": "BOT", "type": "durable_object_namespace"}]}}
+ACCOUNT_SETTINGS = json.dumps(ACCOUNT).encode()
+UNREAD = "could not read the production music pool"
+UNSTRUCTURED = "404 carried no structured error"
+UNPROVEN = "404 does not prove that the production music Worker was never uploaded"
+ELSEWHERE = "does not serve two-bot-next-production"
+# http.client takes this line for the end of the headers and skips the ones after it, because `says` ends it with CR CR LF.
+HIDES = "X-Other: canary\r"
+
+
+class Lost(io.BytesIO):
+    """The bytes of an answer whose connection then fails with `failure`."""
+
+    def __init__(self, data, failure):
+        super().__init__(data)
+        self.failure = failure
+
+    def read(self, size):
+        data = super().read(size)
+        if len(data) < size:
+            raise self.failure
+        return data
+
+
+def reply(answer):
+    """What _open returns or raises for `answer`: JSON, an HTTP error status, an answer's bytes, those bytes and a failure after them, or a failure."""
+    if isinstance(answer, Exception):
+        return answer
+    if isinstance(answer, int):
+        error = {"code": 10007 if answer == NEVER_UPLOADED else 10000, "message": "canary"}
+        answer = says(json.dumps({"success": False, "errors": [error]}).encode(), status=answer)
+    if isinstance(answer, dict):
+        answer = says(json.dumps(answer).encode())
+    source = Lost(*answer) if isinstance(answer, tuple) else io.BytesIO(answer)
+    response = HTTPResponse(mock.Mock(makefile=lambda _: source))
+    response.begin()
+    if response.status < 300:
+        return response
+    return urllib.error.HTTPError("https://api.cloudflare.com", response.status, response.reason, response.headers, response)
+
+
+def absent(old, new):
+    """Cloudflare's 404 for a production that was never uploaded, with one part of its JSON replaced."""
+    assert ABSENT.count(old) == 1, old
+    return says(ABSENT.replace(old, new), status=404)
+
+
+# What differs from a live one-player production beside a staging player and listener on their own apps, and what
+# qualify must say about it. `served` lists production's answers in order; each comparison reads production twice.
+QUALIFICATIONS = {
+    "three different apps": ({}, None),
+    "production drained to pool 0": ({"served": [production(pool("0"), app(PRODUCTION_APP))]}, None),
+    "production without a pool": ({"served": [production(app(PRODUCTION_APP))]}, None),
+    "production never uploaded": ({"served": [NEVER_UPLOADED], "holds": "0", "committed": 0}, None),
+    "an app of a slot that production may not hold": ({"served": [production(pool("1"), app(PRODUCTION_APP), app(PLAYER_APP, slot=2))]}, None),
+    "the player is production's app": ({"discord": {PLAYER: {"id": PRODUCTION_APP}}}, SHARED),
+    "the listener is production's app": ({"discord": {LISTENER: {"id": PRODUCTION_APP}}}, SHARED),
+    "the player is the app of a drained production": (
+        {"served": [production(pool("0"), app(PRODUCTION_APP))], "discord": {PLAYER: {"id": PRODUCTION_APP}}}, SHARED),
+    "the player and the listener are one app": ({"discord": {LISTENER: {"id": PLAYER_APP}}}, SHARED),
+    "one app twice, production never uploaded": (
+        {"served": [NEVER_UPLOADED], "holds": "0", "committed": 0, "discord": {LISTENER: {"id": PLAYER_APP}}}, SHARED),
+    "production declares no app": ({"served": [production(pool("1"))]}, NO_APP),
+    "a drained production declares no app": ({"served": [production(pool("0"))]}, NO_APP),
+    "production's app is a secret": ({"served": [production(pool("1"), app(None, kind="secret_text"))]}, NO_APP),
+    "production's app is a label": ({"served": [production(pool("1"), app("S1"))]}, NO_APP),
+    "production declares two apps for one slot": ({"served": [production(pool("1"), app(PRODUCTION_APP), app("4" * 18))]}, NO_APP),
+    "no staging tokens": ({"tokens": None}, "missing or disarmed"),
+    "one staging token is empty": ({"tokens": f"{PLAYER},"}, "missing or disarmed"),
+    "one staging token is disarmed": ({"tokens": f"{PLAYER},disarmed"}, "missing or disarmed"),
+    "Discord refuses a token": ({"discord": {PLAYER: 401}}, "Discord did not say"),
+    "Discord is unavailable": ({"discord": {LISTENER: urllib.error.URLError("canary")}}, "Discord did not say"),
+    "Discord's answer has no ID": ({"discord": {PLAYER: {"name": "canary"}}}, "Discord did not say"),
+    "Discord's answer is not JSON": (discord_says(body=b"<html>canary"), "Discord did not say"),
+    "Discord's answer is chunked": (discord_says("Transfer-Encoding: chunked", body=b'1b\r\n{"id":"%s"}\r\n0\r\n\r\n' % PLAYER_APP.encode()), None),
+    "Discord's answer names other things' IDs too": (
+        discord_says(body=b'{"owner":{"id":"%s"},"id":"%s"}' % (PRODUCTION_APP.encode(), PLAYER_APP.encode())), None),
+    "Discord's answer is one byte short": (discord_says("Content-Length: 28"), "Discord did not say"),
+    "Discord's chunked answer has no end": (
+        discord_says("Transfer-Encoding: chunked", body=b'1b\r\n{"id":"%s"}\r\n' % PLAYER_APP.encode()), "Discord did not say"),
+    "Discord's chunked answer passes the read limit": (
+        discord_says("Transfer-Encoding: chunked", body=b'2001b\r\n{"id":"%s"}%s\r\n0\r\n\r\n' % (PLAYER_APP.encode(), b" " * 131072)), "Discord did not say"),
+    "Discord's answer is a list": (discord_says(body=b'[["id","%s"]]' % PLAYER_APP.encode()), "Discord did not say"),
+    "Discord's answer does not declare its length": (discord_says("X-Other: canary"), "Discord did not say"),
+    "Discord's answer declares two lengths": (discord_says("Content-Length: 27", "Content-Length: 28"), "Discord did not say"),
+    "Discord's answer repeats its length": (discord_says("Content-Length: 27", "Content-Length: 27"), "Discord did not say"),
+    "Discord's answer has a length and another coding": (
+        discord_says("Content-Length: 27", "Transfer-Encoding: identity"), "Discord did not say"),
+    "Discord's answer has a length and a broken chunked header": (
+        discord_says("Content-Length: 27", "Transfer-Encoding : chunked"), "Discord did not say"),
+    "Discord's answer hides that it is chunked": (
+        discord_says("Content-Length: 27", HIDES, "Transfer-Encoding: chunked"), "Discord did not say"),
+    "Discord's answer hides a second length": (discord_says("Content-Length: 27", HIDES, "Content-Length: 28"), "Discord did not say"),
+    "Discord's answer starts its headers with a folded length": (
+        discord_says(" Content-Length: 28", "Content-Length: 27"), "Discord did not say"),
+    "Discord's answer folds a second length into another header": (
+        discord_says("X-Other: canary\r\n Content-Length: 28", "Content-Length: 27"), "Discord did not say"),
+    "Discord's chunks hide a length": (discord_chunks(HIDES, "Content-Length: 28"), "Discord did not say"),
+    "Discord's answer comes in two chunks": (discord_chunks(sizes=(b"9", b"12")), None),
+    "Discord's chunks lack the final blank line": (discord_chunks(last=b"0\r\n"), "Discord did not say"),
+    "Discord's chunks stop inside a trailer": (discord_chunks(last=b"0\r\nX-Other: canary\r\n"), "Discord did not say"),
+    "Discord's chunks come with a length": (discord_chunks("Content-Length: 27"), "Discord did not say"),
+    "Discord's chunks come with a broken length header": (discord_chunks("Content-Length : 5"), "Discord did not say"),
+    "Discord's chunks are declared twice": (discord_chunks("Transfer-Encoding: chunked"), "Discord did not say"),
+    "Discord's chunk size is not plain hex": (discord_chunks(sizes=(b"0x1b",)), "Discord did not say"),
+    "Discord's chunk lacks its line end": (discord_chunks(end=b"##"), "Discord did not say"),
+    "Discord's answer is partial": (discord_says(status=206), "Discord did not say"),
+    "Discord's answer names two apps": (
+        discord_says(body=b'{"id":"%s","id":"%s"}' % (PRODUCTION_APP.encode(), PLAYER_APP.encode())), "Discord did not say"),
+    "production's app changes during the check": ({"served": [LIVE, LIVE, production(pool("1"), app(PLAYER_APP))]}, CHANGED),
+    "production's pool changes during the check": ({"served": [LIVE, LIVE, production(pool("0"), app(PRODUCTION_APP))]}, CHANGED),
+    "production is uploaded during the check": ({"served": [NEVER_UPLOADED, LIVE], "holds": "0", "committed": 0}, HELD),
+    "production becomes unreadable during the check": ({"served": [LIVE, LIVE, LIVE, 503]}, "could not read the production music pool"),
+    "production's 404 has its declared length": ({"served": [GONE]}, None),
+    "production's 404 is one byte short": ({"served": [says(ABSENT, f"Content-Length: {len(ABSENT) + 1}", status=404)]}, CUT_SHORT),
+    "production's second 404 is one byte short": ({"served": [GONE, says(ABSENT, f"Content-Length: {len(ABSENT) + 1}", status=404)]}, CUT_SHORT),
+    "production's 404 is longer than the read limit": ({"served": [says(ABSENT + b" " * 65536, status=404)]}, CUT_SHORT),
+    "production's 404 is reset": ({"served": [(says(b"", "Content-Length: 40", status=404), ConnectionResetError("canary"))]}, CUT_SHORT),
+    "production's 404 is interrupted": ({"served": [(says(b"", "Content-Length: 40", status=404), IncompleteRead(b"canary"))]}, CUT_SHORT),
+    "production's 404 is nested too deeply": ({"served": [says(b"[" * 60000, status=404)]}, UNSTRUCTURED),
+    "production's 404 comes in chunks": ({"served": [in_chunks(ABSENT, status=404)]}, None),
+    "production's 404 lacks the final blank line": ({"served": [in_chunks(ABSENT, last=b"0\r\n", status=404)]}, CUT_SHORT),
+    "production's 404 repeats its length": ({"served": [says(ABSENT, *[f"Content-Length: {len(ABSENT)}"] * 2, status=404)]}, CUT_SHORT),
+    "production's 404 does not declare its length": ({"served": [says(ABSENT, "X-Other: canary", status=404)]}, CUT_SHORT),
+    "production's 404 hides that it is chunked": (
+        {"served": [says(ABSENT, f"Content-Length: {len(ABSENT)}", HIDES, "Transfer-Encoding: chunked", status=404)]}, CUT_SHORT),
+    "production's 404 gives one error two codes": ({"served": [says(b'{"errors":[{"code":10000,"code":10007}]}', status=404)]}, UNSTRUCTURED),
+    "production's 404 has two error lists": ({"served": [says(b'{"errors":[],' + ABSENT[1:], status=404)]}, UNSTRUCTURED),
+    "production's 404 gives another code": ({"served": [absent(b"10007", b"10000")]}, UNPROVEN),
+    "production's 404 gives the code as a fraction": ({"served": [absent(b"10007", b"10007.000000000000001")]}, UNPROVEN),
+    "production's 404 gives the code as text": ({"served": [absent(b"10007", b'"10007"')]}, UNPROVEN),
+    "production's 404 gives a second error": ({"served": [absent(b"[{", b'[{"code":10000},{')]}, UNPROVEN),
+    "production's 404 reports success": ({"served": [absent(b"false", b"true")]}, UNPROVEN),
+    "production's 404 does not report failure": ({"served": [absent(b'"success":false,', b"")]}, UNPROVEN),
+    "production's 404 carries settings": ({"served": [absent(b"null", json.dumps(LIVE["result"]).encode())]}, UNPROVEN),
+    "production's 404 carries an empty result": ({"served": [absent(b"null", b"{}")]}, UNPROVEN),
+    "production's 404 is null": ({"served": [says(b"null", status=404)]}, UNPROVEN),
+    "production's second 404 reports success": ({"served": [GONE, absent(b"false", b"true")]}, UNPROVEN),
+    "production's settings follow a 404 that carries the player's app": (
+        {"served": [absent(b"null", json.dumps(production(app(PLAYER_APP))["result"]).encode()), LIVE]}, UNPROVEN),
+    "the account's answer is one byte short": (
+        {"account": says(ACCOUNT_SETTINGS, f"Content-Length: {len(ACCOUNT_SETTINGS) + 1}")}, ELSEWHERE),
+    "the account's answer is partial": ({"account": says(ACCOUNT_SETTINGS, status=206)}, ELSEWHERE),
+    "the account's answer is null": ({"account": says(b"null")}, ELSEWHERE),
+    "the account's answer is empty": ({"account": {}}, ELSEWHERE),
+    "the account's answer reports failure": ({"account": ACCOUNT | {"success": False}}, ELSEWHERE),
+    "the account's answer reports success and an error": ({"account": ACCOUNT | {"errors": [{"code": 10000}]}}, ELSEWHERE),
+    "the account's answer has no settings": ({"account": ACCOUNT | {"result": None}}, ELSEWHERE),
+    "the account's answer has no bindings": ({"account": ACCOUNT | {"result": {"bindings": []}}}, ELSEWHERE),
+    "the account's answer says that the Worker is missing": ({"account": says(ABSENT)}, ELSEWHERE),
+    "production's status line is cut": ({"served": [BadStatusLine("canary")]}, "could not reach Cloudflare"),
+    "production serves two players": ({"served": [production(pool("2"), app(PRODUCTION_APP))]}, HELD),
+    "main commits two players": ({"committed": 2}, "main commits a production pool above 1"),
+    "main commits a player and staging needs every app": ({"served": [NEVER_UPLOADED], "holds": "0"}, "main commits a production pool above 0"),
+    "production exists and staging needs every app": ({"holds": "0", "committed": 0}, HELD),
+    "production's settings report failure": ({"served": [production(pool("1"), app(PRODUCTION_APP), success=False)]}, HELD),
+    "production's settings report success and an error": ({"served": [LIVE | {"errors": [{"code": 10000, "message": "canary"}]}]}, HELD),
+    "production's settings come in chunks": ({"served": [in_chunks(SETTINGS)]}, None),
+    "production's settings are one byte short": ({"served": [says(SETTINGS, f"Content-Length: {len(SETTINGS) + 1}")]}, UNREAD),
+    "production's settings lack the final blank line": ({"served": [in_chunks(SETTINGS, last=b"0\r\n")]}, UNREAD),
+    "production's last settings lack the final blank line": ({"served": [LIVE, LIVE, LIVE, in_chunks(SETTINGS, last=b"0\r\n")]}, UNREAD),
+    "production's settings repeat their length": ({"served": [says(SETTINGS, *[f"Content-Length: {len(SETTINGS)}"] * 2)]}, UNREAD),
+    "production's settings hide a second length": (
+        {"served": [says(SETTINGS, f"Content-Length: {len(SETTINGS)}", HIDES, "Content-Length: 9")]}, UNREAD),
+    "production's settings are partial": ({"served": [says(SETTINGS, status=206)]}, UNREAD),
+    "production's settings give one variable two apps": (
+        {"served": [says(SETTINGS.replace(b'"text": "111', b'"text": "%s", "text": "111' % PLAYER_APP.encode()))]}, UNREAD),
+    "production's settings have two results": ({"served": [says(b'{"result":{"bindings":[]},' + SETTINGS[1:])]}, UNREAD),
+    "production's app is blank": ({"served": [production(pool("1"), app(""))]}, NO_APP),
+    "the player's app is the largest ID": ({"discord": {PLAYER: {"id": LARGEST_ID}}}, None),
+    "production's app is the largest ID": ({"served": [production(pool("1"), app(LARGEST_ID))]}, None),
+    "the player is production's app, the largest ID": (
+        {"served": [production(pool("1"), app(LARGEST_ID))], "discord": {PLAYER: {"id": LARGEST_ID}}}, SHARED),
+    "production is not a music Worker": ({"served": [{"success": True, "result": {"bindings": [pool("1"), app(PRODUCTION_APP)]}}]}, HELD),
+}
+
+
+for impossible in IMPOSSIBLE_IDS:
+    QUALIFICATIONS |= {
+        f"the player's app is {impossible}": ({"discord": {PLAYER: {"id": impossible}}}, "Discord did not say"),
+        f"the listener's app is {impossible}": ({"discord": {LISTENER: {"id": impossible}}}, "Discord did not say"),
+        f"the player's app is {impossible}, production never uploaded": (
+            {"served": [NEVER_UPLOADED], "holds": "0", "committed": 0, "discord": {PLAYER: {"id": impossible}}}, "Discord did not say"),
+        f"production's app is {impossible}": ({"served": [production(pool("1"), app(impossible))]}, NO_APP),
+        f"production's app becomes {impossible} during the check": ({"served": [LIVE, LIVE, production(pool("1"), app(impossible))]}, NO_APP),
+    }
+
+
+def qualify(served=(LIVE,), discord=None, account=ACCOUNT, tokens=f"{PLAYER},{LISTENER}", holds="1", committed=1):
+    """Run the real qualify command against synthetic Cloudflare and Discord answers. Returns its exit code and output."""
+    served = list(served)
+    discord = {PLAYER: {"id": PLAYER_APP}, LISTENER: {"id": LISTENER_APP}} | (discord or {})
+
+    def read(request):
+        url = request.full_url
+        if url == "https://discord.com/api/v10/applications/@me":
+            answer = discord[request.get_header("Authorization").removeprefix("Bot ")]
+        elif url.endswith("/workers/scripts/two-bot-next-production/settings"):
+            answer = account
+        else:
+            assert url.endswith("/workers/scripts/two-music-production/settings"), url
+            answer = served.pop(0) if len(served) > 1 else served[0]
+        answer = reply(answer)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    env = {"CLOUDFLARE_ACCOUNT_ID": "ac" * 16, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
+    output = io.StringIO()
+    with mock.patch.dict("os.environ", env | ({} if tokens is None else {"STAGING_APP_TOKENS": tokens}), clear=True), \
+            mock.patch.object(music, "_open", side_effect=read), mock.patch.object(music, "committed_pool", return_value=committed), \
+            mock.patch.object(music, "CONFIG", str(HERE.parent / "music.wrangler.toml")), \
+            contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
+        code = music.main(["qualify", "--production-holds", holds])
+    return code, output.getvalue()
+
+
 class MusicDeployTest(unittest.TestCase):
+    def test_promote_says_what_exit_proof_is_missing_and_prints_no_provider_detail(self):
+        for name, (changes, refusal) in HANDOFFS.items():
+            with self.subTest(name):
+                code, output = promote(changes)
+                self.assertEqual(code, 0 if refusal is None else 1, output)
+                self.assertIn(refusal or "handoff verified", output)
+                for private in (S1, S2, APP, NS, STOP, "canary", "ac" * 16, "token-"):
+                    self.assertNotIn(private, output)
+
+    def test_a_player_without_a_record_promotes_only_on_its_own_new_exit_record(self):
+        lost = {INSTANCES: envelope([player(S1)]), direct(S2): 404}
+        running = player(S2, state="running", started_at=STOP)
+        other = "3" * 64
+        for name, changes, promoted in (
+                ("no record", {}, False),
+                ("a new run of this player is still up", {INSTANCES: envelope([player(S1), running]), direct(S2): envelope(running)}, False),
+                ("a new run of a different player stopped", {INSTANCES: envelope([player(S1), player(other)]),
+                                                              direct(other): envelope(player(other))}, False),
+                ("a new run of this player stopped", {INSTANCES: envelope([player(S1), player(S2)]), direct(S2): envelope(player(S2))}, True),
+                ("a new run of this player was drained", {INSTANCES: envelope([player(S1), settled(S2)]),
+                                                          direct(S2): envelope(settled(S2))}, True)):
+            with self.subTest(name):
+                self.assertEqual(promote(lost | changes)[0] == 0, promoted)
+
+    def test_a_player_seen_before_a_wait_must_still_have_an_exit_record_after_it(self):
+        stored = lambda *actors: envelope([{"id": actor, "hasStoredData": True} for actor in actors])
+        settling = lambda actor: player(actor, state="inactive", stopped=MINUTE_AGO)
+        for known, late in ((S1, S2), (S2, S1)):  # promote reads S1 first.
+            after = {OBJECTS: stored(late), INSTANCES: envelope([settled(late)]), direct(late): envelope(settled(late))}
+            recovered = after | {INSTANCES: envelope([player(known), settled(late)]), direct(known): envelope(player(known))}
+            for name, is_stored, listed, record in (
+                    ("it is only listed and has no record", False, player(known), 404),
+                    ("it is only stored and has no record", True, None, 404),
+                    ("it is only listed and stopped", False, player(known), envelope(player(known))),
+                    ("it is only listed and settling too", False, settling(known), envelope(settling(known)))):
+                for late_is_listed in (True, False):
+                    before = {OBJECTS: stored(late, *[known] * is_stored), direct(known): record, direct(late): envelope(settling(late)),
+                              INSTANCES: envelope([settling(late)] * late_is_listed + [listed] * bool(listed))}
+                    for then, later in {"has none": after | {direct(known): 404}, "has one again": recovered}.items():
+                        if later is recovered and record != 404:
+                            continue
+                        with self.subTest(name, known=known[0], late_is_listed=late_is_listed, after_a_wait_it=then):
+                            code, output = promote(before, later)
+                            self.assertEqual(code, 1, output)
+                            self.assertIn(NO_RECORD.format(1, 2), output)
+                            self.assertEqual(output.count("waiting"), 0 if record == 404 else 1)
+            with self.subTest("it leaves the lists but keeps its exit record", known=known[0]):
+                stopped = {INSTANCES: envelope([player(known), settling(late)]), direct(late): envelope(settling(late))}
+                code, output = promote(stopped, after)
+                self.assertEqual(code, 0, output)
+                self.assertIn("a staging player record settles in", output)
+            for name, changes, refusal in (
+                    ("nobody is stored or listed any more", {OBJECTS: envelope([]), INSTANCES: envelope([])}, "missing exit evidence"),
+                    ("it leaves the lists and settles again", {direct(known): envelope(settling(known))}, "state inactive")):
+                with self.subTest(name, known=known[0]):
+                    code, output = promote(stopped, after | changes)
+                    self.assertEqual(code, 1, output)
+                    self.assertIn(refusal, output)
+                    self.assertEqual(output.count("waiting"), 1)
+
+    def test_a_settling_player_is_still_waited_for_when_no_record_is_missing(self):
+        settling = player(S1, state="inactive", stopped=MINUTE_AGO)
+        running = envelope(player(S2, state="running", started_at=STOP))
+        after = {INSTANCES: envelope([settled(S1), player(S2)]), direct(S1): envelope(settled(S1)), direct(S2): envelope(player(S2))}
+        for name, other in {"stopped": envelope(player(S2)), "still running": running, "not readable yet": 503}.items():
+            for listed in ([settling, player(S2)], [player(S2)]):
+                with self.subTest(name, settling_is_listed=len(listed) == 2):
+                    code, output = promote({INSTANCES: envelope(listed), direct(S1): envelope(settling), direct(S2): other}, after)
+                    self.assertEqual(code, 0, output)
+                    self.assertEqual(output.count("waiting"), 1)
+
+    def test_a_repeated_404_reads_the_same_whichever_player_ran(self):
+        known, other = S1, S2
+        said = {}
+        for name, runs in {  # Each run in order: who ran, and whether Cloudflare still has its exit record.
+                "the known player ran again and its record is missing again": [(known, False), (other, True), (known, False)],
+                "a different player ran again": [(known, False), (other, True), (other, True)],
+                "a different player ran for the first time": [(known, False), (other, True)]}.items():
+            kept = dict(runs)
+            said[name] = promote({
+                OBJECTS: envelope([{"id": one, "hasStoredData": True} for one in kept]),
+                INSTANCES: envelope([player(one) for one, record in kept.items() if record]),
+                **{direct(one): envelope(player(one)) if record else 404 for one, record in kept.items()}})
+        said["the known player's record disappeared between two reads"] = promote({
+            INSTANCES: envelope([player(known), player(other)]), direct(known): 404})
+        self.assertEqual({code for code, _ in said.values()}, {1})
+        self.assertEqual(len({output for _, output in said.values()}), 1, said)
+        self.assertIn(NO_RECORD.format(1, 2), next(iter(said.values()))[1])
+
     def test_catalogue_evidence_refuses_equal_count_mismatches_and_wrong_versions(self):
         version_id = "00000000-0000-4000-8000-000000000001"
         intended = {"count": 2, "sha256": "a" * 64}
@@ -220,10 +663,10 @@ class MusicDeployTest(unittest.TestCase):
             (INSTANCES, envelope([player(S1), player(S2, state="running")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="stopping")]), "active"),
             (INSTANCES, envelope([player(S1), player(S2, state="inactive", stopped=MINUTE_AGO)]), "active"),
-            (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "active"),
+            (INSTANCES, envelope([player(S1), player(S2, application_id="production")]), "not that player's record"),
             (INSTANCES, envelope([player(S1), player(S2, started_at="2026-01-03T00:00:00Z")]), "current"),
-            (f"{APP_PATH}/instances/{S2}", envelope(None), "current"),
-            (f"{APP_PATH}/instances/{S2}", envelope(player(S1)), "current"),
+            (f"{APP_PATH}/instances/{S2}", envelope(None), "not that player's record"),
+            (f"{APP_PATH}/instances/{S2}", envelope(player(S1)), "not that player's record"),
             (f"{APP_PATH}/instances/{S2}", envelope(player(S2, state="running")), "current"),
             (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2026-01-01T00:00:00Z")), "stale"),
             (f"{APP_PATH}/instances/{S2}", envelope(player(S2, stopped="2999-01-01T00:00:00Z")), "current"),
@@ -239,15 +682,16 @@ class MusicDeployTest(unittest.TestCase):
                     self.assertRaisesRegex(music.Refused, expected):
                 music.require_handoff(3, candidate)
 
-    def test_a_refusal_names_the_record_state_start_location_and_age(self):
+    def test_a_refusal_describes_the_record_without_its_values(self):
         began = (datetime.now(timezone.utc) - timedelta(seconds=25)).strftime("%Y-%m-%dT%H:%M:%SZ")
         for row, expected in (
                 (player(S1, state="running", stopped=began, started_at=began, location="ENAM"),
-                 rf'state "running", started_at "{began}", location "ENAM", age 2\ds'),
+                 r"\(state running, started, placed, updated 2\ds ago\)"),
                 (player(S1, state="inactive", stopped=began),
-                 r'state "inactive", started_at null, location null, age 2\ds'),
-                (None, r"state null, started_at null, location null, age unknown")):
-            with self.subTest(row=row), self.assertRaisesRegex(music.Refused, re.escape(S1) + ".*" + expected):
+                 r"\(state inactive, not started, not placed, updated 2\ds ago\)"),
+                (player(S1, status=None),
+                 r"\(state unrecognized, not started, not placed, updated at an unknown time\)")):
+            with self.subTest(row=row), self.assertRaisesRegex(music.Refused, expected):
                 music.terminal_record(row, S1, APP)
 
     def test_a_fresh_inactive_record_is_waited_for_until_it_settles_and_nothing_else_is(self):
@@ -299,7 +743,7 @@ class MusicDeployTest(unittest.TestCase):
         with mock.patch.object(music, "cloudflare_evidence", side_effect=evidence.__getitem__):
             music.verify_player_exits(NS, APP)
             evidence[f"{APP_PATH}/instances/{S2}"] = envelope(None)
-            with self.assertRaisesRegex(music.Refused, "current exit evidence"):
+            with self.assertRaisesRegex(music.Refused, "not that player's record"):
                 music.verify_player_exits(NS, APP)
             evidence[INSTANCES], evidence[OBJECTS] = envelope([]), envelope([])
             with self.assertRaisesRegex(music.Refused, "missing exit evidence"):
@@ -345,10 +789,10 @@ class MusicDeployTest(unittest.TestCase):
                 reply = io.BytesIO(body)
                 reply.status = 200
                 open_response.return_value = reply
-                with self.assertRaisesRegex(music.Refused, "readback is unavailable or malformed"):
+                with self.assertRaisesRegex(music.Refused, "readback is malformed"):
                     music.cloudflare_evidence(INSTANCES)
             open_response.side_effect = urllib.error.HTTPError("https://api.cloudflare.com", 404, "missing", {}, None)
-            with self.assertRaisesRegex(music.Refused, "readback is unavailable or malformed"):
+            with self.assertRaisesRegex(music.NotFound, r"readback is unavailable \(HTTP 404\)"):
                 music.cloudflare_evidence(INSTANCES)
 
     def test_cli_refuses_a_short_sha_before_reading_cloudflare(self):
@@ -365,62 +809,43 @@ class MusicDeployTest(unittest.TestCase):
         finally:
             music.served = served
 
-    def test_qualify_arms_staging_only_while_production_was_never_uploaded(self):
-        for committed, absent, code in [(0, True, 0), (0, False, 1), (1, True, 1)]:
-            with self.subTest(committed=committed, absent=absent), \
-                    mock.patch.object(music, "committed_pool", return_value=committed), \
-                    mock.patch.object(music, "production_absent", return_value=absent) as read_production:
-                self.assertEqual(music.main(["qualify"]), code)
-                self.assertEqual(read_production.call_count, int(committed == 0))
-
-    def test_qualify_beside_a_live_production_needs_a_pool_within_what_it_holds(self):
-        def settings(*bindings, success=True, bot=True):
-            bound = [{"name": "MUSIC_BOT", "type": "durable_object_namespace"}] * bot + list(bindings)
-            return contextlib.nullcontext(io.BytesIO(json.dumps({"success": success, "result": {"bindings": bound}}).encode()))
-        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40}
-        for committed, served_settings, holds, code in [
-            (1, settings(pool("1")), "1", 0), (1, settings(pool("0")), "1", 0), (1, settings(), "1", 0),
-            (1, settings(bot=False), "1", 1),
-            (1, settings(pool("2")), "1", 1), (1, settings(pool("3")), "1", 1), (1, settings(pool("1"), success=False), "1", 1),
-            (2, settings(pool("1")), "1", 1),
-            (1, settings(pool("1")), "0", 1),
-        ]:
-            with self.subTest(committed=committed, holds=holds, code=code), mock.patch.dict("os.environ", env), \
-                    mock.patch.object(music, "committed_pool", return_value=committed), \
-                    mock.patch.object(music, "production_absent", return_value=False), \
-                    mock.patch.object(music, "_open", return_value=served_settings):
-                self.assertEqual(music.main(["qualify", "--production-holds", holds]), code)
-        unreadable = urllib.error.URLError("down")
-        with mock.patch.dict("os.environ", env), mock.patch.object(music, "committed_pool", return_value=1), \
-                mock.patch.object(music, "production_absent", return_value=False), \
-                mock.patch.object(music, "_open", side_effect=unreadable):
-            self.assertEqual(music.main(["qualify", "--production-holds", "1"]), 1)
+    def test_qualify_starts_staging_only_on_discord_apps_that_production_cannot_hold(self):
+        for name, (changes, refusal) in QUALIFICATIONS.items():
+            with self.subTest(name):
+                code, output = qualify(**changes)
+                self.assertEqual(code, 0 if refusal is None else 1, output)
+                self.assertIn(refusal or "on other Discord apps than staging's", output)
+                for private in (PRODUCTION_APP, PLAYER_APP, LISTENER_APP, LARGEST_ID, *IMPOSSIBLE_IDS, PLAYER, LISTENER, "canary"):
+                    self.assertNotIn(private, output)
 
     def test_only_a_structured_404_10007_proves_production_absent(self):
         def answer(status, body):
             def urlopen(request):
                 if request.full_url.endswith("/workers/scripts/two-bot-next-production/settings"):
-                    return contextlib.nullcontext()
+                    return reply(ACCOUNT)
                 self.assertIn("/workers/scripts/two-music-production/settings", request.full_url)
                 if status == 200:
-                    return contextlib.nullcontext()
-                raise urllib.error.HTTPError(request.full_url, status, "x", {}, io.BytesIO(body.encode()))
+                    return reply({})
+                raise reply(says(body.encode(), status=status))
             return urlopen
         env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
                "CLOUDFLARE_API_TOKEN": "t" * 40}
-        cases = [(404, '{"errors":[{"code":10007}]}', True), (200, "{}", False),
-                 (404, '{"errors":[{"code":10000}]}', False), (404, '{"errors":[{"code":10007},{"code":1}]}', False)]
+        cases = [(404, '{"success":false,"errors":[{"code":10007}]}', True), (200, "{}", False)]
         for status, body, expected in cases:
             with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
                     mock.patch.object(music, "_open", answer(status, body)):
                 self.assertEqual(music.production_absent(), expected)
-        for status, body in [(403, '{"errors":[{"code":10000,"message":"[code: 10007]"}]}'), (404, "not json")]:
+        for status, body in [(403, '{"success":false,"errors":[{"code":10000,"message":"[code: 10007]"}]}'), (404, "not json"),
+                             (404, '{"success":false,"errors":[{"code":10000}]}'), (404, '{"success":false,"errors":[{"code":10007},{"code":1}]}')]:
             with self.subTest(status=status, body=body), mock.patch.dict("os.environ", env), \
                     mock.patch.object(music, "_open", answer(status, body)), self.assertRaises(music.Refused):
                 music.production_absent()
         def other_account(request):
-            raise urllib.error.HTTPError(request.full_url, 404, "x", {}, io.BytesIO(b'{"errors":[{"code":10007}]}'))
+            raise reply(NEVER_UPLOADED)
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", other_account), \
+                self.assertRaises(music.Refused):
+            music.production_absent()
+        with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", side_effect=BadStatusLine("canary")), \
                 self.assertRaises(music.Refused):
             music.production_absent()
         for token in ("", "p" * 40 + "\n", "Bearer " + "p" * 40):
@@ -433,13 +858,41 @@ class MusicDeployTest(unittest.TestCase):
         seen = []
         def record(request):
             seen.append(request.get_header("Authorization"))
-            return contextlib.nullcontext()
+            return reply(ACCOUNT)
         with mock.patch.dict("os.environ", env), mock.patch.object(music, "_open", record):
             music.production_absent()
         self.assertEqual(seen, ["Bearer " + "p" * 40] * 2)
         with mock.patch.dict("os.environ", {"CLOUDFLARE_ACCOUNT_ID": "", "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": ""},
                              clear=True), self.assertRaises(music.Refused):
             music.production_absent()
+
+    def test_every_error_response_is_closed_and_not_left_to_garbage_collection(self):
+        # Python 3.14 prints the provider's text when it has to clean up a response. Each error is held here, so only the check can close it.
+        env = {"CLOUDFLARE_ACCOUNT_ID": "a" * 32, "CLOUDFLARE_API_TOKEN": "t" * 40, "PRODUCTION_PROBE_CLOUDFLARE_API_TOKEN": "p" * 40,
+               "EXPECTED_CATALOGUE": "1:" + "a" * 64, "MUSIC_CATALOGUE_HMAC": "a" * 64, "MUSIC_CATALOGUE_ORIGIN": "https://music.example.com"}
+        for name, check, earlier, status, refused in (
+                ("Discord rejects a token", lambda: music.discord_app(PLAYER), [], 401, True),
+                ("the account has no production bot", music.production_absent, [], 404, True),
+                ("production music was never uploaded", music.production_absent, [ACCOUNT], 404, False),
+                ("production music is forbidden", music.production_absent, [ACCOUNT], 403, True),
+                ("production music is unavailable", music.production_version, [], 503, True),
+                ("the delivery settings are forbidden", lambda: music.followups_settings("/settings"), [], 403, True),
+                ("a player has no record", lambda: music.cloudflare_evidence(INSTANCES), [], 404, True),
+                ("the catalogue probe fails", lambda: music.verify_catalogue("staging", SHA, REPO), [], 500, True)):
+            error = reply(status)
+            with self.subTest(name), mock.patch.dict("os.environ", env), mock.patch.object(music, "proven"), \
+                    mock.patch.object(music, "served", return_value={"id": VERSION}), \
+                    mock.patch.object(music, "_open", side_effect=[*map(reply, earlier), error]):
+                with self.assertRaises(music.Refused) if refused else contextlib.nullcontext():
+                    check()
+                self.assertTrue(error.fp.closed)
+        short = says(b"", "Content-Length: 40", status=404)
+        for answer in ((short, ConnectionResetError("canary")), (short, IncompleteRead(b"canary")), short, in_chunks(ABSENT, last=b"", status=404)):
+            error = reply(answer)
+            with self.subTest(answer=answer), mock.patch.dict("os.environ", env), \
+                    mock.patch.object(music, "_open", side_effect=[reply(ACCOUNT), error]):
+                self.assertRaises(music.Refused, music.production_absent)
+                self.assertTrue(error.fp.closed)
 
     def test_the_cloudflare_client_never_follows_a_redirect(self):
         request = urllib.request.Request("https://api.cloudflare.com/x", headers={"Authorization": "Bearer t"})
