@@ -3,7 +3,8 @@
 **Verdict: a smaller proven gain. 100 times faster is not possible here.** A pull request that no
 Rust test can notice finishes in 85 s instead of 862 s, 10 times faster. A Rust change finishes in
 485 s instead of 1,027 s, 2.1 times faster, and uses a third less runner time. Every check stays
-required, and all 18 known failures are still caught.
+required, and all 18 known failures are still caught. The first version of this branch lost some
+coverage. A review found that, and it is fixed below.
 
 ## Before
 
@@ -14,8 +15,8 @@ the sum of its jobs.
 | Pull requests | Runs | Elapsed, median (range) | Runner time, median (range) |
 | --- | ---: | ---: | ---: |
 | Can change the image | 53 | 1,094 s (805 to 1,282) | 2,047 s (1,725 to 2,561) |
-| Only change what the Rust jobs read | 3 | 821 s (813 to 1,040) | 1,765 s (1,760 to 2,008) |
-| Neither | 39 | 1,025 s (436 to 1,239) | 1,955 s (799 to 2,242) |
+| Can change a Rust job, not the image | 5 | 1,040 s (813 to 1,127) | 2,006 s (1,760 to 2,009) |
+| Neither | 37 | 1,022 s (436 to 1,239) | 1,934 s (799 to 2,242) |
 
 `Test` decided the elapsed time. Its median was 1,040 s, against 410 s for `container smoke`,
 256 s for `Lint` and 214 s for `Build and Typecheck`.
@@ -24,8 +25,8 @@ the sum of its jobs.
 
 Each row is the same change on the same commit of `main` (`8110ad0bb`), once with its own `ci.yml`
 and once with the CI files of this branch. All jobs ran on `ubuntu-latest`. The warm rounds
-alternated. Every run passed. `results/after.tsv` has each run: `8110ad0bb` is before and
-`83ddd3cc1` is after.
+alternated. Every run passed. `results/after.tsv` has each run: `8110ad0bb` is before,
+`83ddd3cc1` is after, and `ee12ebad2` is after the fix below.
 
 | Change | Cache | Runs, before and after | Elapsed before | Elapsed after | Runner time before | Runner time after |
 | --- | --- | ---: | ---: | ---: | ---: | ---: |
@@ -35,7 +36,7 @@ alternated. Every run passed. `results/after.tsv` has each run: `8110ad0bb` is b
 
 The slowest new Rust run beat the fastest old one by 296 s, so runner noise does not explain the
 gain. The other rows are single runs before. The history's median for changes like the script line
-is 1,025 s.
+is 1,022 s.
 
 "None" is common in practice. When a pull request changes `Cargo.lock` or a `Cargo.toml`, the
 restored cache only partly matches, and rust-cache then deletes compiled files older than a week.
@@ -43,17 +44,19 @@ restored cache only partly matches, and rust-cache then deletes compiled files o
 `Test` went from 999 s to 457 s. `container smoke` stayed the same, at 381 s and 402 s, so the two
 now end at about the same time.
 
-These runs came just before the last edits to this branch, which changed comments and where
-`share_test_programs.py` gets two program names.
+These runs came before the fix below, which changes what is skipped and not how a job runs. With the
+fix, one script line on the base of this branch took 85 s and 146 s of runner time. A push without
+an exact cache took 636 s.
 
 ## What limited it, and what changed
 
-- **Pull requests that no Rust test can notice ran every Rust test.** That was 39 of 95. The old
+- **Pull requests that no Rust test can notice ran every Rust test.** That was 37 of 95. The old
   routing guessed from folder names. Now `.github/ci-inputs` lists what the Rust jobs and the image
-  job read, and a pull request that changes none of it skips them. Those jobs delete every file
-  that is not listed before they start, so a forgotten entry fails at once instead of hiding a
-  later failure. `lab.py --audit` also lists every file a job opened that is not on its list. It
-  found three, and none can change a result: two `.gitignore` files and a link in `.claude`.
+  job do not read, and a pull request that changes only those files skips them. Any other file,
+  including one that no list names, runs the job. On a pull request the jobs delete the listed files
+  before they start, so a test that starts to read one fails at once. A push to `main` runs every
+  job with the whole checkout. `lab.py --audit` lists every file a job opened that a pull request
+  deletes. It found one, a link in `.claude`, which cannot change a result.
 - **`Test` spent about 300 s on linking and compiling.** Each test file was its own program, and
   five commands compiled the same crates with different features. Now one command builds
   everything, without debug information, and files that can share a process share one program per
@@ -82,12 +85,43 @@ of those pages are read by Rust tests, so such a pull request could merge green 
 On GitHub, the same commit that deletes one counter's row from `docs/metrics.md` got a green `Check`
 from the old workflow, with `Test` skipped (run 51223843845). The new one ran `Test`, which failed
 with "exposition counter two_bot_gateway_reconnects_total has no row in docs/metrics.md" (run
-51223890795).
+51223890795). It still does with the fix below (run 51234151370).
+
+## Coverage the first version lost, and the fix
+
+The first version (`672b3d3ab`) listed what the jobs read, and deleted everything else even on a push.
+But Cargo and its tools also find files by their place, without a name anywhere: `tests/*.rs`,
+`tests/*/main.rs`, `examples/`, `benches/`, `build.rs`, `src/bin/`, `.cargo/config.toml`,
+`rust-toolchain`, `.rustfmt.toml` and `.clippy.toml`. A new one was on no list, so nothing ran it and
+nothing said so. `Test` runs the root tests. Clippy builds those, the programs, the examples, the
+benchmarks and the build script. The Cargo and toolchain settings change the image build too.
+
+Turning the lists around fixes selection and deletion together, because both use the same list. Each
+run below adds only the named files to the commit before it. `probe.sh` writes them.
+
+| Added | Counts as | Before the fix | With the fix (`ee12ebad2`) |
+| --- | --- | --- | --- |
+| failing `tests/root_probe.rs` | pull request | `Test` skipped, `Check` green (51230985046) | `Test` and `Check` fail (51232167012) |
+| failing `tests/root_probe.rs` | push | file deleted, `Test` green (51231038152) | `Test` and `Check` fail (51232220134) |
+| failing `tests/probe/main.rs` with a module and a data file | pull request | not run | `Test` and `Check` fail (51232433506) |
+| only a wrong value in that data file | pull request | not run | `Test` and `Check` fail (51234127997) |
+| both layouts, passing | pull request | not run | both ran, `Check` green (51232196244) |
+
+The first two failing runs with the fix end with `FAILED 0095-root_probe-2ab60e07d7fb03a5 (101, 0.0s)`,
+`tests/root_probe.rs:3:5` and
+`97 programs passed, 1 failed`. The control ends with `99 programs passed, 0 failed`.
+
+`scripts/ci/test_ci_inputs.py` has one table of paths for selection and deletion, with both layouts and
+every file named above. 17 of its cases fail on `672b3d3ab`. It also requires that a push runs every
+job and deletes nothing.
 
 ## Same tests, same failures
 
-`same_tests.py 51216426905 51215368607` compares every test that an old and a new `Test` job ran.
-Both ran the same 5,067 passing tests and 593 ignored ones. No name or result differs.
+`same_tests.py` compares every result of an old and a new `Test` job by name, with the five
+documentation tests. On `8110ad0bb`, both ran the same 5,067 passing tests and 593 ignored ones (runs
+51216426905 and 51215368607). On the base of this branch, the old workflow passed 5,059 and ignored
+584 (run 51211640386). The control above gave the same results plus its two new tests, and nothing
+else.
 
 `known-failures.json` lists 18 failures that the old workflow caught on real pull requests: 11 in
 `Test`, 3 in clippy and 4 in `Lint` and the script tests. `replay.py` runs the new job on each of
@@ -95,7 +129,8 @@ those commits and requires the original error text in its log. It found **18 of 
 (`results/replay.txt`).
 
 Two things differ from a normal run, because the commits are older than some checks. Every step
-runs even after one failed, and the checkout is not narrowed to today's input lists.
+runs even after one failed, and no file is deleted. So `replay.py routes` checks the other half: with
+the lists of this branch, the pull request of each failure still runs the job that caught it.
 
 ## Why not 100 times
 
@@ -134,12 +169,14 @@ python3 history.py kinds runs.json
 # In a separate clone. Pushes the lab branch, which starts one run.
 lab-push.sh 8110ad0bb bot                 # before
 lab-push.sh <commit of this branch> bot   # after; also: script, page, and --cold <new name>
+lab-push.sh <commit of this branch> probe-file-fail --as push   # also: folder, data, both; pass
 python3 history.py collect --run <id> --run <id> --out after.json
 python3 history.py table after.json --also failure
 
 # Commit the workflow to a branch named experiment/ci-time-3468-replay and push it.
 python3 replay.py workflow <commit of this branch> .github/workflows/replay.yml
 python3 replay.py check <run id>
+python3 replay.py routes
 python3 same_tests.py <old run id> <new run id>
 bash docs_gap.sh                          # from the repository root
 ```

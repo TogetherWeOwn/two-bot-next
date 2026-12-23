@@ -18,3 +18,12 @@ run	event	change	elapsed s	runner s	Build and Typecheck	Changes	Check	Lint	Rust 
 51223890795	push	lab: page on 83ddd3cc1	543	942		4	2	66	266	516		13				75
 51213583091	push	lab: new test job from an empty cache, stores one	553	547									547			
 51215351057	push	lab: six programs at a time, warm	505	1297									438	497	362	
+51230985046	push	lab: before the fix, pull request adds a failing tests/root_probe.rs	100	175		4	2	76				9				84
+51231038152	push	lab: before the fix, push with a failing tests/root_probe.rs, Test job	649	642									642			
+51232167012	push	lab: probe-file-fail on ee12ebad2	563	1142		6	3	85	430	535		11				72
+51232196244	push	lab: probe-both-pass on ee12ebad2	518	1096		6	4	75	489	430		14				78
+51232220134	push	lab: probe-file-fail on ee12ebad2 --as push	636	1695		6	3	87	478	607	431	14				69
+51232433506	push	lab: probe-folder-fail on ee12ebad2	527	1118		8	4	71	493	462		9				71
+51234127997	push	lab: probe-data-fail on ee12ebad2	653	1219		6	4	82	427	624		15				61
+51232460857	push	lab: script on ee12ebad2	85	146		4	4	68				11				59
+51234151370	push	lab: page on ee12ebad2	637	1215		3	3	77	425	612		13				82

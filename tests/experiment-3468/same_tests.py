@@ -22,7 +22,7 @@ def results(run):
     passed, failed, ignored = (sum(map(int, column)) for column in zip(*summaries))
     print(f"run {run}: {passed} passed, {failed} failed, {ignored} ignored, {len(summaries)} programs")
     tests = re.findall(r"(?m)^\S+ test (.+?)(?: - should panic)? \.\.\. (ok|ignored|FAILED)", log)
-    print(f"  {sum('(line ' in name for name, _ in tests)} of them documentation tests")
+    print(f"  {len(tests)} results with a name, {sum('(line ' in name for name, _ in tests)} of them documentation tests")
     return Counter((name if "(line " in name else name.split("::")[-1], result) for name, result in tests)
 
 
