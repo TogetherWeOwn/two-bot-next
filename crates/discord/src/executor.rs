@@ -354,6 +354,8 @@ pub struct RawResponse {
 enum CallbackAdmission {
     RecoverReady,
     StopAtCutoff,
+    /// See [`ActionExecutor::starting_by`].
+    StartBy(Instant),
 }
 
 enum SendBudget {
@@ -959,6 +961,12 @@ impl HyperTransport {
                 })
             }
         };
+        if matches!(callback_admission, CallbackAdmission::StartBy(at) if Instant::now() >= at) {
+            if let Some(permit) = permit {
+                complete_early_release(permit, "start_by").await;
+            }
+            return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
+        }
         let mut unsent = UnsentStrict(if strict {
             permit
                 .take()
@@ -1468,6 +1476,7 @@ struct RewardRole {
 pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
+    start_by: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -1605,6 +1614,7 @@ impl ActionExecutor {
         });
         Ok(Self {
             rsvp_webhook: None,
+            start_by: None,
             inner: Arc::new(ExecutorInner {
                 transport,
                 factory: builder.build(),
@@ -1630,6 +1640,19 @@ impl ActionExecutor {
     pub fn with_rsvp_webhook(mut self, webhook: Option<RsvpWebhook>) -> Self {
         self.rsvp_webhook = webhook.map(Arc::new);
         self
+    }
+
+    /// For a ticket call that is not wanted any more from `end` on. Pacing, a lookup or the
+    /// database can delay an attempt that began in time. If it gets the send lane at `end` or
+    /// later, it gives the lane back, sends nothing and fails as if the lane was taken. With
+    /// the lane in time it keeps its full time for the answer. Calls that retry on their own
+    /// ignore `end`.
+    #[must_use]
+    pub fn starting_by(&self, end: Instant) -> Self {
+        Self {
+            start_by: Some(end),
+            ..self.clone()
+        }
     }
 
     /// Identity snapshots shared with interaction admission and voice handlers.
@@ -1866,11 +1889,19 @@ impl ActionExecutor {
         request: &Request,
         lane: Option<bool>,
     ) -> Result<(RawResponse, bool), DiscordError> {
-        let timeout = self.inner.moderation_timeout;
+        let (wait, admission) = match self.start_by {
+            Some(end) => (
+                end.saturating_duration_since(Instant::now())
+                    .min(self.turn_wait()),
+                CallbackAdmission::StartBy(end),
+            ),
+            None => (self.turn_wait(), CallbackAdmission::RecoverReady),
+        };
         let turns = &self.inner.transport.turns;
         turns
-            .call(self.turn_wait(), || {
-                self.send_with_timeout_for(request, lane, timeout)
+            .call(wait, || {
+                let deadline = Instant::now() + self.inner.moderation_timeout;
+                self.send_with_deadline(request, lane, deadline, admission)
             })
             .await
     }

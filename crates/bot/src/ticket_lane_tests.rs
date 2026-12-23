@@ -6,7 +6,9 @@ use super::*;
 use crate::discord_test_common::{MockRest, RestRequest, ScriptedResponse};
 use serde_json::json;
 use twilight_model::http::interaction::{InteractionResponse, InteractionResponseType};
-use two_bot_core::send_admission::{AdmissionPermit, PgSendAdmission, SendAdmission};
+use two_bot_core::send_admission::{
+    AdmissionError, AdmissionPermit, PgSendAdmission, SendAdmission,
+};
 use two_bot_testsupport::TestDatabase;
 
 const TOKEN: &str = "ticket-lane-token";
@@ -421,6 +423,113 @@ async fn an_opening_that_waited_too_long_ends_and_can_be_tried_again() {
         mock.shutdown().await;
         db.close().await.unwrap();
     }
+}
+
+/// The lane becomes free right after the wait, while an attempt that began in time still
+/// waits for the database. The opening ends as if the lane had stayed taken.
+#[tokio::test]
+async fn an_opening_that_gets_the_lane_too_late_sends_nothing() {
+    for step in [Step::Channel, Step::Notice] {
+        let Some(db) = database().await else { return };
+        let discord = Discord::default();
+        let mock = discord.serve(pace).await;
+        let (_, tickets) = bot(&db, &mock);
+        let lane = lane(&db);
+        let opening = async {
+            let reply = open(&tickets, MEMBERS[0]).await;
+            assert!(reply.starts_with("Ticket action failed"), "{reply}");
+        };
+        let holder = async {
+            let permit = interrupt(&db, &mock, step, hold(&lane)).await;
+            tokio::time::sleep(Duration::from_millis(3500)).await;
+            let mut pause = pause_lane(&db).await;
+            tokio::time::sleep(OPEN_LANE_WAIT - Duration::from_millis(2500)).await;
+            sqlx::query("UPDATE public.discord_send_admission SET in_flight = FALSE")
+                .execute(&mut *pause)
+                .await
+                .unwrap();
+            pause.commit().await.unwrap();
+            drop(permit);
+        };
+        tokio::join!(opening, holder);
+        let late = |request: &RestRequest| is_step(request, step);
+        assert!(!mock.requests().iter().any(late), "{step:?}: sent late");
+        assert!(discord.channels().iter().all(|(_, there)| !there));
+        let left = tickets_of(&db).await;
+        assert!(left.iter().all(|row| row.2 == "closed"), "{left:?}");
+
+        let reply = open(&tickets, MEMBERS[0]).await;
+        assert!(reply.starts_with("Your ticket is ready: "), "{reply}");
+        mock.shutdown().await;
+        db.close().await.unwrap();
+    }
+}
+
+/// Nobody can take the lane or give it back until this ends.
+async fn pause_lane(db: &TestDatabase) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut pause = db.pool().begin().await.unwrap();
+    sqlx::query("LOCK TABLE public.discord_send_admission IN EXCLUSIVE MODE")
+        .execute(&mut *pause)
+        .await
+        .unwrap();
+    pause
+}
+
+/// A read and a write take the lane in different ways.
+#[tokio::test]
+async fn a_call_that_gets_the_lane_too_late_gives_it_back_unused() {
+    let Some(db) = database().await else { return };
+    let discord = Discord::default();
+    let mock = discord.serve(pace).await;
+    let (rest, _) = bot(&db, &mock);
+    let request = TicketChannelRequest {
+        guild_id: "100",
+        category_id: "200",
+        staff_role_id: "300",
+        bot_id: "400",
+        opener_id: MEMBERS[0],
+        username: "synthetic",
+        reservation_id: "reservation",
+    };
+    for step in [Step::Category, Step::Channel] {
+        let pause = pause_lane(&db).await;
+        let end = Instant::now() + Duration::from_millis(500);
+        let rest = rest.starting_by(end);
+        let call = async {
+            match step {
+                Step::Category => rest.fetch_ticket_channel("200").await.map(drop),
+                _ => rest.create_ticket_channel(&request).await.map(drop),
+            }
+        };
+        let (result, ()) = tokio::join!(call, async {
+            tokio::time::sleep_until(end + Duration::from_millis(50)).await;
+            pause.commit().await.unwrap();
+        });
+        assert!(result.unwrap_err().is_admission_blocked(), "{step:?}");
+        assert!(mock.requests().is_empty(), "{step:?}: sent late");
+        let permit = lane(&db).admit().await.expect("the lane is free");
+        permit.complete(None).await.unwrap();
+    }
+    mock.shutdown().await;
+    db.close().await.unwrap();
+}
+
+/// A busy machine can end the pause between two attempts long after the whole wait.
+#[tokio::test(start_paused = true)]
+async fn no_attempt_begins_after_the_wait() {
+    let attempts = std::cell::Cell::new(0);
+    let waiting = once_send_lane_is_free(OPEN_LANE_WAIT, |_| {
+        attempts.set(attempts.get() + 1);
+        std::future::ready(if attempts.get() == 1 {
+            let taken = AdmissionError::Blocked.to_string();
+            Err(Failure::Rest(DiscordError::Unavailable(taken)))
+        } else {
+            Ok(())
+        })
+    });
+    let (result, ()) = tokio::join!(waiting, tokio::time::advance(2 * OPEN_LANE_WAIT));
+    assert!(result.unwrap_err().send_lane_is_taken());
+    assert_eq!(attempts.get(), 1);
 }
 
 /// Discord did the work, and its answer is lost. Only a refusal by the lane proves

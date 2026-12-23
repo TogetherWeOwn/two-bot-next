@@ -134,21 +134,23 @@ async fn bounded<T>(duration: Duration, work: impl Future<Output = Result<T>>) -
         .unwrap_or(Err(Failure::Timeout))
 }
 
-/// Try again while another call has the send lane. That refusal proves that nothing was
-/// sent. Every other failure ends this, and so does the first refusal after `wait`.
-async fn once_send_lane_is_free<T, F>(wait: Duration, attempt: impl Fn() -> F) -> Result<T>
+/// Try again for up to `wait` while another call has the send lane. That refusal proves
+/// that nothing was sent. Every other failure ends this. `attempt` gets the end of the wait,
+/// and none begins after it.
+async fn once_send_lane_is_free<T, F>(wait: Duration, attempt: impl Fn(Instant) -> F) -> Result<T>
 where
     F: Future<Output = Result<T>>,
 {
-    let deadline = Instant::now() + wait;
+    let end = Instant::now() + wait;
     loop {
-        let result = attempt().await;
-        if !matches!(&result, Err(error) if error.send_lane_is_taken())
-            || Instant::now() >= deadline
-        {
+        let result = attempt(end).await;
+        if !matches!(&result, Err(error) if error.send_lane_is_taken()) {
             return result;
         }
-        tokio::time::sleep(LANE_POLL).await;
+        tokio::time::sleep_until(end.min(Instant::now() + LANE_POLL)).await;
+        if Instant::now() >= end {
+            return result;
+        }
     }
 }
 
@@ -1073,11 +1075,10 @@ impl TicketRuntime {
     async fn open(&self, opener: &str, username: &str) -> Result<String> {
         let config = self.live_config();
         let bot_id = self.bot_id()?;
-        let category = once_send_lane_is_free(OPEN_LANE_WAIT, || async {
-            Ok(self
-                .executor
-                .fetch_ticket_channel(&config.category_id)
-                .await?)
+        let category = once_send_lane_is_free(OPEN_LANE_WAIT, |end| {
+            let rest = self.executor.starting_by(end);
+            let category = &config.category_id;
+            async move { Ok(rest.fetch_ticket_channel(category).await?) }
         })
         .await?;
         match category {
@@ -1139,8 +1140,10 @@ impl TicketRuntime {
             username,
             reservation_id: &ticket.id,
         };
-        let created = once_send_lane_is_free(OPEN_LANE_WAIT, || async {
-            Ok(self.executor.create_ticket_channel(&request).await?)
+        let created = once_send_lane_is_free(OPEN_LANE_WAIT, |end| {
+            let rest = self.executor.starting_by(end);
+            let request = &request;
+            async move { Ok(rest.create_ticket_channel(request).await?) }
         });
         let channel = match created.await {
             Ok(channel) => channel,
@@ -1171,12 +1174,16 @@ impl TicketRuntime {
             }
         };
         let ticket = self.store.start_notice(&ticket.id, &channel).await?;
-        let posted = once_send_lane_is_free(OPEN_LANE_WAIT, || self.post_notice(&ticket, &channel));
+        let posted = once_send_lane_is_free(OPEN_LANE_WAIT, |end| {
+            let rest = self.executor.starting_by(end);
+            let (ticket, channel) = (&ticket, &channel);
+            async move { self.post_notice(&rest, ticket, channel).await }
+        });
         if let Err(error) = posted.await {
             self.store
                 .queue_open_rollback(&ticket.id, now_millis_for_test())
                 .await?;
-            once_send_lane_is_free(UNDO_LANE_WAIT, || self.cleanup(&ticket.id, &channel)).await?;
+            once_send_lane_is_free(UNDO_LANE_WAIT, |_| self.cleanup(&ticket.id, &channel)).await?;
             return Err(error);
         }
         Ok(format!("Your ticket is ready: <#{channel}>."))
@@ -1212,9 +1219,13 @@ impl TicketRuntime {
 
     /// Post the controls with the ticket's own terms and keep Discord's receipt.
     /// The first receipt opens a ticket that is still being created.
-    async fn post_notice(&self, ticket: &Ticket, channel: &str) -> Result<()> {
-        let receipt = self
-            .executor
+    async fn post_notice(
+        &self,
+        rest: &ActionExecutor,
+        ticket: &Ticket,
+        channel: &str,
+    ) -> Result<()> {
+        let receipt = rest
             .post_ticket_message(
                 channel,
                 TicketMessage::Controls {
@@ -1336,7 +1347,7 @@ impl TicketRuntime {
                     .as_ref()
                     .is_some_and(|notice| notice.delivery == NoticeDelivery::Unknown);
                 if unanswered && doc.get("last_message_id") != Some(&Value::Null) {
-                    return self.post_notice(ticket, channel).await;
+                    return self.post_notice(&self.executor, ticket, channel).await;
                 }
                 true
             }
@@ -1793,7 +1804,7 @@ impl TicketRuntime {
         if isolated > 0 {
             return Err(Failure::InvalidEvidence);
         }
-        self.post_notice(ticket, channel).await
+        self.post_notice(&self.executor, ticket, channel).await
     }
 
     async fn ensure_panel(&self) -> Result<()> {
