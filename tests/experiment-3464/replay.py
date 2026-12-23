@@ -335,11 +335,12 @@ class Replay:
             owners = {self.names[i].lstrip("@")[:3] for i in pattern.findall(text)
                       if self.names.get(i, "").lstrip("@")[:3].isdigit()}
             kept = {k: v for k, v in row.items() if v is not None and not VOLATILE.search(k)}
-            shape = pattern.sub(lambda m: self.names.get(m[0], "<new id>"), json.dumps(kept, sort_keys=True))
+            # Hashes first: a run of digits inside one can look like an id.
+            shape = re.sub(r"[0-9a-f]{32,}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<hash>", json.dumps(kept, sort_keys=True))
+            shape = pattern.sub(lambda m: self.names.get(m[0], "<new id>"), shape)
             shape = re.sub(r"\d{4}-\d\d-\d\d[T ][\d:.]+(\+[\d:]+|Z)?", "<time>", shape)
             shape = re.sub(r"<t:\d+", "<t:<time>", shape)
             shape = re.sub(r'"nonce": "?\d{13}"?', '"nonce": "<nonce>"', shape)
-            shape = re.sub(r"[0-9a-f]{32,}|[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}", "<hash>", shape)
             unnamed = next((name for mark, name in UNNAMED.items() if mark in shape or mark in table), "(shared)")
             case = self.cases[int(min(owners)) - 1].name if owners else unnamed
             result[case][f"{table}\t{shape}"] += 1

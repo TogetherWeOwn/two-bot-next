@@ -1,6 +1,10 @@
-"""Counts doubled, lost and changed effects: python3 compare.py before.json after.json > results.md"""
+"""Counts doubled, lost and changed effects: python3 compare.py before.json after.json > results.md
+
+It also reads the results kept in raw/, which are the same files packed with xz.
+"""
 
 import json
+import lzma
 import re
 import sys
 from collections import Counter
@@ -9,14 +13,21 @@ import events
 from replay import DELIVERIES
 
 
+def row_kind(row):
+    """The table, and the event type in the tables that hold many."""
+    table, _, shape = row.partition("\t")
+    found = re.search(r'"event_type": "([^"]*)"', shape)
+    return table, found[1] if found else ""
+
+
 def changes(got, want):
-    """Multiset difference by table. A row that only changed counts once: up is doubled, down is lost."""
+    """Multiset difference by kind of row. A row that only changed counts once: up is doubled, down is lost."""
     result = Counter()
     details = []
     extra, missing = Counter(got) - Counter(want), Counter(want) - Counter(got)
-    for table in sorted({k.split("\t")[0] for k in (*extra, *missing)}):
-        more = sorted((k for k in extra.elements() if k.startswith(table + "\t")))
-        less = sorted((k for k in missing.elements() if k.startswith(table + "\t")))
+    for wanted in sorted({row_kind(k) for k in (*extra, *missing)}):
+        more = sorted(k for k in extra.elements() if row_kind(k) == wanted)
+        less = sorted(k for k in missing.elements() if row_kind(k) == wanted)
         while more and less:
             new, old = more.pop(), less.pop()
             numbers = [[int(n) for n in re.findall(r"(?<![\w.])\d+(?![\w.])", row)] for row in (new, old)]
@@ -44,6 +55,11 @@ def label(row):
         if found := re.search(rf'"{key}": "([^"]*)"', shape):
             return f"{table} {found[1]}"
     return table
+
+
+def load(path):
+    with (lzma.open if path.endswith(".xz") else open)(path, "rt") as file:
+        return json.load(file)
 
 
 def table(title, header, rows):
@@ -81,7 +97,7 @@ def by_event(found):
 
 def main():
     verbose = "-v" in sys.argv
-    files = [json.load(open(p)) for p in sys.argv[1:] if p != "-v"]
+    files = [load(p) for p in sys.argv[1:] if p != "-v"]
     all_cases = events.build(1_790_000_000_000)[1]
     cases = [c.name for c in all_cases] + ["(shared)"]
     header = ("Delivery", "Compared with", f"Events affected, of {len(all_cases)}", "Doubled", "Lost", "Changed")
