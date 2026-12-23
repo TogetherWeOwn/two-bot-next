@@ -601,10 +601,11 @@ impl GiveawayRuntime {
     /// One due-scan tick: claim every due giveaway and draw under the claim,
     /// then continue every announcement that is still owed from its stored draw.
     /// A row that fails is released for the next tick; the tick reports
-    /// failure when any announcement did not deliver. Winners that may already
-    /// have been posted too long ago to check are held for staff, never sent,
-    /// and the tick reports failure until staff settle them. An unannounced
-    /// draw from an older version waits for staff too, but quietly.
+    /// failure when any announcement did not deliver. Giveaways that are too
+    /// late to draw or announce, or whose winners may have been posted too long
+    /// ago to check, are left to staff, and the tick reports failure until staff
+    /// settle them. An unannounced draw from an older version waits for staff
+    /// too, but quietly.
     pub async fn tick(&self, guild: &str) -> Result<GiveawayTickSummary, GiveawayJobError> {
         let _effects = EFFECTS.lock().await;
         let mut summary = GiveawayTickSummary {
@@ -637,12 +638,14 @@ impl GiveawayRuntime {
             }
         }
         let now = OffsetDateTime::now_utc();
+        let overdue = store::count_overdue_giveaways(&self.pool, guild, now).await?;
         let held = store::count_held_announcements(&self.pool, guild, now).await?;
-        if held > 0 {
+        if overdue > 0 || held > 0 {
             tracing::warn!(
                 guild_id = guild,
+                overdue,
                 held,
-                "giveaway winners are held without a confirmed post; see the runbook"
+                "giveaways wait for staff to draw or announce them; see the runbook"
             );
             failed = true;
         }

@@ -27,6 +27,9 @@
 //! send one, so a restart or a second process cannot repeat it. An unannounced
 //! row without this, such as one from an older version, says nothing about what
 //! was posted. It is never sent and waits for staff.
+//!
+//! Winners are news for 72 hours. After that, neither an undrawn giveaway nor
+//! an unsent winners post goes out until staff say so.
 
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Pool, Postgres};
@@ -329,12 +332,20 @@ pub async fn list_entries(
     .await
 }
 
+/// How late the bot may still draw or announce on its own. It covers a weekend
+/// in which nobody notices that the bot is down.
+macro_rules! too_late {
+    () => {
+        "$2::timestamptz - interval '72 hours'"
+    };
+}
+
 /// Atomically lease at most one due giveaway for the draw ticker.
 /// `SKIP LOCKED` lets a second ticker take another row instead of blocking.
 /// Due means `open` with `ends_at <= now`, unclaimed or holding an expired
 /// lease (`claimed_at <= reclaim_before`); the claim stamps a fresh token
 /// and `claimed_at = now`. Returns the leased row, or `None` when nothing is
-/// due.
+/// due. Giveaways of [`count_overdue_giveaways`] are not due.
 pub async fn claim_due_giveaway(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -342,11 +353,13 @@ pub async fn claim_due_giveaway(
     reclaim_before: OffsetDateTime,
     claim_token: &str,
 ) -> Result<Option<GiveawayRow>, sqlx::Error> {
-    sqlx::query_as::<_, GiveawayRow>(
+    sqlx::query_as::<_, GiveawayRow>(concat!(
         "WITH due AS (
            SELECT guild_id, id FROM giveaways
             WHERE guild_id = $1 AND status = 'open' AND ends_at <= $2
-              AND (claim_token IS NULL OR claimed_at <= $3)
+              AND ends_at > ",
+        too_late!(),
+        " AND (claim_token IS NULL OR claimed_at <= $3)
             ORDER BY ends_at, id
             LIMIT 1
             FOR UPDATE SKIP LOCKED
@@ -358,13 +371,31 @@ pub async fn claim_due_giveaway(
          RETURNING guild_id, id, prize, channel_id, message_id, created_by,
                    winners_count, ends_at, status, requirements_json, max_entries,
                    draw_nonce, claim_token, claimed_at, paused_at, announced_at, created_at,
-                   updated_at",
-    )
+                   updated_at"
+    ))
     .bind(guild_id)
     .bind(now)
     .bind(reclaim_before)
     .bind(claim_token)
     .fetch_optional(pool)
+    .await
+}
+
+/// How many giveaways ended too long ago to be drawn without staff. They stay
+/// `open` until staff end or cancel them.
+pub async fn count_overdue_giveaways(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    now: OffsetDateTime,
+) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar(concat!(
+        "SELECT count(*) FROM giveaways
+          WHERE guild_id = $1 AND status = 'open' AND ends_at <= ",
+        too_late!()
+    ))
+    .bind(guild_id)
+    .bind(now)
+    .fetch_one(pool)
     .await
 }
 
@@ -750,17 +781,30 @@ macro_rules! maybe_sent_since {
     };
 }
 
-/// Whether the next winners post may be sent at `$2`. A post that Discord may
-/// already have is only sent again while it still recognizes the nonce, which
-/// it does for "the past few minutes". The other sender must also be done: it
-/// gives up after 5 seconds.
-macro_rules! may_send {
+/// Whether staff must decide about the next winners post at `$2`. A post that
+/// Discord may already have is only sent again while it still recognizes the
+/// nonce, which it does for "the past few minutes". One that it certainly does
+/// not have goes out unless nothing has happened to the giveaway for too long.
+macro_rules! held {
     () => {
         concat!(
             "COALESCE(",
             maybe_sent_since!(),
-            " > $2::timestamptz - interval '2 minutes', TRUE)
-             AND (g.claim_token IS NULL OR g.claimed_at IS NULL
+            " <= $2::timestamptz - interval '2 minutes', g.updated_at <= ",
+            too_late!(),
+            ")"
+        )
+    };
+}
+
+/// Whether the next winners post may be sent at `$2`. Another sender of the
+/// same post must be done, and it gives up after 5 seconds.
+macro_rules! may_send {
+    () => {
+        concat!(
+            "NOT ",
+            held!(),
+            " AND (g.claim_token IS NULL OR g.claimed_at IS NULL
                   OR g.updated_at <= $2::timestamptz - interval '10 seconds')"
         )
     };
@@ -799,9 +843,10 @@ pub async fn list_owed_announcements(
     .await
 }
 
-/// How many winners posts got no answer and are too old to send again safely.
-/// They wait for staff. So do draws from a version that saved no announcement,
-/// but those are left out here, so an old backlog does not fail the job.
+/// How many giveaways are held for staff, because their next winners post is
+/// too old to send or may be in the channel. Draws from a version that saved no
+/// announcement are held too, but they are left out here, so an old backlog does
+/// not fail the job.
 pub async fn count_held_announcements(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -811,8 +856,7 @@ pub async fn count_held_announcements(
         "SELECT count(*) ",
         drawn_unannounced!(),
         "g.claim_token IS NOT NULL AND ",
-        maybe_sent_since!(),
-        " <= $2::timestamptz - interval '2 minutes'"
+        held!()
     ))
     .bind(guild_id)
     .bind(now)
