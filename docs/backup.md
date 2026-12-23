@@ -455,6 +455,11 @@ matters beyond the database: `community_scorecard_runs.watermark` is a
 `community_facts.id`. Exhaustion, or a mark running the other way from the
 target, refuses and rolls back.
 
+A restore ends every [proof of a stay](onboarding-operator-guide.md#goodbyes-after-a-deletion).
+`members.stay_proven` is not archived, and the goodbyes in the target's queue lose
+theirs. The archive can bring back the record of a member who was erased or opted out
+after it was written.
+
 The CAS allocator (`guild_settings.cas_version`, descending) moves past the
 archive's mark **before** the inserts assign fresh tokens, so no restored row
 receives a token a client of the source may still hold. `ALTER SEQUENCE RESTART`

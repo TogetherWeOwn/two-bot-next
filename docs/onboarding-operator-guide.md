@@ -305,7 +305,37 @@ without its message. Do not reset the row. Its `reason` is one of:
   still ends the old stay, so the rejoin gets its welcome.
 - `it does not say who left`: a goodbye from a version before 21 October 2026.
 - `the member may have been deleted since`: the leave is no longer on record, or
-  the stay began before a deletion the member asked for.
+  the member has asked for a deletion and the bot has no
+  [proof](#goodbyes-after-a-deletion) that this stay began after it.
+
+### Goodbyes after a deletion
+
+After a completed `/privacy delete` request, the bot says goodbye to a member only
+if it saw their whole stay: a join after the deletion with the time that Discord
+gave, every member event since, and the leave. Otherwise it cannot tell the stay
+from an older one, because a leave or a rejoin may be missing. Then it sends
+nothing.
+
+While the bot runs, the member list that Discord sent can prove the stay. After a
+restart only `members.stay_proven` can. It is true from the join on, and a restart
+that resumes the gateway session keeps it. These end it:
+
+- A new gateway session. The bot also starts one after each resumed start if voice
+  rooms, `/music` or live snapshots for the website are on. So a member who joined
+  before one restart and leaves during the next one gets no goodbye.
+- A gap in the sequence numbers, or Discord reporting that the server is
+  unavailable.
+- An erasure or an opt-out. Opting in again does not bring the proof back.
+- A restore from an archive, or a rollback import. These also end the proof of a
+  goodbye that is in the queue.
+- An earlier version that ran in between.
+
+Only a new join with a time from Discord starts a new proof. Joins from before
+migration 0509 have none. A goodbye that is already in the queue otherwise keeps the
+proof it was queued with. It still needs its leave and join on record.
+
+Do not set `members.stay_proven` or `gateway_sessions.verified_checkpoint` by hand.
+A wrong value can post the name of a member whose data was deleted.
 
 ### Queued messages and `erase-member`
 
@@ -328,6 +358,7 @@ bot checks that the gateway is paused.
   from before the erasure from a new one: it is recorded and can bring a message and
   a prompt marker. After a completed `/privacy delete` request the bot compares the
   time of the join with the time of the deletion and sends nothing for an older stay.
+  A goodbye also needs [proof](#goodbyes-after-a-deletion) of that join.
 - `erase-member` leaves no such time. It also deletes the member's own completed
   request, and the comparison ends with it. If the member asked with
   `/privacy delete`, let that request complete and do not run the command as well.
@@ -342,6 +373,8 @@ these checks:
 - They send a message for a member whose record is absent, also after an erasure.
 - They send an uncertain message again, and record no marker for it.
 - Their erasures leave the member's queue rows in place.
+- They end the [proof](#goodbyes-after-a-deletion) of every stay. After you return to
+  this version, only new joins get one.
 
 Let this version empty the queue before you roll back. If it cannot, check for
 `running` rows whose payload starts with `{"interrupted_interaction":"send"`. A
