@@ -110,7 +110,7 @@ Edits and deletes keep erasable IDs and edit metadata, use receipt time, and sha
 All collectors require `TWO_RETENTION_MODE=execute`. Keep the gates off until the published policy covers each category.
 `TWO_EVENT_STORE_GUILD_METADATA=1` adds voice effects, bulk-delete counts and reaction clears to the server operations and moderation signals.
 `TWO_EVENT_STORE_POLLS=1` captures visible polls and internal per-member votes.
-`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day. That row's `received_at` is the newest typing it counted, so a repeat is not counted again.
+`TWO_EVENT_STORE_TYPING=1` counts activity per member, channel and UTC day. A running bot keeps the seconds it counted in memory for five minutes, so a repeat in that time adds nothing. The row holds only the total. A repeat that reaches a second bot, or comes under a new session after a restart, is counted again.
 `TWO_EVENT_STORE_VOICE_STATUS=1` records channel status changes.
 Use the [one-shot IDENTIFY directive](runbook.md#force-fresh-identify-first-production-boot-only) when changing subscriptions.
 

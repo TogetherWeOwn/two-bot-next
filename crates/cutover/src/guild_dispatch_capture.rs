@@ -3,7 +3,7 @@
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{types::Json, PgConnection};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use twilight_model::id::{marker::GenericMarker, Id};
 use two_bot_core::gateway_session::GatewaySession;
 
@@ -282,15 +282,36 @@ impl ActivityRow {
     }
 }
 
+/// A rollup key and one Unix second in which that member typed there.
+type TypingSecond = (String, i64);
+
+/// The typing seconds counted in the last five minutes, and when. A rollup row is only a daily total, so it
+/// cannot say which seconds are in it. This stays in memory because those seconds are not kept.
+#[derive(Default)]
+pub(crate) struct CountedTyping(HashMap<TypingSecond, i64>);
+
+impl CountedTyping {
+    /// Call after the commit. A second whose transaction failed was not counted.
+    pub(crate) fn remember(&mut self, seconds: HashSet<TypingSecond>, now_ms: i64) {
+        let oldest = now_ms - event_identity::REDELIVERY_WINDOW_SECONDS as i64 * 1_000;
+        self.0.retain(|_, counted_ms| *counted_ms >= oldest);
+        self.0
+            .extend(seconds.into_iter().map(|second| (second, now_ms)));
+    }
+}
+
+/// Returns the typing seconds it added.
 pub(crate) async fn insert_activity(
     connection: &mut PgConnection,
     guild: &str,
     rows: Vec<ActivityRow>,
     saved: Option<(&str, u64)>,
-) -> Result<(), sqlx::Error> {
+    counted: &CountedTyping,
+) -> Result<HashSet<TypingSecond>, sqlx::Error> {
     let saved = saved.map(|(session_id, sequence)| (session_hash(session_id), sequence));
     let guild_number = guild.parse().ok();
     let mut seen = BTreeSet::new();
+    let mut typed = HashSet::new();
     let mut rows = rows;
     rows.retain(|row| {
         guild_number == Some(row.guild)
@@ -298,6 +319,10 @@ pub(crate) async fn insert_activity(
             && saved
                 .as_ref()
                 .is_none_or(|(hash, seq)| row.session != *hash || row.seq > *seq)
+            && row.typed_at.is_none_or(|at| {
+                let second = (row.key.clone(), at);
+                !counted.0.contains_key(&second) && typed.insert(second)
+            })
     });
     let incoming: Vec<_> = rows
         .iter()
@@ -311,32 +336,22 @@ pub(crate) async fn insert_activity(
         .await?
         .into_iter();
     rows.retain(|_| repeated.next() == Some(false));
-    // Typing adds up in one row for each member, channel and day. That row's `received_at` is the newest
-    // typing it counted, so an older or equal one was counted already.
     sqlx::query(
-        r#"WITH incoming AS (
-             SELECT DISTINCT * FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint,
-                                                                key text, answer bigint, typed_at bigint)
-         )
-         INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time, received_at,
-                                  dedup_key, dispatch_answer_id, dispatch_count)
-         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000),
-                COALESCE(to_timestamp(max(typed_at)), now()), key, answer, NULLIF(count(typed_at), 0)
-         FROM incoming
-         WHERE typed_at IS NULL OR NOT EXISTS (
-             SELECT FROM event_store AS counted
-             WHERE counted.dedup_key = key AND counted.received_at >= to_timestamp(typed_at))
+        r#"INSERT INTO event_store (event_type, guild_id, user_id, channel_id, event_time,
+                                    dedup_key, dispatch_answer_id, dispatch_count)
+         SELECT kind, $2, "user", channel, to_timestamp(at::double precision / 1000), key, answer,
+                NULLIF(count(typed_at), 0)
+         FROM jsonb_to_recordset($1) AS r(kind text, "user" text, channel text, at bigint, key text,
+                                          answer bigint, typed_at bigint)
          GROUP BY kind, "user", channel, at, key, answer
-         ON CONFLICT (dedup_key) DO UPDATE
-         SET dispatch_count = event_store.dispatch_count + EXCLUDED.dispatch_count,
-             received_at = EXCLUDED.received_at
+         ON CONFLICT (dedup_key) DO UPDATE SET dispatch_count = event_store.dispatch_count + EXCLUDED.dispatch_count
          WHERE EXCLUDED.event_type = 'TYPING_START_ROLLUP' AND event_store.event_type = EXCLUDED.event_type"#,
     )
     .bind(Json(rows))
     .bind(guild)
     .execute(connection)
     .await?;
-    Ok(())
+    Ok(typed)
 }
 
 fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
@@ -344,4 +359,19 @@ fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
     let day = sent / 86_400_000 * 86_400_000;
     let earliest = observed_ms - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
     (day >= earliest && sent <= observed_ms).then_some(day)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counted_typing_is_forgotten_after_five_minutes() {
+        let mut counted = CountedTyping::default();
+        counted.remember(HashSet::from([("row".into(), 7)]), 0);
+        counted.remember(HashSet::new(), 300_000);
+        assert_eq!(counted.0.len(), 1);
+        counted.remember(HashSet::new(), 300_001);
+        assert!(counted.0.is_empty());
+    }
 }

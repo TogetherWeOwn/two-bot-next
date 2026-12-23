@@ -21,6 +21,7 @@ use two_bot_core::{format_iso_millis, idempotency_key, EventType, FunnelEvent};
 
 use crate::db::{project_event, FunnelWrite};
 use crate::guild_dispatch_capture::event_identity::{self, EventIdentity, Incoming};
+use crate::guild_dispatch_capture::{insert_activity, CountedTyping};
 use crate::music_member::DeparturePurge;
 use crate::retention::CAPTURE_AUDIT;
 
@@ -391,7 +392,8 @@ pub struct GatewaySessionStore {
     guild_id: String,
     shard_id: i32,
     resume_policy: ResumePolicy,
-    writer: Arc<tokio::sync::Mutex<()>>,
+    /// One commit at a time. It holds the typing those commits counted lately.
+    writer: Arc<tokio::sync::Mutex<CountedTyping>>,
     /// Pool for [`Self::touch`]; never the writer's single connection.
     refresh_pool: Option<PgPool>,
 }
@@ -756,7 +758,7 @@ impl GatewaySessionStore {
                     sqlx::Error::Protocol("gateway checkpoint acknowledgement missing".into())
                 });
         }
-        let _turn = self.writer.lock().await;
+        let mut counted_typing = self.writer.lock().await;
         let sequence =
             i64::try_from(session.sequence).map_err(|e| sqlx::Error::Decode(Box::new(e)))?;
         let mut tx = self.pool.begin().await?;
@@ -902,6 +904,7 @@ impl GatewaySessionStore {
             Some(AnalyticsCategory::Voice) => !voice_on,
             None => false,
         };
+        let mut typed = HashSet::new();
         if let Some(row) = capture
             .as_mut()
             .filter(|row| activity_on && !row.activity.is_empty())
@@ -911,11 +914,12 @@ impl GatewaySessionStore {
                 .map(u64::try_from)
                 .transpose()
                 .map_err(|error| sqlx::Error::Decode(Box::new(error)))?;
-            crate::guild_dispatch_capture::insert_activity(
+            typed = insert_activity(
                 &mut tx,
                 &self.guild_id,
                 std::mem::take(&mut row.activity),
                 state.session_id.as_deref().zip(saved_sequence),
+                &counted_typing,
             )
             .await?;
         }
@@ -1165,6 +1169,7 @@ impl GatewaySessionStore {
             .bind(sequence).bind(self.resume_policy.normalize(&session.resume_url)).bind(session.updated_at_ms)
             .execute(&mut *tx).await?;
         tx.commit().await?;
+        counted_typing.remember(typed, session.updated_at_ms);
         Ok((DispatchAction::Apply, job_id))
     }
 

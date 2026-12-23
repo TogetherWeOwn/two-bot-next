@@ -235,10 +235,11 @@ fn is_voice(kind: &str) -> bool {
 async fn analytics_switches_gate_each_raw_dispatch_family_but_keep_the_cursor() {
     with_fixture(|pool| async move {
         let db = CutoverDb::from_pool(pool.clone());
-        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
         let frames = frames();
         let mut cursor = session("sentinel-switch", 0, now_ms());
         for (activity, voice) in [(false, true), (true, false), (false, false), (true, true)] {
+            // Every round types in the same second, so each one is a new bot.
+            let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
             set_analytics_settings(&db, GUILD, true, activity, voice)
                 .await
                 .unwrap();
