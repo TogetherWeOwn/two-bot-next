@@ -393,6 +393,144 @@ async fn an_alert_stays_until_the_receiver_says_that_it_accepted_it() {
     db.close().await.unwrap();
 }
 
+/// One alert for each of `counts`, a quarter of an hour apart, the oldest first. An outage
+/// has left them with the oldest at the end of the line, unless they are new.
+async fn waiting(pool: &PgPool, counts: std::ops::RangeInclusive<i64>, tried: bool) {
+    sqlx::query(
+        "INSERT INTO retention_alerts
+             (guild_purges_unconfirmed, guild_purges_overdue, created_at, next_attempt_at)
+         SELECT n, 0, at, CASE WHEN $3 THEN now() - n * interval '1 second' ELSE at END
+         FROM (SELECT n, now() - ($2 + 1 - n) * interval '15 minutes' AS at
+               FROM generate_series($1, $2) AS n) AS alert",
+    )
+    .bind(counts.start())
+    .bind(counts.end())
+    .bind(tried)
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
+fn count(body: &str) -> i64 {
+    let body: serde_json::Value = serde_json::from_str(body).unwrap();
+    body["guild_purges_unconfirmed"].as_i64().unwrap()
+}
+
+/// 48 hours without a receiver, and every run had news.
+#[tokio::test]
+async fn a_backlog_goes_out_as_soon_as_the_receiver_is_back() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let receiver = Receiver::start(pool).await;
+    waiting(pool, 1..=193, true).await;
+    receiver.answer(Answer::Other(reply(503, "")));
+    let down = (receiver.sender().action)().await;
+    assert_eq!(down, Err(ErrorClass::Rest));
+    receiver.requests.lock().unwrap().clear();
+    a_minute_passes(pool).await;
+
+    receiver.answer(Answer::Confirm);
+    assert_eq!((receiver.sender().action)().await, Ok(()));
+    let sent = receiver.reviews.lock().unwrap().clone();
+    assert_eq!(count(&sent[0]), 1, "the oldest goes first");
+    assert_eq!(
+        undelivered(pool).await,
+        0,
+        "and the others in the same pass"
+    );
+    assert_eq!(sent.len(), 193);
+    assert_eq!(receiver.requests.lock().unwrap().len(), 193);
+    db.close().await.unwrap();
+}
+
+/// Every answer takes five seconds and most alerts never get a good one. A pass has time
+/// for seven. The others still go out, the oldest of them soon and a new one at once.
+#[tokio::test]
+async fn blocked_alerts_do_not_hold_up_the_others() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    waiting(pool, 1..=20, true).await;
+    waiting(pool, 21..=21, false).await;
+    let good = [15, 21];
+    let clock = Mutex::new(OffsetDateTime::now_utc());
+    let tried = Mutex::new(Vec::new());
+    let send = |_, body: String, _| {
+        *clock.lock().unwrap() += n8n_webhook::TIMEOUT;
+        let count = count(&body);
+        tried.lock().unwrap().push(count);
+        std::future::ready(good.contains(&count))
+    };
+    let now = || *clock.lock().unwrap();
+    let mut passes = Vec::new();
+    for _ in 0..6 {
+        assert_eq!(drain(pool, None, now, send).await, Err(ErrorClass::Rest));
+        passes.push(std::mem::take(&mut *tried.lock().unwrap()));
+        a_minute_passes(pool).await;
+    }
+    assert!(passes.iter().all(|pass| pass.len() == 7), "{passes:?}");
+    assert!(passes.iter().all(|pass| pass[0] == 1), "{passes:?}");
+    assert!(passes[0].contains(&21), "a new one: {passes:?}");
+    let all = passes.concat().into_iter().collect::<HashSet<_>>();
+    assert_eq!(all.len(), 21, "each had its turn: {passes:?}");
+    assert_eq!(undelivered(pool).await, 19);
+    db.close().await.unwrap();
+}
+
+/// The ten oldest alerts never get an answer, and the last try was a minute ago. The first
+/// of them costs its five seconds, and then all the others go out at once.
+#[tokio::test]
+async fn the_others_go_on_while_the_oldest_is_blocked() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    waiting(pool, 1..=193, true).await;
+    let clock = Mutex::new(OffsetDateTime::now_utc());
+    let sent = Mutex::new(Vec::new());
+    let send = |_, body: String, _| {
+        let count = count(&body);
+        let blocked = count <= 10;
+        *clock.lock().unwrap() += match blocked {
+            true => n8n_webhook::TIMEOUT,
+            false => Duration::from_millis(50),
+        };
+        if !blocked {
+            sent.lock().unwrap().push(count);
+        }
+        std::future::ready(!blocked)
+    };
+    let now = || *clock.lock().unwrap();
+    assert_eq!(drain(pool, None, now, send).await, Err(ErrorClass::Rest));
+    assert_eq!(sent.lock().unwrap().len(), 183);
+    assert_eq!(undelivered(pool).await, 10);
+    db.close().await.unwrap();
+}
+
+/// The database does not let go of an alert that the receiver has. The others still go.
+#[tokio::test]
+async fn an_alert_that_cannot_be_deleted_does_not_hold_up_the_others() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let receiver = Receiver::start(pool).await;
+    waiting(pool, 1..=6, false).await;
+    sqlx::raw_sql(
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN RAISE EXCEPTION ''refused''; END';
+         CREATE TRIGGER refuse BEFORE DELETE ON retention_alerts
+         FOR EACH ROW WHEN (OLD.guild_purges_unconfirmed = 1) EXECUTE FUNCTION refuse()",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let result = (receiver.sender().action)().await;
+        assert_eq!(result, Err(ErrorClass::Database));
+        assert_eq!(undelivered(pool).await, 1);
+        a_minute_passes(pool).await;
+    }
+    assert_eq!(receiver.requests.lock().unwrap().len(), 7);
+    assert_eq!(receiver.reviews.lock().unwrap().len(), 6, "one review each");
+    db.close().await.unwrap();
+}
+
 /// No limit is in use. This shows what one would do.
 #[tokio::test]
 async fn past_a_limit_an_alert_waits_for_a_person() {

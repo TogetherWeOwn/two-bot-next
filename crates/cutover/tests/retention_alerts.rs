@@ -558,9 +558,8 @@ async fn a_return_needs_nothing_but_the_queue() {
 }
 
 /// The queue lets the purge go but takes no new row, or no word at all. Then the checks
-/// take it. If they do not either, only the removal goes away. If a run had written it
-/// down, nobody knows whether the return was in time. If not, only the gauge says that an
-/// alert may be missing.
+/// take it. If they do not either, the removal stays queued, because nothing else would
+/// show the breach. The run holds it until the return can be noted.
 #[tokio::test]
 async fn a_return_goes_through_whatever_takes_its_word() {
     let Some(db) = database().await else { return };
@@ -606,7 +605,7 @@ async fn a_return_goes_through_whatever_takes_its_word() {
             // The gateway gives a return five seconds.
             let back = cancel_guild_purge(pool, HELD, None);
             let back = tokio::time::timeout(Duration::from_secs(3), back).await;
-            assert!(back.expect("the return does not wait").unwrap());
+            assert_eq!(back.expect("the return does not wait").unwrap(), !locked);
             assert!(!cancel_guild_purge(pool, HELD, None).await.unwrap());
             let gauge = format!("two_bot_retention_alert_unrecorded {}", u8::from(locked));
             assert!(two_bot_core::metrics::global()
@@ -619,15 +618,17 @@ async fn a_return_goes_through_whatever_takes_its_word() {
                  UPDATE retention_purge_checks SET due_at = due_at - interval '1 minute'",
             )
             .await;
-            if reported {
+            if locked {
+                let late = i64::from(left.starts_with('-'));
+                let news = (!looked || late == 1) && !reported;
+                let news = news.then_some((1, late)).into_iter().collect::<Vec<_>>();
+                assert_eq!(raised(pool).await, news, "{looked} {left} {reported}");
+                assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
+            } else if reported {
                 removed(pool, HELD, "71 hours").await;
                 assert_eq!(raised(pool).await, [(1, 0)], "the old breach is no news");
             }
-            let alerts = match (locked, looked && !reported) {
-                (false, _) => alerts,
-                (true, true) => vec![(1, 0)],
-                (true, false) => vec![],
-            };
+            let alerts = if locked { vec![] } else { alerts };
             assert_eq!(
                 after_clean_runs(pool).await,
                 alerts,

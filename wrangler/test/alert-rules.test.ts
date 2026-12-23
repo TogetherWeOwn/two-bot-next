@@ -68,6 +68,12 @@ test("consecutive failures fire at 3 and retain classless messages for older exp
   assert.doesNotMatch(transitionMessages([], failed.firing)[0]!, /last error class/);
 });
 
+test("one failed delivery of a retention alert fires at once", () => {
+  const failed = ev([`two_bot_job_consecutive_failures{job="retention_alerts"} 1`]);
+  assert.deepEqual(failed.firing, ["job_consecutive_failures:retention_alerts"]);
+  assert.deepEqual(ev([`two_bot_job_consecutive_failures{job="retention_alerts"} 0`], failed.state).firing, []);
+});
+
 test("job failure alerts include only a fixed last error class and retain it through resolution", () => {
   for (const errorClass of JOB_ERROR_CLASSES) {
     const failing = ev([
