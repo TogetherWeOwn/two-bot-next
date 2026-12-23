@@ -151,9 +151,11 @@ impl Receiver {
     /// The sender waits for this answer now. Deletions must be able to go on.
     async fn no_lock_is_held(&self) {
         let mut tx = self.pool.begin().await.unwrap();
-        sqlx::query(
-            "LOCK TABLE retention_alerts, retention_guild_purge_queue, members
-             IN ACCESS EXCLUSIVE MODE NOWAIT",
+        // Autovacuum gives way after a second. The sender would hold its lock for longer.
+        sqlx::raw_sql(
+            "SET LOCAL lock_timeout = '3s';
+             LOCK TABLE retention_alerts, retention_guild_purge_queue, members
+             IN ACCESS EXCLUSIVE MODE",
         )
         .execute(&mut *tx)
         .await
