@@ -393,11 +393,11 @@ async fn queued_delete_then_create_is_ordered_before_durable_checkpoint() {
     db.close().await.unwrap();
 }
 
-/// A pool whose connections run as a fresh role missing exactly one
-/// privilege (`revoked`, a test-local literal) on the purge queue, plus the
+/// A pool whose connections run as a fresh role missing exactly the
+/// privileges `revoked` (a test-local literal) on the purge queue, plus the
 /// role name so the caller can drop it with [`drop_limited_role`].
 async fn limited_pool(pool: &PgPool, revoked: &str) -> (PgPool, String) {
-    assert!(matches!(revoked, "DELETE" | "INSERT"));
+    assert!(matches!(revoked, "UPDATE, DELETE" | "INSERT"));
     static NEXT_ROLE: AtomicU64 = AtomicU64::new(0);
     let role = format!(
         "retention_rejoin_{}_{}",
@@ -450,7 +450,7 @@ async fn drop_limited_role(pool: &PgPool, role: &str) {
 async fn missing_rejoin_cancel_grant_holds_cursor_but_delete_insert_commits() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
-    let (limited, role) = limited_pool(pool, "DELETE").await;
+    let (limited, role) = limited_pool(pool, "UPDATE, DELETE").await;
     let mut peer = Peer::new().await;
     let (store, stop, mut task, _) = runner(&limited, &mut peer, None).await;
 
@@ -616,7 +616,7 @@ async fn failed_write_replays(cancel: bool, fail_checkpoint: bool) {
     let trigger = if fail_checkpoint {
         "CREATE TRIGGER retention_dispatch_refuse BEFORE INSERT OR UPDATE ON gateway_sessions FOR EACH ROW EXECUTE FUNCTION retention_dispatch_refuse()"
     } else if cancel {
-        "CREATE TRIGGER retention_dispatch_refuse BEFORE DELETE ON retention_guild_purge_queue FOR EACH ROW EXECUTE FUNCTION retention_dispatch_refuse()"
+        "CREATE TRIGGER retention_dispatch_refuse BEFORE UPDATE OR DELETE ON retention_guild_purge_queue FOR EACH ROW EXECUTE FUNCTION retention_dispatch_refuse()"
     } else {
         "CREATE TRIGGER retention_dispatch_refuse BEFORE INSERT ON retention_guild_purge_queue FOR EACH ROW EXECUTE FUNCTION retention_dispatch_refuse()"
     };
@@ -741,7 +741,7 @@ mod returns {
     const SECOND_GUILD: &str = "555555555555555555";
     const GONE: &str = "666666666666666666";
     const BYSTANDER: &str = "777777777777777777";
-    const CANCEL: &str = "WITH returned AS";
+    const CANCEL: &str = "UPDATE retention_guild_purge_queue";
     const DEQUEUE: &str = "WITH dequeued AS";
 
     // The lock is for the runtime tests, which count the job's log lines in one

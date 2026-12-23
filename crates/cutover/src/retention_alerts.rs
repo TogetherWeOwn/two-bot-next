@@ -2,8 +2,9 @@
 //! names no server or member. A run writes down what it is about to ask before it asks
 //! it, and settles that in the statement that stores the alert. So if anything fails or
 //! stops in between, the next run raises the alert, even if the purge is gone by then.
-//! A return leaves a row in the queue that says whether it was in time and names no
-//! server. The next run settles and deletes it.
+//! A return renames its row in the queue so that it says whether it was in time and names
+//! no server, or says that in the checks if the queue does not take it. The next run
+//! settles and deletes it.
 //! The delivery job deletes an alert once the receiver has it.
 
 use sqlx::{PgConnection, PgPool};
@@ -22,7 +23,8 @@ pub(crate) struct Checks {
 
 impl Checks {
     /// Write down every queued purge. One that an earlier run asked about without
-    /// storing the answer now counts as unconfirmed.
+    /// storing the answer now counts as unconfirmed. One that a return has settled here
+    /// since this read the queue is left alone.
     pub(crate) async fn begin(&mut self, conn: &mut PgConnection) -> Result<(), sqlx::Error> {
         let asked = sqlx::query_scalar(
             "INSERT INTO retention_purge_checks AS known (removal_id, due_at, unconfirmed)
@@ -32,6 +34,7 @@ impl Checks {
                  due_at = excluded.due_at,
                  unconfirmed = CASE known.unconfirmed
                      WHEN 'no' THEN 'asked' WHEN 'asked' THEN 'yes' ELSE known.unconfirmed END
+             WHERE NOT known.finished
              RETURNING removal_id::text",
         )
         .bind(DELETION_SLA_HOURS)

@@ -1508,9 +1508,9 @@ const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 /// One that waits keeps them if the run's last `confirmed_absent` answer already
 /// knew of the rejoin. After that answer this removes nothing.
 ///
-/// The one statement that cancels the purge leaves a row that says whether the deadline
-/// had passed, for `Checks::settle`. The row names no server. A server counts as back
-/// since `joined_at`, which is Discord's own time: the bot may hear of it much later.
+/// The write that cancels the purge also says whether the deadline had passed, for
+/// `Checks::settle`, and takes the server's name away. A server counts as back since
+/// `joined_at`, which is Discord's own time: the bot may hear of it much later.
 /// Without `joined_at`, or if it is older than the removal, it counts as back now.
 pub async fn cancel_guild_purge(
     pool: &PgPool,
@@ -1518,31 +1518,31 @@ pub async fn cancel_guild_purge(
     joined_at: Option<OffsetDateTime>,
 ) -> Result<bool, sqlx::Error> {
     validate_snowflake(guild_id)?;
-    // By way of JSON, an older table without `removal_id` is no error.
-    let cancel = || {
-        sqlx::query(
-            "WITH returned AS (
-                 DELETE FROM retention_guild_purge_queue AS purge WHERE guild_id = $1
-                 RETURNING purge, enqueued_at + make_interval(hours => $2::int)
-                     < LEAST(statement_timestamp(), CASE WHEN $3 > enqueued_at THEN $3 END) AS late
-             )
-             INSERT INTO retention_guild_purge_queue
-             SELECT nameless.* FROM returned, jsonb_populate_record(purge, jsonb_build_object(
-                 'guild_id', CASE WHEN late THEN 'returned:late:' ELSE 'returned:in-time:' END
-                     || gen_random_uuid())) AS nameless",
-        )
+    // This needs no new row, no other table and no column that an older schema lacks.
+    let rename = async || {
+        let renamed = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE retention_guild_purge_queue
+             SET guild_id = CASE WHEN {RETURNED_LATE} THEN 'returned:late:'
+                 ELSE 'returned:in-time:' END || gen_random_uuid()
+             WHERE guild_id = $1"
+        )))
         .bind(guild_id)
         .bind(DELETION_SLA_HOURS)
         .bind(joined_at)
         .execute(pool)
+        .await?;
+        Ok(renamed.rows_affected() > 0)
     };
-    let mut cancelled = cancel().await;
+    let mut cancelled = rename().await;
     if cancelled.is_err() {
         // The connection may be all that failed.
-        cancelled = cancel().await;
+        cancelled = rename().await;
+    }
+    if cancelled.is_err() {
+        cancelled = cancel_by_check(pool, guild_id, joined_at).await;
     }
     let error = match cancelled {
-        Ok(done) => return Ok(done.rows_affected() > 0),
+        Ok(cancelled) => return Ok(cancelled),
         Err(error) => error,
     };
     // Nothing may stand in the way of the return, so go without the trace.
@@ -1560,6 +1560,53 @@ pub async fn cancel_guild_purge(
         );
     }
     Ok(deleted)
+}
+
+/// Whether the deadline had passed when the server came back.
+const RETURNED_LATE: &str = "enqueued_at + make_interval(hours => $2::int)
+    < LEAST(statement_timestamp(), CASE WHEN $3 > enqueued_at THEN $3 END)";
+
+/// For a queue that lets the purge go but takes no word about it. The word goes where a
+/// run writes that a purge finished. A breach that an alert has counted is no news.
+async fn cancel_by_check(
+    pool: &PgPool,
+    guild_id: &str,
+    joined_at: Option<OffsetDateTime>,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    // If this process hangs, a run or a replayed return must not wait for it.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = '2s'")
+        .execute(&mut *tx)
+        .await?;
+    let removal: Option<(String, bool)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+        "DELETE FROM retention_guild_purge_queue WHERE guild_id = $1
+         RETURNING removal_id::text, {RETURNED_LATE}"
+    )))
+    .bind(guild_id)
+    .bind(DELETION_SLA_HOURS)
+    .bind(joined_at)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some((removal_id, late)) = removal else {
+        return Ok(false);
+    };
+    sqlx::query("SET LOCAL lock_timeout = '1s'")
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query(
+        "INSERT INTO retention_purge_checks AS known (removal_id, due_at, finished, unconfirmed)
+         VALUES ($1::uuid, CASE WHEN $2 THEN '-infinity'::timestamptz ELSE 'infinity' END,
+                 TRUE, 'no')
+         ON CONFLICT (removal_id) DO UPDATE SET
+             finished = TRUE,
+             due_at = CASE WHEN known.overdue_alerted THEN 'infinity' ELSE excluded.due_at END",
+    )
+    .bind(removal_id)
+    .bind(late)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(true)
 }
 
 /// Queue a user deletion request. Returns the request id.

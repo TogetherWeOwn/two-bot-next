@@ -3339,14 +3339,16 @@ that a purge finished, it undoes that purge. Both stay queued with their origina
 [Retention alert unrecorded](#alert-retention-alert-unrecorded) shows the first case
 and every alert that could not be stored.
 
-A bot that returns cancels its purge. The same single write leaves a row in the queue
-whose `guild_id` starts with `returned:late:` or `returned:in-time:`. It has a random
-name instead of the server. The next execute run raises the alert for a late one and
-deletes the row. No run purges anything for it. A server counts as back from the time at
-which Discord says that the bot joined, not from when the bot heard of it.
+A bot that returns cancels its purge. The same single write changes the `guild_id` of
+the queue row to `returned:late:` or `returned:in-time:` and a random name. The next
+execute run raises the alert for a late one and deletes the row. No run purges anything
+for it. A server counts as back from the time at which Discord says that the bot joined,
+not from when the bot heard of it.
 
-If that write fails, the return deletes its queue row without a word and logs
-`retention return not noted`.
+If the queue refuses that write, the return deletes its row and says the same in
+`retention_purge_checks`. The row there is `finished`, and its `due_at` is `-infinity`
+for a late return and `infinity` for one in time. Only if that fails too, the return
+deletes its queue row without a word and logs `retention return not noted`.
 
 In an alert, `guild_purges_unconfirmed` also counts a purge when nobody can tell whether
 it met its deadline. Its 72 hours are over by then and it is gone, but no run and no
@@ -3355,7 +3357,7 @@ cancelled it, or the return could leave no word. An answer that was lost counts 
 too. Two runs at the same time can both raise an alert.
 
 One case raises none: no run ever wrote the purge down, and the return could leave no
-word. Only the Worker alert `retention_alert_unrecorded` and the log line show it.
+word in either table. Only the Worker alert `retention_alert_unrecorded` and the log line show it.
 
 The job looks for alerts every minute. It repeats each one every minute until the
 receiver accepts it, and then deletes the row. A pass sends at most four, the longest
@@ -3437,7 +3439,8 @@ hours after the removal.
 An older build cannot purge a row that starts with `returned:`. It counts it in
 `guild_purges_failed` in every run and touches no server for it. After a rollback, have
 the responsible person review the late ones
-(`SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id LIKE 'returned:late:%'`)
+(`SELECT enqueued_at FROM retention_guild_purge_queue WHERE guild_id LIKE 'returned:late:%'`
+and `SELECT count(*) FROM retention_purge_checks WHERE due_at = '-infinity'`)
 and leave the rows for the newer build. If it does not come back, the Operator deletes
 the rows `LIKE 'returned:%'` after the review, with the usual approval.
 
