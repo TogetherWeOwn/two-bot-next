@@ -106,7 +106,6 @@ async fn acquire(store: &AutomodStore, key: &DeliveryKey) -> DeliveryClaim {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb, or the opt-in CI Postgres service container"]
 async fn pre_count_release_preserves_matched_retry() {
     let admin = PgPoolOptions::new()
         .max_connections(1)

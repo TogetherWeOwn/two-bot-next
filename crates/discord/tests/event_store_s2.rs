@@ -32,10 +32,8 @@
 //!   text persists its ids and deltas only, the sentinels appearing in no
 //!   stored row.
 //!
-//! Pending-test routing (established pattern): this card's CI lane runs this
-//! file live against the disposable test database (`TestDatabase` refuses
-//! anything but agent-testdb), never staging or production; the nightly broad
-//! sweep skips the five tests by name.
+//! DB tests run only against the disposable test database (`TestDatabase`
+//! refuses anything but agent-testdb), never staging or production.
 #![cfg(feature = "db")]
 
 use serde_json::{json, Value};

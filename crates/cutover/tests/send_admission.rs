@@ -71,7 +71,6 @@ async fn database() -> TestDatabase {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn cutover_429_retains_shared_indefinite_hold_without_hidden_resend() {
     let db = database().await;
     let second = db.independent_pool().await.unwrap();
@@ -100,7 +99,6 @@ async fn cutover_429_retains_shared_indefinite_hold_without_hidden_resend() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb or CI service"]
 async fn cutover_success_releases_lane_and_live_unguarded_constructor_refuses() {
     let db = database().await;
     let mock = MockDiscord::start(200, "[]").await;

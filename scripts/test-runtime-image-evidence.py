@@ -365,7 +365,8 @@ class EvidenceTests(unittest.TestCase):
 class RuntimeContractTests(unittest.TestCase):
     def setUp(self):
         self.image = ImageFixture()
-        self.image.entries.pop(evidence.STATUS_DIR + "zlib1g")
+        for package in ("tzdata", "zlib1g"):
+            self.image.entries.pop(evidence.STATUS_DIR + package)
         for package in evidence.RUNTIME_PACKAGES:
             if package in ("libgcc-s1", "gcc-14-base"):
                 self.image.entries[evidence.STATUS_DIR + package] = (

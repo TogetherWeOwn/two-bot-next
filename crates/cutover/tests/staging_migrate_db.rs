@@ -1,7 +1,7 @@
 //! Real SQLx interoperability proof for the staging migration runner.
 //! Only agent-testdb or the ephemeral CI service, never an application URL.
 //! Controller: python3 scripts/cargo_cache.py run -- test -p two-bot-cutover
-//! --test staging_migrate_db -- --ignored
+//! --test staging_migrate_db
 //!
 //! Shape: seed the exact 29-version staging ledger through a filtered SQLx
 //! migrator as a non-superuser member login under SET ROLE, then run the real
@@ -445,13 +445,11 @@ async fn seed_staging_state(fx: &Fixture) -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn warning_history_recovers_on_current_schema() -> TestResult {
     warning_history_recovery::exercise(false).await
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn warning_history_recovers_on_retained_schema() -> TestResult {
     warning_history_recovery::exercise(true).await
 }
@@ -633,7 +631,6 @@ async fn seed_release_pre(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_0482_expansion_reverts_both_chains_when_role_readback_fails() -> TestResult {
     use two_bot_cutover::staging_migrate::{
         apply_expansion, apply_release_schema, expansion_migrator, expansion_verification_sql,
@@ -1411,7 +1408,6 @@ async fn recovery_inventory_distinguishes_absent_and_wrong_kind_objects() -> Tes
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn real_sqlx_runner_cases() -> TestResult {
     let fx = Fixture::new().await?;
     let migrator = fx.url("agent_test", &fx.database);
@@ -2193,7 +2189,6 @@ async fn install_post_run_fault(
 /// Fault: the post-failure read is denied. The evidence must say unknown, never
 /// an empty ledger, and the original migration error must still be returned.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_failure_unreadable_ledger_is_unknown_not_empty() -> TestResult {
     let run = apply_with_post_run_read_fault(true, true).await?;
     assert_eq!(run.code, 1, "{}", run.stderr);
@@ -2219,7 +2214,6 @@ async fn post_failure_unreadable_ledger_is_unknown_not_empty() -> TestResult {
 
 /// Control: a readable ledger after a failed apply keeps the array output.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_failure_readable_ledger_keeps_array_output() -> TestResult {
     let run = apply_with_post_run_read_fault(false, true).await?;
     assert_eq!(run.code, 1, "{}", run.stderr);
@@ -2237,7 +2231,6 @@ async fn post_failure_readable_ledger_keeps_array_output() -> TestResult {
 /// Fault after a successful apply: refuse as unreadable, not as an incomplete
 /// ledger that reports an empty list.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn post_apply_unreadable_ledger_is_unknown_not_empty() -> TestResult {
     let run = apply_with_post_run_read_fault(true, false).await?;
     assert_eq!(run.code, 1, "{}", run.stderr);
@@ -2259,7 +2252,6 @@ async fn post_apply_unreadable_ledger_is_unknown_not_empty() -> TestResult {
 /// cutover evidence. Removing the `with_cutover_evidence` wiring or renaming
 /// the store key back fails this test.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
     let fx = Fixture::new().await?;
     seed_staging_state(&fx).await?;
@@ -2404,7 +2396,6 @@ async fn store_failure_keeps_committed_cutover_evidence() -> TestResult {
 /// reader's own session. Open sessions as another role and read through the
 /// plan-style RO login; the count must include them.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn connection_count_sees_other_roles_from_plan_login() -> TestResult {
     use two_bot_cutover::staging_migrate::CONNECTION_COUNT_SQL;
 
@@ -2445,7 +2436,6 @@ async fn connection_count_sees_other_roles_from_plan_login() -> TestResult {
 /// age, must never turn missing access or evidence into zero, and must never
 /// name a member or server.
 #[tokio::test]
-#[ignore = "requires agent-testdb or the CI service"]
 async fn deletion_status_reports_the_queues_a_truncated_run_hides() -> TestResult {
     use two_bot_cutover::retention::{run_retention, RetentionMode};
 
@@ -3115,7 +3105,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
                     if left {
                         handle_guild_delete(&queue, &GONE.to_string(), None).await.expect("queue");
                     } else {
-                        cancel_guild_purge(&queue, &GONE.to_string()).await.expect("cancel");
+                        cancel_guild_purge(&queue, &GONE.to_string(), None).await.expect("cancel");
                     }
                 });
                 moves.lock().expect("moves").push(left);
@@ -3271,7 +3261,7 @@ async fn absent_servers_are_found_without_a_log_or_queue_row() -> TestResult {
             verdict(&check(rejoined.clone()).await),
             json!(["open", ["member_queued"], []])
         );
-        cancel_guild_purge(&admin, &GONE.to_string()).await?;
+        cancel_guild_purge(&admin, &GONE.to_string(), None).await?;
         assert_eq!(verdict(&check(rejoined.clone()).await), clear);
         // Discord knows the server but cannot serve it: not proof the bot is in it.
         let unavailable = Discord {

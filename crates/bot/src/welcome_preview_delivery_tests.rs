@@ -49,7 +49,6 @@ fn private_result(mock: &MockRest) -> (String, Vec<String>) {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn welcome_preview_delivery_reads_only_for_authorized_opt_in() {
     let db = TestSchema::new().await;
     let result = std::panic::AssertUnwindSafe(async {

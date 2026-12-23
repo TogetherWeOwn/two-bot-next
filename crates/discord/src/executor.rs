@@ -43,6 +43,7 @@ pub use lockdown_preview_reads::PreviewChannel;
 pub use tickets::{ChannelPresence, TicketChannelRequest, TicketMessage};
 
 use crate::help_navigation::DiscoveryCallbackKind;
+use crate::lookup_turns::{LookupTurns, Turn};
 use crate::ratelimit_guard::{process_guard, GuardError, RateLimitGuard};
 use std::future::Future;
 use std::sync::Arc;
@@ -618,6 +619,7 @@ pub struct HyperTransport {
     token: two_bot_core::Secret<String>,
     admission: Option<Arc<dyn two_bot_core::send_admission::SendAdmission>>,
     guard: Arc<RateLimitGuard>,
+    turns: Arc<LookupTurns>,
 }
 
 impl std::fmt::Debug for HyperTransport {
@@ -767,6 +769,7 @@ impl HyperTransport {
         Ok(Self {
             inner,
             scheme_http,
+            turns: LookupTurns::at(&host),
             host: two_bot_core::Secret::new(host),
             token: two_bot_core::Secret::new(token),
             admission,
@@ -1853,15 +1856,43 @@ impl ActionExecutor {
         kick_lane: bool,
     ) -> Result<(RawResponse, bool), DiscordError> {
         self.admit(request, Some(kick_lane)).await?;
-        self.send_admitted(request).await
+        self.send_admitted_in_turn(request).await
     }
 
+    /// [`Self::send_admitted`]. If a lookup about the bot's servers has the lane, it waits for
+    /// its turn. A call that was authorized before must not do that.
+    async fn send_admitted_in_turn(
+        &self,
+        request: &Request,
+    ) -> Result<(RawResponse, bool), DiscordError> {
+        let turns = &self.inner.transport.turns;
+        turns
+            .call(self.turn_wait(), || self.send_admitted(request))
+            .await
+    }
+
+    /// For how long a call without a deadline of its own waits for a lookup.
+    fn turn_wait(&self) -> Duration {
+        2 * self.inner.moderation_timeout
+    }
+
+    /// A turn for a call that may not wait once it is authorized.
+    pub(crate) async fn turn(&self) -> Option<Turn> {
+        self.inner.transport.turns.take(self.turn_wait()).await
+    }
+
+    /// One attempt. If a lookup about the bot's servers has the lane, it waits for its turn.
     async fn send_with_timeout(
         &self,
         request: &Request,
         lane: Option<bool>,
     ) -> Result<(RawResponse, bool), DiscordError> {
-        self.send_with_timeout_for(request, lane, self.inner.moderation_timeout)
+        let timeout = self.inner.moderation_timeout;
+        let turns = &self.inner.transport.turns;
+        turns
+            .call(self.turn_wait(), || {
+                self.send_with_timeout_for(request, lane, timeout)
+            })
             .await
     }
 
@@ -1912,7 +1943,11 @@ impl ActionExecutor {
         deadline: Instant,
     ) -> Result<RawResponse, DiscordError> {
         let at = deadline.min(self.preflight_read_cutoff());
-        self.send_with_deadline(request, Some(false), at, CallbackAdmission::RecoverReady)
+        let turns = &self.inner.transport.turns;
+        turns
+            .call(at.saturating_duration_since(Instant::now()), || {
+                self.send_with_deadline(request, Some(false), at, CallbackAdmission::RecoverReady)
+            })
             .await
             .map(|(response, _)| response)
     }
@@ -2003,8 +2038,7 @@ impl ActionExecutor {
         accepted: &[u16],
         lane: Option<bool>,
     ) -> Result<RawResponse, DiscordError> {
-        self.call_once_raw_lane_for(&request, accepted, lane, self.inner.moderation_timeout)
-            .await
+        accept(self.send_with_timeout(&request, lane).await?.0, accepted)
     }
 
     /// One attempt bounded by `timeout`, borrowing the request so a caller can
@@ -2017,11 +2051,26 @@ impl ActionExecutor {
         lane: Option<bool>,
         timeout: Duration,
     ) -> Result<RawResponse, DiscordError> {
-        let (res, _) = self.send_with_timeout_for(request, lane, timeout).await?;
-        if accepted.contains(&res.status) {
-            return Ok(res);
-        }
-        Err(throw_for_status(&res))
+        let sent = self.send_with_timeout_for(request, lane, timeout).await?;
+        accept(sent.0, accepted)
+    }
+
+    /// One attempt of a lookup about the bot's servers, which ends by `deadline`. Of that the
+    /// read itself gets no more than any other. Calls that it keeps from the lane go before
+    /// the next lookup.
+    async fn lookup_once(
+        &self,
+        request: &Request,
+        accepted: &[u16],
+        deadline: Instant,
+    ) -> Result<RawResponse, DiscordError> {
+        let turns = &self.inner.transport.turns;
+        turns
+            .lookup(deadline, |left| {
+                let timeout = left.min(self.inner.moderation_timeout);
+                self.call_once_raw_lane_for(request, accepted, Some(false), timeout)
+            })
+            .await
     }
 
     async fn role_read<T: serde::de::DeserializeOwned>(
@@ -2560,10 +2609,7 @@ impl ActionExecutor {
             }
             admitted_retry = false;
             let observed_at = two_bot_core::now_iso();
-            let (res, global) = match self
-                .send_admitted_within(&request, self.inner.moderation_timeout)
-                .await
-            {
+            let (res, global) = match self.send_admitted_in_turn(&request).await {
                 Ok(r) => r,
                 Err(detail) => {
                     if attempt >= MAX_HTTP_TRIES - 1 {
@@ -2665,7 +2711,7 @@ impl ActionExecutor {
                     .map_err(|error| error.to_string())?;
             }
             admitted_retry = false;
-            let (res, global) = match self.send_admitted(&request).await {
+            let (res, global) = match self.send_admitted_in_turn(&request).await {
                 Ok(r) => r,
                 Err(detail) => {
                     if attempt >= MAX_HTTP_TRIES - 1 {
@@ -3898,9 +3944,7 @@ impl ActionExecutor {
         )?;
         for attempt in 0..MAX_HTTP_TRIES {
             self.admit(&req, Some(false)).await?;
-            let (res, _) = self
-                .send_admitted_within(&req, self.inner.moderation_timeout)
-                .await?;
+            let (res, _) = self.send_admitted_in_turn(&req).await?;
             match res.status {
                 200..=299 => {
                     return crate::command_registry::decode_guild_commands(&res.body).map_err(
@@ -4012,7 +4056,7 @@ impl ActionExecutor {
     /// <https://docs.rs/twilight-http/0.17.1/twilight_http/request/struct.GetUserApplicationInfo.html>
     pub async fn current_application_id(&self) -> Result<u64, DiscordError> {
         let req = Self::request_of(self.inner.factory.current_user_application())?;
-        let doc = self.bootstrap_doc(req).await?;
+        let (_, doc) = self.bootstrap_doc(req, &[200]).await?;
         doc.as_ref()
             .and_then(|doc| doc.get("id"))
             .and_then(|id| id.as_str())
@@ -4022,14 +4066,23 @@ impl ActionExecutor {
     }
 
     /// Bootstrap guild context via `GET /guilds/{id}`: one attempt with the
-    /// shared 5 s abort and only 200 accepted. Requires the requested nonzero
-    /// identity and a nonblank name; malformed metadata never reaches errors.
+    /// shared 5 s abort. Requires the requested nonzero identity and a nonblank
+    /// name; malformed metadata never reaches errors. `None` if Discord answers
+    /// Missing Access or Unknown Guild. The gateway must still connect then: only
+    /// READY can tell whether the bot is out of the server.
     /// <https://docs.rs/twilight-http/0.17.1/twilight_http/request/guild/struct.GetGuild.html>
-    pub async fn guild_name(&self, guild_id: u64) -> Result<String, DiscordError> {
+    pub async fn guild_name(&self, guild_id: u64) -> Result<Option<String>, DiscordError> {
         let guild = Id::<GuildMarker>::new_checked(guild_id)
             .ok_or_else(|| DiscordError::Rejected("bad guild id".to_owned()))?;
         let req = Self::request_of(self.inner.factory.guild(guild))?;
-        let doc = self.bootstrap_doc(req).await?;
+        let (status, doc) = self.bootstrap_doc(req, &[200, 403, 404]).await?;
+        if status != 200 {
+            let code = doc.as_ref().and_then(|doc| doc["code"].as_u64());
+            return match (status, code) {
+                (403, Some(50001)) | (404, Some(10004)) => Ok(None),
+                _ => Err(DiscordError::Rejected(format!("HTTP {status}"))),
+            };
+        }
         doc.as_ref()
             .filter(|doc| {
                 doc.get("id")
@@ -4040,27 +4093,61 @@ impl ActionExecutor {
             .and_then(|doc| doc.get("name"))
             .and_then(|name| name.as_str())
             .filter(|name| !name.trim().is_empty())
-            .map(str::to_owned)
+            .map(|name| Some(name.to_owned()))
             .ok_or_else(|| DiscordError::Rejected("invalid guild metadata".to_owned()))
     }
 
-    /// One paced, bounded bootstrap read: only 200 accepted; an unreadable
-    /// body is `None` so callers can refuse with their own fixed error.
+    /// Every server the bot is in, via `GET /users/@me/guilds`: one attempt within the shared
+    /// 5 s, which includes a wait for the lane. Right after a start other reads often have
+    /// it. An error if the list may lack a server: a full page, or an entry that cannot be
+    /// read or is in an outage.
+    /// <https://docs.discord.com/developers/resources/user#get-current-user-guilds>
+    pub async fn servers(&self) -> Result<std::collections::HashSet<u64>, DiscordError> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            id: Id<GuildMarker>,
+            #[serde(default)]
+            unavailable: bool,
+        }
+        const PAGE: u16 = 200;
+        let request = Self::request_of(self.inner.factory.current_user_guilds().limit(PAGE))?;
+        let deadline = Instant::now() + self.inner.moderation_timeout;
+        let mut res = self
+            .retry_admission_blocked_before(
+                deadline,
+                Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS),
+                |_| self.lookup_once(&request, &[200], deadline),
+            )
+            .await?;
+        let page = serde_json::from_slice::<Vec<Listed>>(&res.body);
+        res.complete().await;
+        page.ok()
+            .filter(|page| page.len() < usize::from(PAGE))
+            .filter(|page| page.iter().all(|server| !server.unavailable))
+            .map(|page| page.iter().map(|server| server.id.get()).collect())
+            .ok_or_else(|| DiscordError::Rejected("incomplete server list".to_owned()))
+    }
+
+    /// One paced, bounded bootstrap read with its status: an unreadable body
+    /// is `None` so callers can refuse with their own fixed error.
     ///
     /// Inside the boot window a held send lane is waited out (see
     /// [`Self::retry_blocked_at_boot`]): the gateway's bootstrap races the
     /// supervised jobs' first reads for the single-flight lane, and a dead
     /// predecessor can hold it up to the lease. Failing the gateway on the
-    /// first refusal costs a container restart per attempt.
-    async fn bootstrap_doc(&self, req: Request) -> Result<Option<serde_json::Value>, DiscordError> {
+    /// first refusal costs a container restart per attempt. A wait behind a lookup
+    /// about the bot's servers takes nothing from the read's own 5 s then either.
+    async fn bootstrap_doc(
+        &self,
+        req: Request,
+        accepted: &[u16],
+    ) -> Result<(u16, Option<serde_json::Value>), DiscordError> {
         let mut res = self
-            .retry_blocked_at_boot(|timeout| {
-                self.call_once_raw_lane_for(&req, &[200], Some(false), timeout)
-            })
+            .retry_blocked_at_boot(|deadline, _| self.lookup_once(&req, accepted, deadline))
             .await?;
         let doc = serde_json::from_slice(&res.body).ok();
         res.complete().await;
-        Ok(doc)
+        Ok((res.status, doc))
     }
 
     /// Publish the router's full guild command set in one send
@@ -4087,7 +4174,7 @@ impl ActionExecutor {
         loop {
             self.admit(&req, Some(false)).await?;
             let (mut res, global) = if attempts == 0 {
-                self.retry_blocked_at_boot(|timeout| self.send_admitted_within(&req, timeout))
+                self.retry_blocked_at_boot(|_, timeout| self.send_admitted_within(&req, timeout))
                     .await?
             } else {
                 self.send_admitted_within(&req, self.inner.moderation_timeout)
@@ -4190,8 +4277,13 @@ impl ActionExecutor {
                 .create_response(interaction_id, interaction_token, &response),
         )?;
         InteractionAck::callback_started(interaction_id.get());
-        let (mut res, _) = self
-            .send_with_deadline(&req, None, deadline, callback_admission)
+        let budget = Duration::from_millis(RECEIPT_ADMISSION_BUDGET_MS);
+        let turns = &self.inner.transport.turns;
+        let (mut res, _) = turns
+            .call(
+                budget.min(deadline.saturating_duration_since(Instant::now())),
+                || self.send_with_deadline(&req, None, deadline, callback_admission),
+            )
             .await?;
         match res.status {
             200 => {
@@ -4273,23 +4365,26 @@ impl ActionExecutor {
     /// ONLY provably pre-wire admission-Blocked refusals for up to
     /// [`BOOT_ADMISSION_BUDGET_MS`]; a Blocked attempt never reached the wire,
     /// so no intent is ever resent. Past the window, or on any other error, it
-    /// is the single bounded attempt every other caller gets.
+    /// is the single bounded attempt every other caller gets. `attempt` gets the end of the
+    /// whole budget and how long one send may take.
     async fn retry_blocked_at_boot<T, F, Fut>(&self, mut attempt: F) -> Result<T, DiscordError>
     where
-        F: FnMut(Duration) -> Fut,
+        F: FnMut(Instant, Duration) -> Fut,
         Fut: std::future::Future<Output = Result<T, DiscordError>>,
     {
-        if tokio::time::Instant::now() >= self.inner.boot_until {
-            return attempt(self.inner.moderation_timeout).await;
+        if Instant::now() >= self.inner.boot_until {
+            let timeout = self.inner.moderation_timeout;
+            return attempt(Instant::now() + timeout, timeout).await;
         }
         let blocked = std::sync::atomic::AtomicU32::new(0);
-        let started = tokio::time::Instant::now();
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(BOOT_ADMISSION_BUDGET_MS);
         let result = self
             .retry_admission_blocked_before(
-                Instant::now() + Duration::from_millis(BOOT_ADMISSION_BUDGET_MS),
+                deadline,
                 Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS),
                 |timeout| {
-                    let pending = attempt(timeout);
+                    let pending = attempt(deadline, timeout);
                     let blocked = &blocked;
                     async move {
                         let outcome = pending.await;
@@ -4924,6 +5019,13 @@ fn is_unknown_message_response(res: &RawResponse) -> bool {
             == Some(DISCORD_CODE_UNKNOWN_MESSAGE)
 }
 
+fn accept(res: RawResponse, accepted: &[u16]) -> Result<RawResponse, DiscordError> {
+    if accepted.contains(&res.status) {
+        return Ok(res);
+    }
+    Err(throw_for_status(&res))
+}
+
 /// Only documented no-effect rejections are retry-safe. An unexpected success,
 /// redirect, timeout status or other ambiguous response may follow a mutation.
 #[must_use]
@@ -5394,6 +5496,32 @@ mod tests {
             assert_eq!(result, Err(error));
             assert_eq!(attempts, 1);
             assert_eq!(now.elapsed(), Duration::ZERO);
+        }
+    }
+
+    /// The gateway waits for its reads, so a wait for the turn has an end. After the start it
+    /// is part of the read's own five seconds.
+    #[tokio::test(start_paused = true)]
+    async fn only_a_start_waits_longer_than_one_read_for_its_turn() {
+        for (starting, limit) in [
+            (true, BOOT_ADMISSION_BUDGET_MS),
+            (false, MODERATION_TIMEOUT_MS),
+        ] {
+            let _ = two_bot_testsupport::rustls_provider().install_default();
+            let token = "fixture-boot-turn-token";
+            let origin = Some("http://127.0.0.1:9".to_owned());
+            let admission = never_send_admission(token);
+            let mut executor =
+                ActionExecutor::with_admission(token.to_owned(), origin, admission).unwrap();
+            if !starting {
+                Arc::get_mut(&mut executor.inner).unwrap().boot_until = Instant::now();
+            }
+            let _turn = executor.turn().await.unwrap();
+            let began = Instant::now();
+            let refused = executor.guild_name(1).await.unwrap_err();
+            assert_eq!(refused.cause(), "admission_blocked");
+            let waited = began.elapsed().as_millis() as u64;
+            assert!((limit..limit + 5).contains(&waited), "{waited} ms");
         }
     }
 

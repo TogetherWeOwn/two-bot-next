@@ -20,7 +20,7 @@
 //! - Privacy tripwire: a fixture carrying a body / custom-status text leaves
 //!   no such text persisted anywhere in the table.
 //!
-//! The non-ignored coverage sweep runs these tests. The database fixtures
+//! The database fixtures
 //! require the disposable agent-testdb service.
 #![cfg(feature = "db")]
 

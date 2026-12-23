@@ -81,7 +81,7 @@
 //! ```sh
 //! export TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_local
 //! python3 scripts/cargo_cache.py run -- test -p two-bot --bin two-bot --locked \
-//!   member_strict_decode -- --ignored --test-threads=1
+//!   member_strict_decode -- --test-threads=1
 //! ```
 //! The Builder and reviewers run exactly this; hierarchy/cooldown/idempotency
 //! controls are inside `valid_hierarchy_cooldown_and_replay_controls` in this
@@ -432,7 +432,6 @@ fn expected_success(verb: &str) -> &'static str {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn duplicated_options_refuse_before_any_read_or_mutation() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -535,7 +534,6 @@ async fn duplicated_options_refuse_before_any_read_or_mutation() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;
@@ -619,7 +617,6 @@ async fn strict_refusal_consumes_no_cooldown_or_idempotency() {
 }
 
 #[tokio::test]
-#[ignore = "requires disposable agent-testdb and loopback mock REST"]
 async fn valid_hierarchy_cooldown_and_replay_controls_stay_byte_identical() {
     let _metrics = MODERATION_METRICS_LOCK.lock().await;
     let db = database().await;

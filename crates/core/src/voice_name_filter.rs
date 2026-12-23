@@ -117,24 +117,25 @@ fn is_legacy_whitespace(c: char) -> bool {
     )
 }
 
-/// Legacy `sanitize`: NFKC, C0 controls plus DEL become spaces, `@` and
-/// backtick are stripped, legacy-whitespace runs collapse to one ASCII space,
-/// ends trimmed. Full-width `@` (U+FF20) normalises to `@` first, so it is
-/// stripped too. Zero-width characters survive (they are not whitespace); the
-/// automod matcher still sees through them. This function is a fixed point:
-/// sanitizing its own output changes nothing.
+/// Legacy `sanitize`: NFKD, `@` and backtick are stripped, C0 controls plus
+/// DEL become spaces, NFKC, legacy-whitespace runs collapse to one ASCII
+/// space, ends trimmed. Full-width `@` (U+FF20) decomposes to `@` first, so it
+/// is stripped too. NFKC comes after the stripping because that can leave
+/// accent marks side by side that still need ordering or composing.
+/// Zero-width characters survive (they are not whitespace); the automod
+/// matcher still sees through them. This function is a fixed point: sanitizing
+/// its own output changes nothing.
 #[must_use]
 pub fn sanitize_channel_name(raw: &str) -> String {
-    let normalized: String = raw.nfkc().collect();
-    let mut stripped = String::with_capacity(normalized.len());
-    for c in normalized.chars() {
-        if matches!(c, '\u{0000}'..='\u{001F}' | '\u{007F}') {
-            stripped.push(' ');
-        } else if c == '@' || c == '`' {
-        } else {
-            stripped.push(c);
-        }
-    }
+    let stripped: String = raw
+        .nfkd()
+        .filter(|c| !matches!(c, '@' | '`'))
+        .map(|c| match c {
+            '\u{0000}'..='\u{001F}' | '\u{007F}' => ' ',
+            _ => c,
+        })
+        .nfkc()
+        .collect();
     stripped
         .split(is_legacy_whitespace)
         .filter(|part| !part.is_empty())

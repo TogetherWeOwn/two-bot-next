@@ -27,8 +27,7 @@ TOOLS = ("sh", "bash", "dash", "ash", "busybox", "apt", "apt-get", "dpkg", "perl
          "python3", "openssl", "mount", "nsenter", "su", "sudo", "getcap", "setcap")
 CAPABILITY = "SCHILY.xattr.security.capability"
 RUNTIME_NEEDED = {"libc.so.6", "libm.so.6", "libgcc_s.so.1"}
-RUNTIME_PACKAGES = {"base-files", "ca-certificates", "media-types", "netbase", "tzdata",
-                    "tzdata-legacy", "libc6", "libgcc-s1", "gcc-14-base"}
+RUNTIME_PACKAGES = {"base-files", "ca-certificates", "libc6", "libgcc-s1", "gcc-14-base"}
 LIMITATIONS = [
     "Raw observations only: no vulnerability acceptance or suppression.",
     "Read from an exported, never-started container; nothing executed inside the image.",
@@ -239,7 +238,7 @@ def check_runtime_filesystem(members, filesystem):
         raise ValueError("Runtime contains a libz.so file or link")
     packages = {row["package"]: row for row in filesystem["installed_packages"]}
     if set(packages) != RUNTIME_PACKAGES:
-        raise ValueError("Runtime package inventory differs from base-nossl plus official GCC runtime")
+        raise ValueError("Runtime package inventory differs from the expected base files plus official GCC runtime")
     if packages["libgcc-s1"]["version"] != packages["gcc-14-base"]["version"]:
         raise ValueError("GCC runtime package versions differ")
     for package in ("libgcc-s1", "gcc-14-base"):

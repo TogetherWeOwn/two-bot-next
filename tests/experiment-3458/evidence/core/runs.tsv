@@ -1,0 +1,9 @@
+version	run	tests	programs	passed	failed	ignored	source lines that ran
+before	1	default	210	2358	3	222	86603
+before	1	opt-in	210	216	16	0	86603
+before	2	default	210	2358	3	222	86603
+before	2	opt-in	210	216	16	0	86603
+after	1	default	205	2335	3	213	84327
+after	1	opt-in	205	207	16	0	84327
+after	2	default	205	2335	3	213	84327
+after	2	opt-in	205	207	16	0	84327

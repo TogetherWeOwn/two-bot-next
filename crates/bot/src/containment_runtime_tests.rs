@@ -1,5 +1,5 @@
 //! Containment runtime acceptance against the mock Discord double. The worker
-//! tests are ignored and run only on agent-testdb / the CI service container.
+//! tests run only on agent-testdb / the CI service container.
 
 #[path = "containment_tuning_refusal_acceptance_tests.rs"]
 mod tuning_refusal_acceptance;
@@ -392,7 +392,6 @@ async fn discord_managed() -> MockRest {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_worker_armed_removes_in_snapshot_order() {
     let db = TestSchema::new().await;
     let store = ContainmentStore::from_pool(db.pool.clone());
@@ -424,7 +423,6 @@ async fn containment_worker_armed_removes_in_snapshot_order() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_worker_armed_partial_failure_is_uncertain_and_blocks() {
     let db = TestSchema::new().await;
     let store = ContainmentStore::from_pool(db.pool.clone());
@@ -467,7 +465,6 @@ async fn containment_worker_armed_partial_failure_is_uncertain_and_blocks() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_worker_armed_managed_role_refuses_without_delete() {
     let db = TestSchema::new().await;
     let store = ContainmentStore::from_pool(db.pool.clone());
@@ -490,7 +487,6 @@ async fn containment_worker_armed_managed_role_refuses_without_delete() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_worker_wrong_application_id_claims_nothing() {
     let db = TestSchema::new().await;
     let store = ContainmentStore::from_pool(db.pool.clone());
@@ -519,7 +515,6 @@ async fn containment_worker_wrong_application_id_claims_nothing() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated agent-testdb; never live Discord or DATABASE_URL"]
 async fn containment_worker_ignores_other_guild_entries() {
     let db = TestSchema::new().await;
     let store = ContainmentStore::from_pool(db.pool.clone());

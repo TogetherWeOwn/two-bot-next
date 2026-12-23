@@ -63,14 +63,9 @@
 //! Test shapes: offline unit tests (no database, run by default) pin the pure
 //! classifier through a baseline adapter trait; the builder's inherent items
 //! shadow the trait (inherent methods take precedence in method resolution).
-//! Database tests (`#[ignore]`, disposable agent-testdb schema only) pin the
+//! Database tests (disposable agent-testdb schema only) pin the
 //! writers through the real store APIs plus direct SQL reads. No live
 //! Discord, no staging or production database.
-//!
-//! CI routing note for the builder: this file contains `#[ignore]` targets,
-//! so the test-inventory gate requires an explicit `--test
-//! self_role_settlement_acceptance` step (the self-role-store job is the
-//! natural home). Add it in the implementation PR alongside this file.
 
 use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -252,7 +247,6 @@ async fn exchange_row(
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_ambiguous_completion_writes_outcome_class() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -278,7 +272,6 @@ async fn settlement_ambiguous_completion_writes_outcome_class() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_ambiguous_completion_replay_keeps_class() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -301,7 +294,6 @@ async fn settlement_ambiguous_completion_replay_keeps_class() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_timeout_outcome_pins_pending_without_receipt() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -327,7 +319,6 @@ async fn settlement_timeout_outcome_pins_pending_without_receipt() -> TestResult
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_unknown_outcome_class_is_refused() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -349,7 +340,6 @@ async fn settlement_unknown_outcome_class_is_refused() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_replacement_links_and_settles_superseded_row() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -404,7 +394,6 @@ async fn settlement_replacement_links_and_settles_superseded_row() -> TestResult
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_retire_settles_ambiguous_rows_as_expired_unknown() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -452,7 +441,6 @@ async fn settlement_retire_settles_ambiguous_rows_as_expired_unknown() -> TestRe
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_retire_keeps_definite_rows_unsettled() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -489,7 +477,6 @@ async fn settlement_retire_keeps_definite_rows_unsettled() -> TestResult {
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_expire_settles_stale_pending_as_expired_unknown() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());
@@ -532,7 +519,6 @@ async fn settlement_expire_settles_stale_pending_as_expired_unknown() -> TestRes
 }
 
 #[tokio::test]
-#[ignore = "requires agent-testdb; run explicitly with --ignored"]
 async fn settlement_retry_candidates_skip_settled_rows() -> TestResult {
     isolated(|pool| async move {
         let store = SelfRoleStore::new(pool.clone());

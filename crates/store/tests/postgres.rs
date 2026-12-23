@@ -70,7 +70,6 @@ impl Fixture {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn legacy_normalization_rejects_dependencies_without_losing_views_or_grants() {
     let f = Fixture::new().await;
     let mut legacy = sqlx::migrate::Migrator::with_migrations(
@@ -135,7 +134,6 @@ async fn legacy_normalization_rejects_dependencies_without_losing_views_or_grant
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
 async fn logged_bot_departures_are_excluded_from_human_web_projections() {
     let f = Fixture::new().await;
     migrate(&f.pool).await.unwrap();

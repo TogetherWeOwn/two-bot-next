@@ -387,19 +387,16 @@ async fn retryable_recipient(evidence: Evidence) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_absent_does_not_mark_or_suppress_a_later_join() {
     terminal_recipient(Evidence::Absent).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_forbidden_is_not_absence() {
     retryable_recipient(Evidence::Forbidden).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_valid_concurrent_and_redelivered_controls_send_once() {
     let case = Case::new().await;
     let (mock, _) = recipient_discord(Evidence::Valid).await;
@@ -436,7 +433,6 @@ async fn onboarding_recipient_valid_concurrent_and_redelivered_controls_send_onc
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_fresh_valid_state_never_admits_an_ineligible_captured_trigger() {
     let case = Case::new().await;
     let (mock, _) = recipient_discord(Evidence::Valid).await;
@@ -479,7 +475,6 @@ async fn onboarding_recipient_fresh_valid_state_never_admits_an_ineligible_captu
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_valid_state_preserves_mode_and_dry_run_controls() {
     for (mode, dry_run, sent) in [
         ("legacy", true, false),
@@ -508,7 +503,6 @@ async fn onboarding_recipient_valid_state_preserves_mode_and_dry_run_controls() 
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_recipient_valid_state_preserves_live_bot_and_channel_permission_controls() {
     for deny_bot in [true, false] {
         let case = Case::new().await;

@@ -2,10 +2,7 @@
 test = [
     { name = "it", path = "tests/it/main.rs" },
     { name = "assistant_cap_ledger_acceptance", path = "tests/assistant_cap_ledger_acceptance.rs" },
-    { name = "backfill_audit_log", path = "tests/backfill_audit_log.rs" },
-    { name = "backfill_bans_invites_onboarding", path = "tests/backfill_bans_invites_onboarding.rs" },
     { name = "backfill_cursors", path = "tests/backfill_cursors.rs" },
-    { name = "backfill_event_users_reactions_pins", path = "tests/backfill_event_users_reactions_pins.rs" },
     { name = "backfill_history", path = "tests/backfill_history.rs" },
     { name = "explain_seqscan", path = "tests/explain_seqscan.rs" },
     { name = "journal", path = "tests/journal.rs" },

@@ -115,7 +115,6 @@ impl TestDb {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn routed_rank_optional_member_and_fixed_public_top_ten_match_legacy() {
     let db = TestDb::new().await;
     let edit = || ScriptedResponse::json(200, json!({"id": "99"}));
@@ -231,7 +230,6 @@ async fn routed_rank_optional_member_and_fixed_public_top_ten_match_legacy() {
 }
 
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
     let db = TestDb::new().await;
     db.seed(90).await;
@@ -319,7 +317,6 @@ async fn ordered_gateway_concurrent_sources_award_once_and_read_back_rewards() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn eligibility_unknown_duration_reconnect_and_session_mode_are_preserved() {
     let db = TestDb::new().await;
     db.seed(90).await;
@@ -389,7 +386,6 @@ async fn eligibility_unknown_duration_reconnect_and_session_mode_are_preserved()
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn dry_run_and_guild_fence_preserve_xp_without_private_interaction_dispatch() {
     let db = TestDb::new().await;
     db.seed(90).await;
@@ -429,7 +425,6 @@ async fn dry_run_and_guild_fence_preserve_xp_without_private_interaction_dispatc
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn gateway_reward_and_interaction_executor_errors_propagate() {
     let db = TestDb::new().await;
     db.seed(90).await;
@@ -465,7 +460,6 @@ async fn gateway_reward_and_interaction_executor_errors_propagate() {
 /// `durationSeconds` and `startKnown:true`, and a redelivered join at the
 /// original stamp dedupes to zero inserts.
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn community_voice_fact_capture_round_trip() {
     let db = TestDb::new().await;
     let pipeline = OrderedLevelingPipeline::new(MemStore::new(), None);
@@ -545,7 +539,6 @@ async fn community_voice_fact_capture_round_trip() {
 /// inserts nothing, a bot message is captured as `bot` while queuing no
 /// award, and a DM inserts nothing.
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn community_message_fact_capture_round_trip() {
     let db = TestDb::new().await;
     let pipeline = OrderedLevelingPipeline::new(MemStore::new(), None);
@@ -654,7 +647,6 @@ fn foreign_voice(channel: Option<u64>) -> Event {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn foreign_guild_rank_and_leaderboard_leave_zero_rows_and_no_reply() {
     let db = TestDb::new().await;
     let edit = || ScriptedResponse::json(200, json!({"id": "99"}));
@@ -723,7 +715,6 @@ async fn foreign_guild_rank_and_leaderboard_leave_zero_rows_and_no_reply() {
 }
 
 #[tokio::test]
-#[ignore = "requires approved agent-testdb or credential-free CI service"]
 async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
     let db = TestDb::new().await;
     let mock = MockRest::start(vec![], ScriptedResponse::status(500)).await;
@@ -835,7 +826,6 @@ async fn foreign_guild_message_and_voice_xp_leave_zero_rows_own_guild_writes() {
 }
 
 #[tokio::test]
-#[ignore = "requires a disposable test database"]
 async fn spark_board_and_rank_apply_visibility_before_rendering() {
     use twilight_model::application::interaction::{
         application_command::{CommandDataOption, CommandOptionValue},

@@ -6,6 +6,7 @@ import { withSecurityHeaders } from "./security-headers.ts";
 export const OPS_CONFIG_PATH = "/ops/config";
 export const OPS_KILLSWITCH_PATH = "/ops/kill-switch";
 export const OPS_AUDIT_PATH = "/ops/audit";
+export const OPS_DELETION_REVIEWS_PATH = "/ops/deletion-reviews";
 
 export const OPS_CONFIG_KEY = "two-bot:ops-config:v1";
 export const OPS_KILLSWITCH_KEY = "two-bot:ops-killswitch:v1";
@@ -96,7 +97,7 @@ export class OpsRefused extends Error {
   }
 }
 
-function validActor(actor: unknown): actor is string {
+export function validActor(actor: unknown): actor is string {
   return typeof actor === "string" && ACTOR_PATTERN.test(actor);
 }
 
@@ -296,7 +297,8 @@ export async function gateOpsRequest(request: Request, env: OpsEnv): Promise<Res
   const isConfig = path === OPS_CONFIG_PATH;
   const isKillswitch = path === OPS_KILLSWITCH_PATH;
   const isAudit = path === OPS_AUDIT_PATH;
-  if (!isConfig && !isKillswitch && !isAudit) return null;
+  const isReviews = path === OPS_DELETION_REVIEWS_PATH;
+  if (!isConfig && !isKillswitch && !isAudit && !isReviews) return null;
   if (request.url.includes("?") || url.search !== "") return text(404, "not found\n");
   if (!opsTokenConfigured(env)) {
     if (env.OPS_CONTROL_TOKEN && env.OPS_CONTROL_TOKEN.length < MIN_OPS_TOKEN_LENGTH && !opsShortTokenLogged) {
@@ -310,7 +312,7 @@ export async function gateOpsRequest(request: Request, env: OpsEnv): Promise<Res
     return text(404, "not found\n");
   }
   const allowedMethods =
-    isConfig ? "GET, PUT" : isKillswitch ? "GET, POST" : "GET";
+    isConfig ? "GET, PUT" : isKillswitch || isReviews ? "GET, POST" : "GET";
   if (!allowedMethods.split(", ").includes(request.method)) {
     return text(405, "method not allowed\n", allowedMethods);
   }

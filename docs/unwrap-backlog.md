@@ -51,7 +51,7 @@ not filter hits from enforcement.
 
 Other rule-scope files with no hit before their inline test module
 include `command_runtime.rs`, `self_role_handlers.rs`,
-`command_permissions.rs`, `command_restoration.rs`, `custom_command_service.rs`,
+`command_permissions.rs`, `custom_command_service.rs`,
 `custom_command_store.rs`, `feature_commands.rs`, `handlers.rs`,
 `command_identity.rs`, and `discord/custom_commands.rs`.
 

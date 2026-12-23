@@ -65,7 +65,30 @@ RUN . /etc/os-release && test "$VERSION_CODENAME" = trixie \
        done \
     && (cd /runtime-root && md5sum -c var/lib/dpkg/status.d/*.md5sums)
 
-FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5 AS runtime
+FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:4006ac92504be607b70de01d1f64f38288c69fcd8faa820f6d3aed266ea32ac5 AS base
+
+# Keep only the base files the bot opens at run time. glibc loads libnss_compat because
+# nsswitch.conf names it, so ldd does not list it. Fixed timestamps keep this
+# layer's digest the same across builds, so a deploy can reuse it.
+FROM builder AS runtime-files
+COPY --from=base / /base/
+RUN cd /base && lib=usr/lib/x86_64-linux-gnu \
+    && cp -a --parents lib lib64 usr/lib64/ld-linux-x86-64.so.2 "$lib/ld-linux-x86-64.so.2" \
+         "$lib/libc.so.6" "$lib/libm.so.6" "$lib/libnss_compat.so.2" \
+         etc/debian_version etc/group etc/host.conf etc/nsswitch.conf etc/os-release etc/passwd \
+         etc/ssl/certs/ca-certificates.crt usr/lib/os-release home/nonroot root run tmp var/tmp /runtime-root/ \
+    && for package in base-files ca-certificates libc6; do \
+         cp -a --parents "usr/share/doc/$package/copyright" "var/lib/dpkg/status.d/$package" /runtime-root/ \
+         && while read -r checksum path; do \
+              if test -f "/runtime-root/$path"; then printf '%s  %s\n' "$checksum" "$path"; fi; \
+            done < "var/lib/dpkg/status.d/$package.md5sums" > "/runtime-root/var/lib/dpkg/status.d/$package.md5sums" \
+         || exit 1; \
+       done \
+    && grep -oh 'usr/share/common-licenses/[A-Za-z0-9.-]*[A-Za-z0-9]' /runtime-root/usr/share/doc/*/copyright \
+         | sort -u | xargs cp -a --parents -t /runtime-root \
+    && find /runtime-root -exec touch --no-dereference --date=@0 {} +
+
+FROM scratch AS runtime
 
 ARG BOT_BUILD_REVISION=unknown
 ARG BOT_BUILD_ID=unknown
@@ -75,9 +98,10 @@ LABEL org.opencontainers.image.revision=$BOT_BUILD_REVISION \
       com.togetherweown.deploy-id=$BOT_DEPLOY_ID
 
 USER 65532:65532
-WORKDIR /home/nonroot
+ENV PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin SSL_CERT_FILE=/etc/ssl/certs/ca-certificates.crt
 
-COPY --from=builder /runtime-root/ /
+COPY --from=runtime-files /runtime-root/ /
+WORKDIR /home/nonroot
 COPY --from=builder --chown=65532:65532 /app/target/release/two-bot ./two-bot
 
 EXPOSE 8080

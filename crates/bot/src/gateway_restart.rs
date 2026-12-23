@@ -1,8 +1,12 @@
 //! Correlate a socket drop with a committed replay on the next deployment.
 
+use std::sync::Arc;
+
 use sha2::{Digest, Sha256};
 use twilight_gateway::Shard;
 use two_bot_core::gateway_session::GatewaySession;
+
+use crate::membership::Membership;
 
 const DEPLOY_ID: &str = match option_env!("BOT_DEPLOY_ID") {
     Some(id) => id,
@@ -13,6 +17,7 @@ const DEPLOY_ID: &str = match option_env!("BOT_DEPLOY_ID") {
 pub(crate) struct RestartObserver {
     replay: Option<RestartReplay>,
     active_cursor: Option<(String, u64)>,
+    membership: Option<Arc<Membership>>,
 }
 
 pub(crate) struct RestartReplay {
@@ -48,7 +53,11 @@ fn session_digest(session_id: &str) -> String {
 }
 
 impl RestartObserver {
-    pub(crate) fn for_startup(saved: Option<&GatewaySession>, shard: &Shard) -> Self {
+    pub(crate) fn for_startup(
+        saved: Option<&GatewaySession>,
+        shard: &Shard,
+        membership: Option<Arc<Membership>>,
+    ) -> Self {
         tracing::info!(
             msg = "gateway_deploy_open",
             deploy_id = DEPLOY_ID,
@@ -68,11 +77,15 @@ impl RestartObserver {
         Self {
             replay,
             active_cursor: None,
+            membership,
         }
     }
 
     pub(crate) fn interrupted(&mut self) {
         self.active_cursor = None;
+        if let Some(membership) = &self.membership {
+            membership.disconnected();
+        }
     }
 
     pub(crate) fn dispatch(
@@ -107,6 +120,9 @@ impl RestartObserver {
 
 impl Drop for RestartObserver {
     fn drop(&mut self) {
+        if let Some(membership) = &self.membership {
+            membership.disconnected();
+        }
         if let Some((session, sequence)) = &self.active_cursor {
             tracing::info!(
                 msg = "gateway_socket_dropped",
