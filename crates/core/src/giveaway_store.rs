@@ -24,7 +24,9 @@
 //! `claim_token = 'announce:<draw_no>:<post>'` on the `drawn` row.
 //! `claimed_at` is the first moment that post may have reached Discord, and
 //! NULL means it certainly has not. [`claim_winners_post`] is the only way to
-//! send one, so a restart or a second process cannot repeat it.
+//! send one, so a restart or a second process cannot repeat it. An unannounced
+//! row without this, such as one from an older version, says nothing about what
+//! was posted. It is never sent and waits for staff.
 
 use sqlx::types::time::OffsetDateTime;
 use sqlx::{Pool, Postgres};
@@ -429,7 +431,8 @@ pub async fn release_claim(
 }
 
 /// Complete the draw phase: flip a claimed giveaway to `drawn` and release
-/// the claim. Only the claim holder completes, and only while the giveaway
+/// the claim. A stored draw is still to be announced, because no `open`
+/// giveaway ever was. Only the claim holder completes, and only while the giveaway
 /// is still `open`: a late completion after a moderator paused or cancelled
 /// the row returns `false` instead of resurrecting it as drawn. Prefer
 /// [`complete_draw`], which inserts the draw row and runs this guarded
@@ -444,7 +447,9 @@ pub async fn mark_drawn(
 ) -> Result<bool, sqlx::Error> {
     let completed = sqlx::query(
         "UPDATE giveaways
-            SET status = 'drawn', claim_token = NULL, claimed_at = NULL, updated_at = $4
+            SET status = 'drawn', claimed_at = NULL, updated_at = $4,
+                claim_token = (SELECT 'announce:' || max(draw_no) || ':0' FROM giveaway_draws
+                                WHERE guild_id = $1 AND giveaway_id = $2)
           WHERE guild_id = $1 AND id = $2 AND claim_token = $3 AND status = 'open'",
     )
     .bind(guild_id)
@@ -733,14 +738,15 @@ fn announcement(draw_no: i32, post: usize) -> String {
 }
 
 /// Since when Discord may have the next winners post of giveaway `g` with
-/// latest draw `d`. NULL means it certainly does not have it. A row without a
-/// saved announcement comes from a version that kept none, so its winners may
-/// have been posted at any time since the draw.
+/// latest draw `d`. NULL means it certainly does not have it, and `-infinity`
+/// that nothing is known. A finished round keeps `claimed_at = drawn_at`, which
+/// says that each of its posts was sent with its nonce. An older version
+/// posts without a nonce and never leaves that.
 macro_rules! maybe_sent_since {
     () => {
-        "CASE WHEN g.claim_token IS NULL THEN d.drawn_at
-              WHEN g.claim_token LIKE 'announce:' || d.draw_no || ':%' THEN g.claimed_at
-              ELSE '-infinity' END"
+        "CASE WHEN g.claim_token LIKE 'announce:' || d.draw_no || ':%'
+                OR (g.claim_token IS NULL AND g.claimed_at = d.drawn_at)
+              THEN g.claimed_at ELSE '-infinity' END"
     };
 }
 
@@ -754,7 +760,8 @@ macro_rules! may_send {
             "COALESCE(",
             maybe_sent_since!(),
             " > $2::timestamptz - interval '2 minutes', TRUE)
-             AND (g.claimed_at IS NULL OR g.updated_at <= $2::timestamptz - interval '10 seconds')"
+             AND (g.claim_token IS NULL OR g.claimed_at IS NULL
+                  OR g.updated_at <= $2::timestamptz - interval '10 seconds')"
         )
     };
 }
@@ -793,8 +800,8 @@ pub async fn list_owed_announcements(
 }
 
 /// How many winners posts got no answer and are too old to send again safely.
-/// They wait for staff. Draws from a version that saved no announcement are
-/// left out, so they stay as quiet as they are.
+/// They wait for staff. So do draws from a version that saved no announcement,
+/// but those are left out here, so an old backlog does not fail the job.
 pub async fn count_held_announcements(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -824,9 +831,7 @@ pub async fn claim_winners_post(
     let post: Option<i32> = sqlx::query_scalar(concat!(
         "UPDATE giveaways g
             SET claim_token = COALESCE(g.claim_token, $5),
-                claimed_at = CASE WHEN g.claim_token IS NULL THEN d.drawn_at
-                                  ELSE COALESCE(g.claimed_at, $2) END,
-                updated_at = $2
+                claimed_at = COALESCE(g.claimed_at, $2), updated_at = $2
            FROM giveaway_draws d
           WHERE g.guild_id = $1 AND g.id = $3 AND g.status = 'drawn' AND g.announced_at IS NULL
             AND d.guild_id = g.guild_id AND d.giveaway_id = g.id AND d.draw_no = $4
@@ -857,7 +862,8 @@ pub async fn finish_winners_post(
     let next = (!last).then(|| announcement(draw.draw_no, post + 1));
     let finished = sqlx::query(
         "UPDATE giveaways
-            SET claim_token = $4, claimed_at = NULL, updated_at = $5,
+            SET claim_token = $4, updated_at = $5,
+                claimed_at = CASE WHEN $4::text IS NULL OR claimed_at = $6 THEN $6::timestamptz END,
                 announced_at = CASE WHEN $4::text IS NULL THEN $5::timestamptz END
           WHERE guild_id = $1 AND id = $2 AND claim_token = $3 AND announced_at IS NULL",
     )
@@ -866,6 +872,7 @@ pub async fn finish_winners_post(
     .bind(announcement(draw.draw_no, post))
     .bind(next)
     .bind(now)
+    .bind(draw.drawn_at)
     .execute(pool)
     .await?
     .rows_affected();

@@ -3819,27 +3819,86 @@ Before each winners post, the row saves which one is next as
 first missing post. A post that Discord refused is retried until it works. A
 post without an answer is retried with the same nonce for two minutes, while
 Discord still recognizes it. After that the giveaway is **held**: a retry could
-post the winners twice, so nothing more is sent. Giveaways that an older version
-drew but never announced are held too, and stay as they are.
+post the winners twice, so nothing more is sent. The `giveaway_draw` job then
+keeps failing and logs `held` until staff settle it.
 
-The `giveaway_draw` job keeps failing and logs `held` until staff settle it.
-Draws from an older version do not make it fail. `/giveaway inspect` shows
-"Announcement: unconfirmed" for both. To find them:
+A giveaway that a version before #3514 drew but never announced is held from the
+start, even when it was drawn seconds ago. That version saved nothing before it
+posted, so only the channel shows what it sent. These giveaways do not make the
+job fail. Look for them once after the update. `/giveaway inspect` shows
+"Announcement: unconfirmed".
+
+To list what is held:
 
 ```sql
-SELECT id, channel_id, claim_token FROM giveaways
+SELECT g.id, g.channel_id, d.draw_no, d.seed, g.claim_token, g.updated_at
+  FROM giveaways g
+ CROSS JOIN LATERAL (SELECT draw_no, seed FROM giveaway_draws
+                      WHERE guild_id = g.guild_id AND giveaway_id = g.id
+                      ORDER BY draw_no DESC LIMIT 1) d
+ WHERE g.guild_id = '<guild>' AND g.status = 'drawn' AND g.announced_at IS NULL
+   AND g.updated_at < now() - interval '1 minute'
+   AND ((g.claim_token LIKE 'announce:' || d.draw_no || ':%') IS NOT TRUE
+        OR g.claimed_at < now() - interval '2 minutes');
+```
+
+A giveaway that is not listed is finished or still retried, so leave it alone.
+For a listed one, look in the channel after you ran the query. The first
+winners post of the round shows its `seed`, and any further posts follow it with
+only mentions. Count how many different ones are there, because an older version
+may have repeated one. Then release that one giveaway with the values from its
+row:
+
+```sql
+UPDATE giveaways g
+   SET claim_token = 'announce:<draw_no>:<posts there>', claimed_at = NULL, updated_at = now()
+  FROM (SELECT max(draw_no) AS draw_no FROM giveaway_draws
+         WHERE guild_id = '<guild>' AND giveaway_id = '<id>') d
+ WHERE g.guild_id = '<guild>' AND g.id = '<id>' AND g.updated_at = '<updated_at>'
+   AND d.draw_no = <draw_no> AND g.status = 'drawn' AND g.announced_at IS NULL
+   AND g.updated_at < now() - interval '1 minute'
+   AND ((g.claim_token LIKE 'announce:' || d.draw_no || ':%') IS NOT TRUE
+        OR g.claimed_at < now() - interval '2 minutes');
+```
+
+`UPDATE 1` means that the next tick sends the missing posts, or only closes the
+giveaway when none is missing. `UPDATE 0` means that the giveaway changed after
+you listed it, for example by a reroll. Nothing was changed, so start again with
+the list.
+
+#### Changing between versions before and after #3514
+
+A version before #3514 posts every unannounced draw again, held ones too, and
+saves nothing about it. So only one of the two kinds of version may run giveaways
+at a time. Change between them only while `TWO_AUTOMATIONS` is off, as it is in
+production today. That also covers the automatic rollback of a failed deploy,
+which leaves no time for the steps below.
+
+To go back to such a version, turn `TWO_AUTOMATIONS` off and wait a minute, so
+that no post is under way. Then park every unfinished announcement:
+
+```sql
+UPDATE giveaways SET status = 'parked' WHERE status = 'drawn' AND announced_at IS NULL;
+```
+
+The older version does not look at this status, and `/giveaway inspect` shows it
+as `parked`. The rows keep everything they saved, and none is marked as
+announced. Now roll back. `TWO_AUTOMATIONS` may be on again after that.
+Do not reroll a parked giveaway.
+
+To come back to a version with #3514, turn `TWO_AUTOMATIONS` off and wait a
+minute. Then hold everything that the older version may have posted, and restore
+what was parked:
+
+```sql
+BEGIN;
+UPDATE giveaways SET claim_token = NULL, claimed_at = NULL
  WHERE status = 'drawn' AND announced_at IS NULL;
+UPDATE giveaways SET status = 'drawn' WHERE status = 'parked';
+COMMIT;
 ```
 
-Look in the channel for posts of the latest round. Then release one giveaway at
-a time, with the latest `draw_no` and the number of its winners posts that are
-already there. The next tick sends the missing ones, or only closes the giveaway
-when none is missing:
-
-```sql
-UPDATE giveaways SET claim_token = 'announce:<draw_no>:<posts there>', claimed_at = NULL
- WHERE guild_id = '<guild>' AND id = '<id>' AND status = 'drawn' AND announced_at IS NULL;
-```
+Now deploy, turn `TWO_AUTOMATIONS` on and list what is held.
 
 ### Lifecycle audit and saved-versus-delivered state
 

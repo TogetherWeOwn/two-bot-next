@@ -603,7 +603,8 @@ impl GiveawayRuntime {
     /// A row that fails is released for the next tick; the tick reports
     /// failure when any announcement did not deliver. Winners that may already
     /// have been posted too long ago to check are held for staff, never sent,
-    /// and the tick reports failure until staff settle them.
+    /// and the tick reports failure until staff settle them. An unannounced
+    /// draw from an older version waits for staff too, but quietly.
     pub async fn tick(&self, guild: &str) -> Result<GiveawayTickSummary, GiveawayJobError> {
         let _effects = EFFECTS.lock().await;
         let mut summary = GiveawayTickSummary {
@@ -916,7 +917,7 @@ impl GiveawayRuntime {
         shown.status = "drawn".to_owned();
         // A winners post without an answer went out after this edit. Its retry
         // has little time, so do not spend that on the same edit again.
-        let edited = row.status == "drawn" && row.claimed_at.is_some();
+        let edited = row.status == "drawn" && row.claim_token.is_some() && row.claimed_at.is_some();
         if row.message_id != "pending" && !edited {
             // Unlike `edit_message_with_components`, this frees the send lane
             // for the winners post right after it.
