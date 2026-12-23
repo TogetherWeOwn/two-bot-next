@@ -79,6 +79,25 @@ until the durable hold allows it.
   bounded response cap is 8 MiB for list/history responses. Local legacy pacing
   is additional, never the authority. Ungoverned constructor paths accept only
   explicit loopback HTTP fixtures; real Discord is refused.
+  One exception to the immediate refusal: before a retention run the bot asks which
+  servers it is in, and Discord may take up to five seconds per answer. If such a lookup
+  keeps another `ActionExecutor` call of the same process from the lane, that call waits
+  for its turn and is tried once more. The refused attempt never reached Discord. The
+  wait ends after ten seconds, for a read with a deadline at that deadline, and for an
+  interaction callback after 2.5 seconds. The reads of a start have the
+  [boot window](#boot-window) for it. Calls that waited go one after another, before
+  the next lookup. Each starts once the one before it has given the lane back. A self-role
+  call takes its turn first, before the last check that the change is still wanted.
+  Any other holder of the lane still refuses a call at once.
+
+  Some calls never wait for a lookup:
+
+  - A staff audit post, because it goes out right after its permission. A refusal by the
+    lane proves that nothing was sent, so the post stays queued. The next sweep asks for
+    permission again and sends it with the same nonce. Only a post that may have reached
+    Discord is looked up instead of sent again.
+  - A paced kick and the registry publish at boot, which repeat on their own.
+  - Member actions and voice moves from the website, which fail at once.
 - **Website-contract jobs (added to main during this change):** the supervised
   counter/rank/events adapters construct a governed ActionExecutor from the same
   gateway `DATABASE_URL`. Community presence probes reuse that same executor for
@@ -215,6 +234,8 @@ re-attempt **only** a pre-wire `Blocked` refusal (the publish only on its first
 send: a retry after its own 429/5xx re-checks admission once and refuses), polling every
 `BOOT_BLOCKED_RETRY_SLEEP_MS` (250 ms) for up to `BOOT_ADMISSION_BUDGET_MS`
 (65 s, just above the 60 s lease so a dead holder always clears inside the wait).
+If a lookup about the bot's servers has the lane, the two reads queue behind it instead of
+polling. That wait counts toward the 65 s and not toward the 5 s of the read.
 A `Blocked` attempt never reached the wire, so nothing is resent and the lease
 argument above is untouched; every other error returns at once, and past the
 window every caller gets the single bounded attempt as before. An indefinite

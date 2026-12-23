@@ -2504,7 +2504,7 @@ test("container_error during a probe fetch stamps unknown, not the previous rele
   ));
   t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
     const path = new URL(typeof input === "string" ? input : input.url).pathname;
-    if (path === "/metrics") return new Response(liveMetricsBody(0));
+    if (path !== "/readyz") return new Response(liveMetricsBody(0));
     // The SDK awaits onError from startup/port checks inside containerFetch
     // (SDK 0.3.7 waitForPort), before the fetch settles; handler errors are
     // ignored and the original failure propagates.
@@ -3737,6 +3737,46 @@ for (const failure of ["http", "fetch", "body", "missing", "invalid"] as const) 
     assert.equal(h.posts.length, 2, "only the second valid (flat) sample proves recovery");
     assert.match(JSON.parse(h.posts[1]!.init.body as string).content, /RESOLVED dispatch_drops:reactions\. Build: unknown\. Logs: /);
     assert.deepEqual(h.values.get("two-bot:metrics-alerts")?.firing, []);
+  });
+}
+
+for (const forwarding of ["on", "off"] as const) {
+  test(`DO held purges, missed deadlines, unrecorded alerts and an absent server page on the first sample with forwarding ${forwarding}`, async (t) => {
+    const h = await alertHarness(t, { ...ALERT_ENV, OPS_ALERT_FORWARDING: forwarding });
+    const gauges = ["two_bot_retention_guild_purges_unconfirmed", "two_bot_retention_guild_purges_overdue", "two_bot_retention_deletions_overdue", "two_bot_retention_alert_unrecorded", "two_bot_configured_guild_absent"];
+    const counts = (...values: number[]) => values.map((value, i) => `${gauges[i]} ${value}\n`).join("");
+    let rows = "";
+    t.mock.method(h.bot, "containerFetch", async (input: string | Request) => {
+      const path = new URL(typeof input === "string" ? input : input.url).pathname;
+      if (path !== "/metrics") return new Response(null, { status: 200 });
+      if (rows === "unreachable") throw new Error("synthetic scrape failure");
+      return new Response(liveMetricsBody().replace(counts(0, 0, 0, 0, 0), rows));
+    });
+    const alerts = () => h.events().filter((event) => event.event === "metrics_alert").map((event) => event.content);
+    const steps = [
+      { rows: "", alert: undefined },
+      { rows: counts(1, 0, 0, 0), alert: /ALERT retention_purge_unconfirmed: .*#alert-retention-purge-unconfirmed/ },
+      { rows: counts(1, 1, 0, 0), alert: /ALERT retention_purge_overdue \(.* unverified, .*#alert-retention-purge-overdue/ },
+      { rows: counts(1, 1, 1, 0), alert: /ALERT retention_deletion_overdue: .*#alert-retention-deletion-overdue/ },
+      { rows: counts(1, 1, 1, 1), alert: /ALERT retention_alert_unrecorded: .*#alert-retention-alert-unrecorded/ },
+      { rows: counts(1, 1, 1, 1, 1), alert: /ALERT configured_guild_absent: .*#alert-configured-guild-absent/ },
+      { rows: "unreachable", alert: undefined },
+      { rows: "", alert: undefined },
+      { rows: counts(0, 1, 1, 1, 1), alert: /RESOLVED retention_purge_unconfirmed\./ },
+      { rows: counts(0, 0, 1, 1, 1), alert: /RESOLVED retention_purge_overdue\./ },
+      { rows: counts(0, 0, 0, 1, 1), alert: /RESOLVED retention_deletion_overdue\./ },
+      { rows: counts(0, 0, 0, 0, 1), alert: /RESOLVED retention_alert_unrecorded\./ },
+      { rows: counts(0, 0, 0, 0, 0), alert: /RESOLVED configured_guild_absent\./ },
+    ];
+    for (const step of steps) {
+      const before = alerts().length;
+      rows = step.rows;
+      await h.tick();
+      const sent = alerts().slice(before);
+      assert.equal(sent.length, step.alert ? 1 : 0, `${JSON.stringify(rows)}: ${sent}`);
+      if (step.alert) assert.match(sent[0], step.alert);
+    }
+    assert.equal(h.posts.length, forwarding === "on" ? 10 : 0);
   });
 }
 

@@ -203,13 +203,16 @@ impl GatewayCommands {
             );
             sqlx::Error::InvalidArgument("gateway guild context unavailable".into())
         })?;
+        if bootstrap_guild_name.is_none() {
+            tracing::warn!("configured server is not visible, gateway connects without it");
+        }
         let runtime = CustomCommandRuntime::new(pool, router, executor, application_id)
             .with_text_commands(config.text_commands);
         Ok(Self {
             runtime,
             application_id,
             guild_id,
-            guild_name: RwLock::new(bootstrap_guild_name),
+            guild_name: RwLock::new(bootstrap_guild_name.unwrap_or_default()),
             text_commands: config.text_commands,
             acceptance: config.acceptance,
         })
@@ -232,6 +235,11 @@ impl GatewayCommands {
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
         );
+    }
+
+    /// Discord refused to show the configured server, and it has not come since.
+    pub(crate) fn guild_unseen(&self) -> bool {
+        self.guild_name().is_empty()
     }
 
     fn guild_name(&self) -> String {

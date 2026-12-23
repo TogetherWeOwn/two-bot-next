@@ -327,11 +327,11 @@ async fn cancelled_guild_purge_keeps_guild_rows() {
         "a real removal enqueues a purge"
     );
     assert!(
-        cancel_guild_purge(pool, GONE_GUILD).await.unwrap(),
+        cancel_guild_purge(pool, GONE_GUILD, None).await.unwrap(),
         "a rejoin cancels the queued purge"
     );
     assert!(
-        !cancel_guild_purge(pool, GONE_GUILD).await.unwrap(),
+        !cancel_guild_purge(pool, GONE_GUILD, None).await.unwrap(),
         "a second cancel removes nothing"
     );
 

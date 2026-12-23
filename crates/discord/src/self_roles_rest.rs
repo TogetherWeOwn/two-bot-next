@@ -183,6 +183,7 @@ impl ActionExecutor {
         ),
         SelfRoleRestError,
     > {
+        let _turn = self.turn().await;
         let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
         self.stamp_paced_lane(&mut lane, false);
         // `send_admitted_within` skips lane locking: the reservation above is
@@ -379,6 +380,7 @@ impl ActionExecutor {
                 .try_into_request()
         }
         .map_err(|_| SelfRoleRestError::InvalidId)?;
+        let _turn = self.turn().await;
         let mut lane = self.paced_lane(false).await.map_err(guard_error)?;
         if !owns().await? {
             return Err(SelfRoleRestError::StaleClaim);

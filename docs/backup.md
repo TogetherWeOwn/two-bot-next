@@ -408,6 +408,16 @@ Application archive restores preserve the destination's `event_social_deliveries
 ledger so an older archive cannot rewind accepted publications. For replacement
 databases, restore the ledger from a native database backup and keep the
 receiver's durable idempotency keys available while retrying delivery.
+It also preserves the destination's `retention_alerts` and `retention_purge_checks`.
+A restored purge gets a new `removal_id`, so nothing says that an alert covers it, and
+it raises its alert again. So does a row that a late return left in the queue.
+A replacement database starts without both tables, and the archive does not have them.
+Before you retire the old database, copy them with
+`pg_dump --data-only -t retention_alerts -t retention_purge_checks` and load that before
+the bot starts. The alerts keep their IDs, so the receiver recognizes those it has. If
+the old database is lost, no copy shows which alerts were waiting. The responsible person
+then reviews the held and overdue purges in the `retention_run` lines since the last
+alert that the receiver completed.
 Replay guards, idempotency records, gateway sessions, lease-bearing durable
 tables and audit history are **not** ephemeral exclusions. Derived `web_v1`
 views contain no independent table data; the website service's own separate

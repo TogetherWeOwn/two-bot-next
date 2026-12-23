@@ -129,6 +129,13 @@ async fn isolated_boot_probe() {
         None,
     );
     let shutdown = stop.clone();
+    // Without a token or a server no gateway ever says which servers it is in.
+    let connected = mode == "execute";
+    let membership = if connected {
+        Membership::outside_every_server()
+    } else {
+        Membership::default()
+    };
     let owner = tokio::spawn(async move {
         website_jobs::serve(
             &config,
@@ -141,6 +148,7 @@ async fn isolated_boot_probe() {
             None,
             None,
             crate::voice_snapshot::new_shared_cache(),
+            Arc::new(membership),
         )
         .await
     });
@@ -194,7 +202,7 @@ async fn isolated_boot_probe() {
             .await
             .unwrap();
         let complete: i64 = sqlx::query_scalar("SELECT count(*) FROM retention_deletion_requests WHERE status = 'completed' AND receipt_id IS NOT NULL").fetch_one(db.pool()).await.unwrap();
-        assert_eq!((pending, complete), (0, 1));
+        assert_eq!((pending, complete), (i64::from(!connected), 1));
     } else {
         assert_eq!(
             after, before,
