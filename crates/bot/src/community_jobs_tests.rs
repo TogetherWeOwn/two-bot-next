@@ -70,12 +70,15 @@ fn enabled_gates() -> ScorecardGates {
 
 fn fresh_state(gates: ScorecardGates, inactivity_days: u64) -> State {
     State {
-        capture_started_at: "2026-09-01T00:00:00.000Z".to_owned(),
+        capture: CaptureSpan::of(
+            parse_iso_millis("2026-09-01T00:00:00.000Z").unwrap(),
+            i64::MAX,
+        ),
         classifier_version: "community-v1".to_owned(),
         gates,
         inactivity_days,
         inactivity_sweep: Mutex::new(None),
-        scorecard_lane: Mutex::new(()),
+        scorecard_lane: Mutex::new(None),
         probe_lease: Mutex::new(None),
     }
 }

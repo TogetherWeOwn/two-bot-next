@@ -387,6 +387,10 @@ pub async fn record_voice_ended_fact(
 }
 
 /// Upsert one stream heartbeat (legacy `markStreamCoverage`).
+///
+/// A row is one process's unbroken stretch. For the same end the longer one
+/// stays, so a process that started later cannot hide one that saw it all. Two
+/// stretches are never joined: nothing here proves that they touch.
 pub async fn mark_stream_coverage(
     pool: &Pool<Postgres>,
     guild_id: &str,
@@ -402,7 +406,10 @@ pub async fn mark_stream_coverage(
          ON CONFLICT (guild_id, stream) DO UPDATE
            SET covered_from = excluded.covered_from,
                covered_through = excluded.covered_through,
-               updated_at = excluded.updated_at",
+               updated_at = excluded.updated_at
+           WHERE excluded.covered_through > community_stream_heartbeats.covered_through
+              OR (excluded.covered_through = community_stream_heartbeats.covered_through
+                  AND excluded.covered_from < community_stream_heartbeats.covered_from)",
     )
     .bind(guild_id)
     .bind(stream)
