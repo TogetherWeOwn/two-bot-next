@@ -1,6 +1,7 @@
 //! Kill the bot at every save and every Discord change of its feed, schedule
 //! and reminder jobs, restart it and count what a member sees.
 
+#[allow(dead_code)] // The jobs here need only part of the shared harness.
 #[path = "../../discord/tests/support/crash.rs"]
 mod crash;
 
@@ -80,7 +81,9 @@ static SCHEDULE_ONCE: Lane = Lane {
     seed: |pool, _| Box::pin(seed_schedule(pool, None)),
     act: schedule_tick,
     recover: schedule_tick,
+    settle: None,
     judge: |pool, discord| Box::pin(judge_schedule(pool, discord, 1)),
+    twice: false,
 };
 
 #[tokio::test]
@@ -99,7 +102,9 @@ static SCHEDULE_HOURLY: Lane = Lane {
     seed: |pool, _| Box::pin(seed_schedule(pool, Some(3_600))),
     act: schedule_tick,
     recover: schedule_tick,
+    settle: None,
     judge: |pool, discord| Box::pin(judge_schedule(pool, discord, 2)),
+    twice: false,
 };
 
 #[tokio::test]
@@ -142,6 +147,7 @@ static REMINDER: Lane = Lane {
     },
     act: schedule_tick,
     recover: schedule_tick,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let tried: bool = sqlx::query_scalar(
@@ -153,6 +159,7 @@ static REMINDER: Lane = Lane {
             Outcome::of(discord.visible(CHANNEL).len(), 1, tried)
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
@@ -209,6 +216,7 @@ static FEED: Lane = Lane {
     },
     act: feed_poll,
     recover: feed_poll,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let held: bool = sqlx::query_scalar(
@@ -220,6 +228,7 @@ static FEED: Lane = Lane {
             Outcome::of(discord.visible(CHANNEL).len(), 1, held)
         })
     },
+    twice: false,
 };
 
 #[tokio::test]

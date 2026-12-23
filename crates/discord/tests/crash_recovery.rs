@@ -8,7 +8,7 @@ mod crash;
 use std::sync::Arc;
 
 use serde_json::{json, Value};
-use sqlx::PgPool;
+use sqlx::{AssertSqlSafe, PgPool};
 use time::OffsetDateTime;
 use twilight_model::application::interaction::Interaction;
 use twilight_model::gateway::event::Event;
@@ -30,7 +30,7 @@ use two_bot_discord::{
     ActionExecutor, LevelingRuntime, OrderedLevelingPipeline,
 };
 
-use crash::{sweep, Discord, Lane, Outcome, Process, Work, BOT, TOKEN};
+use crash::{history_hidden, sweep, Discord, Lane, Outcome, Process, Work, BOT, TOKEN};
 
 const GUILD: &str = "1550102030405060801";
 const CHANNEL: &str = "1550102030405060802";
@@ -103,6 +103,58 @@ async fn seed_giveaway(pool: &PgPool, discord: &Discord, ends_in: time::Duration
         .unwrap();
 }
 
+/// Settle a held giveaway as staff do, with the SQL in the runbook. Returns
+/// whether the runbook listed one.
+fn settle_held_giveaway<'a>(pool: &'a PgPool, discord: &'a Discord) -> Work<'a, bool> {
+    Box::pin(async move {
+        let runbook = include_str!("../../../docs/runbook.md");
+        let heading = "### Winners posts that are retried or held";
+        let (_, section) = runbook.split_once(heading).unwrap();
+        let sql = |number: usize| {
+            let block = section.split("```sql\n").nth(number).unwrap();
+            let sql = block.split("```").next().unwrap().trim();
+            sql.trim_end_matches(';').replace("<guild>", GUILD)
+        };
+        let list = format!("SELECT to_jsonb(held) FROM ({}) held", sql(1));
+        let listed: Vec<Value> = sqlx::query_scalar(AssertSqlSafe(list))
+            .fetch_all(pool)
+            .await
+            .unwrap();
+        let [row] = listed.as_slice() else {
+            return false;
+        };
+        let posts = discord.visible(CHANNEL);
+        let there = posts.iter().filter(|post| post.content.contains("<@"));
+        let release = sql(2)
+            .replace("<id>", GIVEAWAY)
+            .replace("<updated_at>", row["updated_at"].as_str().unwrap())
+            .replace("<draw_no>", &row["draw_no"].to_string())
+            .replace("<posts there>", &there.count().to_string());
+        let released = sqlx::raw_sql(AssertSqlSafe(release)).execute(pool).await;
+        assert_eq!(released.unwrap().rows_affected(), 1);
+        true
+    })
+}
+
+/// How often each of `members` is named as a winner. Winners that are all
+/// there without a saved receipt are not settled.
+async fn judge_winners(pool: &PgPool, discord: &Discord, members: u64) -> Outcome {
+    let saved = giveaway_store::get_giveaway(pool, GUILD, GIVEAWAY).await;
+    let posts = discord.visible(CHANNEL);
+    let first: u64 = MEMBER.parse().unwrap();
+    let mentions = |winner: u64| {
+        let mention = format!("<@{}>", first + winner);
+        let named = posts.iter().filter(|post| post.content.contains(&mention));
+        named.count()
+    };
+    let counts: Vec<usize> = (0..members).map(mentions).collect();
+    let furthest = counts.iter().max_by_key(|count| count.abs_diff(1));
+    match Outcome::of(*furthest.unwrap(), 1, false) {
+        Outcome::Once if saved.unwrap().unwrap().announced_at.is_none() => Outcome::Stray,
+        outcome => outcome,
+    }
+}
+
 static GIVEAWAY_CREATE: Lane = Lane {
     name: "giveaway_create",
     aged: GIVEAWAY_TIMES,
@@ -125,6 +177,7 @@ static GIVEAWAY_CREATE: Lane = Lane {
         })
     },
     recover: giveaway_recover,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let saved = giveaway_store::get_giveaway(pool, GUILD, GIVEAWAY)
@@ -144,12 +197,18 @@ static GIVEAWAY_CREATE: Lane = Lane {
             }
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn giveaway_create() {
     if let Some(sweep) = sweep(&GIVEAWAY_CREATE, "giveaway_create", &MIGRATIONS).await {
-        sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Held]);
+        // #3499: a card that was never sent waits for staff.
+        let mut allowed = vec![Outcome::Once, Outcome::Unsaved, Outcome::Held];
+        if history_hidden() {
+            allowed.push(Outcome::Stray);
+        }
+        sweep.assert_only(&allowed);
         assert!(!sweep.blocks_lane);
     }
 }
@@ -174,23 +233,23 @@ static GIVEAWAY_DRAW: Lane = Lane {
     },
     act: giveaway_recover,
     recover: giveaway_recover,
+    settle: Some(settle_held_giveaway),
     judge: |pool, discord| {
         Box::pin(async move {
             let draws = giveaway_store::get_draws(pool, GUILD, GIVEAWAY)
                 .await
                 .unwrap();
             assert_eq!(draws.len(), 1, "a restart must never draw again");
-            let posts = discord.visible(CHANNEL);
-            let winners = posts.iter().filter(|post| post.content.contains("Seed: "));
-            Outcome::of(winners.count(), 1, false)
+            judge_winners(pool, discord, 1).await
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn giveaway_draw() {
     if let Some(sweep) = sweep(&GIVEAWAY_DRAW, "giveaway_draw", &MIGRATIONS).await {
-        sweep.assert_only(&[Outcome::Once]);
+        sweep.assert_only(&[Outcome::Once, Outcome::Held]);
         assert!(!sweep.blocks_lane);
     }
 }
@@ -228,29 +287,15 @@ static GIVEAWAY_MANY_WINNERS: Lane = Lane {
     },
     act: giveaway_recover,
     recover: giveaway_recover,
-    judge: |_, discord| {
-        Box::pin(async move {
-            let posts = discord.visible(CHANNEL);
-            let first: u64 = MEMBER.parse().unwrap();
-            let mentions = |winner: u64| {
-                let mention = format!("<@{}>", first + winner);
-                let named = posts.iter().filter(|post| post.content.contains(&mention));
-                named.count()
-            };
-            let counts: Vec<usize> = (0..WINNERS).map(mentions).collect();
-            Outcome::of(
-                *counts.iter().max_by_key(|count| count.abs_diff(1)).unwrap(),
-                1,
-                false,
-            )
-        })
-    },
+    settle: Some(settle_held_giveaway),
+    judge: |pool, discord| Box::pin(judge_winners(pool, discord, WINNERS)),
+    twice: false,
 };
 
 #[tokio::test]
 async fn giveaway_many_winners() {
     if let Some(sweep) = sweep(&GIVEAWAY_MANY_WINNERS, "giveaway_many_winners", &MIGRATIONS).await {
-        sweep.assert_only(&[Outcome::Once]);
+        sweep.assert_only(&[Outcome::Once, Outcome::Held]);
         assert!(!sweep.blocks_lane);
     }
 }
@@ -332,6 +377,7 @@ static LFG_CREATE_LANE: Lane = Lane {
     seed: |_, _| Box::pin(async {}),
     act: lfg_create,
     recover: lfg_recover,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let saved = lfg_store::get_lfg(pool, GUILD, LFG_POST).await.unwrap();
@@ -351,12 +397,18 @@ static LFG_CREATE_LANE: Lane = Lane {
             }
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn lfg_create_survives() {
     if let Some(sweep) = sweep(&LFG_CREATE_LANE, "lfg_create_survives", &MIGRATIONS).await {
-        sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Lost]);
+        // #3499: a post that was never sent is closed.
+        let mut allowed = vec![Outcome::Once, Outcome::Unsaved, Outcome::Lost];
+        if history_hidden() {
+            allowed.push(Outcome::Stray);
+        }
+        sweep.assert_only(&allowed);
         assert!(!sweep.blocks_lane);
         assert_eq!(sweep.after_another_kill(), Outcome::Unsaved);
     }
@@ -376,6 +428,7 @@ static LFG_JOIN: Lane = Lane {
         })
     },
     recover: lfg_recover,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let joined = lfg_store::list_lfg_signups(pool, LFG_POST).await.unwrap();
@@ -389,11 +442,13 @@ static LFG_JOIN: Lane = Lane {
             }
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn lfg_join() {
     if let Some(sweep) = sweep(&LFG_JOIN, "lfg_join", &MIGRATIONS).await {
+        // #3499: the card shows the old list until the next change.
         sweep.assert_only(&[Outcome::Once, Outcome::Unsaved, Outcome::Stray]);
         assert!(!sweep.blocks_lane);
     }
@@ -412,6 +467,7 @@ static LFG_CLOSE: Lane = Lane {
         })
     },
     recover: lfg_recover,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let saved = lfg_store::get_lfg(pool, GUILD, LFG_POST).await.unwrap();
@@ -423,6 +479,7 @@ static LFG_CLOSE: Lane = Lane {
             }
         })
     },
+    twice: true,
 };
 
 #[tokio::test]
@@ -489,6 +546,7 @@ static LEVEL_ROLE_LANE: Lane = Lane {
     },
     act: level_message,
     recover: level_message,
+    settle: None,
     judge: |pool, discord| {
         Box::pin(async move {
             let profile = leveling_store::profile(pool, GUILD, MEMBER).await.unwrap();
@@ -496,11 +554,13 @@ static LEVEL_ROLE_LANE: Lane = Lane {
             Outcome::of(discord.roles(MEMBER).len(), 1, false)
         })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn level_role() {
     if let Some(sweep) = sweep(&LEVEL_ROLE_LANE, "level_role", &MIGRATIONS).await {
+        // #3498: a replay skips the role. #3497: a role keeps the send lane.
         sweep.assert_only(&[Outcome::Once, Outcome::Lost]);
     }
 }
@@ -528,14 +588,17 @@ static GO_LIVE: Lane = Lane {
     seed: |_, _| Box::pin(async {}),
     act: go_live,
     recover: go_live,
+    settle: None,
     judge: |_, discord| {
         Box::pin(async move { Outcome::of(discord.visible(CHANNEL).len(), 1, false) })
     },
+    twice: false,
 };
 
 #[tokio::test]
 async fn go_live_survives() {
     if let Some(sweep) = sweep(&GO_LIVE, "go_live_survives", &MIGRATIONS).await {
+        // #3499: a post that may have been sent is never sent again.
         sweep.assert_only(&[Outcome::Once, Outcome::Lost]);
         assert!(!sweep.blocks_lane);
     }
