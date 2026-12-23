@@ -3179,6 +3179,77 @@ An old build posts its own 90-day notice in any open ticket whose channel is in 
 
 TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
+## Opt-out requests
+
+These exist only while the [next opt-out policy](privacy.md#the-next-opt-out-policy-off) is
+in effect. The bot posts each request to `DISCORD_STAFF_ALERT_CHANNEL_ID` with the member's
+name and ID. The bot stores nothing about it, so the post is the only record. The member's
+activity keeps counting until the server owner decides.
+
+1. The server owner asks the member privately which right they mean. Do not ask where they
+   live. Keep the details out of the channel, logs and the `--actor` label.
+2. If the request is declined, tell the member the reason and that they can reply for another
+   review or email legal@two.gg. Change nothing in the bot. Their activity keeps counting.
+3. If it is approved, opt the member out. This deletes their stored analytics, as
+   `/privacy opt-out` does today. Without `--actor` and `--execute` it only shows the state.
+
+   ```sh
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --allow-live-guild
+   cargo run -p two-bot-cutover --bin privacy-opt-out -- --guild "$GUILD" --member "$MEMBER" \
+     --actor operator:owner-approved --execute --allow-live-guild
+   ```
+
+4. Tell the member. `/privacy status` then shows them as opted out.
+
+### If staff learn that a member lives in the EU, EEA or UK
+
+This applies however staff learn it. Do not ask for it, work it out from other data or write
+it down. Tell the server owner privately, who handles the membership. If the owner decides to
+erase the member's data, an operator uses the two existing tools:
+
+- For the bot, the [erasure procedure](privacy.md#procedure) with `two-bot erase-member`.
+- For the website, `bin/erase-member.mjs` in the two-web-next repository. It is a dry run
+  unless `--apply` is given.
+
+Nothing in the bot does any of this automatically.
+
+### Turning the next opt-out policy on
+
+Turning it on is a separate change with its own approval. All of this has to be true first:
+
+- The policy that describes it, the updated Terms and a visible note on what changed are live
+  on the website. Open the pages and check them. No waiting period follows.
+- `main` contains the version of `/privacy opt-out` that writes nothing, and production runs
+  it. Check this before the website publishes the policy. Merging into another branch is not
+  enough. In an up-to-date checkout, this has to print the file, and the last successful
+  "Deploy production" run has to include that commit:
+
+  ```sh
+  git ls-tree --name-only origin/main crates/bot/src/privacy_opt_out_question.rs
+  ```
+- `DISCORD_STAFF_ALERT_CHANNEL_ID` names a channel that the server owner reads. Without one,
+  members are told that nobody has their request.
+
+Then:
+
+1. Take the current time after that check, for example with `date -u +%Y-%m-%dT%H:%M:%SZ`.
+   Do not set a time in advance, because the policy would then start without the check.
+2. Set `OPT_OUT_POLICY_EFFECTIVE_AT` to it in the production variables of
+   `wrangler/wrangler.toml` and update `wrangler/scripts/test-env-bindings.py`. In the same
+   change, correct the `opt-out` description in `crates/core/src/commands.rs`, which says
+   that the command deletes stored activity. Release it.
+3. Check both choices with a staff account that is not opted out. Neither writes anything, so
+   no member data changes. Run `/privacy status` before and after each one. It has to say
+   the same.
+   - `/privacy opt-out`, then **Keep counting**. The reply says that nothing changed.
+   - `/privacy opt-out`, then **Ask for a review**. The reply says that the server owner has
+     it, and the post is in the staff channel. Delete the post afterwards.
+4. Check with an account that was already opted out that `/privacy opt-out` still says so.
+
+To turn it off, remove the variable and release. Today's opt-out is back for everyone, and
+choices that are still open do nothing.
+
 ## Persisted ownership control
 
 The Worker/DO fence is implemented, not implicitly released by deployment.

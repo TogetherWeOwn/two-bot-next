@@ -120,6 +120,7 @@ mod ops_backfill;
 mod ops_http;
 mod preflight;
 mod privacy_command;
+mod privacy_opt_out_question;
 mod raid_runtime;
 #[cfg(test)]
 mod raid_runtime_tests;
