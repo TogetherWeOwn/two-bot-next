@@ -17,11 +17,7 @@
 //!    [`crate::build_counter_reading`], then [`write_counter`].
 //! 3. Rank tick: additionally [`crate::match_rank_roles`] (`None` is
 //!    [`crate::RankSkip::RankRoleMissing`]), then
-//!    [`crate::build_community_snapshot`]. A non-nested ladder self-heals
-//!    first ([`crate::plan_rank_heal`]: grant the missing lower rungs with an
-//!    audit reason, bounded and hierarchy-fenced), then rebuilds before
-//!    [`write_rank_snapshot`]. The `Invariant` error below is the still-bad
-//!    backstop ([`crate::RankSkip::RanksNotNested`]).
+//!    [`crate::build_community_snapshot`] and [`write_rank_snapshot`].
 //! 4. Events tick: fetch, [`crate::normalize_events`], then
 //!    [`replace_events`].
 //!
@@ -69,17 +65,12 @@ const WEB_CONTRACT_SQL: &str = include_str!("../../../sql/web_v1.sql");
 pub enum WebsiteStoreError {
     #[error("database error: {0}")]
     Db(#[from] sqlx::Error),
-    /// The snapshot is not publishable (non-nested ladder, or more ranked
-    /// members than humans). Nothing was written; the tick maps this to
-    /// [`crate::RankSkip::RanksNotNested`].
+    /// The snapshot is not publishable (more ranked members than humans).
+    /// Nothing was written.
     #[error(
-        "rank snapshot violates the website invariant (nested={nested}, ranked={ranked}, humans={humans}); wrote nothing"
+        "rank snapshot violates the website invariant (ranked={ranked}, humans={humans}); wrote nothing"
     )]
-    Invariant {
-        nested: bool,
-        ranked: usize,
-        humans: usize,
-    },
+    Invariant { ranked: usize, humans: usize },
 }
 
 /// Ground the raid windows against the funnel history (legacy
@@ -205,24 +196,22 @@ async fn write_counter_tables(
 }
 
 /// Rank tick write (legacy `runRankSnapshotCycle` transaction): the counter,
-/// the five rank aggregates, the per-member highest-rank cache and the public
+/// the rank aggregates, the per-member highest-rank cache and the public
 /// exclusions commit together. Publishing a new denominator with yesterday's
 /// ladder would make the cross-view invariant unprovable at the exact moment
 /// it matters, so this is one commit or nothing.
 ///
-/// Refuses a non-nested ladder or a ranked-over-human count before opening
-/// the transaction (legacy `rank_snapshot_invariant_failed`): a finding, not
-/// a row. The rank tick heals a non-cumulative roster before calling this, so
-/// reaching the refusal means the ladder is still bad after the heal.
+/// Refuses a ranked-over-human count before opening the transaction (legacy
+/// `rank_snapshot_invariant_failed`): a finding, not a row. Rows of ranks that
+/// left the ladder are not in the snapshot, so they are kept as they were.
 pub async fn write_rank_snapshot(
     pool: &Pool<Postgres>,
     guild_id: &str,
     observed_at: &str,
     snapshot: &CommunitySnapshot,
 ) -> Result<(), WebsiteStoreError> {
-    if !snapshot.nested || snapshot.ranked_member_count > snapshot.human_member_count {
+    if snapshot.ranked_member_count > snapshot.human_member_count {
         return Err(WebsiteStoreError::Invariant {
-            nested: snapshot.nested,
             ranked: snapshot.ranked_member_count,
             humans: snapshot.human_member_count,
         });

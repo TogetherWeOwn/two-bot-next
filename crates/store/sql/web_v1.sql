@@ -124,7 +124,7 @@ LEFT JOIN LATERAL (
 ) c ON TRUE;
 
 -- ---------------------------------------------------------------------------
--- rank_counts - one row per rank, always all five, in ladder order
+-- rank_counts - always two rows, Prospect then Member
 -- ---------------------------------------------------------------------------
 CREATE OR REPLACE VIEW web_v1.rank_counts AS
 SELECT
@@ -143,6 +143,8 @@ LEFT JOIN LATERAL (
   ORDER BY r.snapshot_at DESC
   LIMIT 1
 ) s ON TRUE
+-- Rows of ranks that left the ladder stay in storage but are never published.
+WHERE l.rank_key IN ('prospect', 'member')
 ORDER BY l.rank_order;
 
 -- ---------------------------------------------------------------------------
@@ -154,7 +156,8 @@ ORDER BY l.rank_order;
 -- until the rank collector matches the rung to a guild role; a NULL is an
 -- unmatched rung, never a missing one.
 CREATE OR REPLACE VIEW web_v1.rank_ladder AS
-SELECT rank_key, role_id FROM rank_ladder;
+SELECT rank_key, role_id FROM rank_ladder
+WHERE rank_key IN ('prospect', 'member');
 
 -- ---------------------------------------------------------------------------
 -- members - one row per human member, for profile pages
@@ -179,7 +182,8 @@ SELECT
                 - (m.joined_at AT TIME ZONE 'UTC')::date
             )
        END AS tenure_days,
-  mr.rank_key,
+  CASE WHEN mr.rank_key IN ('prospect', 'member')
+       THEN mr.rank_key END AS rank_key,
   (m.left_at IS NULL) AS is_current_member
 FROM members m
 LEFT JOIN member_ranks mr

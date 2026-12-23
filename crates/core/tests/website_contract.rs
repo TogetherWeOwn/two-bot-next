@@ -290,7 +290,7 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     let all: Vec<RankKey> = RankKey::ALL.into();
     let members = vec![
         member("prospect", &[RankKey::Prospect], false),
-        member("legend", &all, false),
+        member("member", &[RankKey::Member], false),
         member("none", &[], false),
         member("raid-0", &all, false),
         member("raid-1", &all, false),
@@ -300,7 +300,17 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     let snapshot = build_community_snapshot(&members, &matched, &windows).expect("snapshot");
     assert_eq!(snapshot.human_member_count, 3);
     assert_eq!(snapshot.ranked_member_count, 2);
-    assert!(snapshot.nested);
+
+    // A five-rank snapshot published before the ladder shrank.
+    sqlx::query(
+        "INSERT INTO rank_snapshots (guild_id, rank_key, member_count, holders_count, snapshot_at)
+         VALUES ($1, 'soldier', 4, 5, $2)",
+    )
+    .bind(GUILD)
+    .bind(future_iso(0))
+    .execute(&pool)
+    .await
+    .expect("seed retired rank");
 
     let gate = JobGate::default();
     let _guard = gate.try_acquire().expect("acquire");
@@ -314,7 +324,15 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     .fetch_all(&pool)
     .await
     .expect("rank rows");
-    assert_eq!(ranks.len(), 5);
+    assert_eq!(
+        ranks,
+        [
+            ("member".to_owned(), Some(1), Some(1)),
+            ("prospect".to_owned(), Some(1), Some(1)),
+            ("soldier".to_owned(), Some(4), Some(5)),
+        ],
+        "a Member without Prospect is published and the retired row is untouched"
+    );
 
     let member_rows: Vec<(String, Option<String>)> =
         sqlx::query_as("SELECT member_id, rank_key FROM member_ranks ORDER BY member_id")
@@ -324,7 +342,7 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     assert_eq!(
         member_rows,
         vec![
-            ("legend".to_owned(), Some("legend".to_owned())),
+            ("member".to_owned(), Some("member".to_owned())),
             ("none".to_owned(), None),
             ("prospect".to_owned(), Some("prospect".to_owned())),
         ]
@@ -350,8 +368,8 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
             .fetch_all(&pool)
             .await
             .expect("rank_counts");
-    assert_eq!(rank_view.len(), 5);
-    assert_eq!(rank_view[0].0, "prospect");
+    let keys: Vec<&str> = rank_view.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(keys, ["prospect", "member"], "retired ranks are not public");
     assert!(
         rank_view.iter().all(|(_, c)| c.is_none()),
         "stale snapshot ages out"
@@ -373,7 +391,7 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
 
     for (id, bot) in [
         ("prospect", false),
-        ("legend", false),
+        ("member", false),
         ("none", false),
         ("bot-1", true),
     ] {
@@ -400,11 +418,39 @@ async fn rank_tick_writes_ladder_ranks_and_exclusions_atomically() {
     );
     assert!(view_members.contains(&"prospect".to_owned()));
 
+    let ladder_view: Vec<(String,)> =
+        sqlx::query_as("SELECT rank_key FROM web_v1.rank_ladder ORDER BY rank_key")
+            .fetch_all(&pool)
+            .await
+            .expect("rank_ladder view");
+    assert_eq!(
+        ladder_view,
+        [("member".to_owned(),), ("prospect".to_owned(),)]
+    );
+    let stored: i64 = sqlx::query_scalar("SELECT count(*) FROM rank_ladder")
+        .fetch_one(&pool)
+        .await
+        .expect("stored ladder");
+    assert_eq!(stored, 5, "the ladder table keeps its retired rows");
+
+    // Before the first two-rank tick the cache can still hold a retired key.
+    sqlx::query("UPDATE member_ranks SET rank_key = 'soldier' WHERE member_id = 'member'")
+        .execute(&pool)
+        .await
+        .expect("seed retired member rank");
+    let member_ranks: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT member_id, rank_key FROM web_v1.members ORDER BY member_id")
+            .fetch_all(&pool)
+            .await
+            .expect("member ranks view");
+    assert!(member_ranks.contains(&("member".to_owned(), None)));
+    assert!(member_ranks.contains(&("prospect".to_owned(), Some("prospect".to_owned()))));
+
     fixture.close().await.expect("drop test database");
 }
 
 #[tokio::test]
-async fn non_nested_ladder_is_a_finding_and_writes_nothing() {
+async fn more_ranked_members_than_humans_is_a_finding_and_writes_nothing() {
     let fixture = connect().await;
     let pool = fixture.pool().clone();
     ground_raids(&pool).await;
@@ -413,19 +459,21 @@ async fn non_nested_ladder_is_a_finding_and_writes_nothing() {
         .await
         .expect("read")
         .expect("grounded");
-    let members = vec![member(
-        "broken",
-        &[RankKey::Prospect, RankKey::Soldier],
-        false,
-    )];
+    let members = vec![member("prospect", &[RankKey::Prospect], false)];
     let matched = match_rank_roles(&ladder_names()).expect("ladder");
-    let snapshot = build_community_snapshot(&members, &matched, &windows).expect("snapshot");
-    assert!(!snapshot.nested);
+    let mut snapshot = build_community_snapshot(&members, &matched, &windows).expect("snapshot");
+    snapshot.ranked_member_count = 2;
 
     let err = write_rank_snapshot(&pool, GUILD, OBSERVED_AT, &snapshot)
         .await
-        .expect_err("non-nested refused");
-    assert!(matches!(err, WebsiteStoreError::Invariant { .. }));
+        .expect_err("impossible counts refused");
+    assert!(matches!(
+        err,
+        WebsiteStoreError::Invariant {
+            ranked: 2,
+            humans: 1
+        }
+    ));
 
     let ranks: Vec<(String,)> = sqlx::query_as("SELECT rank_key FROM rank_snapshots")
         .fetch_all(&pool)
