@@ -65,9 +65,13 @@ empty database server. Every version ran twice. Test programs run one after
 another, one test at a time.
 [reconstruct.sh](reconstruct.sh) builds both versions from public commits:
 `8110ad0bb`, and `8110ad0bb` plus the measured commits of the four pull requests,
-without the changes of #3482. #3495 later got one more commit, which corrects
-`docs/music-voice-node-spike.md`. It changes no code or test and is not part of
-the measured version.
+without the changes of #3482. #3495 and #3496 each got one more commit later. Those
+two commits change only documents and are not part of the measured version:
+
+| Pull request | Measured | Later commit | Changes only |
+| --- | --- | --- | --- |
+| #3495 | `4130f37a8` | `7988a804d` | `docs/music-voice-node-spike.md` |
+| #3496 | `645865b43` | `9f8b69d1b` | `docs/backup.md`, `docs/membership-contract.md` |
 
 **Every remaining test gives the same result. Three surviving lines lost their only
 test.**
