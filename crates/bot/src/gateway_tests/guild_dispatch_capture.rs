@@ -79,17 +79,16 @@ async fn malformed_collector_frames_are_dropped_without_holding_the_cursor() {
         false,
         vec![
             dispatch(3, "VOICE_CHANNEL_EFFECT_SEND", json!({})),
-            dispatch(4, "AUTO_MODERATION_ACTION_EXECUTION", guild.clone()),
+            dispatch(4, "AUTO_MODERATION_ACTION_EXECUTION", guild),
             dispatch(5, "CHANNEL_PINS_UPDATE", json!({"channel_id":"4"})),
-            dispatch(6, "TYPING_START", guild),
-            dispatch(7, "MESSAGE_POLL_VOTE_ADD", json!({})),
-            status_update(8),
+            dispatch(6, "MESSAGE_POLL_VOTE_ADD", json!({})),
+            status_update(7),
         ],
     )
     .await;
     let mut runner = spawn_capturing(&db, &mock.url).await;
     assert_eq!(mock.authentication().await["op"], 2);
-    reaches(&db, &mut runner, 8).await;
+    reaches(&db, &mut runner, 7).await;
     assert!(
         !runner.is_finished(),
         "a dropped frame never stops the runner"

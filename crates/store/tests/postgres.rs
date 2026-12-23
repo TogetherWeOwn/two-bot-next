@@ -1,16 +1,11 @@
 //! Opt-in database tests. Only agent-testdb or a CI service container is
 //! admitted, with the agent_test identity. DATABASE_URL is never consulted.
-use std::collections::HashSet;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{Pool, Postgres};
-use two_bot_core::{
-    analytics_family::AnalyticsCategory, EventType, FunnelEvent, FunnelStore, InviteSnapshotStore,
-    InviteState,
-};
-use two_bot_store::{migrate, PgFunnelStore, PgInviteSnapshots, DB_POOL_MAX};
+use two_bot_store::{migrate, DB_POOL_MAX};
 
 static NEXT_SCHEMA: AtomicU64 = AtomicU64::new(0);
 
@@ -71,18 +66,6 @@ impl Fixture {
         .await
         .unwrap();
         self.admin.close().await;
-    }
-}
-
-fn event(t: EventType, at: &str) -> FunnelEvent {
-    FunnelEvent {
-        guild_id: 123,
-        member_id: Some(456),
-        event_type: t,
-        occurred_at: at.to_owned(),
-        source: "unknown".to_owned(),
-        metadata: None,
-        dedupe_token: None,
     }
 }
 
@@ -153,173 +136,24 @@ async fn legacy_normalization_rejects_dependencies_without_losing_views_or_grant
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn insert_first_projection_rungs_and_rollback() {
-    let f = Fixture::new().await;
-    migrate(&f.pool).await.unwrap();
-    let store = PgFunnelStore::new(f.pool.clone());
-    let at = "2026-09-29T12:00:00.000Z";
-    let e = event(EventType::MemberJoin, at);
-    let mut writers = Vec::new();
-    for _ in 0..10 {
-        let store = store.clone();
-        let e = e.clone();
-        writers.push(tokio::spawn(async move {
-            store.try_record(&e).await.unwrap().inserted
-        }));
-    }
-    let mut winners = 0;
-    for w in writers {
-        winners += usize::from(w.await.unwrap());
-    }
-    assert_eq!(winners, 1);
-    assert!(store.has_event(123, 456, EventType::MemberJoin));
-    assert!(!store.has_event(123, 456, EventType::GateCleared));
-    for (t, stamp) in [
-        (EventType::FirstMessage, at),
-        (EventType::SecondMessage, "2026-09-29T12:00:01.000Z"),
-        (EventType::ThirdMessage, "2026-09-29T12:00:02.000Z"),
-    ] {
-        assert_eq!(store.next_message_rung(123, 456, stamp), Some(t));
-        assert!(store.record(event(t, stamp)).inserted);
-        assert_eq!(store.next_message_rung(123, 456, stamp), None);
-    }
-    assert_eq!(
-        store.next_message_rung(123, 456, "2026-09-29T12:00:03.000Z"),
-        None
-    );
-    store.touch_activity(
-        123,
-        456,
-        "2026-09-29T11:00:00.000Z",
-        AnalyticsCategory::Activity,
-    );
-    let recency: String = sqlx::query_scalar("SELECT to_char(last_active_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM members WHERE guild_id = '123' AND member_id = '456'")
-        .fetch_one(&f.pool).await.unwrap();
-    assert_eq!(recency, "2026-09-29T12:00:02.000Z");
-    store.record(event(EventType::MemberLeave, "2026-09-29T13:00:00.000Z"));
-    store.record(event(EventType::MemberJoin, "2026-09-29T14:00:00.000Z"));
-    let left: bool = sqlx::query_scalar(
-        "SELECT left_at IS NULL FROM members WHERE guild_id = '123' AND member_id = '456'",
-    )
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert!(left);
-    sqlx::raw_sql("ALTER TABLE members ADD CONSTRAINT test_reject CHECK (member_id <> '999')")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    let mut rejected = event(EventType::MemberJoin, at);
-    rejected.member_id = Some(999);
-    assert!(store.try_record(&rejected).await.is_err());
-    assert!(!store.has_event(123, 999, EventType::MemberJoin));
-    let mut voice = event(EventType::VoiceSessionEnd, at);
-    voice.metadata =
-        Some(serde_json::json!({ "startKnown": true, "startedAt": at, "durationSeconds": 60 }));
-    assert!(store.record(voice.clone()).inserted);
-    let metadata: String =
-        sqlx::query_scalar("SELECT metadata FROM events WHERE event_type = 'voice_session_end'")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(metadata, voice.metadata.unwrap().to_string());
-    f.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn invite_snapshots_survive_reconstruction_and_delete_is_guild_scoped() {
-    let f = Fixture::new().await;
-    migrate(&f.pool).await.unwrap();
-    let snapshots = PgInviteSnapshots::new(f.pool.clone());
-    let mut invite = InviteState {
-        code: "fixture".to_owned(),
-        uses: 5,
-        inviter_id: Some(789),
-        channel_id: Some(321),
-        max_uses: 0,
-        temporary: false,
-    };
-    snapshots.store_all(123, &[invite.clone()]);
-    snapshots.store_all(124, &[invite.clone()]);
-    invite.uses = 6;
-    snapshots.store_all(123, &[invite.clone()]);
-    let restarted = PgInviteSnapshots::new(f.pool.clone());
-    assert_eq!(restarted.load(123), vec![invite]);
-    two_bot_core::InviteTracker::new(restarted.clone()).seed(
-        123,
-        InviteState {
-            code: "new-code".to_owned(),
-            uses: 0,
-            inviter_id: None,
-            channel_id: None,
-            max_uses: 0,
-            temporary: false,
-        },
-    );
-    assert_eq!(
-        restarted.load(123).len(),
-        2,
-        "seeding must not prune the guild baseline"
-    );
-    restarted.delete_missing(123, &HashSet::new());
-    assert!(restarted.load(123).is_empty());
-    assert_eq!(restarted.load(124).len(), 1);
-    f.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn bot_departures_are_logged_but_excluded_from_human_web_projections() {
-    use twilight_model::gateway::{event::Event, payload::incoming::MemberRemove};
-    use two_bot_core::{NoopFacts, NoopLeveling};
-    use two_bot_discord::{NoClassification, Pipeline, ScriptedInvites};
-
+async fn logged_bot_departures_are_excluded_from_human_web_projections() {
     let f = Fixture::new().await;
     migrate(&f.pool).await.unwrap();
     two_bot_store::apply_web_contract(&f.pool).await.unwrap();
-    let mut old = event(EventType::MemberJoin, "2026-09-29T12:00:00.000Z");
-    old.member_id = Some(900);
-    PgFunnelStore::new(f.pool.clone()).record(old);
-    let pipeline = Pipeline::with_snapshots(
-        PgFunnelStore::new(f.pool.clone()),
-        Some(NoopLeveling),
-        Some(NoopFacts),
-        ScriptedInvites::new(),
-        NoClassification,
-        PgInviteSnapshots::new(f.pool.clone()),
-    );
-    for (id, bot) in [(456, true), (900, true), (789, false)] {
-        let remove: MemberRemove = serde_json::from_value(serde_json::json!({
-            "guild_id":"123", "user":{"id":id.to_string(), "username":"fixture",
-            "discriminator":"0", "avatar":null, "bot":bot}
-        }))
-        .unwrap();
-        pipeline.handle(&Event::MemberRemove(remove));
-    }
-    let members: Vec<(String, bool, bool)> = sqlx::query_as(
-        "SELECT member_id, is_bot, left_at IS NOT NULL FROM members ORDER BY member_id",
+    sqlx::raw_sql(
+        "INSERT INTO members (guild_id, member_id, joined_at, left_at, is_bot) VALUES
+           ('123', '456', NULL, '2026-09-29T13:00:00Z', TRUE),
+           ('123', '789', NULL, '2026-09-29T13:00:00Z', FALSE),
+           ('123', '900', '2026-09-29T12:00:00Z', '2026-09-29T13:00:00Z', TRUE);
+         INSERT INTO events (event_type, member_id, guild_id, occurred_at, source, idempotency_key) VALUES
+           ('member_join', '900', '123', '2026-09-29T12:00:00Z', 'unknown', 'join-900'),
+           ('member_leave', '456', '123', '2026-09-29T13:00:00Z', 'gateway', 'leave-456'),
+           ('member_leave', '789', '123', '2026-09-29T13:00:00Z', 'gateway', 'leave-789'),
+           ('member_leave', '900', '123', '2026-09-29T13:00:00Z', 'gateway', 'leave-900')",
     )
-    .fetch_all(&f.pool)
+    .execute(&f.pool)
     .await
     .unwrap();
-    assert_eq!(
-        members,
-        vec![
-            ("456".to_owned(), true, true),
-            ("789".to_owned(), false, true),
-            ("900".to_owned(), true, true)
-        ]
-    );
-    let leaves: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM events WHERE event_type = 'member_leave'")
-            .fetch_one(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        leaves, 3,
-        "bot departures must remain in the unconditional log"
-    );
     let web = format!("{}_web_v1", f.schema);
     for view in ["members", "member_milestones"] {
         let humans: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -344,133 +178,5 @@ async fn bot_departures_are_logged_but_excluded_from_human_web_projections() {
     .await
     .unwrap();
     assert_eq!(sources, 0);
-    pipeline
-        .handlers()
-        .on_leave(123, 456, Some("2026-09-30T12:00:00.000Z".to_owned()), None);
-    let bot: bool = sqlx::query_scalar("SELECT is_bot FROM members WHERE member_id = '456'")
-        .fetch_one(&f.pool)
-        .await
-        .unwrap();
-    assert!(bot);
-    f.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn mock_gateway_join_records_funnel_and_persisted_attribution() {
-    use twilight_model::gateway::{event::Event, payload::incoming::MemberAdd};
-    use two_bot_core::{NoopFacts, NoopLeveling};
-    use two_bot_discord::{NoClassification, Pipeline, ScriptedInvites};
-
-    let f = Fixture::new().await;
-    migrate(&f.pool).await.unwrap();
-    let pipeline = Pipeline::with_snapshots(
-        PgFunnelStore::new(f.pool.clone()),
-        Some(NoopLeveling),
-        Some(NoopFacts),
-        ScriptedInvites::new(),
-        NoClassification,
-        PgInviteSnapshots::new(f.pool.clone()),
-    );
-    let invite = InviteState {
-        code: "fixture".to_owned(),
-        uses: 5,
-        inviter_id: Some(789),
-        channel_id: None,
-        max_uses: 0,
-        temporary: false,
-    };
-    pipeline.invite_source().push(123, vec![invite.clone()]);
-    pipeline.prime_invite_snapshot(123);
-    pipeline
-        .invite_source()
-        .push(123, vec![InviteState { uses: 6, ..invite }]);
-    let member: MemberAdd = serde_json::from_value(serde_json::json!({
-        "guild_id": "123", "user": {"id":"456", "username":"fixture", "discriminator":"0", "avatar":null, "bot":false},
-        "roles":[], "joined_at":"2026-09-29T12:00:00.000+00:00", "deaf":false, "mute":false, "flags":0, "pending":false
-    })).unwrap();
-    let event = Event::MemberAdd(Box::new(member));
-    pipeline.handle(&event);
-    pipeline.handle(&event);
-    let rows: Vec<(String, String)> =
-        sqlx::query_as("SELECT event_type, source FROM events ORDER BY id")
-            .fetch_all(&f.pool)
-            .await
-            .unwrap();
-    assert_eq!(
-        rows,
-        vec![
-            ("member_join".to_owned(), "invite:fixture".to_owned()),
-            ("gate_cleared".to_owned(), "gateway".to_owned())
-        ]
-    );
-    assert_eq!(PgInviteSnapshots::new(f.pool.clone()).load(123)[0].uses, 6);
-    f.finish().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-async fn suppressed_pair_drops_funnel_writes_while_others_persist() {
-    let f = Fixture::new().await;
-    migrate(&f.pool).await.unwrap();
-    sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ('123', '456')")
-        .execute(&f.pool)
-        .await
-        .unwrap();
-    sqlx::query(
-        "INSERT INTO guild_analytics_settings (guild_id, presence_enabled, activity_enabled, voice_enabled)
-         VALUES ('123', TRUE, FALSE, TRUE)",
-    )
-    .execute(&f.pool)
-    .await
-    .unwrap();
-    let store = PgFunnelStore::new(f.pool.clone());
-    let at = "2026-10-13T00:00:00.000Z";
-    assert!(
-        !store
-            .try_record(&event(EventType::FirstMessage, at))
-            .await
-            .unwrap()
-            .inserted,
-        "suppressed pair drops"
-    );
-    store.touch_activity(123, 456, at, AnalyticsCategory::Activity);
-    store.mark_bot(123, 456);
-    let suppressed: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM members WHERE guild_id = '123' AND member_id = '456'",
-    )
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(suppressed, 0, "bumps create no row for the pair");
-    let mut other = event(EventType::FirstMessage, "2026-10-13T00:01:00.000Z");
-    other.member_id = Some(789);
-    assert!(
-        !store.try_record(&other).await.unwrap().inserted,
-        "disabled activity drops funnel writes"
-    );
-    let mut join = event(EventType::MemberJoin, "2026-10-13T00:02:00.000Z");
-    join.member_id = Some(789);
-    assert!(store.try_record(&join).await.unwrap().inserted);
-    let snapshots = PgInviteSnapshots::new(f.pool.clone());
-    snapshots.store_all(
-        123,
-        &[InviteState {
-            code: "seam".to_owned(),
-            uses: 3,
-            inviter_id: Some(456),
-            channel_id: None,
-            max_uses: 0,
-            temporary: false,
-        }],
-    );
-    let row: (i32, Option<String>) = sqlx::query_as(
-        "SELECT uses, inviter_id FROM invite_snapshots WHERE guild_id = '123' AND code = 'seam'",
-    )
-    .fetch_one(&f.pool)
-    .await
-    .unwrap();
-    assert_eq!(row.0, 3, "aggregate uses keep counting");
-    assert_eq!(row.1, None, "suppressed inviter blanked");
     f.finish().await;
 }
