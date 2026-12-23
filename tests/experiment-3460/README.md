@@ -58,7 +58,7 @@ The compiled bot program is larger than the target before anything else is added
 | the stripped bot program, `xz -9e` | 7,146,204 | 8.9 times |
 | only its functions whose names mention this repository's crates, `xz -9e` | 2,784,928 | 3.5 times |
 
-[`evidence/floor.json`](evidence/floor.json) has these numbers, and step 7 under [Repeat it](#repeat-it) gave the same ones again on 2026-12-23. They describe one compiled program and the compressors that were tried.
+The first row comes from the size table. [`evidence/floor.json`](evidence/floor.json) has the other two, and step 7 under [Repeat it](#repeat-it) gave the same two again on 2026-12-23. They describe one compiled program and the compressors that were tried.
 They are not a lower limit for every design. Other compiler settings, fewer features, or a different program were not tested.
 [`evidence/rejected.md`](evidence/rejected.md) lists the other ideas that were tried.
 

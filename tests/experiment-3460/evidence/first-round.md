@@ -74,7 +74,7 @@ FAIL the listener heard 53
 This shows that a late Speaking message lowers the count. It does not prove what caused the three failures at 59.
 The experiment had no undelayed runs beside it, and it did not test the new image. At one packet per 20 ms, 0.1 seconds accounts for about 5 datagrams, not 7. The other 2 are unexplained.
 
-The experiment was repeated on 2026-12-23 with a full build of the old image. The first-round harness counted 60 without the delay, in one run on each image.
+The experiment was repeated on 2026-12-23 with a new build of the old image. The first-round harness counted 60 without the delay, in one run on each image.
 With the 0.1 second delay on the old image, all three runs counted 53. [`repeat-runs.jsonl`](repeat-runs.jsonl) has these new rows.
 The repeat supports the same conclusion. It did not reproduce a count of 59.
 
