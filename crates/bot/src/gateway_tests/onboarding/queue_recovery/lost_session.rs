@@ -244,7 +244,6 @@ async fn a_lost_session_ends_the_proof(session: Session, deleted: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_resumed_session_keeps_the_proof() {
     for deleted in [false, true] {
         let seen = leave_after(Session::Resumed, false, false, deleted).await;
@@ -254,19 +253,16 @@ async fn onboarding_queue_resumed_session_keeps_the_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_session_too_old_to_resume_ends_the_proof() {
     a_lost_session_ends_the_proof(Session::TooOld, true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_session_that_discord_refuses_ends_the_proof() {
     a_lost_session_ends_the_proof(Session::Refused, true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_lost_session_without_a_deletion_ends_the_proof_too() {
     for session in [Session::TooOld, Session::Refused] {
         a_lost_session_ends_the_proof(session, false).await;
@@ -276,7 +272,6 @@ async fn onboarding_queue_lost_session_without_a_deletion_ends_the_proof_too() {
 /// The member list of the next session says since when they are here. It does not
 /// say that the bot saw them join, or that they never opted out since.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_member_list_of_the_next_session_proves_no_stay() {
     let mut sent = vec![];
     for session in [Session::TooOld, Session::Refused] {
@@ -366,13 +361,11 @@ async fn unseen_rejoin_sends_nothing(session: Session) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unseen_rejoin_before_an_expired_session_sends_nothing() {
     unseen_rejoin_sends_nothing(Session::TooOld).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unseen_rejoin_before_a_refused_session_sends_nothing() {
     unseen_rejoin_sends_nothing(Session::Refused).await;
 }
@@ -452,7 +445,6 @@ async fn welcomes_from_the_queue(session: Session, answer: Answer, deleted: bool
 /// The queue still does its work after a lost session. Discord's own join time
 /// says that the member is in the stay that the bot saw begin.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_queued_welcome_survives_a_lost_session() {
     for session in [Session::Resumed, Session::TooOld, Session::Refused] {
         for deleted in [false, true] {
@@ -465,7 +457,6 @@ async fn onboarding_queue_queued_welcome_survives_a_lost_session() {
 /// Before Discord replays what the bot missed, nothing says that it missed a leave
 /// and a rejoin. So only the same join time counts, also in a resumed session.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_queued_welcome_in_a_resumed_session_needs_the_same_join_time() {
     let mut sent = vec![];
     for answer in [Answer::WithinASecond, Answer::AMinuteLater, Answer::NoTime] {
@@ -481,7 +472,6 @@ async fn onboarding_queue_queued_welcome_in_a_resumed_session_needs_the_same_joi
 /// The member left and came back within a second, and the bot has yet to hear of
 /// it. The queue works on their first welcome meanwhile.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_replayed_rejoin_brings_the_only_welcome() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -627,26 +617,22 @@ async fn nothing_is_sent_before_the_end_is_saved(attempt: Try) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unsaved_end_of_a_session_brings_no_welcome() {
     nothing_is_sent_before_the_end_is_saved(Try::First).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unsaved_end_of_a_session_brings_no_welcome_after_a_busy_lane() {
     nothing_is_sent_before_the_end_is_saved(Try::AfterABusyLane).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unsaved_end_of_a_session_brings_no_welcome_after_a_restart() {
     nothing_is_sent_before_the_end_is_saved(Try::AfterARestart).await;
 }
 
 /// Discord says that the member is in the stay that the bot saw begin.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unsaved_end_of_a_session_keeps_the_welcome_of_the_same_stay() {
     for attempt in [Try::First, Try::AfterABusyLane, Try::AfterARestart] {
         let sent = sent_before_the_end_is_saved(attempt, Answer::SameJoin, true).await;
@@ -655,7 +641,6 @@ async fn onboarding_queue_unsaved_end_of_a_session_keeps_the_welcome_of_the_same
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_queued_welcome_after_a_lost_session_needs_the_same_join_time() {
     let mut sent = vec![];
     for session in [Session::TooOld, Session::Refused] {
@@ -673,7 +658,6 @@ async fn onboarding_queue_queued_welcome_after_a_lost_session_needs_the_same_joi
 /// The first restart loses the session. The second one resumes the next
 /// session, and that does not bring the proof back. A new join does.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_restart_after_a_lost_session_does_not_bring_the_proof_back() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -769,14 +753,12 @@ async fn goodbyes_from_the_queue(restarts: bool, meanwhile: Meanwhile) -> usize 
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_queued_goodbye_keeps_its_proof_when_the_session_is_lost() {
     let sent = goodbyes_from_the_queue(true, Meanwhile::TheSessionIsLost).await;
     assert_eq!(sent, 1);
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_queued_goodbye_is_not_sent_after_an_opt_out_or_a_deletion() {
     for meanwhile in [Meanwhile::OptedOutAndBackIn, Meanwhile::DeletedAgain] {
         let sent = goodbyes_from_the_queue(false, meanwhile).await;
@@ -785,7 +767,6 @@ async fn onboarding_queue_queued_goodbye_is_not_sent_after_an_opt_out_or_a_delet
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_opt_out_or_deletion_ends_the_proof_that_a_restart_kept() {
     for meanwhile in [Meanwhile::OptedOutAndBackIn, Meanwhile::DeletedAgain] {
         let sent = goodbyes_from_the_queue(true, meanwhile).await;

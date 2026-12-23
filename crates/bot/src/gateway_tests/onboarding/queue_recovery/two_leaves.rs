@@ -84,7 +84,6 @@ async fn names_after_two_stays(first: i64, second: i64, second_is_done: bool) ->
 /// The session says in which order the bot got them. So the times only have to
 /// tell which leave is on record.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_late_goodbye_does_not_take_the_proof_of_the_next_stay() {
     for (case, second, due) in [
         ("seconds later", 4000, 1),
@@ -165,7 +164,6 @@ async fn names_after_two_leaves_at_the_same_time(second: Second) -> Vec<String> 
 
 /// The first leave ended the stay that the bot saw. The second has none.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_one_stay_brings_one_goodbye() {
     let names = names_after_two_leaves_at_the_same_time(Second::LeaveOnly).await;
     assert_eq!(names, ["firstleave"]);
@@ -173,7 +171,6 @@ async fn onboarding_queue_one_stay_brings_one_goodbye() {
 
 /// The first leave ended a stay from before the deletion.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_second_leave_at_the_same_time_proves_nothing() {
     for second in [Second::RejoinThenLeave, Second::RejoinThenImport] {
         let names = names_after_two_leaves_at_the_same_time(second).await;
@@ -184,7 +181,6 @@ async fn onboarding_queue_second_leave_at_the_same_time_proves_nothing() {
 /// The first goodbye still waits when the member joins and leaves again. They may
 /// have opted out and in again in between, and then the record looks the same.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_next_stay_does_not_wake_the_goodbye_of_an_older_one() {
     for opts_out in [false, true] {
         let bench = Bench::new().await;

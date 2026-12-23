@@ -115,37 +115,31 @@ async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_operator_deletion_waits_for_a_goodbye_on_its_way() {
     deletion_waits_for_a_message_on_its_way(true, Path::Operator).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_requested_deletion_waits_for_a_goodbye_on_its_way() {
     deletion_waits_for_a_message_on_its_way(true, Path::Request).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_scheduled_deletion_waits_for_a_goodbye_on_its_way() {
     deletion_waits_for_a_message_on_its_way(true, Path::Schedule).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_operator_deletion_waits_for_a_welcome_on_its_way() {
     deletion_waits_for_a_message_on_its_way(false, Path::Operator).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_requested_deletion_waits_for_a_welcome_on_its_way() {
     deletion_waits_for_a_message_on_its_way(false, Path::Request).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_scheduled_deletion_waits_for_a_welcome_on_its_way() {
     deletion_waits_for_a_message_on_its_way(false, Path::Schedule).await;
 }
@@ -153,7 +147,6 @@ async fn onboarding_queue_scheduled_deletion_waits_for_a_welcome_on_its_way() {
 /// Discord delivers a join and a leave from before the deletion only now. The
 /// request ledger tells them from a stay that began after it.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_late_events_from_before_a_requested_deletion_send_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -186,7 +179,6 @@ async fn onboarding_queue_late_events_from_before_a_requested_deletion_send_noth
 /// stored with each job are gone, and that shows. Somebody else's older welcome
 /// is still due.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_jobs_that_outlived_a_deletion_send_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -223,7 +215,6 @@ async fn onboarding_queue_jobs_that_outlived_a_deletion_send_nothing() {
 /// The cut welcome of a member whose data an earlier version deleted. That
 /// version left the row, and closing it may not write about them again.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_cut_welcome_that_outlived_a_deletion_records_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -268,7 +259,6 @@ async fn onboarding_queue_cut_welcome_that_outlived_a_deletion_records_nothing()
 /// both have their data deleted on request, and somebody else joins too. Then
 /// Discord delivers all of it, some of it twice.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_requested_deletion_beside_a_full_queue() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(90), async {

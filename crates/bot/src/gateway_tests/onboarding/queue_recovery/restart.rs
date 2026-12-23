@@ -118,19 +118,16 @@ async fn goodbyes_of_a_stay(stay: Join, deleted: bool, restarts: bool) -> usize 
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_of_a_stay_after_a_deletion_survives_a_restart() {
     goodbyes_after_a_deletion(Join::AfterTheDeletion, true, 1).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_of_a_stay_after_a_deletion_needs_no_restart() {
     goodbyes_after_a_deletion(Join::AfterTheDeletion, false, 1).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_of_a_stay_from_before_a_deletion_is_not_sent() {
     goodbyes_after_a_deletion(Join::BeforeTheDeletion, true, 0).await;
     goodbyes_after_a_deletion(Join::BeforeTheDeletion, false, 0).await;
@@ -139,26 +136,22 @@ async fn onboarding_queue_goodbye_of_a_stay_from_before_a_deletion_is_not_sent()
 /// The join is recorded at the time it was received. That does not prove that
 /// the member joined after the deletion.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_after_a_deletion_needs_a_join_time_from_discord() {
     goodbyes_after_a_deletion(Join::WithoutATime, true, 0).await;
     goodbyes_after_a_deletion(Join::WithoutATime, false, 0).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_after_a_deletion_does_not_trust_a_record_without_proof() {
     goodbyes_after_a_deletion(Join::WithoutProof, true, 0).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_after_a_deletion_needs_a_recorded_join() {
     goodbyes_after_a_deletion(Join::Missed, true, 0).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_without_a_deletion_needs_a_proven_join_too() {
     let mut sent = vec![];
     for (stay, name) in [
@@ -176,7 +169,6 @@ async fn onboarding_queue_goodbye_without_a_deletion_needs_a_proven_join_too() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_proven_stay_without_a_deletion_gets_its_goodbye() {
     for restarts in [false, true] {
         let sent = goodbyes_of_a_stay(Join::AfterTheDeletion, false, restarts).await;
@@ -187,7 +179,6 @@ async fn onboarding_queue_proven_stay_without_a_deletion_gets_its_goodbye() {
 /// The member joins and leaves twice after the deletion, and the bot restarts
 /// in both stays.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_each_stay_after_a_deletion_gets_its_own_goodbye() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -280,14 +271,12 @@ async fn goodbyes_after(meanwhile: Meanwhile, deleted: bool, restarts: bool) -> 
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_earlier_version_ends_the_proof() {
     proof_ends(Meanwhile::AnEarlierVersionRan, true).await;
     proof_ends(Meanwhile::AnEarlierVersionSawARejoin, true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_earlier_version_ends_the_proof_without_a_deletion_too() {
     for meanwhile in [
         Meanwhile::AnEarlierVersionRan,
@@ -299,14 +288,12 @@ async fn onboarding_queue_earlier_version_ends_the_proof_without_a_deletion_too(
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_second_deletion_ends_the_proof() {
     proof_ends(Meanwhile::DeletedAgain, true).await;
     proof_ends(Meanwhile::DeletedAgain, false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_opt_out_ends_the_proof() {
     proof_ends(Meanwhile::OptedOut, true).await;
     proof_ends(Meanwhile::OptedOut, false).await;
@@ -315,7 +302,6 @@ async fn onboarding_queue_opt_out_ends_the_proof() {
 
 /// The bot still remembers the join. Opting in again does not give that back.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_opt_in_does_not_bring_back_what_the_bot_remembers() {
     proof_ends(Meanwhile::OptedOutAndBackIn, false).await;
 }

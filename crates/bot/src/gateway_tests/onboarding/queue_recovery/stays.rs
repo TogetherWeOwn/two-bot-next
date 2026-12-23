@@ -68,25 +68,21 @@ async fn old_welcome_stays_out_of_the_next_stay(received_at: i64, stored: Stored
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_from_before_the_rejoin() {
     old_welcome_stays_out_of_the_next_stay(JOINED_AT, Stored::Join).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_received_after_the_rejoin() {
     old_welcome_stays_out_of_the_next_stay(LATE, Stored::Join).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_with_the_leave_behind_it() {
     old_welcome_stays_out_of_the_next_stay(LATE, Stored::Leave).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_with_the_leave_and_the_rejoin_behind_it() {
     old_welcome_stays_out_of_the_next_stay(LATE, Stored::Rejoin).await;
 }
@@ -94,7 +90,6 @@ async fn onboarding_queue_old_welcome_with_the_leave_and_the_rejoin_behind_it() 
 /// Until 21 October 2026 a goodbye did not say who left, so nobody can tell
 /// whether they have been deleted since. The other jobs are not held up.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_without_a_member_is_not_sent() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -129,7 +124,6 @@ async fn onboarding_queue_goodbye_without_a_member_is_not_sent() {
 /// Discord leaves the join time out. Then nothing tells which stay the member is
 /// in.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_welcome_needs_a_join_time_from_discord() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -170,7 +164,6 @@ async fn onboarding_queue_welcome_needs_a_join_time_from_discord() {
 /// may have opted out and in again since, or a restore may have brought the record
 /// back, and nothing says so. Discord's join time matches the record.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_welcome_from_an_earlier_version_is_not_sent() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -203,7 +196,6 @@ async fn onboarding_queue_welcome_from_an_earlier_version_is_not_sent() {
 /// Discord sometimes sends a join two or three times, and each time says about 0.4
 /// seconds more (discord-api-docs issue 3377). The last one counts.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_join_that_discord_repeats_brings_one_welcome_and_one_goodbye() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -226,7 +218,6 @@ async fn onboarding_queue_join_that_discord_repeats_brings_one_welcome_and_one_g
 
 /// A server without any member record is no exception.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_needs_a_record_in_an_empty_server_too() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -254,7 +245,6 @@ async fn onboarding_queue_old_welcome_needs_a_record_in_an_empty_server_too() {
 /// Three members left. One came back, and the bot has not heard of it yet. For
 /// one Discord still answers with the stay that ended.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_is_only_for_members_who_stayed_away() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -292,7 +282,6 @@ async fn onboarding_queue_goodbye_is_only_for_members_who_stayed_away() {
 /// The member left, and Discord still finds them. Only the exact join time of the
 /// stay that ended says that they are not back.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_goodbye_is_not_sent_while_the_member_may_be_back() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -367,19 +356,16 @@ async fn opt_out_and_back_in_wakes_nothing(cut: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_opt_out_and_back_in_does_not_wake_a_queued_welcome() {
     opt_out_and_back_in_wakes_nothing(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_opt_out_and_back_in_does_not_wake_a_cut_welcome() {
     opt_out_and_back_in_wakes_nothing(true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_respects_an_opt_out() {
     let bench = Bench::new().await;
     let result = bounded(async {

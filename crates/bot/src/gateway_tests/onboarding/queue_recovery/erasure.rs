@@ -93,25 +93,21 @@ async fn late_events_send_nothing(missed: Missed) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_join_from_before_an_operator_erasure_sends_nothing() {
     late_events_send_nothing(Missed::Join).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_join_and_leave_from_before_an_operator_erasure_send_nothing() {
     late_events_send_nothing(Missed::JoinAndLeave).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_leave_from_before_an_operator_erasure_sends_nothing() {
     late_events_send_nothing(Missed::Leave).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_rejoin_from_before_an_operator_erasure_sends_nothing() {
     late_events_send_nothing(Missed::LeaveAndRejoin).await;
 }
@@ -119,7 +115,6 @@ async fn onboarding_queue_rejoin_from_before_an_operator_erasure_sends_nothing()
 /// The operator should pause the bot first. If the bot runs on, it may already
 /// have the join.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_operator_erasure_ends_the_session_of_a_running_bot() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -156,7 +151,6 @@ async fn onboarding_queue_operator_erasure_ends_the_session_of_a_running_bot() {
 /// The completed request says which stay is older. The operator's erasure takes
 /// the request, and nothing says it any more.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_operator_erasure_after_a_completed_request_sends_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -179,7 +173,6 @@ async fn onboarding_queue_operator_erasure_after_a_completed_request_sends_nothi
 /// Without an operator erasure a completed request can only go with its server's
 /// data. What it stopped does not wake up, and the next stay is a normal one.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_expired_request_does_not_wake_what_it_stopped() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -210,7 +203,6 @@ async fn onboarding_queue_expired_request_does_not_wake_what_it_stopped() {
 /// The bot cannot read when the request was completed. It keeps the job until it
 /// can, and sends nothing before.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_unreadable_request_sends_nothing_and_keeps_the_job() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -277,7 +269,6 @@ async fn only_a_new_join_brings_messages(bench: &Bench, ws: &GatewayFixture) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_same_stay_after_an_opt_in_sends_nothing() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -327,19 +318,16 @@ async fn same_stay_after_an_operator_erasure(imported: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_same_stay_after_an_operator_erasure_sends_nothing() {
     same_stay_after_an_operator_erasure(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_imported_member_list_is_no_new_join() {
     same_stay_after_an_operator_erasure(true).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_opted_out_member_is_not_named_when_they_leave() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -417,7 +405,6 @@ pub(super) async fn opens_the_picker(bench: &Bench) {
 /// The bot missed the join and says nothing. The member can still open the picker
 /// themselves.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_erased_member_can_still_open_the_picker() {
     let bench = Bench::new().await;
     let result = bounded(async {

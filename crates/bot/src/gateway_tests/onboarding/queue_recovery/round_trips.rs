@@ -153,7 +153,6 @@ async fn stay_through_a_round_trip(kind: Kind, meanwhile: Meanwhile) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_restore_ends_the_proof() {
     for meanwhile in ALL {
         eprintln!("{meanwhile:?}");
@@ -162,7 +161,6 @@ async fn onboarding_queue_restore_ends_the_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_rollback_import_ends_the_proof() {
     for meanwhile in ALL {
         eprintln!("{meanwhile:?}");
@@ -213,7 +211,6 @@ async fn goodbyes_after_a_round_trip(kind: Kind, deleted: bool, meanwhile: Meanw
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_round_trip_ends_the_proof_of_a_queued_goodbye() {
     for kind in [Kind::Archive, Kind::RollbackExport] {
         let sent = goodbyes_after_a_round_trip(kind, true, Meanwhile::OptedOutAndBackIn).await;
@@ -223,7 +220,6 @@ async fn onboarding_queue_round_trip_ends_the_proof_of_a_queued_goodbye() {
 
 /// The record that comes back does not say whether the member opted out since.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_round_trip_without_a_deletion_ends_the_proof_too() {
     let mut sent = vec![];
     for kind in [Kind::Archive, Kind::RollbackExport] {
@@ -340,13 +336,11 @@ async fn round_trip_brings_no_message(due: Due) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_rules_accepted_after_a_round_trip_bring_no_welcome() {
     round_trip_brings_no_message(Due::AcceptedRules).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_round_trip_ends_the_proof_of_a_queued_welcome() {
     round_trip_brings_no_message(Due::StillQueued).await;
 }
@@ -400,7 +394,6 @@ async fn sent_after_a_fresh_start(kind: Kind) -> (usize, usize) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_round_trip_does_not_replay_a_join_from_before_an_opt_out() {
     let mut sent = vec![];
     for kind in [Kind::Archive, Kind::RollbackExport] {

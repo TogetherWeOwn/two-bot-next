@@ -482,13 +482,11 @@ async fn full_queue_accepts_the_replayed_event(leaves: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_full_queue_accepts_the_replayed_join() {
     full_queue_accepts_the_replayed_event(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_full_queue_accepts_the_replayed_leave() {
     full_queue_accepts_the_replayed_event(true).await;
 }
@@ -496,7 +494,6 @@ async fn onboarding_queue_full_queue_accepts_the_replayed_leave() {
 /// The backlog is longer than one drain. The start must end in time, and not in
 /// the middle of a message: nobody could tell whether that one arrived.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_drain_that_runs_out_of_time_cuts_no_message() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(60), async {
@@ -595,14 +592,12 @@ async fn late_message_waits_for_a_later_start(starts: u64, lane_free_at: u64, ro
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_drain_starts_no_message_that_it_may_have_to_cut() {
     late_message_waits_for_a_later_start(3, 24, 24).await;
 }
 
 /// The database holds up the write that has to come before the message.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_drain_starts_no_message_after_a_slow_mark() {
     late_message_waits_for_a_later_start(1, 21, 25).await;
 }
@@ -685,7 +680,6 @@ const WELCOME_REQUESTS: usize = 6;
 const BUSY_ATTEMPTS: usize = 10;
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_welcome_waits_when_any_of_its_requests_meets_a_busy_lane() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -709,7 +703,6 @@ async fn onboarding_queue_welcome_waits_when_any_of_its_requests_meets_a_busy_la
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_wait_for_a_lane_that_never_frees_is_bounded() {
     let bench = Bench::new().await;
     let result = bounded_by(Duration::from_secs(60), async {
@@ -793,13 +786,11 @@ async fn erased_member_is_left_alone(running: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_erasure_removes_a_pending_welcome() {
     erased_member_is_left_alone(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_erasure_stops_a_welcome_that_is_not_sent_yet() {
     erased_member_is_left_alone(true).await;
 }
@@ -872,19 +863,16 @@ async fn uncertain_welcome_is_closed(killed: bool, earlier_attempts: i32) {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_welcome_cut_by_the_end_of_the_process_is_not_sent_again() {
     uncertain_welcome_is_closed(true, 0).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_welcome_that_timed_out_is_not_sent_again() {
     uncertain_welcome_is_closed(false, 2).await;
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_refused_welcome_is_sent_by_the_next_start() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -919,7 +907,6 @@ async fn onboarding_queue_refused_welcome_is_sent_by_the_next_start() {
 
 /// Failures still count. The third one keeps the job for an operator.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_third_failure_stops_the_queue() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -948,7 +935,6 @@ async fn onboarding_queue_third_failure_stops_the_queue() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_welcome_of_an_ended_stay_is_not_sent_into_the_next_one() {
     let bench = Bench::new().await;
     let result = bounded(async {
@@ -971,7 +957,6 @@ async fn onboarding_queue_welcome_of_an_ended_stay_is_not_sent_into_the_next_one
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_works_one_member_in_order() {
     let bench = Bench::new().await;
     let result = bounded(async {

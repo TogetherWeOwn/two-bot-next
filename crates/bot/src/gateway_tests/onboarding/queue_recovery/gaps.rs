@@ -80,7 +80,6 @@ async fn goodbyes_after_a_gap(gap: Gap, deleted: bool, restarts: bool) -> usize 
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_gap_ends_what_the_bot_remembers() {
     for gap in [
         Gap::BeforeAnotherEvent,
@@ -92,7 +91,6 @@ async fn onboarding_queue_gap_ends_what_the_bot_remembers() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_gap_ends_the_recorded_proof() {
     for gap in [
         Gap::BeforeAnotherEvent,
@@ -104,7 +102,6 @@ async fn onboarding_queue_gap_ends_the_recorded_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_server_outage_ends_the_proof() {
     for restarts in [false, true] {
         let sent = goodbyes_after_a_gap(Gap::Outage, true, restarts).await;
@@ -113,7 +110,6 @@ async fn onboarding_queue_server_outage_ends_the_proof() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_gap_without_a_deletion_ends_the_proof_too() {
     let mut sent = vec![];
     for gap in [
@@ -133,7 +129,6 @@ async fn onboarding_queue_gap_without_a_deletion_ends_the_proof_too() {
 
 /// The bot stops between the gap and the leave, so the gap has to be on record.
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_restart_after_a_gap_does_not_bring_the_proof_back() {
     for gap in [Gap::BeforeAnotherEvent, Gap::Outage] {
         let bench = Bench::new().await;
@@ -154,7 +149,6 @@ async fn onboarding_queue_restart_after_a_gap_does_not_bring_the_proof_back() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_join_after_a_gap_has_its_own_proof() {
     for restarts in [false, true] {
         let bench = Bench::new().await;
