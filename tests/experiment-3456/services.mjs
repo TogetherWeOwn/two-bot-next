@@ -38,7 +38,11 @@ const watch = (server, host) => {
   return server;
 };
 
+/** Faults for the `recovery` scenario. */
+export const fault = { closeAfterReady: false, cutVoice: () => {} };
+
 async function gateway() {
+  let room = null;
   const server = watch(createServer(tls), "gateway.discord.gg");
   new WebSocketServer({ server, perMessageDeflate: false }).on("connection", (socket) => {
     // One zlib stream for the connection, flushed at each message, as `compress=zlib-stream` asks.
@@ -61,11 +65,23 @@ async function gateway() {
       if (op === 1) return send({ op: 11, d: null });
       if (op === 2) {
         mark("identify");
+        room = null;
         await sleep(THINK.identify);
-        return dispatch("READY", {
+        dispatch("READY", {
           v: 10, user: { id: BOT, username: "music", discriminator: "0", mfa_enabled: false }, session_id: "gateway-session",
           resume_gateway_url: "wss://gateway.discord.gg", guilds: [], application: { id: BOT, flags: 0 },
         });
+        if (!fault.closeAfterReady) return;
+        fault.closeAfterReady = false;
+        await tail;
+        await sleep(10);
+        mark("gateway closed");
+        return socket.close(4000);
+      }
+      if (op === 6) {
+        mark("gateway resume");
+        s = d.seq;
+        return dispatch("RESUMED", {});
       }
       if (op === 4) {
         mark(d.channel_id ? "join" : "leave");
@@ -74,7 +90,10 @@ async function gateway() {
           channel_id: d.channel_id, guild_id: GUILD, user_id: BOT, session_id: "voice-session", deaf: false, mute: false,
           self_deaf: d.self_deaf, self_mute: false, self_video: false, suppress: false, request_to_speak_timestamp: null,
         });
-        if (d.channel_id) dispatch("VOICE_SERVER_UPDATE", { endpoint: "bench.discord.media:443", guild_id: GUILD, token: "voice-token" });
+        // Discord names the voice server again only when the bot enters a channel.
+        const entered = d.channel_id && d.channel_id !== room;
+        room = d.channel_id;
+        if (entered) dispatch("VOICE_SERVER_UPDATE", { endpoint: "bench.discord.media:443", guild_id: GUILD, token: "voice-token" });
       }
     });
     send({ op: 10, d: { heartbeat_interval: 41_250 } });
@@ -132,6 +151,7 @@ async function voice() {
   const server = watch(createServer(tls), "bench.discord.media");
   new WebSocketServer({ server, perMessageDeflate: false }).on("connection", (socket) => {
     let seq = 0;
+    fault.cutVoice = () => { mark("voice closed"); socket.close(4015); };
     const send = (op, d) => socket.send(JSON.stringify({ op, d }));
     const binary = (op, ...bytes) => socket.send(Buffer.from([0, ++seq, op, ...bytes]));
     socket.on("error", () => {});
@@ -154,6 +174,9 @@ async function voice() {
         binary(25, 4);
       } else if (op === 3) {
         send(6, { t: d.t });
+      } else if (op === 7) {
+        mark("voice resume");
+        send(9, null);
       } else if (op === 23) {
         await sleep(THINK.execute);
         send(22, { transition_id: d.transition_id });

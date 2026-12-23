@@ -1,12 +1,14 @@
-// Request to first playable audio frame, for two players taking turns on the same stage.
-// usage: bench.mjs <scenario> <rounds> <round trip ms,...> <player> [<player>]   (one JSON line per sample)
+// Request to first playable audio frame, for players taking turns on the same stage.
+// usage: bench.mjs <scenario> <rounds>[:<first>-<last>] <round trip ms,...> <player> ...   (one JSON line per sample)
 import { execFileSync, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
+import { loadavg } from "node:os";
 import { setTimeout as sleep } from "node:timers/promises";
-import { addSong, CHANNEL, count, decryptOpus, mark, reset, seen, start, THINK } from "./services.mjs";
+import { addSong, CHANNEL, count, decryptOpus, fault, mark, reset, seen, start, THINK } from "./services.mjs";
 import { internal, state, worker } from "./worker.mjs";
 
-const [scenario, rounds, rtts, ...players] = process.argv.slice(2);
+const [scenario, span, rtts, ...players] = process.argv.slice(2);
+const [rounds, first = 0, last = rounds - 1] = span.split(/[:-]/).map(Number);
 const SHORT = "10000000-0000-4000-8000-000000000001", LONG = "10000000-0000-4000-8000-000000000002";
 const SILENCE = "f8fffe";
 addSong(SHORT, "/audio/short.flac", 2_000);
@@ -20,10 +22,11 @@ const network = (rtt) => {
   execFileSync("tc", ["qdisc", "replace", "dev", "lo", "parent", "1:4", "handle", "40:", ...delay, "rate", "50mbit"]);
 };
 
-async function locked(run, options = []) {
-  const holder = spawn("flock", [...options, "/timing.lock", "sh", "-c", "echo held; cat"], { stdio: ["pipe", "pipe", "inherit"] });
-  const held = await new Promise((resolve) => { holder.stdout.once("data", () => resolve(true)); holder.once("exit", () => resolve(false)); });
-  try { return await run(held); } finally { holder.stdin.end(); }
+/** Idle players wait side by side and are timed one after another. */
+async function alone(run) {
+  const holder = spawn("flock", ["/turn.lock", "sh", "-c", "echo held; cat"], { stdio: ["pipe", "pipe", "inherit"] });
+  await new Promise((resolve) => holder.stdout.once("data", resolve));
+  try { return await run(); } finally { holder.stdin.end(); }
 }
 
 const logs = [];
@@ -44,12 +47,25 @@ async function until(done, ms, what) {
   }
 }
 
+/** The audio of one song: its bytes, its order, and how evenly it arrives. */
+function listen() {
+  const packets = seen.packets.map((packet) => ({ ...packet, opus: opus(packet) }));
+  const gaps = packets.slice(1).map(({ at }, i) => at - packets[i].at).sort((a, b) => a - b);
+  const hash = createHash("sha256");
+  for (const { opus: bytes } of packets) hash.update(Buffer.of(bytes.length >> 8, bytes.length & 255)).update(bytes);
+  const step = (field, by, size) => packets.slice(1).every((packet, i) => packet[field] === (packets[i][field] + by) % size);
+  return { packets: packets.length, bytes: packets.reduce((sum, { opus: bytes }) => sum + bytes.length, 0), sha256: hash.digest("hex"),
+    inOrder: step("sequence", 1, 2 ** 16) && step("timestamp", 960, 2 ** 32),
+    gap: { p50: gaps[gaps.length >> 1], p99: gaps[Math.floor(gaps.length * 0.99)], max: gaps.at(-1) },
+    gapsOver40: gaps.filter((gap) => gap > 40).length, gapsOver100: gaps.filter((gap) => gap > 100).length };
+}
+
 /** Every time is in ms after the request. */
-async function ask(room, mbid) {
+async function ask(room, mbid, patience = 40_000) {
   reset();
   const asked = performance.now();
   const answer = room.play(mbid).then((response) => ({ status: response.status, answered: performance.now() - asked }));
-  await until(() => seen.packets.length && seen.packets.some(audible), 40_000, "audio");
+  await until(() => seen.packets.length && seen.packets.some(audible), patience, "audio");
   const first = seen.packets.find(audible).at - asked;
   const steps = {};
   for (const { name, at } of seen.events) steps[name] ??= Math.round(at - asked);
@@ -71,12 +87,12 @@ const scenarios = {
     emit(await ask(room, LONG));
     await room.close();
   },
-  async warm(player, emit) {
+  async warm(player, emit, round) {
     const room = await fresh(player);
     await ask(room, SHORT);
     for (let song = 0; song < 5; song++) {
       await quiet();
-      await sleep(Math.random() * 1_000);
+      await sleep(((round * 5 + song) * 0.37 % 1) * 1_000); // any moment of the player's clock, and the same for every player
       const idle = Math.round(performance.now() - seen.packets.at(-1).at);
       emit({ idle, ...await ask(room, SHORT) });
     }
@@ -88,11 +104,10 @@ const scenarios = {
     await ask(room, SHORT);
     await quiet();
     await sleep(94_000);
-    // Waiting longer for the lock could pass 350 s, where the new player lets go as well.
-    await locked(async (held) => {
+    await alone(async () => {
       const idle = Math.round(performance.now() - seen.packets.at(-1).at);
-      emit({ idle, locked: held, ...await ask(room, SHORT) });
-    }, ["-w", "150"]);
+      emit({ idle, ...await ask(room, SHORT) });
+    });
     await room.close();
   },
   async refused(player, emit) {
@@ -100,19 +115,10 @@ const scenarios = {
       ["elsewhere", { memberChannel: "200000000000000002" }, 403], ["not in voice", { voiceStatus: 404 }, 403], ["check failed", { voiceStatus: 500 }, 503],
     ]) {
       const room = await fresh(player);
-      const refuse = async (when) => {
-        reset();
-        Object.assign(state, change);
-        const { status } = await room.play(SHORT);
-        await sleep(3_000);
-        Object.assign(state, { memberChannel: CHANNEL, voiceStatus: 200 });
-        const effects = { joins: count("join"), plays: count("play"), packets: seen.packets.length };
-        emit({ reason, when, status, ...effects, ok: status === expected && Object.values(effects).every((n) => n === 0) });
-      };
-      await refuse("cold");
+      await refuse(room, "cold", reason, change, expected, emit);
       emit({ reason, when: "allowed after", ok: (await ask(room, SHORT)).status === 204 });
       await quiet();
-      await refuse("warm");
+      await refuse(room, "warm", reason, change, expected, emit);
       await room.close();
     }
   },
@@ -120,32 +126,69 @@ const scenarios = {
     const room = await fresh(player);
     const { ms } = await ask(room, LONG);
     await quiet();
-    const packets = seen.packets.map((packet) => ({ ...packet, opus: opus(packet) }));
-    const gaps = packets.slice(1).map(({ at }, i) => at - packets[i].at).sort((a, b) => a - b);
-    const hash = createHash("sha256");
-    for (const { opus: bytes } of packets) hash.update(Buffer.of(bytes.length >> 8, bytes.length & 255)).update(bytes);
-    const step = (field, by, size) => packets.slice(1).every((packet, i) => packet[field] === (packets[i][field] + by) % size);
-    emit({ ms, packets: packets.length, bytes: packets.reduce((sum, { opus: bytes }) => sum + bytes.length, 0), sha256: hash.digest("hex"),
-      inOrder: step("sequence", 1, 2 ** 16) && step("timestamp", 960, 2 ** 32),
-      gap: { p50: gaps[gaps.length >> 1], p99: gaps[Math.floor(gaps.length * 0.99)], max: gaps.at(-1) },
-      gapsOver40: gaps.filter((gap) => gap > 40).length, gapsOver100: gaps.filter((gap) => gap > 100).length });
+    emit({ ms, ...listen() });
+    await room.close();
+  },
+  async recovery(player, emit) {
+    // The first request is refused, so a player that signs in early has a sign-in to keep, to give up after 10 s, or to lose.
+    for (const [name, seconds, close] of [["refused 3 s earlier", 3], ["refused 12 s earlier", 12], ["refused 3 s earlier, sign-in lost", 3, true]]) {
+      const room = await fresh(player);
+      fault.closeAfterReady = Boolean(close);
+      await refuse(room, "cold", "elsewhere", { memberChannel: "200000000000000002" }, 403, () => {});
+      fault.closeAfterReady = false;
+      await sleep((seconds - 3) * 1_000);
+      const signedIn = count("identify");
+      const { ms } = await ask(room, SHORT);
+      emit({ fault: name, played: true, ms, signIns: signedIn + count("identify") });
+      await room.close();
+    }
+    const room = await fresh(player);
+    await ask(room, SHORT);
+    await quiet();
+    const whole = listen();
+    await ask(room, SHORT);
+    await sleep(500);
+    fault.cutVoice();
+    await quiet();
+    const { gap, ...cut } = listen();
+    emit({ fault: "voice closed during a song", played: true, resumes: count("voice resume"), pause: gap.max, sameAudio: cut.sha256 === whole.sha256, ...cut });
+    await room.close();
+  },
+  async dropped(player, emit) {
+    const room = await fresh(player);
+    fault.closeAfterReady = true;
+    const played = await ask(room, SHORT, 20_000).catch(() => null);
+    fault.closeAfterReady = false;
+    emit({ fault: "gateway closed between sign-in and join", played: Boolean(played), ms: played?.ms, signIns: count("identify"), resumes: count("gateway resume") });
     await room.close();
   },
 };
 
+/** A refused request must not join, start a play or send audio. */
+async function refuse(room, when, reason, change, expected, emit) {
+  reset();
+  Object.assign(state, change);
+  const { status } = await room.play(SHORT);
+  await sleep(3_000);
+  Object.assign(state, { memberChannel: CHANNEL, voiceStatus: 200 });
+  const effects = { joins: count("join"), plays: count("play"), packets: seen.packets.length };
+  emit({ reason, when, status, ...effects, ok: status === expected && Object.values(effects).every((n) => n === 0) });
+}
+
+/** Every order of the players, so that over the rounds each one goes first, second and last equally often. */
+const orders = (list) => list.length < 2 ? [list] : list.flatMap((one) => orders(list.filter((other) => other !== one)).map((rest) => [one, ...rest]));
+
 await start(internal);
 for (const rtt of rtts.split(",").map(Number)) {
   network(rtt);
-  const block = async () => {
-    for (let round = 0; round < Number(rounds); round++) {
-      // The Worker looks for the container every 300 ms. Each round gives both players the same place in that wait.
-      state.boot = THINK.boot + ((round + 0.5) / Number(rounds) - 0.5) * THINK.bootSpread;
-      for (const player of round % 2 ? players.toReversed() : players) {
-        await scenarios[scenario](player, (sample) => console.log(JSON.stringify({ scenario, player, rtt, round, ...sample })));
-      }
+  for (let round = first; round <= last; round++) {
+    // The Worker looks for the container every 300 ms. Each round gives every player the same place in that wait.
+    state.boot = THINK.boot + ((round + 0.5) / rounds - 0.5) * THINK.bootSpread;
+    const turns = orders(players), order = turns[round % turns.length];
+    for (const [turn, player] of order.entries()) {
+      await scenarios[scenario](player, (sample) => console.log(JSON.stringify({ scenario, player, rtt, round, turn,
+        at: new Date().toISOString(), lock: process.env.HELD || null, load: Math.round(loadavg()[0]), ...sample })), round);
     }
-  };
-  // A refusal is counted, not timed, and an idle player only needs the lock once its wait is over.
-  await (["refused", "idle"].includes(scenario) ? block() : locked(block));
+  }
 }
 process.exit();
