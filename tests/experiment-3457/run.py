@@ -157,7 +157,6 @@ def point(bot, label, servers, out, lock=True):
     work = out / "work"
     sh("rm", "-rf", work)
     (work / "logs").mkdir(parents=True)
-    work.chmod(0o777)  # PgBouncer logs here as another user. main() keeps the folder above private.
     sh("cp", bot, work / "two-bot")
     sh("cp", os.environ.get("RIG", HERE / "target/release/rig"), work / "rig")
     box = Box(f"experiment-3457-{os.getpid()}", work)
@@ -170,7 +169,8 @@ def point(bot, label, servers, out, lock=True):
         port = 5432
         if setup["pooler"]:
             port = 6432
-            sh("docker", "exec", "-d", "-u", "postgres", box.name, "pgbouncer", "/etc/pgbouncer/experiment.ini")
+            sh("docker", "exec", "-d", box.name, "bash", "-c",
+               "exec gosu postgres pgbouncer /etc/pgbouncer/experiment.ini 2> /work/pgbouncer.log")
         discord = subprocess.Popen(
             ["docker", "run", "--rm", "--name", f"{box.name}-discord", "--network", f"container:{box.name}", "--cpus", "4",
              "--memory", "4g", "--ulimit", "nofile=1048576", "-v", f"{work}:/work", "--entrypoint", "/work/rig", IMAGE,
@@ -262,7 +262,7 @@ def main():
     parser.add_argument("--no-lock", action="store_true", help="skip the lock that keeps timed runs apart on a shared host")
     args = parser.parse_args()
     args.out = args.out.resolve()
-    args.out.mkdir(mode=0o700, parents=True, exist_ok=True)
+    args.out.mkdir(parents=True, exist_ok=True)
     runs = []
     for run in args.run:
         label, bot = run.split("=", 1)
