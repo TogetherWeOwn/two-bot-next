@@ -17,7 +17,9 @@ const NO_SERVER_INDEX: &[&str] = &[
 
 const RAW_CAPTURES: &str = "event_store";
 const RAW_CAPTURES_INDEXED: &str = "SELECT EXISTS (SELECT FROM pg_index
-    WHERE indexrelid = to_regclass('idx_event_store_guild_id') AND indisvalid)";
+    WHERE indexrelid = to_regclass('idx_event_store_guild_id')
+      AND indrelid = to_regclass('event_store') AND indisvalid AND indpred IS NULL
+      AND pg_get_indexdef(indexrelid) ~ ' USING btree [(]guild_id[,)]')";
 
 const VOICE_PRESENCE: &str =
     "SELECT guild_id FROM scheduled_events JOIN event_voice_presence USING (event_id)";
@@ -25,8 +27,8 @@ const VOICE_PRESENCE: &str =
 /// Has no `Debug`, so that no log can print the server IDs.
 pub struct Unqueued {
     pub servers: Vec<String>,
-    /// `false` without a valid index on the server of `event_store`, which is then not read.
-    /// `servers` can lack some in that case.
+    /// `false` without a usable index on the server of `event_store`, which is then not
+    /// read. `servers` can lack some in that case.
     pub complete: bool,
 }
 

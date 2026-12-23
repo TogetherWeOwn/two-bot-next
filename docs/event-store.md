@@ -214,9 +214,11 @@ their own suppression entries. It rolls back the restore.
 ## Server index
 
 The count of [servers whose removal was missed](runbook.md#alert-retention-unqueued-servers)
-reads this table only with a valid
-[server index](../crates/cutover/migration-candidates/event_store_guild_index.sql). No
-migration builds it. Without it the count is unknown, never 0.
+reads this table only with a usable
+[server index](../crates/cutover/migration-candidates/event_store_guild_index.sql). It must
+be valid, cover every row, and be a B-tree that starts with `guild_id` in its default order.
+An index that only has the name does not count. No migration builds it. Without it the count
+is unknown or at least N, never 0.
 
 | Measured on 43 million synthetic rows, 10 GB | Result |
 | --- | --- |
@@ -232,12 +234,20 @@ Build it as a standalone operation under the protected release procedure:
    starts during the build gives up after 5 seconds. Captures wait behind it for as long,
    and the voice and presence writer drops what it cannot store within 3 seconds.
 2. Make sure that no long transaction is open, such as a backup. The build waits for it.
-3. Check the result. `false` or no row means that the count does not use the index. Follow
-   the [interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule).
+3. Run the query below. It is the check that the bot makes before each count. `false` means
+   that the bot does not read this table. Follow the
+   [interrupted index recovery procedure](migrations.md#risky-statement-lint-required-with-one-advisory-rule).
 
 ```sql
-SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass('public.idx_event_store_guild_id');
+SELECT EXISTS (SELECT FROM pg_index
+    WHERE indexrelid = to_regclass('idx_event_store_guild_id')
+      AND indrelid = to_regclass('event_store') AND indisvalid AND indpred IS NULL
+      AND pg_get_indexdef(indexrelid) ~ ' USING btree [(]guild_id[,)]');
 ```
+
+`true` means that PostgreSQL can use the index, not that it always does. If it scans the
+table instead, the count is slower but right. A read that takes over 5 seconds fails, and
+the count is unknown.
 
 ## Daily channel counts
 

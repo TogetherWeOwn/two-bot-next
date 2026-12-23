@@ -2034,17 +2034,23 @@ The count is a suspicion. Do not queue a purge, delete data or change a time bec
 | 0 | 0 | No removal looks missed, and every table that a purge deletes from was read. The alert clears. |
 | No `count` | Absent | Unknown, never 0. An active alert stays active. |
 
-The count is unknown in these cases:
+The count is always unknown in these cases:
 
-- The bot is not connected, or a return is not written yet.
-- The check found a server for the first time. The removal can still be on its way.
-- A stored server ID is not a Discord ID.
+- The bot is not connected.
+- The read failed, for example because it took over 5 seconds. The line is
+  `retention_unqueued_failed`, and `job_consecutive_failures:retention_unqueued` fires
+  after three in a row.
+
+In these cases the check is incomplete. The count is then never 0. It is at least the
+number of servers that two checks confirmed, or unknown if there is none:
+
 - The line has the reason `event_store_not_indexed`. The check reads `event_store` only
-  with [an index that no migration builds](event-store.md#server-index). Until someone
-  builds it the count is never 0, so an alert that fired stays active after the purge is
-  queued. Read the log to see that the `count` is gone.
-- The read failed. The line is `retention_unqueued_failed`, and
-  `job_consecutive_failures:retention_unqueued` fires after three in a row.
+  with [a usable index that no migration builds](event-store.md#server-index). Until
+  someone builds it, an alert that fired stays active after the purge is queued. Read the
+  log to see that the `count` is gone.
+- The check found a server for the first time. The removal can still be on its way.
+- A return is not written yet.
+- A stored server ID is not a Discord ID.
 
 The first check runs about 8 minutes after a start and the next ones every 15 minutes. A
 restart forgets what was found, so a count takes about 23 minutes. No alert fires for a
