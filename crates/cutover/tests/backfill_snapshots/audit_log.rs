@@ -228,3 +228,207 @@ async fn audit_429_retry_after_pauses_without_losing_place() {
     assert_eq!(stored(&backfill).await, [&first[..], &[last]].concat());
     backfill.finish().await;
 }
+
+/// Audit snapshots leave out members who opted out or asked for deletion. Live audit capture
+/// keeps them until full erasure.
+mod member_privacy {
+    use super::*;
+    use two_bot_core::gateway_session::GatewaySession;
+    use two_bot_cutover::gateway_session::{GatewayCapture, GatewaySessionStore};
+    use two_bot_cutover::privacy::set_analytics_settings;
+    use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+
+    const LIVE: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
+    const OPTED_OUT: &str = "111111111111111111";
+    const RETURNED: &str = "122222222222222222";
+    const DELETION_PENDING: &str = "133333333333333333";
+    const DELETION_COMPLETED: &str = "144444444444444444";
+
+    /// An entry ID with its actor and target.
+    type Named<'a> = (String, &'a str, &'a str);
+
+    fn named_page(named: &[Named]) -> Reply {
+        let entries: Vec<_> = named
+            .iter()
+            .map(|(id, actor, target)| {
+                json!({"id": id, "action_type": 22, "user_id": actor, "target_id": target})
+            })
+            .collect();
+        page(json!({"audit_log_entries": entries}))
+    }
+
+    /// One entry between two uninvolved members, then each member as actor and as target.
+    fn each_as_actor_and_target<'a>(members: &[&'a str]) -> Vec<Named<'a>> {
+        let mut pairs = vec![(ACTOR, TARGET)];
+        for &member in members {
+            pairs.extend([(member, TARGET), (ACTOR, member)]);
+        }
+        let newest = now() - 60;
+        let named = |(age, (actor, target))| (id_at(newest - age), actor, target);
+        (0..).zip(pairs).map(named).collect()
+    }
+
+    fn ids(named: &[Named]) -> Vec<String> {
+        named.iter().map(|(id, ..)| id.clone()).collect()
+    }
+
+    async fn set_activity(backfill: &Backfill, enabled: bool) {
+        let db = CutoverDb::from_pool(backfill.pool.clone());
+        set_analytics_settings(&db, GUILD, true, enabled, true)
+            .await
+            .unwrap();
+    }
+
+    async fn erase(backfill: &Backfill, member: &str) {
+        let request = request_user_deletion(&backfill.pool, GUILD, member)
+            .await
+            .unwrap();
+        fulfill_user_deletion(&backfill.pool, &request)
+            .await
+            .unwrap();
+    }
+
+    /// Commit audit entries as the gateway does, one dispatch each.
+    async fn capture_live(backfill: &Backfill, first_sequence: u64, named: &[Named<'_>]) {
+        let store = GatewaySessionStore::new(backfill.pool.clone(), GUILD.to_owned(), 0);
+        for (sequence, (id, actor, target)) in (first_sequence..).zip(named) {
+            let session = GatewaySession {
+                session_id: "fixture".to_owned(),
+                sequence,
+                resume_url: "wss://gateway.discord.gg".to_owned(),
+                updated_at_ms: now() * 1_000,
+            };
+            let capture = GatewayCapture {
+                event_type: LIVE,
+                audit_log_entry_id: Some(id.clone()),
+                action_type: Some(22),
+                actor_id: Some((*actor).to_owned()),
+                target_id: Some((*target).to_owned()),
+                ..GatewayCapture::default()
+            };
+            store
+                .commit_dispatch_with_capture(&session, Default::default(), None, Some(capture))
+                .await
+                .unwrap();
+        }
+    }
+
+    async fn live(backfill: &Backfill) -> Vec<String> {
+        let mut ids = backfill.column(LIVE, "audit_log_entry_id").await;
+        ids.reverse();
+        ids
+    }
+
+    #[tokio::test]
+    async fn audit_snapshot_skips_actors_and_targets_with_an_opt_out_or_deletion_record() {
+        let members = [OPTED_OUT, RETURNED, DELETION_PENDING, DELETION_COMPLETED];
+        let named = each_as_actor_and_target(&members);
+
+        let unrestricted = Backfill::start(vec![named_page(&named)]).await;
+        unrestricted.snapshot(AUDIT_LOG).await.unwrap();
+        assert_eq!(stored(&unrestricted).await, ids(&named), "no records yet");
+        unrestricted.finish().await;
+
+        let backfill = Backfill::start(vec![named_page(&named)]).await;
+        backfill.opt_out(OPTED_OUT).await;
+        backfill.opt_out_and_return(RETURNED).await;
+        request_user_deletion(&backfill.pool, GUILD, DELETION_PENDING)
+            .await
+            .unwrap();
+        erase(&backfill, DELETION_COMPLETED).await;
+        // Message backfill admits what a member did after their deletion completed. Audit
+        // snapshots do not, so the entries here are newer than the completion.
+        sqlx::query(
+            "UPDATE retention_deletion_requests SET requested_at = now() - interval '2 days',
+                    completed_at = now() - interval '1 day' WHERE status = 'completed'",
+        )
+        .execute(&backfill.pool)
+        .await
+        .unwrap();
+        let statuses: Vec<(String, String)> = sqlx::query_as(
+            "SELECT user_id, status FROM retention_deletion_requests ORDER BY user_id",
+        )
+        .fetch_all(&backfill.pool)
+        .await
+        .unwrap();
+        let status = |member: &str, status: &str| (member.to_owned(), status.to_owned());
+        assert_eq!(
+            statuses,
+            [
+                status(DELETION_PENDING, "pending"),
+                status(DELETION_COMPLETED, "completed"),
+            ]
+        );
+
+        backfill.snapshot(AUDIT_LOG).await.unwrap();
+        assert_eq!(stored(&backfill).await, ids(&named[..1]));
+        backfill.finish().await;
+    }
+
+    #[tokio::test]
+    async fn opting_out_after_an_audit_snapshot_deletes_rows_naming_the_actor_or_target() {
+        let named = each_as_actor_and_target(&[OPTED_OUT]);
+        let backfill = Backfill::start(vec![named_page(&named), named_page(&named)]).await;
+        backfill.snapshot(AUDIT_LOG).await.unwrap();
+        assert_eq!(stored(&backfill).await, ids(&named));
+
+        backfill.opt_out(OPTED_OUT).await;
+        assert_eq!(stored(&backfill).await, ids(&named[..1]));
+        backfill.snapshot(AUDIT_LOG).await.unwrap();
+        assert_eq!(stored(&backfill).await, ids(&named[..1]), "they stay out");
+        backfill.finish().await;
+    }
+
+    #[tokio::test]
+    async fn audit_snapshot_needs_guild_activity_enabled() {
+        let named = each_as_actor_and_target(&[]);
+        let backfill = Backfill::start(vec![named_page(&named)]).await;
+        set_activity(&backfill, false).await;
+        assert!(backfill.snapshot(AUDIT_LOG).await.is_err());
+        assert!(backfill.discord.all().is_empty(), "Discord is not asked");
+        assert!(stored(&backfill).await.is_empty());
+
+        set_activity(&backfill, true).await;
+        backfill.snapshot(AUDIT_LOG).await.unwrap();
+        assert_eq!(stored(&backfill).await, ids(&named));
+        backfill.finish().await;
+    }
+
+    #[tokio::test]
+    async fn live_audit_capture_ignores_opt_out_and_activity_until_full_erasure() {
+        let named = each_as_actor_and_target(&[OPTED_OUT, DELETION_COMPLETED]);
+        let backfill = Backfill::start(vec![named_page(&named)]).await;
+        backfill.snapshot(AUDIT_LOG).await.unwrap();
+        capture_live(&backfill, 1, &named[..3]).await;
+        backfill.opt_out(OPTED_OUT).await;
+        assert_eq!(
+            live(&backfill).await,
+            ids(&named[..3]),
+            "opt-out keeps them"
+        );
+
+        set_activity(&backfill, false).await;
+        let newest = now() - 10;
+        let later = [
+            (id_at(newest), OPTED_OUT, TARGET),
+            (id_at(newest - 1), ACTOR, OPTED_OUT),
+        ];
+        capture_live(&backfill, 4, &later).await;
+        capture_live(&backfill, 6, &named[3..]).await;
+        let everything = [ids(&later), ids(&named)].concat();
+        assert_eq!(live(&backfill).await, everything);
+
+        erase(&backfill, OPTED_OUT).await;
+        let others = [ids(&named[..1]), ids(&named[3..])].concat();
+        assert_eq!(live(&backfill).await, others);
+        assert_eq!(stored(&backfill).await, others);
+        erase(&backfill, DELETION_COMPLETED).await;
+        assert_eq!(live(&backfill).await, ids(&named[..1]));
+        assert_eq!(stored(&backfill).await, ids(&named[..1]));
+
+        capture_live(&backfill, 8, &later).await;
+        let recaptured = [ids(&later), ids(&named[..1])].concat();
+        assert_eq!(live(&backfill).await, recaptured, "erasure is not a block");
+        backfill.finish().await;
+    }
+}
