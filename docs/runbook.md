@@ -2731,12 +2731,13 @@ The third table of the preflight gives the first deadline of each kind. It is 72
 A release or a rollback is allowed only if all of this is true:
 
 - `overdue` is 0 for `member_deletions` and `server_purges`. If it is not, the running build cannot finish that work. Find out why first.
+- `pending` is 0 for `server_purges`. A build with #3482 deletes a removed server's data only while it is connected to Discord. If the configured server has removed the bot, no build can connect after a restart, and the data stays past its 72 hours. The table does not say which server it is, so wait. The running build clears the row in its next pass, within 15 minutes.
 - `earliest` is at least 2 hours away. A production deploy takes about 15 minutes and the next retention pass up to 15 more. A fix has to pass CI before that. Transcripts that are overdue already and were reviewed in step 2 do not hold up a release, because only the release deletes them. Then use the earliest time in the other two rows. They do rule out a rollback by hand.
 - You can finish the rollback, the roll-forward, step 4 and one more retention pass before `earliest`.
 
 `late_returns` counts servers that came back after their 72 hours. Nothing is left to delete for them, so they do not hold up a release or a rollback. The next retention run of a build with #3482 records the alert and deletes the row. Do not delete it by hand. If the number stays above 0 after two passes, find out why.
 
-While an old build runs, its scheduled retention job goes on deleting members and removed servers. It does not depend on the [check for servers the bot left](#staging-check-for-servers-the-bot-left). That is a separate, read-only report for staging. An old build's report stops with `database shape unsupported` on this schema and says nothing about the queues. Watch these instead:
+While an old build runs, its scheduled retention job goes on deleting members and, once it is connected to Discord, removed servers. It does not depend on the [check for servers the bot left](#staging-check-for-servers-the-bot-left). That is a separate, read-only report for staging. An old build's report stops with `database shape unsupported` on this schema and says nothing about the queues. Watch these instead:
 
 - A `retention_run` line with `deletions_overdue` 0, within a minute of the start and then every 15 minutes.
 - [Pending deletion counts](#pending-deletion-counts), which work with both builds. Read them after the first pass, and then every hour with a new preflight.
@@ -2760,7 +2761,7 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### If the rollback is not allowed
 
-Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so deletions go on while the bot restarts. If it logs no `retention_run` line at all and `earliest` is less than 2 hours away, escalate to the Operator and Privacy & Legal. Do not move a deadline, and do not roll back to gain time.
+Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions go on while the bot restarts. Removed servers wait until Discord has listed the bot's servers, usually one more pass. If `guild_purges_unconfirmed` in the `retention_run` line stays above 0 for two passes, the bot cannot confirm that it left that server. Another restart or build does not change that, so escalate to the Operator and Privacy & Legal. If it logs no `retention_run` line at all and `earliest` is less than 2 hours away, escalate to the Operator and Privacy & Legal. Do not move a deadline, and do not roll back to gain time.
 
 There is an emergency stop for `backfill-metadata`, in all the forms above and in every build. It cannot cover every command. `backfill` and `backfill-messages` ignore it and go on reading. So it never replaces step 1, and it never makes a rollback allowed. Use it to limit the damage while an old build already runs and someone may still start a `backfill-metadata`. One that is running stops at its next page.
 
