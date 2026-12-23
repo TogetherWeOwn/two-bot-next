@@ -150,6 +150,10 @@ name = "raid-list"
 path = "src/bin/raid_list.rs"
 
 [[bin]]
+name = "privacy-opt-out"
+path = "src/bin/privacy_opt_out.rs"
+
+[[bin]]
 name = "raid-remove"
 path = "src/bin/raid_remove.rs"
 

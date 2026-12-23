@@ -264,6 +264,32 @@ suppression or writing a receipt. Replies use the service's explicit
 outcome, not a preflight read or a zero-row purge count. Assisted operator
 calls remain exempt from the member cooldown.
 
+### The next opt-out policy (off)
+
+`OPT_OUT_POLICY_EFFECTIVE_AT` holds the one instant from which `/privacy opt-out`
+follows the next policy. No environment sets it. Missing, invalid or not in UTC means
+off, and everything above applies unchanged. What counts is when the member sent the
+command. The instant does not divide stored data into old and new, and nothing is deleted
+because of it. No other `/privacy` command changes, and `/privacy delete` stays the same
+for everyone.
+
+From that instant a member who is not opted out yet gets two choices, privately:
+
+| Choice | What the bot does | The member's data |
+| --- | --- | --- |
+| Keep counting | Says that nothing changed and names `/privacy delete` | Unchanged. Counting goes on |
+| Ask for a review | Asks the server owner to decide, through `DISCORD_STAFF_ALERT_CHANNEL_ID` | Unchanged while the request is open and if it is declined. Counting goes on |
+| Ask for a review, but the message to the owner fails | Tells the member that nobody has the request yet | Unchanged. Counting goes on |
+
+- **No automatic decision.** Neither choice writes to the database, changes a role or
+  affects membership. Only a person can opt the member out, with the steps in
+  [Opt-out requests](runbook.md#opt-out-requests).
+- **Location.** The bot does not ask where the member lives or which right they mean. The
+  message to the owner says only who asked.
+- **Existing opt-outs.** A member who is opted out does not get the choices, and an old
+  message with them changes nothing. `privacy_opt_outs` stays the only source of who is
+  opted out.
+
 **Policy note (verified 2026-10-12):** the live Discord Developer Policy
 now lives on Discord's developer support help center (the old
 `discord.com/developers/docs/...` URL redirects there). A direct fetch

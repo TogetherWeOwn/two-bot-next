@@ -43,11 +43,11 @@ use crate::db_log::{db_class, discord_class};
 const MEMBER_SELF_SERVE_ACTOR: &str = "member:self-serve";
 
 /// Safe reply when the store fails — never leak sqlx internals to Discord.
-const STORE_FAILURE_REPLY: &str = "Privacy command failed; try again.";
+pub(crate) const STORE_FAILURE_REPLY: &str = "Privacy command failed; try again.";
 
-const GUILD_ONLY_REPLY: &str = "This command only works in a server.";
+pub(crate) const GUILD_ONLY_REPLY: &str = "This command only works in a server.";
 
-const UNKNOWN_MEMBER_REPLY: &str = "Could not identify you for this server; try again.";
+pub(crate) const UNKNOWN_MEMBER_REPLY: &str = "Could not identify you for this server; try again.";
 
 const USAGE_REPLY: &str = "Use `/privacy opt-out`, `/privacy opt-in`, `/privacy status`, `/privacy leaderboard-opt-out`, `/privacy leaderboard-opt-in`, `/privacy delete`, `/privacy deletion-status`, or `/privacy deletion-receipt`.";
 
@@ -68,7 +68,8 @@ const OPT_OUT_COOLDOWN_MINUTES: i32 = 10;
 const ANALYTICS_SCOPE_NOTICE: &str = "Analytics settings apply only to your analytics in this \
      server; server switches still apply, and moderation, safety and delivery records are unchanged.";
 
-const ALREADY_OPTED_OUT_REPLY: &str = "You are already opted out of analytics for this server. \
+pub(crate) const ALREADY_OPTED_OUT_REPLY: &str =
+    "You are already opted out of analytics for this server. \
      Your stored activity here was deleted and future activity will not be stored. \
      Analytics settings apply only to your analytics in this server; server switches still \
      apply, and moderation, safety and delivery records are unchanged. \
@@ -194,7 +195,11 @@ pub(crate) fn deletion_request_id(interaction: &Interaction) -> Option<&str> {
 }
 
 /// Complete the original ephemeral defer with `content`.
-async fn finish(executor: &ActionExecutor, interaction: &Interaction, content: impl AsRef<str>) {
+pub(crate) async fn finish(
+    executor: &ActionExecutor,
+    interaction: &Interaction,
+    content: impl AsRef<str>,
+) {
     if let Err(err) = executor
         .edit_interaction_response_with_blocked_retry(
             interaction.application_id.get(),
