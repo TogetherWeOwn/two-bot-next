@@ -8,7 +8,7 @@ use std::sync::{
     Mutex,
 };
 
-use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+use two_bot_core::backup::guild_config::{STAGING_BOT_APPLICATION_ID, TWO_STAGING_GUILD_ID};
 use two_bot_core::onboarding::TWO_GUILD_ID;
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
@@ -28,6 +28,7 @@ mod gaps;
 mod lost_session;
 mod restart;
 mod round_trips;
+mod safety;
 mod stays;
 mod two_leaves;
 
@@ -37,6 +38,10 @@ const REJOINED_AT: i64 = JOINED_AT + 60_000;
 const QUEUE_LIMIT: u64 = 32;
 const WELCOMES: &str = "/api/v10/channels/12/messages";
 const GOODBYES: &str = "/api/v10/channels/13/messages";
+/// May ban.
+const MODERATOR_ROLE: &str = "500000000000000077";
+/// May delete messages and time members out.
+const BOT_ROLE: &str = "500000000000000088";
 
 /// The server that the bot serves. `TWO_DEPLOY_ENV` names its role, as it does for
 /// the bot. Without a role it is some other server.
@@ -54,6 +59,8 @@ fn server() -> u64 {
 #[derive(Default)]
 struct World {
     here: HashMap<u64, i64>,
+    roles: HashMap<u64, &'static str>,
+    messages: HashMap<String, Value>,
     read_delay: Duration,
     post_delay: Duration,
     refuse_posts: bool,
@@ -65,9 +72,15 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
     if path.ends_with("/callback") {
         return ScriptedResponse::status(204);
     }
+    if request.method == "PATCH" && path.contains("/members/") {
+        return ScriptedResponse::json(200, json!({}));
+    }
     if request.method == "PATCH" {
         assert!(path.ends_with("/messages/@original"), "{path}");
         return ScriptedResponse::json(200, json!({"id":"98"}));
+    }
+    if request.method == "DELETE" {
+        return ScriptedResponse::status(204);
     }
     if request.method == "POST" {
         return if world.refuse_posts {
@@ -76,6 +89,15 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
             ScriptedResponse::json(201, json!({"id":"99"}))
         }
         .delayed(world.post_delay);
+    }
+    if path == "/users/@me" {
+        return ScriptedResponse::json(200, json!({"id":"999","bot":true,"username":"bot"}));
+    }
+    if path == "/applications/@me" {
+        return ScriptedResponse::json(200, json!({"id":STAGING_BOT_APPLICATION_ID}));
+    }
+    if let Some((_, id)) = path.split_once("/messages/") {
+        return ScriptedResponse::json(200, world.messages[id].clone());
     }
     if let Some(id) = path.strip_prefix("/channels/") {
         return ScriptedResponse::json(
@@ -86,23 +108,31 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
     let guild = path
         .strip_prefix(&format!("/guilds/{}", server()))
         .expect("only this server is read");
+    let role = |id: &str, permissions: &str, position: u8| json!({"id":id,"permissions":permissions,"position":position,"managed":false});
+    let roles = json!([
+        role(&server().to_string(), "3072", 0),
+        role(MODERATOR_ROLE, "4", 1),
+        role(BOT_ROLE, "1099511635968", 2)
+    ]);
     match guild {
-        "" => ScriptedResponse::json(200, json!({"id":server().to_string(),"owner_id":"888"})),
-        "/roles" => ScriptedResponse::json(
+        "" => ScriptedResponse::json(
             200,
-            json!([{"id":server().to_string(),"permissions":"3072"}]),
+            json!({"id":server().to_string(),"owner_id":"888","roles":roles}),
         ),
-        "/members/999" => {
-            ScriptedResponse::json(200, json!({"user":{"id":"999","bot":true},"roles":[]}))
-        }
+        "/roles" => ScriptedResponse::json(200, roles),
+        "/members/999" => ScriptedResponse::json(
+            200,
+            json!({"user":{"id":"999","bot":true},"roles":[BOT_ROLE]}),
+        ),
         _ => {
             let id = guild.strip_prefix("/members/").unwrap();
             match world.here.get(&id.parse().unwrap()) {
                 Some(joined_at) => {
                     let joined_at = (!world.hide_join_times).then(|| joined_at_wire(*joined_at));
+                    let roles = Vec::from_iter(world.roles.get(&id.parse().unwrap()));
                     ScriptedResponse::json(
                         200,
-                        json!({"user":{"id":id,"bot":false},"roles":[],"pending":false,
+                        json!({"user":{"id":id,"bot":false},"roles":roles,"pending":false,
                             "joined_at":joined_at}),
                     )
                 }
@@ -747,7 +777,7 @@ async fn erased_member_is_left_alone(running: bool) {
         let (_ws, runner) = if running {
             let (ws, runner) = bench.start().await;
             ws.send(resumed(4)).await;
-            // The next event would end this start, because the erasure ends its session.
+            // The next event would end this start, because of the erasure.
             restart::saved(&bench, 4).await;
             (ws, runner)
         } else {

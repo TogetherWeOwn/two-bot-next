@@ -12,15 +12,15 @@ use super::round_trips::{Backup, Kind};
 use super::*;
 
 /// An operator erases this member. [`MEMBER`] is the one who leaves.
-const ERASED: u64 = MEMBER + 1;
+pub(super) const ERASED: u64 = MEMBER + 1;
 /// They stay all the time.
-const STAYS: u64 = MEMBER + 2;
+pub(super) const STAYS: u64 = MEMBER + 2;
 /// The bot has never seen them before.
-const NEWCOMER: u64 = MEMBER + 3;
+pub(super) const NEWCOMER: u64 = MEMBER + 3;
 const OTHER_SERVER: &str = "200000000000000099";
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Pause {
+pub(super) enum Pause {
     /// The bot only restarts.
     Restart,
     Erasure,
@@ -29,12 +29,12 @@ enum Pause {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum Place {
+pub(super) enum Place {
     Same,
     Fresh,
 }
 
-const ERASURE_AND_BACKUPS: [Pause; 5] = [
+pub(super) const ERASURE_AND_BACKUPS: [Pause; 5] = [
     Pause::Erasure,
     Pause::BroughtBack(Kind::Archive, Place::Same),
     Pause::BroughtBack(Kind::Archive, Place::Fresh),
@@ -43,7 +43,7 @@ const ERASURE_AND_BACKUPS: [Pause; 5] = [
 ];
 
 impl Pause {
-    async fn happens(self, before: &Bench, after: &Bench) {
+    pub(super) async fn happens(self, before: &Bench, after: &Bench) {
         match self {
             Self::Restart => {}
             Self::Erasure => before.erase(ERASED).await,
@@ -66,21 +66,22 @@ impl Pause {
         }
     }
 
-    /// A backup does not say who opted out since, so it ends every proof.
+    /// After any other change to the record, nothing says that the bot saw every
+    /// member event since a join.
     fn keeps_proofs(self) -> bool {
-        matches!(self, Self::Restart | Self::Erasure)
+        self == Self::Restart
     }
 }
 
 /// The servers before and after the pause. They differ only if the record goes into
 /// a fresh database.
-struct Benches {
-    bench: Bench,
+pub(super) struct Benches {
+    pub(super) bench: Bench,
     lost: Option<Bench>,
 }
 
 impl Benches {
-    async fn new(pause: Pause) -> Self {
+    pub(super) async fn new(pause: Pause) -> Self {
         let fresh = matches!(pause, Pause::BroughtBack(_, Place::Fresh));
         Self {
             bench: Bench::new().await,
@@ -92,11 +93,11 @@ impl Benches {
         }
     }
 
-    fn before(&self) -> &Bench {
+    pub(super) fn before(&self) -> &Bench {
         self.lost.as_ref().unwrap_or(&self.bench)
     }
 
-    async fn finish(self, result: std::thread::Result<()>) {
+    pub(super) async fn finish(self, result: std::thread::Result<()>) {
         if let Some(lost) = self.lost {
             lost.finish(Ok(())).await;
         }
@@ -194,7 +195,7 @@ async fn flagged_as_inactive(bench: &Bench) -> Vec<u64> {
 }
 
 /// Everything that names the member, except the other server's rows.
-async fn mentions(bench: &Bench, member: u64) -> i64 {
+pub(super) async fn mentions(bench: &Bench, member: u64) -> i64 {
     sqlx::query_scalar(
         "SELECT (SELECT count(*) FROM members WHERE member_id = $1)
               + (SELECT count(*) FROM events WHERE member_id = $1)
@@ -208,7 +209,7 @@ async fn mentions(bench: &Bench, member: u64) -> i64 {
     .unwrap()
 }
 
-async fn join_and_wait(bench: &Bench, ws: &GatewayFixture, member: u64) {
+pub(super) async fn join_and_wait(bench: &Bench, ws: &GatewayFixture, member: u64) {
     let joined_at = now_millis_for_test() + 1;
     bench.world().here.insert(member, joined_at);
     let seq = bench.sequence().await + 1;
@@ -229,7 +230,7 @@ fn sent(bench: &Bench) -> (usize, usize) {
 }
 
 /// Three members join, use music and get their welcomes. Then the bot stops.
-async fn members_before_the_pause(bench: &Bench) {
+pub(super) async fn members_before_the_pause(bench: &Bench) {
     let (ws, runner) = bench.start().await;
     joins(bench, &ws).await;
     for member in [ERASED, STAYS] {
@@ -421,7 +422,7 @@ async fn onboarding_queue_newcomer_in_the_pause_is_left_alone() {
     }
 }
 
-fn message(seq: u64, member: u64) -> Value {
+pub(super) fn message(seq: u64, member: u64) -> Value {
     let id = seq + 500_000_000_000_000_000;
     json!({"op":0,"s":seq,"t":"MESSAGE_CREATE","d":{
         "id":id.to_string(),"channel_id":"12","guild_id":server().to_string(),"type":0,
@@ -514,7 +515,7 @@ async fn onboarding_queue_catch_up_that_is_cut_short_goes_on_at_the_next_start()
         let late = join(first + 1, ERASED, now_millis_for_test());
         let (ws, runner) = start_after(&bench, &[late]).await;
         assert_eq!(mentions(&bench, ERASED).await, 0);
-        assert_eq!(sent(&bench), (before.0, before.1 + 1));
+        assert_eq!(sent(&bench), before, "no proof of the stay");
         join_and_wait(&bench, &ws, ERASED).await;
         assert_eq!(
             sent(&bench).0,
@@ -555,7 +556,7 @@ async fn onboarding_queue_erasure_during_the_catch_up_begins_it_again() {
             assert_eq!(mentions(&bench, member).await, 0);
         }
         assert_eq!(on_record(&bench, MEMBER).await, gone());
-        assert_eq!(sent(&bench), (before.0, before.1 + 1));
+        assert_eq!(sent(&bench), before, "no proof of the stay");
         runner.stop().await;
     })
     .await;

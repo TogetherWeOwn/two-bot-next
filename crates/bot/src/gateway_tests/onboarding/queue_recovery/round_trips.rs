@@ -347,7 +347,7 @@ async fn onboarding_queue_round_trip_ends_the_proof_of_a_queued_welcome() {
 
 /// A backup also holds the gateway session. The member joined after it was made,
 /// opted out and opted in again, and the server lost all of that with its database.
-/// If the bot went on with the session, Discord would replay the join, and it would
+/// The bot goes on with the session, and Discord sends the join again. It must not
 /// look like a new one. Returns the welcomes and goodbyes of that stay from the time
 /// when the record is in a fresh database.
 async fn sent_after_a_fresh_start(kind: Kind) -> (usize, usize) {

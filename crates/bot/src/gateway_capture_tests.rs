@@ -171,8 +171,9 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .await
         .expect("apply erasure");
     assert!(rows().await.expect("read after erasure").is_empty());
-    // An erasure ends the saved session, so the bot starts again.
+    // The running bot stops at its next save after an erasure. This is the next start.
     let store = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 1);
+    store.load_for_boot().await.expect("read at the start");
     session.sequence += 1;
     commit(&store, &session).await;
     assert_eq!(rows().await.expect("read before opt-out").len(), 1);

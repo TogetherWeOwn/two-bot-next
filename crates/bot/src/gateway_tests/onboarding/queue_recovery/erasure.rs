@@ -1,6 +1,6 @@
 //! An operator erases a member. Discord may still hold events about them from
 //! before that, and nothing on record tells those from new ones. So the bot must
-//! not get them any more.
+//! pass over them.
 
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_core::onboarding::START_BUTTON_ID;
@@ -115,7 +115,7 @@ async fn onboarding_queue_rejoin_from_before_an_operator_erasure_sends_nothing()
 /// The operator should pause the bot first. If the bot runs on, it may already
 /// have the join.
 #[tokio::test]
-async fn onboarding_queue_operator_erasure_ends_the_session_of_a_running_bot() {
+async fn onboarding_queue_operator_erasure_stops_a_running_bot() {
     let bench = Bench::new().await;
     let result = bounded(async {
         let (ws, runner) = bench.start().await;
@@ -130,9 +130,9 @@ async fn onboarding_queue_operator_erasure_ends_the_session_of_a_running_bot() {
         }
         nothing_is_known_or_sent(&bench, "while the bot ran").await;
         let reason = failure(runner).await;
-        assert!(reason.contains("saved gateway session is gone"), "{reason}");
+        assert!(reason.contains("record changed from outside"), "{reason}");
         drop(ws);
-        assert!(bench.store().load().await.unwrap().is_none());
+        assert_eq!(bench.sequence().await, 2, "nothing refused is saved");
 
         let (ws, runner) = start_after(&bench, &[late]).await;
         nothing_is_known_or_sent(&bench, "after the restart").await;
