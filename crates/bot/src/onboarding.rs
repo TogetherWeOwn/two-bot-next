@@ -117,23 +117,17 @@ impl OnboardingJob {
         }
     }
 
-    /// [`Self::durable_payload`] with the start of the stay a welcome is for, or
-    /// the proven start of the stay that a goodbye ends. Versions that do not
-    /// know the fields ignore them.
+    /// [`Self::durable_payload`] with the start of the stay a welcome is for.
+    /// Versions that do not know the field ignore it.
     pub fn durable_payload_since(
         &self,
         joined_at: Option<Timestamp>,
     ) -> Result<String, serde_json::Error> {
-        let (job, field) = match self {
-            Self::Welcome { .. } => ("Welcome", "joined_at_ms"),
-            Self::Goodbye { .. } => ("Goodbye", "proven_join_ms"),
-            Self::Interaction(_) => return self.durable_payload(),
-        };
-        let Some(joined_at) = joined_at else {
+        let (Self::Welcome { .. }, Some(joined_at)) = (self, joined_at) else {
             return self.durable_payload();
         };
         let mut payload = serde_json::to_value(self)?;
-        payload[job][field] = (joined_at.as_micros() / 1000).into();
+        payload["Welcome"]["joined_at_ms"] = (joined_at.as_micros() / 1000).into();
         serde_json::to_string(&payload)
     }
 
@@ -169,8 +163,8 @@ enum FreshRecipient {
 }
 
 /// Discord has sent join times about 400 ms apart for one join
-/// (discord-api-docs issue 3377), so a difference of up to a second is the same
-/// stay.
+/// (discord-api-docs issue 3377), so in a proven stay a difference of up to a
+/// second is the same join.
 const SAME_STAY_MS: i64 = 1000;
 
 /// The queue row a job came from.
@@ -178,8 +172,8 @@ struct QueueRow {
     id: i64,
     /// Start of the stay a welcome is for. Versions before this one left it out.
     joined_at_ms: Option<i64>,
-    /// Start of the stay that a goodbye ends, if the bot could prove it when the
-    /// member left.
+    /// Start of the stay that a goodbye ends, if it was proven when the member
+    /// left. See [`QueuedMember::stay_proven`].
     proven_join_ms: Option<i64>,
     /// When the bot got the leave that a goodbye is for.
     left_at_ms: Option<i64>,
@@ -204,27 +198,23 @@ impl QueueRow {
             .is_some_and(|began| began.elapsed() >= DRAIN_SEND_MAX)
     }
 
-    /// Whether this welcome is for the stay that began at `live`, as far as the
-    /// member read said, and the bot recorded the join that began it. A later stay
-    /// has a row of its own, and a stay from before a deletion gets no welcome
-    /// after it.
+    /// Whether this welcome is for the stay that the member is in, and the bot saw
+    /// the join that began it. Discord says that with the same join time (`live`).
+    /// If it gives another one or none, the stay has to be proven. A later stay has
+    /// a row of its own, and a stay from before a deletion gets no welcome after it.
     fn is_for_the_current_stay(&self, live: Option<i64>, member: &QueuedMember) -> bool {
         let Some(recorded) = member.joined_at_ms else {
             return false;
         };
-        // A join without a time is recorded at the time it was received, which
-        // says nothing about a deletion before that.
-        let predates = |deleted| live.or(self.joined_at_ms).is_none_or(|at| at <= deleted);
-        if member.leaves_later
-            || member.left_at_ms.is_some()
-            || member.deleted_at_ms.is_some_and(predates)
-        {
-            return false;
-        }
-        [live, self.joined_at_ms]
-            .into_iter()
-            .flatten()
-            .all(|began| (began - recorded).abs() <= SAME_STAY_MS)
+        let same_join = |began: i64| {
+            began == recorded || (member.stay_proven && (began - recorded).abs() <= SAME_STAY_MS)
+        };
+        let began = live.unwrap_or(recorded);
+        !member.leaves_later
+            && member.left_at_ms.is_none()
+            && live.map_or(member.stay_proven, same_join)
+            && self.joined_at_ms.is_none_or(same_join)
+            && member.deleted_at_ms.is_none_or(|deleted| began > deleted)
     }
 
     fn withheld(&self, reason: &str) {
@@ -236,33 +226,23 @@ impl QueueRow {
     }
 }
 
-/// A goodbye goes out only while a join that the bot saw is on record. After a
-/// deletion its leave has to be on record too, and the stay has to be proven to
-/// have begun after the deletion. An opt-out removes the record, and opting in
-/// again does not bring it back.
+/// A goodbye names the member only if their stay was proven when they left, and
+/// that join and that leave are still on record. An erasure and an opt-out remove
+/// both, and a later stay replaces them. A member list proves nothing, because it
+/// does not say what happened to an earlier record.
 fn goodbye_stands(row: &QueueRow, member: &QueuedMember) -> bool {
-    member.joined_at_ms.is_some()
-        && member.deleted_at_ms.is_none_or(|deleted| {
-            member.left_at_ms == row.left_at_ms
-                && row.proven_join_ms.is_some_and(|joined| joined > deleted)
-        })
+    row.proven_join_ms.is_some_and(|joined| {
+        member.joined_at_ms == Some(joined)
+            && member.left_at_ms == row.left_at_ms
+            && member.deleted_at_ms.is_none_or(|deleted| joined > deleted)
+    })
 }
 
-/// Whether the member began another stay after the one that this goodbye is for.
-/// `live` is their member document, if they are in the server now.
-fn is_back(
-    joined_at_ms: Option<i64>,
-    live: Option<&serde_json::Value>,
-    member: &QueuedMember,
-) -> bool {
-    let recorded = |left| {
-        member
-            .joined_at_ms
-            .filter(|_| member.left_at_ms.is_some() == left)
-    };
-    let ended = joined_at_ms.or(recorded(true));
-    live.and_then(|body| joined_at(body).or(recorded(false)))
-        .is_some_and(|began| ended.is_none_or(|ended| began - ended > SAME_STAY_MS))
+/// Whether the member may be in another stay than the one that began at `ended`.
+/// `live` is their member document, if Discord still finds them. It can lag behind
+/// the leave.
+fn may_be_back(ended: Option<i64>, live: Option<&serde_json::Value>) -> bool {
+    live.is_some_and(|body| joined_at(body).is_none_or(|began| Some(began) != ended))
 }
 
 /// Parse one strict member document. Missing `bot` or `pending` means false
@@ -819,7 +799,7 @@ impl OnboardingRuntime {
                             .await
                             .map_err(|_| RuntimeError::Store)?;
                         if !self
-                            .may_say_goodbye(row.as_ref(), member_id, joined_at_ms, live.as_ref())
+                            .may_say_goodbye(row.as_ref(), member_id, live.as_ref())
                             .await?
                             || !self.may_send(row.as_ref()).await?
                         {
@@ -917,7 +897,6 @@ impl OnboardingRuntime {
         &self,
         row: Option<&QueueRow>,
         member_id: Option<u64>,
-        joined_at_ms: Option<i64>,
         live: Option<&serde_json::Value>,
     ) -> Result<bool, RuntimeError> {
         let Some(row) = row else { return Ok(true) };
@@ -927,9 +906,9 @@ impl OnboardingRuntime {
         };
         let member = self.queued_member(row, member_id).await?;
         let reason = if !goodbye_stands(row, &member) {
-            "the member may have been deleted since"
-        } else if is_back(joined_at_ms, live, &member) {
-            "the member is back"
+            "no proof of the stay that ended"
+        } else if may_be_back(row.proven_join_ms, live) {
+            "the member may be back"
         } else {
             return Ok(true);
         };
@@ -1883,6 +1862,10 @@ mod tests {
             joined_at_ms: Some(T),
             ..Default::default()
         };
+        let proven = QueuedMember {
+            stay_proven: true,
+            ..known
+        };
         let no_record = QueuedMember::default();
         let left = QueuedMember {
             left_at_ms: Some(T + 1000),
@@ -1890,16 +1873,20 @@ mod tests {
         };
         for (case, own, live, member, sends) in [
             ("dated", Some(T), Some(T), known, true),
-            ("dated, 0.4 s apart", Some(T), Some(T + 400), known, true),
+            ("dated, 0.4 s apart", Some(T), Some(T + 400), known, false),
+            ("proven, 0.4 s apart", Some(T), Some(T + 400), proven, true),
+            ("proven, rejoined", Some(T), Some(T + 2000), proven, false),
             ("dated, rejoined", Some(T), Some(T + 2000), known, false),
-            ("dated, live date missing", Some(T), None, known, true),
+            ("dated, live date missing", Some(T), None, known, false),
+            ("proven, live date missing", Some(T), None, proven, true),
             ("dated, no record", Some(T), Some(T), no_record, false),
             ("dated, old leave", Some(LATER), Some(LATER), left, false),
             ("dated, old join", Some(LATER), Some(LATER), known, false),
             ("undated", None, Some(T), known, true),
             ("undated, rejoined", None, Some(T + 2000), known, false),
             ("undated, left", None, Some(T), left, false),
-            ("undated, live date missing", None, None, known, true),
+            ("undated, live date missing", None, None, known, false),
+            ("proven, no other date", None, None, proven, true),
             ("undated, no record", None, Some(T), no_record, false),
             ("no date anywhere", None, None, no_record, false),
         ] {
@@ -1926,9 +1913,63 @@ mod tests {
             );
             assert_eq!(
                 row.is_for_the_current_stay(live, &deleted_at(T - 9001)),
-                sends && live.or(own).is_some(),
+                sends,
                 "{case}: the stay began after the deletion"
             );
+        }
+    }
+
+    /// The proven stay began at 1000 and ended at 5000.
+    #[test]
+    fn goodbye_needs_the_proven_stay_on_record() {
+        let row = |proven_join_ms| QueueRow {
+            id: 1,
+            joined_at_ms: None,
+            proven_join_ms,
+            left_at_ms: Some(5000),
+            drain_began: DrainBegan::default(),
+        };
+        let record = QueuedMember {
+            joined_at_ms: Some(1000),
+            left_at_ms: Some(5000),
+            ..Default::default()
+        };
+        let deleted_at = |at| QueuedMember {
+            deleted_at_ms: Some(at),
+            ..record
+        };
+        for (case, proven, member, stands) in [
+            ("proven", Some(1000), record, true),
+            ("not proven", None, record, false),
+            ("another join is proven", Some(1001), record, false),
+            ("no record", Some(1000), QueuedMember::default(), false),
+            ("deleted before", Some(1000), deleted_at(999), true),
+            ("deleted as they join", Some(1000), deleted_at(1000), false),
+            ("deleted after", Some(1000), deleted_at(1001), false),
+        ] {
+            assert_eq!(goodbye_stands(&row(proven), &member), stands, "{case}");
+        }
+        for left_at_ms in [None, Some(5001)] {
+            let member = QueuedMember {
+                left_at_ms,
+                ..record
+            };
+            assert!(!goodbye_stands(&row(Some(1000)), &member), "{left_at_ms:?}");
+        }
+    }
+
+    #[test]
+    fn member_whom_discord_still_finds_may_be_back() {
+        let since = |at| serde_json::json!({ "joined_at": at });
+        let ended = Some(1_790_780_400_000);
+        for (live, back) in [
+            (None, false),
+            (Some(since(Some("2026-09-30T15:00:00.000000+00:00"))), false),
+            (Some(since(Some("2026-09-30T15:00:00.400000+00:00"))), true),
+            (Some(since(Some("2026-09-30T16:00:00.000000+00:00"))), true),
+            (Some(since(None)), true),
+        ] {
+            assert_eq!(may_be_back(ended, live.as_ref()), back, "{live:?}");
         }
     }
 

@@ -86,6 +86,8 @@ pub struct QueuedMember {
     /// opt-out deletes it, so a join that is here came after them.
     pub joined_at_ms: Option<i64>,
     pub left_at_ms: Option<i64>,
+    /// Discord gave that time, and the bot has missed no member event since.
+    pub stay_proven: bool,
     /// A goodbye for the same member waits behind the job.
     pub leaves_later: bool,
     /// When the bot last carried out a deletion they requested.
@@ -103,6 +105,10 @@ pub async fn queued_member(
                      THEN (extract(epoch FROM joined_at) * 1000)::bigint
                 END AS joined_at_ms,
                 (extract(epoch FROM left_at) * 1000)::bigint AS left_at_ms,
+                stay_proven IS TRUE AND EXISTS (
+                    SELECT FROM gateway_sessions
+                    WHERE guild_id = $2 AND verified_checkpoint = session_id || ':' || seq
+                ) AS stay_proven,
                 EXISTS (
                     SELECT FROM gateway_onboarding_jobs
                     WHERE guild_id = $2 AND id > $1 AND state IN ('pending', 'running', 'failed')

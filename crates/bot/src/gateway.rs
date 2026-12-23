@@ -243,7 +243,8 @@ pub async fn load_boot_session(
                 record_resume_endpoint_policy_refusal(decision, configured.as_deref());
                 Ok(None)
             }
-            BootAction::Identify => Ok(None),
+            // The new session does not bring what the old one missed.
+            BootAction::Identify => store.unverify().await.map(|()| None),
         }
     })
     .await
@@ -1537,9 +1538,6 @@ fn apply_dispatch<I: InviteSource>(
         joined_at = match &dispatch.event {
             Event::MemberAdd(member) => member.joined_at,
             Event::MemberUpdate(member) => member.joined_at,
-            Event::MemberRemove(member) => pipeline
-                .shared_cache()
-                .proven_join(member.guild_id.get(), member.user.id.get()),
             _ => None,
         };
         if let Event::MemberAdd(member) = &dispatch.event {

@@ -603,24 +603,6 @@ impl SharedCache {
         (snapshot.voice_generation == snapshots.voice_generation).then(|| read(&self.inner))
     }
 
-    /// When this member's stay began, if the bot has missed no member event
-    /// since it learned that. A process that resumed its session has no full
-    /// guild snapshot. For it, only a known gap counts.
-    pub fn proven_join(&self, guild: Snowflake, member: Snowflake) -> Option<Timestamp> {
-        let snapshots = self.complete_guilds.read().expect("cache snapshot fence");
-        let snapshot = snapshots.guilds.get(&guild);
-        if snapshot.map_or(0, |snapshot| snapshot.voice_generation) != snapshots.voice_generation {
-            return None;
-        }
-        let (guild, member) = (guild_id_key(guild), user_id_key(member));
-        // Twilight can keep a member that a later snapshot left out. Only the
-        // set of the guild's members starts again with every snapshot.
-        if !self.inner.guild_members(guild)?.contains(&member) {
-            return None;
-        }
-        self.inner.member(guild, member)?.joined_at()
-    }
-
     /// Read the epoch under the same fence as the roster it qualifies.
     pub(crate) fn with_guild_policy_snapshot<T>(
         &self,
@@ -1457,41 +1439,6 @@ mod tests {
             Some(42)
         );
         assert!(cache.complete_guilds.try_write().is_ok());
-    }
-
-    #[test]
-    fn a_remembered_join_is_proof_until_member_events_may_be_missing() {
-        let join = |joined_at: &str| {
-            Event::MemberAdd(Box::new(
-                serde_json::from_value(serde_json::json!({
-                    "guild_id": GUILD.to_string(),
-                    "user": {
-                        "id": "1", "username": "fixture-member",
-                        "discriminator": "0", "bot": false
-                    },
-                    "roles": [], "deaf": false, "mute": false, "flags": 0,
-                    "joined_at": joined_at
-                }))
-                .expect("member add fixture"),
-            ))
-        };
-        let (first, second) = ("2026-10-19T12:00:00+00:00", "2026-10-19T13:00:00+00:00");
-        let time = |at: &str| Some(Timestamp::parse(at).expect("fixture time"));
-        let cache = SharedCache::default();
-
-        cache.update(&join(first));
-        assert_eq!(cache.proven_join(GUILD, 1), time(first), "after a resume");
-        assert_eq!(cache.proven_join(GUILD, 2), None, "somebody else");
-        cache.break_voice_continuity();
-        assert_eq!(cache.proven_join(GUILD, 1), None, "after a gap");
-
-        cache.update(&lifecycle_available_guild());
-        cache.confirm_voice_snapshot(GUILD, cache.voice_generation());
-        assert_eq!(cache.proven_join(GUILD, 1), None, "not in the snapshot");
-        cache.update(&join(second));
-        assert_eq!(cache.proven_join(GUILD, 1), time(second), "seen since");
-        cache.break_voice_continuity();
-        assert_eq!(cache.proven_join(GUILD, 1), None, "after another gap");
     }
 
     #[test]
