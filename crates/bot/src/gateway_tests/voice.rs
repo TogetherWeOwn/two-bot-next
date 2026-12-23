@@ -288,10 +288,12 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     ));
     let state = Arc::new(RwLock::new(GatewayState::Armed));
     let sink = rooms_enabled.then(|| voice.clone() as Arc<dyn VoiceEventSink>);
+    let shard_state = crate::gateway::ShardState::from(state.clone());
+    let fact_capture = Arc::clone(&shard_state.fact_capture);
     let runner = tokio::spawn(run_shard(
         shard,
         pipeline.clone(),
-        state.clone(),
+        shard_state,
         db.store.clone(),
         None,
         None,
@@ -320,6 +322,11 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         return;
     }
     assert_eq!(mock.authentication().await["op"], 2);
+    // The resumed session is closed and the new one is not open yet. Nothing
+    // shows that an event from now would arrive, so capture starts over.
+    let reopening = two_bot_core::funnel::now_millis_for_test();
+    let resumed = fact_capture.since_ms().expect("replay received");
+    assert!(resumed <= reopening);
     let saved = db.store.load().await.unwrap().unwrap();
     assert_eq!(
         (saved.session_id.as_str(), saved.sequence),
@@ -361,6 +368,7 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         "voice-session"
     );
     wait_connected(&state).await;
+    assert!(fact_capture.since_ms().expect("fresh session") >= reopening);
     assert_eq!(cache.voice_generation(), u64::from(gap));
     assert_eq!(
         cache.with_continuous_voice_snapshot(VOICE_GUILD_ID, |_| ()),
