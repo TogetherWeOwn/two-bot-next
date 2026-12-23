@@ -124,8 +124,8 @@ async fn a_page_with_a_user_of_another_event_is_refused() {
     let backfill = Backfill::start(vec![page(json!([own, other])), page(json!([own]))]).await;
 
     assert!(backfill.snapshot(EVENT_USERS).await.is_err());
-    let stored = backfill.column(EVENT_USER, "user_id").await;
-    assert_eq!(stored, [""; 0], "nothing from the refused page is stored");
+    let stored = backfill.rows(EVENT_USER, "id").await;
+    assert!(stored.is_empty(), "nothing from the refused page is stored");
 
     assert_eq!(backfill.snapshot(EVENT_USERS).await, Ok(None));
     let stored = backfill.column(EVENT_USER, "user_id").await;
