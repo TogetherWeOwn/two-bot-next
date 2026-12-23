@@ -3002,7 +3002,7 @@ No one needs to read a ticket to settle its period, and neither does the bot. If
 
 A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails, the [rollback job](production-deploy.md#recovery) can put back the Worker version and the container image that served before, without asking anyone. That is an old build, and the migration stays. The job does not recover from every failure, so check what production serves after a failed deploy. A release that adds `0514` may therefore go out only while a rollback would be safe.
 
-Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead.
+Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead. For this merge only, the list and the written confirmations in step 1 [may wait until Tickets goes live](#what-may-wait-until-tickets-goes-live).
 
 The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, the release record has to show all three of these:
 
@@ -3066,6 +3066,38 @@ History is suspended only if all of this is true. Any other output, an error or 
 - `last_history_page` in the preflight below is older than the moment you suspended history. A newer time means that something still runs. An old time does not prove that nothing does, because previews and snapshots do not change it.
 
 If one of these is missing, the suspension is not assured and the rollback is not allowed.
+
+#### What may wait until Tickets goes live
+
+Production refuses Tickets. While it also has no ticket and no transcript, there is no ticket channel that a history command could read. So for the merge of the release that adds `0514`, three things from step 1 may wait: the list of machines and people with its second reader, the written confirmations, and the `pgrep` check on that list. The [Release Reviewer](https://github.com/TogetherWeOwn/two-bot-next/pull/3489#issuecomment-8008569212) and Privacy & Legal agreed to this. The rest of step 1 stays. The Operator still stops every history command they know of. A rollback by hand always needs all of step 1.
+
+[#3489](https://github.com/TogetherWeOwn/two-bot-next/pull/3489) merged this way on 23 December 2026. So these three things are still owed before Tickets goes live.
+
+This holds only if all of these are true right before the merge and stay true until step 4 is done:
+
+- **The live identity stays the same.** Nobody changes the bot application or the server ID that production uses. With the staging pair, the bot allows every feature, Tickets too. At every start the bot logs both IDs with `live activation refused` and the capability `tickets`.
+- **The serving build and the proposed build both refuse Tickets.** The serving build is the `build_revision` of `/readyz`. The proposed build is the tree that `git merge-tree --write-tree origin/main <release head>` prints after a fresh `git fetch origin`. For both, this prints the list of what live may use, and `Tickets` is not in it. No output proves nothing.
+
+  ```sh
+  git show <commit or tree>:crates/core/src/activation.rs |
+    awk '/^pub const LIVE_CLEARED_CAPABILITIES/ { list = 1 } list { print } list && /;$/ { exit }'
+  ```
+
+- **Both ticket tables are empty.** This runs the preflight of step 2 and counts all rows of both tables in the same read-only snapshot. `all_tickets` and `all_transcripts` have to be 0, and `as_of` has to be less than 10 minutes old when you merge. Use this command for the preflight in step 4 too.
+
+  ```sh
+  awk '/^ROLLBACK;$/ { print "SELECT (SELECT count(*) FROM public.tickets) AS all_tickets, (SELECT count(*) FROM public.ticket_transcripts) AS all_transcripts;" } { print }' sql/ticket_transcript_preflight.sql |
+    PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f -
+  ```
+
+- **The workflow stays disabled and drained.** Both checks in step 1 pass right before the merge. Nobody turns the workflow on before step 4 allows it.
+- **Nobody imports, restores or writes data in production by hand.** That covers `rollback-delta import`, a restore from a backup and SQL that changes data. The emergency stop [below](#if-the-rollback-is-not-allowed) is such a write as well, so using it ends this exception.
+
+If one of these is missing, unreadable or not 0 before the merge, all of step 1 applies before the merge. If that happens after the merge, do all of step 1 before you go on with step 4.
+
+The release record names this exception, links both agreements, and holds each output with its time in UTC and the name of who ran it. Steps 2 to 4, `V12_EFFECTIVE_AT` and every deadline stay as they are.
+
+Before a change adds `Tickets` to `LIVE_CLEARED_CAPABILITIES`, do all of step 1, with the list and every confirmation, and start history again as in step 4. The release record also has to show that the fix for [#3557](https://github.com/TogetherWeOwn/two-bot-next/issues/3557) is on `main` and verified.
 
 #### 2. Take a fresh preflight
 

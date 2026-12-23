@@ -29,6 +29,8 @@ A feature turns on only when every layer agrees. Each layer can only narrow.
 Live-cleared: `self_roles`, `mod_preflight`, `lfg_pilot`.
 Live-refused: `announcements`, `automations`, `automod`, `moderation`, `tickets`, `rank_heal`.
 
+Before `tickets` is cleared, finish [what waited for it](runbook.md#what-may-wait-until-tickets-goes-live).
+
 ## Jobs
 
 Fence: a capability name, `staging-guild` for the allowlist, or `none`. The last
