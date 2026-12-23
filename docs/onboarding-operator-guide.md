@@ -320,9 +320,10 @@ While the bot runs, the member list that Discord sent can prove the stay. After 
 restart only `members.stay_proven` can. It is true from the join on, and a restart
 that resumes the gateway session keeps it. These end it:
 
-- A new gateway session. The bot also starts one after each resumed start if voice
-  rooms, `/music` or live snapshots for the website are on. So a member who joined
-  before one restart and leaves during the next one gets no goodbye.
+- A new gateway session. The bot starts one after each `erase-member` in the server.
+  It also starts one after each resumed start if voice rooms, `/music` or live
+  snapshots for the website are on. So a member who joined before one restart and
+  leaves during the next one gets no goodbye.
 - A gap in the sequence numbers, or Discord reporting that the server is
   unavailable.
 - An erasure or an opt-out. Opting in again does not bring the proof back.
@@ -354,14 +355,31 @@ bot checks that the gateway is paused.
   starts first, it completes them without a message, because the member's record is
   gone.
 - Discord can deliver a join or leave late. It keeps the event while the gateway is
-  paused and delivers it on the next start. After `erase-member`, nothing tells one
-  from before the erasure from a new one: it is recorded and can bring a message and
-  a prompt marker. After a completed `/privacy delete` request the bot compares the
-  time of the join with the time of the deletion and sends nothing for an older stay.
-  A goodbye also needs [proof](#goodbyes-after-a-deletion) of that join.
-- `erase-member` leaves no such time. It also deletes the member's own completed
-  request, and the comparison ends with it. If the member asked with
-  `/privacy delete`, let that request complete and do not run the command as well.
+  paused, and delivers it when the bot resumes its session. After a completed
+  `/privacy delete` request the bot compares the time of the join with the time of
+  the deletion and sends nothing for an older stay. A goodbye also needs
+  [proof](#goodbyes-after-a-deletion) of that join.
+- `erase-member` leaves nothing to compare with. It also deletes the member's own
+  completed request. So it ends the saved gateway session of the server in the same
+  transaction. The next start begins a new session, and Discord delivers nothing from
+  before it.
+- This also costs other members of the server. What Discord still held for the old
+  session is lost. A member who joined in the pause gets no automatic welcome, unless
+  the bot sees them accept the rules later. They can open the picker themselves. A
+  member who left in the pause gets no goodbye, and the bot does not record the
+  leave. Keep the pause short.
+- If the bot runs during the erasure, its next save stops it with
+  `saved gateway session is gone; checkpoint unchanged`. It stores nothing from the
+  old session and begins a new one when it starts again.
+- What an erased member does after the erasure is a new event, also if they never
+  left. If they accept the rules, they get the welcome. If they leave, the goodbye
+  names them.
+- A restore or a rollback import can bring the old session back. Repeat the erasure
+  before the gateway starts, as [the privacy guide](privacy.md) says for restored
+  records.
+- Versions before this one leave the session in place, and save it again if they run
+  during the erasure. Run the command again with this version before its gateway
+  starts.
 
 ### Rollback
 
@@ -372,7 +390,7 @@ these checks:
   and a goodbye that does not say who left.
 - They send a message for a member whose record is absent, also after an erasure.
 - They send an uncertain message again, and record no marker for it.
-- Their erasures leave the member's queue rows in place.
+- Their erasures leave the member's queue rows and the saved gateway session in place.
 - They end the [proof](#goodbyes-after-a-deletion) of every stay. After you return to
   this version, only new joins get one.
 
