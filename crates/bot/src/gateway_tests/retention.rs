@@ -798,6 +798,9 @@ mod returns {
         a_full_list_after_an_overdue_alert_cancels_and_deletes_nothing
         a_slow_answer_does_not_stop_a_start
         slow_answers_hold_up_no_other_work
+        a_removal_that_never_arrived_is_counted_on_the_second_look
+        a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first
+        a_replayed_removal_is_queued_and_not_counted
     }
 
     /// One bot process: a gateway, and the retention job that runs beside it.
@@ -857,9 +860,25 @@ mod returns {
             assert!(looks.into_inner() > 1, "the run reached its last check");
         }
 
+        /// Look once for servers with data and no queued purge that the bot is not in, and
+        /// return what the bot reports. `None` is unknown.
+        async fn unqueued(&self, pool: &PgPool) -> Option<u64> {
+            self.retention(pool).await;
+            unqueued_servers()
+        }
+
         fn confirms(&self, guild: &str) -> bool {
             self.0.confirmed_absent(&[guild.to_owned()]).contains(guild)
         }
+    }
+
+    fn unqueued_servers() -> Option<u64> {
+        let metrics = two_bot_core::metrics::global().render(None);
+        let value = |line: &str| {
+            let value = line.strip_prefix("two_bot_retention_unqueued_servers ")?;
+            Some(value.parse().unwrap())
+        };
+        metrics.lines().find_map(value)
     }
 
     fn at(packet: Value, guild: &str) -> Value {
@@ -2143,6 +2162,107 @@ mod returns {
         assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (0, 0));
         let metrics = two_bot_core::metrics::global().render(None);
         assert!(metrics.contains("\ntwo_bot_retention_guild_purges_overdue 1\n"));
+        stop(gateway, peer, db).await;
+    }
+
+    /// A bot that is in `guild` and in [`BYSTANDER`], and has data of both.
+    async fn in_two_servers(pool: &PgPool, guild: &str) -> (Process, RunningGateway, Peer) {
+        for joined in [guild, BYSTANDER] {
+            seed(pool, joined).await;
+        }
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        peer.authentication().await;
+        peer.send(ready_in(&peer, "session", &[guild, BYSTANDER]))
+            .await;
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        (process, gateway, peer)
+    }
+
+    async fn stop_bot(gateway: RunningGateway, peer: Peer) {
+        stop_runner(gateway.stop, gateway.task).await;
+        peer.close().await;
+    }
+
+    /// The bot is removed while it is down and Discord never says so. The count is all
+    /// that shows it, and it changes nothing.
+    async fn a_removal_that_never_arrived_is_counted_on_the_second_look(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        let (process, gateway, peer) = in_two_servers(pool, guild).await;
+        assert_eq!(process.unqueued(pool).await, Some(0));
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        assert_eq!(
+            process.unqueued(pool).await,
+            None,
+            "one look proves nothing"
+        );
+        for _ in 0..2 {
+            assert_eq!(process.unqueued(pool).await, Some(1));
+        }
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        assert_eq!(rows(pool, BYSTANDER).await, 3);
+
+        peer.send(at(create(2, false), guild)).await;
+        wait_sequence(&gateway.store, 2).await;
+        assert_eq!(process.unqueued(pool).await, Some(0), "it is back");
+        stop(gateway, peer, db).await;
+    }
+
+    /// The first removal and the return after it arrive, and the return leaves a note in
+    /// the queue. The second removal does not arrive.
+    async fn a_second_removal_that_never_arrived_is_counted_beside_the_note_of_the_first(
+        guild: &str,
+    ) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        let (process, gateway, peer) = in_two_servers(pool, guild).await;
+        peer.send(at(delete(3, None), guild)).await;
+        wait_sequence(&gateway.store, 3).await;
+        assert_eq!(queued_ids(pool).await, [guild]);
+        assert_eq!(process.0.absent_from(guild), Some(true));
+        peer.send(at(create(4, false), guild)).await;
+        wait_sequence(&gateway.store, 4).await;
+        stop_bot(gateway, peer).await;
+
+        let (process, gateway, peer) = restart(pool, &[BYSTANDER]).await;
+        let notes: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM retention_guild_purge_queue
+             WHERE starts_with(guild_id, 'returned:')",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!((notes, queue(pool).await.len()), (1, 0));
+        assert_eq!(process.unqueued(pool).await, None);
+        assert_eq!(process.unqueued(pool).await, Some(1));
+        assert_eq!((rows(pool, guild).await, queue(pool).await.len()), (3, 0));
+        stop(gateway, peer, db).await;
+    }
+
+    /// The bot is removed while it is down, and Discord says so when it resumes.
+    async fn a_replayed_removal_is_queued_and_not_counted(guild: &str) {
+        let Some(db) = database().await else { return };
+        let pool = db.pool();
+        let (_, gateway, peer) = in_two_servers(pool, guild).await;
+        stop_bot(gateway, peer).await;
+
+        let (process, mut peer) = (Process::new(), Peer::new().await);
+        let gateway = process.connect(pool, &peer).await;
+        assert_eq!(peer.authentication().await["op"], 6);
+        peer.send(at(delete(3, None), guild)).await;
+        peer.send(json!({"op":0,"s":4,"t":"RESUMED","d":{}})).await;
+        assert_eq!(peer.authentication().await["op"], 2);
+        assert_eq!(queued_ids(pool).await, [guild]);
+        assert_eq!(process.unqueued(pool).await, None, "no READY yet");
+        peer.send(ready_in(&peer, "restarted", &[BYSTANDER])).await;
+        wait_sequence(&gateway.store, 1).await;
+        for _ in 0..2 {
+            assert_eq!(process.unqueued(pool).await, Some(0));
+        }
         stop(gateway, peer, db).await;
     }
 }
