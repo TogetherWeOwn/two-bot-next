@@ -1259,9 +1259,9 @@ impl GatewaySessionStore {
         .await?;
         for (job_id, member, at) in uncertain {
             let known = queued_member(&mut *tx, job_id, &self.guild_id, &member).await?;
-            if known.joined_at_ms.is_some() {
-                let at = format_iso_millis(at);
-                record_unconfirmed(&mut tx, &self.guild_id, &member, &at).await?;
+            if let Some(joined) = known.joined_at_ms {
+                let at = format_iso_millis(at.max(joined));
+                record_unconfirmed(&mut tx, &self.guild_id, &member, joined, &at).await?;
             }
         }
         let recovered: Vec<(i64, String)> = sqlx::query_as(

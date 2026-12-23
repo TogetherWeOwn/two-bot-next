@@ -7,6 +7,9 @@ use serde_json::{json, Value};
 use two_bot_core::backup::dump::end_stay_proofs;
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
+use two_bot_core::onboarding_store::{
+    begin_prompt, begin_prompt_for_stay, has_onboarding_prompt, has_prompt_for_stay,
+};
 use two_bot_core::{EventType, FunnelEvent};
 use two_bot_cutover::db::{record_event, CutoverDb, FunnelWrite};
 use two_bot_cutover::gateway_session::{GatewayJob, GatewaySessionStore};
@@ -357,5 +360,58 @@ async fn only_a_start_after_a_restore_begins_a_new_session() {
     assert!(resumes(&gateway).await, "once a new session is saved");
     let (_, joined_at) = gateway.leave(3).await;
     assert_eq!(joined_at, millis(2));
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// The bot can miss a leave, and the receipt for the welcome then stays. A stay that
+/// begins later has its own welcome. Without a proven join nothing shows that.
+#[tokio::test]
+async fn a_receipt_counts_only_for_the_stay_that_it_is_from() {
+    let gateway = Gateway::new().await;
+    let pool = gateway.test_db.pool();
+    let (guild, member) = (GUILD.to_string(), MEMBER.to_string());
+    let others = [
+        (guild.clone(), (MEMBER + 1).to_string()),
+        ("200000000000000099".to_owned(), member.clone()),
+    ];
+    let receipts = async || -> Vec<String> {
+        sqlx::query_scalar(
+            "SELECT guild_id || ' ' || member_id FROM events
+             WHERE event_type = 'onboarding_prompted' ORDER BY 1",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap()
+    };
+    let all = [(guild.clone(), member.clone())].into_iter().chain(others);
+    for (guild, member) in all {
+        let guard = begin_prompt(pool, &guild, &member).await.unwrap().unwrap();
+        assert!(guard.record_sent("1", &at(5)).await.unwrap());
+    }
+    let before = receipts().await;
+    assert_eq!(before.len(), 3);
+
+    let second = 1000;
+    for same_stay in [None, Some(millis(3)), Some(millis(5) + second)] {
+        let counts = has_prompt_for_stay(pool, &guild, &member, same_stay).await;
+        assert!(counts.unwrap(), "{same_stay:?}");
+        let guard = begin_prompt_for_stay(pool, &guild, &member, same_stay).await;
+        assert!(guard.unwrap().is_none(), "{same_stay:?}");
+    }
+    assert_eq!(receipts().await, before);
+
+    let later = Some(millis(5) + second + 1);
+    let counts = has_prompt_for_stay(pool, &guild, &member, later).await;
+    assert!(!counts.unwrap());
+    let not_sent = begin_prompt_for_stay(pool, &guild, &member, later).await;
+    drop(not_sent.unwrap().expect("a later stay"));
+    assert!(has_onboarding_prompt(pool, &guild, &member).await.unwrap());
+    let sent = begin_prompt_for_stay(pool, &guild, &member, later).await;
+    let sent = sent.unwrap().expect("a later stay");
+    assert!(sent.record_sent("1", &at(6)).await.unwrap());
+    assert_eq!(receipts().await, before, "one each");
+    let again = begin_prompt_for_stay(pool, &guild, &member, later).await;
+    assert!(again.unwrap().is_none(), "one welcome for one stay");
+
     gateway.test_db.close().await.expect("drop the database");
 }

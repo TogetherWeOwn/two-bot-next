@@ -1,6 +1,7 @@
 //! Onboarding persistence over the legacy funnel `events` table.
 //! The prompt marker is a per-stay guard: [`clear_onboarding_prompt`] releases
-//! it when a member's goodbye is processed.
+//! it when a member's goodbye is processed. The bot can miss a leave, so
+//! [`begin_prompt_for_stay`] also drops one from before the stay that it is for.
 //!
 //! Use [`begin_prompt`] before executing a welcome. The transaction-scoped
 //! member lock serializes join/gate-clear redeliveries, then checks the durable
@@ -41,17 +42,44 @@ async fn insert_row(connection: &mut PgConnection, row: &FunnelRow) -> Result<bo
     Ok(inserted.is_some())
 }
 
-async fn has_prompt(
+/// Drop a marker from before the stay that began at `joined_at_ms`. Discord gives
+/// one join times up to a second apart, so a marker that is only a little older
+/// still counts.
+async fn drop_earlier_prompt(
     connection: &mut PgConnection,
     guild_id: &str,
     member_id: &str,
-) -> Result<bool, sqlx::Error> {
-    let row: Option<(i32,)> = sqlx::query_as(
-        "SELECT 1 FROM events WHERE guild_id = $1 AND member_id = $2 AND event_type = $3 LIMIT 1",
+    joined_at_ms: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "DELETE FROM events WHERE guild_id = $1 AND member_id = $2 AND event_type = $3
+           AND occurred_at < to_timestamp($4::double precision / 1000) - interval '1 second'",
     )
     .bind(guild_id)
     .bind(member_id)
     .bind(EVENT_ONBOARDING_PROMPTED)
+    .bind(joined_at_ms)
+    .execute(connection)
+    .await?;
+    Ok(())
+}
+
+async fn has_prompt(
+    connection: &mut PgConnection,
+    guild_id: &str,
+    member_id: &str,
+    joined_at_ms: Option<i64>,
+) -> Result<bool, sqlx::Error> {
+    let row: Option<(i32,)> = sqlx::query_as(
+        "SELECT 1 FROM events WHERE guild_id = $1 AND member_id = $2 AND event_type = $3
+           AND ($4::bigint IS NULL
+                OR occurred_at >= to_timestamp($4::double precision / 1000) - interval '1 second')
+         LIMIT 1",
+    )
+    .bind(guild_id)
+    .bind(member_id)
+    .bind(EVENT_ONBOARDING_PROMPTED)
+    .bind(joined_at_ms)
     .fetch_optional(connection)
     .await?;
     Ok(row.is_some())
@@ -64,7 +92,19 @@ pub async fn has_onboarding_prompt(
     guild_id: &str,
     member_id: &str,
 ) -> Result<bool, OnboardingStoreError> {
-    Ok(has_prompt(&mut *pool.acquire().await?, guild_id, member_id).await?)
+    has_prompt_for_stay(pool, guild_id, member_id, None).await
+}
+
+/// [`has_onboarding_prompt`] for the stay that began at `joined_at_ms`, if that is
+/// known.
+pub async fn has_prompt_for_stay(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    member_id: &str,
+    joined_at_ms: Option<i64>,
+) -> Result<bool, OnboardingStoreError> {
+    let mut connection = pool.acquire().await?;
+    Ok(has_prompt(&mut connection, guild_id, member_id, joined_at_ms).await?)
 }
 
 /// Permission to execute one welcome, held until its result is recorded.
@@ -140,6 +180,16 @@ pub async fn begin_prompt(
     guild_id: &str,
     member_id: &str,
 ) -> Result<Option<PromptGuard>, OnboardingStoreError> {
+    begin_prompt_for_stay(pool, guild_id, member_id, None).await
+}
+
+/// [`begin_prompt`] for the stay that began at `joined_at_ms`, if that is known.
+pub async fn begin_prompt_for_stay(
+    pool: &Pool<Postgres>,
+    guild_id: &str,
+    member_id: &str,
+    joined_at_ms: Option<i64>,
+) -> Result<Option<PromptGuard>, OnboardingStoreError> {
     let mut transaction = pool.begin().await?;
     let key = format!("{guild_id}:{member_id}:onboarding_prompted");
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
@@ -153,7 +203,10 @@ pub async fn begin_prompt(
         transaction.rollback().await?;
         return Ok(None);
     }
-    if has_prompt(&mut transaction, guild_id, member_id).await? {
+    if let Some(joined_at_ms) = joined_at_ms {
+        drop_earlier_prompt(&mut transaction, guild_id, member_id, joined_at_ms).await?;
+    }
+    if has_prompt(&mut transaction, guild_id, member_id, joined_at_ms).await? {
         transaction.rollback().await?;
         return Ok(None);
     }
@@ -204,15 +257,18 @@ pub async fn clear_onboarding_prompt(
 /// Record a welcome that nobody can say arrived, in the transaction that gives
 /// up on it, so that another event of the same stay sends no second one. The
 /// caller holds the table locks of [`begin_prompt`]. A suppressed pair gets no row.
+/// The stay began at `joined_at_ms`.
 pub async fn record_unconfirmed(
     transaction: &mut Transaction<'_, Postgres>,
     guild_id: &str,
     member_id: &str,
+    joined_at_ms: i64,
     occurred_at: &str,
 ) -> Result<bool, sqlx::Error> {
     if crate::privacy::suppressed_in(transaction, guild_id, member_id).await? {
         return Ok(false);
     }
+    drop_earlier_prompt(transaction, guild_id, member_id, joined_at_ms).await?;
     let row = prompted_row(guild_id, member_id, "unconfirmed", occurred_at);
     insert_row(transaction, &row).await
 }

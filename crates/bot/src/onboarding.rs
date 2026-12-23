@@ -959,7 +959,11 @@ impl OnboardingRuntime {
         }
         let guild = config.guild_id.to_string();
         let member = member_id.to_string();
-        if has_onboarding_prompt(&self.pool, &guild, &member)
+        let joined_ms = row.and_then(|row| row.proven_join_ms);
+        // Discord's clock may be ahead of ours. The receipt belongs to this stay.
+        let joined_at = joined_ms.map(two_bot_core::funnel::format_iso_millis);
+        let at = joined_at.as_deref().map_or(at, |joined| joined.max(at));
+        if has_prompt_for_stay(&self.pool, &guild, &member, joined_ms)
             .await
             .map_err(|_| RuntimeError::Store)?
         {
@@ -1001,7 +1005,7 @@ impl OnboardingRuntime {
             if config.gates.mode == OnboardingMode::Anchor {
                 content = replace_anchor_channel(&content, &channel);
             }
-            let Some(guard) = begin_prompt(&self.pool, &guild, &member)
+            let Some(guard) = begin_prompt_for_stay(&self.pool, &guild, &member, joined_ms)
                 .await
                 .map_err(|_| RuntimeError::Store)?
             else {
