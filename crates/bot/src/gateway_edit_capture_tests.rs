@@ -165,6 +165,20 @@ async fn text_of_an_edit_changes_neither_its_key_nor_its_rows() {
 }
 
 #[tokio::test]
+async fn an_edit_with_its_fields_in_another_order_is_the_same_edit() {
+    on_both_paths(|path, pool| async move {
+        let edit = edit(&[]);
+        let fields = edit.as_object().unwrap().clone();
+        let other: Value = fields.into_iter().rev().collect();
+        assert_ne!(edit.to_string(), other.to_string());
+        let alternating = [edit.clone(), other.clone(), edit, other];
+        let rows = Bot::new(path, &pool, "one").rows_after(&alternating).await;
+        assert_eq!(rows, [1; 4], "{path:?}");
+    })
+    .await;
+}
+
+#[tokio::test]
 async fn different_edits_are_all_kept() {
     on_both_paths(|path, pool| async move {
         let different = [

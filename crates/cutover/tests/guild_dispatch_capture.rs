@@ -455,6 +455,42 @@ async fn automod_text_is_not_part_of_the_stored_identity() {
     .await;
 }
 
+/// The same JSON with the fields of every object in the opposite order.
+fn reversed(value: &Value) -> Value {
+    match value {
+        Value::Object(fields) => {
+            let fields = fields.iter().rev();
+            Value::Object(fields.map(|(k, v)| (k.clone(), reversed(v))).collect())
+        }
+        Value::Array(items) => items.iter().map(reversed).collect(),
+        other => other.clone(),
+    }
+}
+
+/// JSON gives the order of fields no meaning, so an event in another order is still the same event.
+#[tokio::test]
+async fn field_order_is_not_part_of_the_stored_identity() {
+    with_fixture(|pool| async move {
+        let action = automod(&[("/alert_system_message_id", json!("400000000000000003"))]);
+        let rule = json!({"id": "7", "creator_id": MEMBER, "trigger_type": 1,
+            "trigger_metadata": {"keyword_filter": ["a"], "allow_list": []}});
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-order", 0, now_ms());
+        for (kind, event) in [(AUTOMOD, action), ("AUTO_MODERATION_RULE_UPDATE", rule)] {
+            let other = reversed(&event);
+            assert_ne!(event.to_string(), other.to_string());
+            let mut rows = Vec::new();
+            for event in [&event, &other, &event, &other] {
+                let frame = (kind.into(), event.clone(), None, json!({}));
+                feed(&store, &[frame], &mut cursor).await;
+                rows.push(stored(&pool, kind).await);
+            }
+            assert_eq!(rows, [1; 4], "{kind}");
+        }
+    })
+    .await;
+}
+
 #[tokio::test]
 async fn different_automod_actions_are_all_kept() {
     with_fixture(|pool| async move {
