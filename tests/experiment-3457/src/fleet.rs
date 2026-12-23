@@ -57,8 +57,19 @@ async fn is_ready(server: u64) -> Result<bool> {
 pub async fn run(servers: u64, bot: &str, logs: &str, database: &str) -> Result<()> {
     let mut bots = Vec::new();
     let mut waiting: Vec<(u64, tokio::time::Instant)> = Vec::new();
+    // Each bot repeats its cleanup every 15 minutes from its own start, so bots started together
+    // also clean up together.
+    let start_every = Duration::from_millis(match std::env::var("START_EVERY_MS") {
+        Ok(text) => text.parse()?,
+        Err(_) => 0,
+    });
+    let mut next_start = tokio::time::Instant::now();
     while (bots.len() as u64) < servers || !waiting.is_empty() {
-        while waiting.len() < BOOTING && (bots.len() as u64) < servers {
+        while waiting.len() < BOOTING
+            && (bots.len() as u64) < servers
+            && next_start <= tokio::time::Instant::now()
+        {
+            next_start += start_every;
             let server = bots.len() as u64;
             bots.push(start(server, bot, logs, database)?);
             waiting.push((server, tokio::time::Instant::now()));

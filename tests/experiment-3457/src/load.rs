@@ -3,14 +3,18 @@
 use crate::discord::Discord;
 use crate::world::{self, Action};
 use anyhow::{ensure, Context, Result};
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use sqlx::PgPool;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub struct Plan {
     pub servers: u64,
+    /// Messages each server gets before its traffic starts.
+    pub fill: u64,
     /// Seconds of traffic before the measured part.
     pub settle: u64,
     pub measure: u64,
@@ -19,6 +23,10 @@ pub struct Plan {
 
 /// How long a bot may take to save what it already received once traffic stops.
 const DRAIN: Duration = Duration::from_secs(30);
+
+/// Servers filled at once, and messages one bot may have waiting while it is filled.
+const FILLING: usize = 40;
+const FILL_WINDOW: usize = 50;
 
 type Samples = Mutex<Vec<(Instant, f64)>>;
 
@@ -46,6 +54,23 @@ async fn watch_saves(pool: PgPool, discord: Arc<Discord>, saved: Arc<Samples>) -
     }
 }
 
+/// A bot keeps the last 100 messages of every channel, so it grows for hours at the fixed traffic.
+/// This takes it to its full size first.
+async fn fill(discord: &Discord, index: u64, messages: u64) {
+    for count in 0..messages {
+        while discord.servers[index as usize]
+            .lock()
+            .unwrap()
+            .unsaved
+            .len()
+            >= FILL_WINDOW
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        discord.fill(index, count);
+    }
+}
+
 async fn play(
     discord: Arc<Discord>,
     index: u64,
@@ -61,7 +86,8 @@ async fn play(
                 return;
             }
             tokio::time::sleep_until(at).await;
-            discord.act(index, action);
+            // Timed from when it was due, so a late sender counts against the run.
+            discord.act(index, action, at.into_std());
         }
     }
 }
@@ -87,15 +113,21 @@ fn summary(samples: &Samples, from: Instant, to: Instant) -> Value {
 /// Compares every stored row with what was sent.
 async fn check_rows(pool: &PgPool, discord: &Discord) -> Result<Value> {
     let mut sent = 0;
-    let mut expected = std::collections::HashSet::new();
+    let mut expected = HashSet::new();
+    // Messages still owed to each (server, member, channel).
+    let mut owed: HashMap<(u64, u64, u64), i64> = HashMap::new();
     for (index, server) in discord.servers.iter().enumerate() {
         let messages = server.lock().unwrap().counts[Action::Message as usize];
         sent += messages;
         for count in 0..messages {
-            expected.insert((
+            let (guild, member) = (
                 world::guild(index as u64),
                 world::person(index as u64, count),
-            ));
+            );
+            expected.insert((guild, member));
+            *owed
+                .entry((guild, member, world::text_channel(index as u64, count)))
+                .or_default() += 1;
         }
     }
     let awards: Vec<(String, String, Option<String>, i64)> = sqlx::query_as(
@@ -103,15 +135,16 @@ async fn check_rows(pool: &PgPool, discord: &Discord) -> Result<Value> {
     )
     .fetch_all(pool)
     .await?;
-    let (mut saved, mut wrong) = (0, 0);
+    let mut saved = 0;
     for (guild, member, channel, count) in awards {
-        let guild: u64 = guild.parse()?;
-        let owner = channel.and_then(|channel| world::owner(channel.parse().ok()?));
+        let channel = channel.context("award without a channel")?.parse()?;
         saved += count;
-        if owner != world::owner(guild) || !expected.contains(&(guild, member.parse()?)) {
-            wrong += count;
-        }
+        *owed
+            .entry((guild.parse()?, member.parse()?, channel))
+            .or_default() -= count;
     }
+    let missing: i64 = owed.values().filter(|count| **count > 0).sum();
+    let unexpected: i64 = -owed.values().filter(|count| **count < 0).sum::<i64>();
     let levels: Vec<(String, String)> =
         sqlx::query_as("SELECT guild_id, member_id FROM member_levels")
             .fetch_all(pool)
@@ -125,9 +158,9 @@ async fn check_rows(pool: &PgPool, discord: &Discord) -> Result<Value> {
         strangers += u64::from(!expected.contains(&(guild.parse()?, member.parse()?)));
     }
     Ok(
-        json!({"messages_sent": sent, "messages_saved": saved, "members_expected": expected.len(),
+        json!({"messages_sent": sent, "messages_saved": saved, "messages_missing": missing, "members_expected": expected.len(),
         "members_with_xp": levels.len(), "members_with_first_message": firsts.len(),
-        "rows_for_wrong_server": wrong as u64 + strangers}),
+        "rows_for_wrong_server": unexpected as u64 + strangers}),
     )
 }
 
@@ -147,30 +180,40 @@ pub async fn run(plan: Plan) -> Result<()> {
     ));
     println!("listening");
 
-    // Traffic starts once every bot has saved its READY and its server.
-    loop {
-        ensure!(!watching.is_finished(), "stopped watching saves");
-        let settled = discord.servers.iter().all(|server| {
+    // Every bot has saved this many events: its READY and its server, then what filled it.
+    let settled = async |sequence: u64| {
+        while !discord.servers.iter().all(|server| {
             let server = server.lock().unwrap();
-            server.sequence == 2 && server.unsaved.is_empty()
-        });
-        // run.py creates this file once it holds the shared timing lock.
-        if settled && std::path::Path::new("/work/go").exists() {
-            break;
+            server.sequence == sequence && server.unsaved.is_empty()
+        }) {
+            ensure!(!watching.is_finished(), "stopped watching saves");
+            tokio::time::sleep(Duration::from_millis(200)).await;
         }
+        Ok(())
+    };
+    settled(2).await?;
+    futures_util::stream::iter(0..plan.servers)
+        .for_each_concurrent(FILLING, |index| fill(&discord, index, plan.fill))
+        .await;
+    settled(2 + plan.fill).await?;
+    println!("filled");
+    // run.py creates this file once it holds the shared timing lock.
+    while !std::path::Path::new("/work/go").exists() {
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
     println!("playing");
     let start = tokio::time::Instant::now();
     let from = start + Duration::from_secs(plan.settle);
     let stop = from + Duration::from_secs(plan.measure);
+    let mut players = tokio::task::JoinSet::new();
     for index in 0..plan.servers {
-        tokio::spawn(play(Arc::clone(&discord), index, start, stop));
+        players.spawn(play(Arc::clone(&discord), index, start, stop));
     }
     tokio::time::sleep_until(from).await;
     println!("measuring");
     tokio::time::sleep_until(stop).await;
     println!("measured");
+    players.join_all().await;
 
     let drained = Instant::now();
     let unsaved = || {
@@ -203,6 +246,7 @@ pub async fn run(plan: Plan) -> Result<()> {
             "events_never_saved": unsaved(),
             "commands_never_answered": unanswered,
             "commands_never_finished": uncompleted,
+            "commands_failed": errors.failed_commands.load(Ordering::Relaxed),
             "replies_for_wrong_server": errors.wrong_server.load(Ordering::Relaxed),
         },
         "rows": check_rows(&pool, &discord).await?,

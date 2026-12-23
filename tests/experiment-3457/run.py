@@ -19,7 +19,9 @@ import time
 HERE = pathlib.Path(__file__).resolve().parent
 IMAGE = "experiment-3457-box"
 CPUS, MEMORY = 4, "8g"
-SETTLE, MEASURE = (int(os.environ.get(name, default)) for name, default in [("SETTLE", 60), ("MEASURE", 120)])
+# Messages each server gets first, then seconds of traffic before and during the measured part.
+# A bot stops growing after about 1,800 messages, which is 5 hours of the fixed traffic.
+FILL, SETTLE, MEASURE = (int(os.environ.get(name, default)) for name, default in [("FILL", 1800), ("SETTLE", 60), ("MEASURE", 120)])
 # Discord drops a command that is not answered in 3 seconds. 150 ms is the target in docs/metrics.md.
 P95_LIMIT_MS = 150
 LOCK = "/tmp/experiment-timing.lock"
@@ -31,6 +33,9 @@ SETUPS = {
     "pooled": {"pooler": True, "env": {}},
     # Pooled, and each bot gets one memory arena and one worker thread.
     "lean": {"pooler": True, "env": {"MALLOC_ARENA_MAX": "1", "TOKIO_WORKER_THREADS": "1"}},
+    # Lean, and one bot starts every half second. Each bot's 15-minute cleanup blocks every server's
+    # writes, so bots that start together queue behind each other's cleanups.
+    "spaced": {"pooler": True, "env": {"MALLOC_ARENA_MAX": "1", "TOKIO_WORKER_THREADS": "1", "START_EVERY_MS": "500"}},
 }
 
 
@@ -46,9 +51,11 @@ def cgroup(container_id):
 
 
 def stat(folder, file, key):
-    if not folder.exists():
-        raise RuntimeError("a container stopped")
-    for line in (folder / file).read_text().splitlines():
+    try:
+        lines = (folder / file).read_text().splitlines()
+    except FileNotFoundError:
+        raise RuntimeError("a container stopped") from None
+    for line in lines:
         if line.split()[0] == key:
             return int(line.split()[1])
     return 0
@@ -74,6 +81,7 @@ class Box:
                 break
             time.sleep(1)
         else:
+            self.remove()
             raise RuntimeError("Postgres did not start")
 
     def exec(self, *args):
@@ -85,6 +93,11 @@ class Box:
     def held(self):
         """MiB the kernel cannot take back. When this reaches the limit, it kills a process."""
         return sum(stat(self.cgroup, "memory.stat", part) for part in ("anon", "shmem", "kernel")) // 2**20
+
+    def held_or_fail(self):
+        if stat(self.cgroup, "memory.events", "oom_kill"):
+            raise RuntimeError("ran out of memory")
+        return self.held()
 
     def usage(self):
         discord = cgroup(sh("docker", "inspect", "-f", "{{.Id}}", f"{self.name}-discord"))
@@ -153,7 +166,7 @@ def point(bot, label, servers, out, lock=True):
         discord = subprocess.Popen(
             ["docker", "run", "--rm", "--name", f"{box.name}-discord", "--network", f"container:{box.name}", "--cpus", "4",
              "--memory", "4g", "--ulimit", "nofile=1048576", "-v", f"{work}:/work", "--entrypoint", "/work/rig", IMAGE,
-             "load", "--servers", str(servers), "--settle", str(SETTLE), "--measure", str(MEASURE), "--out", "/work/result.json"],
+             "load", "--servers", str(servers), "--fill", str(FILL), "--settle", str(SETTLE), "--measure", str(MEASURE), "--out", "/work/result.json"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         threading.Thread(target=follow, args=(discord, said), daemon=True).start()
         wait_for(said, "listening", discord, 60)
@@ -165,6 +178,10 @@ def point(bot, label, servers, out, lock=True):
         started = time.monotonic()
         wait_for(booted, "ready", fleet, 1800)
         result["boot_seconds"] = round(time.monotonic() - started, 1)
+        result["filled_messages_each"] = FILL
+        started = time.monotonic()
+        wait_for(said, "filled", discord, 3600, box.held_or_fail)
+        result["fill_seconds"] = round(time.monotonic() - started, 1)
         held = result["held_mib_each_minute"] = []
         with open(LOCK, "a") as turn:
             if lock:
@@ -172,7 +189,7 @@ def point(bot, label, servers, out, lock=True):
             (work / "go").touch()
             wait_for(said, "measuring", discord, 120 + SETTLE)
             before = box.usage()
-            wait_for(said, "measured", discord, 60 + MEASURE, lambda: held.append(box.held()))
+            wait_for(said, "measured", discord, 60 + MEASURE, lambda: held.append(box.held_or_fail()))
             after = box.usage()
         seconds = after.pop("at") - before.pop("at")
         result |= {name: round((after[name] - before[name]) / 1e6 / seconds, 3) for name in after}
@@ -207,6 +224,11 @@ def verdict(result):
         why.append(f"rows for the wrong server: {rows['rows_for_wrong_server']}")
     if rows["messages_saved"] != rows["messages_sent"]:
         why.append(f"saved {rows['messages_saved']} of {rows['messages_sent']} messages")
+    if rows["messages_missing"]:
+        why.append(f"messages not saved where they were sent: {rows['messages_missing']}")
+    if not rows["members_expected"] == rows["members_with_xp"] == rows["members_with_first_message"]:
+        why.append(f"{rows['members_expected']} members posted, {rows['members_with_xp']} have XP, "
+                   f"{rows['members_with_first_message']} have a first message")
     if result["out_of_memory_kills"]:
         why.append(f"out of memory kills: {result['out_of_memory_kills']}")
     first = result["command_first_response"]

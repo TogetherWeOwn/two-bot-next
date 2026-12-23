@@ -37,6 +37,8 @@ pub struct Errors {
     pub disconnects: AtomicU64,
     /// A bot touched another server's guild, channel or application.
     pub wrong_server: AtomicU64,
+    /// /rank finished without a rank, such as "Rank is unavailable right now".
+    pub failed_commands: AtomicU64,
     /// The bot asked for something this mock does not play.
     pub unknown_calls: Mutex<BTreeMap<String, u64>>,
 }
@@ -61,10 +63,10 @@ impl Discord {
         })
     }
 
-    fn send(&self, server: &mut Server, kind: &str, data: Value) {
+    fn send(&self, server: &mut Server, kind: &str, data: Value, at: Instant) {
         server.sequence += 1;
         let packet = json!({"op": 0, "s": server.sequence, "t": kind, "d": data}).to_string();
-        server.unsaved.push_back((server.sequence, Instant::now()));
+        server.unsaved.push_back((server.sequence, at));
         if server
             .outbox
             .as_ref()
@@ -74,7 +76,7 @@ impl Discord {
         }
     }
 
-    pub fn act(&self, index: u64, action: Action) {
+    pub fn act(&self, index: u64, action: Action, at: Instant) {
         let mut server = self.servers[index as usize].lock().unwrap();
         let count = server.counts[action as usize];
         server.counts[action as usize] += 1;
@@ -83,10 +85,16 @@ impl Discord {
             data["data"]["id"] = json!(server.rank_command);
         }
         if let Some(token) = data["token"].as_str() {
-            server.unanswered.insert(token.to_owned(), Instant::now());
-            server.uncompleted.insert(token.to_owned(), Instant::now());
+            server.unanswered.insert(token.to_owned(), at);
+            server.uncompleted.insert(token.to_owned(), at);
         }
-        self.send(&mut server, kind, data);
+        self.send(&mut server, kind, data, at);
+    }
+
+    pub fn fill(&self, index: u64, count: u64) {
+        let (kind, data) = world::filler(index, count);
+        let mut server = self.servers[index as usize].lock().unwrap();
+        self.send(&mut server, kind, data, Instant::now());
     }
 
     /// Commands that never got a first response, and never got a finished reply.
@@ -148,8 +156,9 @@ impl Discord {
                             server.outbox = Some(outbox.clone());
                             server.sequence = 0;
                             server.unsaved.clear();
-                            self.send(&mut server, "READY", world::ready(index));
-                            self.send(&mut server, "GUILD_CREATE", world::guild_create(index));
+                            let now = Instant::now();
+                            self.send(&mut server, "READY", world::ready(index), now);
+                            self.send(&mut server, "GUILD_CREATE", world::guild_create(index), now);
                         }
                         Some(3 | 4 | 8) => {}
                         op => bail!("unexpected gateway opcode {op:?}"),
@@ -185,6 +194,9 @@ impl Discord {
             let mut server = self.servers.get(index as usize)?.lock().unwrap();
             // "Rank #3 of 40": at most as many members as have posted in this server.
             let text = body["content"].as_str().unwrap_or_default();
+            if !text.contains("Rank **") {
+                self.errors.failed_commands.fetch_add(1, Ordering::Relaxed);
+            }
             let ranked = text
                 .split("** of **")
                 .nth(1)

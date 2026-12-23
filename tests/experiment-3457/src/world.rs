@@ -48,6 +48,10 @@ fn channel(server: u64, index: u64) -> u64 {
 pub fn person(server: u64, index: u64) -> u64 {
     930_000_000_000_000_000 + (server * 13 + index % MEMBERS) % PEOPLE
 }
+/// Where a server's `count`th message is posted.
+pub fn text_channel(server: u64, count: u64) -> u64 {
+    channel(server, count % TEXT_CHANNELS)
+}
 /// Which server owns a guild, application or channel ID.
 pub fn owner(id: u64) -> Option<u64> {
     match id / 10_000_000_000_000_000 {
@@ -139,6 +143,14 @@ pub fn guild_create(server: u64) -> Value {
     created
 }
 
+/// A message from another bot. It fills the message cache like any other and earns nothing.
+pub fn filler(server: u64, count: u64) -> (&'static str, Value) {
+    let (kind, mut data) = dispatch(server, Action::Message, count);
+    data["id"] = json!((1_200_000_000_000_000_000 + server * 1_000_000 + count).to_string());
+    data["author"]["bot"] = json!(true);
+    (kind, data)
+}
+
 /// The dispatch for a server's `count`th event of this kind.
 pub fn dispatch(server: u64, action: Action, count: u64) -> (&'static str, Value) {
     let guild_id = guild(server).to_string();
@@ -148,7 +160,7 @@ pub fn dispatch(server: u64, action: Action, count: u64) -> (&'static str, Value
             "deaf": false, "mute": false, "self_deaf": false, "self_mute": false, "self_video": false,
             "suppress": false, "request_to_speak_timestamp": null, "member": member(server, count)})
     };
-    let channel_id = channel(server, count % TEXT_CHANNELS).to_string();
+    let channel_id = text_channel(server, count).to_string();
     match action {
         Action::Message => {
             let id = 1_000_000_000_000_000_000 + server * 1_000_000 + count;

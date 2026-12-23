@@ -47,6 +47,7 @@ fn main() -> Result<()> {
         )),
         "load" => runtime.block_on(load::run(load::Plan {
             servers: number("servers")?,
+            fill: number("fill")?,
             settle: number("settle")?,
             measure: number("measure")?,
             out: text("out")?,
