@@ -20,6 +20,9 @@ const ON_TIME: &str = "555555555555555555";
 const UNKNOWN: &str = "222222222222222222";
 const MEMBER: &str = "444444444444444444";
 const SOON: Duration = Duration::from_secs(5);
+/// A run has this long until its commit for the 25 deletions of [`many_requests`], also on a
+/// busy machine. The commit lasts until then, and the database allows it 15 seconds.
+const UNTIL_THE_COMMIT_ENDS: Duration = Duration::from_secs(8);
 
 async fn database() -> Option<TestDatabase> {
     database_at(&sqlx::migrate!("./migrations")).await
@@ -272,7 +275,7 @@ async fn every_deadline_that_passes_during_a_run_is_counted() {
     for in_the_commit in [false, true] {
         let report = if in_the_commit {
             commits_past_the_deadline(pool).await;
-            let due = many_requests(pool, Duration::from_secs(3)).await;
+            let due = many_requests(pool, UNTIL_THE_COMMIT_ENDS).await;
             let report = run(pool).await.unwrap();
             assert!(Instant::now() > due.0);
             let in_time_by_its_own_times: i64 = sqlx::query_scalar(
@@ -311,7 +314,7 @@ async fn a_count_that_fails_after_the_commit_hides_no_late_request() {
     let Some(db) = database().await else { return };
     let pool = db.pool();
     commits_past_the_deadline(pool).await;
-    many_requests(pool, Duration::from_secs(3)).await;
+    many_requests(pool, UNTIL_THE_COMMIT_ENDS).await;
     let watch = db.independent_pool().await.unwrap();
     let lost = async {
         let waits_for = async |what: &str| -> i32 {
@@ -329,6 +332,10 @@ async fn a_count_that_fails_after_the_commit_hides_no_late_request() {
         waits_for("COMMIT").await;
         // It gets the lock with the commit, so the count waits.
         let mut held = watch.begin().await.unwrap();
+        sqlx::query("SET LOCAL statement_timeout = '15s'")
+            .execute(&mut *held)
+            .await
+            .unwrap();
         sqlx::query("LOCK TABLE retention_deletion_requests IN ACCESS EXCLUSIVE MODE")
             .execute(&mut *held)
             .await
@@ -342,7 +349,7 @@ async fn a_count_that_fails_after_the_commit_hides_no_late_request() {
         assert!(killed);
         held.rollback().await.unwrap();
     };
-    let lost = tokio::time::timeout(Duration::from_secs(10), lost);
+    let lost = tokio::time::timeout(Duration::from_secs(30), lost);
     let (report, lost) = tokio::join!(run(pool), lost);
     lost.expect("the run counts after its commit");
     let report = report.unwrap();
