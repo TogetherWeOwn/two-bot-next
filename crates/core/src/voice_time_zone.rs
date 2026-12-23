@@ -288,4 +288,23 @@ mod tests {
             Some(-420)
         );
     }
+
+    #[test]
+    fn winnipeg_stays_on_daylight_time_from_november_2026() {
+        for (at, winnipeg, chicago) in [
+            (utc(2025, 1, 15, 12, 0), -360, -360),
+            (utc(2026, 3, 8, 7, 59), -360, -360),
+            (utc(2026, 3, 8, 8, 0), -300, -300),
+            (utc(2026, 11, 1, 6, 59), -300, -300),
+            (utc(2026, 11, 1, 7, 0), -300, -360),
+            (utc(2027, 1, 15, 12, 0), -300, -360),
+            (utc(2027, 7, 1, 0, 0), -300, -300),
+            (utc(2027, 12, 1, 0, 0), -300, -360),
+        ] {
+            let offset = |zone| offset_minutes(zone, at);
+            assert_eq!(offset("America/Winnipeg"), Some(winnipeg), "{at}");
+            assert_eq!(offset(" america/winnipeg "), Some(winnipeg), "{at}");
+            assert_eq!(offset("America/Chicago"), Some(chicago), "{at}");
+        }
+    }
 }
