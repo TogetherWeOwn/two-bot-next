@@ -2,7 +2,7 @@
 
 Can TWO Bot stop at any instruction without losing work or doing it twice?
 
-**Verdict: a smaller proven gain.** Twelve jobs were killed at every save and every Discord change. Work that ended lost or wrong fell from 83 of 222 runs (37%) to 26 of 250 (10%). Nothing was done twice. Four jobs still lose work or leave it wrong at some points, and each has an issue.
+**Verdict: a smaller proven gain.** Twelve jobs were killed at every save and every Discord change. Work that ended lost or wrong fell from 83 of 222 runs (37%) to 26 of 244 (11%). Nothing was done twice. Four jobs still lose work or leave it wrong at some points, and each has an issue.
 
 The kills also found a bug that needs no crash: **giveaway winners were never posted**. The edit of the giveaway message kept the shared send lane for a minute, so the winners post right after it was refused, on every attempt.
 
@@ -14,7 +14,7 @@ One kill per run, then four restarts. Both versions ran the same test code, data
 | --- | --- | --- |
 | Giveaway: create | 8 once, 5 unsaved, 5 held, **4 wrong** | 12 once, 5 unsaved, 5 held |
 | Giveaway: draw and announce | **34 lost** | 34 once |
-| Giveaway: announce 100 winners | **14 lost** | 38 once |
+| Giveaway: announce 100 winners | **14 lost** | 32 once |
 | LFG: create | 4 once, 7 unsaved, **5 lost, 4 wrong** | 8 once, 8 unsaved, **4 lost** |
 | LFG: join | 2 once, 3 unsaved, **7 wrong** | 4 once, 3 unsaved, **7 wrong** |
 | LFG: close | 11 once, 3 unsaved | 13 once, 3 unsaved |
@@ -25,18 +25,20 @@ One kill per run, then four restarts. Both versions ran the same test code, data
 | Event reminder | 11 once, 5 held | 11 once, 5 held |
 | Feed item | 13 once, 5 held | 14 once, 4 held |
 
-| All runs | Before (222) | After (250) | Change |
+| All runs | Before (222) | After (244) | Change |
 | --- | ---: | ---: | ---: |
-| Done once | 94 (42%) | 179 (72%) | +29 points |
+| Done once | 94 (42%) | 173 (71%) | +29 points |
 | Unsaved: stopped before the request was saved | 18 (8%) | 19 (8%) | none |
-| Held: not done, and staff can see it | 27 (12%) | 26 (10%) | -2 points |
+| Held: not done, and staff can see it | 27 (12%) | 26 (11%) | -2 points |
 | **Lost:** not done, and nothing says so | 68 (31%) | 19 (8%) | -23 points |
 | **Wrong:** done, but something wrong stays | 15 (7%) | 7 (3%) | -4 points |
 | **Repeated** | 0 | 0 | none |
 
 The fixed code has more runs because it makes more changes, and each change adds two kill points. The first two runs of every job have no kill: a clean run, and a run where another job was killed while it held the send lane.
 
-**Variation: none.** Each version ran three times, once with the fake Discord returning `nonce` in channel history. Every run ended the same, except that "LFG: create" before the fix has 0 wrong instead of 4 when history returns the nonce. After the fix that no longer matters.
+**Variation: none.** Each version ran at least four times, and at least once with the fake Discord returning `nonce` in channel history. CI got the same counts for the fixed version on another machine. Every run ended the same, except that "LFG: create" before the fix has 0 wrong instead of 4 when history returns the nonce. After the fix that no longer matters.
+
+**Two kills.** The recovery was then killed too, at each of its own changes. This gives a job with a long recovery many more runs, so compare the counts within a job, in [`double-kill.tsv`](double-kill.tsv). Lost or wrong fell from 2,828 of 5,428 runs to 230 of 5,324. Nothing was repeated. All 2,244 giveaway draws and announcements ended done once. The 230 are the same three jobs that lose work after one kill.
 
 **Can it see a repeat?** Before the fix there are none to see, because no winners were posted. With the send lane freed but without the new check for earlier winners posts, 4 of 34 draws and 10 of 26 announcements of 100 winners were repeated. To see it, set `sent` to `0` in `announce` in `crates/discord/src/giveaway.rs`.
 
@@ -46,7 +48,7 @@ The job runs in its own process, which gets a real `SIGKILL`. It can reach Postg
 
 Then the bot starts again four times: 5 seconds after the kill, a minute after that, then 10 minutes and an hour. The test moves saved times back instead of waiting.
 
-`before/` and `after/` hold one line per run.
+`before/` and `after/` hold one line per run with one kill.
 
 ## Run it
 
@@ -81,7 +83,7 @@ git checkout HEAD -- crates/discord/src crates/bot/src/feed_jobs.rs
 
 ## What Discord leaves open
 
-- **A request can still arrive after the kill.** The fake Discord either has it or doesn't when the process dies. A real one can accept it seconds later. The new giveaway check waits two minutes and the LFG check five.
+- **A request can still arrive after the kill.** The fake Discord either has it or doesn't when the process dies. A real one can accept it seconds later. The check for earlier winners posts waits about a minute, the one for a new giveaway two and the one for LFG five.
 - **The nonce window is not documented.** Discord says "the past few minutes". The fake uses three.
 - **Discord doesn't say whether channel history returns the nonce.** The fix looks for the button, menu or text instead.
 - **Without Read Message History, Discord returns an empty list, not an error.** The bot then thinks its message is missing. After a restart, winners can be posted twice in such a channel.

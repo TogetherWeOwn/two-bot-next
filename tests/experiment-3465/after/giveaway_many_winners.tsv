@@ -1,4 +1,4 @@
-giveaway_many_winners	runs 38	{Once: 38}	send lane after a clean run: free
+giveaway_many_winners	runs 32	{Once: 32}	send lane after a clean run: free
 kill	kill in recovery	outcome
 none	none	Once
 another job, holding the send lane	none	Once
@@ -20,8 +20,8 @@ another job, holding the send lane	none	Once
 7 After UPDATE discord_send_admission	none	Once
 8 Before INSERT discord_send_admission	none	Once
 8 After INSERT discord_send_admission	none	Once
-9 Before COMMIT	none	Once
-9 After COMMIT	none	Once
+9 Before POST /channels/:id/messages	none	Once
+9 After POST /channels/:id/messages	none	Once
 10 Before UPDATE discord_send_admission	none	Once
 10 After UPDATE discord_send_admission	none	Once
 11 Before INSERT discord_send_admission	none	Once
@@ -30,11 +30,5 @@ another job, holding the send lane	none	Once
 12 After POST /channels/:id/messages	none	Once
 13 Before UPDATE discord_send_admission	none	Once
 13 After UPDATE discord_send_admission	none	Once
-14 Before INSERT discord_send_admission	none	Once
-14 After INSERT discord_send_admission	none	Once
-15 Before POST /channels/:id/messages	none	Once
-15 After POST /channels/:id/messages	none	Once
-16 Before UPDATE discord_send_admission	none	Once
-16 After UPDATE discord_send_admission	none	Once
-17 Before UPDATE giveaways	none	Once
-17 After UPDATE giveaways	none	Once
+14 Before UPDATE giveaways	none	Once
+14 After UPDATE giveaways	none	Once
