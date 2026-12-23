@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Run a long scenario side by side, one stage for each round and player, in one hold of the timing lock.
-# usage: beside.sh <idle|song> <rounds>:<first>-<last> <player> ...   (prints the samples)
+# usage: beside.sh <scenario> <rounds>:<first>-<last> <player> ...   (prints the samples)
 # The stages start in the order that bench.mjs would use. The idle requests are timed one after another.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)

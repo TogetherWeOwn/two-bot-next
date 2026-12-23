@@ -137,9 +137,10 @@ const scenarios = {
   },
   async recovery(player, emit) {
     // The first request is refused, so a player that signs in early has a sign-in to keep, to give up after 10 s, or to lose.
+    // A player that does not sign in early gets the same requests at the same times, and has nothing to lose.
+    const losses = [["sign-in kept"], ["connection lost", "accept"], ["session expired", "expire"], ["resume unanswered", "ignore"]];
     for (const [name, seconds, loss] of [
-      ["sign-in kept", 3], ["sign-in unused for 10 s", 12], ["connection lost", 1, "accept"], ["connection lost", 3, "accept"],
-      ["connection lost", 5, "accept"], ["session expired", 3, "expire"], ["resume unanswered", 3, "ignore"],
+      ...[1, 3, 5].flatMap((seconds) => losses.map(([name, loss]) => [name, seconds, loss])), ["sign-in unused for 10 s", 12],
     ]) {
       const room = await fresh(player);
       fault.loss = loss ?? null;
@@ -180,20 +181,25 @@ const scenarios = {
     emit({ fault: "gateway closed between sign-in and join", played: Boolean(answer), audio: answer?.ms, closed: joined, ...effects, ...exit });
     await room.close();
   },
-  /** A member stops the song while the player waits to sign in again. */
+  /** A member stops the song at once, or after 0.5 s while a player whose session expired waits to sign in again. */
   async stopped(player, emit) {
-    const room = await fresh(player);
-    fault.loss = "expire";
-    await refuse(room, "cold", "elsewhere", ELSEWHERE, 403, () => {});
-    fault.loss = null;
-    reset();
-    const { status } = await room.play(SHORT);
-    await sleep(500);
-    const at = performance.now(), stop = await room.stop();
-    await sleep(8_000);
-    const later = (name) => seen.events.filter((event) => event.name === name && event.at > at).length;
-    emit({ fault: "stopped during recovery", status, stop: stop.status, joinsBefore: count("join") - later("join"), joinsAfter: later("join"), ...signedIn() });
-    await room.close();
+    for (const [name, seconds, loss, wait] of [
+      ["stopped at once, 3 s after a refusal", 3, null, 0], ["stopped at once, 12 s after a refusal", 12, null, 0],
+      ["session expired, stopped after 0.5 s", 3, "expire", 500],
+    ]) {
+      const room = await fresh(player);
+      fault.loss = loss;
+      await refuse(room, "cold", "elsewhere", ELSEWHERE, 403, () => {}, seconds);
+      fault.loss = null;
+      reset();
+      const { status } = await room.play(SHORT);
+      await sleep(wait);
+      const at = performance.now(), stop = await room.stop();
+      await sleep(8_000);
+      const later = (name) => seen.events.filter((event) => event.name === name && event.at > at).length;
+      emit({ fault: name, status, stop: stop.status, joinsBefore: count("join") - later("join"), joinsAfter: later("join"), packets: seen.packets.length, ...signedIn() });
+      await room.close();
+    }
   },
 };
 
@@ -206,7 +212,8 @@ async function refuse(room, when, reason, change, expected, emit, seconds = 3) {
   await sleep(seconds * 1_000);
   Object.assign(state, { memberChannel: CHANNEL, voiceStatus: 200 });
   const effects = { joins: count("join"), plays: count("play"), packets: seen.packets.length };
-  emit({ reason, when, status, ...effects, ok: status === expected && Object.values(effects).every((n) => n === 0) });
+  const early = { signIns: count("identify"), closed: count("gateway closed") };
+  emit({ reason, when, status, ...effects, ...early, ok: status === expected && Object.values(effects).every((n) => n === 0) });
 }
 
 await start(internal);
