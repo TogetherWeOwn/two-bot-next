@@ -71,7 +71,7 @@ impl TicketStore {
             .execute(&mut *tx)
             .await?;
         let active = sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND status <> 'closed' ORDER BY created_at::timestamptz DESC LIMIT 1"
+            "SELECT id, guild_id, COALESCE(channel_id, protected_channel_id) AS channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND status <> 'closed' ORDER BY created_at::timestamptz DESC LIMIT 1"
         ).bind(&self.guild_id).bind(opener_id).fetch_optional(&mut *tx).await?
             .map(decode_ticket).transpose()?;
         let last: Option<(String,)> = sqlx::query_as(
@@ -96,7 +96,7 @@ impl TicketStore {
 
     pub async fn get(&self, id: &str) -> Result<Option<Ticket>, StoreError> {
         sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND id = $2"
+            "SELECT id, guild_id, COALESCE(channel_id, protected_channel_id) AS channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND id = $2"
         )
         .bind(&self.guild_id)
         .bind(id)
@@ -108,7 +108,7 @@ impl TicketStore {
 
     pub async fn by_channel(&self, channel_id: &str) -> Result<Option<Ticket>, StoreError> {
         sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND channel_id = $2"
+            "SELECT id, guild_id, COALESCE(channel_id, protected_channel_id) AS channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND (channel_id = $2 OR protected_channel_id = $2)"
         )
         .bind(&self.guild_id)
         .bind(channel_id)
@@ -121,14 +121,14 @@ impl TicketStore {
     /// Ready loads open tickets as well as interrupted workflows; no runtime
     /// map is authoritative. The pure recovery_action determines the next call.
     pub async fn recoverable(&self) -> Result<Vec<Ticket>, StoreError> {
-        sqlx::query("SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND status <> 'closed' ORDER BY created_at::timestamptz, id")
+        sqlx::query("SELECT id, guild_id, COALESCE(channel_id, protected_channel_id) AS channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND status <> 'closed' ORDER BY created_at::timestamptz, id")
             .bind(&self.guild_id).fetch_all(&self.pool).await?
             .into_iter().map(decode_ticket).collect()
     }
 
     async fn locked(&self, conn: &mut PgConnection, id: &str) -> Result<Ticket, StoreError> {
         let row = sqlx::query(
-            "SELECT id, guild_id, channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND id = $2 FOR UPDATE"
+            "SELECT id, guild_id, COALESCE(channel_id, protected_channel_id) AS channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND id = $2 FOR UPDATE"
         )
         .bind(&self.guild_id)
         .bind(id)
@@ -138,9 +138,16 @@ impl TicketStore {
         decode_ticket(row)
     }
 
+    /// An older release posts its own 90-day notice in the channel of any open
+    /// ticket. It finds that channel only through `channel_id`, so an open
+    /// two-year ticket keeps its channel in `protected_channel_id`. No edit on
+    /// Discord can undo that.
     async fn persist(conn: &mut PgConnection, ticket: &Ticket) -> Result<(), StoreError> {
-        sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = $2, status = $3, closing_started_at = $4, closed_at = $5, transcript_notice = $6, transcript_notice_receipt = $7 WHERE guild_id = $8 AND id = $9")
-            .bind(&ticket.channel_id).bind(&ticket.claimed_by).bind(ticket.status.as_str())
+        let protected =
+            ticket.status == TicketStatus::Open && ticket.terms() == TranscriptNotice::TwoYears;
+        let channel = ticket.channel_id.as_deref();
+        sqlx::query("UPDATE tickets SET channel_id = $1, claimed_by = $2, status = $3, closing_started_at = $4, closed_at = $5, transcript_notice = $6, transcript_notice_receipt = $7, protected_channel_id = $10 WHERE guild_id = $8 AND id = $9")
+            .bind(channel.filter(|_| !protected)).bind(&ticket.claimed_by).bind(ticket.status.as_str())
             .bind(ticket.closing_started_at.map(format_iso_millis)).bind(ticket.closed_at.map(format_iso_millis))
             .bind(ticket.notice.as_ref().map(|notice| notice.terms.period()))
             .bind(ticket.notice.as_ref().and_then(|notice| match &notice.delivery {
@@ -148,7 +155,8 @@ impl TicketStore {
                 NoticeDelivery::Unknown => Some(UNKNOWN_DELIVERY),
                 NoticeDelivery::Delivered(message_id) => Some(message_id),
             }))
-            .bind(&ticket.guild_id).bind(&ticket.id).execute(conn).await?;
+            .bind(&ticket.guild_id).bind(&ticket.id)
+            .bind(channel.filter(|_| protected)).execute(conn).await?;
         Ok(())
     }
 

@@ -16,8 +16,8 @@ use twilight_model::{
     guild::Permissions,
 };
 use two_bot_core::tickets::{
-    ticket_channel_name, ticket_topic, TranscriptNotice, PANEL_TEXT, TICKET_CLAIM_ID,
-    TICKET_CLOSE_ID, TICKET_OPEN_ID,
+    ticket_channel_name, TranscriptNotice, PANEL_TEXT, TICKET_CLAIM_ID, TICKET_CLOSE_ID,
+    TICKET_OPEN_ID,
 };
 
 /// Only a successful delete or numeric Discord code 10003 proves absence.
@@ -35,7 +35,6 @@ pub struct TicketChannelRequest<'a> {
     pub opener_id: &'a str,
     pub username: &'a str,
     pub reservation_id: &'a str,
-    pub notice: TranscriptNotice,
 }
 
 /// Fixed server-owned templates, not arbitrary caller-provided mention policy.
@@ -116,7 +115,7 @@ impl TicketChannelRequest<'_> {
         if doc["type"].as_u64() != Some(0) {
             return Err(invalid_ticket_receipt("channel_type"));
         }
-        if doc["topic"] != ticket_topic(self.reservation_id, self.notice) {
+        if doc["topic"].as_str() != Some(format!("two-ticket:{}", self.reservation_id).as_str()) {
             return Err(invalid_ticket_receipt("reservation_topic"));
         }
         let expected = self
@@ -163,7 +162,7 @@ impl ActionExecutor {
         let category = snowflake(input.category_id)?;
         let overwrites = input.permission_overwrites()?;
         let name = ticket_channel_name(input.username);
-        let topic = ticket_topic(input.reservation_id, input.notice);
+        let topic = format!("two-ticket:{}", input.reservation_id);
         let req = Self::request_of(
             self.inner
                 .factory

@@ -114,6 +114,17 @@ async fn refused_close(tickets: &TicketStore, pool: &PgPool, id: &str, closed: i
     assert!(!tickets.transcript_exists(id).await.unwrap());
 }
 
+/// Let a row exist that the database refuses, to see what cleanup makes of it.
+async fn drop_guards(pool: &PgPool) {
+    sqlx::raw_sql(
+        "ALTER TABLE ticket_transcripts DISABLE TRIGGER USER;
+         ALTER TABLE tickets DROP CONSTRAINT tickets_notice_progress_check;",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+}
+
 /// `v12` is that release's `V12_EFFECTIVE_AT`.
 async fn old_release_purge(pool: &PgPool, now: i64, v12: Option<&str>) -> u64 {
     sqlx::query("DELETE FROM ticket_transcripts AS tt WHERE tt.guild_id = $1 AND CASE WHEN $3::timestamptz IS NULL THEN tt.purge_after::timestamptz <= $2::timestamptz
@@ -263,7 +274,7 @@ async fn a_rollback_keeps_both_promises() {
     assert_eq!(tickets.purge_expired(overdue).await.unwrap(), 2);
     assert!(tickets.transcript_exists("ours").await.unwrap());
 
-    // That release reopens the ticket, and the next one closes it.
+    // The next release reopens the ticket and closes it.
     let started = begun.closing_started_at.unwrap();
     tickets.reopen_interrupted("theirs", started).await.unwrap();
     close(&tickets, "theirs", overdue, said("hello")).await;
@@ -277,20 +288,72 @@ async fn a_rollback_keeps_both_promises() {
     db.close().await.unwrap();
 }
 
+/// An open two-year ticket keeps its channel where older releases do not look, so
+/// they can neither post in it nor find it from a button. The database holds every
+/// writer to that. All other tickets stay where those releases expect them.
+#[tokio::test]
+async fn older_releases_cannot_find_the_channel_of_an_open_two_year_ticket() {
+    let Some(db) = database().await else { return };
+    let tickets = store(db.pool(), GUILD);
+    let found = |id: &'static str| {
+        sqlx::query_scalar::<_, String>("SELECT id FROM tickets WHERE channel_id = $1")
+            .bind(id)
+            .fetch_optional(db.pool())
+    };
+    let set = |change: &str| {
+        let sql = format!("UPDATE tickets SET {change} WHERE id = 'ticket'");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).execute(db.pool())
+    };
+    send(&tickets, "ticket", TwoYears).await;
+    assert!(found("ticket").await.unwrap().is_some());
+    assert!(set("transcript_notice_receipt = '1', status = 'open'")
+        .await
+        .is_err());
+
+    tickets.confirm_notice("ticket", RECEIPT).await.unwrap();
+    tickets.claim("ticket", "staff").await.unwrap();
+    assert_eq!(found("ticket").await.unwrap(), None);
+    let ours = tickets.by_channel("ticket").await.unwrap().unwrap();
+    assert_eq!(ours.channel_id.as_deref(), Some("ticket"));
+    assert_eq!(tickets.recoverable().await.unwrap(), [ours]);
+    for change in ["channel_id = 'ticket'", "protected_channel_id = NULL"] {
+        assert!(set(change).await.is_err(), "{change}");
+    }
+
+    // An older release may finish an interrupted close, but not reopen it.
+    let started = at("2027-01-10T00:00:00.000Z");
+    tickets.begin_close("ticket", started).await.unwrap();
+    assert!(found("ticket").await.unwrap().is_some());
+    assert!(set("channel_id = 'ticket', status = 'open'").await.is_err());
+    tickets.reopen_interrupted("ticket", started).await.unwrap();
+    assert_eq!(found("ticket").await.unwrap(), None);
+    close(&tickets, "ticket", started + 2, said("hello")).await;
+    assert!(found("ticket").await.unwrap().is_some());
+
+    for (id, notice) in [("unrecorded", None), ("told-90", Some(NinetyDays))] {
+        open(&tickets, id, notice).await;
+        assert!(found(id).await.unwrap().is_some());
+        old_release_close(db.pool(), id, started).await.unwrap();
+    }
+    db.close().await.unwrap();
+}
+
 /// Until Discord's receipt is stored, no release can open the ticket or save its
-/// transcript, so no deadline is ever chosen for it. A row that got past every
-/// guard is still never deleted for its age.
+/// transcript, so no deadline is ever chosen for it. An older release cannot undo
+/// the opening either once a send started, because the notice may have arrived. A
+/// row that got past every guard is still never deleted for its age.
 #[tokio::test]
 async fn an_unproven_notice_opens_nothing_and_sets_no_deadline() {
     let Some(db) = database().await else { return };
     let tickets = store(db.pool(), GUILD);
     let closed = at("2027-01-10T00:00:00.000Z");
-    for (id, notice, sent) in [
+    let unproven = [
         ("chosen-90", NinetyDays, false),
         ("chosen-2y", TwoYears, false),
         ("sent-90", NinetyDays, true),
         ("sent-2y", TwoYears, true),
-    ] {
+    ];
+    for (id, notice, sent) in unproven {
         if sent {
             send(&tickets, id, notice).await;
         } else {
@@ -305,25 +368,25 @@ async fn an_unproven_notice_opens_nothing_and_sets_no_deadline() {
 
         assert!(tickets.activate(id, id).await.is_err());
         assert!(tickets.begin_close(id, closed).await.is_err());
-        for status in ["open", "closing"] {
+        for (status, refused) in [
+            ("open", true),
+            ("closing", true),
+            ("cleanup_pending", sent),
+            ("creating", false),
+        ] {
             let forced = sqlx::query("UPDATE tickets SET status = $2 WHERE id = $1")
                 .bind(id)
                 .bind(status)
                 .execute(db.pool())
                 .await;
-            assert!(forced.is_err(), "{id} {status}");
+            assert_eq!(forced.is_err(), refused, "{id} {status}");
         }
         refused_close(&tickets, db.pool(), id, closed).await;
+    }
 
-        sqlx::raw_sql("ALTER TABLE ticket_transcripts DISABLE TRIGGER USER")
-            .execute(db.pool())
-            .await
-            .unwrap();
+    drop_guards(db.pool()).await;
+    for (id, ..) in unproven {
         old_release_close(db.pool(), id, closed).await.unwrap();
-        sqlx::raw_sql("ALTER TABLE ticket_transcripts ENABLE TRIGGER USER")
-            .execute(db.pool())
-            .await
-            .unwrap();
     }
     let much_later = at("2099-01-01T00:00:00.000Z");
     assert_eq!(tickets.purge_expired(much_later).await.unwrap(), 0);
@@ -381,8 +444,7 @@ async fn receipts_can_repeat_race_a_close_or_come_too_late() {
     assert!(tickets.confirm_notice("undone", RECEIPT).await.is_err());
     tickets.finish_cleanup("undone", closed).await.unwrap();
     assert!(tickets.confirm_notice("undone", RECEIPT).await.is_err());
-    let expected = ("closed".to_owned(), Some("unknown".to_owned()));
-    assert_eq!(receipt("undone").await, expected);
+    assert_eq!(receipt("undone").await, ("closed".to_owned(), None));
     db.close().await.unwrap();
 }
 
@@ -640,10 +702,7 @@ async fn the_preflight_counts_what_cleanup_will_delete_without_writing() {
 
     // A guard that failed would leave this one. Cleanup never deletes it.
     send(&tickets, "undecided", TwoYears).await;
-    sqlx::raw_sql("ALTER TABLE ticket_transcripts DISABLE TRIGGER USER")
-        .execute(db.pool())
-        .await
-        .unwrap();
+    drop_guards(db.pool()).await;
     old_release_close(db.pool(), "undecided", now - 900 * DAY)
         .await
         .unwrap();

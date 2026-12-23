@@ -24,7 +24,6 @@ fn channel() -> TicketChannelRequest<'static> {
         opener_id: "500",
         username: "Unsafe Username!!!",
         reservation_id: "reservation",
-        notice: TranscriptNotice::NinetyDays,
     }
 }
 

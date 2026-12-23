@@ -2638,7 +2638,7 @@ After the web lead confirms publication, set `V12_EFFECTIVE_AT` in the protected
 
 Unsetting the variable or rolling back to the legacy bot after activation restores the earlier expiry for every cohort. Investigate repeated `moderation_retention_failed` warnings for timestamp parsing errors or lock contention.
 
-Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect. `tickets.transcript_notice` holds the period and is fixed before the channel exists. `tickets.transcript_notice_receipt` is empty before the notice is sent, `unknown` while Discord's answer is missing, and Discord's message id once the notice arrived. Only that id opens the ticket. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
+Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A new ticket is told `2 years` only while v12 is in effect. `tickets.transcript_notice` holds the period and is fixed before the channel exists. `tickets.transcript_notice_receipt` is empty before the notice is sent and after an opening is undone, `unknown` while Discord's answer is missing, and Discord's message id once the notice arrived. Only that id opens the ticket. Every other ticket was told `90 days`, counted from its close. A ticket can close at any time, so the 90-day ticket rule does not drain and must stay.
 
 No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
 
@@ -2653,11 +2653,12 @@ PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> 
 - `without_receipt` counts transcripts without a stored receipt for the notice. Releases before `0514` stored none, so it includes all of their tickets. They could only state 90 days, and they saved a transcript only after staff pressed Close on the message that states it.
 - `undecided` must be 0. Cleanup never deletes these.
 
-Releases before migration `0514` do not read those columns. They post their own 90-day notice only in a channel whose topic is exactly `two-ticket:<id>`. A two-year channel's topic is `two-ticket:v2:<id>`, so those releases cannot shorten its promise. If you roll back to one:
+Releases before migration `0514` do not read those columns. They post their own 90-day notice in any open ticket whose channel is in `tickets.channel_id`. An open two-year ticket keeps its channel in `tickets.protected_channel_id` instead, so those releases cannot find it, whatever anyone changes on Discord. The database refuses any other placement. If you roll back to one:
 
-- Expect every two-year ticket to refuse to close. That release cannot present the ticket's receipt, so the database refuses its transcript. The channel stays, and that release reopens the ticket after 15 to 20 minutes. Close it after you roll forward.
-- Expect `ticket recovery deferred` warnings for two-year tickets. That release cannot repost their buttons, finish an interrupted opening or delete the channel of a failed one. The next release does.
-- Do not edit a ticket channel's topic. It is what keeps that release from posting there. If someone did, the next release stops the ticket: it posts nothing there and refuses to close it.
+- Expect two-year tickets to stand still. That release posts nothing there, and its Claim and Close buttons answer `This channel is not a ticket.` The member and staff can still write. If the member tries to open another ticket, that release says the channel is unavailable. Close these tickets after you roll forward.
+- Expect `ticket recovery deferred` warnings for a two-year ticket whose close was interrupted. That release gives the member write access again but cannot reopen the ticket. The next release does.
+- Expect the same warning for an opening that was interrupted while Discord's answer was missing. The notice may have arrived, so that release cannot delete the channel. The member cannot open another ticket until you roll forward.
+- Expect that release's server cleanup to stop with `database shape unsupported`, as it does after every migration it does not know. It resumes after you roll forward.
 - Keep `V12_EFFECTIVE_AT` set, or every other cohort returns to its earlier expiry. While it is set, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.
 - Roll forward before `2027-03-02T10:21:42Z`. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
 - Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.

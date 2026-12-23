@@ -120,7 +120,7 @@ impl TranscriptNotice {
 /// How far the opening notice got. Only Discord's receipt proves that it arrived.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NoticeDelivery {
-    /// No send has started.
+    /// No send has started, or the opening was undone.
     NotSent,
     /// A send started, and no answer is recorded. The notice may have arrived.
     Unknown,
@@ -142,17 +142,6 @@ impl NoticeRecord {
             NoticeDelivery::Delivered(message_id) => Some(message_id),
             NoticeDelivery::NotSent | NoticeDelivery::Unknown => None,
         }
-    }
-}
-
-/// The topic that ties a channel to its ticket. Releases that know only the
-/// 90-day notice post it only under the first topic, so the second one keeps
-/// them from shortening a two-year promise after a rollback.
-#[must_use]
-pub fn ticket_topic(ticket_id: &str, notice: TranscriptNotice) -> String {
-    match notice {
-        TranscriptNotice::NinetyDays => format!("two-ticket:{ticket_id}"),
-        TranscriptNotice::TwoYears => format!("two-ticket:v2:{ticket_id}"),
     }
 }
 
@@ -284,7 +273,8 @@ impl Ticket {
         Ok(())
     }
 
-    /// Choose the notice before the channel exists, because its topic depends on it.
+    /// Choose the notice before the channel exists, so that nothing can be posted
+    /// in it under other terms.
     pub fn choose_notice(&mut self, notice: TranscriptNotice) -> Result<(), TicketError> {
         if self.status != TicketStatus::Creating || self.channel_id.is_some() {
             return Err(TicketError::InvalidTransition);
@@ -484,6 +474,13 @@ impl Ticket {
         if self.channel_id.is_none() {
             return Err(TicketError::MissingChannel);
         }
+        // An unanswered notice goes with its channel. The database refuses this
+        // step from an older release, which would leave the notice unanswered.
+        if let Some(notice) = &mut self.notice {
+            if notice.delivery == NoticeDelivery::Unknown {
+                notice.delivery = NoticeDelivery::NotSent;
+            }
+        }
         self.status = TicketStatus::CleanupPending;
         self.closed_at = Some(now);
         Ok(())
@@ -610,7 +607,7 @@ pub fn recovery_action(ticket: &Ticket, now: i64, transcript_exists: bool) -> Re
                     channel_id: id.clone(),
                 },
                 None => RecoveryAction::FindCreatingChannel {
-                    topic: ticket_topic(&ticket.id, ticket.terms()),
+                    topic: format!("two-ticket:{}", ticket.id),
                 },
             }
         }
@@ -734,19 +731,10 @@ mod tests {
     fn only_discords_receipt_opens_a_ticket_and_settles_its_period() {
         use TranscriptNotice::{NinetyDays, TwoYears};
         let late = Err(TicketError::InvalidTransition);
-        for (terms, topic) in [
-            (NinetyDays, "two-ticket:reservation"),
-            (TwoYears, "two-ticket:v2:reservation"),
-        ] {
+        for terms in [NinetyDays, TwoYears] {
             let mut t = ticket();
             assert_eq!(t.clone().start_notice("channel"), late);
             t.choose_notice(terms).unwrap();
-            assert_eq!(
-                recovery_action(&t, INTERRUPTED_AFTER_MS, false),
-                RecoveryAction::FindCreatingChannel {
-                    topic: topic.into()
-                }
-            );
             // Chosen, then sent. Neither is a delivery.
             for step in [
                 |_: &mut Ticket| Ok(()),
@@ -772,6 +760,8 @@ mod tests {
             // An undone opening stays undone when the answer arrives late.
             let mut undone = t.clone();
             undone.queue_open_rollback(1).unwrap();
+            let delivery = undone.notice.as_ref().unwrap().delivery.clone();
+            assert_eq!(delivery, NoticeDelivery::NotSent);
             assert_eq!(undone.confirm_notice("1001"), late);
 
             t.confirm_notice("1001").unwrap();

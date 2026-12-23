@@ -1106,7 +1106,6 @@ impl TicketRuntime {
                 opener_id: opener,
                 username,
                 reservation_id: &ticket.id,
-                notice,
             })
             .await
         {
@@ -1213,13 +1212,7 @@ impl TicketRuntime {
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingHistoryAccess)))?;
         member_overwrite(&doc, &ticket.opener_id)
             .map_err(|_| Failure::Store(StoreError::Domain(TicketError::MissingOpenerAccess)))?;
-        // The topic is what kept an older release from posting 90 days here.
-        // Without it a two-year promise is uncertain, so nothing may close.
         let notice = ticket.promised().ok_or(Failure::InvalidEvidence)?;
-        if notice == TranscriptNotice::TwoYears && doc["topic"] != ticket_topic(&ticket.id, notice)
-        {
-            return Err(Failure::InvalidEvidence);
-        }
         let ticket = self
             .store
             .begin_close(&ticket.id, now_millis_for_test())
@@ -1281,7 +1274,6 @@ impl TicketRuntime {
             opener_id: &ticket.opener_id,
             username: "",
             reservation_id: &ticket.id,
-            notice: ticket.terms(),
         }
         .verify_receipt(doc)?;
         Ok(())

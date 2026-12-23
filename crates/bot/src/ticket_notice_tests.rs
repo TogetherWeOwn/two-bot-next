@@ -513,33 +513,6 @@ async fn a_deleted_notice_keeps_its_promise() {
     }
 }
 
-/// Every release since October 2026 posts its own 90-day controls in an open
-/// ticket only when the channel topic is exactly `two-ticket:<id>`. Another
-/// topic therefore keeps them out of a two-year ticket after a rollback, with
-/// nothing to detect later.
-#[tokio::test]
-async fn only_a_90_day_ticket_has_the_topic_older_releases_post_under() {
-    for (v12, older_release_posts) in [(V12, false), (None, true)] {
-        let Some(db) = database().await else { return };
-        let channel = Channel::default();
-        let mock = channel.discord().await;
-        press(&runtime(&db, &mock, v12), TicketAction::Open).await;
-        let id: String = sqlx::query_scalar("SELECT id FROM tickets")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(
-            channel.topic() == format!("two-ticket:{id}"),
-            older_release_posts
-        );
-        // Message backfill skips every channel whose topic starts like this.
-        assert!(channel.topic().starts_with("two-ticket:"));
-        assert!(channel.topic().ends_with(&id));
-        mock.shutdown().await;
-        db.close().await.unwrap();
-    }
-}
-
 /// Every ticket as release 8110ad0bb reads it. That release knows no notice
 /// columns and gives each ticket 90 days, like a ticket without a record.
 async fn read_by_older_release(db: &TestDatabase) -> Vec<Ticket> {
@@ -601,28 +574,6 @@ async fn an_older_release_never_promises_90_days_in_a_two_year_ticket() {
             db.close().await.unwrap();
         }
     }
-}
-
-/// Someone edited the topic of a two-year ticket, so an older release could have
-/// posted 90 days there. No period is certain, so nothing is posted or closed.
-#[tokio::test]
-async fn a_two_year_ticket_without_its_topic_stops() {
-    let Some(db) = database().await else { return };
-    let channel = Channel::default();
-    let mock = channel.discord().await;
-    press(&runtime(&db, &mock, V12), TicketAction::Open).await;
-    let (topic, opened) = (channel.topic(), record(&db).await);
-    channel.set_topic(&topic.replace("v2:", ""));
-    channel.chat(OUT_OF_VIEW);
-
-    let blind = runtime(&db, &mock, V12);
-    let ticket = blind.store.recoverable().await.unwrap().remove(0);
-    assert!(blind.recover_ticket(&ticket).await.is_err());
-    assert_eq!(channel.notices(), [TwoYears]);
-    assert_close_refused(&db, &mock).await;
-    assert_eq!(record(&db).await, opened);
-    mock.shutdown().await;
-    db.close().await.unwrap();
 }
 
 #[tokio::test]

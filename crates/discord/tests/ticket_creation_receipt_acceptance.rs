@@ -5,7 +5,6 @@ mod common;
 
 use common::{MockRest, ScriptedResponse};
 use serde_json::{json, Value};
-use two_bot_core::tickets::TranscriptNotice::{NinetyDays, TwoYears};
 use two_bot_discord::{executor::TicketChannelRequest, ActionExecutor};
 
 fn request() -> TicketChannelRequest<'static> {
@@ -17,7 +16,6 @@ fn request() -> TicketChannelRequest<'static> {
         opener_id: "500",
         username: "Member",
         reservation_id: "receipt-reservation",
-        notice: NinetyDays,
     }
 }
 
@@ -126,36 +124,6 @@ async fn missing_or_wrong_identity_metadata_never_proves_creation() {
     }
     cases.push(("id only", ScriptedResponse::json(201, json!({"id":"600"}))));
     refused(cases).await;
-}
-
-/// The topic keeps an older release from posting a 90-day notice in a two-year
-/// ticket, so a channel with the other period's topic is not the one requested.
-#[tokio::test]
-async fn a_new_channel_must_carry_the_topic_of_its_own_notice() {
-    let topic = |notice| match notice {
-        NinetyDays => "two-ticket:receipt-reservation",
-        TwoYears => "two-ticket:v2:receipt-reservation",
-    };
-    for asked in [NinetyDays, TwoYears] {
-        for answered in [NinetyDays, TwoYears] {
-            let mut doc = receipt();
-            doc["topic"] = json!(topic(answered));
-            let request = TicketChannelRequest {
-                notice: asked,
-                ..request()
-            };
-            assert_eq!(request.verify_receipt(&doc).is_ok(), asked == answered);
-            let mock = MockRest::start(vec![], ScriptedResponse::json(201, doc)).await;
-            let executor =
-                ActionExecutor::with_proxy("receipt-fixture-token".into(), Some(mock.origin()))
-                    .expect("loopback executor");
-            let created = executor.create_ticket_channel(&request).await;
-            assert_eq!(created.is_ok(), asked == answered);
-            let sent: Value = serde_json::from_slice(&mock.requests()[0].body).unwrap();
-            assert_eq!(sent["topic"], topic(asked));
-            mock.shutdown().await;
-        }
-    }
 }
 
 #[tokio::test]
