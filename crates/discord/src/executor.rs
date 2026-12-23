@@ -3568,7 +3568,9 @@ impl ActionExecutor {
                     .content(Some(&content))
                     .allowed_mentions(Some(&mentions)),
             )?;
-            self.call_once_raw(req, &[200]).await?;
+            let mut res = self.call_once_raw(req, &[200]).await?;
+            mutation_receipt_id(&res.body)?;
+            res.complete().await;
             Ok(())
         })
         .await
@@ -4393,6 +4395,7 @@ impl ActionExecutor {
         let client = self.inner.factory.interaction(application);
         let mentions = AllowedMentions::default();
         let creates_followup = matches!(operation, ReplyOperation::Followup(_));
+        let deletes = matches!(operation, ReplyOperation::DeleteOriginal);
         let req = match operation {
             ReplyOperation::Respond(reply) => {
                 let response = super::interactions::text_response(reply);
@@ -4442,23 +4445,14 @@ impl ActionExecutor {
                 Self::request_of(client.delete_response(interaction_token))?
             }
         };
-        let (res, _) = self.send_with_timeout(&req, None).await?;
-        match res.status {
-            200..=299 if creates_followup => {
-                let message: serde_json::Value =
-                    serde_json::from_slice(&res.body).map_err(|_| {
-                        DiscordError::Unavailable("invalid followup response".to_owned())
-                    })?;
-                let id = message["id"]
-                    .as_str()
-                    .and_then(|id| id.parse::<u64>().ok())
-                    .filter(|id| *id != 0)
-                    .ok_or_else(|| DiscordError::Unavailable("missing followup id".to_owned()))?;
-                Ok(Some(id))
-            }
-            200..=299 => Ok(None),
-            _ => Err(throw_for_status(&res)),
-        }
+        let (mut res, _) = self.send_with_timeout(&req, None).await?;
+        let message_id = match res.status {
+            200..=299 if deletes => None,
+            200..=299 => mutation_receipt_id(&res.body)?.parse().ok(),
+            _ => return Err(throw_for_status(&res)),
+        };
+        res.complete().await;
+        Ok(message_id.filter(|_| creates_followup))
     }
 
     /// Complete an acknowledged interaction by editing its original response.
