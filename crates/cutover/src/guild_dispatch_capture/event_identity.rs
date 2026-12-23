@@ -147,12 +147,13 @@ impl EventIdentity {
         };
         let mut said = match kind {
             "MESSAGE_UPDATE" => edit_metadata(payload)?,
+            // A message is created once, so its ID and author are enough.
+            "MESSAGE_CREATE" => payload["author"]["id"].clone(),
             _ => payload.clone(),
         };
         if let Some(fields) = said.as_object_mut() {
             // The hash is stored, so an inviter who may have opted out stays out of it. Invites are told
             // apart by their code.
-            fields.remove("content");
             fields.remove("inviter");
             if kind == AUTOMOD_ACTION {
                 // Several of its other fields quote the message or the rule.
