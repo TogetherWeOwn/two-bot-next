@@ -707,6 +707,55 @@ async fn runtime_reports_committed_work_when_raw_expiry_fails() {
     db.close().await.unwrap();
 }
 
+/// The timeout or a crash can end a run between a late deletion and its report.
+#[tokio::test]
+async fn runtime_reports_a_late_deletion_of_a_run_that_was_stopped() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    sqlx::raw_sql(
+        "UPDATE retention_deletion_requests SET requested_at = now() - interval '73 hours';
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key,
+                                  presence_status, activity_type)
+         VALUES ('PRESENCE_UPDATE', '999999999999999999', '888888888888888888',
+                 now() - interval '31 days', 'raw-expiry-waits', 'online', 0);",
+    )
+    .execute(pool)
+    .await
+    .unwrap();
+    let mut raw_expiry_waits = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM event_store FOR UPDATE")
+        .execute(&mut *raw_expiry_waits)
+        .await
+        .unwrap();
+    two_bot_core::metrics::global().set_retention_backlog(Default::default());
+    let job = crate::retention_jobs::job(pool.clone(), RetentionMode::Execute, Arc::default());
+    let deleted = async {
+        const DONE: &str = "SELECT status = 'completed' FROM retention_deletion_requests";
+        while !sqlx::query_scalar::<_, bool>(DONE)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::select! {
+        ended = (job.action)() => panic!("the run was not stopped: {ended:?}"),
+        () = deleted => {}
+    }
+    raw_expiry_waits.rollback().await.unwrap();
+    assert_eq!(
+        backlog_gauges(),
+        ["0", "0", "0"],
+        "it had no time to report"
+    );
+    tick(pool, RetentionMode::Execute).await.0.unwrap();
+    assert_eq!(backlog_gauges(), ["0", "0", "1"]);
+    db.close().await.unwrap();
+}
+
 #[tokio::test]
 async fn runtime_schema_gap_defers_deletions_and_guild_purges_and_retries_after_repair() {
     let _serial = RUNTIME_LOCK.lock().await;

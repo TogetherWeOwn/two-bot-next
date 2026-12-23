@@ -169,6 +169,45 @@ async fn a_member_request_that_finishes_late_is_reported_and_one_on_time_is_not(
     db.close().await.unwrap();
 }
 
+/// The run that completed a request late may have ended before anybody read its report.
+#[tokio::test]
+async fn later_runs_report_a_late_member_request_for_an_hour() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    for guild in [LATE, ON_TIME] {
+        request_user_deletion(pool, guild, MEMBER).await.unwrap();
+    }
+    let overdue = async || {
+        let out = |guilds: &[String]| guilds.iter().cloned().collect();
+        let mode = RetentionMode::Execute;
+        let run = run_retention_with_cutover(pool, mode, V12Cutover::default(), out);
+        run.await.unwrap().deletions_overdue
+    };
+    assert_eq!(overdue().await, 0);
+    // One second after the deadline and one second before it.
+    sqlx::query(
+        "UPDATE retention_deletion_requests SET requested_at = completed_at
+         - interval '72 hours' - make_interval(secs => CASE guild_id WHEN $1 THEN 1 ELSE -1 END)",
+    )
+    .bind(LATE)
+    .execute(pool)
+    .await
+    .unwrap();
+    for (minutes_later, late) in [(0, 1), (59, 1), (2, 0)] {
+        sqlx::query(
+            "UPDATE retention_deletion_requests SET
+             requested_at = requested_at - make_interval(mins => $1),
+             completed_at = completed_at - make_interval(mins => $1)",
+        )
+        .bind(minutes_later)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(overdue().await, late);
+    }
+    db.close().await.unwrap();
+}
+
 /// The last DELETE waits for a cancellation that fails in the end. That wait passes
 /// once. Counted twice, it would make this purge late.
 #[tokio::test]
