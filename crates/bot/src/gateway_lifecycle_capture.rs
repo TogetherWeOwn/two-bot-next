@@ -151,6 +151,10 @@ mod edit_tests;
 mod tests {
     use super::*;
     use serde_json::json;
+    use twilight_model::gateway::payload::incoming::GuildDelete;
+    use two_bot_core::gateway_session::GatewaySession;
+    use two_bot_cutover::gateway_session::GatewaySessionStore;
+    use two_bot_testsupport::TestDatabase;
 
     #[test]
     fn message_scope_and_edit_metadata() {
@@ -185,6 +189,49 @@ mod tests {
             let expected = usize::from(!unavailable);
             assert_eq!(dispatch(Id::new(10), &event).len(), expected);
         }
+    }
+
+    #[tokio::test]
+    async fn each_removal_of_the_bot_is_stored() {
+        const GUILD: &str = "100000000000000001";
+        let url =
+            std::env::var("TWO_TEST_DATABASE_URL").expect("disposable test database required");
+        let db = TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+            .await
+            .expect("test database");
+        let server = include_str!("../tests/fixtures/voice_guild.json")
+            .replace("\"100\"", &format!("\"{GUILD}\""));
+        let removed: GuildDelete = serde_json::from_value(json!({"id": GUILD})).expect("removal");
+        let deliveries = [
+            (1, 0, Event::GuildDelete(removed.clone())),
+            (
+                2,
+                30,
+                Event::GuildCreate(serde_json::from_str(&server).expect("server")),
+            ),
+            (3, 60, Event::GuildDelete(removed)),
+        ];
+        let start = two_bot_core::funnel::now_millis_for_test();
+        for (sequence, seconds, event) in deliveries {
+            let session = GatewaySession {
+                session_id: "one".into(),
+                sequence,
+                resume_url: "wss://gateway.discord.gg".into(),
+                updated_at_ms: start + seconds * 1_000,
+            };
+            let rows = dispatch(event.guild_id().expect("server ID"), &event);
+            GatewaySessionStore::new(db.pool().clone(), GUILD.into(), 0)
+                .commit_dispatch_with_captures(&session, Default::default(), None, None, &rows)
+                .await
+                .expect("lifecycle commit");
+        }
+        let stored: Vec<String> =
+            sqlx::query_scalar("SELECT event_type FROM event_store ORDER BY id")
+                .fetch_all(db.pool())
+                .await
+                .expect("stored events");
+        db.close().await.expect("test database closed");
+        assert_eq!(stored, ["GUILD_DELETE", "GUILD_CREATE", "GUILD_DELETE"]);
     }
 
     #[test]
