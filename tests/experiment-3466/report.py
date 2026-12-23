@@ -33,8 +33,16 @@ def show(value, digits=3, sign=""):
     return f"{value:{sign},.{digits if abs(value) < 100 else 0}f}"
 
 
+def finished(values):
+    return [value for value in values if value is not None]
+
+
 def spread(values, digits=3):
-    return f"{show(statistics.median(values), digits)} ({show(min(values), digits)} to {show(max(values), digits)})"
+    done = finished(values)
+    lost = f", {len(values) - len(done)} timed out" if len(done) < len(values) else ""
+    if not done:
+        return "none finished" + lost
+    return f"{show(statistics.median(done), digits)} ({show(min(done), digits)} to {show(max(done), digits)}){lost}"
 
 
 def shuffle_test(one, two, rounds=20000):
@@ -61,7 +69,7 @@ def main():
             print(f"{path}: {quiet.count(False)} of {len(quiet)} samples disturbed\n")
         for row in window:
             builds[row["build"]].append(row)
-            if canary:
+            if any(quiet):
                 kept = [us for us, keep in zip(row["cpu_us_per_sample"], quiet) if keep]
                 row["quiet_cpu_us"] = sum(kept) * len(quiet) / len(kept)
     print("Median (lowest to highest). Bots per build: " + ", ".join(f"{name} {len(rows)}" for name, rows in builds.items()) + ".\n")
@@ -95,7 +103,9 @@ def main():
     ])
     for name in timed.keys() - {"main"}:
         for key in ("first_command_ms", "first_voice_join_ms", "ready_seconds"):
-            print(f"Shuffle test, main against {name}, {key}: p = {shuffle_test(*([row[key] for row in timed[build]] for build in ('main', name))):.2f}")
+            pair = [finished(row[key] for row in timed[build]) for build in ("main", name)]
+            if all(pair):
+                print(f"Shuffle test, main against {name}, {key}: p = {shuffle_test(*pair):.2f}")
 
 
 if __name__ == "__main__":

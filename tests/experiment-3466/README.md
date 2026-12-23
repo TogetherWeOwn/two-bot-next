@@ -123,6 +123,7 @@ This is the average share of the 4.58 MB that is left per hour. The rest is repl
 ## Repeat it
 
 You need Linux on x86-64, Docker with cgroup v2, and Python 3.11 or later. Pull the three images named at the top of `measure.py` first. For `checks.py`, also run `npm ci` in `wrangler/`.
+Every bot gets a CPU of its own, counting down from `--first-cpu`, or from the last CPU without it. The hour needs 15 CPUs. The other runs need CPUs 1 to 14. On a smaller server, use fewer `--pods` and a lower `--first-cpu`.
 
 ```sh
 # In a checkout of each version. Use a separate target folder for each one, or
