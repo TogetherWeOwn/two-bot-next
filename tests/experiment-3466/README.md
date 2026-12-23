@@ -33,9 +33,11 @@ A separate 11-minute run with four bots of each kind agrees on memory. It shows 
 All three were built on one server with Rust 1.100.0 and the same command. The `new` program was built just before its commit was made, from the same code without the new test.
 The earlier results compared against `8110ad0bb`, so compare numbers within one page, not across the two.
 
+**Every CPU, network, memory and first-event number on this page belongs to these three programs.** They were not measured again after two later changes: the merge with a newer `main`, and the [attendance fix](#attendance-repairs-stay-on-time) below.
+
 ## What changed
 
-- **The voice worker rests.** The worker and its watchdog each woke four times a second. After 30 seconds with nothing to time, they look every 15 seconds. A voice command wakes them at once.
+- **The voice worker rests.** The worker and its watchdog each woke four times a second. After 30 seconds with nothing to time, they look every 15 seconds, or sooner when an attendance repair is due. A voice command wakes them at once.
 - **`/metrics` is compressed** when the caller asks for gzip. The Worker now asks. Each read shrinks from 88 KB to about 8 KB.
 - **`/readyz` is the same as before.** It checks the database login on every request.
 
@@ -56,6 +58,22 @@ Operators read the login check on `/readyz` before they approve some migrations.
 The test `a_login_that_loses_access_never_repeats_an_earlier_pass` in `crates/bot/src/server.rs` fails on the earlier version and passes now.
 
 The same script reads `/metrics` through Cloudflare's own runtime, with and without gzip. Both pages have the same 99 metrics and the same length.
+
+## Attendance repairs stay on time
+
+When the bot fails to save that someone joined or left an event's voice room, a repair corrects it. Repairs run every 60 seconds.
+In the `new` program, a resting worker could sleep past that time. A review found this after the hour was measured. The worker now also wakes when the repair is due.
+
+These are 1,920 failed saves on a simulated clock, at different moments before, during and after a rest.
+
+| | without the fix | with the fix |
+|---|---|---|
+| longest wait for the repair | 74.7 s | 60.0 s |
+| waited more than 60 s | 354 | 0 |
+| worker wake-ups in an idle hour | 240 | 240 |
+
+The wake-ups did not change, so the fix should cost nothing at idle. That is a conclusion from the count, not a new CPU measurement.
+The test `a_failed_attendance_write_is_repaired_within_a_minute_as_the_server_goes_idle` in `crates/bot/src/voice_rooms_tests.rs` keeps the worst case. The wider sweep was a one-time check and is not in this folder.
 
 ## Regular jobs
 
