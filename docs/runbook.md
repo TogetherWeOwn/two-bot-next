@@ -3802,14 +3802,44 @@ entry row stays authoritative when a display edit fails.
 10-minute lease, re-validates eligibility from fresh membership reads, runs
 the pure draw, commits one draw row and flips to drawn, then announces (edit
 the giveaway message, post the winners with seed and revealed nonce, mark
-announced). Drawn-but-unannounced rows re-announce from the stored row and
-never re-draw; a stale claim with a stored draw skips to announce. Pause
+announced). Drawn-but-unannounced rows continue from the stored row and never
+re-draw, unless they are held (see below); a stale claim with a stored draw
+skips to announce. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,
 enter from two test members, verify two rows plus ephemeral replies, end,
 verify the draw row plus winners post, reroll, verify a second round, then
 cancel a fresh giveaway and verify a later entry is refused.
+
+### Winners posts that are retried or held
+
+Before each winners post, the row saves which one is next as
+`claim_token = 'announce:<draw_no>:<post>'`, so a retry continues with the
+first missing post. A post that Discord refused is retried until it works. A
+post without an answer is retried with the same nonce for two minutes, while
+Discord still recognizes it. After that the giveaway is **held**: a retry could
+post the winners twice, so nothing more is sent. Giveaways that an older version
+drew but never announced are held too, and stay as they are.
+
+The `giveaway_draw` job keeps failing and logs `held` until staff settle it.
+Draws from an older version do not make it fail. `/giveaway inspect` shows
+"Announcement: unconfirmed" for both. To find them:
+
+```sql
+SELECT id, channel_id, claim_token FROM giveaways
+ WHERE status = 'drawn' AND announced_at IS NULL;
+```
+
+Look in the channel for posts of the latest round. Then release one giveaway at
+a time, with the latest `draw_no` and the number of its winners posts that are
+already there. The next tick sends the missing ones, or only closes the giveaway
+when none is missing:
+
+```sql
+UPDATE giveaways SET claim_token = 'announce:<draw_no>:<posts there>', claimed_at = NULL
+ WHERE guild_id = '<guild>' AND id = '<id>' AND status = 'drawn' AND announced_at IS NULL;
+```
 
 ### Lifecycle audit and saved-versus-delivered state
 
