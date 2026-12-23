@@ -145,22 +145,24 @@ impl EventIdentity {
         } else {
             short_hash(&names.collect::<Option<Vec<_>>>()?.join("/"), 4)
         };
+        // The hash is stored, so nothing a member wrote in a message may be in it.
         let mut said = match kind {
             "MESSAGE_UPDATE" => edit_metadata(payload)?,
             // A message is created once, so its ID and author are enough.
             "MESSAGE_CREATE" => payload["author"]["id"].clone(),
+            AUTOMOD_ACTION => json!([
+                payload["user_id"],
+                payload["channel_id"],
+                payload["alert_system_message_id"]
+            ]),
             _ => payload.clone(),
         };
         if let Some(fields) = said.as_object_mut() {
-            // The hash is stored, so an inviter who may have opted out stays out of it. Invites are told
-            // apart by their code.
+            // An inviter may have opted out. Invites are told apart by their code.
             fields.remove("inviter");
-            if kind == AUTOMOD_ACTION {
-                // Several of its other fields quote the message or the rule.
-                let ids = ["user_id", "channel_id", "alert_system_message_id"];
-                fields.retain(|name, _| ids.contains(&name.as_str()));
-            }
         }
+        // The same event can arrive with its fields in another order.
+        said.sort_all_objects();
         Some(Self {
             subject: short_hash(&outer, 4) + &inner,
             content: short_hash(&format!("{kind}{said}"), 8),
