@@ -1,0 +1,16 @@
+go_live	runs 14	{Once: 10, Lost: 4}	send lane after a clean run: free
+kill	kill in recovery	outcome
+none	none	Once
+another job, holding the send lane	none	Once
+0 Before INSERT stream_live_claims	none	Once
+0 After INSERT stream_live_claims	none	Once
+1 Before UPDATE stream_live_claims	none	Once
+1 After UPDATE stream_live_claims	none	Lost
+2 Before INSERT discord_send_admission	none	Lost
+2 After INSERT discord_send_admission	none	Lost
+3 Before POST /channels/:id/messages	none	Lost
+3 After POST /channels/:id/messages	none	Once
+4 Before UPDATE discord_send_admission	none	Once
+4 After UPDATE discord_send_admission	none	Once
+5 Before UPDATE stream_live_claims	none	Once
+5 After UPDATE stream_live_claims	none	Once

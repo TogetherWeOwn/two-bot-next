@@ -1,0 +1,16 @@
+lfg_join	runs 14	{Once: 4, Unsaved: 3, Stray: 7}	send lane after a clean run: free
+kill	kill in recovery	outcome
+none	none	Once
+another job, holding the send lane	none	Stray
+0 Before INSERT lfg_signups	none	Unsaved
+0 After INSERT lfg_signups	none	Unsaved
+1 Before COMMIT	none	Unsaved
+1 After COMMIT	none	Stray
+2 Before INSERT announcements_audit_log	none	Stray
+2 After INSERT announcements_audit_log	none	Stray
+3 Before INSERT discord_send_admission	none	Stray
+3 After INSERT discord_send_admission	none	Stray
+4 Before PATCH /channels/:id/messages/:id	none	Stray
+4 After PATCH /channels/:id/messages/:id	none	Once
+5 Before UPDATE discord_send_admission	none	Once
+5 After UPDATE discord_send_admission	none	Once

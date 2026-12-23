@@ -1,0 +1,18 @@
+event_reminder	runs 16	{Once: 11, Held: 5}	send lane after a clean run: free
+kill	kill in recovery	outcome
+none	none	Once
+another job, holding the send lane	none	Held
+0 Before UPDATE scheduled_messages	none	Once
+0 After UPDATE scheduled_messages	none	Once
+1 Before INSERT automation_audit_log	none	Once
+1 After INSERT automation_audit_log	none	Once
+2 Before COMMIT	none	Once
+2 After COMMIT	none	Held
+3 Before INSERT discord_send_admission	none	Held
+3 After INSERT discord_send_admission	none	Held
+4 Before POST /channels/:id/messages	none	Held
+4 After POST /channels/:id/messages	none	Once
+5 Before UPDATE discord_send_admission	none	Once
+5 After UPDATE discord_send_admission	none	Once
+6 Before INSERT automation_audit_log	none	Once
+6 After INSERT automation_audit_log	none	Once

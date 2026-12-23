@@ -1,0 +1,38 @@
+giveaway_draw	runs 36	{Once: 36}	send lane after a clean run: free
+kill	kill in recovery	outcome
+none	none	Once
+another job, holding the send lane	none	Once
+0 Before UPDATE giveaways	none	Once
+0 After UPDATE giveaways	none	Once
+1 Before INSERT discord_send_admission	none	Once
+1 After INSERT discord_send_admission	none	Once
+2 Before COMMIT	none	Once
+2 After COMMIT	none	Once
+3 Before UPDATE discord_send_admission	none	Once
+3 After UPDATE discord_send_admission	none	Once
+4 Before INSERT giveaway_draws	none	Once
+4 After INSERT giveaway_draws	none	Once
+5 Before UPDATE giveaways	none	Once
+5 After UPDATE giveaways	none	Once
+6 Before COMMIT	none	Once
+6 After COMMIT	none	Once
+7 Before INSERT automation_audit_log	none	Once
+7 After INSERT automation_audit_log	none	Once
+8 Before INSERT discord_send_admission	none	Once
+8 After INSERT discord_send_admission	none	Once
+9 Before PATCH /channels/:id/messages/:id	none	Once
+9 After PATCH /channels/:id/messages/:id	none	Once
+10 Before UPDATE discord_send_admission	none	Once
+10 After UPDATE discord_send_admission	none	Once
+11 Before UPDATE giveaways	none	Once
+11 After UPDATE giveaways	none	Once
+12 Before INSERT discord_send_admission	none	Once
+12 After INSERT discord_send_admission	none	Once
+13 Before POST /channels/:id/messages	none	Once
+13 After POST /channels/:id/messages	none	Once
+14 Before UPDATE discord_send_admission	none	Once
+14 After UPDATE discord_send_admission	none	Once
+15 Before UPDATE giveaways	none	Once
+15 After UPDATE giveaways	none	Once
+16 Before UPDATE giveaways	none	Once
+16 After UPDATE giveaways	none	Once

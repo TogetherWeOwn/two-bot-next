@@ -1,0 +1,22 @@
+lfg_create	runs 20	{Once: 8, Unsaved: 8, Lost: 4}	send lane after a clean run: free
+kill	kill in recovery	outcome
+none	none	Once
+another job, holding the send lane	none	Unsaved
+0 Before INSERT lfg_posts	none	Unsaved
+0 After INSERT lfg_posts	none	Unsaved
+1 Before DELETE lfg_roles	none	Unsaved
+1 After DELETE lfg_roles	none	Unsaved
+2 Before INSERT lfg_roles	none	Unsaved
+2 After INSERT lfg_roles	none	Unsaved
+3 Before COMMIT	none	Unsaved
+3 After COMMIT	none	Lost
+4 Before INSERT discord_send_admission	none	Lost
+4 After INSERT discord_send_admission	none	Lost
+5 Before POST /channels/:id/messages	none	Lost
+5 After POST /channels/:id/messages	none	Once
+6 Before UPDATE discord_send_admission	none	Once
+6 After UPDATE discord_send_admission	none	Once
+7 Before UPDATE lfg_posts	none	Once
+7 After UPDATE lfg_posts	none	Once
+8 Before INSERT announcements_audit_log	none	Once
+8 After INSERT announcements_audit_log	none	Once
