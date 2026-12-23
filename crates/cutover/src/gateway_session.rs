@@ -81,9 +81,9 @@ pub async fn unmark_onboarding_send(pool: &PgPool, id: i64) -> Result<(), sqlx::
 /// What the database knows about the member of a queued welcome or goodbye.
 #[derive(Clone, Copy, Debug, Default, sqlx::FromRow)]
 pub struct QueuedMember {
-    /// The join or leave stored in the job's own transaction is still there.
-    /// An opted-out member never has one.
-    pub on_record: bool,
+    /// When the last stay began, if the bot saw that join itself. An import from
+    /// the member list or from old logs does not count. Every erasure and every
+    /// opt-out deletes it, so a join that is here came after them.
     pub joined_at_ms: Option<i64>,
     pub left_at_ms: Option<i64>,
     /// A goodbye for the same member waits behind the job.
@@ -99,10 +99,9 @@ pub async fn queued_member(
     member_id: &str,
 ) -> Result<QueuedMember, sqlx::Error> {
     sqlx::query_as(
-        "SELECT num_nonnulls(joined_at, gate_cleared_at, left_at) > 0 OR EXISTS (
-                    SELECT FROM privacy_opt_outs WHERE guild_id = $2 AND member_id = $3
-                ) AS on_record,
-                (extract(epoch FROM joined_at) * 1000)::bigint AS joined_at_ms,
+        "SELECT CASE WHEN starts_with(join_source, 'backfill:') IS FALSE
+                     THEN (extract(epoch FROM joined_at) * 1000)::bigint
+                END AS joined_at_ms,
                 (extract(epoch FROM left_at) * 1000)::bigint AS left_at_ms,
                 EXISTS (
                     SELECT FROM gateway_onboarding_jobs
@@ -1235,7 +1234,7 @@ impl GatewaySessionStore {
         .await?;
         for (job_id, member, at) in uncertain {
             let known = queued_member(&mut *tx, job_id, &self.guild_id, &member).await?;
-            if known.on_record {
+            if known.joined_at_ms.is_some() {
                 let at = format_iso_millis(at);
                 record_unconfirmed(&mut tx, &self.guild_id, &member, &at).await?;
             }

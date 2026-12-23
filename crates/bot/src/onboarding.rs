@@ -176,7 +176,6 @@ const SAME_STAY_MS: i64 = 1000;
 /// The queue row a job came from.
 struct QueueRow {
     id: i64,
-    received_at_ms: i64,
     /// Start of the stay a welcome is for. Versions before this one left it out.
     joined_at_ms: Option<i64>,
     /// Start of the stay that a goodbye ends, if the bot could prove it when the
@@ -192,7 +191,6 @@ impl QueueRow {
         let payload: serde_json::Value = serde_json::from_str(&job.payload).unwrap_or_default();
         Self {
             id: job.id,
-            received_at_ms: job.occurred_at_ms,
             joined_at_ms: payload["Welcome"]["joined_at_ms"].as_i64(),
             proven_join_ms: payload["Goodbye"]["proven_join_ms"].as_i64(),
             left_at_ms: payload["Goodbye"]["left_at_ms"].as_i64(),
@@ -207,24 +205,26 @@ impl QueueRow {
     }
 
     /// Whether this welcome is for the stay that began at `live`, as far as the
-    /// member read said. A later stay has a row of its own, and a stay from
-    /// before a deletion gets no welcome after it.
+    /// member read said, and the bot recorded the join that began it. A later stay
+    /// has a row of its own, and a stay from before a deletion gets no welcome
+    /// after it.
     fn is_for_the_current_stay(&self, live: Option<i64>, member: &QueuedMember) -> bool {
-        let Some(current) = live.or(member.joined_at_ms) else {
+        let Some(recorded) = member.joined_at_ms else {
             return false;
         };
         // A join without a time is recorded at the time it was received, which
         // says nothing about a deletion before that.
         let predates = |deleted| live.or(self.joined_at_ms).is_none_or(|at| at <= deleted);
-        if member.leaves_later || member.deleted_at_ms.is_some_and(predates) {
+        if member.leaves_later
+            || member.left_at_ms.is_some()
+            || member.deleted_at_ms.is_some_and(predates)
+        {
             return false;
         }
-        match (self.joined_at_ms, member.joined_at_ms) {
-            (Some(own), _) => member.on_record && current - own <= SAME_STAY_MS,
-            (None, _) if member.left_at_ms.is_some() => false,
-            (None, Some(recorded)) => (current - recorded).abs() <= SAME_STAY_MS,
-            (None, None) => member.on_record && current <= self.received_at_ms + SAME_STAY_MS,
-        }
+        [live, self.joined_at_ms]
+            .into_iter()
+            .flatten()
+            .all(|began| (began - recorded).abs() <= SAME_STAY_MS)
     }
 
     fn withheld(&self, reason: &str) {
@@ -236,15 +236,14 @@ impl QueueRow {
     }
 }
 
-/// A goodbye goes out only while its leave is on record. After a deletion that
-/// has to be the same leave, a join has to be on record too, and the stay has to
-/// be proven to have begun after the deletion. An opt-out removes the record, and
-/// opting in again does not bring it back.
+/// A goodbye goes out only while a join that the bot saw is on record. After a
+/// deletion its leave has to be on record too, and the stay has to be proven to
+/// have begun after the deletion. An opt-out removes the record, and opting in
+/// again does not bring it back.
 fn goodbye_stands(row: &QueueRow, member: &QueuedMember) -> bool {
-    member.on_record
+    member.joined_at_ms.is_some()
         && member.deleted_at_ms.is_none_or(|deleted| {
-            member.joined_at_ms.is_some()
-                && member.left_at_ms == row.left_at_ms
+            member.left_at_ms == row.left_at_ms
                 && row.proven_join_ms.is_some_and(|joined| joined > deleted)
         })
 }
@@ -1879,8 +1878,8 @@ mod tests {
     #[test]
     fn welcome_needs_proof_that_it_is_for_the_current_stay() {
         const T: i64 = 1_000_000;
+        const LATER: i64 = T + 9000;
         let known = QueuedMember {
-            on_record: true,
             joined_at_ms: Some(T),
             ..Default::default()
         };
@@ -1889,74 +1888,23 @@ mod tests {
             left_at_ms: Some(T + 1000),
             ..known
         };
-        let undated_record = QueuedMember {
-            joined_at_ms: None,
-            ..known
-        };
-        for (case, own, received, live, member, sends) in [
-            ("dated", Some(T), T, Some(T), known, true),
-            ("dated, 0.4 s apart", Some(T), T, Some(T + 400), known, true),
-            ("dated, rejoined", Some(T), T, Some(T + 2000), known, false),
-            ("dated, live date missing", Some(T), T, None, known, true),
-            ("dated, deleted", Some(T), T, Some(T), no_record, false),
-            (
-                "dated, join never seen",
-                Some(T),
-                T,
-                Some(T),
-                undated_record,
-                true,
-            ),
-            (
-                "dated, only an old stay on record",
-                Some(T + 9000),
-                T,
-                Some(T + 9000),
-                left,
-                true,
-            ),
-            ("undated", None, T, Some(T), known, true),
-            (
-                "undated, received late",
-                None,
-                T + 9000,
-                Some(T),
-                known,
-                true,
-            ),
-            ("undated, rejoined", None, T, Some(T + 2000), known, false),
-            (
-                "undated, rejoined, late",
-                None,
-                T + 9000,
-                Some(T + 2000),
-                known,
-                false,
-            ),
-            ("undated, left", None, T + 9000, Some(T), left, false),
-            ("undated, live date missing", None, T, None, known, true),
-            ("undated, no record", None, T, Some(T), no_record, false),
-            (
-                "undated, joined before the bot recorded joins",
-                None,
-                T,
-                Some(T - 9000),
-                undated_record,
-                true,
-            ),
-            (
-                "undated, unknown join, rejoined",
-                None,
-                T,
-                Some(T + 2000),
-                undated_record,
-                false,
-            ),
-            ("no date anywhere", None, T, None, undated_record, false),
+        for (case, own, live, member, sends) in [
+            ("dated", Some(T), Some(T), known, true),
+            ("dated, 0.4 s apart", Some(T), Some(T + 400), known, true),
+            ("dated, rejoined", Some(T), Some(T + 2000), known, false),
+            ("dated, live date missing", Some(T), None, known, true),
+            ("dated, no record", Some(T), Some(T), no_record, false),
+            ("dated, old leave", Some(LATER), Some(LATER), left, false),
+            ("dated, old join", Some(LATER), Some(LATER), known, false),
+            ("undated", None, Some(T), known, true),
+            ("undated, rejoined", None, Some(T + 2000), known, false),
+            ("undated, left", None, Some(T), left, false),
+            ("undated, live date missing", None, None, known, true),
+            ("undated, no record", None, Some(T), no_record, false),
+            ("no date anywhere", None, None, no_record, false),
         ] {
             let row = QueueRow {
                 id: 1,
-                received_at_ms: received,
                 joined_at_ms: own,
                 proven_join_ms: None,
                 left_at_ms: None,
@@ -1973,7 +1921,7 @@ mod tests {
                 ..member
             };
             assert!(
-                !row.is_for_the_current_stay(live, &deleted_at(T + 9000)),
+                !row.is_for_the_current_stay(live, &deleted_at(LATER)),
                 "{case}"
             );
             assert_eq!(
