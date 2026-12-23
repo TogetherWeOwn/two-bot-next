@@ -108,7 +108,8 @@ impl Fixture {
             &FunnelWrite {
                 member_id: Some(member.clone()),
                 guild_id: guild.clone(),
-                event_type: "first_message".to_owned(),
+                // Unlike `first_message`, a member can have more than one of these.
+                event_type: "voice_session_start".to_owned(),
                 occurred_at: at.clone(),
                 source: format!("opt-out-question-{minutes_ago}"),
                 metadata: Some("{}".to_owned()),
