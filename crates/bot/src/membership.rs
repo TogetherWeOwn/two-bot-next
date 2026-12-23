@@ -21,6 +21,8 @@ struct Seen {
     servers: Option<HashSet<u64>>,
     /// The connection is up, and a resumed one has replayed what it missed.
     current: bool,
+    /// The current retention run asked while nobody could tell.
+    unanswered: bool,
 }
 
 impl Membership {
@@ -78,12 +80,23 @@ impl Membership {
         Some(!self.seen().servers.as_ref()?.contains(&guild))
     }
 
+    pub(crate) fn retention_run_begins(&self) {
+        self.seen().unanswered = false;
+    }
+
+    /// The last retention run held purges because nobody could tell, and now the bot can.
+    pub(crate) fn can_tell_now(&self) -> bool {
+        let seen = self.seen();
+        seen.unanswered && seen.current && seen.servers.is_some()
+    }
+
     /// The servers that the bot knows it is not in, and none unless it is
     /// connected. The whole answer is from one moment: a return or a lost
     /// connection comes before all of it or after all of it.
     pub(crate) fn confirmed_absent(&self, guild_ids: &[String]) -> HashSet<String> {
-        let seen = self.seen();
+        let mut seen = self.seen();
         let (true, Some(servers)) = (seen.current, &seen.servers) else {
+            seen.unanswered |= !guild_ids.is_empty();
             return HashSet::new();
         };
         let absent = |guild: &str| guild.parse().is_ok_and(|guild| !servers.contains(&guild));

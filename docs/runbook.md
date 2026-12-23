@@ -1798,8 +1798,9 @@ held at least one queued server purge because the bot may be in that server. The
 rows and the queue entry keep their original time, so the 72-hour deadline keeps
 running. The alert fires on the first sample above 0 and clears at 0.
 
-The run repeats every 15 minutes. One alert soon after a start or a reconnect
-clears at the next run, once READY has listed the servers the bot is in.
+The run repeats every 15 minutes. If it held a purge because the bot was not connected,
+it repeats within about a minute after READY has listed the servers the bot is in. So one
+alert soon after a start or a reconnect clears by itself.
 
 First response: find the log line `retention guild purge held: the bot may be in
 this server, kept queued`. It names the server and how long it has waited. Then

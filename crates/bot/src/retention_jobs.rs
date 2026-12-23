@@ -43,6 +43,9 @@ pub const NAME: &str = "retention";
 
 /// Bounded cadence: fifteen minutes, inside the 60 s..=1 h contract.
 const CADENCE: Duration = Duration::from_secs(RETENTION_CADENCE_SECONDS);
+/// The time between a run that held server purges because the bot could not tell whether
+/// it is out, and the next one, once it can. A purge due before that would be late.
+const CADENCE_ONCE_KNOWN: Duration = Duration::from_secs(60);
 /// Per-attempt budget: two minutes, positive and no greater than cadence.
 const TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -148,7 +151,7 @@ impl Drop for AlertUnrecorded {
     }
 }
 
-/// The supervised retention job: fixed-phase [`CADENCE`], jittered start,
+/// The supervised retention job: fixed-phase [`CADENCE`] or [`CADENCE_ONCE_KNOWN`], jittered start,
 /// per-attempt [`TIMEOUT`], panic-isolated by the supervisor like every job.
 /// The real action calls the existing cutover retention operation; every
 /// successful report emits one structured `retention_run` event with the
@@ -174,16 +177,24 @@ pub(crate) fn job_with_cutover(
     membership: Arc<Membership>,
 ) -> Job {
     let cadence = CADENCE;
+    let known = Arc::clone(&membership);
     Job {
         name: NAME,
         cadence,
-        cadence_source: None,
+        cadence_source: Some(Arc::new(move || {
+            if known.can_tell_now() {
+                CADENCE_ONCE_KNOWN
+            } else {
+                CADENCE
+            }
+        })),
         startup_jitter: jobs::startup_jitter(cadence, rand::random()),
         timeout: TIMEOUT,
         action: Arc::new(move || {
             let pool = pool.clone();
             let membership = Arc::clone(&membership);
             Box::pin(async move {
+                membership.retention_run_begins();
                 let retention = run_retention_with_cutover(&pool, mode, cutover, |guilds| {
                     membership.confirmed_absent(guilds)
                 });
