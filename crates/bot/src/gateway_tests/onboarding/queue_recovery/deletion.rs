@@ -4,6 +4,8 @@
 use two_bot_cutover::deletion_intake::request_member_deletion;
 use two_bot_cutover::retention::{fulfill_user_deletion, run_retention, RetentionMode};
 
+use super::lost_session::start_after;
+use super::restart::saved;
 use super::*;
 
 /// Everything that deletes a member.
@@ -21,7 +23,7 @@ async fn delete(pool: sqlx::PgPool, path: Path, request: String) {
     match path {
         Path::Operator => {
             let actor = "queue-recovery-test";
-            let (guild, member) = (SERVER.to_string(), MEMBER.to_string());
+            let (guild, member) = (server().to_string(), MEMBER.to_string());
             erase_member(&pool, &guild, &member, ErasureMode::Execute { actor })
                 .await
                 .unwrap();
@@ -39,7 +41,7 @@ async fn delete(pool: sqlx::PgPool, path: Path, request: String) {
 async fn request(bench: &Bench) -> String {
     request_member_deletion(
         bench.db.pool(),
-        &SERVER.to_string(),
+        &server().to_string(),
         &MEMBER.to_string(),
         "400000000000000000",
     )
@@ -72,6 +74,7 @@ async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
         .await
         .unwrap();
         assert!(marked && posts(&bench.mock).is_empty());
+        saved(&bench, 3).await;
 
         let deletion = tokio::spawn(delete(bench.db.pool().clone(), path, request));
         tokio::time::sleep(Duration::from_secs(1)).await;
@@ -95,8 +98,7 @@ async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
         assert!(!runner.task.is_finished(), "a deleted job is not a failure");
         runner.stop().await;
 
-        let (ws, runner) = bench.start().await;
-        ws.send(resumed(4)).await;
+        let (_ws, runner) = start_after(&bench, &[]).await;
         tokio::time::sleep(Duration::from_millis(500)).await;
         assert_eq!(
             (bench.welcomed().len(), bench.goodbyes()),

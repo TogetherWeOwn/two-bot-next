@@ -12,7 +12,7 @@ use super::*;
 /// Store a leave with its goodbye, which says this name.
 async fn store_goodbye(bench: &Bench, seq: u64, name: &str, at: i64) {
     let job = OnboardingJob::Goodbye {
-        guild_id: SERVER,
+        guild_id: server(),
         username: name.into(),
         bot: false,
         joined_at_ms: None,
@@ -160,7 +160,7 @@ async fn names_after_two_leaves_at_the_same_time(second: Second) -> Vec<String> 
         if matches!(second, Second::ImportAfterARejoin) {
             let leave = FunnelWrite {
                 member_id: Some(MEMBER.to_string()),
-                guild_id: SERVER.to_string(),
+                guild_id: server().to_string(),
                 event_type: "member_leave".into(),
                 occurred_at: joined_at_wire(at),
                 source: "backfill:log:server-log".into(),

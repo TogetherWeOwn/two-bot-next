@@ -1,8 +1,11 @@
 //! Full-schema erasure acceptance, only on the guarded disposable test service.
 
 use sqlx::PgPool;
+use two_bot_core::gateway_funnel::FunnelBatch;
+use two_bot_core::gateway_session::GatewaySession;
 use two_bot_core::member_moderation_store::{PgMemberModerationStore, WarningHistoryEntry};
-use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore};
+use two_bot_core::{ChannelAuditRow, ChannelClaim, ChannelModerationStore, EventType, FunnelEvent};
+use two_bot_cutover::gateway_session::{FunnelDispatch, GatewayJob, GatewaySessionStore};
 use two_bot_cutover::member_erasure::{erase_member, plan, schema_gaps, ErasureMode};
 use two_bot_cutover::retention::{request_user_deletion, run_retention, RetentionMode};
 use two_bot_testsupport::TestDatabase;
@@ -497,6 +500,133 @@ async fn requested_deletion_takes_them_within_72_hours() {
     .await
     .unwrap();
     assert!(in_time);
+    db.close().await.unwrap();
+}
+
+async fn saved_sessions(pool: &PgPool) -> Vec<(String, i32)> {
+    sqlx::query_as("SELECT guild_id, shard_id FROM gateway_sessions ORDER BY 1, 2")
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+fn session(id: &str, sequence: u64) -> GatewaySession {
+    GatewaySession {
+        session_id: id.into(),
+        sequence,
+        resume_url: "wss://gateway-us-east1-b.discord.gg".into(),
+        updated_at_ms: 1_790_000_000_000,
+    }
+}
+
+/// Discord sends a resumed session what the bot missed, also what happened
+/// before the erasure. Without the saved session the next start gets none of it.
+#[tokio::test]
+async fn erasure_ends_the_saved_gateway_sessions_of_its_server() {
+    let Some(db) = database().await else { return };
+    for (guild, shard) in [(GUILD, 0), (GUILD, 1), ("1", 0)] {
+        GatewaySessionStore::new(db.pool().clone(), guild.into(), shard)
+            .commit_dispatch(&session("fixture", 5), FunnelBatch::default())
+            .await
+            .unwrap();
+    }
+    let all: [(String, i32); 3] = [("1".into(), 0), (GUILD.into(), 0), (GUILD.into(), 1)];
+    let erase = |mode| erase_member(db.pool(), GUILD, USER, mode);
+    let execute = ErasureMode::Execute { actor: ACTOR };
+
+    erase(ErasureMode::DryRun).await.unwrap();
+    assert_eq!(saved_sessions(db.pool()).await, all, "a dry run");
+    let deny = "ALTER TABLE member_erasure_audit ADD CONSTRAINT deny CHECK (false) NOT VALID";
+    sqlx::query(deny).execute(db.pool()).await.unwrap();
+    assert!(erase(execute).await.is_err());
+    assert_eq!(saved_sessions(db.pool()).await, all, "a failed erasure");
+    let allow = "ALTER TABLE member_erasure_audit DROP CONSTRAINT deny";
+    sqlx::query(allow).execute(db.pool()).await.unwrap();
+
+    erase(execute).await.unwrap();
+    assert_eq!(saved_sessions(db.pool()).await, all[..1], "the erasure");
+    db.close().await.unwrap();
+}
+
+/// A bot that ran through the erasure still holds the old session in memory.
+/// It must not save it again, nor anything that it received from it.
+#[tokio::test]
+async fn running_bot_does_not_bring_back_a_session_that_an_erasure_ended() {
+    let Some(db) = database().await else { return };
+    let new_store = || GatewaySessionStore::new(db.pool().clone(), GUILD.into(), 0);
+    let join = || FunnelBatch {
+        events: vec![FunnelEvent {
+            guild_id: GUILD.parse().unwrap(),
+            member_id: Some(USER.parse().unwrap()),
+            event_type: EventType::MemberJoin,
+            occurred_at: "2026-09-21T10:00:00.000Z".into(),
+            source: "gateway".into(),
+            metadata: None,
+            dedupe_token: None,
+        }],
+        ..Default::default()
+    };
+    let save = async |store: &GatewaySessionStore, session: GatewaySession, with_job: bool| {
+        if with_job {
+            let job = GatewayJob {
+                payload: format!(r#"{{"Welcome":{{"guild_id":{GUILD},"member_id":{USER}}}}}"#),
+                occurred_at_ms: session.updated_at_ms,
+            };
+            let saved = store.commit_dispatch_with_job(&session, join(), Some(job));
+            saved.await.map(|_| ())
+        } else {
+            let batch = join();
+            let saved = store.commit_funnel_group(vec![FunnelDispatch { session, batch }]);
+            saved.await.map(|_| ())
+        }
+    };
+    let about_member = async || -> i64 {
+        sqlx::query_scalar(
+            "SELECT (SELECT count(*) FROM events WHERE member_id = $1)
+                  + (SELECT count(*) FROM members WHERE member_id = $1)
+                  + (SELECT count(*) FROM gateway_onboarding_jobs WHERE payload IS NOT NULL)",
+        )
+        .bind(USER)
+        .fetch_one(db.pool())
+        .await
+        .unwrap()
+    };
+
+    for (resumed, with_job) in [(false, false), (false, true), (true, false), (true, true)] {
+        let case = format!("resumed {resumed}, with a job {with_job}");
+        let mut store = new_store();
+        save(&store, session("before", 5), with_job).await.unwrap();
+        if resumed {
+            store = new_store();
+            assert!(store.load_for_boot().await.unwrap().0.is_some(), "{case}");
+        }
+        let execute = ErasureMode::Execute { actor: ACTOR };
+        erase_member(db.pool(), GUILD, USER, execute).await.unwrap();
+
+        for sequence in [6, 7] {
+            let refused = save(&store, session("before", sequence), with_job).await;
+            let reason = refused.expect_err(&case).to_string();
+            assert!(
+                reason.contains("saved gateway session is gone"),
+                "{case}: {reason}"
+            );
+        }
+        assert!(
+            !store.advance(&session("before", 8)).await.unwrap(),
+            "{case}"
+        );
+        assert!(saved_sessions(db.pool()).await.is_empty(), "{case}");
+        assert_eq!(about_member().await, 0, "{case}");
+
+        let store = new_store();
+        assert!(store.load_for_boot().await.unwrap().0.is_none(), "{case}");
+        save(&store, session("after", 1), with_job).await.unwrap();
+        save(&store, session("after", 2), with_job).await.unwrap();
+        store.clear().await.unwrap();
+        save(&store, session("own", 1), with_job).await.unwrap();
+        store.clear().await.unwrap();
+        erase_member(db.pool(), GUILD, USER, execute).await.unwrap();
+    }
     db.close().await.unwrap();
 }
 

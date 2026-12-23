@@ -147,7 +147,7 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .expect("checkpoint read")
         .expect("checkpoint");
     session.sequence += 1;
-    let commit = async |session: &GatewaySession| {
+    let commit = async |store: &GatewaySessionStore, session: &GatewaySession| {
         store
             .commit_dispatch_with_captures(
                 session,
@@ -159,8 +159,8 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
             .await
             .expect("lifecycle commit");
     };
-    commit(&session).await;
-    commit(&session).await;
+    commit(&store, &session).await;
+    commit(&store, &session).await;
     let stored = rows().await.expect("read lifecycle capture");
     assert_eq!(stored.len(), 3);
     assert_eq!(stored[2]["message_edited"], true);
@@ -171,14 +171,16 @@ async fn gateway_member_capture_follows_checkpoint_and_privacy() {
         .await
         .expect("apply erasure");
     assert!(rows().await.expect("read after erasure").is_empty());
+    // An erasure ends the saved session, so the bot starts again.
+    let store = GatewaySessionStore::new(pool.clone(), GUILD.to_string(), 1);
     session.sequence += 1;
-    commit(&session).await;
+    commit(&store, &session).await;
     assert_eq!(rows().await.expect("read before opt-out").len(), 1);
     opt_out_member(&privacy, &GUILD.to_string(), MEMBER, "self")
         .await
         .expect("apply opt-out");
     session.sequence += 1;
-    commit(&session).await;
+    commit(&store, &session).await;
     assert!(rows().await.expect("read after opt-out").is_empty());
     assert_eq!(
         store

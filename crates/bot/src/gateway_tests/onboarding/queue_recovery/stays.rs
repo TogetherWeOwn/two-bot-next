@@ -287,7 +287,7 @@ async fn onboarding_queue_old_welcome_respects_an_opt_out() {
             bench.world().here.insert(MEMBER + n, JOINED_AT);
         }
         sqlx::query("INSERT INTO privacy_opt_outs (guild_id, member_id) VALUES ($1, $2)")
-            .bind(SERVER.to_string())
+            .bind(server().to_string())
             .bind(MEMBER.to_string())
             .execute(bench.db.pool())
             .await

@@ -8,6 +8,8 @@ use std::sync::{
     Mutex,
 };
 
+use two_bot_core::backup::guild_config::TWO_STAGING_GUILD_ID;
+use two_bot_core::onboarding::TWO_GUILD_ID;
 use two_bot_core::send_admission::{
     AdmissionError, AdmissionFuture, AdmissionPermit, SendAdmission, SendCompletion, SendCooldown,
     TokenKey,
@@ -20,6 +22,7 @@ use two_bot_testsupport::TestDatabase;
 use super::*;
 
 mod deletion;
+mod erasure;
 mod gaps;
 mod lost_session;
 mod restart;
@@ -27,13 +30,24 @@ mod round_trips;
 mod stays;
 mod two_leaves;
 
-const SERVER: u64 = 200_000_000_000_000_022;
 const MEMBER: u64 = 300_000_000_000_000_000;
 const JOINED_AT: i64 = RECEIPT_AT;
 const REJOINED_AT: i64 = JOINED_AT + 60_000;
 const QUEUE_LIMIT: u64 = 32;
 const WELCOMES: &str = "/api/v10/channels/12/messages";
 const GOODBYES: &str = "/api/v10/channels/13/messages";
+
+/// The server that the bot serves. `TWO_DEPLOY_ENV` names its role, as it does for
+/// the bot. Without a role it is some other server.
+fn server() -> u64 {
+    let id = match std::env::var("TWO_DEPLOY_ENV").as_deref() {
+        Ok("production") => TWO_GUILD_ID,
+        Ok("staging") => TWO_STAGING_GUILD_ID,
+        Ok(role) => panic!("no server has the role {role}"),
+        Err(_) => "200000000000000022",
+    };
+    id.parse().unwrap()
+}
 
 /// Who Discord says is here and since when, and how it answers a message.
 #[derive(Default)]
@@ -47,6 +61,13 @@ struct World {
 
 fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
     let path = request.path.strip_prefix("/api/v10").unwrap();
+    if path.ends_with("/callback") {
+        return ScriptedResponse::status(204);
+    }
+    if request.method == "PATCH" {
+        assert!(path.ends_with("/messages/@original"), "{path}");
+        return ScriptedResponse::json(200, json!({"id":"98"}));
+    }
     if request.method == "POST" {
         return if world.refuse_posts {
             ScriptedResponse::rate_limited(0.1, "1")
@@ -58,17 +79,18 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
     if let Some(id) = path.strip_prefix("/channels/") {
         return ScriptedResponse::json(
             200,
-            json!({"id":id,"guild_id":SERVER.to_string(),"type":0,"permission_overwrites":[]}),
+            json!({"id":id,"guild_id":server().to_string(),"type":0,"permission_overwrites":[]}),
         );
     }
     let guild = path
-        .strip_prefix(&format!("/guilds/{SERVER}"))
+        .strip_prefix(&format!("/guilds/{}", server()))
         .expect("only this server is read");
     match guild {
-        "" => ScriptedResponse::json(200, json!({"id":SERVER.to_string(),"owner_id":"888"})),
-        "/roles" => {
-            ScriptedResponse::json(200, json!([{"id":SERVER.to_string(),"permissions":"3072"}]))
-        }
+        "" => ScriptedResponse::json(200, json!({"id":server().to_string(),"owner_id":"888"})),
+        "/roles" => ScriptedResponse::json(
+            200,
+            json!([{"id":server().to_string(),"permissions":"3072"}]),
+        ),
         "/members/999" => {
             ScriptedResponse::json(200, json!({"user":{"id":"999","bot":true},"roles":[]}))
         }
@@ -94,7 +116,7 @@ fn answer(world: &World, request: &RestRequest) -> ScriptedResponse {
 
 fn welcome(member: u64) -> OnboardingJob {
     OnboardingJob::Welcome {
-        guild_id: SERVER,
+        guild_id: server(),
         member_id: member,
         bot: false,
         pending: false,
@@ -105,7 +127,7 @@ fn welcome(member: u64) -> OnboardingJob {
 
 fn join(seq: u64, member: u64, joined_at: i64) -> Value {
     json!({"op":0,"s":seq,"t":"GUILD_MEMBER_ADD","d":{
-        "guild_id":SERVER.to_string(),
+        "guild_id":server().to_string(),
         "user":{"id":member.to_string(),"username":"mock-member","discriminator":"0","bot":false},
         "roles":[],"deaf":false,"mute":false,"flags":0,"pending":false,
         "joined_at":joined_at_wire(joined_at)
@@ -114,14 +136,14 @@ fn join(seq: u64, member: u64, joined_at: i64) -> Value {
 
 fn left(seq: u64, member: u64) -> Value {
     json!({"op":0,"s":seq,"t":"GUILD_MEMBER_REMOVE","d":{
-        "guild_id":SERVER.to_string(),
+        "guild_id":server().to_string(),
         "user":{"id":member.to_string(),"username":"mock-member","discriminator":"0"}
     }})
 }
 
 fn goodbye(member: u64) -> OnboardingJob {
     OnboardingJob::Goodbye {
-        guild_id: SERVER,
+        guild_id: server(),
         username: "mock-member".into(),
         bot: false,
         joined_at_ms: Some(JOINED_AT),
@@ -132,7 +154,7 @@ fn goodbye(member: u64) -> OnboardingJob {
 /// What the gateway records about a join or leave beside the job.
 fn fact(event_type: EventType, member: u64, at: i64) -> FunnelEvent {
     FunnelEvent {
-        guild_id: SERVER,
+        guild_id: server(),
         member_id: Some(member),
         occurred_at: two_bot_core::funnel::format_iso_millis(at),
         ..event(event_type, "")
@@ -167,9 +189,10 @@ impl Bench {
     }
 
     fn store(&self) -> GatewaySessionStore {
-        GatewaySessionStore::new(self.db.pool().clone(), SERVER.to_string(), 0).with_resume_policy(
-            two_bot_core::gateway_session::ResumePolicy::for_bootstrap(Some("ws://127.0.0.1:1")),
-        )
+        GatewaySessionStore::new(self.db.pool().clone(), server().to_string(), 0)
+            .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
+                Some("ws://127.0.0.1:1"),
+            ))
     }
 
     async fn store_dispatch(&self, seq: u64, events: Vec<FunnelEvent>, job: Option<GatewayJob>) {
@@ -214,7 +237,7 @@ impl Bench {
     fn runtime(&self, executor: ActionExecutor) -> OnboardingRuntime {
         ensure_crypto_provider();
         let vars = [
-            ("DISCORD_GUILD_ID", SERVER.to_string()),
+            ("DISCORD_GUILD_ID", server().to_string()),
             ("TWO_ONBOARDING_MODE", "session".into()),
             ("TWO_ONBOARDING_DRY_RUN", "0".into()),
             ("DISCORD_LANDING_CHANNEL_IDS", "12".into()),
@@ -227,7 +250,7 @@ impl Bench {
             self.db.pool().clone(),
             executor,
             &HashMap::from(vars),
-            SERVER,
+            server(),
             999,
         )
         .unwrap()
@@ -277,7 +300,7 @@ impl Bench {
     async fn erase(&self, member: u64) {
         erase_member(
             self.db.pool(),
-            &SERVER.to_string(),
+            &server().to_string(),
             &member.to_string(),
             ErasureMode::Execute {
                 actor: "queue-recovery-test",
@@ -305,7 +328,7 @@ impl Bench {
     /// about them, and leaves the queue.
     async fn opt_out_and_back_in(&self, member: u64) {
         let db = CutoverDb::from_pool(self.db.pool().clone());
-        let (guild, member) = (SERVER.to_string(), member.to_string());
+        let (guild, member) = (server().to_string(), member.to_string());
         opt_out_member(&db, &guild, &member, "queue-recovery-test")
             .await
             .unwrap();
@@ -709,10 +732,17 @@ async fn erased_member_is_left_alone(running: bool) {
             bench.erase(MEMBER).await;
         }
         bench.world().read_delay = Duration::from_secs(1);
-        let (ws, runner) = bench.start().await;
-        ws.send(resumed(4)).await;
+        let (_ws, runner) = if running {
+            let (ws, runner) = bench.start().await;
+            ws.send(resumed(4)).await;
+            // The next event would end this start, because the erasure ends its session.
+            restart::saved(&bench, 4).await;
+            (ws, runner)
+        } else {
+            lost_session::start_after(&bench, &[]).await
+        };
         if running {
-            let recipient = format!("/api/v10/guilds/{SERVER}/members/{MEMBER}");
+            let recipient = format!("/api/v10/guilds/{}/members/{MEMBER}", server());
             wait_request(&bench.mock, "GET", &recipient).await;
             bench.erase(MEMBER).await;
         }

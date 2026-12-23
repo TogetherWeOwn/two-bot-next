@@ -21,7 +21,7 @@ enum Gap {
 
 fn presence(seq: u64) -> Value {
     json!({"op":0,"s":seq,"t":"PRESENCE_UPDATE","d":{
-        "user":{"id":(MEMBER + 1).to_string()},"guild_id":SERVER.to_string(),
+        "user":{"id":(MEMBER + 1).to_string()},"guild_id":server().to_string(),
         "status":"online","activities":[],"client_status":{"desktop":"online"}
     }})
 }
@@ -42,7 +42,7 @@ async fn miss_events(bench: &Bench, ws: &GatewayFixture, gap: Gap) -> u64 {
         Gap::BeforeTheLeave => last + 2,
         Gap::Outage => {
             ws.send(json!({"op":0,"s":last + 1,"t":"GUILD_DELETE","d":{
-                "id":SERVER.to_string(),"unavailable":true
+                "id":server().to_string(),"unavailable":true
             }}))
             .await;
             ws.send(snapshot(last + 2, None)).await;

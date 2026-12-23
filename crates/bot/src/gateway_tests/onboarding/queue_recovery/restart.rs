@@ -20,7 +20,7 @@ enum Join {
 }
 
 pub(super) async fn delete_member(bench: &Bench, interaction: &str) {
-    let (guild, member) = (SERVER.to_string(), MEMBER.to_string());
+    let (guild, member) = (server().to_string(), MEMBER.to_string());
     let request = request_member_deletion(bench.db.pool(), &guild, &member, interaction)
         .await
         .unwrap();
@@ -212,7 +212,7 @@ async fn proof_ends(meanwhile: Meanwhile, restarts: bool) {
             Meanwhile::DeletedAgain => delete_member(&bench, "400000000000000001").await,
             Meanwhile::OptedOut => {
                 let db = CutoverDb::from_pool(pool.clone());
-                let (guild, member) = (SERVER.to_string(), MEMBER.to_string());
+                let (guild, member) = (server().to_string(), MEMBER.to_string());
                 opt_out_member(&db, &guild, &member, "queue-recovery-test")
                     .await
                     .unwrap();

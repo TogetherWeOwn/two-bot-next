@@ -57,7 +57,7 @@ async fn run(bench: &Bench, resume: &str, identify: &str) -> Runner {
 /// members out.
 pub(super) fn snapshot(seq: u64, member_since: Option<i64>) -> Value {
     let server = include_str!("../../../../tests/fixtures/voice_guild.json")
-        .replace("\"100\"", &format!("\"{SERVER}\""));
+        .replace("\"100\"", &format!("\"{}\"", server()));
     let mut server: Value = serde_json::from_str(&server).unwrap();
     if let Some(joined_at) = member_since {
         let member = json!({
@@ -93,10 +93,34 @@ async fn wait_too_long(bench: &Bench) {
 /// Begin the next session, with a server that lists the member or does not.
 async fn begin_the_next_session(bench: &Bench, ws: &GatewayFixture, member_since: Option<i64>) {
     let mut begins = ready(&ws.mock.url, NEXT_SESSION);
-    begins["d"]["guilds"] = json!([{"id":SERVER.to_string(),"unavailable":true}]);
+    begins["d"]["guilds"] = json!([{"id":server().to_string(),"unavailable":true}]);
     ws.send(begins).await;
     ws.send(snapshot(2, member_since)).await;
     in_the_next_session(bench).await;
+}
+
+/// One start after the bot was away. Discord replays what the bot `missed` if it
+/// resumes its session, and describes the server as it is now if it begins a new
+/// one. Returns when the queue is empty.
+pub(super) async fn start_after(bench: &Bench, missed: &[Value]) -> (GatewayFixture, Runner) {
+    let mut ws = gateway(true).await;
+    let runner = run(bench, &ws.mock.url, &ws.mock.url).await;
+    let auth = ws.mock.authentication().await;
+    if auth["op"] == 6 {
+        for event in missed {
+            ws.send(event.clone()).await;
+        }
+        let last = auth["d"]["seq"].as_u64().unwrap() + missed.len() as u64 + 1;
+        ws.send(resumed(last)).await;
+        saved(bench, last).await;
+    } else {
+        let member_since = bench.world().here.get(&MEMBER).copied();
+        begin_the_next_session(bench, &ws, member_since).await;
+    }
+    while bench.open_jobs().await > 0 {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    (ws, runner)
 }
 
 /// A member joins after a deletion, with a time from Discord. The session ends.
@@ -147,7 +171,7 @@ async fn leave_after(session: Session, rejoins: bool, listed: bool) -> Value {
 
         let cache = runner.pipeline.cache();
         let memory = cache
-            .member(Id::new(SERVER), Id::new(MEMBER))
+            .member(Id::new(server()), Id::new(MEMBER))
             .and_then(|member| member.joined_at())
             .map(|at| match at.as_micros() / 1000 {
                 at if at == first => "first join",
