@@ -174,8 +174,6 @@ cargo fmt --all -- --check
 
 Hosted `check` already runs `--workspace --test '*'` and all-target clippy, so this
 new integration target is included without adding workflows/dependencies.
-Required exact-head gates remain `check` (fmt/clippy/tests/cargo-deny), `pr-lint`
-and `gitleaks`. The PR must be independently reviewed and squash-merged.
 
 Initial controller evidence: bounded wrapper refused with exit 75,
 `not a real directory: /paperclip/.cache/two-bot-next-bounded`; Cargo was also not
