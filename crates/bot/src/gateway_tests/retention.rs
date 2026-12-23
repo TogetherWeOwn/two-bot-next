@@ -797,13 +797,19 @@ mod returns {
             Self::default()
         }
 
-        /// It could ask Discord's API, but nothing asks yet.
-        fn asking(_: &MockRest) -> Self {
-            Self::new()
+        /// It can ask Discord's API.
+        fn asking(rest: &MockRest) -> Self {
+            let process = Self::new();
+            let token = "retention-membership-token".to_owned();
+            let rest = two_bot_discord::ActionExecutor::with_proxy(token, Some(rest.origin()));
+            process.0.ask(rest.unwrap());
+            process
         }
 
         /// So much time passes that an answer of the API cannot be from before a return.
-        fn settle(&self) {}
+        fn settle(&self) {
+            self.0.settle();
+        }
 
         async fn connect(&self, pool: &PgPool, peer: &Peer) -> RunningGateway {
             let mut state = ShardState::from(Arc::new(RwLock::new(GatewayState::Armed)));
@@ -1598,6 +1604,8 @@ mod returns {
                 process.0.absent_from(guild) == Some(true)
             })
             .await;
+            process.settle();
+            process.0.confirm_removals().await;
         };
         process.retention_while(pool, returns_and_leaves).await;
         wait_sequence(&gateway.store, 3).await;

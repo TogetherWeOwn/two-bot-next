@@ -19,6 +19,8 @@ pub(crate) struct Checks {
     pub(crate) asked: Option<Vec<String>>,
     /// Those for which the bot was not confirmed gone.
     pub(crate) held: Vec<String>,
+    /// Those of them where the bot is known to be in the server, so nothing is late.
+    pub(crate) inside: Vec<String>,
 }
 
 impl Checks {
@@ -83,6 +85,7 @@ impl Checks {
                                 AND due_at < statement_timestamp()) AS doubted,
                         CASE WHEN returned THEN returned_late AND overdue_alerted IS NOT TRUE
                              WHEN NOT returned THEN due_at < statement_timestamp()
+                                 AND NOT removal_id = ANY($3::text[]::uuid[])
                              ELSE due_at = '-infinity' END AS late
                  FROM retention_purge_checks FULL JOIN queue USING (removal_id)
                  WHERE due_at IS NOT NULL OR returned
@@ -105,6 +108,7 @@ impl Checks {
         )
         .bind(&self.held)
         .bind(asked)
+        .bind(&self.inside)
         .execute(&mut *conn)
         .await?;
         Ok(())

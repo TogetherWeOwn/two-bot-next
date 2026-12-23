@@ -4,50 +4,113 @@
 //! Discord has not delivered yet, or that could not be written, leaves the note
 //! in place, so retention asks here before it deletes and again right before it
 //! commits.
+//!
+//! Discord can deliver a removal again after the bot came back, and that looks like a
+//! second removal. So a removal that only a dispatch told of stays in doubt until
+//! Discord's API says that the bot is out.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
+use std::time::Duration;
 
+use futures_util::future::BoxFuture;
+use tokio::time::{timeout, Instant};
 use twilight_gateway::Event;
 use twilight_model::gateway::payload::incoming::GuildCreate;
+use two_bot_cutover::retention::Whereabouts;
+use two_bot_discord::ActionExecutor;
+
+/// The bot has to be gone for this long before an answer that it is out counts. An older
+/// answer could be from before a return.
+const SETTLED: Duration = Duration::from_secs(600);
+/// How long one answer may take. A call ends by itself before that, unless the bot has just
+/// started. One that is cut off can block the bot's next calls for a minute.
+const ANSWER: Duration = Duration::from_secs(10);
+/// No question starts later than this.
+const QUESTIONS: Duration = Duration::from_secs(10);
+/// The longest that [`Membership::confirm_removals`] can take.
+pub(crate) const LOOKUPS: Duration = ANSWER.saturating_add(QUESTIONS);
+
+/// What the bot asks Discord's API. `None` is no clear answer.
+pub(crate) trait Lookup: Send + Sync {
+    /// Every server the bot is in.
+    fn servers(&self) -> BoxFuture<'_, Option<HashSet<u64>>>;
+    /// Whether Discord says that the bot cannot see this server. Alone that is no proof
+    /// that the bot is out of it.
+    fn hidden(&self, guild: u64) -> BoxFuture<'_, Option<bool>>;
+}
+
+impl Lookup for ActionExecutor {
+    fn servers(&self) -> BoxFuture<'_, Option<HashSet<u64>>> {
+        Box::pin(async { ActionExecutor::servers(self).await.ok() })
+    }
+
+    fn hidden(&self, guild: u64) -> BoxFuture<'_, Option<bool>> {
+        Box::pin(async move { Some(self.guild_name(guild).await.ok()?.is_none()) })
+    }
+}
 
 #[derive(Default)]
-pub(crate) struct Membership(Mutex<Seen>);
+pub(crate) struct Membership {
+    seen: Mutex<Seen>,
+    api: OnceLock<Box<dyn Lookup>>,
+}
 
 #[derive(Default)]
 struct Seen {
-    /// Every server the bot is in. Unknown until READY lists them, and again
-    /// after a dispatch was lost.
-    servers: Option<HashSet<u64>>,
+    /// Every server the bot is in, and when the connection last said so. Unknown until
+    /// READY lists them, and again after a dispatch was lost.
+    servers: Option<HashMap<u64, Instant>>,
     /// The connection is up, and a resumed one has replayed what it missed.
     current: bool,
     /// The current retention run asked while nobody could tell.
     unanswered: bool,
+    /// Removals that only a dispatch told of, by server. A return or READY ends the doubt,
+    /// and so does Discord's API if it says that the bot is out.
+    doubts: HashMap<u64, Doubt>,
+    /// Counts removals and questions.
+    count: u64,
     /// Returns that have come but are not written yet, by server. Until then the queue
     /// has the removal that they ended, even if the bot is out again. A return whose
     /// write fails stays here: the process ends then, and Discord sends it again.
     unwritten: HashMap<u64, u32>,
 }
 
+#[derive(Clone, Copy)]
+struct Doubt {
+    /// The number of the removal. An answer about an older one says nothing about it.
+    removal: u64,
+    /// When the bot was last known to be in the server.
+    last_in: Instant,
+    /// Discord's API said after the removal that the bot is in the server.
+    inside: bool,
+    /// The number of the last question about this server alone.
+    asked: u64,
+}
+
 impl Membership {
     fn seen(&self) -> std::sync::MutexGuard<'_, Seen> {
-        self.0
+        self.seen
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
     /// Record a dispatch as soon as it is received, before any write it causes.
     pub(crate) fn observe(&self, event: &Event) {
-        let mut seen = self.seen();
+        let seen = &mut *self.seen();
+        let now = Instant::now();
         match event {
             Event::Ready(ready) => {
-                seen.servers = Some(ready.guilds.iter().map(|guild| guild.id.get()).collect());
+                let listed = ready.guilds.iter().map(|guild| (guild.id.get(), now));
+                seen.servers = Some(listed.collect());
+                seen.doubts.clear();
                 seen.current = true;
             }
             Event::Resumed => seen.current = true,
             Event::GuildCreate(created) => {
+                seen.doubts.remove(&created.id().get());
                 if let Some(servers) = &mut seen.servers {
-                    servers.insert(created.id().get());
+                    servers.insert(created.id().get(), now);
                 }
                 if let Some(guild) = written_return(event) {
                     *seen.unwritten.entry(guild).or_default() += 1;
@@ -56,8 +119,19 @@ impl Membership {
             // An outage: the bot is still in the server.
             Event::GuildDelete(deleted) if deleted.unavailable == Some(true) => {}
             Event::GuildDelete(deleted) => {
-                if let Some(servers) = &mut seen.servers {
-                    servers.remove(&deleted.id.get());
+                let guild = deleted.id.get();
+                let left = seen.servers.as_mut().and_then(|all| all.remove(&guild));
+                let doubted = seen.doubts.get(&guild).map(|doubt| doubt.last_in);
+                // If neither has it, the bot was already known to be out.
+                if let Some(last_in) = left.or(doubted) {
+                    seen.count += 1;
+                    let doubt = Doubt {
+                        removal: seen.count,
+                        last_in,
+                        inside: false,
+                        asked: 0,
+                    };
+                    seen.doubts.insert(guild, doubt);
                 }
             }
             _ => {}
@@ -95,11 +169,84 @@ impl Membership {
     /// before READY. A removal that Discord never delivered shows only here.
     pub(crate) fn absent_from(&self, guild: &str) -> Option<bool> {
         let guild = guild.parse().ok()?;
-        Some(!self.seen().servers.as_ref()?.contains(&guild))
+        Some(!self.seen().servers.as_ref()?.contains_key(&guild))
     }
 
     pub(crate) fn retention_run_begins(&self) {
         self.seen().unanswered = false;
+    }
+
+    /// Where [`Self::confirm_removals`] asks. Only the first call counts.
+    pub(crate) fn ask(&self, api: impl Lookup + 'static) {
+        let _ = self.api.set(Box::new(api));
+    }
+
+    /// Ask Discord's API about every removal that is in doubt. The bot is out of a server if
+    /// the full list of its servers lacks it and Discord also refuses to show it. Anything
+    /// else leaves the doubt, and a later run asks again.
+    pub(crate) async fn confirm_removals(&self) {
+        let mut doubts: Vec<(u64, Doubt)> = {
+            let seen = self.seen();
+            seen.doubts
+                .iter()
+                .map(|(&id, &doubt)| (id, doubt))
+                .collect()
+        };
+        let (Some(api), false) = (self.api.get(), doubts.is_empty()) else {
+            self.seen().unanswered |= !doubts.is_empty();
+            return;
+        };
+        let began = Instant::now();
+        let listed = timeout(ANSWER, api.servers()).await.ok().flatten();
+        let listed = listed.filter(|listed| self.may_be_complete(listed, began));
+        // One at a time: the bot has one lane for its calls, and refuses a second one. The
+        // server that has waited longest goes first, so a slow answer about one of them
+        // delays the others only once.
+        doubts.sort_unstable_by_key(|(_, doubt)| doubt.asked);
+        for (guild, doubt) in doubts {
+            let inside = match &listed {
+                Some(listed) if listed.contains(&guild) => Some(true),
+                Some(_) if began >= doubt.last_in + SETTLED && began.elapsed() < QUESTIONS => {
+                    self.asks_about(guild);
+                    let hidden = timeout(ANSWER, api.hidden(guild)).await.ok().flatten();
+                    (hidden == Some(true)).then_some(false)
+                }
+                _ => None,
+            };
+            self.answered(guild, doubt.removal, inside, began);
+        }
+    }
+
+    /// Whether the list has every server that the connection says the bot is in.
+    fn may_be_complete(&self, listed: &HashSet<u64>, began: Instant) -> bool {
+        self.seen().servers.as_ref().is_some_and(|servers| {
+            servers
+                .iter()
+                .all(|(guild, last_in)| listed.contains(guild) || *last_in > began)
+        })
+    }
+
+    fn asks_about(&self, guild: u64) {
+        let seen = &mut *self.seen();
+        seen.count += 1;
+        if let Some(doubt) = seen.doubts.get_mut(&guild) {
+            doubt.asked = seen.count;
+        }
+    }
+
+    fn answered(&self, guild: u64, removal: u64, inside: Option<bool>, began: Instant) {
+        let seen = &mut *self.seen();
+        let Some(doubt) = seen.doubts.get_mut(&guild) else {
+            return;
+        };
+        match inside {
+            _ if doubt.removal != removal => seen.unanswered = true,
+            Some(true) => (doubt.inside, doubt.last_in) = (true, began),
+            Some(false) => {
+                seen.doubts.remove(&guild);
+            }
+            None => seen.unanswered |= !doubt.inside,
+        }
     }
 
     /// The last retention run held purges because nobody could tell, and now the bot can.
@@ -108,22 +255,47 @@ impl Membership {
         seen.unanswered && seen.current && seen.servers.is_some()
     }
 
-    /// The servers that the bot knows it is not in, and none unless it is
-    /// connected. One with a return that is not written yet is not among them. The
-    /// whole answer is from one moment: a return or a lost connection comes before all
-    /// of it or after all of it.
-    pub(crate) fn confirmed_absent(&self, guild_ids: &[String]) -> HashSet<String> {
+    /// The servers that the bot knows it is out of and those that it knows it is in, and
+    /// none unless it is connected. One with a return that is not written yet is not among
+    /// the first, nor one whose removal is in doubt. The whole answer is from one moment: a
+    /// return or a lost connection comes before all of it or after all of it.
+    pub(crate) fn whereabouts(&self, guild_ids: &[String]) -> Whereabouts {
         let mut seen = self.seen();
+        let mut bot = Whereabouts::default();
         let (true, Some(servers)) = (seen.current, &seen.servers) else {
             seen.unanswered |= !guild_ids.is_empty();
-            return HashSet::new();
+            return bot;
         };
-        let absent = |guild: &str| {
-            guild.parse().is_ok_and(|guild| {
-                !servers.contains(&guild) && !seen.unwritten.contains_key(&guild)
-            })
-        };
-        guild_ids.iter().filter(|id| absent(id)).cloned().collect()
+        for id in guild_ids {
+            let Ok(guild) = id.parse() else { continue };
+            let doubt = seen.doubts.get(&guild);
+            if servers.contains_key(&guild) || doubt.is_some_and(|doubt| doubt.inside) {
+                bot.inside.insert(id.clone());
+            } else if doubt.is_none() && !seen.unwritten.contains_key(&guild) {
+                bot.out.insert(id.clone());
+            }
+        }
+        bot
+    }
+
+    #[cfg(test)]
+    pub(crate) fn confirmed_absent(&self, guild_ids: &[String]) -> HashSet<String> {
+        self.whereabouts(guild_ids).out
+    }
+
+    /// [`SETTLED`] passes.
+    #[cfg(test)]
+    pub(crate) fn settle(&self) {
+        let seen = &mut *self.seen();
+        let doubts = seen.doubts.values_mut().map(|doubt| &mut doubt.last_in);
+        for last_in in seen
+            .servers
+            .iter_mut()
+            .flat_map(|all| all.values_mut())
+            .chain(doubts)
+        {
+            *last_in -= SETTLED;
+        }
     }
 
     /// Connected, and READY listed no server.
@@ -137,7 +309,8 @@ impl Membership {
     #[cfg(test)]
     pub(crate) fn ready_without_servers(&self) {
         let mut seen = self.seen();
-        seen.servers = Some(HashSet::new());
+        seen.servers = Some(HashMap::new());
+        seen.doubts.clear();
         seen.current = true;
     }
 }
@@ -162,6 +335,9 @@ pub(crate) fn is_foreign_return(event: &Event, configured: &str) -> bool {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use tokio::sync::Notify;
 
     const HERE: &str = "111111111111111111";
     const OTHER: &str = "222222222222222222";
@@ -200,9 +376,64 @@ mod tests {
         [HERE, OTHER].map(|guild| absent.contains(guild))
     }
 
-    #[test]
-    fn only_a_listed_and_connected_bot_confirms_that_it_is_out() {
-        let membership = Membership::default();
+    fn inside(membership: &Membership) -> [bool; 2] {
+        let bot = membership.whereabouts(&[HERE, OTHER].map(str::to_owned));
+        [HERE, OTHER].map(|guild| bot.inside.contains(guild))
+    }
+
+    /// What Discord's API says, and how.
+    #[derive(Clone, Default)]
+    struct Api(Arc<Answers>);
+
+    #[derive(Default)]
+    struct Answers {
+        /// `None` fails.
+        servers: Mutex<Option<HashSet<u64>>>,
+        /// Discord shows this server although the list may lack it.
+        shown: Mutex<Option<u64>>,
+        /// Nothing comes back about these.
+        silent: Mutex<HashSet<u64>>,
+        /// An answer about one server waits for `released`.
+        held: AtomicBool,
+        released: Notify,
+    }
+
+    impl Api {
+        fn lists(&self, servers: &[&str]) {
+            let servers = servers.iter().map(|id| id.parse().unwrap()).collect();
+            *self.0.servers.lock().unwrap() = Some(servers);
+        }
+    }
+
+    impl Lookup for Api {
+        fn servers(&self) -> BoxFuture<'_, Option<HashSet<u64>>> {
+            Box::pin(async { self.0.servers.lock().unwrap().clone() })
+        }
+
+        fn hidden(&self, guild: u64) -> BoxFuture<'_, Option<bool>> {
+            Box::pin(async move {
+                if self.0.held.load(Ordering::SeqCst) {
+                    self.0.released.notified().await;
+                }
+                if self.0.silent.lock().unwrap().contains(&guild) {
+                    std::future::pending::<()>().await;
+                }
+                Some(*self.0.shown.lock().unwrap() != Some(guild))
+            })
+        }
+    }
+
+    /// Discord's API lists no server.
+    fn asking() -> (Membership, Api) {
+        let (membership, api) = (Membership::default(), Api::default());
+        api.lists(&[]);
+        membership.ask(api.clone());
+        (membership, api)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_a_listed_and_connected_bot_confirms_that_it_is_out() {
+        let (membership, _) = asking();
         assert_eq!(absent(&membership), [false, false], "not connected yet");
         assert_eq!(membership.absent_from(HERE), None);
         membership.observe(&ready(&[HERE]));
@@ -216,8 +447,13 @@ mod tests {
         assert_eq!(absent(&membership), [false, true], "an outage");
         assert_eq!(membership.absent_from(HERE), Some(false), "an outage");
         membership.observe(&left(HERE, None));
-        assert_eq!(absent(&membership), [true, true], "a removal");
+        assert_eq!(absent(&membership), [false, true], "a removal in doubt");
         assert_eq!(membership.absent_from(HERE), Some(true), "a removal");
+        tokio::time::advance(SETTLED).await;
+        membership.confirm_removals().await;
+        assert_eq!(absent(&membership), [true, true], "a confirmed removal");
+        membership.observe(&left(HERE, None));
+        assert_eq!(absent(&membership), [true, true], "it was out already");
         membership.observe(&dispatch(
             "GUILD_CREATE",
             json!({"id":HERE,"unavailable":true}),
@@ -226,13 +462,15 @@ mod tests {
         assert_eq!(membership.absent_from(HERE), Some(false), "a return");
     }
 
-    #[test]
-    fn a_resumed_connection_confirms_again_unless_dispatches_were_lost() {
-        let membership = Membership::default();
+    #[tokio::test(start_paused = true)]
+    async fn a_resumed_connection_confirms_again_unless_dispatches_were_lost() {
+        let (membership, _) = asking();
         membership.observe(&ready(&[HERE]));
         membership.disconnected();
         assert_eq!(absent(&membership), [false, false], "disconnected");
         membership.observe(&left(HERE, None));
+        tokio::time::advance(SETTLED).await;
+        membership.confirm_removals().await;
         assert_eq!(absent(&membership), [false, false], "still replaying");
         membership.observe(&Event::Resumed);
         assert_eq!(absent(&membership), [true, true], "replayed");
@@ -271,6 +509,95 @@ mod tests {
         assert_eq!(absent(&membership), [false, true], "one still waits");
         membership.return_written(here);
         assert_eq!(absent(&membership), [true, true], "both are written");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_confirms_only_the_removal_it_was_asked_about() {
+        let (membership, api) = asking();
+        membership.observe(&ready(&[HERE]));
+        membership.observe(&left(HERE, None));
+        tokio::time::advance(SETTLED).await;
+        api.0.held.store(true, Ordering::SeqCst);
+        tokio::join!(biased; membership.confirm_removals(), async {
+            let back = json!({"id":HERE,"unavailable":true});
+            membership.observe(&dispatch("GUILD_CREATE", back));
+            membership.observe(&left(HERE, None));
+            membership.settle();
+            api.0.released.notify_one();
+        });
+        assert_eq!(absent(&membership), [false, true], "a later removal");
+        assert!(membership.can_tell_now(), "asked again soon");
+        api.0.released.notify_one();
+        membership.confirm_removals().await;
+        assert_eq!(absent(&membership), [true, true]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_two_clear_answers_long_after_the_bot_was_there_confirm_a_removal() {
+        let (membership, api) = asking();
+        let both = [HERE, OTHER];
+        let doubted = async |why: &str| {
+            membership.retention_run_begins();
+            membership.confirm_removals().await;
+            assert_eq!(absent(&membership), [false, false], "{why}");
+            assert_eq!(inside(&membership), [false, true], "{why}");
+            assert!(membership.can_tell_now(), "{why}: asked again soon");
+        };
+        membership.observe(&ready(&both));
+        membership.observe(&left(HERE, None));
+        api.lists(&[OTHER]);
+        doubted("the bot was there a moment ago").await;
+        tokio::time::advance(SETTLED - Duration::from_secs(1)).await;
+        doubted("not long enough ago").await;
+        tokio::time::advance(Duration::from_secs(1)).await;
+        *api.0.servers.lock().unwrap() = None;
+        doubted("no list").await;
+        api.lists(&[]);
+        doubted("a list without a server that the bot is in").await;
+        api.lists(&[OTHER]);
+        *api.0.shown.lock().unwrap() = HERE.parse().ok();
+        doubted("not on the list, but Discord shows it").await;
+
+        api.lists(&both);
+        membership.retention_run_begins();
+        membership.confirm_removals().await;
+        assert_eq!(inside(&membership), [true, true], "on the list");
+        assert!(!membership.can_tell_now(), "nothing to hurry for");
+        *api.0.servers.lock().unwrap() = None;
+        membership.confirm_removals().await;
+        assert_eq!(inside(&membership), [true, true], "no news");
+        api.lists(&[OTHER]);
+        *api.0.shown.lock().unwrap() = None;
+        membership.confirm_removals().await;
+        assert_eq!(
+            absent(&membership),
+            [false, false],
+            "it was there a moment ago"
+        );
+        tokio::time::advance(SETTLED).await;
+        membership.confirm_removals().await;
+        assert_eq!(absent(&membership), [true, false]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn servers_without_an_answer_delay_no_other_one_for_long() {
+        let (membership, api) = asking();
+        let silent: Vec<String> = (1..=3).map(|n| format!("33333333333333333{n}")).collect();
+        let mut all: Vec<&str> = silent.iter().map(String::as_str).collect();
+        *api.0.silent.lock().unwrap() = all.iter().map(|id| id.parse().unwrap()).collect();
+        all.extend([HERE, OTHER]);
+        membership.observe(&ready(&all));
+        for guild in &all {
+            membership.observe(&left(guild, None));
+        }
+        tokio::time::advance(SETTLED).await;
+        for _ in 0..=silent.len() {
+            let began = Instant::now();
+            membership.confirm_removals().await;
+            assert!(began.elapsed() <= LOOKUPS);
+        }
+        assert_eq!(absent(&membership), [true, true]);
+        assert!(membership.confirmed_absent(&silent).is_empty());
     }
 
     /// The bot moves between two servers and is always in one of them, so an

@@ -11,7 +11,7 @@ use std::time::{Duration, Instant};
 use sqlx::PgPool;
 use two_bot_cutover::retention::{
     deletion_reviews, handle_guild_delete, request_user_deletion, run_retention_with_cutover,
-    RetentionMode, RetentionReport, V12Cutover,
+    run_retention_with_membership, RetentionMode, RetentionReport, V12Cutover, Whereabouts,
 };
 use two_bot_testsupport::TestDatabase;
 
@@ -153,6 +153,45 @@ async fn a_held_purge_is_reported_by_the_run_in_which_its_deadline_passes() {
         .await
         .unwrap();
     assert_eq!(alerts(pool).await, [(1, 1, true)], "no repeat");
+    db.close().await.unwrap();
+}
+
+/// Nothing is due while the bot is in the server. Once it may be out again, or is, the
+/// deadline is the one of the removal.
+#[tokio::test]
+async fn a_purge_is_not_late_while_the_bot_is_known_to_be_in_the_server() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    removed(pool, LATE).await;
+    due_in(pool, PURGE_DUE_IN, LATE, Duration::ZERO).await;
+    let all = |guilds: &[String]| guilds.iter().cloned().collect();
+    let run = async |mode, look: fn(HashSet<String>) -> Whereabouts| {
+        let look = |guilds: &[String]| look(all(guilds));
+        let run = run_retention_with_membership(pool, mode, V12Cutover::default(), look);
+        let report = run.await.unwrap();
+        (report.guild_purges_unconfirmed, report.guild_purges_overdue)
+    };
+    let inside = |inside| Whereabouts {
+        inside,
+        ..Whereabouts::default()
+    };
+    assert_eq!(run(RetentionMode::DryRun, inside).await, (1, 0));
+    for _ in 0..2 {
+        assert_eq!(run(RetentionMode::Execute, inside).await, (1, 0));
+        assert_eq!(alerts(pool).await, [(1, 0, true)], "held, and not late");
+    }
+    let unknown = |_| Whereabouts::default();
+    assert_eq!(run(RetentionMode::DryRun, unknown).await, (1, 1));
+    assert_eq!(run(RetentionMode::Execute, unknown).await, (1, 1));
+    assert_eq!(alerts(pool).await, [(1, 0, true), (1, 1, true)]);
+    assert_eq!(left(pool).await, (1, 1));
+    let out = |out| Whereabouts {
+        out,
+        ..Whereabouts::default()
+    };
+    assert_eq!(run(RetentionMode::Execute, out).await, (0, 1));
+    assert_eq!(left(pool).await, (0, 0));
+    assert_eq!(alerts(pool).await.len(), 2, "no repeat");
     db.close().await.unwrap();
 }
 

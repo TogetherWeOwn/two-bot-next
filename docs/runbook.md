@@ -1827,14 +1827,23 @@ The run repeats every 15 minutes. If it held a purge because the bot was not con
 it repeats within about a minute after READY has listed the servers the bot is in. So one
 alert soon after a start or a reconnect clears by itself.
 
+A removal that the connection reported also needs a word from Discord's API: the full list
+of the bot's servers lacks the server, and Discord refuses to show it. An answer from the
+first 10 minutes after the bot was last in the server does not count, because it could be
+from before a return. Until there is one, the run repeats about once a minute.
+
 First response: find the log line `retention guild purge held: the bot may be in
-this server, kept queued`. It names the server and how long it has waited. Then
-check whether the bot is in that server:
+this server, kept queued`. It names the server and how long it has waited. With
+`bot_is_in=true` the bot is in the server, so nothing has to be deleted and the purge does
+not count as overdue. Otherwise check whether the bot is in that server:
 
 - It is: the return should cancel the purge. Look for a failed cancellation or a
-  gateway that is not connected.
-- It is not: check that the gateway is connected and that READY arrived since the
-  last start. The next run after that purges the server.
+  gateway that is not connected. If there is neither, Discord delivered an old removal
+  again after the return. Restart the bot before the 72 hours are over. Discord then lists
+  the server again, and that cancels the purge. A restart after them raises one more
+  overdue alert, because the bot cannot prove that the return was in time.
+- It is not: check that the gateway is connected, that READY arrived since the last
+  start and that Discord's API answers. The next run after that purges the server.
 - It came back and was removed again: the return was not written yet when the run looked.
   The next run finds the second removal with its own time.
 
@@ -1846,8 +1855,8 @@ Escalate as in [how long a held deletion can wait](#how-long-a-held-deletion-can
 
 `two_bot_retention_guild_purges_overdue` is above 0. At least one server purge
 passed its 72 hours before the last retention run committed its deletions. That
-includes a purge which the run finished late. The alert clears after the first run
-without one.
+includes a purge which the run finished late, and not one that waits because the bot is
+known to be in the server. The alert clears after the first run without one.
 
 First response: read the `retention_run` log line of that run and follow the count
 that is above 0:

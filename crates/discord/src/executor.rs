@@ -4022,6 +4022,29 @@ impl ActionExecutor {
             .ok_or_else(|| DiscordError::Rejected("invalid guild metadata".to_owned()))
     }
 
+    /// Every server the bot is in, via `GET /users/@me/guilds`: one attempt with the shared
+    /// 5 s abort. An error if the list may lack one: a full page, or an entry that cannot be
+    /// read or is in an outage.
+    /// <https://docs.discord.com/developers/resources/user#get-current-user-guilds>
+    pub async fn servers(&self) -> Result<std::collections::HashSet<u64>, DiscordError> {
+        #[derive(serde::Deserialize)]
+        struct Listed {
+            id: Id<GuildMarker>,
+            #[serde(default)]
+            unavailable: bool,
+        }
+        const PAGE: u16 = 200;
+        let request = Self::request_of(self.inner.factory.current_user_guilds().limit(PAGE))?;
+        let mut res = self.call_once_raw_paced(request, &[200]).await?;
+        let page = serde_json::from_slice::<Vec<Listed>>(&res.body);
+        res.complete().await;
+        page.ok()
+            .filter(|page| page.len() < usize::from(PAGE))
+            .filter(|page| page.iter().all(|server| !server.unavailable))
+            .map(|page| page.iter().map(|server| server.id.get()).collect())
+            .ok_or_else(|| DiscordError::Rejected("incomplete server list".to_owned()))
+    }
+
     /// One paced, bounded bootstrap read with its status: an unreadable body
     /// is `None` so callers can refuse with their own fixed error.
     ///

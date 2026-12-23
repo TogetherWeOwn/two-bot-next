@@ -103,6 +103,45 @@ async fn only_a_named_refusal_means_that_the_guild_is_not_visible() {
     }
 }
 
+/// Whether the bot is still in a server may rest on this list, so it must be complete.
+#[tokio::test]
+async fn only_a_complete_list_names_the_servers_of_the_bot() {
+    let full: Vec<_> = (1..=200).map(|id| json!({"id": id.to_string()})).collect();
+    let two = json!([{"id": "2222"}, {"id": "3333", "unavailable": false}]);
+    let answers = [
+        (200, json!([]), Some(vec![])),
+        (200, two, Some(vec![2222, 3333])),
+        (200, json!(full[1..]), Some((2..=200).collect())),
+        (200, json!(full), None),
+        (
+            200,
+            json!([{"id": "2222"}, {"id": "3333", "unavailable": true}]),
+            None,
+        ),
+        (200, json!([{"id": "2222"}, {"name": "no id"}]), None),
+        (200, json!([{"id": "0"}]), None),
+        (200, json!({"code": 50001}), None),
+        (200, json!(null), None),
+        (403, json!({"code": 50001}), None),
+        (404, json!({"code": 10004}), None),
+        (429, json!({"retry_after": 0.001}), None),
+        (500, json!([]), None),
+    ];
+    for (status, body, servers) in answers {
+        let answer = ScriptedResponse::json(status, body.clone());
+        let mock = MockRest::start(vec![answer], ScriptedResponse::status(500)).await;
+        let executor = executor_for(&mock);
+        let listed = executor.servers().await.ok();
+        assert_eq!(
+            listed,
+            servers.map(|ids| ids.into_iter().collect()),
+            "{status} {body}"
+        );
+        assert_gets(&mock, &executor, &["/api/v10/users/@me/guilds?limit=200"]);
+        mock.shutdown().await;
+    }
+}
+
 const TOKEN: &str = "bootstrap-test-token";
 
 /// A lane that refuses its first `blocked` admissions and then admits, the way

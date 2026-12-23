@@ -423,6 +423,7 @@ pub async fn serve(
         });
         match rest {
             Ok(rest) => {
+                membership.ask(rest.clone());
                 let context = Arc::new(Context {
                     url: url.to_owned(),
                     pool: OnceCell::new(),

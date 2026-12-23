@@ -24,7 +24,7 @@ use two_bot_core::{
     voice_heat_store::{self, VoiceHeatStoreError},
 };
 use two_bot_cutover::retention::{
-    run_retention_with_cutover, RetentionMode, RetentionReport, V12Cutover,
+    run_retention_with_membership, RetentionMode, RetentionReport, V12Cutover,
     RETENTION_CADENCE_SECONDS,
 };
 
@@ -32,7 +32,7 @@ use crate::backfill_retention_chains::render_retention_failure;
 use crate::db_log::db_class;
 use crate::gateway_failure::FailureClass;
 use crate::jobs::{self, ErrorClass, Job};
-use crate::membership::Membership;
+use crate::membership::{self, Membership};
 
 /// Process-environment key selecting the retention mode. Exact,
 /// case-sensitive values only; see [`mode_from_setting`].
@@ -46,8 +46,9 @@ const CADENCE: Duration = Duration::from_secs(RETENTION_CADENCE_SECONDS);
 /// The time between a run that held server purges because the bot could not tell whether
 /// it is out, and the next one, once it can. A purge due before that would be late.
 const CADENCE_ONCE_KNOWN: Duration = Duration::from_secs(60);
-/// Per-attempt budget: two minutes, positive and no greater than cadence.
-const TIMEOUT: Duration = Duration::from_secs(120);
+/// Per-attempt budget: two minutes, positive and no greater than cadence. The questions
+/// about the bot's servers come on top, so they take no time from the deletions.
+const TIMEOUT: Duration = Duration::from_secs(120).saturating_add(membership::LOOKUPS);
 
 /// Bounded aggregate-expiry page: at most this many candidate guilds visited
 /// per pass, so one tick never walks the whole eligible list. Production
@@ -195,8 +196,9 @@ pub(crate) fn job_with_cutover(
             let membership = Arc::clone(&membership);
             Box::pin(async move {
                 membership.retention_run_begins();
-                let retention = run_retention_with_cutover(&pool, mode, cutover, |guilds| {
-                    membership.confirmed_absent(guilds)
+                membership.confirm_removals().await;
+                let retention = run_retention_with_membership(&pool, mode, cutover, |guilds| {
+                    membership.whereabouts(guilds)
                 });
                 let publish = |report: &RetentionReport| {
                     metrics::global().set_retention_backlog(RetentionBacklog {
