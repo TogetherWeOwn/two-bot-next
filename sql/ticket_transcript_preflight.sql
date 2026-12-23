@@ -36,6 +36,10 @@
 --   'returned:' until the next retention run.
 -- transcripts: 90 days after close, for the newly_affected transcripts. That
 --   release does not delete these.
+-- earliest: all three together.
+-- earliest_deadline: the first one, also if it has passed.
+-- overdue: how many have passed.
+-- next_deadline: the first one that has not passed. Empty if there is none.
 --
 -- 4. When this ran, how many ticket channels a history backfill has read, and
 --   when one last stored a page. Expect 0 channels.
@@ -137,7 +141,8 @@ WITH deadlines AS (
 SELECT name AS deadlines,
        count(deadline) AS pending,
        to_char(min(deadline), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS earliest_deadline,
-       count(*) FILTER (WHERE deadline <= now()) AS overdue
+       count(*) FILTER (WHERE deadline <= now()) AS overdue,
+       to_char(min(deadline) FILTER (WHERE deadline > now()), 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') AS next_deadline
 FROM (VALUES (1, 'member_deletions'), (2, 'server_purges'), (3, 'transcripts'), (4, 'earliest')) AS groups (position, name)
 LEFT JOIN deadlines ON deadlines.position = groups.position OR name = 'earliest'
 GROUP BY groups.position, name
