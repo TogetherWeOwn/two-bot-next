@@ -26,6 +26,8 @@ type Row = {
   listed: number;
   /** The last send that Discord did not refuse. It may have the notice from then on. */
   tried_at: number | null;
+  /** The channel does not have that notice up to this message ID. */
+  searched_to: string | null;
   /** Discord is known to have it. Nobody needs to have read it. */
   told_at: number | null;
   /** A person closed the review. */
@@ -36,7 +38,7 @@ export type Message = { id: string; content: string };
 export type Posted = "sent" | "refused" | "unknown";
 export interface Channel {
   post(content: string): Promise<Posted>;
-  /** The first messages after this ID, at most `CHANNEL_PAGE`. Null if they cannot be read. */
+  /** The first messages after this ID, at most `CHANNEL_PAGE`, in any order. Null if nobody can tell. */
   after(id: string): Promise<Message[] | null>;
 }
 
@@ -54,7 +56,7 @@ export function parseClosing(value: unknown): { id: string; actor: string } | nu
 }
 
 const snowflakeAt = (ms: number) => String(BigInt(Math.max(0, ms - DISCORD_EPOCH_MS)) << 22n);
-const timeOf = (snowflake: string) => Number(BigInt(snowflake) >> 22n) + DISCORD_EPOCH_MS;
+const timeOf = (snowflake: bigint) => Number(snowflake >> 22n) + DISCORD_EPOCH_MS;
 
 export class DeletionReviews {
   private readonly sql: SqlStorage;
@@ -66,6 +68,7 @@ export class DeletionReviews {
       state TEXT NOT NULL,
       listed INTEGER NOT NULL,
       tried_at INTEGER,
+      searched_to TEXT,
       told_at INTEGER,
       closed_at INTEGER
     )`);
@@ -117,28 +120,33 @@ export class DeletionReviews {
     const tried = waiting.filter((row) => row.tried_at !== null);
     const send = waiting.filter((row) => row.tried_at === null).map((row) => row.id);
     if (tried.length) {
-      const page = await channel.after(snowflakeAt(Math.min(...tried.map((row) => row.tried_at!)) - SEARCH_MARGIN_MS));
-      // A full page says nothing about what follows it.
-      const seenTo = !page ? -Infinity : page.length < CHANNEL_PAGE ? Infinity : Math.max(...page.map((message) => timeOf(message.id)));
-      for (const row of tried) {
-        if (page?.some((message) => message.content.includes(row.id))) this.mark("told_at", [row.id]);
-        else if (row.tried_at! + SEARCH_MARGIN_MS < seenTo) send.push(row.id);
+      const from = tried.map((row) => BigInt(row.searched_to!)).reduce((a, b) => a < b ? a : b);
+      const page = await channel.after(String(from));
+      // A full page says nothing about what follows it, so the next turn goes on from there.
+      const last = page?.length === CHANNEL_PAGE ? page.map((message) => BigInt(message.id)).reduce((a, b) => a > b ? a : b) : null;
+      for (const row of page ? tried : []) {
+        if (page!.some((message) => message.content.includes(row.id))) this.told([row.id]);
+        else if (last === null || row.tried_at! + SEARCH_MARGIN_MS < timeOf(last)) send.push(row.id);
+        else if (last > BigInt(row.searched_to!)) this.sql.exec("UPDATE deletion_reviews SET searched_to = ? WHERE id = ?", String(last), row.id);
       }
     }
     for (let i = 0; i < NOTICES_PER_TURN * IDS_PER_NOTICE && i < send.length; i += IDS_PER_NOTICE) {
       if (Date.now() >= deadline) break;
       const ids = send.slice(i, i + IDS_PER_NOTICE);
-      this.mark("tried_at", ids);
+      const now = Date.now();
+      for (const id of ids) {
+        this.sql.exec("UPDATE deletion_reviews SET tried_at = ?, searched_to = ? WHERE id = ?", now, snowflakeAt(now - SEARCH_MARGIN_MS), id);
+      }
       const posted = await channel.post(notice(ids));
-      if (posted === "sent") this.mark("told_at", ids);
-      if (posted === "refused") this.mark("tried_at", ids, null);
+      if (posted === "sent") this.told(ids);
+      if (posted === "refused") for (const id of ids) this.sql.exec("UPDATE deletion_reviews SET tried_at = NULL WHERE id = ?", id);
       if (posted !== "sent") break;
     }
     return this.rows("tried_at IS NOT NULL AND told_at IS NULL AND closed_at IS NULL").length;
   }
 
-  private mark(column: "tried_at" | "told_at", ids: string[], at: number | null = Date.now()): void {
-    for (const id of ids) this.sql.exec(`UPDATE deletion_reviews SET ${column} = ? WHERE id = ?`, at, id);
+  private told(ids: string[]): void {
+    for (const id of ids) this.sql.exec("UPDATE deletion_reviews SET told_at = ? WHERE id = ?", Date.now(), id);
   }
 
   /** Every review, open or closed. "sent" says that Discord has the notice, no more. */

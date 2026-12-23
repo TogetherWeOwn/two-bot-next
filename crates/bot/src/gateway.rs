@@ -18,7 +18,7 @@ use std::sync::{
 };
 
 use crate::community_classifier::classifier_config_from_live;
-use crate::membership::{is_foreign_return, Membership};
+use crate::membership::{is_foreign_return, written_return, Membership};
 use crate::onboarding::OnboardingJob;
 
 use futures_util::StreamExt as _;
@@ -2087,6 +2087,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         &shard,
         membership.clone(),
     );
+    let writer_membership = membership.clone();
     let events = futures_util::stream::unfold(
         (
             shard,
@@ -2700,6 +2701,10 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     committed,
                     restart_replay,
                 } => {
+                    let returned = foreign_return
+                        .as_deref()
+                        .or(dispatch.as_deref().map(|dispatch| &dispatch.event))
+                        .and_then(written_return);
                     if let Some(event) = foreign_return {
                         handle
                             .block_on(checkpoint_io(
@@ -2745,6 +2750,11 @@ pub async fn run_shard<I: InviteSource + 'static>(
                         group,
                         Some(&*writer_liveness),
                     );
+                    if let (Ok(()), Some(membership), Some(guild)) =
+                        (&result, &writer_membership, returned)
+                    {
+                        membership.return_written(guild);
+                    }
                     if let (Ok(()), Some(replay), Some(cursor)) =
                         (&result, restart_replay, replay_cursor)
                     {

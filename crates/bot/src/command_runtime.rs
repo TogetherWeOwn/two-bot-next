@@ -180,13 +180,15 @@ pub type VoiceKickVote =
 pub(crate) type DismissMemberBeacon = dyn Fn(u64, u64) + Send + Sync;
 
 /// Separate admission budgets prevent message bursts or registry pacing from
-/// consuming interaction acknowledgement capacity. No queued/spawned waiters.
+/// consuming interaction acknowledgement capacity. No queued/spawned waiters, except
+/// one in the registry lane: a publication for a return to the configured server waits
+/// for the one that Discord may still be refusing. `registry_synced` puts them in order.
 /// `PRIVILEGED` is reserved for permission-gated slash commands from members who
 /// hold the permission; open interactions never enter it, so a burst of them
 /// cannot starve moderation. `BUSY` carries the one-call "busy" replies.
 /// `REACTIONS` keeps self-role reaction bursts off the message lane, so neither
 /// burst can discard the other's automations.
-pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 1, 8, 8, 8];
+pub(crate) const DISPATCH_LIMITS: [usize; 6] = [16, 16, 2, 8, 8, 8];
 pub(crate) const LANE_MESSAGES: usize = 0;
 pub(crate) const LANE_INTERACTIONS: usize = 1;
 const LANE_REGISTRY: usize = 2;

@@ -1810,6 +1810,8 @@ check whether the bot is in that server:
   gateway that is not connected.
 - It is not: check that the gateway is connected and that READY arrived since the
   last start. The next run after that purges the server.
+- It came back and was removed again: the return was not written yet when the run looked.
+  The next run finds the second removal with its own time.
 
 Never delete the queue row or the server's data by hand to clear the alert.
 
@@ -1878,7 +1880,7 @@ from the `metrics_alert` lines in the Worker log. Nobody can close a review.
 | --- | --- |
 | `state` | `missed` or `unknown`, see below. |
 | `inDatabase` | `false`: a restore took the database back to before this request or its breach. The member may have to be asked again, or the deletion repeated. |
-| `notice` | `none`: not sent. `uncertain`: sent, and nobody knows yet whether it arrived. The Worker looks for it in the channel before it repeats it, which needs the right to read the channel. Until then it logs `deletion_notices_uncertain` on every turn. `sent`: Discord has it. That does not mean that anybody read it. |
+| `notice` | `none`: not sent. `uncertain`: sent, and nobody knows yet whether it arrived. The Worker looks for it in the channel before it repeats it. The bot needs View Channel and Read Message History there, and the channel needs at least one message. Until the Worker can tell, it logs `deletion_notices_uncertain` on every turn. `sent`: Discord has it. That does not mean that anybody read it. |
 | `reviewedAt` | When a person closed the review. Only this ends it. |
 
 If `inDatabase` is `true`, the Operator looks the request up without naming anybody.
@@ -1895,8 +1897,10 @@ FROM retention_deletion_requests WHERE review_id = '<ID>';
   a review of the logs and the database from that time shows otherwise. Never report it
   as in time.
 
-The responsible person reviews each ID. The Operator then closes it, and a restore does
-not raise it again:
+The responsible person reviews each ID. The Operator then closes it, and a restore that
+brings the same request back does not raise it again. The Worker forgets a closed review
+once the database no longer has its request. So it is open again if an older backup without
+the request is restored first and a newer one with it after that.
 
 ```sh
 curl -X POST -H "Authorization: Bearer $OPS_CONTROL_TOKEN" \

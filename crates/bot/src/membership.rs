@@ -5,7 +5,7 @@
 //! in place, so retention asks here before it deletes and again right before it
 //! commits.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use twilight_gateway::Event;
@@ -23,6 +23,10 @@ struct Seen {
     current: bool,
     /// The current retention run asked while nobody could tell.
     unanswered: bool,
+    /// Returns that have come but are not written yet, by server. Until then the queue
+    /// has the removal that they ended, even if the bot is out again. A return whose
+    /// write fails stays here: the process ends then, and Discord sends it again.
+    unwritten: HashMap<u64, u32>,
 }
 
 impl Membership {
@@ -45,6 +49,9 @@ impl Membership {
                 if let Some(servers) = &mut seen.servers {
                     servers.insert(created.id().get());
                 }
+                if let Some(guild) = written_return(event) {
+                    *seen.unwritten.entry(guild).or_default() += 1;
+                }
             }
             // An outage: the bot is still in the server.
             Event::GuildDelete(deleted) if deleted.unavailable == Some(true) => {}
@@ -54,6 +61,17 @@ impl Membership {
                 }
             }
             _ => {}
+        }
+    }
+
+    /// The queue knows of one more return of this server.
+    pub(crate) fn return_written(&self, guild: u64) {
+        let unwritten = &mut self.seen().unwritten;
+        if let Some(count) = unwritten.get_mut(&guild) {
+            *count -= 1;
+            if *count == 0 {
+                unwritten.remove(&guild);
+            }
         }
     }
 
@@ -91,15 +109,20 @@ impl Membership {
     }
 
     /// The servers that the bot knows it is not in, and none unless it is
-    /// connected. The whole answer is from one moment: a return or a lost
-    /// connection comes before all of it or after all of it.
+    /// connected. One with a return that is not written yet is not among them. The
+    /// whole answer is from one moment: a return or a lost connection comes before all
+    /// of it or after all of it.
     pub(crate) fn confirmed_absent(&self, guild_ids: &[String]) -> HashSet<String> {
         let mut seen = self.seen();
         let (true, Some(servers)) = (seen.current, &seen.servers) else {
             seen.unanswered |= !guild_ids.is_empty();
             return HashSet::new();
         };
-        let absent = |guild: &str| guild.parse().is_ok_and(|guild| !servers.contains(&guild));
+        let absent = |guild: &str| {
+            guild.parse().is_ok_and(|guild| {
+                !servers.contains(&guild) && !seen.unwritten.contains_key(&guild)
+            })
+        };
         guild_ids.iter().filter(|id| absent(id)).cloned().collect()
     }
 
@@ -119,12 +142,20 @@ impl Membership {
     }
 }
 
+/// The server of a return that the gateway writes to the queue. One in an outage is not.
+pub(crate) fn written_return(event: &Event) -> Option<u64> {
+    match event {
+        Event::GuildCreate(created) if matches!(created.as_ref(), GuildCreate::Available(_)) => {
+            Some(created.id().get())
+        }
+        _ => None,
+    }
+}
+
 /// The bot is back in a server other than the configured one. The checkpoint
 /// refuses every other effect of another server, but its purge must still go.
 pub(crate) fn is_foreign_return(event: &Event, configured: &str) -> bool {
-    matches!(event, Event::GuildCreate(created)
-        if matches!(created.as_ref(), GuildCreate::Available(_))
-            && created.id().get().to_string() != configured)
+    written_return(event).is_some_and(|guild| guild.to_string() != configured)
 }
 
 #[cfg(test)]
@@ -217,6 +248,29 @@ mod tests {
         );
         membership.observe(&ready(&[]));
         assert_eq!(absent(&membership), [true, true], "READY lists them all");
+    }
+
+    #[test]
+    fn a_return_holds_the_purge_until_it_is_written() {
+        let membership = Membership::default();
+        let mut guild: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/fixtures/voice_guild.json")).unwrap();
+        guild["id"] = json!(HERE);
+        let back = dispatch("GUILD_CREATE", guild);
+        membership.observe(&ready(&[]));
+        assert_eq!(absent(&membership), [true, true]);
+        for _ in 0..2 {
+            membership.observe(&back);
+            membership.observe(&left(HERE, None));
+        }
+        assert_eq!(absent(&membership), [false, true], "two returns wait");
+        assert_eq!(membership.absent_from(HERE), Some(true), "it is out");
+        let here = written_return(&back).unwrap();
+        membership.return_written(here);
+        membership.observe(&ready(&[]));
+        assert_eq!(absent(&membership), [false, true], "one still waits");
+        membership.return_written(here);
+        assert_eq!(absent(&membership), [true, true], "both are written");
     }
 
     /// The bot moves between two servers and is always in one of them, so an

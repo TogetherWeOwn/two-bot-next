@@ -2453,9 +2453,18 @@ export class TwoBotContainer extends BotContainerRuntime<Env> {
   }
 
   private async discordAlertsAfter(id: string, channelId: string, token: string, signal: AbortSignal): Promise<Message[] | null> {
+    const page = await this.discordAlerts({ after: id, limit: String(CHANNEL_PAGE) }, channelId, token, signal);
+    if (page?.length !== 0) return page;
+    // Without the right to read the history, Discord returns an empty list and no error.
+    // So the list is only empty if the last message in the channel is an older one.
+    const last = (await this.discordAlerts({ limit: "1" }, channelId, token, signal))?.[0];
+    return last && BigInt(last.id) <= BigInt(id) ? page : null;
+  }
+
+  private async discordAlerts(search: Record<string, string>, channelId: string, token: string, signal: AbortSignal): Promise<Message[] | null> {
     try {
       const url = alertMessagesUrl(channelId);
-      url.search = new URLSearchParams({ after: id, limit: String(CHANNEL_PAGE) }).toString();
+      url.search = new URLSearchParams(search).toString();
       const response = await deadlineFetch(fetch(url, {
         headers: { authorization: `Bot ${token}` }, redirect: "error", signal,
       }), signal);
