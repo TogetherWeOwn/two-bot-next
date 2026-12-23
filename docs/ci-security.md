@@ -14,9 +14,8 @@ covers runner selection.
 
 Only `crates/music-audio` and `music-worker` may use crates.io `opusic-sys = "=0.7.9"`,
 `opusic-c = "=1.6.1"`. The music worker alone links the send-only libdave bindings. Songbird and davey stay banned workspace-wide.
-No `ci.yml` job runs the ELF inspection now. It checks the locked Linux release or the `/music-worker` entrypoint copied from the built image.
-Link bundled Opus statically. Run `python3 scripts/ci/check_audio_receive.py --music-worker-binary PATH`
-on the unstripped executable before copying the same bytes into the runtime image.
+Link bundled Opus statically. The image ships a stripped `/music-worker`, and no CI job inspects its symbols.
+To inspect them, build with `CARGO_PROFILE_RELEASE_STRIP=none cargo build --release --locked -p music-worker`.
 
 The worker's `#![cfg(test)]` module in `src/tests.rs` decrypts only synthetic RTP packets.
 The worker sets `self_deaf=true` on every Discord voice-state update.
