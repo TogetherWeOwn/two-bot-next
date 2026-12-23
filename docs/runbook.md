@@ -1839,9 +1839,10 @@ not count as overdue. Otherwise check whether the bot is in that server:
 
 - It is: the return should cancel the purge. Look for a failed cancellation or a
   gateway that is not connected. If there is neither, Discord delivered an old removal
-  again after the return. Restart the bot before the 72 hours are over. Discord then lists
-  the server again, and that cancels the purge. A restart after them raises one more
-  overdue alert, because the bot cannot prove that the return was in time.
+  again after the return. Restart the bot. Discord then lists the server again, and that
+  cancels the purge. It also says that the bot joined before that removal, so nothing was
+  late, even after the 72 hours. Only if Discord's API does not answer right after such a
+  late restart, one overdue alert can come before the list.
 - It is not: check that the gateway is connected, that READY arrived since the last
   start and that Discord's API answers. The next run after that purges the server.
 - It came back and was removed again: the return was not written yet when the run looked.

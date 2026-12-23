@@ -65,6 +65,8 @@ struct Seen {
     current: bool,
     /// The current retention run asked while nobody could tell.
     unanswered: bool,
+    /// The servers that Discord's API listed for the current retention run.
+    listed: HashSet<u64>,
     /// Removals that only a dispatch told of, by server. A return or READY ends the doubt,
     /// and so does Discord's API if it says that the bot is out.
     doubts: HashMap<u64, Doubt>,
@@ -86,6 +88,13 @@ struct Doubt {
     inside: bool,
     /// The number of the last question about this server alone.
     asked: u64,
+}
+
+impl Seen {
+    /// The servers the bot is in, if the connection can tell now.
+    fn told(&self) -> Option<&HashMap<u64, Instant>> {
+        self.servers.as_ref().filter(|_| self.current)
+    }
 }
 
 impl Membership {
@@ -173,7 +182,14 @@ impl Membership {
     }
 
     pub(crate) fn retention_run_begins(&self) {
-        self.seen().unanswered = false;
+        let seen = &mut *self.seen();
+        seen.unanswered = false;
+        seen.listed.clear();
+    }
+
+    /// READY has listed the servers, and the connection is up.
+    pub(crate) fn can_tell(&self) -> bool {
+        self.seen().told().is_some()
     }
 
     /// Where [`Self::confirm_removals`] asks. Only the first call counts.
@@ -183,8 +199,9 @@ impl Membership {
 
     /// Ask Discord's API about every removal that is in doubt. The bot is out of a server if
     /// the full list of its servers lacks it and Discord also refuses to show it. Anything
-    /// else leaves the doubt, and a later run asks again.
-    pub(crate) async fn confirm_removals(&self) {
+    /// else leaves the doubt, and a later run asks again. `list` asks for the list even if
+    /// nothing is in doubt.
+    pub(crate) async fn confirm_removals(&self, list: bool) {
         let mut doubts: Vec<(u64, Doubt)> = {
             let seen = self.seen();
             seen.doubts
@@ -192,12 +209,13 @@ impl Membership {
                 .map(|(&id, &doubt)| (id, doubt))
                 .collect()
         };
-        let (Some(api), false) = (self.api.get(), doubts.is_empty()) else {
+        let (Some(api), true) = (self.api.get(), list || !doubts.is_empty()) else {
             self.seen().unanswered |= !doubts.is_empty();
             return;
         };
         let began = Instant::now();
         let listed = timeout(ANSWER, api.servers()).await.ok().flatten();
+        self.seen().listed = listed.clone().unwrap_or_default();
         let listed = listed.filter(|listed| self.may_be_complete(listed, began));
         // One at a time: the bot has one lane for its calls, and refuses a second one. The
         // server that has waited longest goes first, so a slow answer about one of them
@@ -252,18 +270,21 @@ impl Membership {
     /// The last retention run held purges because nobody could tell, and now the bot can.
     pub(crate) fn can_tell_now(&self) -> bool {
         let seen = self.seen();
-        seen.unanswered && seen.current && seen.servers.is_some()
+        seen.unanswered && seen.told().is_some()
     }
 
-    /// The servers that the bot knows it is out of and those that it knows it is in, and
-    /// none unless it is connected. One with a return that is not written yet is not among
-    /// the first, nor one whose removal is in doubt. The whole answer is from one moment: a
-    /// return or a lost connection comes before all of it or after all of it.
+    /// The servers that the bot knows it is out of and those that it knows it is in. While
+    /// it is not connected it is out of none, and in those that Discord's API listed for
+    /// this run. One with a return that is not written yet is not among the first, nor one
+    /// whose removal is in doubt. The whole answer is from one moment: a return or a lost
+    /// connection comes before all of it or after all of it.
     pub(crate) fn whereabouts(&self, guild_ids: &[String]) -> Whereabouts {
         let mut seen = self.seen();
         let mut bot = Whereabouts::default();
-        let (true, Some(servers)) = (seen.current, &seen.servers) else {
+        let Some(servers) = seen.told() else {
             seen.unanswered |= !guild_ids.is_empty();
+            let listed = |id: &&String| id.parse().is_ok_and(|id| seen.listed.contains(&id));
+            bot.inside = guild_ids.iter().filter(listed).cloned().collect();
             return bot;
         };
         for id in guild_ids {
@@ -450,7 +471,7 @@ mod tests {
         assert_eq!(absent(&membership), [false, true], "a removal in doubt");
         assert_eq!(membership.absent_from(HERE), Some(true), "a removal");
         tokio::time::advance(SETTLED).await;
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(absent(&membership), [true, true], "a confirmed removal");
         membership.observe(&left(HERE, None));
         assert_eq!(absent(&membership), [true, true], "it was out already");
@@ -470,7 +491,7 @@ mod tests {
         assert_eq!(absent(&membership), [false, false], "disconnected");
         membership.observe(&left(HERE, None));
         tokio::time::advance(SETTLED).await;
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(absent(&membership), [false, false], "still replaying");
         membership.observe(&Event::Resumed);
         assert_eq!(absent(&membership), [true, true], "replayed");
@@ -518,7 +539,7 @@ mod tests {
         membership.observe(&left(HERE, None));
         tokio::time::advance(SETTLED).await;
         api.0.held.store(true, Ordering::SeqCst);
-        tokio::join!(biased; membership.confirm_removals(), async {
+        tokio::join!(biased; membership.confirm_removals(false), async {
             let back = json!({"id":HERE,"unavailable":true});
             membership.observe(&dispatch("GUILD_CREATE", back));
             membership.observe(&left(HERE, None));
@@ -528,7 +549,7 @@ mod tests {
         assert_eq!(absent(&membership), [false, true], "a later removal");
         assert!(membership.can_tell_now(), "asked again soon");
         api.0.released.notify_one();
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(absent(&membership), [true, true]);
     }
 
@@ -538,7 +559,7 @@ mod tests {
         let both = [HERE, OTHER];
         let doubted = async |why: &str| {
             membership.retention_run_begins();
-            membership.confirm_removals().await;
+            membership.confirm_removals(false).await;
             assert_eq!(absent(&membership), [false, false], "{why}");
             assert_eq!(inside(&membership), [false, true], "{why}");
             assert!(membership.can_tell_now(), "{why}: asked again soon");
@@ -560,23 +581,46 @@ mod tests {
 
         api.lists(&both);
         membership.retention_run_begins();
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(inside(&membership), [true, true], "on the list");
         assert!(!membership.can_tell_now(), "nothing to hurry for");
         *api.0.servers.lock().unwrap() = None;
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(inside(&membership), [true, true], "no news");
         api.lists(&[OTHER]);
         *api.0.shown.lock().unwrap() = None;
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(
             absent(&membership),
             [false, false],
             "it was there a moment ago"
         );
         tokio::time::advance(SETTLED).await;
-        membership.confirm_removals().await;
+        membership.confirm_removals(false).await;
         assert_eq!(absent(&membership), [true, false]);
+    }
+
+    /// The list then shows where the bot is, and never that it is out.
+    #[tokio::test(start_paused = true)]
+    async fn without_a_connection_only_the_list_says_where_the_bot_is() {
+        let (membership, api) = asking();
+        api.lists(&[HERE]);
+        let run = async |list: bool| {
+            membership.retention_run_begins();
+            membership.confirm_removals(list).await;
+            assert_eq!(absent(&membership), [false, false]);
+            inside(&membership)
+        };
+        assert!(!membership.can_tell());
+        assert_eq!(run(true).await, [true, false], "before READY");
+        assert_eq!(run(false).await, [false, false], "each run asks anew");
+        membership.observe(&ready(&[HERE, OTHER]));
+        assert!(membership.can_tell());
+        membership.disconnected();
+        assert!(!membership.can_tell());
+        assert_eq!(run(true).await, [true, false], "disconnected");
+        *api.0.servers.lock().unwrap() = None;
+        assert_eq!(run(true).await, [false, false], "no answer");
     }
 
     #[tokio::test(start_paused = true)]
@@ -593,7 +637,7 @@ mod tests {
         tokio::time::advance(SETTLED).await;
         for _ in 0..=silent.len() {
             let began = Instant::now();
-            membership.confirm_removals().await;
+            membership.confirm_removals(false).await;
             assert!(began.elapsed() <= LOOKUPS);
         }
         assert_eq!(absent(&membership), [true, true]);

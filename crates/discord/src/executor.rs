@@ -4022,8 +4022,9 @@ impl ActionExecutor {
             .ok_or_else(|| DiscordError::Rejected("invalid guild metadata".to_owned()))
     }
 
-    /// Every server the bot is in, via `GET /users/@me/guilds`: one attempt with the shared
-    /// 5 s abort. An error if the list may lack one: a full page, or an entry that cannot be
+    /// Every server the bot is in, via `GET /users/@me/guilds`: one attempt within the shared
+    /// 5 s, which includes a wait for the lane. Right after a start other reads often have
+    /// it. An error if the list may lack a server: a full page, or an entry that cannot be
     /// read or is in an outage.
     /// <https://docs.discord.com/developers/resources/user#get-current-user-guilds>
     pub async fn servers(&self) -> Result<std::collections::HashSet<u64>, DiscordError> {
@@ -4035,7 +4036,13 @@ impl ActionExecutor {
         }
         const PAGE: u16 = 200;
         let request = Self::request_of(self.inner.factory.current_user_guilds().limit(PAGE))?;
-        let mut res = self.call_once_raw_paced(request, &[200]).await?;
+        let mut res = self
+            .retry_admission_blocked_before(
+                Instant::now() + self.inner.moderation_timeout,
+                Duration::from_millis(BOOT_BLOCKED_RETRY_SLEEP_MS),
+                |timeout| self.call_once_raw_lane_for(&request, &[200], Some(false), timeout),
+            )
+            .await?;
         let page = serde_json::from_slice::<Vec<Listed>>(&res.body);
         res.complete().await;
         page.ok()

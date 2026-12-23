@@ -1772,7 +1772,7 @@ mod returns {
             })
             .await;
             process.settle();
-            process.0.confirm_removals().await;
+            process.0.confirm_removals(false).await;
         };
         process.retention_while(pool, returns_and_leaves).await;
         wait_sequence(&gateway.store, 3).await;

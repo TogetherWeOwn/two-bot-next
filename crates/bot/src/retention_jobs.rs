@@ -24,7 +24,7 @@ use two_bot_core::{
     voice_heat_store::{self, VoiceHeatStoreError},
 };
 use two_bot_cutover::retention::{
-    run_retention_with_membership, RetentionMode, RetentionReport, V12Cutover,
+    guild_purges_wait, run_retention_with_membership, RetentionMode, RetentionReport, V12Cutover,
     RETENTION_CADENCE_SECONDS,
 };
 
@@ -196,7 +196,11 @@ pub(crate) fn job_with_cutover(
             let membership = Arc::clone(&membership);
             Box::pin(async move {
                 membership.retention_run_begins();
-                membership.confirm_removals().await;
+                // Before READY only Discord's API can say that the bot is in a server whose
+                // purge waits. If nobody can, the purge counts as late once it is due.
+                let blind =
+                    !membership.can_tell() && guild_purges_wait(&pool).await.unwrap_or(false);
+                membership.confirm_removals(blind).await;
                 let retention = run_retention_with_membership(&pool, mode, cutover, |guilds| {
                     membership.whereabouts(guilds)
                 });

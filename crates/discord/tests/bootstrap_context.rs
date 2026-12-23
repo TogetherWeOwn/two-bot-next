@@ -225,3 +225,21 @@ async fn boot_reads_wait_out_a_held_lane_instead_of_failing_the_gateway() {
     );
     mock.shutdown().await;
 }
+
+/// The first retention run asks for this list while other reads hold the lane.
+#[tokio::test]
+async fn the_server_list_waits_for_a_held_lane_but_not_for_long() {
+    for (blocked, listed) in [(3, true), (u32::MAX, false)] {
+        let mock = MockRest::start(
+            vec![ScriptedResponse::json(200, json!([{"id": "2222"}]))],
+            ScriptedResponse::status(500),
+        )
+        .await;
+        let (executor, _) = governed_executor(&mock, blocked);
+        let began = std::time::Instant::now();
+        assert_eq!(executor.servers().await.is_ok(), listed);
+        assert!(began.elapsed() < std::time::Duration::from_secs(7));
+        assert_eq!(mock.requests().len(), usize::from(listed));
+        mock.shutdown().await;
+    }
+}

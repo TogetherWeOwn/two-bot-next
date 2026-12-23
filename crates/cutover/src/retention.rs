@@ -740,8 +740,8 @@ async fn run_retention_core(
             let audit = count_audit_cache(&mut tx, effective).await?;
             let live_expired =
                 count_expired_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
-            let requests_due = Deadlines::read(&mut tx, Deadlines::REQUESTS).await?;
-            let purges_due = Deadlines::read(&mut tx, Deadlines::GUILD_PURGES).await?;
+            let requests_due = RequestDeadlines::read(&mut tx).await?;
+            let purges_due = PurgeDeadlines::read(&mut tx).await?;
             let gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gap = !gaps.is_empty();
             let selected = select_pending(&mut tx, schema_gap).await?;
@@ -864,8 +864,8 @@ async fn run_retention_core(
             // path.
             let live_expired =
                 expire_delivered_live(&mut *tx, DELIVERED_DEDUP_RETENTION_DAYS).await?;
-            let requests_due = Deadlines::read(&mut tx, Deadlines::REQUESTS).await?;
-            let purges_due = Deadlines::read(&mut tx, Deadlines::GUILD_PURGES).await?;
+            let requests_due = RequestDeadlines::read(&mut tx).await?;
+            let purges_due = PurgeDeadlines::read(&mut tx).await?;
             *active_step = RetentionStep::DeletionIntake;
             let schema_gaps = retention_coverage_gaps(&mut tx, mode).await?;
             let schema_gapped = !schema_gaps.is_empty();
@@ -1559,6 +1559,16 @@ pub async fn handle_guild_delete(
     Ok(true)
 }
 
+/// Whether any guild purge waits, due or not.
+pub async fn guild_purges_wait(pool: &PgPool) -> Result<bool, sqlx::Error> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (SELECT FROM retention_guild_purge_queue
+                        WHERE NOT starts_with(guild_id, 'returned:'))",
+    )
+    .fetch_one(pool)
+    .await
+}
+
 const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 
 /// Cancel a queued guild purge on `GUILD_CREATE`/rejoin. Returns true when a
@@ -1574,7 +1584,8 @@ const PURGE_QUEUE: &str = "retention_guild_purge_queue";
 /// The write that cancels the purge also says whether the deadline had passed, for
 /// `Checks::settle`, and takes the server's name away. A server counts as back since
 /// `joined_at`, which is Discord's own time: the bot may hear of it much later.
-/// Without `joined_at`, or if it is older than the removal, it counts as back now.
+/// Without `joined_at` it counts as back now. One that is older than the removal means
+/// that the bot never left: Discord delivered an old removal again.
 pub async fn cancel_guild_purge(
     pool: &PgPool,
     guild_id: &str,
@@ -1609,7 +1620,7 @@ pub async fn cancel_guild_purge(
 
 /// Whether the deadline had passed when the server came back.
 const RETURNED_LATE: &str = "enqueued_at + make_interval(hours => $2::int)
-    < LEAST(statement_timestamp(), CASE WHEN $3 > enqueued_at THEN $3 END)";
+    < LEAST(statement_timestamp(), $3::timestamptz)";
 
 /// For a queue that lets the purge go but takes no word about it. The word goes where a
 /// run writes that a purge finished. A breach that an alert has counted is no news.
@@ -2099,45 +2110,72 @@ fn guild_projection_cascade_parents(table: &str) -> &'static [(&'static str, &'s
     }
 }
 
-/// How long each piece of waiting work had left before its deadline. A run deletes
-/// what it finishes, so only this can tell at its end what was finished late.
-struct Deadlines {
+/// How long each pending member deletion had left before its deadline. A run deletes what
+/// it finishes, so only this can tell at its end what was finished late.
+struct RequestDeadlines {
+    asked: std::time::Instant,
+    /// Those that had none left.
+    passed: u64,
+    /// The next ones.
+    secs_left: Vec<f64>,
+}
+
+impl RequestDeadlines {
+    /// However many requests wait, this reads one row with the next 26 deadlines. If more
+    /// than those pass during the run, it counts the 26. The next run counts all that still
+    /// wait, and [`judge_deletions`] each one that this run finished late.
+    async fn read(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Self, sqlx::Error> {
+        // `statement_timestamp()` is when the query arrived. Together they count the
+        // time that the query takes once.
+        let asked = std::time::Instant::now();
+        let (passed, secs_left): (i64, Vec<f64>) = sqlx::query_as(
+            "WITH waiting AS (
+                 SELECT EXTRACT(EPOCH FROM requested_at + make_interval(hours => $1::int)
+                     - statement_timestamp())::float8 AS secs_left
+                 FROM retention_deletion_requests WHERE status = 'pending')
+             SELECT (SELECT count(*) FROM waiting WHERE secs_left < 0),
+                    ARRAY(SELECT secs_left FROM waiting WHERE secs_left >= 0
+                          ORDER BY secs_left LIMIT 26)",
+        )
+        .bind(DELETION_SLA_HOURS)
+        .fetch_one(&mut **tx)
+        .await?;
+        Ok(Self {
+            asked,
+            passed: passed as u64,
+            secs_left,
+        })
+    }
+
+    /// How many deadlines have passed by now.
+    fn missed(&self) -> u64 {
+        let since = self.asked.elapsed().as_secs_f64();
+        self.passed + self.secs_left.iter().filter(|left| **left < since).count() as u64
+    }
+}
+
+/// The same for every queued guild purge, by removal, and for the returns that were late.
+struct PurgeDeadlines {
     asked: std::time::Instant,
     secs_left: Vec<(String, f64)>,
 }
 
-impl Deadlines {
-    /// [`judge_deletions`] counts those that earlier runs completed late.
-    const REQUESTS: &str = "SELECT request_id, requested_at FROM retention_deletion_requests
-                            WHERE status = 'pending'";
-    /// With the returns that were late.
-    const GUILD_PURGES: &str = "SELECT removal_id::text, enqueued_at
-                                FROM retention_guild_purge_queue
-                                WHERE NOT starts_with(guild_id, 'returned:in-time:')";
-
-    async fn read(
-        tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-        waiting: &'static str,
-    ) -> Result<Self, sqlx::Error> {
-        // `statement_timestamp()` is when the query arrived. Together they count the
-        // time that the query takes once.
+impl PurgeDeadlines {
+    async fn read(tx: &mut sqlx::Transaction<'_, sqlx::Postgres>) -> Result<Self, sqlx::Error> {
         let asked = std::time::Instant::now();
-        let secs_left = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "SELECT id, EXTRACT(EPOCH FROM since + make_interval(hours => $1::int) - statement_timestamp())::float8
-             FROM ({waiting}) AS waiting(id, since)"
-        )))
+        let secs_left = sqlx::query_as(
+            "SELECT removal_id::text, EXTRACT(EPOCH FROM enqueued_at
+                 + make_interval(hours => $1::int) - statement_timestamp())::float8
+             FROM retention_guild_purge_queue
+             WHERE NOT starts_with(guild_id, 'returned:in-time:')",
+        )
         .bind(DELETION_SLA_HOURS)
         .fetch_all(&mut **tx)
         .await?;
         Ok(Self { asked, secs_left })
     }
 
-    /// How many deadlines have passed by now.
-    fn missed(&self) -> u64 {
-        self.missed_except(&[])
-    }
-
-    /// The same without those that are not due.
+    /// How many deadlines have passed by now, without those of purges that are not due.
     fn missed_except(&self, not_due: &[String]) -> u64 {
         let since = self.asked.elapsed().as_secs_f64();
         self.secs_left
