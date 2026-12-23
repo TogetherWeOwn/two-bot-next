@@ -2650,16 +2650,16 @@ Do steps 1 to 3 before you merge that release, and again before any rollback by 
 
 The merge also waits for [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). In a build without it, a server's return cancels its cleanup only for the configured server, so another server can lose its data after it came back. Before the merge, the release record has to show all three of these:
 
-- **`main` contains the tested restart fix of #3482.** That is `6cd85fe83`, or a later head that passed the same restart tests, `a_bot_outside_its_configured_server_still_connects_and_can_return` and `a_run_follows_soon_once_the_bot_can_tell_that_it_is_out`. With an earlier one, a bot cannot start again once its configured server has removed it. GitHub squashes the merge, so compare the changes. Both commands have to print the same first ID. If they do not, review the difference and repeat both tests on `main`.
+- **`main` contains the reviewed head of #3482.** That is the head that Privacy & Legal and the Release Reviewer approved, with passing results for that head in the record. `6cd85fe83` alone is not enough. It lets a bot start again after its configured server removed it, but it lacks the correction for a bot that returns to a server and is removed again before the cancellation is recorded. So the results have to include a test of that second removal, and the restart tests `a_bot_outside_its_configured_server_still_connects_and_can_return` and `a_run_follows_soon_once_the_bot_can_tell_that_it_is_out`. GitHub squashes the merge, so compare the changes. Both commands have to print the same first ID. If they do not, review the difference and repeat these tests on `main`.
 
   ```sh
   git fetch origin main pull/3482/head
-  git diff <squash commit>^...<tested head> | git patch-id --stable
+  git diff <squash commit>^...<reviewed head> | git patch-id --stable
   git show <squash commit> | git patch-id --stable
   ```
 
 - **Production serves that fix, in its Worker version and in its container image.** Being on `main` is not enough. A deploy can fail, or a newer one can replace it while it waits, and a failed deploy can put back what served before it. Right before the merge, note the `x-two-worker-version` header and the `build_revision` of `/readyz`. `build_revision` is the commit that the image was built from. The log of the deploy run for that commit has to show the same Worker version as `Current Version ID`, and the digest of the image. `git merge-base --is-ancestor <squash commit> <build_revision>` has to succeed.
-- **A return cancels the cleanup** of the configured server and of a second one, in a test on synthetic data with the combined build. Link that test.
+- **A return cancels the cleanup** of the configured server and of a second one, in a test on synthetic data with a combined build that contains the reviewed head of #3482. For both servers, the test also removes the bot again before the cancellation is recorded. Link that test.
 
 The same release carries the fix from [#3523](https://github.com/TogetherWeOwn/two-bot-next/pull/3523). Without it no ticket opens, because the bot is refused its next call to Discord after it creates the channel. Do not merge #3523 on its own first. Tickets would then open with a promise of 90 days, and the reply to Close would say 2 years.
 
@@ -2742,7 +2742,7 @@ The third table of the preflight gives the deadlines of each kind, and its `earl
 A release or a rollback is allowed only if all of this is true:
 
 - `overdue` is 0 for `member_deletions` and `server_purges`. If it is not, the running build cannot finish that work. Find out why first.
-- `pending` is 0 for `server_purges`. Every deploy and every rollback restarts the bot, and a build with #3482 deletes a removed server's data only once it is connected and Discord has listed its servers. It can connect even if the configured server has removed it. But if Discord gives no clear answer about the configured server, the bot does not start. The data of every removed server then stays, also past its 72 hours. So wait, and take a new preflight after the next retention pass. The passes are 15 minutes apart. A pass only checks again and may leave the row. If it does, the `retention_run` line says whether the cleanup is unconfirmed, deferred or failed. Find out why. Only a preflight with `pending` 0 allows the release or the rollback.
+- `pending` is 0 for `server_purges`. Every deploy and every rollback restarts the bot, and a build with #3482 deletes a removed server's data only once it is connected and Discord has listed its servers. It can connect even if the configured server has removed it. But if Discord gives no clear answer about the configured server, the bot does not start. The data of every removed server then stays, also past its 72 hours. Do not wait for another pass in that case, but [escalate at once](#if-discord-gives-no-clear-answer). Otherwise wait, and take a new preflight after the next retention pass. The passes are 15 minutes apart. A pass only checks again and may leave the row. If it does, the `retention_run` line says whether the cleanup is unconfirmed, deferred or failed. Find out why. Only a preflight with `pending` 0 allows the release or the rollback.
 - `next_deadline` in the `earliest` row is empty or at least 2 hours away when you merge or start the rollback. A production deploy takes about 15 minutes and the next retention pass up to 15 more. A fix has to pass CI before that. If the deadline is closer, wait and take a new preflight after it. It has to show that the running build finished the member deletions and the removed servers. A transcript that became overdue in the meantime needs its own review.
 - You can finish the rollback, the roll-forward, step 4 and one more retention pass before that `next_deadline`.
 - For a rollback by hand, `overdue` is 0 for `transcripts` too. A review in step 2 does not change that.
@@ -2762,6 +2762,8 @@ Roll forward at once if one of these happens:
 - `overdue` is above 0 in any row. For `transcripts` that means that the old build has already kept one past its 90 days.
 - `next_deadline` in the `earliest` row is less than 2 hours away.
 
+If the log has `gateway bootstrap read failed` with the step `guild_lookup` and a deletion is pending, [escalate at once](#if-discord-gives-no-clear-answer) as well. `main` asks Discord the same question when it starts, so rolling forward may not help.
+
 A server's return cancels its cleanup only once the bot has handled it. A build without [#3482](https://github.com/TogetherWeOwn/two-bot-next/pull/3482) never does that for any server but the configured one. It also deletes without asking Discord, even while it cannot connect. So do not roll back to one.
 
 #### 4. Roll forward and start history again
@@ -2775,7 +2777,9 @@ A server's return cancels its cleanup only once the bot has handled it. A build 
 
 #### If the rollback is not allowed
 
-Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list. If `guild_purges_unconfirmed` in the `retention_run` line stays above 0 for two passes, the bot cannot confirm that it left that server, so escalate to the Operator and Privacy & Legal. Tell them whether the log has `gateway bootstrap read failed` with the step `guild_lookup`. It means that Discord gave no clear answer about the configured server, and that the bot did not start. A rollback does not help. An old build with #3482 waits for the same answer, and a build without it deletes without asking. If it logs no `retention_run` line at all, and `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, escalate to the Operator and Privacy & Legal. Do not move a deadline, and do not roll back to gain time.
+Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so member deletions normally go on while the bot restarts. Removed servers, the configured one too, wait until the bot is connected and Discord has listed its servers. If the first pass comes before that, the bot checks again within about a minute after the list.
+
+If `guild_purges_unconfirmed` in the `retention_run` line stays above 0 for two passes, the bot cannot confirm that it left that server, so escalate to the Operator and Privacy & Legal. Do not wait for the second pass if `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, or if the log has `gateway bootstrap read failed` with the step `guild_lookup`. In that last case follow [If Discord gives no clear answer](#if-discord-gives-no-clear-answer). If the build logs no `retention_run` line at all, and `overdue` is above 0 or `next_deadline` is less than 2 hours away in the `earliest` row, escalate to the Operator and Privacy & Legal. Do not move a deadline, and do not roll back to gain time.
 
 There is an emergency stop for `backfill-metadata`, in all the forms above and in every build. It cannot cover every command. `backfill` and `backfill-messages` ignore it and go on reading. So it never replaces step 1, and it never makes a rollback allowed. Use it to limit the damage while an old build already runs and someone may still start a `backfill-metadata`. One that is running stops at its next page.
 
@@ -2788,6 +2792,16 @@ ON CONFLICT (guild_id) DO UPDATE SET activity_enabled = false, updated_at = cloc
 ```
 
 Set the old value again after step 4. If there was no row, set `true`, which is the default.
+
+#### If Discord gives no clear answer
+
+`gateway bootstrap read failed` with the step `guild_lookup` in the log means that Discord gave no clear answer about the configured server, and that the bot did not start. The bot restarts and asks again. Until Discord answers, a build with #3482 deletes no removed server's data, also past the 72 hours.
+
+Take a new preflight right away. If `pending` is above 0 for `member_deletions` or `server_purges`, or if you cannot get the counts, escalate to the Operator and Privacy & Legal at once, before `earliest_deadline`. One failed start is enough. Do not wait for a second pass or for a `retention_run` line, because the bot can stop before it logs one. If only transcripts are pending, escalate at once when `overdue` is above 0 or `next_deadline` is less than 2 hours away.
+
+Send them the time of the failed start, and `pending`, `overdue`, `earliest_deadline` and `next_deadline` from each row. If a deadline has already passed, say so.
+
+The deadlines stay as they are, and `pending` still has to be 0 for `server_purges` before a release or a rollback. A rollback does not help. An old build with #3482 waits for the same answer, and a build without it deletes without asking.
 
 #### What an old build does with two-year tickets
 
