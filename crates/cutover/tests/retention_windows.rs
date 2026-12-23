@@ -120,19 +120,25 @@ async fn count(pool: &PgPool, sql: &'static str) -> i64 {
     sqlx::query_scalar(sql).fetch_one(pool).await.unwrap()
 }
 
-/// The outage path validates the guild id and returns before any query, so a
-/// lazy pool that never connects is enough.
 #[tokio::test]
-async fn guild_delete_names_the_bad_snowflake_and_accepts_17_and_19_digits() {
+async fn guild_delete_names_the_bad_snowflake_and_accepts_the_valid_range() {
     let pool = PgPool::connect_lazy("postgres://unused@localhost/unused").unwrap();
     for (bad, expected) in [
         (
             "not-a-snowflake",
-            r#"invalid snowflake "not-a-snowflake": need 17 to 19 digits"#,
+            r#"invalid snowflake "not-a-snowflake": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
         ),
         (
             "1234567890123456",
-            r#"invalid snowflake "1234567890123456": need 17 to 19 digits"#,
+            r#"invalid snowflake "1234567890123456": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "0123456789012345678",
+            r#"invalid snowflake "0123456789012345678": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
+        ),
+        (
+            "18446744073709551616",
+            r#"invalid snowflake "18446744073709551616": need 17 to 20 digits, no leading zero, maximum 18446744073709551615"#,
         ),
     ] {
         match handle_guild_delete(&pool, bad, Some(true)).await {
@@ -140,7 +146,11 @@ async fn guild_delete_names_the_bad_snowflake_and_accepts_17_and_19_digits() {
             other => panic!("{bad} must be refused, got {other:?}"),
         }
     }
-    for valid in ["10000000000000000", "9999999999999999999"] {
+    for valid in [
+        "10000000000000000",
+        "9999999999999999999",
+        "18446744073709551615",
+    ] {
         assert!(!handle_guild_delete(&pool, valid, Some(true)).await.unwrap());
     }
 }

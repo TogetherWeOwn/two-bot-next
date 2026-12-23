@@ -261,7 +261,8 @@ pub struct DeletionReceipt {
 fn validate_snowflake(value: &str) -> Result<(), sqlx::Error> {
     if !crate::is_snowflake(value) || value.parse::<u64>().map_or(true, |id| id == 0) {
         return Err(sqlx::Error::InvalidArgument(format!(
-            "invalid snowflake {value:?}: need 17 to 19 digits"
+            "invalid snowflake {value:?}: need 17 to 20 digits, no leading zero, maximum {}",
+            u64::MAX
         )));
     }
     Ok(())
