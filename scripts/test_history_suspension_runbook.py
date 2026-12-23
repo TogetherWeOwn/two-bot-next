@@ -9,7 +9,6 @@ import os
 import re
 import shutil
 import subprocess
-import sys
 import tempfile
 import textwrap
 import unittest
@@ -70,7 +69,9 @@ class HistorySuspension(unittest.TestCase):
     def test_it_passes_only_when_every_run_on_every_page_is_completed(self):
         for count in (0, 1, 100, 101, 250):
             done = self.drain(pages(runs(count)))
-            self.assertEqual((done.returncode, done.stdout), (0, f"drained, {count} runs read\n"), done.stderr)
+            self.assertEqual(
+                (done.returncode, done.stdout), (0, f"drained, {count} runs read\n"), done.stderr
+            )
 
     def test_an_unfinished_run_behind_the_first_hundred_stops_it(self):
         for place in (1, 100, 101, 200, 250):
@@ -106,17 +107,20 @@ class HistorySuspension(unittest.TestCase):
 
     def test_the_process_check_sees_every_history_command(self):
         check = command("pgrep")
+        wait = ["-c", "read"]  # one process that waits for its input
         for name in ("backfill", "backfill-messages", "backfill-metadata"):
-            program = self.tmp / name
-            shutil.copy(shutil.which("sleep"), program)
-            cargo = [sys.executable, "-c", "import time; time.sleep(60)", "cargo", "run", "--bin", name]
-            for argv in ([program, "60"], cargo):
-                running = subprocess.Popen(argv)
-                try:
-                    seen = self.shell(check).stdout
-                finally:
-                    running.kill()
-                    running.wait()
+            for argv in (
+                [f"/made-up/{name}", *wait],
+                ["bash", *wait, "cargo", "run", "--bin", name],
+            ):
+                running = subprocess.Popen(
+                    argv, executable=shutil.which("bash"), stdin=subprocess.PIPE
+                )
+                with running:
+                    try:
+                        seen = self.shell(check).stdout
+                    finally:
+                        running.kill()
                 self.assertIn(f"{running.pid} ", seen, argv)
                 self.assertIn("exit 0", seen)
                 self.assertNotIn(f"{running.pid} ", self.shell(check).stdout)
