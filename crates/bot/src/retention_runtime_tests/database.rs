@@ -606,6 +606,46 @@ async fn runtime_keeps_an_unconfirmed_purge_queued_and_reports_the_missed_deadli
     db.close().await.unwrap();
 }
 
+/// A run can come before READY or while the connection is down. The purge that it holds may
+/// be due before the next cadence, so a run has to follow soon after the bot can tell.
+#[tokio::test]
+async fn a_run_follows_soon_once_the_bot_can_tell_that_it_is_out() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    let membership = Arc::new(Membership::default());
+    let job = crate::retention_jobs::job_with_cutover(
+        pool.clone(),
+        RetentionMode::Execute,
+        V12Cutover::default(),
+        Arc::clone(&membership),
+    );
+    let next = || {
+        job.cadence_source
+            .as_ref()
+            .map_or(job.cadence, |live| live())
+    };
+    let queued = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM retention_guild_purge_queue")
+            .fetch_one(pool)
+            .await
+            .unwrap()
+    };
+    for when in ["before READY", "without a connection"] {
+        handle_guild_delete(pool, DEPARTED, None).await.unwrap();
+        (job.action)().await.unwrap();
+        assert_eq!(queued().await, 1, "{when}");
+        assert_eq!(next(), job.cadence, "{when}: no run can help yet");
+        membership.ready_without_servers();
+        assert!(next() <= Duration::from_secs(60), "{when}: it can now");
+        (job.action)().await.unwrap();
+        assert_eq!(queued().await, 0, "{when}");
+        assert_eq!(next(), job.cadence, "{when}: nothing waits");
+        membership.disconnected();
+    }
+    db.close().await.unwrap();
+}
+
 /// The database keeps no trace of an alert that it cannot store. The gauge does, also
 /// when the next run finds nothing wrong, until a run stores it.
 #[tokio::test]

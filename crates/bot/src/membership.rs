@@ -93,10 +93,16 @@ impl Membership {
     /// Connected, and READY listed no server.
     #[cfg(test)]
     pub(crate) fn outside_every_server() -> Self {
-        Self(Mutex::new(Seen {
-            servers: Some(HashSet::new()),
-            current: true,
-        }))
+        let membership = Self::default();
+        membership.ready_without_servers();
+        membership
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ready_without_servers(&self) {
+        let mut seen = self.seen();
+        seen.servers = Some(HashSet::new());
+        seen.current = true;
     }
 }
 
