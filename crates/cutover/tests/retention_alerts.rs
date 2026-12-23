@@ -562,8 +562,9 @@ async fn a_return_needs_nothing_but_the_queue() {
 }
 
 /// The queue lets the purge go but takes no new row, or no word at all. Then the checks
-/// take it. If they do not either, the removal stays queued, because nothing else would
-/// show the breach. The run holds it until the return can be noted.
+/// take it. If they do not either, a late removal stays queued, because nothing else would
+/// show the breach. The run holds it until the return can be noted. One in time goes away.
+/// If a run had written it down, nobody knows later whether the return was in time.
 #[tokio::test]
 async fn a_return_goes_through_whatever_takes_its_word() {
     let Some(db) = database().await else { return };
@@ -587,6 +588,8 @@ async fn a_return_goes_through_whatever_takes_its_word() {
             (false, "-1 second", false, vec![(0, 1)]),
         ] {
             unseen_since(pool, looked, left).await;
+            let late = left.starts_with('-');
+            let stays = locked && late;
             if reported {
                 assert_eq!(raised(pool).await, [(1, 1)]);
             }
@@ -609,9 +612,9 @@ async fn a_return_goes_through_whatever_takes_its_word() {
             // The gateway gives a return five seconds.
             let back = cancel_guild_purge(pool, HELD, None);
             let back = tokio::time::timeout(Duration::from_secs(3), back).await;
-            assert_eq!(back.expect("the return does not wait").unwrap(), !locked);
+            assert_eq!(back.expect("the return does not wait").unwrap(), !stays);
             assert!(!cancel_guild_purge(pool, HELD, None).await.unwrap());
-            let gauge = format!("two_bot_retention_alert_unrecorded {}", u8::from(locked));
+            let gauge = format!("two_bot_retention_alert_unrecorded {}", u8::from(stays));
             assert!(two_bot_core::metrics::global()
                 .render(None)
                 .contains(&gauge));
@@ -622,17 +625,19 @@ async fn a_return_goes_through_whatever_takes_its_word() {
                  UPDATE retention_purge_checks SET due_at = due_at - interval '1 minute'",
             )
             .await;
-            if locked {
-                let late = i64::from(left.starts_with('-'));
-                let news = (!looked || late == 1) && !reported;
-                let news = news.then_some((1, late)).into_iter().collect::<Vec<_>>();
+            if stays {
+                let news = if reported { vec![] } else { vec![(1, 1)] };
                 assert_eq!(raised(pool).await, news, "{looked} {left} {reported}");
                 assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
             } else if reported {
                 removed(pool, HELD, "71 hours").await;
                 assert_eq!(raised(pool).await, [(1, 0)], "the old breach is no news");
             }
-            let alerts = if locked { vec![] } else { alerts };
+            let alerts = match (locked, looked && !late) {
+                (false, _) => alerts,
+                (true, true) => vec![(1, 0)],
+                (true, false) => vec![],
+            };
             assert_eq!(
                 after_clean_runs(pool).await,
                 alerts,
@@ -640,6 +645,58 @@ async fn a_return_goes_through_whatever_takes_its_word() {
             );
         }
     }
+    db.close().await.unwrap();
+}
+
+/// Nothing takes a word, and the server came back in time. Then the bot is removed again.
+/// That must not get the time of the first removal. If the database does not store that
+/// the first one is over, the gateway has to hear of the return again.
+#[tokio::test]
+async fn a_removal_after_a_return_without_a_word_has_its_own_deadline() {
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    execute(
+        pool,
+        "CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+             'BEGIN RAISE EXCEPTION ''refused''; END';
+         CREATE TRIGGER refuse BEFORE UPDATE ON retention_guild_purge_queue
+             FOR EACH ROW EXECUTE FUNCTION refuse();
+         ALTER TABLE retention_purge_checks RENAME TO missing",
+    )
+    .await;
+    sqlx::query(
+        "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+         VALUES ($1, now() - interval '71 hours 59 minutes')",
+    )
+    .bind(HELD)
+    .execute(pool)
+    .await
+    .unwrap();
+    execute(
+        pool,
+        "CREATE CONSTRAINT TRIGGER commit AFTER DELETE ON retention_guild_purge_queue
+             DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION refuse()",
+    )
+    .await;
+    cancel_guild_purge(pool, HELD, None).await.unwrap_err();
+    execute(pool, "DROP TRIGGER commit ON retention_guild_purge_queue").await;
+
+    assert!(cancel_guild_purge(pool, HELD, None).await.unwrap());
+    assert!(handle_guild_delete(pool, HELD, None).await.unwrap());
+    let young: bool = sqlx::query_scalar(
+        "SELECT enqueued_at > now() - interval '1 minute' FROM retention_guild_purge_queue",
+    )
+    .fetch_one(pool)
+    .await
+    .unwrap();
+    assert!(young, "the second removal has its own 72 hours");
+    execute(
+        pool,
+        "DROP TRIGGER refuse ON retention_guild_purge_queue;
+         ALTER TABLE missing RENAME TO retention_purge_checks",
+    )
+    .await;
+    assert_eq!(raised(pool).await, [(1, 0)], "held, and not late");
     db.close().await.unwrap();
 }
 

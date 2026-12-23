@@ -679,6 +679,77 @@ async fn runtime_reports_an_alert_that_it_could_not_store() {
     db.close().await.unwrap();
 }
 
+/// A run has settled its alerts and still deletes old events. A late return that nothing
+/// takes a word about is news that this run does not know, so its end must not hide it.
+#[tokio::test]
+async fn runtime_keeps_the_signal_of_a_return_that_is_newer_than_the_run() {
+    let _serial = RUNTIME_LOCK.lock().await;
+    let Some(db) = database().await else { return };
+    let pool = db.pool();
+    seed(pool).await;
+    let sql = async |sql| sqlx::raw_sql(sql).execute(pool).await.unwrap();
+    let signal = || {
+        let text = two_bot_core::metrics::global().render(None);
+        text.contains("two_bot_retention_alert_unrecorded 1")
+    };
+    sql("DELETE FROM retention_guild_purge_queue;
+         INSERT INTO event_store (event_type, guild_id, user_id, event_time, dedup_key,
+                                  presence_status, activity_type)
+         VALUES ('PRESENCE_UPDATE', '999999999999999999', '888888888888888888',
+                 now() - interval '31 days', 'raw-expiry-waits', 'online', 0);")
+    .await;
+    let mut raw_expiry_waits = pool.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM event_store FOR UPDATE")
+        .execute(&mut *raw_expiry_waits)
+        .await
+        .unwrap();
+    let job = crate::retention_jobs::job(pool.clone(), RetentionMode::Execute, Arc::default());
+    let returns = async {
+        const WAITS: &str = "SELECT count(*) = 1 FROM pg_stat_activity
+            WHERE datname = current_database() AND wait_event_type = 'Lock'";
+        while !sqlx::query_scalar::<_, bool>(WAITS)
+            .fetch_one(pool)
+            .await
+            .unwrap()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        sql(
+            "INSERT INTO retention_guild_purge_queue (guild_id, enqueued_at)
+             VALUES ('777777777777777777', now() - interval '73 hours');
+             CREATE FUNCTION refuse() RETURNS trigger LANGUAGE plpgsql AS
+                 'BEGIN RAISE EXCEPTION ''refused''; END';
+             CREATE TRIGGER refuse BEFORE UPDATE ON retention_guild_purge_queue
+                 FOR EACH ROW EXECUTE FUNCTION refuse();
+             ALTER TABLE retention_purge_checks RENAME TO missing",
+        )
+        .await;
+        let back = two_bot_cutover::retention::cancel_guild_purge(pool, "777777777777777777", None);
+        assert!(!back.await.unwrap());
+        assert!(signal());
+        raw_expiry_waits.rollback().await.unwrap();
+    };
+    let (ended, ()) = tokio::join!((job.action)(), returns);
+    ended.unwrap();
+    assert!(signal(), "the run that began before the return hides it");
+    sql("DROP TRIGGER refuse ON retention_guild_purge_queue;
+         ALTER TABLE missing RENAME TO retention_purge_checks")
+    .await;
+    tick_unconfirmed(pool, RetentionMode::Execute)
+        .await
+        .0
+        .unwrap();
+    assert!(!signal(), "the next run has raised the alert");
+    let alerts: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT guild_purges_unconfirmed, guild_purges_overdue FROM retention_alerts",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(alerts, [(1, 1)]);
+    db.close().await.unwrap();
+}
+
 /// The purge and the request are settled before raw expiry starts, so its failure
 /// must not hide what they reported.
 #[tokio::test]
