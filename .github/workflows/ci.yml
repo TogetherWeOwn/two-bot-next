@@ -447,7 +447,11 @@ jobs:
           tests --lib voice_rooms::tests::name_filter_acceptance -- --test-threads=1
           tests --bin two-bot ticket_runtime::cursor_budget -- --test-threads=1
 
+          # A test may skip itself and still pass when its variable is missing.
           export TWO_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
+          export TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
+          export MEMBER_TESTDB=agent-testdb
+          export TWO_BOT_TEST_BACKUP_BIN="$GITHUB_WORKSPACE/target/debug/two-bot"
           # This test waits for real lease renewals, so it starts first. The bot's other tests
           # mostly wait too, so more of them run at once than there are cores.
           renewals=self_role_runtime::tests::admission_fresh_reads_recovery_and_both_lease_renewals
@@ -459,14 +463,11 @@ jobs:
           export TWO_RSVP_RUNTIME_TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
           export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_ci"
           export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-backup-tests"
-          export TEST_DATABASE_URL="$DATABASE/two_bot_test_ci"
-          export MEMBER_TESTDB=agent-testdb
           publication=cli_write_failure_and_crash_never_publish_prune_or_upload_a_partial_dump
           tests --exclude two-bot-testsupport --test '*' -- --skip "$publication"
 
           # This test drops tables that the backup round trip also uses.
           export TWO_BOT_TEST_DATABASE_URL="$DATABASE/two_next_backup_publication_ci"
-          export TWO_BOT_TEST_BACKUP_BIN="$GITHUB_WORKSPACE/target/debug/two-bot"
           export PAPERCLIP_RUN_SCRATCH_DIR="$RUNNER_TEMP/two-bot-publication-tests"
           tests --exclude two-bot-testsupport --test '*' "$publication"
 
