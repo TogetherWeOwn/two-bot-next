@@ -204,64 +204,6 @@ jobs:
         if: ${{ !cancelled() && needs.changes.outputs.build != 'false' }}
         run: cargo build --workspace --locked --all-features
 
-  replay-binaries:
-    name: Replay binaries (temporary)
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
-    strategy:
-      matrix:
-        version: [parent, red, fixed]
-    container:
-      image: rust:1.100-bookworm@sha256:ade39a710ef85f3506cffcfec3e8a24ba090badef1dff2fb798f71d878833fea
-    env:
-      CARGO_PROFILE_DEV_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_TEST_DEBUG: 'line-tables-only'
-      CARGO_PROFILE_DEV_INCREMENTAL: 'false'
-      CARGO_PROFILE_TEST_INCREMENTAL: 'false'
-    steps:
-      - name: Checkout
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
-        with:
-          fetch-depth: 20
-          persist-credentials: false
-      - name: Build
-        shell: bash
-        env:
-          VERSION: ${{ matrix.version }}
-          TESTS: 54db4997442715171ec9969f3ccb230a702d9550
-        run: |
-          set -euo pipefail
-          apt-get update -qq
-          apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
-          git config --global --add safe.directory '*'
-          mkdir /tmp/replay
-          if [ "$VERSION" = red ]; then git checkout -q 85b6ddeb04ce58eb2d26e77063a335318546e283; fi
-          if [ "$VERSION" = parent ]; then git checkout -q 51d6809720e00e9c22c512224a50682291208bca; fi
-          git checkout -q "$TESTS" -- crates/cutover/tests/guild_dispatch_capture.rs
-          git status --short; git log -1 --oneline
-          python3 scripts/generate_command_reference.py
-          tests() { # <name> <cargo test arguments>
-            local name=$1; shift
-            path=$(cargo test --locked --no-run --message-format=json "$@" |
-              python3 -c 'import json,sys; print([m["executable"] for m in map(json.loads, sys.stdin) if m.get("executable") and m["profile"]["test"]][-1])')
-            cp "$path" "/tmp/replay/$name-$VERSION"
-          }
-          tests cutover-tests -p two-bot-cutover --test it
-          if [ "$VERSION" = fixed ]; then
-            cargo build -p two-bot --bin two-bot --locked
-            cp target/debug/two-bot "/tmp/replay/two-bot-$VERSION"
-            tests bot-tests -p two-bot --bin two-bot
-            tests bot-lib-tests -p two-bot --lib
-            tests cutover-lib-tests -p two-bot-cutover --lib
-          fi
-          (cd /tmp/replay && sha256sum *)
-      - name: Upload
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: typing-${{ matrix.version }}
-          path: /tmp/replay
-          retention-days: 1
-
   test:
     name: Test
     needs: changes
