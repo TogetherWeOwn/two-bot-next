@@ -550,9 +550,10 @@ async fn overlapping_connections_never_lose_a_typing_second() {
             ["sentinel-one", "sentinel-two"].map(|id| session(id, 0, now_ms()));
 
         // Two connections of one bot process hear the same twenty seconds.
+        let same_bot = bots[0].clone();
         tokio::join!(
             type_batches(&bots[0], &mut one, "200000000000000004", &up),
-            type_batches(&bots[0].clone(), &mut two, "200000000000000004", &down),
+            type_batches(&same_bot, &mut two, "200000000000000004", &down),
         );
         assert_eq!(typed(&pool, "200000000000000004", CHANNEL).await, [20]);
 
