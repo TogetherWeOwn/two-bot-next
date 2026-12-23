@@ -107,6 +107,10 @@ impl GatewaySessionStore {
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
                 session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
                 resume_url = EXCLUDED.resume_url,
+                verified_checkpoint = CASE
+                    WHEN gateway_sessions.session_id = EXCLUDED.session_id
+                     AND gateway_sessions.verified_checkpoint = gateway_sessions.session_id || ':' || gateway_sessions.seq
+                    THEN EXCLUDED.session_id || ':' || EXCLUDED.seq END,
                 updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
                                   THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
                                   ELSE EXCLUDED.updated_at END

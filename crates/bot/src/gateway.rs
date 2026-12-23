@@ -27,7 +27,7 @@ use twilight_gateway::{Event, EventTypeFlags, Intents, Message, Session, Shard, 
 use twilight_model::id::{marker::GuildMarker, Id};
 use two_bot::live_gateway::LiveGateway;
 use two_bot::voice_rooms::{build_production_runtime, VoiceEventSink};
-use two_bot_core::gateway_funnel::GatewayFunnelBuffer;
+use two_bot_core::gateway_funnel::{FunnelBatch, GatewayFunnelBuffer};
 use two_bot_core::gateway_session::{
     boot_decision_with_policy, dispatch_action, invalidates_session, BootAction, BootDecision,
     DispatchAction, GatewaySession, ResumePolicy,
@@ -39,6 +39,7 @@ use two_bot_cutover::gateway_session::{
 };
 use two_bot_cutover::guild_dispatch_capture::{is_activity, ActivityRow, GuildDispatchCapture};
 use two_bot_cutover::{db::connect_voice, DB_POOL_MAX_DEFAULT};
+use two_bot_discord::pipeline::legacy_stamp;
 use two_bot_discord::{
     gateway_intents, needs_message_content, AwardRequest, CommunityFactsError, InviteSource,
     LevelingRuntime, LevelingRuntimeError, OrderedLevelingPipeline,
@@ -893,14 +894,15 @@ impl CheckpointLiveness {
         })
     }
 
-    /// Reception queued work that commits the current cursor.
-    fn covered(&self) {
+    /// Reception queued work that commits the current cursor. True when a
+    /// dispatch is missing since the work before it.
+    fn covered(&self) -> bool {
         self.trailing.store(false, Ordering::Release);
-        self.gapped.store(false, Ordering::Release);
         *self
             .shutdown_cursor
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = None;
+        self.gapped.swap(false, Ordering::AcqRel)
     }
 
     /// Reception passed a presence update the writer applies without a commit.
@@ -1110,7 +1112,8 @@ enum ReceivedWork {
         Option<GatewaySession>,
         Vec<ActivityRow>,
     ),
-    Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>),
+    /// True when the commit has to unverify the checkpoint first.
+    Activity(std::time::Duration, GatewaySession, Vec<ActivityRow>, bool),
     /// Commit only the cursor, past dispatches the writer applied without a
     /// commit. Queued behind them, so it never skips unapplied work.
     Advance(std::time::Duration, GatewaySession),
@@ -1123,6 +1126,8 @@ enum ReceivedWork {
         lifecycle_message: Option<LifecycleMessage>,
         extra_capture: Option<Box<GatewayCapture>>,
         checkpoint: GatewaySession,
+        /// Member events may be missing before this dispatch.
+        unverified: bool,
         deadline: std::time::Duration,
         generation: u64,
         acknowledgement: Option<tokio::sync::oneshot::Receiver<bool>>,
@@ -1160,6 +1165,17 @@ impl ReceivedWork {
             _ => None,
         }
     }
+}
+
+/// Discord sends no member events while a server is unavailable, and skips no
+/// sequence number for them. These events begin and end that.
+fn hides_member_events(event: &Event, guild: &str) -> bool {
+    matches!(
+        event,
+        Event::GuildCreate(_) | Event::GuildDelete(_) | Event::UnavailableGuild(_)
+    ) && event
+        .guild_id()
+        .is_some_and(|id| id.get().to_string() == guild)
 }
 
 struct PendingGatewayCommit {
@@ -1463,6 +1479,7 @@ fn apply_dispatch<I: InviteSource>(
     let mut connected: Option<&str> = None;
     let mut onboarding_job = None;
     let mut joined_at = None;
+    let mut discord_join = None;
     let disposition = automod.as_ref().and_then(|automod| {
         let (delivery, at) = match (edit, dispatch.as_deref()) {
             (Some(edit), _) => *edit,
@@ -1520,8 +1537,16 @@ fn apply_dispatch<I: InviteSource>(
         joined_at = match &dispatch.event {
             Event::MemberAdd(member) => member.joined_at,
             Event::MemberUpdate(member) => member.joined_at,
+            Event::MemberRemove(member) => pipeline
+                .shared_cache()
+                .proven_join(member.guild_id.get(), member.user.id.get()),
             _ => None,
         };
+        if let Event::MemberAdd(member) = &dispatch.event {
+            discord_join = member
+                .joined_at
+                .map(|at| (member.user.id.get(), legacy_stamp(at)));
+        }
         audit_events = crate::audit_gateway::translate(
             &dispatch.event,
             pipeline.cache(),
@@ -1703,7 +1728,10 @@ fn apply_dispatch<I: InviteSource>(
             "pre_commit",
         )
     } else {
-        let batch = pipeline.handlers().store().take_batch();
+        let batch = FunnelBatch {
+            discord_join,
+            ..pipeline.handlers().store().take_batch()
+        };
         let capture = match (event_capture, extra_capture) {
             (Some(mut legacy), Some(extra)) => {
                 legacy.activity = extra.activity;
@@ -2151,8 +2179,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             biased;
                             _ = activity_tick.tick(), if !activity.is_empty() => {
                                 if let Some(cursor) = received.clone() {
-                                    liveness.covered();
-                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity))));
+                                    let unverified = liveness.covered();
+                                    return Ok(Some(ReceivedWork::Activity(deadline, cursor, std::mem::take(&mut activity), unverified)));
                                 }
                                 continue;
                             }
@@ -2313,8 +2341,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             if was_empty { activity_tick.reset(); }
                             received = Some(checkpoint.clone());
                             if activity.len() == ACTIVITY_BATCH {
-                                liveness.covered();
-                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity))));
+                                let unverified = liveness.covered();
+                                return Ok(Some(ReceivedWork::Activity(deadline, checkpoint, std::mem::take(&mut activity), unverified)));
                             }
                             continue;
                         }
@@ -2527,12 +2555,14 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             && !dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_)))))
                             .then(|| Box::new(GatewayCapture { extra: extra_capture,
                                 activity: std::mem::take(&mut activity), ..GatewayCapture::default() }));
-                        if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
+                        let unverified = if dispatch.as_ref().is_some_and(|d| matches!(d.event, Event::PresenceUpdate(_))) {
                             liveness.skipped(&checkpoint, !activity.is_empty());
+                            false
                         } else {
-                            liveness.covered();
-                        }
-                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
+                            liveness.covered()
+                                || dispatch.as_ref().is_some_and(|d| hides_member_events(&d.event, refresh_store.guild_id()))
+                        };
+                        return Ok(Some(ReceivedWork::Dispatch { dispatch, edit, lifecycle_message, extra_capture, checkpoint, unverified, deadline, generation: generation.load(std::sync::atomic::Ordering::Acquire), acknowledgement, committed, restart_replay }));
                     }
                     Ok(None)
                 }.await;
@@ -2604,13 +2634,18 @@ pub async fn run_shard<I: InviteSource + 'static>(
                 return;
             }
             let apply = |work, group: Option<&mut Vec<PendingGatewayCommit>>| match work {
-                ReceivedWork::Activity(deadline, cursor, activity) => {
+                ReceivedWork::Activity(deadline, cursor, activity, unverified) => {
                     let committed = handle.block_on(checkpoint_io(
                         &worker_state,
                         &generation,
                         &checkpoint_failures,
                         deadline,
-                        store.commit_activity(&cursor, activity),
+                        async {
+                            if unverified {
+                                store.unverify().await?;
+                            }
+                            store.commit_activity(&cursor, activity).await
+                        },
                     ));
                     if committed.is_ok() {
                         writer_liveness.committed_through(&cursor.session_id, cursor.sequence);
@@ -2677,12 +2712,22 @@ pub async fn run_shard<I: InviteSource + 'static>(
                     lifecycle_message,
                     extra_capture,
                     checkpoint,
+                    unverified,
                     deadline,
                     generation: observed_generation,
                     acknowledgement,
                     committed,
                     restart_replay,
                 } => {
+                    if unverified {
+                        handle.block_on(checkpoint_io(
+                            &worker_state,
+                            &generation,
+                            &checkpoint_failures,
+                            deadline,
+                            store.unverify(),
+                        ))?;
+                    }
                     let rebuild_snapshot = committed.is_some();
                     let replay_cursor = restart_replay.as_ref().map(|_| checkpoint.clone());
                     let result = apply_dispatch(
@@ -4582,10 +4627,10 @@ mod shutdown_cursor_tests {
         liveness.presence_applied("a".into(), 45);
         assert!(liveness.take_shutdown_cursor().is_none(), "gapped");
 
-        liveness.covered();
+        assert!(liveness.covered(), "the next commit has to know of the gap");
         liveness.skipped(&cursor("a", 46), false);
         liveness.presence_applied("a".into(), 46);
-        liveness.covered();
+        assert!(!liveness.covered(), "but only the next one");
         assert!(liveness.take_shutdown_cursor().is_none(), "covered");
     }
 

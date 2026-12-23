@@ -11,6 +11,7 @@ mod invite_store;
 mod invite_uses_commit_saturation;
 mod legacy_copy_cli;
 mod mee6_intake_bounds_acceptance;
+mod member_stay_proof;
 mod music_erasure_fences;
 mod privacy_gateway_activity_family_acceptance;
 mod privacy_seams;

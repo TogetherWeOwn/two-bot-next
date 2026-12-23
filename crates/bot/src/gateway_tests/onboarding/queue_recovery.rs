@@ -24,6 +24,7 @@ mod gaps;
 mod lost_session;
 mod restart;
 mod stays;
+mod two_leaves;
 
 const SERVER: u64 = 200_000_000_000_000_022;
 const MEMBER: u64 = 300_000_000_000_000_000;

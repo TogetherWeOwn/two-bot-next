@@ -166,6 +166,7 @@ SELECT schema_name, name, kind FROM (VALUES
     ('public', 'event_store_check_opt_out()', 'function'),
     ('public', 'gateway_apply_funnel()', 'function'),
     ('public', 'gateway_lock_funnel_tables()', 'function'),
+    ('public', 'members_unset_stay_proof()', 'function'),
     ('public', 'refuse_runtime_history_write()', 'function'),
     ('public', 'guild_settings_assign_version()', 'function'),
     ('public', 'guild_settings_advance_revision()', 'function'),

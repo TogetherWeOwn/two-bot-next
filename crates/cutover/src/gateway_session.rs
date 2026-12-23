@@ -79,7 +79,7 @@ pub struct QueuedMember {
     /// An opted-out member never has one.
     pub on_record: bool,
     pub joined_at_ms: Option<i64>,
-    pub left: bool,
+    pub left_at_ms: Option<i64>,
     /// A goodbye for the same member waits behind the job.
     pub leaves_later: bool,
     /// When the bot last carried out a deletion they requested.
@@ -97,7 +97,7 @@ pub async fn queued_member(
                     SELECT FROM privacy_opt_outs WHERE guild_id = $2 AND member_id = $3
                 ) AS on_record,
                 (extract(epoch FROM joined_at) * 1000)::bigint AS joined_at_ms,
-                left_at IS NOT NULL AS left,
+                (extract(epoch FROM left_at) * 1000)::bigint AS left_at_ms,
                 EXISTS (
                     SELECT FROM gateway_onboarding_jobs
                     WHERE guild_id = $2 AND id > $1 AND state IN ('pending', 'running', 'failed')
@@ -115,6 +115,47 @@ pub async fn queued_member(
     .bind(member_id)
     .fetch_one(executor)
     .await
+}
+
+/// End the recorded stay of the member who left. Returns when they left and, if
+/// it is proven, when that stay began.
+async fn end_stay(
+    tx: &mut PgConnection,
+    guild_id: &str,
+    leave: &FunnelEvent,
+) -> Result<(i64, Option<i64>), sqlx::Error> {
+    sqlx::query_as(
+        "WITH ended AS (
+             UPDATE members SET stay_proven = NULL
+             WHERE guild_id = $1 AND member_id = $2 AND stay_proven
+             RETURNING joined_at
+         )
+         SELECT (extract(epoch FROM $3::timestamptz) * 1000)::bigint,
+                (SELECT (extract(epoch FROM joined_at) * 1000)::bigint FROM ended
+                 WHERE joined_at < $3::timestamptz)",
+    )
+    .bind(guild_id)
+    .bind(leave.member_id.map(|id| id.to_string()))
+    .bind(&leave.occurred_at)
+    .fetch_one(tx)
+    .await
+}
+
+/// Note in a queued goodbye which leave it is for and when that stay began.
+/// Versions that do not know the fields ignore them.
+fn with_leave(payload: String, (left_at_ms, joined_at_ms): (i64, Option<i64>)) -> String {
+    let mut job: serde_json::Value = serde_json::from_str(&payload).unwrap_or_default();
+    let Some(goodbye) = job
+        .get_mut("Goodbye")
+        .and_then(serde_json::Value::as_object_mut)
+    else {
+        return payload;
+    };
+    goodbye.insert("left_at_ms".into(), left_at_ms.into());
+    if let Some(joined_at_ms) = joined_at_ms {
+        goodbye.insert("proven_join_ms".into(), joined_at_ms.into());
+    }
+    job.to_string()
 }
 
 /// Music cleanup carried by a human member's gateway removal dispatch.
@@ -405,7 +446,9 @@ impl GatewaySessionStore {
         let mut tx = self.pool.begin().await?;
         let advanced = sqlx::query(
             "UPDATE gateway_sessions
-             SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000))
+             SET seq = $4, updated_at = GREATEST(updated_at, to_timestamp($5::double precision / 1000)),
+                 verified_checkpoint = CASE WHEN verified_checkpoint = session_id || ':' || seq
+                                            THEN session_id || ':' || $4 END
              WHERE guild_id = $1 AND shard_id = $2 AND session_id = $3 AND seq < $4",
         )
         .bind(&self.guild_id)
@@ -418,6 +461,22 @@ impl GatewaySessionStore {
         .rows_affected();
         tx.commit().await?;
         Ok(advanced == 1)
+    }
+
+    /// The bot may have missed member events. The next commit ends the proof of
+    /// every stay that it recorded before.
+    pub async fn unverify(&self) -> Result<(), sqlx::Error> {
+        let _turn = self.writer.lock().await;
+        let mut tx = self.pool.begin().await?;
+        sqlx::query(
+            "UPDATE gateway_sessions SET verified_checkpoint = NULL
+             WHERE guild_id = $1 AND shard_id = $2",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await
     }
 
     /// Moves a live session's checkpoint stamp forward (never its sequence,
@@ -750,6 +809,7 @@ impl GatewaySessionStore {
         #[derive(sqlx::FromRow)]
         struct DispatchState {
             duplicate: bool,
+            verified: bool,
             session_id: Option<String>,
             seq: Option<i64>,
             suppressed_members: Vec<String>,
@@ -760,11 +820,13 @@ impl GatewaySessionStore {
         let state: DispatchState = sqlx::query_as(
             "WITH checkpoint AS (
                 SELECT prior.session_id, prior.seq,
-                       COALESCE(prior.session_id = $3 AND prior.seq >= $4, false) AS duplicate
+                       COALESCE(prior.session_id = $3 AND prior.seq >= $4, false) AS duplicate,
+                       COALESCE(prior.session_id = $3 AND prior.verified_checkpoint
+                                = prior.session_id || ':' || prior.seq, false) AS verified
                 FROM (SELECT 1) AS singleton
                 LEFT JOIN gateway_sessions prior ON prior.guild_id = $1 AND prior.shard_id = $2
              )
-             SELECT duplicate, checkpoint.session_id, checkpoint.seq,
+             SELECT duplicate, verified, checkpoint.session_id, checkpoint.seq,
                     CASE WHEN duplicate THEN '{}'::text[] ELSE ARRAY(
                         SELECT member_id FROM privacy_opt_outs WHERE guild_id = $1
                     ) END AS suppressed_members,
@@ -782,6 +844,22 @@ impl GatewaySessionStore {
             tx.rollback().await?;
             return Ok((DispatchAction::Duplicate, None));
         }
+        if !state.verified {
+            sqlx::query(
+                "UPDATE members SET stay_proven = NULL WHERE guild_id = $1 AND stay_proven",
+            )
+            .bind(&self.guild_id)
+            .execute(&mut *tx)
+            .await?;
+        }
+        let leave = batch
+            .events
+            .iter()
+            .find(|event| event.event_type == EventType::MemberLeave);
+        let ended = match leave {
+            Some(leave) => Some(end_stay(&mut tx, &self.guild_id, leave).await?),
+            None => None,
+        };
         if let Some((purge, member)) = music_purge {
             purge
                 .apply(&mut tx, &self.guild_id, &member.to_string())
@@ -811,7 +889,10 @@ impl GatewaySessionStore {
                 .bind(&session.session_id)
                 .bind(sequence)
                 .bind(job.occurred_at_ms)
-                .bind(job.payload)
+                .bind(match ended {
+                    Some(ended) => with_leave(job.payload, ended),
+                    None => job.payload,
+                })
                 .fetch_one(&mut *tx)
                 .await?,
             )
@@ -980,6 +1061,21 @@ impl GatewaySessionStore {
                 .bind(idempotency_key(&event)).fetch_optional(&mut *tx).await?;
             if let Some((event_row_id,)) = inserted {
                 project_event(&mut tx, &write).await?;
+                if batch.discord_join.as_ref().is_some_and(|(member, at)| {
+                    event.event_type == EventType::MemberJoin
+                        && event.member_id == Some(*member)
+                        && event.occurred_at == *at
+                }) {
+                    // After the new time, because that unsets the column.
+                    sqlx::query(
+                        "UPDATE members SET stay_proven = TRUE
+                         WHERE guild_id = $1 AND member_id = $2",
+                    )
+                    .bind(&self.guild_id)
+                    .bind(&write.member_id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
                 let entry = two_bot_store::journal::JournalEntry {
                     table_name: "events".to_owned(),
                     row_identity: event_row_id.to_string(),
@@ -1084,11 +1180,12 @@ impl GatewaySessionStore {
             }
         }
         sqlx::query(
-            "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at)
-             VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000))
+            "INSERT INTO gateway_sessions (guild_id, shard_id, session_id, seq, resume_url, updated_at, verified_checkpoint)
+             VALUES ($1, $2, $3, $4, $5, to_timestamp($6::double precision / 1000), $3 || ':' || $4)
              ON CONFLICT (guild_id, shard_id) DO UPDATE SET
              session_id = EXCLUDED.session_id, seq = EXCLUDED.seq,
              resume_url = EXCLUDED.resume_url,
+             verified_checkpoint = EXCLUDED.verified_checkpoint,
              updated_at = CASE WHEN gateway_sessions.session_id = EXCLUDED.session_id
                                THEN GREATEST(gateway_sessions.updated_at, EXCLUDED.updated_at)
                                ELSE EXCLUDED.updated_at END",

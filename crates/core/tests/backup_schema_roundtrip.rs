@@ -395,6 +395,7 @@ fn assert_restore_triggers(triggers: &[(String, String, String, String)]) {
                 "guild_settings_audit",
                 "trg_guild_settings_audit_append_only"
             ),
+            ("members", "trg_members_unset_stay_proof"),
         ],
         "every migrated application trigger exists"
     );
