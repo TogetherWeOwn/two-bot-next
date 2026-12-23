@@ -25,7 +25,7 @@ PANIC = re.compile(r"^thread '(\S+)' \(\d+\) panicked at .*:\n((?:.+\n)+?)(?=not
 def failures(folder):
     """The first panic message of each failed test."""
     messages = {}
-    for log in sorted(pathlib.Path(folder).glob("lane-*.log")):
+    for log in sorted(pathlib.Path(folder).glob("tests-*.log")):
         for test, message in PANIC.findall(log.read_text(errors="replace")):
             messages.setdefault(test, re.sub(r"/\S+/crates/|\d{4,}", "", message))
     return messages
@@ -33,8 +33,8 @@ def failures(folder):
 
 def read(folder):
     results, summary = collections.Counter(), collections.Counter()
-    for log in sorted(pathlib.Path(folder).glob("lane-*.log")):
-        run, program = "opt-in" if log.stem == "lane-ignored" else "default", None
+    for log in sorted(pathlib.Path(folder).glob("tests-*.log")):
+        run, program = log.stem.removeprefix("tests-"), None
         for line in log.read_text(errors="replace").splitlines():
             if match := re.match(r"\s+Running (?:unittests )?(\S+) \(.*/build/([^/]+)/", line):
                 program = f"{match[2]} {match[1]}"

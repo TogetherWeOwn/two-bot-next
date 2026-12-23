@@ -1,12 +1,12 @@
 part	production_lines	production_tokens	test_lines	test_tokens	generated_lines	generated_tokens
-crates/bot	62520	433909	122148	949153	0	0
+crates/bot	62462	433434	122206	949628	0	0
 crates/core	73111	485499	92257	642442	0	0
 crates/cutover	27062	185427	38008	266991	0	0
-crates/discord	24358	175155	61917	456281	166	1328
+crates/discord	24317	174826	61958	456610	166	1328
 crates/music-audio	505	4606	227	2468	0	0
 crates/music-core	1713	14089	1548	13289	0	0
-crates/music-nntune	567	5124	547	5871	0	0
-crates/music-worker	4122	34495	4053	37899	0	0
+crates/music-nntune	562	5074	552	5921	0	0
+crates/music-worker	4118	34460	4057	37934	0	0
 crates/music-worker-dave	275	2546	126	1482	0	0
 crates/sqlx	3	21	0	0	0	0
 crates/store	1561	10327	5610	39886	0	0
@@ -16,4 +16,4 @@ fuzz	0	0	3727	27810	0	0
 scripts	0	0	93	926	0	0
 src	1	13	0	0	0	0
 tests	0	0	236	1553	0	0
-total	196497	1356607	332306	2458874	166	1328
+total	196389	1355718	332414	2459763	166	1328

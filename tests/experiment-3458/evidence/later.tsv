@@ -188,6 +188,6 @@ waits for #3486	88	crates/core/src/onboarding_store.rs
 waits for #3486, #3500	18	crates/cutover/src/gateway_session.rs
 waits for #3489	53	crates/core/src/tickets.rs
 waits for #3489	10	crates/cutover/src/tickets.rs
+waits for #3501	19	crates/discord/src/lfg_interactions.rs
+waits for #3509	9	crates/music-worker/src/voice.rs
 waits for a running experiment	129	crates/bot/src/voice_rooms.rs
-waits for a running experiment	19	crates/discord/src/lfg_interactions.rs
-waits for a running experiment	9	crates/music-worker/src/voice.rs

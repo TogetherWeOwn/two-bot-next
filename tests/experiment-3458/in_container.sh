@@ -55,7 +55,6 @@ cargo test "${packages[@]}" --lib --bins --tests --no-run --message-format=json 
 jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable)
   | [(.package_id | capture("#(?<name>[^@]+)@").name), .target.name, .executable, .target.kind[0]] | @tsv' \
   /out/build.json | sort -u > /out/programs.tsv
-awk -F'\t' '$4 == "test" { print $2 }' /out/programs.tsv | sort -u > /out/test-targets.txt
 llvm=$(dirname "$(find "$(rustc --print sysroot)" -name llvm-cov)")
 objects=()
 while IFS=$'\t' read -r _ _ program _; do objects+=(-object "$program"); done < /out/programs.tsv
@@ -63,29 +62,22 @@ for binary in /target/debug/*; do
   [ -f "$binary" ] && [ -x "$binary" ] && objects+=(-object "$binary")
 done
 
-# Cargo frees its build lock before it runs tests, so separate groups of test
-# programs run side by side. Every program still runs exactly once.
-lane() {
-  local lane=$1
+# All programs run one after another. Side by side, two programs can build the
+# same database template at once, and then one of them runs extra lines.
+run_tests() {
+  local name=$1
   shift
-  cargo test --no-fail-fast "$@" > "$dir/lane-$lane.log" 2>&1 || echo "lane $lane: cargo test exit $?"
+  cargo test --no-fail-fast "$@" --test-threads=1 > "$dir/tests-$name.log" 2>&1 || echo "tests $name: cargo test exit $?"
 }
 for dir in /out/run-1 /out/run-2; do
   mkdir -p "$dir/profiles"
   empty_server
   # Eight shared profile files per program keep disk use flat.
   export LLVM_PROFILE_FILE="$dir/profiles/%8m.profraw"
-  lanes=()
-  lane lib "${packages[@]}" --lib --bins -- --test-threads=1 & lanes+=($!)
-  for number in 0 1 2; do
-    mapfile -t names < <(awk -v lane="$number" 'NR % 3 == lane { print "--test"; print $1 }' /out/test-targets.txt)
-    lane "$number" "${packages[@]}" "${names[@]}" -- --test-threads=1 & lanes+=($!)
-  done
-  # Name the lanes: a bare wait would also wait for socat, which never exits.
-  wait "${lanes[@]}"
+  run_tests default "${packages[@]}" --lib --bins --tests --
   # The opt-in database tests of the store, the only package here whose opt-in
   # tests a cut removes.
-  lane ignored -p two-bot-store "${features[@]}" --tests -- --ignored --test-threads=1
+  run_tests opt-in -p two-bot-store "${features[@]}" --tests -- --ignored
   (
     export LD_LIBRARY_PATH="$(rustc --print sysroot)/lib"
     "$llvm/llvm-profdata" merge -sparse "$dir"/profiles/*.profraw -o "$dir/all.profdata"

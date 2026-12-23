@@ -26,6 +26,11 @@ def read(path):
 
 def survivors(repo, base, head):
     """For each changed file, a function from a base line to its head line."""
+    renamed = subprocess.run(
+        ["git", "-C", repo, "diff", "--name-only", "-M", "--diff-filter=R", base, head, "--", "*.rs"],
+        capture_output=True, text=True, check=True).stdout
+    if renamed:
+        sys.exit(f"cannot follow lines into renamed files:\n{renamed}")
     diff = subprocess.run(
         ["git", "-C", repo, "diff", "-U0", "--no-renames", base, head, "--", "*.rs"],
         capture_output=True, text=True, check=True).stdout

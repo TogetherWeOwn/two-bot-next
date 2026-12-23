@@ -6,10 +6,10 @@
 #   TARGET is the build folder. Use the same one for both versions: they share
 #   the dependencies, and each version's test programs are deleted at the end.
 #
-# Every test program runs one test at a time and draws its random input from one
-# fixed seed. Everything runs twice, so the difference between OUTDIR/run-1 and
+# The test programs run one after another, one test at a time, and draw their random
+# input from one fixed seed. Everything runs twice, so the difference between OUTDIR/run-1 and
 # OUTDIR/run-2 is what still varies by itself. Each holds lines.lcov and the
-# lane-*.log files of its tests. controlled.sh adds OUTDIR/controlled. The
+# tests-*.log files of its tests. controlled.sh adds OUTDIR/controlled. The
 # database is a throwaway container on a private network. The commands inside the
 # Rust container are in in_container.sh.
 set -euo pipefail
@@ -52,4 +52,4 @@ docker run --name "$name-rust" --network "$name" \
   -e TWO_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci \
   -e TWO_RSVP_RUNTIME_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_bot_test_ci \
   -e TWO_BOT_TEST_DATABASE_URL=postgres://agent_test:@agent-testdb:5432/two_next_backup_ci \
-  "$rust" nice -n 10 /proof/in_container.sh 2>&1 | tee "$out/run.log" | { grep -E '^(error|lane)|panicked' || true; }
+  "$rust" nice -n 10 /proof/in_container.sh 2>&1 | tee "$out/run.log" | { grep -E '^(error|tests )|panicked' || true; }

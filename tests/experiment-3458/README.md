@@ -10,14 +10,16 @@ rewriting code that runs was not tried.
 
 | Handwritten Rust at `8110ad0bb` | Before | After | Change |
 | --- | ---: | ---: | ---: |
-| Production lines | 196,497 | 193,575 | -2,922 (1.5%) |
-| Production tokens | 1,356,607 | 1,335,625 | -20,982 (1.5%) |
-| Test lines | 332,306 | 330,028 | -2,278 (0.7%) |
+| Production lines | 196,389 | 193,467 | -2,922 (1.5%) |
+| Production tokens | 1,355,718 | 1,334,736 | -20,982 (1.5%) |
+| Test lines | 332,414 | 330,136 | -2,278 (0.7%) |
 | Generated lines | 166 | 166 | 0 |
 
 Tokens are there because joining or moving lines changes the line count and
 leaves the token count alone. A line counts when it holds code: blank lines,
-comments and doc comments do not. Counts per crate are in
+comments and doc comments do not. Code marked as test-only counts as test code,
+also when it is one value or branch inside a shipped function. The first version
+of this report missed those, 108 lines in both columns. Counts per crate are in
 [count-before.tsv](evidence/count-before.tsv) and
 [count-after.tsv](evidence/count-after.tsv).
 
@@ -37,7 +39,7 @@ comments and doc comments do not. Counts per crate are in
 | No shipped program, example or script can reach them | 16,779 | 8.5% |
 | They hold part of a later copy of at least 50 identical tokens | 5,113 | 2.6% |
 | Either of the two | 21,463 | 10.9% |
-| Half | 98,249 | 50% |
+| Half | 98,195 | 50% |
 
 The first version of this report said "about 5,300" lines of copies and 11.3%
 together. That was an estimate: 36,912 copied tokens divided by the average of
@@ -48,7 +50,7 @@ What the numbers do not say:
 
 - Deleting a copy needs a call in its place, so the real saving is smaller.
 - A looser idea of "copy" covers more. Runs of 25 tokens with the same shape,
-  whatever the names, touch 101,704 lines. Merging those means rewriting working
+  whatever the names, touch 101,668 lines. Merging those means rewriting working
   code into shared code. How much that would save was not measured.
 - "Can reach" is what the compiler can prove. Code that could run but never does
   is not in the first row.
@@ -58,7 +60,8 @@ What the numbers do not say:
 ## Same behavior and coverage
 
 Both versions ran again from scratch, with the same script, images, random seed
-and an empty database server, one test at a time.
+and an empty database server. The test programs run one after another, one test at
+a time.
 [reconstruct.sh](reconstruct.sh) builds them from public commits: `8110ad0bb`,
 and `8110ad0bb` plus the final commits of the four pull requests, without the
 changes of #3482. The first version of this report tested an earlier commit.
@@ -93,12 +96,20 @@ with their real outcome in the opt-in run.
 
 | Compared | Surviving lines that ran before | Lost | Gained |
 | --- | ---: | ---: | ---: |
-| Before and before again | 76,738 | 0 | 0 |
-| After and after again | 74,838 | 0 | 0 |
-| **Before and after** | **74,794** | **0** | **24** |
+| Before and before again | 76,737 | 0 | 0 |
+| After and after again | 74,837 | 0 | 0 |
+| **Before and after**, all four pairs of runs | **74,793** | **0** | **24** |
 
-The new tests run the 24 gained lines
+These are lines in the `src` folders, tests in the same file included. The new
+tests run the 24 gained lines
 ([coverage-changed.tsv](evidence/coverage-changed.tsv)).
+
+An earlier replay ran four groups of test programs side by side. Its repeat lost
+one line, `crates/testsupport/src/lib.rs:370`. That line runs only when two
+programs build the same database template at once. It ran 0 to 3 times per run,
+over four runs of each version
+([programs-side-by-side.tsv](evidence/controlled/programs-side-by-side.tsv)).
+Running the programs one after another removes that race.
 
 ### Why the first comparison lost 12 lines
 
@@ -119,7 +130,7 @@ refusing test finished ten tests before the listener test.
 | A listener is on during every refusal | 84 | 84 | 84 |
 | Listener test first, then the refusals | 2,400 | 0 | 0 |
 | Refusals first, then the listener test | 2,400 | 0 | 0 |
-| Side by side, 40 runs | 2,400 | 2,382 to 2,393 | 2,382 to 2,393 |
+| Side by side, 40 runs | 2,400 | 2,327 to 2,396 | 2,382 to 2,393 |
 
 In the first row the bot logs the same 84 lines before and after
 ([permission-log.txt](evidence/controlled/permission-log.txt), made-up ids). The
@@ -148,10 +159,10 @@ file with the lines it would save and what it waits for.
 | --- | ---: |
 | A review per function: only tests call it, 130 files | 5,077 |
 | A decision: planned features not connected yet | 3,353 |
-| Open pull requests #3423, #3451, #3479, #3482, #3486, #3489, #3492 or #3500 | 1,860 |
+| Open pull requests #3423, #3451, #3479, #3482, #3486, #3489, #3492, #3500, #3501 or #3509 | 1,888 |
 | Nothing. It is test data in production files, and moving it earns no credit | 1,635 |
 | A decision: checks that the docs describe and no program runs | 971 |
-| Experiments still running, #3463 among them | 547 |
+| Experiments still running, #3463 among them | 519 |
 | The staging slash command smoke test, which uses it | 482 |
 
 The planned features are the voice template assistant (1,239), event attendance
@@ -162,8 +173,8 @@ Deleting it here would remove a feature someone still expects.
 ## Repeat it
 
 Needs git, Docker, Python 3 and the Rust toolchain in `rust-toolchain.toml`.
-Run it from the repository root. The two test runs share one build folder of
-about 5 GB.
+Run it from the repository root. Each `coverage.sh` takes about ten minutes. Both
+share one build folder of about 5 GB.
 
 ```sh
 proof=tests/experiment-3458

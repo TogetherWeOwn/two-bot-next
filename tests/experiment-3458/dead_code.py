@@ -161,7 +161,7 @@ def main():
     lines.append("}")
     (mono / "src/main.rs").write_text("\n".join(lines) + "\n")
 
-    run = subprocess.run(["cargo", "check", "--offline", "-p", "mono", "--message-format=json"],
+    run = subprocess.run(["cargo", "check", "-p", "mono", "--message-format=json"],
                          cwd=WORK, stdout=subprocess.PIPE, text=True,
                          env={**os.environ, "CARGO_TARGET_DIR": str(WORK / "target"), "CARGO_BUILD_BUILD_DIR": str(WORK / "target")})
     dead, errors = {}, []

@@ -1,10 +1,9 @@
-//! Counts handwritten Rust and removes the items `dead_code.py` reports.
+//! Counts handwritten Rust and weighs the items `dead_code.py` reports.
 //!
 //! count REPO              production, test and generated size per crate, as TSV
 //! weigh REPO DEAD.json    production lines each reported item occupies, as TSV
-//! cut   REPO DEAD.json    delete the reported items from REPO
 //! unnamed REPO DEAD.json  keep only the reported items whose name appears nowhere
-//!                         else, tests included, as JSON for `weigh` and `cut`
+//!                         else, tests included, as JSON for `weigh`
 //! copies REPO DEAD.json [TOKENS]
 //!                         production tokens that repeat an earlier run of at
 //!                         least TOKENS tokens (default 50), and the lines they
@@ -96,19 +95,25 @@ fn is_test(attrs: &[Attribute]) -> bool {
 
 /// Spans that only exist in test builds.
 #[derive(Default)]
-struct TestSpans(Vec<(LineColumn, LineColumn)>);
+struct TestSpans {
+    spans: Vec<(LineColumn, LineColumn)>,
+    /// Lines with a test-only attribute in a place that no visitor below handles.
+    unknown: Vec<usize>,
+}
 
 impl TestSpans {
     fn add(&mut self, attrs: &[Attribute], span: Span) -> bool {
         let test = is_test(attrs);
         if test {
             let start = attrs.first().map_or(span.start(), |a| a.span().start());
-            self.0.push((start.min(span.start()), span.end()));
+            self.spans.push((start.min(span.start()), span.end()));
         }
         test
     }
     fn holds(&self, at: LineColumn) -> bool {
-        self.0.iter().any(|(start, end)| *start <= at && at < *end)
+        self.spans
+            .iter()
+            .any(|(start, end)| *start <= at && at < *end)
     }
 }
 
@@ -123,6 +128,11 @@ impl<'ast> Visit<'ast> for TestSpans {
             syn::visit::visit_impl_item_fn(self, item);
         }
     }
+    fn visit_impl_item_const(&mut self, item: &'ast syn::ImplItemConst) {
+        if !self.add(&item.attrs, item.span()) {
+            syn::visit::visit_impl_item_const(self, item);
+        }
+    }
     fn visit_field(&mut self, item: &'ast syn::Field) {
         self.add(&item.attrs, item.span());
     }
@@ -132,6 +142,47 @@ impl<'ast> Visit<'ast> for TestSpans {
     fn visit_local(&mut self, item: &'ast syn::Local) {
         if !self.add(&item.attrs, item.span()) {
             syn::visit::visit_local(self, item);
+        }
+    }
+    fn visit_file(&mut self, file: &'ast syn::File) {
+        if !self.add(&file.attrs, file.span()) {
+            syn::visit::visit_file(self, file);
+        }
+    }
+    fn visit_stmt_macro(&mut self, item: &'ast syn::StmtMacro) {
+        if !self.add(&item.attrs, item.span()) {
+            syn::visit::visit_stmt_macro(self, item);
+        }
+    }
+    fn visit_field_value(&mut self, item: &'ast syn::FieldValue) {
+        if !self.add(&item.attrs, item.span()) {
+            syn::visit::visit_field_value(self, item);
+        }
+    }
+    fn visit_arm(&mut self, item: &'ast syn::Arm) {
+        if !self.add(&item.attrs, item.span()) {
+            syn::visit::visit_arm(self, item);
+        }
+    }
+    fn visit_expr(&mut self, item: &'ast syn::Expr) {
+        let attrs: &[Attribute] = match item {
+            syn::Expr::Assign(e) => &e.attrs,
+            syn::Expr::Block(e) => &e.attrs,
+            syn::Expr::Call(e) => &e.attrs,
+            syn::Expr::If(e) => &e.attrs,
+            syn::Expr::Macro(e) => &e.attrs,
+            syn::Expr::Match(e) => &e.attrs,
+            syn::Expr::MethodCall(e) => &e.attrs,
+            _ => &[],
+        };
+        if !self.add(attrs, item.span()) {
+            syn::visit::visit_expr(self, item);
+        }
+    }
+    /// Only reached where no visitor above looked at the attribute.
+    fn visit_attribute(&mut self, attr: &'ast Attribute) {
+        if is_test(std::slice::from_ref(attr)) {
+            self.unknown.push(attr.span().start().line);
         }
     }
 }
@@ -191,6 +242,12 @@ fn load(path: &Path) -> Source {
     });
     let mut test = TestSpans::default();
     test.visit_file(&file);
+    assert!(
+        test.unknown.is_empty(),
+        "{}: cannot tell which code the test-only attributes on lines {:?} cover",
+        path.display(),
+        test.unknown
+    );
     Source {
         file,
         tokens: found,
@@ -520,6 +577,17 @@ fn ranges_of(repo: &Path, reported: &[serde_json::Value]) -> Removals {
             item["line"].as_u64().unwrap() as usize,
             item["column"].as_u64().unwrap() as usize - 1,
         );
+        let name = item["name"].as_str().unwrap();
+        let text = std::fs::read_to_string(&file).unwrap_or_default();
+        assert!(
+            text.lines()
+                .nth(at.0 - 1)
+                .and_then(|line| line.get(at.1..))
+                .is_some_and(|rest| rest.starts_with(name)),
+            "{}:{}: no `{name}` here, so this list was made from another version",
+            file.display(),
+            at.0
+        );
         wanted.entry(file).or_default().insert(at);
     }
     let mut out = Removals::new();
@@ -586,44 +654,6 @@ fn weigh(repo: &Path, dead: &Path) {
     println!("total\t{all}\t");
 }
 
-fn cut(repo: &Path, dead: &Path) {
-    for (file, ranges) in removals(repo, dead) {
-        let text = std::fs::read_to_string(&file).unwrap();
-        let lines: Vec<&str> = text.split_inclusive('\n').collect();
-        let mut drop = Lines::new();
-        for (start, end) in &ranges {
-            drop.extend(start.line..=end.line);
-            // A blank line on both sides would leave two in a row.
-            let before = start.line >= 2 && lines[start.line - 2].trim().is_empty();
-            let after = lines.get(end.line).is_some_and(|l| l.trim().is_empty());
-            if after
-                && (before
-                    || lines[..start.line - 1]
-                        .last()
-                        .is_some_and(|l| l.trim_end().ends_with('{')))
-            {
-                drop.insert(end.line + 1);
-            }
-        }
-        let kept: String = lines
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| !drop.contains(&(i + 1)))
-            .map(|(_, l)| *l)
-            .collect();
-        std::fs::write(&file, kept).unwrap();
-        println!(
-            "{}\t{}",
-            file.strip_prefix(repo).unwrap().display(),
-            drop.len()
-        );
-    }
-}
-
-/// An upper bound on what merging duplicates could save. Every token inside a
-/// run that already appeared is counted, as if a shared helper cost nothing.
-/// `shape` treats all names and literals as equal, so it also finds copies that
-/// were renamed, and code that only looks alike.
 /// Production lines that hold a repeated token, against the lines `dead` reports.
 /// The line counts bound what deleting every later copy could save. They count
 /// nothing for the call that would replace a copy.
@@ -647,7 +677,10 @@ fn copies(repo: &Path, dead: &Path, window: usize) {
     for (label, shape) in [("same tokens", false), ("same shape", true)] {
         let (mut seen, mut total, mut repeated) = (HashSet::new(), 0, 0);
         let (mut only, mut any, mut either) = (0, 0, 0);
-        for file in production_files(repo) {
+        for file in production_files(repo)
+            .into_iter()
+            .filter(|f| !is_generated(f))
+        {
             let source = load(&file);
             let text = std::fs::read_to_string(&file).unwrap();
             let mut found = Vec::new();
@@ -665,9 +698,6 @@ fn copies(repo: &Path, dead: &Path, window: usize) {
                 }
             }
             repeated += covered.iter().filter(|c| **c).count();
-            if is_generated(&file) {
-                continue;
-            }
             let none = Vec::new();
             let ranges = removals.get(&file).unwrap_or(&none);
             let (mut copied, mut unique, mut dead) = (Lines::new(), Lines::new(), Lines::new());
@@ -703,9 +733,8 @@ fn main() {
             window.parse().expect("a number of tokens"),
         ),
         ["unnamed", path, dead] => unnamed(&repo(path), Path::new(dead)),
-        ["cut", path, dead] => cut(&repo(path), Path::new(dead)),
         _ => {
-            eprintln!("usage: count REPO | weigh REPO DEAD.json | cut REPO DEAD.json | unnamed REPO DEAD.json | copies REPO DEAD.json [TOKENS]");
+            eprintln!("usage: count REPO | weigh REPO DEAD.json | unnamed REPO DEAD.json | copies REPO DEAD.json [TOKENS]");
             std::process::exit(2);
         }
     }
