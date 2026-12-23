@@ -4,6 +4,7 @@
 //! columns.
 
 use serde_json::{json, Value};
+use two_bot_core::backup::dump::end_stay_proofs;
 use two_bot_core::gateway_funnel::FunnelBatch;
 use two_bot_core::gateway_session::{DispatchAction, GatewaySession};
 use two_bot_core::{EventType, FunnelEvent};
@@ -330,5 +331,31 @@ async fn a_proof_lasts_only_while_no_member_event_is_missed() {
     let (_, joined_at) = gateway.leave(17).await;
     assert_eq!(joined_at, millis(16), "a new join has a new proof");
 
+    gateway.test_db.close().await.expect("drop the database");
+}
+
+/// The session from a backup is not resumed. A session that an earlier version
+/// saved, or in which the gateway reported a gap, still is.
+#[tokio::test]
+async fn only_a_start_after_a_restore_begins_a_new_session() {
+    let mut gateway = Gateway::new().await;
+    gateway.dated_join(1).await;
+    let resumes =
+        async |gateway: &Gateway| gateway.store.load_for_boot().await.unwrap().0.is_some();
+    assert!(resumes(&gateway).await, "a normal start");
+    gateway.store.unverify().await.unwrap();
+    assert!(resumes(&gateway).await, "after a gap or an earlier version");
+
+    let mut tx = gateway.test_db.pool().begin().await.unwrap();
+    end_stay_proofs(&mut tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert!(gateway.store.load().await.unwrap().is_some());
+    assert!(!resumes(&gateway).await, "after a restore");
+    assert!(!resumes(&gateway).await, "if that start stops early");
+
+    gateway.dated_join(2).await;
+    assert!(resumes(&gateway).await, "once a new session is saved");
+    let (_, joined_at) = gateway.leave(3).await;
+    assert_eq!(joined_at, millis(2));
     gateway.test_db.close().await.expect("drop the database");
 }

@@ -139,7 +139,7 @@ async fn stay_through_a_round_trip(kind: Kind, meanwhile: Meanwhile) {
         assert_eq!(joins_on_record, 1, "the record is back");
         assert_eq!(proven_stays(&bench).await, 0, "but not its proof");
 
-        let (ws, runner) = bench.start().await;
+        let (ws, runner) = start_after(&bench, &[]).await;
         assert_eq!(leaves(&bench, &ws).await, 0);
         joins(&bench, &ws).await;
         runner.stop().await;
@@ -201,9 +201,7 @@ async fn goodbyes_after_a_round_trip(kind: Kind, deleted: bool, meanwhile: Meanw
         backup.bring_back(&bench).await;
         assert_eq!(bench.open_jobs().await, 1);
 
-        let (ws, runner) = bench.start().await;
-        ws.send(resumed(seq + 1)).await;
-        saved(&bench, seq + 1).await;
+        let (_ws, runner) = start_after(&bench, &[]).await;
         assert_eq!(bench.settled(seq).await, ("completed".into(), 2));
         runner.stop().await;
         sent = bench.goodbyes() - refused;

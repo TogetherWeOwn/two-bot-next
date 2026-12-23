@@ -613,8 +613,10 @@ impl GatewaySessionStore {
     /// Boot read: one transaction locks this key's pending directive
     /// (`FOR UPDATE`), reads the checkpoint and consumes the directive. A
     /// concurrent boot read waits on the row lock, then re-checks
-    /// `consumed_at IS NULL` and finds nothing armed. The checkpoint is only
-    /// read; whether to clear it stays the caller's boot policy.
+    /// `consumed_at IS NULL` and finds nothing armed. A checkpoint that a restore
+    /// or an import brought back is deleted, see
+    /// [`end_stay_proofs`](two_bot_core::backup::dump::end_stay_proofs). Any other
+    /// is only read; whether to clear it stays the caller's boot policy.
     pub async fn load_for_boot(
         &self,
     ) -> Result<(Option<GatewaySession>, BootDirective), sqlx::Error> {
@@ -627,6 +629,14 @@ impl GatewaySessionStore {
         .bind(&self.guild_id)
         .bind(self.shard_id)
         .fetch_optional(&mut *tx)
+        .await?;
+        sqlx::query(
+            "DELETE FROM gateway_sessions
+             WHERE guild_id = $1 AND shard_id = $2 AND verified_checkpoint = 'restored'",
+        )
+        .bind(&self.guild_id)
+        .bind(self.shard_id)
+        .execute(&mut *tx)
         .await?;
         let saved = self.read(&mut tx).await?;
         let directive = if armed.is_some() {

@@ -1075,7 +1075,9 @@ pub async fn restore(pool: &PgPool, in_path: &Path) -> Result<RestoreReport, DbD
 
 /// End the proof of every stay, also in the queued welcomes and goodbyes. A
 /// restore or import can bring back the record of a member who was erased or
-/// opted out since, and nothing in the record says so.
+/// opted out since, and nothing in the record says so. Discord would also replay
+/// their join into a session that is brought back, so the next start begins a new
+/// one.
 pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Error> {
     for (table, column, statement) in [
         (
@@ -1090,6 +1092,11 @@ pub async fn end_stay_proofs(tx: &mut sqlx::PgConnection) -> Result<(), sqlx::Er
             r#"UPDATE gateway_onboarding_jobs
                SET payload = regexp_replace(payload, ',"proven_join_ms":[0-9]+', '')
                WHERE payload LIKE '%"proven_join_ms"%'"#,
+        ),
+        (
+            "gateway_sessions",
+            "verified_checkpoint",
+            "UPDATE gateway_sessions SET verified_checkpoint = 'restored'",
         ),
     ] {
         let exists: bool = sqlx::query_scalar(

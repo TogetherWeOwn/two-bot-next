@@ -334,6 +334,8 @@ pub const DESTINATION_OWNED_COLUMNS: &[(&str, &str)] = &[
     // Says that the bot has missed no member event since a join. An archive
     // cannot say that about the time after it was written.
     ("members", "stay_proven"),
+    // Says the same about the session. A restore marks the ones it brings back.
+    ("gateway_sessions", "verified_checkpoint"),
 ];
 
 /// True when `table.column` is allocated by the destination, see
