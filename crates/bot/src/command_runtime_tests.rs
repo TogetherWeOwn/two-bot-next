@@ -3668,7 +3668,13 @@ async fn completion_db_failure_audits_post_failed_and_preserves_newer_claim() {
     .expect("newer claim")
     .expect("window free after release");
     assert_eq!(grant.body, "remember this");
-    store::release_sticky_post(&db.pool, GUILD_S, CHANNEL_S, "stale-unrelated")
+    let refused = runtime
+        .executor()
+        .post_sticky("not-a-channel", "text", 1, "stale-unrelated")
+        .await
+        .expect_err("the channel id is refused before sending");
+    let not_posted = refused.not_posted.expect("nothing was sent");
+    two_bot_discord::repost::release_sticky_post(&db.pool, GUILD_S, CHANNEL_S, not_posted)
         .await
         .expect("stale release");
     let (_, _, claim) = db.row().await.expect("row exists");

@@ -2,7 +2,7 @@
 //! Live sticky store verification (TOG-10082) — agent-testdb only.
 //!
 //! Ignored by default: needs a reachable Postgres. Run with:
-//! `cargo test -p two-bot-core --features db -- --ignored sticky_live`
+//! `cargo test -p two-bot-discord --features db --test sticky_store_live -- --ignored`
 //!
 //! The default URL targets the documented agent-testdb credential
 //! (`agent_test`, empty password); override with
@@ -25,12 +25,27 @@ use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
 use sqlx::{ConnectOptions, PgPool};
 use two_bot_core::sticky::store::{
     audit_sticky, claim_sticky_post, delete_sticky, get_sticky, mark_sticky_delivery_uncertain,
-    put_sticky, record_sticky_post, release_sticky_post,
+    put_sticky, record_sticky_post,
 };
 use two_bot_core::sticky::{
     decide_activity, ActivityDecision, PutSticky, RemoveOutcome, StickyAudit, StickyAuditAction,
     StickyAuditOutcome,
 };
+use two_bot_discord::repost::{release_sticky_post, NotPosted};
+use two_bot_discord::ActionExecutor;
+
+/// A real proof for `claim_token`: the executor refuses this channel id before sending.
+async fn refused_post(claim_token: &str) -> NotPosted {
+    let _ = two_bot_testsupport::rustls_provider().install_default();
+    let nowhere = Some("http://127.0.0.1:9".to_owned());
+    ActionExecutor::with_proxy("fixture-token".to_owned(), nowhere)
+        .unwrap()
+        .post_sticky("not-a-channel", "text", 1, claim_token)
+        .await
+        .unwrap_err()
+        .not_posted
+        .unwrap()
+}
 
 fn now_ms() -> i64 {
     SystemTime::now()
@@ -230,7 +245,7 @@ async fn sticky_live_round_trip() {
         .await
         .expect("doomed claim")
         .is_some());
-    release_sticky_post(&pool, guild, gone, "doomed")
+    release_sticky_post(&pool, guild, gone, refused_post("doomed").await)
         .await
         .expect("release");
     let grant = claim_sticky_post(&pool, guild, gone, "retry", now)
@@ -474,7 +489,7 @@ async fn sticky_live_uncertainty_fence() {
         "uncertainty survives lease expiry"
     );
 
-    release_sticky_post(&pool, guild, channel, "first")
+    release_sticky_post(&pool, guild, channel, refused_post("first").await)
         .await
         .expect("release");
     assert!(claim_sticky_post(&pool, guild, channel, "retry", now)

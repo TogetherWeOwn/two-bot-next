@@ -88,6 +88,7 @@ test = [
     { name = "self_roles_rest", path = "tests/self_roles_rest.rs" },
     { name = "ticket_creation_receipt_acceptance", path = "tests/ticket_creation_receipt_acceptance.rs" },
     { name = "ticket_executor", path = "tests/ticket_executor.rs" },
+    { name = "sticky_store_live", path = "tests/sticky_store_live.rs" },
 ]
 
 [package]
