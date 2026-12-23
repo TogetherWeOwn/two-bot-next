@@ -303,6 +303,8 @@ fn live_commands(vars: &HashMap<String, String>) -> BTreeSet<String> {
     published(&InteractionRouter::new(live().constrain_router(gates)))
 }
 
+/// Setting the variable adds `/attendance` and nothing else; removing it, which is
+/// the rollback, withdraws `/attendance` and nothing else.
 #[test]
 fn production_scorecard_gate_adds_only_attendance() {
     let (_, production) = WRANGLER

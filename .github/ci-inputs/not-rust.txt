@@ -55,4 +55,3 @@ wrangler/test
 :(exclude)wrangler/test/cloudflare-runtime.mjs
 :(exclude)wrangler/test/fixtures
 wrangler/tsconfig.json
-wrangler/wrangler.toml
