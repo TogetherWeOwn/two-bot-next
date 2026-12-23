@@ -230,13 +230,18 @@ async fn audit_429_retry_after_pauses_without_losing_place() {
 }
 
 /// Audit snapshots leave out members who opted out or asked for deletion. Live audit capture
-/// keeps them until full erasure.
+/// keeps them until they expire or the member is fully erased. Both kinds expire together.
 mod member_privacy {
     use super::*;
+    use std::collections::HashSet;
     use two_bot_core::gateway_session::GatewaySession;
+    use two_bot_core::self_roles::DISCORD_EPOCH_MS;
     use two_bot_cutover::gateway_session::{GatewayCapture, GatewaySessionStore};
     use two_bot_cutover::privacy::set_analytics_settings;
-    use two_bot_cutover::retention::{fulfill_user_deletion, request_user_deletion};
+    use two_bot_cutover::retention::{
+        fulfill_user_deletion, request_user_deletion, run_retention_with_cutover, RetentionMode,
+        V12Cutover,
+    };
 
     const LIVE: &str = "GUILD_AUDIT_LOG_ENTRY_CREATE";
     const OPTED_OUT: &str = "111111111111111111";
@@ -298,12 +303,14 @@ mod member_privacy {
                 resume_url: "wss://gateway.discord.gg".to_owned(),
                 updated_at_ms: now() * 1_000,
             };
+            let sent_at_ms = (id.parse::<u64>().unwrap() >> 22) + DISCORD_EPOCH_MS;
             let capture = GatewayCapture {
                 event_type: LIVE,
                 audit_log_entry_id: Some(id.clone()),
                 action_type: Some(22),
                 actor_id: Some((*actor).to_owned()),
                 target_id: Some((*target).to_owned()),
+                event_time_ms: Some(sent_at_ms.try_into().unwrap()),
                 ..GatewayCapture::default()
             };
             store
@@ -395,7 +402,7 @@ mod member_privacy {
     }
 
     #[tokio::test]
-    async fn live_audit_capture_ignores_opt_out_and_activity_until_full_erasure() {
+    async fn live_audit_capture_ignores_opt_out_and_activity_but_not_full_erasure() {
         let named = each_as_actor_and_target(&[OPTED_OUT, DELETION_COMPLETED]);
         let backfill = Backfill::start(vec![named_page(&named)]).await;
         backfill.snapshot(AUDIT_LOG).await.unwrap();
@@ -430,5 +437,41 @@ mod member_privacy {
         let recaptured = [ids(&later), ids(&named[..1])].concat();
         assert_eq!(live(&backfill).await, recaptured, "erasure is not a block");
         backfill.finish().await;
+    }
+
+    /// Store each entry as live and as a snapshot, run retention once, and check that only the
+    /// last entry goes, in both kinds. Ages are in days: fresh, just inside the window, just past it.
+    async fn assert_both_kinds_expire_together(cutover: V12Cutover, ages: [i64; 3]) {
+        let now = now();
+        let named = ages.map(|age| (id_at(now - age * DAY), ACTOR, TARGET));
+        let pages = named.iter().map(|entry| named_page(from_ref(entry)));
+        let backfill = Backfill::start(pages.collect()).await;
+        capture_live(&backfill, 1, &named).await;
+        for age in ages {
+            // A snapshot refuses old entries, so take each one when its entry was new.
+            backfill.set_clock(now - age * DAY + 60).await;
+            backfill.snapshot(AUDIT_LOG).await.unwrap();
+        }
+        assert_eq!(live(&backfill).await, ids(&named), "live before");
+        assert_eq!(stored(&backfill).await, ids(&named), "snapshots before");
+
+        let pool = backfill.db.pool();
+        run_retention_with_cutover(pool, RetentionMode::Execute, cutover, |_| HashSet::new())
+            .await
+            .unwrap();
+        assert_eq!(live(&backfill).await, ids(&named[..2]), "live after");
+        assert_eq!(stored(&backfill).await, ids(&named[..2]), "snapshots after");
+        backfill.finish().await;
+    }
+
+    #[tokio::test]
+    async fn live_and_snapshot_audit_entries_expire_together_after_45_days_before_v12() {
+        assert_both_kinds_expire_together(V12Cutover::default(), [1, 44, 46]).await;
+    }
+
+    #[tokio::test]
+    async fn live_and_snapshot_audit_entries_expire_together_after_two_years_under_v12() {
+        let cutover = V12Cutover::from_setting(Some("2020-01-01T00:00:00Z"));
+        assert_both_kinds_expire_together(cutover, [1, 729, 732]).await;
     }
 }
