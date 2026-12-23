@@ -41,6 +41,8 @@ const MANY: u64 = 100;
 const TOKEN: &str = "giveaway-fixture-token";
 /// The send lane frees itself this long after a request nobody finished.
 const LANE_LEASE: i64 = 61;
+/// From here on the bot leaves an unfinished giveaway to staff.
+const TOO_LATE: i64 = 72 * 3_600;
 const RUNBOOK: &str = include_str!("../../../docs/runbook.md");
 
 /// The statements of the runbook's section on winners posts, in its order.
@@ -469,7 +471,7 @@ fn round(giveaway: &store::GiveawayRow, draw_no: i32, winners: u64) -> NewDraw {
     }
 }
 
-fn reroll(id: &str) -> Interaction {
+fn staff_command(name: &str, id: &str) -> Interaction {
     serde_json::from_value(json!({
         "application_id": "1111", "authorizing_integration_owners": {"0": GUILD},
         "id": "1550102030405060870", "token": "fixture", "type": 2, "version": 1,
@@ -478,7 +480,7 @@ fn reroll(id: &str) -> Interaction {
         "member": {"permissions": "32", "roles": [], "deaf": false, "mute": false, "flags": 0,
             "user": {"id": STAFF, "username": "staff", "discriminator": "0"}},
         "data": {"id": "4444", "name": "giveaway", "type": 1, "options": [
-            {"name": "reroll", "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
+            {"name": name, "type": 1, "options": [{"name": "id", "type": 3, "value": id}]}]}
     }))
     .unwrap()
 }
@@ -552,7 +554,10 @@ async fn a_reroll_posts_only_its_own_round() {
     assert!(world.tick().await);
     let first = world.draws("again").await;
     world.script_posts([Reply::Refuse(403)]);
-    world.runtime().command(&reroll("again")).await;
+    world
+        .runtime()
+        .command(&staff_command("reroll", "again"))
+        .await;
     let both = world.draws("again").await;
     assert_eq!((both.len(), &both[0]), (2, &first[0]));
     assert!(!world.announced("again").await);
@@ -717,6 +722,111 @@ async fn a_busy_send_lane_only_delays_the_winners() {
     assert!(world.tick().await);
     assert_eq!(world.named(1), [1]);
     assert!(world.announced("busy").await);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn giveaways_that_ended_long_ago_are_not_announced_at_once() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for old in 0..10 {
+        world.giveaway(&format!("overdue-{old}")).await;
+    }
+    world.pass(60 * 86_400).await;
+    let saved = world.saved().await;
+    let quiet = world.tick().await;
+    assert_eq!(world.posts(), 0);
+    assert!(!quiet, "the job must show that it needs staff");
+    for _restart in 0..2 {
+        assert!(world.worker(true).wait().await.unwrap().success());
+    }
+    assert_eq!(world.writes(), [""; 0]);
+    assert_eq!(world.saved().await, saved);
+
+    world.giveaway("new").await;
+    world.tick().await;
+    assert!(world.announced("new").await, "old ones hold up nothing");
+    assert_eq!(world.posts(), 1);
+
+    let cancel = staff_command("cancel", "overdue-0");
+    world.runtime().command(&cancel).await;
+    world.pass(LANE_LEASE).await;
+    for old in 1..10 {
+        let id = format!("overdue-{old}");
+        world.runtime().command(&staff_command("end", &id)).await;
+        assert_eq!(world.posts(), 1 + old, "only the one that staff chose");
+        assert!(world.announced(&id).await);
+    }
+    assert!(world.tick().await, "staff settled all of them");
+    assert_eq!(world.posts(), 10);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn unfinished_giveaways_wait_for_staff_after_72_hours() {
+    for already_drawn in [false, true] {
+        for (late, posts) in [(TOO_LATE - 60, 1), (TOO_LATE, 0)] {
+            let Some(world) = World::start().await else {
+                return;
+            };
+            if already_drawn {
+                world.drawn("late", 1).await;
+            } else {
+                world.giveaway("late").await;
+            }
+            world.pass(late).await;
+            assert_eq!(world.tick().await, posts == 1);
+            assert_eq!(world.posts(), posts, "{already_drawn}, {late} s late");
+            assert_eq!(world.announced("late").await, posts == 1);
+            world.close().await;
+        }
+    }
+}
+
+/// For example, Discord refused them and then the bot was off for weeks.
+#[tokio::test]
+async fn winners_drawn_long_ago_wait_until_staff_release_them() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    for old in 0..10 {
+        world.drawn(&format!("owed-{old}"), 1).await;
+    }
+    world.pass(60 * 86_400).await;
+    let saved = world.saved().await;
+    let quiet = world.tick().await;
+    assert_eq!(world.posts(), 0);
+    assert!(!quiet, "the job must show that it needs staff");
+    assert_eq!(world.writes(), [""; 0]);
+    assert_eq!(world.saved().await, saved);
+
+    let owed = world.held("owed-7").await.unwrap();
+    assert_eq!(world.release(&owed, 0).await, 1);
+    world.tick().await;
+    assert_eq!(world.posts(), 1);
+    assert!(world.announced("owed-7").await);
+    world.close().await;
+}
+
+#[tokio::test]
+async fn a_short_outage_only_delays_the_winners() {
+    let Some(world) = World::start().await else {
+        return;
+    };
+    world.giveaway("outage").await;
+    world.pass(8 * 3_600).await;
+    world.script_posts([Reply::AcceptThenWait(Duration::from_secs(60))]);
+    let mut first = world.worker(true);
+    world.wait_for_posts(1).await;
+    first.kill().await.expect("SIGKILL");
+    for _restart in 0..2 {
+        world.pass(LANE_LEASE).await;
+        assert!(world.worker(true).wait().await.unwrap().success());
+    }
+    assert_eq!(world.named(1), [1]);
+    assert!(world.announced("outage").await);
+    assert_eq!(world.draws("outage").await.len(), 1);
     world.close().await;
 }
 
@@ -920,10 +1030,15 @@ async fn an_older_version_sees_nothing_of_what_staff_parked_for_it() {
     world.save("owed", "'announce:0:0'", "NULL").await;
     world.save("held", "'announce:0:0'", "now()").await;
     world.save("older", "NULL", "NULL").await;
-    world.pass(600).await;
-    assert_eq!(world.run(Staff::Park.sql()).await, 3);
+    world.giveaway("overdue").await;
+    world.pass(TOO_LATE).await;
+    world.giveaway("running").await;
+    world
+        .run("UPDATE giveaways SET ends_at = now() + interval '1 day' WHERE id = 'running'".into())
+        .await;
+    assert_eq!(world.run(Staff::Park.sql()).await, 4);
     // Deleted cards are how the older version gets to the winners posts.
-    world.discord.lock().unwrap().edit_replies = [404; 3].into();
+    world.discord.lock().unwrap().edit_replies = [404; 4].into();
     let saved = world.saved().await;
     assert!(world.tick().await);
     assert_eq!(world.writes(), [""; 0]);
@@ -941,6 +1056,12 @@ async fn coming_back_from_an_older_version_repeats_nothing() {
         world.save(id, "'announce:0:0'", "NULL").await;
     }
     world.save("held", "'announce:0:0'", "now()").await;
+    world.giveaway("overdue").await;
+    world
+        .run(
+            "UPDATE giveaways SET ends_at = now() - interval '60 days' WHERE id = 'overdue'".into(),
+        )
+        .await;
     world.pass(600).await;
     let saved = world.saved().await;
     world.run(Staff::Park.sql()).await;
@@ -966,5 +1087,8 @@ async fn coming_back_from_an_older_version_repeats_nothing() {
     for id in ["held", "rerolled", "forgotten"] {
         assert!(world.held(id).await.is_some(), "{id}");
     }
+    let overdue = staff_command("end", "overdue");
+    world.runtime().command(&overdue).await;
+    assert_eq!(world.posts(), before + 2);
     world.close().await;
 }
