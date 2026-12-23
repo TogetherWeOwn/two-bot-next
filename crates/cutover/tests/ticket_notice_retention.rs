@@ -678,9 +678,9 @@ async fn preflight(db: &TestDatabase, v12_days_ago: i64, write: &str) -> Result<
     .fetch_all(db.pool())
     .await
     .unwrap();
-    let secrets = [GUILD, OTHER_GUILD, RECEIPT, "hello"].map(str::to_owned);
-    for secret in stored.iter().chain(&secrets) {
-        assert!(!printed.contains(secret), "{secret} in {printed}");
+    let made_up = [GUILD, OTHER_GUILD, RECEIPT, "hello"].map(str::to_owned);
+    for value in stored.iter().chain(&made_up) {
+        assert!(!printed.contains(value), "{value} in {printed}");
     }
 
     let mut lines = printed.lines();
