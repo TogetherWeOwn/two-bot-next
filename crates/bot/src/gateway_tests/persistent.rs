@@ -2,6 +2,7 @@
 //! must roll back with a failed checkpoint. Only test-container schemas.
 use super::*;
 use futures_util::FutureExt as _;
+use std::{future::Future, panic::AssertUnwindSafe};
 use two_bot_core::gateway_funnel::{ActivityTouch, SnapshotWrite};
 use two_bot_core::{analytics_family::AnalyticsCategory, InviteSnapshotStore, InviteState};
 use two_bot_discord::MessageEligibility;
@@ -17,26 +18,70 @@ fn invite(uses: u64) -> InviteState {
     }
 }
 
+const TRANSACTION_DEADLINE: Duration = Duration::from_secs(25);
+
+/// Migrations wait for a lock that every test in this database shares, so only `assertions`
+/// is timed. A panic in either part is returned, so the caller can still drop its schema.
+async fn set_up_then_time(
+    setup: impl Future<Output = ()>,
+    assertions: impl Future<Output = ()>,
+) -> std::thread::Result<()> {
+    AssertUnwindSafe(async {
+        setup.await;
+        tokio::time::timeout(TRANSACTION_DEADLINE, assertions)
+            .await
+            .expect("transaction deadline");
+    })
+    .catch_unwind()
+    .await
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_transaction_assertions_are_timed() {
+    let slow = || tokio::time::sleep(TRANSACTION_DEADLINE * 2);
+    let panics = || async { panic!("fixture") };
+    let message = |result: std::thread::Result<()>| {
+        let panic = result.expect_err("must fail");
+        panic
+            .downcast_ref::<String>()
+            .cloned()
+            .or_else(|| panic.downcast_ref::<&str>().map(|text| (*text).to_owned()))
+            .expect("panic message")
+    };
+    assert!(set_up_then_time(slow(), async {}).await.is_ok());
+    assert!(message(set_up_then_time(async {}, slow()).await).starts_with("transaction deadline"));
+    assert_eq!(
+        message(set_up_then_time(panics(), async {}).await),
+        "fixture"
+    );
+    assert_eq!(
+        message(set_up_then_time(async {}, panics()).await),
+        "fixture"
+    );
+}
+
 #[tokio::test]
 async fn snapshot_bot_activity_and_checkpoint_commit_or_roll_back_together() {
     let db = TestDb::new().await;
-    let result =
-        std::panic::AssertUnwindSafe(tokio::time::timeout(Duration::from_secs(25), async {
+    let result = set_up_then_time(
+        async {
+            two_bot_store::migrate(&db.pool).await.unwrap();
+            two_bot_store::apply_web_contract(&db.pool).await.unwrap();
+        },
+        async {
             snapshot_case(&db).await;
             writer_cases(&db, &db.store, RESUME_URL, RESUME_URL).await;
             writer_policies(&db).await;
-        }))
-        .catch_unwind()
-        .await;
+        },
+    )
+    .await;
     db.close().await;
-    result
-        .expect("transaction assertions")
-        .expect("transaction deadline");
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
 }
 
 async fn snapshot_case(db: &TestDb) {
-    two_bot_store::migrate(&db.pool).await.unwrap();
-    two_bot_store::apply_web_contract(&db.pool).await.unwrap();
     db.store
         .commit_dispatch(
             &checkpoint("atomic", 1, RESUME_URL),
