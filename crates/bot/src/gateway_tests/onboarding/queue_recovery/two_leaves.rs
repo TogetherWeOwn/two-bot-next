@@ -137,11 +137,11 @@ fn onboarding_queue_leaves_received_at_the_same_time_are_the_same_record() {
 /// What reaches the record at the time of the first leave.
 #[derive(Clone, Copy, Debug)]
 enum Second {
-    LeaveWithoutARejoin,
-    LeaveAfterARejoin,
+    LeaveOnly,
+    RejoinThenLeave,
     /// After a rejoin, an import of the server's own log. It spells the time
     /// another way.
-    ImportAfterARejoin,
+    RejoinThenImport,
 }
 
 async fn names_after_two_leaves_at_the_same_time(second: Second) -> Vec<String> {
@@ -150,14 +150,14 @@ async fn names_after_two_leaves_at_the_same_time(second: Second) -> Vec<String> 
     let result = bounded(async {
         delete_member(&bench, "400000000000000000").await;
         let at = now_millis_for_test() + 1000;
-        if matches!(second, Second::LeaveWithoutARejoin) {
+        if matches!(second, Second::LeaveOnly) {
             store_dated_join(&bench, 2, at - 1).await;
             store_goodbye(&bench, 3, "firstleave", at).await;
         } else {
             store_goodbye(&bench, 2, "firstleave", at).await;
             store_dated_join(&bench, 3, at + 1).await;
         }
-        if matches!(second, Second::ImportAfterARejoin) {
+        if matches!(second, Second::RejoinThenImport) {
             let leave = FunnelWrite {
                 member_id: Some(MEMBER.to_string()),
                 guild_id: server().to_string(),
@@ -182,7 +182,7 @@ async fn names_after_two_leaves_at_the_same_time(second: Second) -> Vec<String> 
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_one_stay_brings_one_goodbye() {
-    let names = names_after_two_leaves_at_the_same_time(Second::LeaveWithoutARejoin).await;
+    let names = names_after_two_leaves_at_the_same_time(Second::LeaveOnly).await;
     assert_eq!(names, ["firstleave"]);
 }
 
@@ -190,7 +190,7 @@ async fn onboarding_queue_one_stay_brings_one_goodbye() {
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_second_leave_at_the_same_time_proves_nothing() {
-    for second in [Second::LeaveAfterARejoin, Second::ImportAfterARejoin] {
+    for second in [Second::RejoinThenLeave, Second::RejoinThenImport] {
         let names = names_after_two_leaves_at_the_same_time(second).await;
         assert!(names.is_empty(), "{second:?}: {names:?}");
     }
