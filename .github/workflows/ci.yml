@@ -131,8 +131,10 @@ jobs:
           apt-get install -y -qq --no-install-recommends python3 cmake >/dev/null
           rm -rf /var/lib/apt/lists/*
 
-      # A missing entry fails here instead of letting a later pull request skip the job.
-      - name: Keep only the listed inputs
+      # A test that starts to read a file on the list fails here, before a later pull request that
+      # changes only that file skips it.
+      - name: Remove files this job does not read
+        if: github.event_name == 'pull_request'
         shell: bash
         run: bash .github/actions/ci-inputs/inputs.sh keep-only rust
 
@@ -295,7 +297,8 @@ jobs:
             fi
           done
 
-      - name: Keep only the listed inputs
+      - name: Remove files this job does not read
+        if: github.event_name == 'pull_request'
         shell: bash
         run: bash .github/actions/ci-inputs/inputs.sh keep-only rust
 
@@ -564,7 +567,8 @@ jobs:
         with:
           fetch-depth: 1
           persist-credentials: false
-      - name: Keep only the listed inputs
+      - name: Remove files this job does not read
+        if: github.event_name == 'pull_request'
         shell: bash
         run: bash .github/actions/ci-inputs/inputs.sh keep-only image
       - name: Offline JSON-log smoke parser regressions

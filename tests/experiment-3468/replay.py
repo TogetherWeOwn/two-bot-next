@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Replay known CI failures against the jobs in the checked-out ci.yml.
 
+replay.py routes: require that each failure's pull request still runs the job that caught it.
 replay.py workflow <candidate commit> <output.yml> [job] [commit]...: write a workflow that
 checks out each failing commit in known-failures.json, adds the candidate's CI files and runs
 the job that must catch it, with the steps ci.yml has now. Two differences: every step runs even
-after an earlier one failed, because an old commit can lack the script of a newer step, and the
-whole checkout stays, because the input lists name the files today's tests read.
+after an earlier one failed, because an old commit can lack the script of a newer step, and no
+file is removed, because the input lists fit the files today's tests read.
 replay.py check <run id> [run id]: require each original failure in the logs of its last job.
 """
 
@@ -15,6 +16,8 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+
+from history import affects, changed
 
 FAILURES = json.loads(Path(__file__).with_name("known-failures.json").read_text())
 REPOSITORY = "TogetherWeOwn/two-bot-next"
@@ -45,7 +48,6 @@ def workflow(candidate, output, only=None, *commits):
                    f"git checkout -q \"$CANDIDATE\" -- {CI_FILES}\n"}
         if name != "lint":
             job["steps"].insert(job["steps"].index(checkout) + 1, overlay)
-        job["steps"] = [step for step in job["steps"] if step.get("name") != "Keep only the listed inputs"]
         for step in job["steps"]:
             step.setdefault("if", "${{ !cancelled() }}")
         jobs[name] = job
@@ -58,6 +60,18 @@ def api(path):
     result = subprocess.run(["gh", "api", "--allow-escape-sequences", f"repos/{REPOSITORY}/{path}"],
                             capture_output=True, text=True, errors="replace")
     return result.stdout if result.returncode == 0 else ""
+
+
+def routes():
+    missed = 0
+    for failure in FAILURES:
+        # GitHub forgets the pull request of a commit that a later push replaced.
+        paths = changed(failure["commit"])[1] or [
+            file["filename"] for file in json.loads(api(f"compare/main...{failure['commit']}"))["files"]]
+        runs = failure["job"] == "lint" or affects(paths, "rust")
+        missed += not runs
+        print(f"{'runs' if runs else 'SKIPPED'} {failure['job']} for {failure['commit'][:9]}, {len(paths)} changed files")
+    return 1 if missed else 0
 
 
 def check(*runs):
@@ -86,4 +100,4 @@ def check(*runs):
 
 
 if __name__ == "__main__":
-    sys.exit({"workflow": workflow, "check": check}[sys.argv[1]](*sys.argv[2:]))
+    sys.exit({"workflow": workflow, "check": check, "routes": routes}[sys.argv[1]](*sys.argv[2:]))

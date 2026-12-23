@@ -8,10 +8,11 @@ lab.py whole                                  run the whole workflow, treating t
 --ci PATH      the ci.yml to copy (default: the checked-out one)
 --save-cache   let round 1 store the Cargo cache, so a later push measures a warm run
 --cold NAME    look for caches under a name that has none
---audit        keep the whole checkout and list every tracked file a job read that is not on
-               its input list, so a forgotten file shows up even if a test tolerates its absence
-The result goes to .github/workflows/lab-3468.yml. `whole` also edits the routing action so a
-push counts as a pull request. Nothing is deployed or published.
+--audit        keep the whole checkout and list every tracked file a job read that a pull
+               request removes, so it shows up even if a test tolerates its absence
+--as push      treat the run as a push to main instead of a pull request
+The result goes to .github/workflows/lab-3468.yml. For a pull request, `whole` also edits the
+routing action. Nothing is deployed or published.
 """
 
 import argparse
@@ -24,12 +25,13 @@ from ruamel.yaml import YAML
 BRANCH = "experiment/ci-time-3468-lab"
 OUTPUT = ".github/workflows/lab-3468.yml"
 FORGET_READS = "git ls-files -z | xargs -0 touch -a -d 2001-01-01"
+NARROW = "Remove files this job does not read"
 SHOW_READS = """
-listed=$(mktemp)
-grep -v '^#' ".github/ci-inputs/$LIST.txt" | xargs -d '\\n' git ls-files -- | sort > "$listed"
-git ls-files -z | xargs -0 stat --format '%X %n' 2>/dev/null | awk '$1 > 1000000000' | cut -d' ' -f2- | sort > "$listed.read"
-echo "$(wc -l < "$listed.read") tracked files read, $(comm -12 "$listed" "$listed.read" | wc -l) of them listed"
-comm -13 "$listed" "$listed.read" | sed 's/^/NOT LISTED: /'
+removed=$(mktemp)
+grep -v '^#' ".github/ci-inputs/not-$LIST.txt" | xargs -d '\\n' git ls-files -- | sort > "$removed"
+git ls-files -z | xargs -0 stat --format '%X %n' 2>/dev/null | awk '$1 > 1000000000' | cut -d' ' -f2- | sort > "$removed.read"
+echo "$(wc -l < "$removed.read") tracked files read"
+comm -12 "$removed" "$removed.read" | sed 's/^/READ BUT REMOVED: /'
 """
 
 
@@ -45,7 +47,7 @@ def adjust(step, options, save):
             given["cache-from"] = ""
     if step.get("id") == "npm-cache" and options.cold:
         given.update({"key": options.cold, "restore-keys": options.cold})
-    if step.get("id") == "rsvp_reply_capture":
+    if step.get("id") == "rsvp_reply_capture" or step.get("name") == NARROW and options.event == "pull_request":
         step.pop("if")
     if step.get("id") == "cache_scope":
         step["env"].update({"CACHE_EVENT": "pull_request", "CACHE_BASE_REF": "main"})
@@ -65,18 +67,19 @@ def single(ci, options):
         kept = None
         for step in job["steps"]:
             adjust(step, options, "${{ matrix.round == 1 }}" if options.save_cache else False)
-            if options.audit and step.get("name") == "Keep only the listed inputs":
+            if options.audit and step.get("name") == NARROW:
                 kept = step["run"].split()[-1]
                 step.update({"name": "Forget earlier reads", "run": FORGET_READS})
+                step.pop("if", None)
         if kept:
-            job["steps"].append({"name": "Files read that are not on the list", "if": "always()", "shell": "bash",
+            job["steps"].append({"name": "Files read that a pull request removes", "if": "always()", "shell": "bash",
                                  "env": {"LIST": kept}, "run": SHOW_READS})
         jobs[name] = job
     return jobs
 
 
 def whole(ci, options):
-    for action in Path(".github/actions").glob("ci-*/action.yml"):
+    for action in Path(".github/actions").glob("ci-*/action.yml") if options.event == "pull_request" else []:
         text = re.sub(r"\$\{\{ github\.event_name \}\}", "pull_request", action.read_text())
         action.write_text(text)
     for job in ci["jobs"].values():
@@ -94,6 +97,7 @@ def main():
     parser.add_argument("--save-cache", action="store_true")
     parser.add_argument("--cold")
     parser.add_argument("--audit", action="store_true")
+    parser.add_argument("--as", dest="event", choices=["pull_request", "push"], default="pull_request")
     options = parser.parse_args()
     yaml = YAML()
     yaml.width = 4096

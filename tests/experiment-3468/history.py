@@ -15,14 +15,15 @@ Runner time is the sum of its jobs, before GitHub rounds each job up to a minute
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
-import fnmatch
 import json
+import os
 from pathlib import Path
 import statistics
 import subprocess
+import tempfile
 
 REPO = "TogetherWeOwn/two-bot-next"
-LISTS = Path(__file__).resolve().parents[2] / ".github/ci-inputs"
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def gh(path):
@@ -66,13 +67,13 @@ def collect(options):
     Path(options.out).write_text(json.dumps(found, indent=1) + "\n")
 
 
+def changed(head):
+    pulls = gh(f"commits/{head}/pulls")
+    return head, [file["filename"] for file in gh(f"pulls/{pulls[0]['number']}/files?per_page=100")] if pulls else None
+
+
 def add_paths(options):
     runs = json.loads(Path(options.file).read_text())
-
-    def changed(head):
-        pulls = gh(f"commits/{head}/pulls")
-        return head, [file["filename"] for file in gh(f"pulls/{pulls[0]['number']}/files?per_page=100")] if pulls else None
-
     with ThreadPoolExecutor(6) as pool:
         paths = dict(pool.map(changed, {run["head"] for run in runs if run["event"] == "pull_request"}))
     for run in runs:
@@ -122,30 +123,23 @@ def summary(options):
         print(f"  {job:20} {step[:60]:60} {spread(took)}")
 
 
-def listed(path, name):
-    found = False
-    for spec in (LISTS / f"{name}.txt").read_text().splitlines():
-        if spec.startswith("#"):
-            continue
-        magic, _, pattern = spec.rpartition(")") if spec.startswith(":(") else ("", "", spec)
-        if "glob" in magic:
-            folder, any_depth = pattern.removesuffix("/**"), pattern.endswith("/**")
-            depth = folder.count("/") + 1
-            start = "/".join(path.split("/")[:depth])
-            covers = fnmatch.fnmatch(start, folder) and (any_depth or start == path)
-        else:
-            covers = path == pattern or path.startswith(pattern + "/")
-        if covers and "exclude" in magic:
-            return False
-        found = found or covers
-    return found
+def affects(paths, job):
+    """Whether the input lists run this job for these paths, matched by git in a made-up index."""
+    specs = [line for line in (ROOT / f".github/ci-inputs/not-{job}.txt").read_text().splitlines() if not line.startswith("#")]
+    with tempfile.TemporaryDirectory() as folder:
+        git = lambda *command, **options: subprocess.run(
+            ["git", "-C", str(ROOT), *command], check=True, capture_output=True, text=True,
+            env=os.environ | {"GIT_INDEX_FILE": f"{folder}/index"}, **options).stdout
+        git("update-index", "-z", "--index-info", input="".join(f"100644 {'1' * 40} 0\t{path}\0" for path in paths))
+        unread = git("ls-files", "-z", "--", *specs)
+    return len(set(paths)) != unread.count("\0")
 
 
 def kind(run):
     if not run.get("paths"):
         return None
-    return next((text for name, text in (("image", "can change the image"), ("rust", "Rust jobs only"))
-                 if any(listed(path, name) for path in run["paths"])), "neither")
+    return next((text for job, text in (("image", "can change the image"), ("rust", "Rust jobs only"))
+                 if affects(run["paths"], job)), "neither")
 
 
 def kinds(options):

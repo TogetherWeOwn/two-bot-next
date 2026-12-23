@@ -1,7 +1,7 @@
 run	event	change	elapsed s	runner s	Build and Typecheck	Changes	Check	Lint	Test	container smoke	migration safety	worker check
 51191117549	pull_request	neither	891	1753	183	5	3	254	864	327	11	106
-51176602524	pull_request	neither	1071	2009	199	6	2	264	1044	387	13	94
-51170303651	pull_request	neither	1127	2006	173	6	3	266	1097	339	13	109
+51176602524	pull_request	Rust jobs only	1071	2009	199	6	2	264	1044	387	13	94
+51170303651	pull_request	Rust jobs only	1127	2006	173	6	3	266	1097	339	13	109
 51169078436	pull_request	neither	910	1806	187	4	3	231	882	399	8	92
 51165059828	pull_request	neither	921	1796	176	4	3	237	892	363	12	109
 51160477447	pull_request	can change the image	1167	2132	224	6	3	261	1139	388	9	102
