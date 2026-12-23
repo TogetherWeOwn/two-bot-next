@@ -186,7 +186,9 @@ can remove them on request.
 `/quiet session` stops cards for one session. `/quiet always` sets `member_beacon_opt_outs` and `/quiet off`
 clears it. `/privacy leaderboard-opt-out` sets `member_leaderboard_opt_outs` and hides members on supported
 boards and on `/rank`. Use `/privacy leaderboard-opt-in` to clear the leaderboard preference.
-`/privacy opt-out` stops per-guild analytics, new solo and Spark tracking, and Spark visibility on `/rank` and `/leaderboard board:sparks`.
+`/privacy opt-out` deletes your solo totals, streaks, badges, closed card records and every Spark that names you
+in either role, then stops new ones. The other member keeps their own totals. Your open card closes on Discord and
+its record is deleted when it closes. While opted out you start no new cards.
 The private `/privacy status` reply shows your saved leaderboard setting for this server and whether
 analytics opt-out also hides your Sparks leaderboard entries.
 Use `/quiet` to control lobby cards.
@@ -211,7 +213,15 @@ When your opt-out runs, the bot:
    your `community_facts` rows (message, voice and join facts, matched by
    actor plus metadata/source-event/idempotency-key like member erasure).
    It also deletes raw `event_store` analytics captures that name you as
-   the user, actor, target or inviter.
+   the user, actor, target or inviter, and your Steam links and games.
+   Your activity totals go too: XP and levels (`member_levels`), seasons
+   (`member_season_xp`), awards and cooldowns (`xp_awards`, `xp_cooldowns`),
+   Voice Seeding totals and streaks (`voice_seeding_daily`,
+   `member_voice_seeding_stats`), Sparks in either role
+   (`voice_spark_events`), badges (`member_badges`), member-list catch-up
+   rows (`member_catchup_members`), event voice presence (`event_voice_presence`,
+   `event_voice_sessions`) and closed lobby cards you started
+   (`lobby_beacons`). The age of a row makes no difference.
 2. Installs a suppression entry for your (guild, member) pair. From then
    on, every gated write seam drops future per-user persistence for that
    pair: event writes, activity/bot-flag upserts, onboarding prompt and
@@ -226,17 +236,27 @@ When your opt-out runs, the bot:
    See [Audit entries](#audit-entries-live-capture-and-snapshots). A join
    attributed to your invite keeps the joiner's row but with your inviter field blanked.
    Anonymous aggregate counters keep counting throughout.
+   XP awards, Voice Seeding credit, badges, lobby cards, event voice
+   presence, seasonal decay and the MEE6 import also skip the pair, and
+   `/rank` and the leaderboards leave you out.
 3. Writes exactly one audit receipt: the guild/member scope plus the
    actor label and the database timestamp.
 
-Moderation, audit, XP/level, ticket, voice-room and settings rows are not
+Moderation, audit, ticket, voice-room and settings rows are not
 part of an opt-out: they serve safety, delivery and accountability, not
-analytics. A member who needs full removal should request erasure (see
-Procedure below), which is a separate reviewed operation.
+analytics. Your Discord roles stay, including a Member role that staff
+granted, and so does their `member_ranks` copy. Raid exclusions, RSVPs,
+music data and your saved preferences also stay. A member who needs full
+removal should request erasure (see Procedure below), which is a separate
+reviewed operation.
 
 Opting back in removes the suppression entry only; it does not restore
-already-purged rows. Afterwards new activity persists exactly as before, but
-`backfill-metadata` still leaves the member out. The re-enable itself writes no
+already-purged rows. XP, streaks and badges start again from zero. New
+activity persists, but XP and Voice Seeding refuse activity that began before
+the latest opt-out receipt, so a late or replayed write cannot bring deleted
+data back. The event attendance writer, which nothing calls yet, still accepts
+a join seen up to one minute earlier. The MEE6 import and
+`backfill-metadata` still leave the member out. The re-enable itself writes no
 purge receipt (the receipt table records purges, one row per purge).
 
 Members run this themselves with `/privacy opt-out` (`opt-in` to resume,
@@ -263,6 +283,11 @@ on an unsuppressed pair gets the cooldown reply without reinstalling
 suppression or writing a receipt. Replies use the service's explicit
 outcome, not a preflight read or a zero-row purge count. Assisted operator
 calls remain exempt from the member cooldown.
+
+An opt-out made before XP, streaks, badges, Sparks and lobby cards joined the
+purge stays in force and keeps its rows until normal retention or
+`/privacy delete` removes them. They are hidden from `/rank` and the
+leaderboards while the member stays opted out.
 
 ### The next opt-out policy (off)
 
@@ -555,10 +580,12 @@ share one writer), the onboarding writers (including the prompt guard, which
 re-gates before the insert for opt-outs that land while the welcome is in
 flight), `touch_activity` / `mark_bot`, and the inactivity sweep (suppression-only:
 a suppressed pair is skipped inside the per-member transaction, so the sweep
-never recreates the purged `member_inactive` row). Every gated writer serializes
-with concurrent opt-outs (a shared table lock, so a write that passes the
-gate can never land after the purge), and `member_join` rows strip a
-suppressed inviter's `inviterId` from metadata while keeping the joiner's
+never recreates the purged `member_inactive` row), XP awards and seasonal
+decay, Voice Seeding credit and badges, lobby card reservations, event voice
+presence and attendance, and the MEE6 XP import. Every gated writer serializes
+with concurrent opt-outs (a shared table lock or the pair's advisory lock, so
+a write that passes the gate can never land after the purge), and
+`member_join` rows strip a suppressed inviter's `inviterId` from metadata while keeping the joiner's
 own row. Gateway activity timestamps carry their originating family
 (message/activity versus voice) through the timestamp buffer, and the
 batch commit applies the matching guild toggle inside the same

@@ -135,6 +135,18 @@ async fn seed(pool: &PgPool) {
     .execute(pool)
     .await
     .expect("spark fixtures");
+    // Rows of every age, for the member and for someone else.
+    sqlx::query(
+        "INSERT INTO xp_awards (guild_id, member_id, source, xp, occurred_at)
+         SELECT $1, member, 'message', 15, now() - make_interval(days => age)
+         FROM unnest(ARRAY[$2, $3]) AS member, unnest(ARRAY[0, 31, 400, 1200]) AS age",
+    )
+    .bind(GUILD)
+    .bind(MEMBER)
+    .bind(OTHER)
+    .execute(pool)
+    .await
+    .expect("award fixtures");
 }
 
 #[tokio::test]
@@ -360,6 +372,24 @@ async fn activity_from_before_the_opt_out_stays_out_after_opting_back_in() {
     award_voice(pool, GUILD, MEMBER, 3600, &ended, None)
         .await
         .expect("voice award");
+    // The duration was rounded down from 60.999 s, so this session also began
+    // before the opt-out.
+    let opted_out: i64 = sqlx::query_scalar(
+        "SELECT ceil(EXTRACT(EPOCH FROM opted_out_at) * 1000)::bigint FROM privacy_opt_out_audit",
+    )
+    .fetch_one(pool)
+    .await
+    .expect("receipt");
+    award_voice(
+        pool,
+        GUILD,
+        MEMBER,
+        60,
+        &format_iso_millis(opted_out + 60_900),
+        None,
+    )
+    .await
+    .expect("voice award");
     assert_eq!(written_tables(pool, MEMBER).await, Vec::<&str>::new());
 
     tokio::time::sleep(Duration::from_millis(5)).await;
