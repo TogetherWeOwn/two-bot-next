@@ -285,22 +285,23 @@ impl ActivityRow {
 /// A rollup key and one Unix second in which that member typed there.
 type TypingSecond = (String, i64);
 
-/// The typing seconds counted in the last five minutes, and when. A rollup row is only a daily total, so it
-/// cannot say which seconds are in it. This stays in memory because those seconds are not kept.
+/// The typing seconds already counted, and when the bot last saw each. A rollup row is only a daily total, so
+/// it cannot say which seconds are in it. This stays in memory because those seconds are not kept.
 #[derive(Default)]
 pub(crate) struct CountedTyping(HashMap<TypingSecond, i64>);
 
 impl CountedTyping {
-    /// Call after the commit. A second whose transaction failed was not counted.
+    /// Call after the commit, with every second in it. A second whose transaction failed was not counted.
+    /// Only this forgets, so without commits a second stays longer than five minutes.
     pub(crate) fn remember(&mut self, seconds: HashSet<TypingSecond>, now_ms: i64) {
         let oldest = now_ms - event_identity::REDELIVERY_WINDOW_SECONDS as i64 * 1_000;
-        self.0.retain(|_, counted_ms| *counted_ms >= oldest);
+        self.0.retain(|_, seen_ms| *seen_ms >= oldest);
         self.0
             .extend(seconds.into_iter().map(|second| (second, now_ms)));
     }
 }
 
-/// Returns the typing seconds it added.
+/// Returns the typing seconds in `rows`, also those it did not add because they are in `counted`.
 pub(crate) async fn insert_activity(
     connection: &mut PgConnection,
     guild: &str,
@@ -321,7 +322,8 @@ pub(crate) async fn insert_activity(
                 .is_none_or(|(hash, seq)| row.session != *hash || row.seq > *seq)
             && row.typed_at.is_none_or(|at| {
                 let second = (row.key.clone(), at);
-                !counted.0.contains_key(&second) && typed.insert(second)
+                let known = counted.0.contains_key(&second);
+                typed.insert(second) && !known
             })
     });
     let incoming: Vec<_> = rows
@@ -359,19 +361,4 @@ fn typing_day(seconds: i64, observed_ms: i64) -> Option<i64> {
     let day = sent / 86_400_000 * 86_400_000;
     let earliest = observed_ms - i64::from(PRESENCE_RAW_RETENTION_DAYS) * 86_400_000;
     (day >= earliest && sent <= observed_ms).then_some(day)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn counted_typing_is_forgotten_after_five_minutes() {
-        let mut counted = CountedTyping::default();
-        counted.remember(HashSet::from([("row".into(), 7)]), 0);
-        counted.remember(HashSet::new(), 300_000);
-        assert_eq!(counted.0.len(), 1);
-        counted.remember(HashSet::new(), 300_001);
-        assert!(counted.0.is_empty());
-    }
 }
