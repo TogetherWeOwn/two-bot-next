@@ -490,8 +490,8 @@ purpose, and a drain discards. Periodic saves also cover a crash or a SIGKILL,
 where no last word is sent. A lease reaped without an exit is not restored.
 
 - New Worker code goes live before the old container is replaced, and either
-  side may be a release older after a rollback. A field added to the save needs
-  a default, and the Worker passes the save through unread.
+  side may be a release older after a rollback. The Worker passes the save
+  through unread.
 - A replaced player says `replaced` after leaving voice, and the Worker ends the
   lease then rather than waiting for the process to exit.
 - The Worker restores only when two-bot confirms a listener; an unverifiable

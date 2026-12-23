@@ -36,6 +36,7 @@ test = [
     { name = "executor_regressions", path = "tests/executor_regressions.rs" },
     { name = "funnel_replay", path = "tests/funnel_replay.rs" },
     { name = "giveaway_actor_audit_acceptance", path = "tests/giveaway_actor_audit_acceptance.rs" },
+    { name = "giveaway_announcement", path = "tests/giveaway_announcement.rs" },
     { name = "giveaway_inspect_acceptance", path = "tests/giveaway_inspect_acceptance.rs" },
     { name = "giveaway_options_acceptance", path = "tests/giveaway_options_acceptance.rs" },
     { name = "giveaway_recovery_pins", path = "tests/giveaway_recovery_pins.rs" },
