@@ -14,6 +14,9 @@
 -- with CREATE OR REPLACE by `two_bot_core::website_store::apply_web_contract`.
 -- Applying it twice is a no-op.
 --
+-- No deploy runs this file on an existing database. An edited view reaches
+-- production only through a migration that replaces it, as 0515 does.
+--
 -- That also gives us a free guard rail. CREATE OR REPLACE VIEW can append a
 -- column but cannot rename, reorder, remove or retype one. So a change that
 -- would silently break the website FAILS here, loudly, at deploy time - and a
