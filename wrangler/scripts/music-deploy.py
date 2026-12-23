@@ -10,8 +10,8 @@ local claim:
   promote   one staging snapshot: staging serves SHA, uploaded by a successful
             staging run of the workflow on main (the staging-first rule), and a
             committed production pool above zero needs that staging pool at
-            zero with positive exit evidence for every staging player (the
-            three Discord apps are shared)
+            zero with no staging player still running (the three Discord apps
+            are shared)
   drain     production serves SHA, uploaded by a first-attempt production or
             drain run of the workflow on main, so drain never ships new code
   qualify   deploy-music-staging may arm staging: Cloudflare answers a
@@ -85,7 +85,7 @@ class Refused(Exception):
 
 
 class NotFound(Refused):
-    """Cloudflare answered 404. For a player that is a missing record, never an exit."""
+    """Cloudflare answered 404. For a player that is a missing record, so require_none_running has to decide."""
 
 
 class Settling(Refused):
@@ -499,8 +499,24 @@ def verify_player_exits_once_settled(namespace: str, application: str, attempts:
             time.sleep(max(wait, 0) + 1)
 
 
+def require_none_running(application: str) -> None:
+    """Cloudflare removes the record of a stopped player after a while. Its count of running players still answers then.
+
+    `active` plus `assigned` is Cloudflare's own definition of the running players. The other counts include idle spares."""
+    result = cloudflare_evidence(f"/containers/applications/{application}").get("result")
+    health = result.get("health") if isinstance(result, dict) and result.get("id") == application else None
+    counts = health.get("instances") if isinstance(health, dict) else None
+    running = [counts.get(state) for state in ("active", "assigned")] if isinstance(counts, dict) else [None]
+    if any(type(count) is not int or count < 0 for count in running):
+        raise Refused("Cloudflare's count of running staging music players is malformed")
+    if sum(running):
+        raise Refused(f"Cloudflare counts {sum(running)} running staging music players, and at least one has no instance record")
+
+
 def verify_player_exits(namespace: str, application: str, known: set[str] | None = None) -> None:
-    """Require a current exit record for every player that Cloudflare stores or lists, and for every player already in `known`.
+    """Require that every player Cloudflare stores or lists, and every player already in `known`, has stopped.
+
+    A player with a record must show its exit. One without a record passes only while Cloudflare counts no running player.
 
     New players join `known`, so none is forgotten when it leaves Cloudflare's lists while the caller waits for another one."""
     known = set() if known is None else known
@@ -524,10 +540,8 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
             raise Refused("Cloudflare staging player instance inventory is malformed")
         listed[actor] = row
     present.update(listed)
-    if not present:
-        raise Refused("Cloudflare is missing exit evidence for staging music players")
     known.update(present)
-    missing, wait = 0, None
+    missing, wait = False, None
     try:
         exits = {actor: terminal_record(row, actor, application) for actor, row in listed.items()}
     except Settling as settling:
@@ -536,7 +550,7 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
         try:
             current = terminal_record(cloudflare_evidence(f"{path}/instances/{actor}").get("result"), actor, application)
         except NotFound:
-            missing += 1
+            missing = True
             continue
         except Settling as settling:
             # A wait cannot put this player back in Cloudflare's lists.
@@ -546,7 +560,7 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
         except Refused:
             if not wait:
                 raise
-        # Nor can it supply a missing record, so the players after a settling one are still read, but only to find one.
+        # Every player is read again after the wait. Until then only a missing record matters.
         if wait:
             continue
         previous = exits.get(actor)
@@ -554,9 +568,8 @@ def verify_player_exits(namespace: str, application: str, known: set[str] | None
             raise Refused("the reviewed inactive staging player record needs matching list and direct evidence")
         if previous and current[1] < previous[1]:
             raise Refused("Cloudflare returned stale staging player exit evidence")
-    if missing:
-        raise Refused(f"Cloudflare has no instance record (HTTP 404) for {missing} of {len(known)} known staging music players, "
-                      "which does not show that they exited; see TWO Music in docs/production-deploy.md")
+    if missing or not present:
+        require_none_running(application)
     if wait:
         raise wait
 
