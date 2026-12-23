@@ -164,8 +164,8 @@ row of such a welcome as `interrupted` and records the marker with the source
 `channel:unconfirmed`, so no event of the same stay sends a second one. If the
 first never arrived, that stay has no welcome. A member who opted out or whose
 record is gone gets no marker. An opt-out also deletes the marker of a welcome
-that did arrive, so after opting in again another event of the same stay can
-bring a second welcome.
+that did arrive. That stay then has no
+[recorded join](#a-message-needs-a-recorded-join) either, so it gets no second one.
 
 ## Game-picker selection
 
@@ -297,16 +297,30 @@ id. Interaction callbacks are never replayed after a process restart
 `queued onboarding message not sent` (warn) names a job that was completed
 without its message. Do not reset the row. Its `reason` is one of:
 
-- `no proof that it is for the current stay`: the member left or rejoined since,
-  the bot has no record of them, the stay began before a deletion they asked for,
-  or nothing stored shows when it began. An absent record counts the same in a
-  server that has no member records at all. A rejoin has a row of its own.
+- `no proof that it is for the current stay`: the bot has no
+  [recorded join](#a-message-needs-a-recorded-join) for the stay the member is in,
+  they left since, or the stay began before a deletion they asked for. A rejoin has
+  a row of its own.
 - `the member is back`: they rejoined before their goodbye was sent. The leave
   still ends the old stay, so the rejoin gets its welcome.
 - `it does not say who left`: a goodbye from a version before 21 October 2026.
-- `the member may have been deleted since`: the leave is no longer on record, or
-  the member has asked for a deletion and the bot has no
-  [proof](#goodbyes-after-a-deletion) that this stay began after it.
+- `the member may have been deleted since`: the bot has no
+  [recorded join](#a-message-needs-a-recorded-join) for them, or the member has
+  asked for a deletion and the bot has no [proof](#goodbyes-after-a-deletion) that
+  this stay began after it.
+
+### A message needs a recorded join
+
+The bot sends a welcome only if it saw the join of that stay and still has it on
+record. For a goodbye any join that it saw is enough. An erasure and an opt-out
+delete these records, and nothing tells the stay from an older one afterwards. So
+the rest of that stay brings no message, also after the member opts in again,
+accepts the rules or uses the picker. `/reopen` and the start button work as before.
+The next join is a normal one.
+
+`backfill` also writes join times, from the member list and from old logs. Those do
+not count. So a member whose join only an import knows gets no goodbye until they
+join again.
 
 ### Goodbyes after a deletion
 
@@ -364,16 +378,14 @@ bot checks that the gateway is paused.
   transaction. The next start begins a new session, and Discord delivers nothing from
   before it.
 - This also costs other members of the server. What Discord still held for the old
-  session is lost. A member who joined in the pause gets no automatic welcome, unless
-  the bot sees them accept the rules later. They can open the picker themselves. A
-  member who left in the pause gets no goodbye, and the bot does not record the
-  leave. Keep the pause short.
+  session is lost. A member who joined in the pause has no
+  [recorded join](#a-message-needs-a-recorded-join), so they get no welcome and later
+  no goodbye. They can open the picker themselves. A member who left in the pause
+  gets no goodbye, and the bot does not record the leave. Keep the pause short.
 - If the bot runs during the erasure, its next save stops it with
   `saved gateway session is gone; checkpoint unchanged`. It stores nothing from the
   old session and begins a new one when it starts again.
-- What an erased member does after the erasure is a new event, also if they never
-  left. If they accept the rules, they get the welcome. If they leave, the goodbye
-  names them.
+- An erased member who never left gets no message for that stay, whatever they do.
 - A restore or a rollback import can bring the old session back. Repeat the erasure
   before the gateway starts, as [the privacy guide](privacy.md) says for restored
   records.
