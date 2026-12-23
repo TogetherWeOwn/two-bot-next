@@ -42,6 +42,7 @@ test = [
     { name = "giveaway_repeat_resume_acceptance", path = "tests/giveaway_repeat_resume_acceptance.rs" },
     { name = "governed_read_cancellation_acceptance", path = "tests/governed_read_cancellation_acceptance.rs" },
     { name = "interaction_reference", path = "tests/interaction_reference.rs" },
+    { name = "interaction_reply_lane", path = "tests/interaction_reply_lane.rs" },
     { name = "interaction_routing", path = "tests/interaction_routing.rs" },
     { name = "internal_channel_moderation", path = "tests/internal_channel_moderation.rs" },
     { name = "internal_events", path = "tests/internal_events.rs" },
