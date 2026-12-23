@@ -182,6 +182,8 @@ async fn exercise(pool: PgPool) {
             ] {
                 suppress(user).await.unwrap();
             }
+            // Later than any repeat, so the second pass is the same things really happening again.
+            session.updated_at_ms += 600_000;
         } else {
             run_retention(&pool, RetentionMode::Execute).await.unwrap();
             assert!(rows().await.unwrap().is_empty());
@@ -319,4 +321,79 @@ fn malformed_frames_project_nothing_for_every_supported_dispatch() {
     .to_string();
     assert!(!project("MESSAGE_CREATE", &message));
     assert!(!project("READY", &message));
+}
+
+fn ban(kind: &str) -> Frame {
+    let fields = json!({"user": {"id": MEMBER}});
+    (kind.into(), fields, None, json!({}))
+}
+
+async fn stored(pool: &PgPool, event_type: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT COALESCE(sum(COALESCE(dispatch_count, 1)), 0)::bigint FROM event_store WHERE event_type = $1",
+    )
+    .bind(event_type)
+    .fetch_one(pool)
+    .await
+    .unwrap()
+}
+
+/// Two live connections hear the same events, each under its own session and sequences.
+#[tokio::test]
+async fn two_connections_store_each_event_once() {
+    with_fixture(|pool| async move {
+        let frames = [
+            ban("GUILD_BAN_ADD"),
+            ban("GUILD_BAN_REMOVE"),
+            ban("GUILD_BAN_ADD"),
+        ];
+        let stores = [0, 1].map(|_| GatewaySessionStore::new(pool.clone(), GUILD.into(), 0));
+        let mut sessions = ["sentinel-one", "sentinel-two"].map(|id| session(id, 0, now_ms()));
+        for frame in frames {
+            for session in &mut sessions {
+                session.updated_at_ms += 10;
+            }
+            let [first, second] = &mut sessions;
+            tokio::join!(
+                feed(&stores[0], std::slice::from_ref(&frame), first),
+                feed(&stores[1], std::slice::from_ref(&frame), second),
+            );
+        }
+        assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, 2, "two real bans");
+        assert_eq!(stored(&pool, "GUILD_BAN_REMOVE").await, 1);
+    })
+    .await;
+}
+
+/// The bot can miss the unban between two bans, so only a quick repeat is dropped.
+#[tokio::test]
+async fn the_same_event_long_after_counts_again() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-gap", 0, now_ms() - 3_600_000);
+        for (minutes, total) in [(0, 1), (1, 1), (30, 2)] {
+            cursor.updated_at_ms += minutes * 60_000;
+            feed(&store, &[ban("GUILD_BAN_ADD")], &mut cursor).await;
+            assert_eq!(stored(&pool, "GUILD_BAN_ADD").await, total);
+        }
+    })
+    .await;
+}
+
+/// Two webhooks added to one channel look the same as one event delivered twice.
+#[tokio::test]
+async fn events_that_cannot_be_told_apart_are_all_kept() {
+    with_fixture(|pool| async move {
+        let store = GatewaySessionStore::new(pool.clone(), GUILD.into(), 0);
+        let mut cursor = session("sentinel-alike", 0, now_ms());
+        let frame: Frame = (
+            "WEBHOOKS_UPDATE".into(),
+            json!({"channel_id": "300000000000000003"}),
+            None,
+            json!({}),
+        );
+        feed(&store, &[frame.clone(), frame], &mut cursor).await;
+        assert_eq!(stored(&pool, "WEBHOOKS_UPDATE").await, 2);
+    })
+    .await;
 }

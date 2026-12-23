@@ -20,6 +20,7 @@ use two_bot_testsupport::TestDatabase;
 use super::*;
 
 mod deletion;
+mod redelivery;
 mod stays;
 
 const SERVER: u64 = 200_000_000_000_000_022;
