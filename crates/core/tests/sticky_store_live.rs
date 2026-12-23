@@ -1,8 +1,8 @@
 #![cfg(feature = "db")]
 //! Live sticky store verification (TOG-10082) — agent-testdb only.
 //!
-//! Ignored by default: needs a reachable Postgres. Run with:
-//! `cargo test -p two-bot-core --features db -- --ignored sticky_live`
+//! Needs a reachable Postgres. Run with:
+//! `cargo test -p two-bot-core --features db sticky_live`
 //!
 //! The default URL targets the documented agent-testdb credential
 //! (`agent_test`, empty password); override with
@@ -99,7 +99,6 @@ async fn cleanup(pool: PgPool, options: PgConnectOptions, schema: String) {
 }
 
 #[tokio::test]
-#[ignore = "requires reachable agent-testdb (STICKY_TEST_DATABASE_URL override); CI runs --ignored in ignored-db-stores"]
 async fn sticky_live_round_trip() {
     let (pool, options, schema) = scratch_pool().await;
 
@@ -286,7 +285,6 @@ async fn sticky_live_round_trip() {
 }
 
 #[tokio::test]
-#[ignore = "requires reachable agent-testdb (STICKY_TEST_DATABASE_URL override); CI runs --ignored in ignored-db-stores"]
 async fn sticky_live_legacy_upgrade() {
     let (pool, options, schema) = scratch_pool().await;
     sqlx::raw_sql(include_str!("fixtures/legacy_sticky.sql"))
@@ -433,7 +431,6 @@ async fn sticky_live_legacy_upgrade() {
 }
 
 #[tokio::test]
-#[ignore = "requires reachable agent-testdb (STICKY_TEST_DATABASE_URL override); CI runs --ignored in ignored-db-stores"]
 async fn sticky_live_uncertainty_fence() {
     let (pool, options, schema) = scratch_pool().await;
     sqlx::raw_sql(DDL)

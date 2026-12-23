@@ -124,6 +124,12 @@ impl VoiceEventSink for RecordingVoice {
     }
 }
 
+fn voice_leave(seq: u64) -> Value {
+    let mut packet = leave(seq);
+    packet["d"]["guild_id"] = json!(VOICE_GUILD);
+    packet
+}
+
 async fn cold_voice_gateway(
     release_ready: Arc<Notify>,
     rooms_enabled: bool,
@@ -156,14 +162,14 @@ async fn cold_voice_gateway(
                         sender.send(packet).await.unwrap();
                         if connection == 0 {
                             for packet in [
-                                leave(2),
-                                leave(3),
+                                voice_leave(2),
+                                voice_leave(3),
                                 json!({"op":0,"s":4,"t":"RESUMED","d":{}}),
                             ] {
                                 ws.send(Message::text(packet.to_string())).await.unwrap();
                             }
                             if !rooms_enabled {
-                                let mut live_leave = leave(5);
+                                let mut live_leave = voice_leave(5);
                                 live_leave["d"]["user"]["id"] = json!("78");
                                 ws.send(Message::text(live_leave.to_string()))
                                     .await
@@ -203,7 +209,6 @@ async fn cold_voice_gateway(
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn cold_voice_resume_commits_replay_before_identify_and_reconciles_stored_rooms() {
     cold_voice_resume(true, false).await;
     cold_voice_resume(false, false).await;
@@ -212,7 +217,11 @@ async fn cold_voice_resume_commits_replay_before_identify_and_reconciles_stored_
 
 async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
     use crate::voice_snapshot::{new_shared_cache, read_voice_total};
-    let db = TestDb::new().await;
+    let mut db = TestDb::new().await;
+    db.store = GatewaySessionStore::new(db.pool.clone(), VOICE_GUILD.to_owned(), 0)
+        .with_resume_policy(two_bot_core::gateway_session::ResumePolicy::for_bootstrap(
+            Some("ws://127.0.0.1:1"),
+        ));
     let release = Arc::new(Notify::new());
     let fresh_sequence = 2 + u64::from(gap);
     let mut mock = cold_voice_gateway(release.clone(), rooms_enabled, fresh_sequence).await;
@@ -220,7 +229,10 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
         .commit_dispatch(
             &checkpoint("saved-session", 2, &mock.url),
             FunnelBatch {
-                events: vec![event(EventType::MemberLeave, "2026-09-30T00:00:00.000Z")],
+                events: vec![FunnelEvent {
+                    guild_id: VOICE_GUILD_ID,
+                    ..event(EventType::MemberLeave, "2026-09-30T00:00:00.000Z")
+                }],
                 ..Default::default()
             },
         )
@@ -364,7 +376,6 @@ async fn cold_voice_resume(rooms_enabled: bool, gap: bool) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn voice_startup_uses_dml_role_without_migration_ledger_access() {
     let db = TestDb::new().await;
     let role = format!("{}_runtime", db.schema);

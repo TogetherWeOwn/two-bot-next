@@ -79,7 +79,7 @@ jobs:
           commit=$(jq -er --arg name "$REVISION" '.[$name].commit' staging/b3-candidates.json)
           git fetch --no-tags --quiet origin "$commit"
           [[ $(python3 ../scripts/ci/music_candidate.py "$REVISION") == "$commit" ]]
-          python3 scripts/music-deploy.py qualify --production-holds 1
+          STAGING_APP_TOKENS=$PLAYER_TOKEN,$LISTENER_TOKEN,$ADMIN_TOKEN python3 scripts/music-deploy.py qualify --production-holds 1
           umask 077
           scratch=$(mktemp -d)
           trap 'rm -rf -- "$scratch"' EXIT

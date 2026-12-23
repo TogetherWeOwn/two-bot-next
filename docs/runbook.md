@@ -4290,18 +4290,138 @@ one cosmetic refresh at each 1h, 10min, 1min and ending-soon threshold
 through the shared REST pacing guard. Count edits are best-effort; the
 entry row stays authoritative when a display edit fails.
 
-`giveaway_draw` ticks every 15 seconds: it claims due giveaways under a
-10-minute lease, re-validates eligibility from fresh membership reads, runs
-the pure draw, commits one draw row and flips to drawn, then announces (edit
+`giveaway_draw` ticks every 15 seconds: it claims giveaways that ended in the
+last 72 hours under a 10-minute lease, re-validates eligibility from fresh
+membership reads, runs the pure draw, commits one draw row and flips to drawn, then announces (edit
 the giveaway message, post the winners with seed and revealed nonce, mark
-announced). Drawn-but-unannounced rows re-announce from the stored row and
-never re-draw; a stale claim with a stored draw skips to announce. Pause
+announced). Drawn-but-unannounced rows continue from the stored row and never
+re-draw, unless they are held (see below); a stale claim with a stored draw
+skips to announce. Pause
 excludes a giveaway from the due scan; resume extends the deadline by the
 paused span. Rerolls append a new draw round and leave history intact. No
 winner DMs: deferred until a DM send path exists. Staging smoke: create,
 enter from two test members, verify two rows plus ephemeral replies, end,
 verify the draw row plus winners post, reroll, verify a second round, then
 cancel a fresh giveaway and verify a later entry is refused.
+
+### Giveaways that ended more than 72 hours ago
+
+The bot draws a giveaway on its own only in the 72 hours after its deadline. So
+an outage only delays the winners, even when nobody notices it for a weekend. A
+giveaway that is still `open` after that is **overdue**. Nothing is drawn or
+posted, because otherwise every old giveaway would be announced at once when the
+bot comes back.
+
+The `giveaway_draw` job keeps failing and logs `overdue` until staff settle each
+of them. Other giveaways go on as usual. `/giveaway list` shows an overdue one as
+`open` with a deadline more than 72 hours ago. Choose for each:
+
+- `/giveaway end` draws from the saved entries and posts the winners now. It
+  checks again who may win.
+- `/giveaway cancel` closes it without winners.
+
+If `/giveaway end` answers `mid-draw`, the bot stopped during an earlier attempt.
+Try again after 10 minutes. `/giveaway extend` counts from the old deadline, so
+it only helps when the new one is recent or in the future.
+
+### Winners posts that are retried or held
+
+Before each winners post, the row saves which one is next as
+`claim_token = 'announce:<draw_no>:<post>'`, so a retry continues with the
+first missing post. A post that Discord refused is retried until it works. A
+post without an answer is retried with the same nonce for two minutes, while
+Discord still recognizes it. After that the giveaway is **held**: a retry could
+post the winners twice, so nothing more is sent. A drawn giveaway is also held
+when the bot did nothing with it for 72 hours, for example because it was off.
+The `giveaway_draw` job then keeps failing and logs `held` until staff settle it.
+
+A giveaway that a version before #3514 drew but never announced is held from the
+start, even when it was drawn seconds ago. That version saved nothing before it
+posted, so only the channel shows what it sent. These giveaways do not make the
+job fail. Look for them once after the update. `/giveaway inspect` shows
+"Announcement: unconfirmed".
+
+To list what is held:
+
+```sql
+SELECT g.id, g.channel_id, d.draw_no, d.seed, g.claim_token, g.updated_at
+  FROM giveaways g
+ CROSS JOIN LATERAL (SELECT draw_no, seed FROM giveaway_draws
+                      WHERE guild_id = g.guild_id AND giveaway_id = g.id
+                      ORDER BY draw_no DESC LIMIT 1) d
+ WHERE g.guild_id = '<guild>' AND g.status = 'drawn' AND g.announced_at IS NULL
+   AND g.updated_at < now() - interval '1 minute'
+   AND ((g.claim_token LIKE 'announce:' || d.draw_no || ':%') IS NOT TRUE
+        OR g.claimed_at < now() - interval '2 minutes'
+        OR g.updated_at < now() - interval '72 hours');
+```
+
+A giveaway that is not listed is finished or still retried, so leave it alone.
+For a listed one, look in the channel after you ran the query. The first
+winners post of the round shows its `seed`, and any further posts follow it with
+only mentions. Count how many different ones are there, because an older version
+may have repeated one. Then release that one giveaway with the values from its
+row:
+
+```sql
+UPDATE giveaways g
+   SET claim_token = 'announce:<draw_no>:<posts there>', claimed_at = NULL, updated_at = now()
+  FROM (SELECT max(draw_no) AS draw_no FROM giveaway_draws
+         WHERE guild_id = '<guild>' AND giveaway_id = '<id>') d
+ WHERE g.guild_id = '<guild>' AND g.id = '<id>' AND g.updated_at = '<updated_at>'
+   AND d.draw_no = <draw_no> AND g.status = 'drawn' AND g.announced_at IS NULL
+   AND g.updated_at < now() - interval '1 minute'
+   AND ((g.claim_token LIKE 'announce:' || d.draw_no || ':%') IS NOT TRUE
+        OR g.claimed_at < now() - interval '2 minutes'
+        OR g.updated_at < now() - interval '72 hours');
+```
+
+`UPDATE 1` means that the next tick sends the missing posts, or only closes the
+giveaway when none is missing. `UPDATE 0` means that the giveaway changed after
+you listed it, for example by a reroll. Nothing was changed, so start again with
+the list.
+
+#### Changing between versions before and after #3514
+
+A version before #3514 draws every overdue giveaway. It also posts every
+unannounced draw again, held ones too, and saves nothing about it. So only one
+of the two kinds of version may run giveaways at a time. Change between them
+only while `TWO_AUTOMATIONS` is off, as it is in production today. That also
+covers the automatic rollback of a failed deploy, which leaves no time for the
+steps below.
+
+To go back to such a version, turn `TWO_AUTOMATIONS` off and wait a minute, so
+that no post is under way. Then park every unfinished announcement and every
+overdue giveaway:
+
+```sql
+UPDATE giveaways SET status = 'parked'
+ WHERE (status = 'drawn' AND announced_at IS NULL)
+    OR (status = 'open' AND ends_at < now() - interval '72 hours');
+```
+
+The older version does not look at this status, and `/giveaway inspect` shows it
+as `parked`. The rows keep everything they saved, and none is marked as
+announced. Now roll back. `TWO_AUTOMATIONS` may be on again after that.
+Do not reroll a parked giveaway.
+
+To come back to a version with #3514, turn `TWO_AUTOMATIONS` off and wait a
+minute. Then hold everything that the older version may have posted, and restore
+what was parked:
+
+```sql
+BEGIN;
+UPDATE giveaways SET claim_token = NULL, claimed_at = NULL
+ WHERE status = 'drawn' AND announced_at IS NULL;
+UPDATE giveaways g
+   SET status = CASE WHEN EXISTS (SELECT 1 FROM giveaway_draws
+                                   WHERE guild_id = g.guild_id AND giveaway_id = g.id)
+                     THEN 'drawn' ELSE 'open' END
+ WHERE status = 'parked';
+COMMIT;
+```
+
+Now deploy and turn `TWO_AUTOMATIONS` on. Then settle what is overdue or held.
 
 ### Lifecycle audit and saved-versus-delivered state
 

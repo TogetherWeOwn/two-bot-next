@@ -14,9 +14,6 @@ use axum::{
 use sqlx::PgPool;
 use two_bot_core::metrics;
 
-#[cfg(test)]
-pub(crate) const MAX_TEST_SCRAPE_BYTES: usize = 128 * 1024;
-
 /// Less than the Worker waits.
 const REVIEWS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 

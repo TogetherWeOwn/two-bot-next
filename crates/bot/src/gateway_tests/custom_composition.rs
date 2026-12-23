@@ -260,7 +260,6 @@ async fn wait_put(rest: &MockRest) -> Vec<crate::discord_test_common::RestReques
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn boot_registry_keeps_seeded_custom_row_on_fresh_ready() {
     let db = TestDb::new().await;
     seed_faq(&db).await;
@@ -387,7 +386,6 @@ async fn assert_one_retry_then_clear(db: &TestDb, rest: &MockRest) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn resumed_republishes_full_set_when_registry_resync_pending() {
     let db = TestDb::new().await;
     seed_faq(&db).await;
@@ -403,7 +401,6 @@ async fn resumed_republishes_full_set_when_registry_resync_pending() {
 /// everything that the start asks about that server. Only a connection can tell where the
 /// bot is, so the start must get that far.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_bot_outside_its_configured_server_still_connects_and_can_return() {
     for (status, code) in [(403, 50001), (404, 10004)] {
         let mut db = TestDb::new().await;
@@ -471,7 +468,6 @@ async fn a_bot_outside_its_configured_server_still_connects_and_can_return() {
 /// Discord still refuses the publication that READY repeats when the bot comes back. The
 /// one for the return has to wait for it, not be dropped.
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn a_return_during_a_refused_publication_still_publishes() {
     let db = TestDb::new().await;
     seed_faq(&db).await;

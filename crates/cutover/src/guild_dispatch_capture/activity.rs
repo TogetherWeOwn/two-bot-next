@@ -1,6 +1,4 @@
-use super::{
-    resource, Envelope, GuildDispatchCapture, Metadata, Snowflake, MAX_FRAME_BYTES, TYPING_ROLLUP,
-};
+use super::{resource, Envelope, GuildDispatchCapture, Metadata, Snowflake, MAX_FRAME_BYTES};
 use serde::{de::IgnoredAny, Deserialize};
 
 #[derive(Deserialize)]
@@ -20,7 +18,6 @@ struct Activity {
     poll: Option<Poll>,
     answer_id: Option<u32>,
     sound_id: Option<Snowflake>,
-    timestamp: Option<serde_json::Value>,
 }
 
 impl GuildDispatchCapture {
@@ -39,7 +36,6 @@ impl GuildDispatchCapture {
                 | "MESSAGE_DELETE_BULK"
                 | "MESSAGE_REACTION_REMOVE_ALL"
                 | "MESSAGE_REACTION_REMOVE_EMOJI"
-                | "TYPING_START"
         ) {
             return None;
         }
@@ -53,18 +49,8 @@ impl GuildDispatchCapture {
             user: None,
             channel: d.channel_id,
             metadata: Metadata::default(),
-            typing_seconds: None,
         };
         row.metadata = match kind {
-            "TYPING_START" => {
-                row.kind = TYPING_ROLLUP.into();
-                row.user = Some(d.user_id?);
-                row.typing_seconds = Some(d.timestamp?.as_i64()?);
-                Metadata {
-                    count: Some(1),
-                    ..Metadata::default()
-                }
-            }
             "MESSAGE_CREATE" => {
                 let poll = d.poll?;
                 row.kind = "MESSAGE_POLL_CREATE".into();

@@ -651,7 +651,6 @@ async fn supervisor_timeout_finishes_schedule_and_later_tick_runs() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn overflow_and_restart_send_known_successes_once() {
     let db = fixture().await;
     store::add_feed(db.pool(), &feed("overflow")).await.unwrap();
@@ -686,7 +685,6 @@ async fn overflow_and_restart_send_known_successes_once() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn concurrent_pollers_have_one_winning_claim() {
     let db = fixture().await;
     store::add_feed(db.pool(), &feed("concurrent"))
@@ -710,7 +708,6 @@ async fn concurrent_pollers_have_one_winning_claim() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn ambiguous_send_stays_pending_on_history_miss_even_after_item_disappears() {
     let db = fixture().await;
     store::add_feed(db.pool(), &feed("ambiguous"))
@@ -760,7 +757,6 @@ async fn ambiguous_send_stays_pending_on_history_miss_even_after_item_disappears
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn success_before_completion_db_failure_recovers_without_repost() {
     let db = fixture().await;
     let relay = feed("db_failure");
@@ -804,7 +800,6 @@ async fn success_before_completion_db_failure_recovers_without_repost() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn item_failures_are_isolated_and_foreign_guild_is_silent() {
     let db = fixture().await;
     store::add_feed(db.pool(), &feed("isolation"))
@@ -863,7 +858,6 @@ impl FeedFetch for FailFirstFeed {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn failed_feed_does_not_stop_later_feeds_or_hide_checked_status() {
     let db = fixture().await;
     for id in ["failed", "healthy"] {
@@ -901,7 +895,6 @@ async fn failed_feed_does_not_stop_later_feeds_or_hide_checked_status() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn wire_timeout_keeps_pending_but_later_item_delivers_and_history_miss_never_reposts() {
     let db = fixture().await;
     store::add_feed(db.pool(), &feed("timeout")).await.unwrap();
@@ -1229,7 +1222,6 @@ async fn seed_pending(pool: &PgPool, relay: &FeedRelay, index: usize) -> FeedPos
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn removal_with_pending_delivery_retains_relay_and_exact_ledger() {
     let db = fixture().await;
     let relay = feed("removal-pending");
@@ -1264,7 +1256,6 @@ async fn removal_with_pending_delivery_retains_relay_and_exact_ledger() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn removal_of_settled_or_never_pending_relay_still_succeeds() {
     let db = fixture().await;
     let settled = feed("removal-settled");
@@ -1303,7 +1294,6 @@ async fn removal_of_settled_or_never_pending_relay_still_succeeds() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn foreign_guild_removal_and_claim_cannot_touch_pending_evidence() {
     let db = fixture().await;
     let relay = feed("removal-foreign");
@@ -1335,7 +1325,6 @@ async fn foreign_guild_removal_and_claim_cannot_touch_pending_evidence() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn stale_polled_relay_cannot_post_after_confirmed_removal() {
     let db = fixture().await;
     store::add_feed(db.pool(), &feed("removal-stale"))
@@ -1367,7 +1356,6 @@ async fn stale_polled_relay_cannot_post_after_confirmed_removal() {
 }
 
 #[tokio::test]
-#[ignore = "requires guarded agent-testdb; CI runs explicitly"]
 async fn accepted_but_unrecorded_send_survives_removal_attempt_and_restart() {
     let db = fixture().await;
     let relay = feed("removal-unrecorded");

@@ -41,6 +41,10 @@ pub struct RestGuardSnapshot {
 
 pub const CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
 
+/// The largest exposition the Worker reads. `test_script_intake.py` fails when
+/// this differs from the Worker's `MAX_METRICS_BODY_BYTES`.
+pub const MAX_SCRAPE_BYTES: usize = 128 * 1024;
+
 /// Unix seconds; 0 when the clock is unreadable (never in practice).
 fn unix_now() -> u64 {
     std::time::SystemTime::now()
@@ -3409,7 +3413,7 @@ mod tests {
             .all(|value| value.is_finite() && *value >= 0.0));
         assert_eq!(full.lines().count(), empty.lines().count());
         assert!(
-            full.len() < 128 * 1024,
+            full.len() < MAX_SCRAPE_BYTES,
             "must fit the Worker scrape body cap"
         );
         let pending = metrics.render_with_rest_guard(
@@ -3487,7 +3491,7 @@ mod tests {
         }
         let with_outcomes = full.len() + (metrics.render(None).len() - without_outcomes);
         assert!(
-            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < 128 * 1024 - 1024,
+            with_outcomes + COMPONENT_OUTCOME_SCRAPE_RESERVE < MAX_SCRAPE_BYTES - 1024,
             "{with_outcomes} bytes leaves less than 1 KiB of scrape headroom",
         );
     }

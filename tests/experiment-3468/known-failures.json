@@ -1,0 +1,279 @@
+[
+ {
+  "commit": "7b76a92025b88f7f10842366fff864ff30a9e143",
+  "job": "test",
+  "was": [
+   {
+    "run": 51090821863,
+    "job": "Test",
+    "step": "cargo test (integration, including website acceptance and backup round trip)"
+   }
+  ],
+  "evidence": [
+   "absent_servers_are_found_without_a_log_or_queue_row ... FAILED"
+  ]
+ },
+ {
+  "commit": "3554bdd50897766766dcc537578a6457d89548e7",
+  "job": "rust",
+  "was": [
+   {
+    "run": 51079762681,
+    "job": "Lint",
+    "step": "Check lints"
+   }
+  ],
+  "evidence": [
+   "the `Err`-variant returned from this function is very large"
+  ]
+ },
+ {
+  "commit": "3554bdd50897766766dcc537578a6457d89548e7",
+  "job": "test",
+  "was": [
+   {
+    "run": 51079762681,
+    "job": "Test",
+    "step": "cargo test (integration, including website acceptance and backup round trip)"
+   }
+  ],
+  "evidence": [
+   "absent_servers_are_found_without_a_log_or_queue_row ... FAILED"
+  ]
+ },
+ {
+  "commit": "b8e6b58ecfeabe803e0f6502fb0b0fe236be9ee1",
+  "job": "lint",
+  "was": [
+   {
+    "run": 50904452524,
+    "job": "Lint",
+    "step": "Markdown links resolve and every doc is indexed"
+   }
+  ],
+  "evidence": [
+   "SECURITY.md:54: dead link AGENTS.md#verifying (missing heading). Point it at the file or heading that exists now, or drop the link.",
+   "docs/README.md:105: dead link ../AGENTS.md#documentation (missing heading). Point it at the file or heading that exists now, or drop the link."
+  ]
+ },
+ {
+  "commit": "90120a2aab1dfea531cb3983113ff9d1f6f25e75",
+  "job": "lint",
+  "was": [
+   {
+    "run": 49590776391,
+    "job": "worker check",
+    "step": "Script tests (every test file under scripts/, wrangler/scripts/ and tests/)"
+   }
+  ],
+  "evidence": [
+   "scripts/ci/test_staging_absence_check.py"
+  ]
+ },
+ {
+  "commit": "4ac78bb3fdff64b40567c05349d6aea5ce98d9bb",
+  "job": "test",
+  "was": [
+   {
+    "run": 49342536492,
+    "job": "Test",
+    "step": "cargo test (integration, including website acceptance and backup round trip)"
+   }
+  ],
+  "evidence": [
+   "multibyte_title_is_measured_in_utf16_not_utf8_bytes ... FAILED",
+   "time_only_edit_normalizes_the_offset_and_keeps_the_title_and_signups ... FAILED",
+   "title_only_edit_preserves_all_ids_roles_capacities_and_signup_bytes ... FAILED"
+  ]
+ },
+ {
+  "commit": "cd0798e9b28f4b0a22b8d1a646346aba497e3815",
+  "job": "rust",
+  "was": [
+   {
+    "run": 49342499425,
+    "job": "Lint",
+    "step": "Check lints"
+   }
+  ],
+  "evidence": [
+   "use of `println!`"
+  ]
+ },
+ {
+  "commit": "6674ded1aebd6b07f09242fd5cdc3794dcbef96e",
+  "job": "test",
+  "was": [
+   {
+    "run": 48160741859,
+    "job": "Test",
+    "step": "cargo test (unit and binary, including RSVP store)"
+   }
+  ],
+  "evidence": [
+   "emitted_event_names_match_the_catalog_unknowns_fail ... FAILED"
+  ]
+ },
+ {
+  "commit": "ec9f1a64ebac86dfbea0ee9f701b9ef0bd21e912",
+  "job": "rust",
+  "was": [
+   {
+    "run": 48143286478,
+    "job": "Lint",
+    "step": "Check lints"
+   },
+   {
+    "run": 48143286478,
+    "job": "Build and Typecheck",
+    "step": "Typecheck"
+   }
+  ],
+  "evidence": [
+   "cannot find function `classify_key` in this scope"
+  ]
+ },
+ {
+  "commit": "ec9f1a64ebac86dfbea0ee9f701b9ef0bd21e912",
+  "job": "test",
+  "was": [
+   {
+    "run": 48143286478,
+    "job": "Test",
+    "step": "cargo test (unit and binary, including RSVP store)"
+   }
+  ],
+  "evidence": [
+   "cannot find function `classify_key` in this scope",
+   "cannot find value `SETTING_CLASSES` in this scope"
+  ]
+ },
+ {
+  "commit": "0e9b26cc97c616ed038a96e6fc79cbd6ef58bba4",
+  "job": "test",
+  "was": [
+   {
+    "run": 47906159278,
+    "job": "Test",
+    "step": "cargo test (unit and binary, including RSVP store)"
+   }
+  ],
+  "evidence": [
+   "json_marker_properties_remain_literal_objects ... FAILED"
+  ]
+ },
+ {
+  "commit": "ddb321cbbfb8935bc6546bf2d978f7988c2b54f1",
+  "job": "lint",
+  "was": [
+   {
+    "run": 47905528453,
+    "job": "Lint",
+    "step": "cargo-deny"
+   }
+  ],
+  "evidence": [
+   "Deserializing RawValue from Map skips JSON validation",
+   "Parsing Value from untrusted input can overflow stack"
+  ]
+ },
+ {
+  "commit": "c84ad84e59bd34b6915bd73e8899b20c645262bb",
+  "job": "lint",
+  "was": [
+   {
+    "run": 47905288028,
+    "job": "Lint",
+    "step": "cargo-deny"
+   },
+   {
+    "run": 47905288028,
+    "job": "Lint",
+    "step": "cargo-deny"
+   }
+  ],
+  "evidence": [
+   "Deserializing RawValue from Map skips JSON validation",
+   "Parsing Value from untrusted input can overflow stack"
+  ]
+ },
+ {
+  "commit": "d0bb3d1a695bbbbd67071d084e976ed8c303f715",
+  "job": "test",
+  "was": [
+   {
+    "run": 47762006809,
+    "job": "Test",
+    "step": "cargo test (integration, including website acceptance and backup round trip)"
+   }
+  ],
+  "evidence": [
+   "admission_passfile_diagnostics_are_suppressed_without_changing_credentials ... FAILED"
+  ]
+ },
+ {
+  "commit": "f41fe0a3522fe422f3f761b4d22ab60d7238440b",
+  "job": "test",
+  "was": [
+   {
+    "run": 47760167768,
+    "job": "Test",
+    "step": "cargo test (unit and binary, including RSVP store)"
+   }
+  ],
+  "evidence": [
+   "admission_query_guard_redacts_dependency_logs ... FAILED",
+   "tls_admission_guard_redacts_dependency_logs ... FAILED",
+   "admission_query_guard_redacts_dependency_logs ... FAILED"
+  ]
+ },
+ {
+  "commit": "27857d7be0f2a1d6bbb429afbaba7aa20b8600a6",
+  "job": "test",
+  "was": [
+   {
+    "run": 47740045391,
+    "job": "Test",
+    "step": "cargo test (unit and binary, including RSVP store)"
+   }
+  ],
+  "evidence": [
+   "catalog_counts_match_legacy_census ... FAILED",
+   "catalogue_pins_every_key_class_in_both_directions ... FAILED"
+  ]
+ },
+ {
+  "commit": "c383a7db25838690bcca39db15310dddbe06b989",
+  "job": "test",
+  "was": [
+   {
+    "run": 47738993179,
+    "job": "Test",
+    "step": "cargo test (unit and binary, including RSVP store)"
+   }
+  ],
+  "evidence": [
+   "duplicate_pool_child_probe_with_reject ... FAILED",
+   "duplicate_pool_child_probe_zero ... FAILED",
+   "rejected_count_surfaces_on_ops_or_scrape_with_stable_name ... FAILED",
+   "rejected_registration_increments_the_shared_count ... FAILED",
+   "zero_state_renders_zero_not_absent ... FAILED"
+  ]
+ },
+ {
+  "commit": "5ef84a00323740beac61daeb48875620e6275b93",
+  "job": "test",
+  "was": [
+   {
+    "run": 47737027858,
+    "job": "Test",
+    "step": "cargo test (integration, including website acceptance and backup round trip)"
+   }
+  ],
+  "evidence": [
+   "committed_metrics_docs_match_exposition ... FAILED",
+   "rejects_deliberate_drift_by_name ... FAILED",
+   "rest_guard_fixture_and_all_doc_rows_match_live_renderer ... FAILED"
+  ]
+ }
+]

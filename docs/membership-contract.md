@@ -2,7 +2,12 @@
 
 Source pin: [TogetherWeOwn/two-bot #387](https://github.com/TogetherWeOwn/two-bot/pull/387),
 commit [`bffccf3e3a9f56a3da37de67c6f272ac10ecb3b3`](https://github.com/TogetherWeOwn/two-bot/tree/bffccf3e3a9f56a3da37de67c6f272ac10ecb3b3).
-`MemStore` and the sqlx `PgFunnelStore` both run the contract below; backfill,
+`MemStore` runs the contract below. The production gateway does not follow it:
+both of its write paths update `members` in arrival order, and
+[parity.md](parity.md) tracks that gap. Dispatches that carry only events and
+activity go through the `gateway_apply_funnel()` trigger
+(`crates/cutover/migrations/0503_gateway_funnel_commit.sql`). The others go
+through `crates/cutover/src/db.rs::project_event`. Backfill,
 migrations, report CLIs, deployment and a live Discord journey are out of scope.
 
 ## Rules and read boundary
@@ -31,28 +36,16 @@ migrations, report CLIs, deployment and a live Discord journey are out of scope.
   derives membership from those stored rows under the same lock. No mock SQL,
   optimistic CAS loop or fictional collision counter is introduced.
 
-## Reuse with the sqlx store
+## Reuse with a Postgres store
 
 The common entry point is
 `crates/core/tests/support/membership_contract.rs::run(make_store)`.
 It requires `S: MembershipStore`; that read/observation extension itself requires
-`FunnelStore`. The sqlx integration test imports it with:
+`FunnelStore`. A Postgres implementation imports it with:
 
 ```rust,ignore
 #[path = "../../core/tests/support/membership_contract.rs"]
 mod contract;
-
-// crates/store/tests/membership_pg.rs: `SchemaFixture` migrates once per
-// test; each factory call truncates the log back to empty, and a
-// non-UTC-session variant pins every connection to America/New_York.
-
-#[test]
-#[ignore = "requires authorized TEST_DATABASE_URL"]
-fn sqlx_membership_chronology_contract() {
-    let f = SchemaFixture::new(false);
-    contract::run(|| f.make());
-    f.finish();
-}
 ```
 
 Each factory call must provide an **empty isolated namespace/store**. The suite
@@ -62,19 +55,6 @@ It must read actual persisted event/projection data, preserve microseconds
 (e.g. SQL timestamp comparisons or text, not milliseconds), and expose duplicate
 observation updates through `record_observed`. Never substitute `MemStore`
 readbacks for the durable implementation under test.
-
-`PgFunnelStore` derives membership from its persisted `events` rows through the
-shared `project` helper. A duplicate reconfirmation takes the event row lock
-(`SELECT … FOR UPDATE`) and writes the new maximum only while the metadata still
-equals the locked value (`IS NOT DISTINCT FROM`, the compare-and-swap revision
-check); a zero-row update returns `RowNotFound` so a lost update fails loudly
-instead of reporting a quiet duplicate.
-Readbacks format `occurred_at AT TIME ZONE 'UTC'` with the `US` pattern, so text
-keeps microseconds whatever the session zone. The generic suite tests the
-observable guarantees, not this particular lock/CAS algorithm; the
-`_non_utc_session` variant runs it with every connection `SET TIME ZONE
-'America/New_York'` and asserts the session zone before the suite starts. The
-`MemStore` offset scenario only injects session-shaped text.
 
 The clock is injectable: `MembershipClock::next_at(wall_millis)` follows
 `max(wall_millis * 1000, previous + 1)`. Adapters must capture the observation
@@ -113,7 +93,7 @@ The Rust harness groups parameterized scenarios rather than copying test names.
 | `test/unit.membership-replay.test.ts:81` | Reconfirmation vs genuine rejoin, original inviter/identity | `replay` |
 | `test/unit.membership-replay.test.ts:121` | Concurrent writes, new leave, stale duplicates | `concurrent` |
 | `test/unit.membership-replay.test.ts:160` | Delayed older duplicate cannot overwrite newer maximum | `concurrent` |
-| `test/unit.membership-replay.test.ts:217` | Five stale competing duplicates converge on newest stamp | `concurrent` plus `sqlx_membership_parallel_writer_cas` in `crates/store/tests/membership_pg.rs` (barrier-raced writers on one row; stale duplicate through the store leaves the maximum intact) |
+| `test/unit.membership-replay.test.ts:217` | Five stale competing duplicates converge on newest stamp | `concurrent` |
 | `test/unit.membership-replay.test.ts:282` | Delayed leave / delayed invite-add completion | `dispatch_and_rest` (captured dispatch stamps) |
 | `test/unit.membership-clock.test.ts:5` | Same tick, advancing wall time, backward wall correction | `clock` |
 | `test/unit.membership-rest-observation.test.ts:9` | Request start survives delayed headers/body | `discord/tests/membership_observation.rs` plus store boundary fixture |
@@ -131,13 +111,8 @@ On the controller, from the isolated worktree:
 ```sh
 cargo fmt --all -- --check
 python3 scripts/cargo_cache.py run -- test -p two-bot-core --test membership_contract
-python3 scripts/cargo_cache.py run -- test -p two-bot-store --test membership_pg -- --ignored
 python3 scripts/cargo_cache.py run -- test -p two-bot-discord --test membership_observation
 ```
-
-`membership_pg` needs `TEST_DATABASE_URL` on agent-testdb (or the CI
-service container); its tests stay `#[ignore]`d by default like the other
-opt-in store suites.
 
 Use the bounded wrapper; do not create a target directory or bypass a refusal.
 Hosted CI's existing integration-test command includes both suites. A local

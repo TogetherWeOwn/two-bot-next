@@ -135,7 +135,7 @@ import {
   type MetricsAlertState,
   type ScrapeLossState,
 } from "./alert-rules.ts";
-import { parseAlertScrape } from "./metrics-scrape.ts";
+import { MAX_METRICS_BODY_BYTES, parseAlertScrape } from "./metrics-scrape.ts";
 import {
   buildRemediationGuardReceipt,
   evaluateRemediation,
@@ -352,7 +352,6 @@ const MIN_SCRAPE_TOKEN_LENGTH = 32;
 // container fetch must be bounded well below the 30s DO gate.
 const METRICS_FETCH_TIMEOUT_MS = 6000;
 const MAX_OPS_BODY_BYTES = 64 * 1024;
-const MAX_METRICS_BODY_BYTES = 128 * 1024;
 const MAX_CHANNEL_PAGE_BYTES = 2 * 1024 * 1024;
 // The DO serves the summary roll-up from inside blockConcurrencyWhile, so
 // the container fetch must be bounded well below the 30s DO gate.

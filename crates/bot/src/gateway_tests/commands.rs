@@ -300,7 +300,6 @@ fn assert_rendered_replies(rest: &MockRest, message_id: u64) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn ready_routes_custom_slash_and_accepted_prefix_before_checkpoint() {
     let db = TestDb::new().await;
     seed(&db).await;
@@ -349,7 +348,6 @@ async fn ready_routes_custom_slash_and_accepted_prefix_before_checkpoint() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn cold_resume_publishes_complete_registry_and_uses_bootstrap_guild_name() {
     let db = TestDb::new().await;
     seed(&db).await;
@@ -397,7 +395,6 @@ async fn cold_resume_publishes_complete_registry_and_uses_bootstrap_guild_name()
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn unavailable_automod_or_disabled_command_gates_capture_without_prefix_posts() {
     for (automod, automations, text) in [
         (None, "1", "1"),
@@ -446,7 +443,6 @@ async fn unavailable_automod_or_disabled_command_gates_capture_without_prefix_po
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn slow_prefix_rest_commits_checkpoint_and_reservation_fences_resume() {
     let db = TestDb::new().await;
     seed(&db).await;
@@ -558,7 +554,6 @@ async fn slow_prefix_rest_commits_checkpoint_and_reservation_fences_resume() {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn ready_registry_failure_or_application_mismatch_warns_and_remains_retryable() {
     for mismatch in [false, true] {
         let db = TestDb::new().await;

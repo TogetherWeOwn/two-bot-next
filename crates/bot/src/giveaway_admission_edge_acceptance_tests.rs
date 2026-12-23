@@ -189,7 +189,6 @@ async fn entrants(pool: &PgPool, opaque: &str) -> Vec<String> {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn raced_distinct_users_accept_exactly_one_at_max_entries_one() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
@@ -279,13 +278,11 @@ async fn refuses_closed_state(status: &str, seconds_left: i64) {
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn expired_open_giveaway_refuses_entry() {
     refuses_closed_state("open", -60).await;
 }
 
 #[tokio::test]
-#[ignore = "requires the explicit agent-testdb/CI test URL"]
 async fn missing_joined_at_fails_closed_for_server_age_requirement() {
     let db = TestDb::new().await;
     let (runtime, mock) = db_runtime(&db, Vec::new()).await;
