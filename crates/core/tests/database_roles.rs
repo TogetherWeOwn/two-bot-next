@@ -2110,14 +2110,31 @@ async fn scratch_bootstrap_flow_from_staging_ledger() {
     let mut pending = Vec::new();
     for (version, migration) in &all {
         if !STAGING_LEDGER29.contains(version) {
-            sqlx::raw_sql(sqlx::AssertSqlSafe(migration.clone()))
-                .execute(&migrator_pool)
+            execute(&migrator_pool, isolated(migration, &roles))
                 .await
                 .unwrap();
             pending.push(*version);
         }
     }
     require(!pending.is_empty(), "no pending migrations applied").unwrap();
+    // A deploy starts the bot on these tables before anyone applies the plan again.
+    for (role, may) in [(&roles[1], true), (&roles[3], false)] {
+        let right: bool = sqlx::query_scalar(
+            "SELECT bool_and(has_table_privilege($1::name, name, privilege) = $2)
+             FROM unnest(ARRAY['public.retention_alerts', 'public.retention_purge_checks']) AS name,
+                  unnest(ARRAY['SELECT', 'INSERT', 'UPDATE', 'DELETE']) AS privilege",
+        )
+        .bind(role)
+        .bind(may)
+        .fetch_one(&migrator_pool)
+        .await
+        .unwrap();
+        require(
+            right,
+            "0513 must grant the runtime both tables and the plan role none",
+        )
+        .unwrap();
+    }
     two_bot_core::apply_web_contract(&migrator_pool)
         .await
         .unwrap();
