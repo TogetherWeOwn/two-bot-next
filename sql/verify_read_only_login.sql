@@ -1,7 +1,8 @@
 -- One row. `t` means that this transaction is read-only, and that the connected login belongs to
 -- two_bot_migrator_ro and to no other role. Neither of the two holds an administrative attribute,
--- owns anything on this server, can create in this database or its schemas, or can write to its tables,
--- views or sequences. Run it with PGOPTIONS='-c default_transaction_read_only=on', as the workflow does.
+-- owns anything on this server, can create in this database or its schemas, can write to its tables,
+-- views or sequences, or can read the retention alert tables.
+-- Run it with PGOPTIONS='-c default_transaction_read_only=on', as the workflow does.
 -- `t` does not mean that the login can never write. PostgreSQL lets every login create large objects and
 -- change its own settings and password, and create temporary tables in a database that allows everyone.
 -- Functions are not checked either.
@@ -29,4 +30,7 @@ SELECT current_setting('transaction_read_only')::boolean
                    WHEN r.relkind IN ('r', 'p', 'v', 'm', 'f')
                    THEN has_table_privilege(who.oid, r.oid, 'INSERT, UPDATE, DELETE, TRUNCATE')
                         OR has_any_column_privilege(who.oid, r.oid, 'INSERT, UPDATE')
-                   ELSE false END);
+                   ELSE false END)
+    AND NOT EXISTS (SELECT FROM who, relations r
+        WHERE r.oid IN (to_regclass('public.retention_alerts'), to_regclass('public.retention_purge_checks'))
+          AND has_any_column_privilege(who.oid, r.oid, 'SELECT'));

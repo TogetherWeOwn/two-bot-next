@@ -29,6 +29,8 @@ export const TICKER_STALE_JOBS: readonly string[] = ["scheduled_messages", "sett
 export const UNKNOWN_JOB_STALE_SECONDS = 7200;
 export const UNKNOWN_STALE_EXCLUDED: readonly string[] = ["session_checkpoint"];
 export const FAILURE_THRESHOLD = 3;
+/** Jobs whose first failure alerts. A retention alert that waits is a review that has not begun. */
+const EAGER_JOBS: readonly string[] = ["retention_alerts"];
 export const JOB_ERROR_CLASSES = [
   "database",
   "rest",
@@ -122,7 +124,7 @@ export const VOICE_REST_STUCK_SAMPLES = 3;
 
 export const RULES: readonly RuleDef[] = [
   { id: "job_stale", summary: `scheduled job has no success for more than ${STALE_INTERVALS} intervals`, runbook: "runbook.md#alert-job-stale" },
-  { id: "job_consecutive_failures", summary: `scheduled job failed ${FAILURE_THRESHOLD}+ times in a row`, runbook: "runbook.md#alert-job-failures" },
+  { id: "job_consecutive_failures", summary: `scheduled job failed ${FAILURE_THRESHOLD}+ times in a row, or once if it delivers retention alerts`, runbook: "runbook.md#alert-job-failures" },
   { id: "rest_429_rate", summary: `Discord REST 429s exceed ${REST_429_RATIO * 100}% of requests`, runbook: "runbook.md#alert-rest-429" },
   { id: "rest_5xx_rate", summary: `Discord REST 5xx responses exceed ${REST_5XX_RATIO * 100}% of requests`, runbook: "runbook.md#alert-rest-5xx" },
   { id: "db_pool_saturated", summary: `database pool exhausted for ${POOL_SATURATED_SAMPLES} consecutive samples`, runbook: "runbook.md#alert-db-pool" },
@@ -658,7 +660,8 @@ export function evaluateMetrics(samples: Sample[], prev: MetricsAlertState, nowS
     }
   }
   for (const s of gauge("two_bot_job_consecutive_failures")) {
-    if (s.value >= FAILURE_THRESHOLD) firing.push(`job_consecutive_failures:${s.labels["job"] ?? "other"}`);
+    const job = s.labels["job"] ?? "other";
+    if (s.value >= (EAGER_JOBS.includes(job) ? 1 : FAILURE_THRESHOLD)) firing.push(`job_consecutive_failures:${job}`);
   }
   const activeJobErrorClasses = new Map<string, string[]>();
   for (const s of gauge("two_bot_job_last_error_class")) {

@@ -566,7 +566,7 @@ async fn past_a_limit_an_alert_waits_for_a_person() {
         a_minute_passes(pool).await;
     }
     let clock = Mutex::new(vec![created + limit, last]);
-    let now = || clock.lock().unwrap().pop().unwrap();
+    let now = || clock.lock().unwrap().pop().unwrap_or(created + limit);
     assert_eq!(
         drain(pool, Some(limit), now, send).await,
         Err(ErrorClass::RecoveryRequired),

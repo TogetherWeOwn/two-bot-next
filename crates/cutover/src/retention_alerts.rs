@@ -136,29 +136,43 @@ impl DueAlert {
 /// not after the second.
 pub type Sendable = (OffsetDateTime, OffsetDateTime);
 
-/// Lease up to four due alerts to one delivery. The lease outlasts the 45 seconds that
-/// the job may take, and ends before the next pass. A pass that skipped an alert would
-/// count as a success and hide that the receiver is down. An alert that was not created
-/// within `sendable` waits for a person and takes no place here.
+/// When a pass begins, by the database's clock.
+pub async fn begin(pool: &PgPool) -> Result<OffsetDateTime, sqlx::Error> {
+    sqlx::query_scalar("SELECT clock_timestamp()")
+        .fetch_one(pool)
+        .await
+}
+
+/// Lease the next due alert to the pass that began at `began`: the oldest one, or the one
+/// that has waited longest for a try, a new one first. All leases of a pass end 50 seconds
+/// after it began, so it tries no alert twice. That outlasts the 45 seconds that the job
+/// may take, and is over before the next pass. A pass that skipped an alert would count as
+/// a success and hide that the receiver is down. An alert that was not created within
+/// `sendable` waits for a person and takes no place here.
 pub async fn claim(
     pool: &PgPool,
     sendable: Option<Sendable>,
-) -> Result<Vec<DueAlert>, sqlx::Error> {
+    began: OffsetDateTime,
+    oldest: bool,
+) -> Result<Option<DueAlert>, sqlx::Error> {
     sqlx::query_as(
         "WITH due AS (
              SELECT id FROM retention_alerts
-             WHERE next_attempt_at <= clock_timestamp()
+             WHERE next_attempt_at <= $3
                  AND ($1 IS NULL OR (created_at > $1 AND created_at <= $2))
-             ORDER BY next_attempt_at, id LIMIT 4 FOR UPDATE SKIP LOCKED
+             ORDER BY CASE WHEN $4 THEN created_at END,
+                      next_attempt_at > created_at + interval '1 second', next_attempt_at, id
+             LIMIT 1 FOR UPDATE SKIP LOCKED
          )
-         UPDATE retention_alerts AS alert
-         SET next_attempt_at = clock_timestamp() + interval '50 seconds'
+         UPDATE retention_alerts AS alert SET next_attempt_at = $3 + interval '50 seconds'
          FROM due WHERE alert.id = due.id
          RETURNING alert.id::text, created_at, guild_purges_unconfirmed, guild_purges_overdue",
     )
     .bind(sendable.map(|(after, _)| after))
     .bind(sendable.map(|(_, until)| until))
-    .fetch_all(pool)
+    .bind(began)
+    .bind(oldest)
+    .fetch_optional(pool)
     .await
 }
 

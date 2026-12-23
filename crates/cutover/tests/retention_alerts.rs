@@ -7,7 +7,7 @@ use two_bot_cutover::retention::{
     cancel_guild_purge, handle_guild_delete, request_user_deletion, run_retention,
     run_retention_with_cutover, RetentionMode, RetentionReport, V12Cutover,
 };
-use two_bot_cutover::retention_alerts::claim;
+use two_bot_cutover::retention_alerts::{begin, claim};
 use two_bot_testsupport::TestDatabase;
 
 const HELD: &str = "111111111111111111";
@@ -241,7 +241,11 @@ async fn an_alert_is_leased_to_one_delivery() {
     let pool = db.pool();
     removed(pool, HELD, "-1 minute").await;
     run(pool).await;
-    let (one, other) = tokio::join!(claim(pool, None), claim(pool, None));
+    let began = begin(pool).await.unwrap();
+    let (one, other) = tokio::join!(
+        claim(pool, None, began, true),
+        claim(pool, None, began, false)
+    );
     let bodies: Vec<String> = [one.unwrap(), other.unwrap()]
         .iter()
         .flatten()

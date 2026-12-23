@@ -18,6 +18,8 @@ use crate::{
 
 pub const NAME: &str = "retention_alerts";
 const CADENCE: Duration = Duration::from_secs(60);
+/// A pass starts no send after this, so the last one ends within the job's 45 seconds.
+const PASS: Duration = Duration::from_secs(35);
 /// How long after its creation an alert may still be sent without a person. No limit
 /// is approved, so the job never stops. A limit must be shorter than the time for
 /// which the receiver remembers an ID.
@@ -92,9 +94,11 @@ async fn deliver(
     matches!(reply, Ok(Some(Reply::Accepted(true))))
 }
 
-/// Send what is due. An alert leaves the queue only when the receiver has it. One
-/// that is older than `limit`, or of unknown age, stays for a person to settle, and
-/// fails every pass.
+/// Send what is due, each alert once. The oldest one and the one that has waited longest
+/// for a try take turns. While the oldest does not get through, the others go on for as
+/// long as they do. An alert leaves the queue only when the receiver has it. One that is
+/// older than `limit`, or of unknown age, stays for a person to settle, and fails every
+/// pass.
 async fn drain<F: Future<Output = bool>>(
     pool: &PgPool,
     limit: Option<Duration>,
@@ -113,18 +117,32 @@ async fn drain<F: Future<Output = bool>>(
             result = Err(ErrorClass::RecoveryRequired);
         }
     }
-    for alert in store::claim(pool, sendable).await.map_err(database)? {
+    let began = store::begin(pool).await.map_err(database)?;
+    let mut oldest = true;
+    let mut blocked = false;
+    while let Some(alert) = store::claim(pool, sendable, began, oldest)
+        .await
+        .map_err(database)?
+    {
         // The signature carries this time, so a pause before the send cannot get a
         // request past the limit and past the receiver.
         let at = now();
+        let mut sent = false;
         if limit.is_some_and(|limit| at >= alert.created_at + limit) {
             result = Err(ErrorClass::RecoveryRequired);
         } else if send(alert.id.clone(), alert.body(), at).await {
-            store::acknowledge(pool, &alert.id)
-                .await
-                .map_err(database)?;
+            sent = true;
+            let deleted = store::acknowledge(pool, &alert.id).await;
+            result = result.and(deleted.map_err(database));
         } else {
             result = result.and(Err(ErrorClass::Rest));
+        }
+        if oldest {
+            blocked = !sent;
+        }
+        oldest = !oldest && !(blocked && sent);
+        if now() >= start + PASS {
+            break;
         }
     }
     result

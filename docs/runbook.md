@@ -314,11 +314,13 @@ the fix then belongs to the on-call engineer, not another redeploy.
 
 #### Alert: job failures
 
-A job failed three completions in a row. The page includes the latest failure
-class when the `two_bot_job_last_error_class` series is available. If it is
-missing (for example, on an older build), the page still fires without a class;
-use sanitized `periodic job failed` logs instead. Error classes are fixed enum
-names, never error text or payloads. Take the first action for the reported class:
+A job failed three completions in a row. For `retention_alerts`, one failed pass
+is enough, because an alert that waits is a review that has not begun. The page
+includes the latest failure class when the `two_bot_job_last_error_class` series
+is available. If it is missing (for example, on an older build), the page still
+fires without a class; use sanitized `periodic job failed` logs instead. Error
+classes are fixed enum names, never error text or payloads. Take the first action
+for the reported class:
 
 | Class | First action |
 |---|---|
@@ -1901,7 +1903,9 @@ First response:
    `retention return not noted` if a server came back. If both are missing, the job
    ran into its timeout. Look for a missing table or grant, a lock, or a database that
    is out of reach.
-3. Repair that. The next run raises the missing alert by itself.
+3. Repair that. The next run raises the missing alert by itself. After
+   `retention return not noted`, restart the bot too. The return is then noted with the
+   time from Discord. Until then every run holds that purge and reports it.
 
 Never delete rows from `retention_purge_checks`, or queue rows that start with
 `returned:`. They are what the next run needs. If the run cannot write to
@@ -1930,7 +1934,7 @@ The routes share only the bot, so each shows when the other fails:
 | What is down | What still shows it |
 | --- | --- |
 | The tables of the webhook alerts | The Worker raises `retention_alert_unrecorded` within about a minute of the run, from the bot's memory. |
-| The webhook receiver | The alert stays in `retention_alerts`. After three failed passes the Worker raises `job_consecutive_failures:retention_alerts`. |
+| The webhook receiver | The alert stays in `retention_alerts`. After the first failed pass the Worker raises `job_consecutive_failures:retention_alerts`. |
 | Everyone behind the receiver | The bot cannot see this. The Worker alert for the purge stays active until the purge is settled. An active alert without a review means that nobody was reached. |
 | The bot or its database | `metrics_scrape_lost`, or `job_consecutive_failures:retention`. |
 | The receiver and Discord | Only the Worker log. A separate alarm must watch it, and none exists. |
@@ -2154,7 +2158,7 @@ stop the bot from sending. Treat both passwords as ones that can change staging.
 | `read_failed` | The command refused or failed. Never treat this as clear. Verify the send lane login as in step 2 below. |
 | `stale_revision`, `dispatch_is_not_current_main`, `dispatch_again` | `main` moved or the run was a re-run. Start a new run. |
 | `target_not_pinned`, `wrong_target` | No database is pinned, or one of the logins is for another one. |
-| `login_not_read_only` | The login can write to the bot's tables, owns something, or belongs to a role other than `two_bot_migrator_ro`. Or the server did not apply the read-only setting. |
+| `login_not_read_only` | The login can write to the bot's tables, can read `retention_alerts` or `retention_purge_checks`, owns something, or belongs to a role other than `two_bot_migrator_ro`. Or the server did not apply the read-only setting. |
 | `not_synthetic` | The bot is in a server that is not declared as a synthetic test server, or staging holds data of one. No server was asked about. If it is a test server that left, declare it and run again. Otherwise find out whose data it is. |
 | `environment_not_protected`, `invalid_api_schema`, `read_client_failed` | The Environment is missing, unreadable or not protected exactly as in step 3 below. |
 
@@ -3379,8 +3383,10 @@ not from when the bot heard of it.
 
 If the queue refuses that write, the return deletes its row and says the same in
 `retention_purge_checks`. The row there is `finished`, and its `due_at` is `-infinity`
-for a late return and `infinity` for one in time. Only if that fails too, the return
-deletes its queue row without a word and logs `retention return not noted`.
+for a late return and `infinity` for one in time. If that fails too, the queue row stays
+as it is, because nothing else would show the breach, and the log has
+`retention return not noted`. No run purges a server while the bot is in it. Each run
+holds the purge, raises its alert and keeps the row. The next start of the bot cancels it.
 
 Execute runs never overlap, not even in two processes. The second one waits until the
 first has ended. If the first one's process hangs, the database lets the next run start
@@ -3389,15 +3395,16 @@ after three minutes.
 In an alert, `guild_purges_unconfirmed` also counts a purge when nobody can tell whether
 it met its deadline. Its 72 hours are over by then and it is gone, but no run and no
 return said when. The bot stopped right after it finished, or an older build purged or
-cancelled it, or the return could leave no word. An answer that was lost counts there
-too.
+cancelled it. An answer that was lost counts there too.
 
-One case raises none: no run ever wrote the purge down, and the return could leave no
-word in either table. Only the Worker alert `retention_alert_unrecorded` and the log line show it.
+One case raises none: an older build cancelled a late purge that no run of this build had
+written down.
 
-The job looks for alerts every minute. It repeats each one every minute until the
-receiver accepts it, and then deletes the row. A pass sends at most four, the longest
-waiting first. It holds no database lock while it waits for the receiver.
+The job looks for alerts every minute. A pass tries each waiting alert once and deletes it
+when the receiver accepts it. The oldest one and the one that has waited longest for a try
+take turns. While the oldest does not get through, the others go on for as long as they do.
+After 35 seconds the rest waits for the next pass. The job holds no database lock while it
+waits for the receiver.
 
 ```json
 {"guild_purges_unconfirmed":1,"guild_purges_overdue":2}

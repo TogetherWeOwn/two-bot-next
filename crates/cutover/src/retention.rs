@@ -1573,21 +1573,26 @@ pub async fn cancel_guild_purge(
         Ok(cancelled) => return Ok(cancelled),
         Err(error) => error,
     };
-    // Nothing may stand in the way of the return, so go without the trace.
-    let deleted = sqlx::query("DELETE FROM retention_guild_purge_queue WHERE guild_id = $1")
+    let queued = sqlx::query("SELECT 1 FROM retention_guild_purge_queue WHERE guild_id = $1")
         .bind(guild_id)
-        .execute(pool)
+        .fetch_optional(pool)
         .await?
-        .rows_affected()
-        > 0;
-    if deleted {
+        .is_some();
+    let code = error.as_database_error().and_then(|error| error.code());
+    if queued && code.as_deref() == Some("42501") {
+        // The gateway holds its cursor for a missing grant.
+        return Err(error);
+    }
+    if queued {
+        // The row is all that shows a breach, so it stays. The run holds and reports it
+        // while the bot is in the server, and the next `GUILD_CREATE` cancels it.
         two_bot_core::metrics::global().set_retention_alert_unrecorded(true);
         tracing::warn!(
             cause = db_cause(&error),
-            "retention return not noted, the server is kept"
+            "retention return not noted, the purge stays queued and is held"
         );
     }
-    Ok(deleted)
+    Ok(false)
 }
 
 /// Whether the deadline had passed when the server came back.
