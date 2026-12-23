@@ -57,9 +57,8 @@ async fn deletion_waits_for_a_message_on_its_way(leaves: bool, path: Path) {
     let result = bounded(async {
         let seq = if leaves { 3 } else { 2 };
         if leaves {
-            let known = vec![fact(EventType::MemberJoin, MEMBER, JOINED_AT)];
-            bench.store_dispatch(2, known, None).await;
-            bench.store_leave(seq, MEMBER, RECEIPT_AT).await;
+            bench.store_welcomed_join(2, MEMBER, JOINED_AT).await;
+            bench.store_leave(seq, MEMBER, JOINED_AT + 1000).await;
         } else {
             bench.store_join(seq, MEMBER, JOINED_AT, RECEIPT_AT).await;
             bench.world().here.insert(MEMBER, JOINED_AT);
@@ -307,6 +306,7 @@ async fn onboarding_queue_requested_deletion_beside_a_full_queue() {
             for seq in 34..=37 {
                 assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
             }
+            saved(&bench, 38 + start).await;
             runner.stop().await;
         }
         let mut here = [queued, vec![other]].concat();

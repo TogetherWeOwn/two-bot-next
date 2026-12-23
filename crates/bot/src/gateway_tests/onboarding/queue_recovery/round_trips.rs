@@ -215,12 +215,17 @@ async fn onboarding_queue_round_trip_ends_the_proof_of_a_queued_goodbye() {
     }
 }
 
-/// Without a deletion a goodbye needs no proof.
+/// The record that comes back does not say whether the member opted out since.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_round_trip_keeps_a_goodbye_that_needs_no_proof() {
+async fn onboarding_queue_round_trip_without_a_deletion_ends_the_proof_too() {
+    let mut sent = vec![];
     for kind in [Kind::Archive, Kind::RollbackExport] {
-        let sent = goodbyes_after_a_round_trip(kind, false, Meanwhile::Nothing).await;
-        assert_eq!(sent, 1, "{kind:?}");
+        for meanwhile in [Meanwhile::Nothing, Meanwhile::OptedOutAndBackIn] {
+            if goodbyes_after_a_round_trip(kind, false, meanwhile).await > 0 {
+                sent.push(format!("{kind:?} {meanwhile:?}"));
+            }
+        }
     }
+    assert!(sent.is_empty(), "goodbyes without proof: {sent:?}");
 }

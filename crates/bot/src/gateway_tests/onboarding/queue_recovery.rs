@@ -200,25 +200,44 @@ impl Bench {
             events,
             ..Default::default()
         };
+        self.store_facts(seq, facts, job).await;
+    }
+
+    /// A join with a time that Discord gave, whose welcome is done. The bot misses
+    /// nothing after it, so the stay is proven.
+    async fn store_welcomed_join(&self, seq: u64, member: u64, joined_at: i64) {
+        self.store_join(seq, member, joined_at, joined_at).await;
+        sqlx::query(
+            "UPDATE gateway_onboarding_jobs SET state = 'completed', payload = NULL
+             WHERE seq = $1",
+        )
+        .bind(seq as i64)
+        .execute(self.db.pool())
+        .await
+        .unwrap();
+    }
+
+    async fn store_facts(&self, seq: u64, facts: FunnelBatch, job: Option<GatewayJob>) {
         self.store()
             .commit_dispatch_with_job(&checkpoint(SESSION, seq, "ws://127.0.0.1:1"), facts, job)
             .await
             .unwrap();
     }
 
-    /// A join as versions before stored join times wrote it: the job does not
-    /// say which stay it is for.
+    /// A proven join with its welcome. As in versions before stored join times,
+    /// the job does not say which stay it is for.
     async fn store_join(&self, seq: u64, member: u64, joined_at: i64, received_at: i64) {
         let job = GatewayJob {
             payload: welcome(member).durable_payload().unwrap(),
             occurred_at_ms: received_at,
         };
-        self.store_dispatch(
-            seq,
-            vec![fact(EventType::MemberJoin, member, joined_at)],
-            Some(job),
-        )
-        .await;
+        let join = fact(EventType::MemberJoin, member, joined_at);
+        let facts = FunnelBatch {
+            discord_join: Some((member, join.occurred_at.clone())),
+            events: vec![join],
+            ..Default::default()
+        };
+        self.store_facts(seq, facts, Some(job)).await;
     }
 
     async fn store_leave(&self, seq: u64, member: u64, received_at: i64) {

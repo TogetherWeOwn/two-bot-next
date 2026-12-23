@@ -246,11 +246,11 @@ async fn onboarding_queue_unreadable_request_sends_nothing_and_keeps_the_job() {
 }
 
 /// The member accepts the rules, or `pending` says that they still have to.
-fn rules(seq: u64, pending: bool) -> Value {
+pub(super) fn rules(seq: u64, pending: bool, joined_at: i64) -> Value {
     json!({"op":0,"s":seq,"t":"GUILD_MEMBER_UPDATE","d":{
         "guild_id":server().to_string(),
         "user":{"id":MEMBER.to_string(),"username":"mock-member","discriminator":"0","bot":false},
-        "roles":[],"pending":pending,"joined_at":joined_at_wire(JOINED_AT)
+        "roles":[],"pending":pending,"joined_at":joined_at_wire(joined_at)
     }})
 }
 
@@ -260,8 +260,8 @@ fn rules(seq: u64, pending: bool) -> Value {
 async fn only_a_new_join_brings_messages(bench: &Bench, ws: &GatewayFixture) {
     opens_the_picker(bench).await;
     let seq = bench.sequence().await;
-    ws.send(rules(seq + 1, true)).await;
-    ws.send(rules(seq + 2, false)).await;
+    ws.send(rules(seq + 1, true, JOINED_AT)).await;
+    ws.send(rules(seq + 2, false, JOINED_AT)).await;
     assert_eq!(bench.settled(seq + 2).await, ("completed".into(), 1));
     let prompted = bench.recorded(EVENT_ONBOARDING_PROMPTED).await;
     opens_the_picker(bench).await;
@@ -384,7 +384,7 @@ fn picker_request(from_start: bool) -> OnboardingJob {
 }
 
 /// The start channel exists only in production and in staging.
-async fn opens_the_picker(bench: &Bench) {
+pub(super) async fn opens_the_picker(bench: &Bench) {
     let executor = ActionExecutor::with_proxy(TOKEN.into(), Some(bench.mock.origin())).unwrap();
     let runtime = bench.runtime(executor);
     let replies = || {

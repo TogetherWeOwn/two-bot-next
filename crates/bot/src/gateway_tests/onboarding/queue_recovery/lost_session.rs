@@ -3,10 +3,14 @@
 
 use two_bot_core::funnel::now_millis_for_test;
 
+use super::erasure::{opens_the_picker, rules};
 use super::restart::{delete_member, joins, leaves, next_start_sends_nothing_more, saved};
 use super::*;
 
 const NEXT_SESSION: &str = "next-session";
+/// Discord has sent join times this far apart for one join.
+const WITHIN_A_SECOND: i64 = 400;
+const A_MINUTE: i64 = 60_000;
 
 /// What became of the session in which the bot recorded the join.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -123,15 +127,52 @@ pub(super) async fn start_after(bench: &Bench, missed: &[Value]) -> (GatewayFixt
     (ws, runner)
 }
 
-/// A member joins after a deletion, with a time from Discord. The session ends.
-/// If `rejoins`, the member leaves and joins again before the next one, and the
-/// bot hears nothing of it. Then the bot sees the member leave. Returns what
+/// The session of the running bot ends. The member may be in another stay by then,
+/// and the bot hears nothing of it. The next session lists them if `listed`.
+async fn change_session(
+    bench: &Bench,
+    session: Session,
+    (old, runner): (&GatewayFixture, Runner),
+    next: &mut GatewayFixture,
+    here_since: i64,
+    listed: bool,
+) -> Runner {
+    let running = if session == Session::Refused {
+        Some(runner)
+    } else {
+        runner.stop().await;
+        None
+    };
+    bench.world().here.insert(MEMBER, here_since);
+    let runner = if let Some(runner) = running {
+        old.send(json!({"op":9,"d":false})).await;
+        runner
+    } else {
+        if session == Session::TooOld {
+            wait_too_long(bench).await;
+        }
+        run(bench, &next.mock.url, &next.mock.url).await
+    };
+    let op = next.mock.authentication().await["op"].clone();
+    if session == Session::Resumed {
+        assert_eq!(op, 6);
+    } else {
+        assert_eq!(op, 2);
+        begin_the_next_session(bench, next, listed.then_some(here_since)).await;
+    }
+    runner
+}
+
+/// A member joins, with a time from Discord, and the session ends. If `rejoins`,
+/// they are in another stay by then. Then the bot sees them leave. Returns what
 /// the bot had to go on, and the goodbyes that Discord got.
-async fn leave_after(session: Session, rejoins: bool, listed: bool) -> Value {
+async fn leave_after(session: Session, rejoins: bool, listed: bool, deleted: bool) -> Value {
     let bench = Bench::new().await;
     let mut seen = Value::Null;
     let result = bounded(async {
-        delete_member(&bench, "400000000000000000").await;
+        if deleted {
+            delete_member(&bench, "400000000000000000").await;
+        }
         let first = now_millis_for_test() + 1;
         bench.world().here.insert(MEMBER, first);
         let (mut old, mut next) = (gateway(true).await, gateway(true).await);
@@ -139,35 +180,9 @@ async fn leave_after(session: Session, rejoins: bool, listed: bool) -> Value {
         assert_eq!(old.mock.authentication().await["op"], 6);
         old.send(join(2, MEMBER, first)).await;
         assert_eq!(bench.settled(2).await, ("completed".into(), 1));
-
-        let running = if session == Session::Refused {
-            Some(runner)
-        } else {
-            runner.stop().await;
-            None
-        };
-        let mut latest = first;
-        if rejoins {
-            latest = now_millis_for_test();
-            assert!(latest > first);
-            bench.world().here.insert(MEMBER, latest);
-        }
-        let runner = if let Some(runner) = running {
-            old.send(json!({"op":9,"d":false})).await;
-            runner
-        } else {
-            if session == Session::TooOld {
-                wait_too_long(&bench).await;
-            }
-            run(&bench, &next.mock.url, &next.mock.url).await
-        };
-        let op = next.mock.authentication().await["op"].clone();
-        if session == Session::Resumed {
-            assert_eq!(op, 6);
-        } else {
-            assert_eq!(op, 2);
-            begin_the_next_session(&bench, &next, listed.then_some(latest)).await;
-        }
+        let latest = if rejoins { first + A_MINUTE } else { first };
+        let runner = (&old, runner);
+        let runner = change_session(&bench, session, runner, &mut next, latest, listed).await;
 
         let cache = runner.pipeline.cache();
         let memory = cache
@@ -207,9 +222,9 @@ async fn leave_after(session: Session, rejoins: bool, listed: bool) -> Value {
 
 /// Whether the member stayed or came back unseen, the bot sees the same. So it
 /// sends nothing.
-async fn a_lost_session_ends_the_proof(session: Session) {
-    let stayed = leave_after(session, false, false).await;
-    let rejoined = leave_after(session, true, false).await;
+async fn a_lost_session_ends_the_proof(session: Session, deleted: bool) {
+    let stayed = leave_after(session, false, false, deleted).await;
+    let rejoined = leave_after(session, true, false, deleted).await;
     assert_eq!(rejoined, stayed, "{session:?}");
     assert_eq!(rejoined["record"]["joined_at"], "first join");
     assert_eq!(rejoined["memory"], Value::Null, "{session:?}");
@@ -219,33 +234,250 @@ async fn a_lost_session_ends_the_proof(session: Session) {
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_resumed_session_keeps_the_proof() {
-    let seen = leave_after(Session::Resumed, false, false).await;
-    assert_eq!(seen["memory"], Value::Null);
-    assert_eq!(seen["goodbyes"], 1);
+    for deleted in [false, true] {
+        let seen = leave_after(Session::Resumed, false, false, deleted).await;
+        assert_eq!(seen["memory"], Value::Null);
+        assert_eq!(seen["goodbyes"], 1, "deleted: {deleted}");
+    }
 }
 
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_session_too_old_to_resume_ends_the_proof() {
-    a_lost_session_ends_the_proof(Session::TooOld).await;
+    a_lost_session_ends_the_proof(Session::TooOld, true).await;
 }
 
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_session_that_discord_refuses_ends_the_proof() {
-    a_lost_session_ends_the_proof(Session::Refused).await;
+    a_lost_session_ends_the_proof(Session::Refused, true).await;
 }
 
-/// Then the bot knows the stay that ends, and does not need the record.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
-async fn onboarding_queue_member_listed_in_the_next_session_gets_a_goodbye() {
+async fn onboarding_queue_lost_session_without_a_deletion_ends_the_proof_too() {
     for session in [Session::TooOld, Session::Refused] {
-        let seen = leave_after(session, true, true).await;
-        assert_eq!(seen["memory"], "latest join", "{session:?}");
-        assert_eq!(seen["record"]["joined_at"], "first join", "{session:?}");
-        assert_eq!(seen["goodbyes"], 1, "{session:?}");
+        a_lost_session_ends_the_proof(session, false).await;
     }
+}
+
+/// The member list of the next session says since when they are here. It does not
+/// say that the bot saw them join, or that they never opted out since.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_member_list_of_the_next_session_proves_no_stay() {
+    let mut sent = vec![];
+    for session in [Session::TooOld, Session::Refused] {
+        for (rejoins, listed_since) in [(false, "first join"), (true, "latest join")] {
+            for deleted in [false, true] {
+                let seen = leave_after(session, rejoins, true, deleted).await;
+                assert_eq!(seen["memory"], listed_since, "{session:?}");
+                assert_eq!(seen["record"]["joined_at"], "first join", "{session:?}");
+                if seen["goodbyes"] != 0 {
+                    sent.push(format!("{session:?} {listed_since} deleted: {deleted}"));
+                }
+            }
+        }
+    }
+    assert!(sent.is_empty(), "goodbyes without proof: {sent:#?}");
+}
+
+/// The bot saw the member join and missed that they left and came back. In the
+/// next session they use the picker, accept the rules and leave. Then they join
+/// once more, and the bot sees that stay. Returns the welcomes and goodbyes of the
+/// stay that the bot did not see begin.
+async fn sent_after_an_unseen_rejoin(
+    session: Session,
+    later: i64,
+    listed: bool,
+    deleted: bool,
+) -> (usize, usize) {
+    let bench = Bench::new().await;
+    let mut unseen = (0, 0);
+    let result = bounded(async {
+        if deleted {
+            delete_member(&bench, "400000000000000000").await;
+        }
+        let first = now_millis_for_test() + 1;
+        bench.world().here.insert(MEMBER, first);
+        let (mut old, mut ws) = (gateway(true).await, gateway(true).await);
+        let runner = run(&bench, &old.mock.url, &ws.mock.url).await;
+        assert_eq!(old.mock.authentication().await["op"], 6);
+        let mut joined = join(2, MEMBER, first);
+        joined["d"]["pending"] = true.into();
+        old.send(joined).await;
+        assert_eq!(bench.settled(2).await, ("completed".into(), 1));
+        let latest = first + later;
+        let runner = (&old, runner);
+        let runner = change_session(&bench, session, runner, &mut ws, latest, listed).await;
+
+        opens_the_picker(&bench).await;
+        ws.send(rules(3, true, latest)).await;
+        ws.send(rules(4, false, latest)).await;
+        // The bot notices the accepted rules only of a member who was listed.
+        saved(&bench, 4).await;
+        if listed {
+            assert_eq!(bench.settled(4).await, ("completed".into(), 1));
+        }
+        opens_the_picker(&bench).await;
+        let goodbyes = leaves(&bench, &ws).await;
+        let welcomes = bench.welcomed().len();
+        unseen = (welcomes, goodbyes);
+
+        joins(&bench, &ws).await;
+        assert_eq!(leaves(&bench, &ws).await, goodbyes + 1, "one goodbye");
+        assert_eq!(bench.welcomed().len(), welcomes + 1, "one welcome");
+        runner.stop().await;
+        next_start_sends_nothing_more(&bench).await;
+        assert_eq!(bench.welcomed().len(), welcomes + 1);
+    })
+    .await;
+    bench.finish(result).await;
+    unseen
+}
+
+async fn unseen_rejoin_sends_nothing(session: Session) {
+    let mut sent = vec![];
+    for later in [WITHIN_A_SECOND, A_MINUTE] {
+        for listed in [false, true] {
+            for deleted in [false, true] {
+                let case = sent_after_an_unseen_rejoin(session, later, listed, deleted).await;
+                if case != (0, 0) {
+                    sent.push(format!(
+                        "{later} ms later, listed: {listed}, deleted: {deleted}, sent: {case:?}"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(sent.is_empty(), "welcomes and goodbyes: {sent:#?}");
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_unseen_rejoin_before_an_expired_session_sends_nothing() {
+    unseen_rejoin_sends_nothing(Session::TooOld).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_unseen_rejoin_before_a_refused_session_sends_nothing() {
+    unseen_rejoin_sends_nothing(Session::Refused).await;
+}
+
+/// What Discord says about the member when their queued welcome is due.
+#[derive(Clone, Copy, Debug)]
+enum Answer {
+    SameJoin,
+    WithinASecond,
+    AMinuteLater,
+    NoTime,
+}
+
+/// Discord refuses the welcome, and the bot stops. The next start works the queue
+/// down. Returns how many more welcomes Discord gets.
+async fn welcomes_from_the_queue(session: Session, answer: Answer, deleted: bool) -> usize {
+    let bench = Bench::new().await;
+    let mut sent = 0;
+    let result = bounded(async {
+        if deleted {
+            delete_member(&bench, "400000000000000000").await;
+        }
+        let first = now_millis_for_test() + 1;
+        bench.world().here.insert(MEMBER, first);
+        bench.world().refuse_posts = true;
+        let (ws, runner) = bench.start().await;
+        ws.send(join(2, MEMBER, first)).await;
+        let reason = failure(runner).await;
+        assert!(
+            reason.contains("onboarding worker failed (discord)"),
+            "{reason}"
+        );
+        drop(ws);
+        let refused = bench.welcomed().len();
+        assert_eq!(refused, 1);
+
+        let here_since = match answer {
+            Answer::SameJoin | Answer::NoTime => first,
+            Answer::WithinASecond => first + WITHIN_A_SECOND,
+            Answer::AMinuteLater => first + A_MINUTE,
+        };
+        {
+            let mut world = bench.world();
+            world.refuse_posts = false;
+            world.hide_join_times = matches!(answer, Answer::NoTime);
+            world.here.insert(MEMBER, here_since);
+        }
+        if session == Session::TooOld {
+            wait_too_long(&bench).await;
+        }
+        let (mut saved_session, mut next) = (gateway(true).await, gateway(true).await);
+        let runner = run(&bench, &saved_session.mock.url, &next.mock.url).await;
+        if session == Session::TooOld {
+            assert_eq!(next.mock.authentication().await["op"], 2);
+        } else {
+            assert_eq!(saved_session.mock.authentication().await["op"], 6);
+        }
+        if session == Session::Refused {
+            saved_session.send(json!({"op":9,"d":false})).await;
+            assert_eq!(next.mock.authentication().await["op"], 2);
+        }
+        if session == Session::Resumed {
+            saved_session.send(resumed(3)).await;
+        } else {
+            begin_the_next_session(&bench, &next, None).await;
+        }
+        assert_eq!(bench.settled(2).await, ("completed".into(), 2));
+        sent = bench.welcomed().len() - refused;
+        assert_eq!(bench.recorded(EVENT_ONBOARDING_PROMPTED).await.len(), sent);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+    sent
+}
+
+/// The queue still does its work after a lost session. Discord's own join time
+/// says that the member is in the stay that the bot saw begin.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_queued_welcome_survives_a_lost_session() {
+    for session in [Session::Resumed, Session::TooOld, Session::Refused] {
+        for deleted in [false, true] {
+            let sent = welcomes_from_the_queue(session, Answer::SameJoin, deleted).await;
+            assert_eq!(sent, 1, "{session:?} deleted: {deleted}");
+        }
+    }
+}
+
+/// While the bot misses nothing, the record says which stay it is.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_queued_welcome_of_a_proven_stay_allows_for_an_odd_time() {
+    for (answer, due) in [
+        (Answer::WithinASecond, 1),
+        (Answer::NoTime, 1),
+        (Answer::AMinuteLater, 0),
+    ] {
+        let sent = welcomes_from_the_queue(Session::Resumed, answer, false).await;
+        assert_eq!(sent, due, "{answer:?}");
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_queued_welcome_after_a_lost_session_needs_the_same_join_time() {
+    let mut sent = vec![];
+    for session in [Session::TooOld, Session::Refused] {
+        for answer in [Answer::WithinASecond, Answer::AMinuteLater, Answer::NoTime] {
+            for deleted in [false, true] {
+                if welcomes_from_the_queue(session, answer, deleted).await > 0 {
+                    sent.push(format!("{session:?} {answer:?} deleted: {deleted}"));
+                }
+            }
+        }
+    }
+    assert!(sent.is_empty(), "welcomes without proof: {sent:#?}");
 }
 
 /// The first restart loses the session. The second one resumes the next

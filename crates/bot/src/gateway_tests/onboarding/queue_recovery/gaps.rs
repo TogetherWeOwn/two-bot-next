@@ -54,11 +54,13 @@ async fn miss_events(bench: &Bench, ws: &GatewayFixture, gap: Gap) -> u64 {
 
 /// If the bot `restarts` during the stay, only the record can prove it, else
 /// also its memory.
-async fn goodbyes_after_a_gap(gap: Gap, restarts: bool) -> usize {
+async fn goodbyes_after_a_gap(gap: Gap, deleted: bool, restarts: bool) -> usize {
     let bench = Bench::new().await;
     let mut sent = 0;
     let result = bounded(async {
-        delete_member(&bench, "400000000000000000").await;
+        if deleted {
+            delete_member(&bench, "400000000000000000").await;
+        }
         let (mut ws, mut runner) = bench.start().await;
         joins(&bench, &ws).await;
         if restarts {
@@ -86,7 +88,7 @@ async fn onboarding_queue_gap_ends_what_the_bot_remembers() {
         Gap::BeforeAPresenceUpdate,
         Gap::BeforeTheLeave,
     ] {
-        assert_eq!(goodbyes_after_a_gap(gap, false).await, 0, "{gap:?}");
+        assert_eq!(goodbyes_after_a_gap(gap, true, false).await, 0, "{gap:?}");
     }
 }
 
@@ -98,7 +100,7 @@ async fn onboarding_queue_gap_ends_the_recorded_proof() {
         Gap::BeforeAPresenceUpdate,
         Gap::BeforeTheLeave,
     ] {
-        assert_eq!(goodbyes_after_a_gap(gap, true).await, 0, "{gap:?}");
+        assert_eq!(goodbyes_after_a_gap(gap, true, true).await, 0, "{gap:?}");
     }
 }
 
@@ -106,9 +108,28 @@ async fn onboarding_queue_gap_ends_the_recorded_proof() {
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_server_outage_ends_the_proof() {
     for restarts in [false, true] {
-        let sent = goodbyes_after_a_gap(Gap::Outage, restarts).await;
+        let sent = goodbyes_after_a_gap(Gap::Outage, true, restarts).await;
         assert_eq!(sent, 0, "{restarts}");
     }
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_gap_without_a_deletion_ends_the_proof_too() {
+    let mut sent = vec![];
+    for gap in [
+        Gap::BeforeAnotherEvent,
+        Gap::BeforeAPresenceUpdate,
+        Gap::BeforeTheLeave,
+        Gap::Outage,
+    ] {
+        for restarts in [false, true] {
+            if goodbyes_after_a_gap(gap, false, restarts).await > 0 {
+                sent.push(format!("{gap:?}, restarts: {restarts}"));
+            }
+        }
+    }
+    assert!(sent.is_empty(), "goodbyes without proof: {sent:?}");
 }
 
 /// The bot stops between the gap and the leave, so the gap has to be on record.

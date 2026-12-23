@@ -106,8 +106,7 @@ async fn onboarding_queue_goodbye_without_a_member_is_not_sent() {
         .await
         .unwrap();
         bench.store_join(4, MEMBER, REJOINED_AT, LATE).await;
-        let other = vec![fact(EventType::MemberJoin, MEMBER + 1, JOINED_AT)];
-        bench.store_dispatch(5, other, None).await;
+        bench.store_welcomed_join(5, MEMBER + 1, JOINED_AT).await;
         bench.store_leave(6, MEMBER + 1, LATE).await;
         bench.world().here.insert(MEMBER, REJOINED_AT);
 
@@ -125,14 +124,14 @@ async fn onboarding_queue_goodbye_without_a_member_is_not_sent() {
     bench.finish(result).await;
 }
 
-/// Discord leaves the join time out. What the bot recorded has to do, and a job
-/// with nothing recorded about it proves nothing.
+/// Discord leaves the join time out. Then only a proven join tells which stay the
+/// member is in.
 #[tokio::test]
 #[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
 async fn onboarding_queue_old_welcome_without_any_join_time_needs_a_record() {
     let bench = Bench::new().await;
     let result = bounded(async {
-        let (current, ended, unknown) = (MEMBER, MEMBER + 1, MEMBER + 2);
+        let (current, ended, unknown, unproven) = (MEMBER, MEMBER + 1, MEMBER + 2, MEMBER + 3);
         bench.store_join(2, current, JOINED_AT, RECEIPT_AT).await;
         bench.store_join(3, ended, JOINED_AT, RECEIPT_AT).await;
         bench.store_leave(4, ended, RECEIPT_AT).await;
@@ -141,13 +140,20 @@ async fn onboarding_queue_old_welcome_without_any_join_time_needs_a_record() {
             occurred_at_ms: RECEIPT_AT,
         };
         bench.store_dispatch(5, vec![], Some(job)).await;
+        let recorded = vec![fact(EventType::MemberJoin, unproven, JOINED_AT)];
+        let job = GatewayJob {
+            payload: welcome(unproven).durable_payload().unwrap(),
+            occurred_at_ms: RECEIPT_AT,
+        };
+        bench.store_dispatch(6, recorded, Some(job)).await;
         bench.world().hide_join_times = true;
-        for member in [current, ended, unknown] {
+        bench.world().here.insert(current, JOINED_AT);
+        for member in [ended, unknown, unproven] {
             bench.world().here.insert(member, REJOINED_AT);
         }
         let (ws, runner) = bench.start().await;
-        ws.send(resumed(6)).await;
-        for seq in 2..=5 {
+        ws.send(resumed(7)).await;
+        for seq in 2..=6 {
             assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
         }
         assert_eq!(bench.welcomed(), [current]);
@@ -217,6 +223,41 @@ async fn onboarding_queue_goodbye_is_only_for_members_who_stayed_away() {
         ws.send(join(9, back, REJOINED_AT)).await;
         assert_eq!(bench.settled(9).await, ("completed".into(), 1));
         assert_eq!(bench.welcomed(), [back, away, lagging, back]);
+        runner.stop().await;
+    })
+    .await;
+    bench.finish(result).await;
+}
+
+/// The member left, and Discord still finds them. Only the exact join time of the
+/// stay that ended says that they are not back.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_goodbye_is_not_sent_while_the_member_may_be_back() {
+    let bench = Bench::new().await;
+    let result = bounded(async {
+        for (seq, member, since) in [
+            (2, MEMBER, JOINED_AT + 400),
+            (3, MEMBER + 1, JOINED_AT + 400),
+            (4, MEMBER + 2, JOINED_AT),
+        ] {
+            bench.store_welcomed_join(seq, member, JOINED_AT).await;
+            bench.world().here.insert(member, since);
+        }
+        let (ws, runner) = bench.start().await;
+        let mut sent = vec![];
+        for (seq, member, hidden) in [
+            (5, MEMBER, false),
+            (6, MEMBER + 1, true),
+            (7, MEMBER + 2, false),
+        ] {
+            bench.world().hide_join_times = hidden;
+            let before = bench.goodbyes();
+            ws.send(left(seq, member)).await;
+            assert_eq!(bench.settled(seq).await, ("completed".into(), 1));
+            sent.push(bench.goodbyes() - before);
+        }
+        assert_eq!(sent, [0, 0, 1], "another time, no time, the same time");
         runner.stop().await;
     })
     .await;

@@ -1,12 +1,12 @@
-//! Two leaves of one member after a completed deletion, close together or out
-//! of order. Only the leave that ended the proven stay may bring a goodbye.
+//! Two leaves of one member, close together or out of order. Only the leave that
+//! ended the proven stay on record may bring a goodbye.
 
 use twilight_gateway::{Event, EventTypeFlags};
 use two_bot_core::funnel::{format_iso_millis, now_millis_for_test};
 use two_bot_cutover::db::{record_event, FunnelWrite};
 use two_bot_discord::MessageEligibility;
 
-use super::restart::{delete_member, next_start_sends_nothing_more};
+use super::restart::{delete_member, next_start_sends_nothing_more, saved};
 use super::*;
 
 /// Store a leave with its goodbye, which says this name.
@@ -27,24 +27,8 @@ async fn store_goodbye(bench: &Bench, seq: u64, name: &str, at: i64) {
     bench.store_dispatch(seq, leave, Some(job)).await;
 }
 
-/// Store a join with its welcome. Discord gave the time.
 async fn store_dated_join(bench: &Bench, seq: u64, at: i64) {
-    let join = fact(EventType::MemberJoin, MEMBER, at);
-    let facts = FunnelBatch {
-        discord_join: Some((MEMBER, join.occurred_at.clone())),
-        events: vec![join],
-        ..Default::default()
-    };
-    let job = GatewayJob {
-        payload: welcome(MEMBER).durable_payload().unwrap(),
-        occurred_at_ms: at + 1,
-    };
-    let session = checkpoint(SESSION, seq, "ws://127.0.0.1:1");
-    bench
-        .store()
-        .commit_dispatch_with_job(&session, facts, Some(job))
-        .await
-        .unwrap();
+    bench.store_join(seq, MEMBER, at, at + 1).await;
 }
 
 /// The bot starts and works the stored queue down. Returns who the goodbyes
@@ -56,6 +40,7 @@ async fn names_after_a_start(bench: &Bench) -> Vec<String> {
     for seq in 2..=last {
         assert_eq!(bench.settled(seq).await.0, "completed");
     }
+    saved(bench, last + 1).await;
     runner.stop().await;
     next_start_sends_nothing_more(bench).await;
     posts(&bench.mock)
@@ -193,5 +178,28 @@ async fn onboarding_queue_second_leave_at_the_same_time_proves_nothing() {
     for second in [Second::RejoinThenLeave, Second::RejoinThenImport] {
         let names = names_after_two_leaves_at_the_same_time(second).await;
         assert!(names.is_empty(), "{second:?}: {names:?}");
+    }
+}
+
+/// The first goodbye still waits when the member joins and leaves again. They may
+/// have opted out and in again in between, and then the record looks the same.
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_next_stay_does_not_wake_the_goodbye_of_an_older_one() {
+    for opts_out in [false, true] {
+        let bench = Bench::new().await;
+        let result = bounded(async {
+            store_dated_join(&bench, 2, JOINED_AT).await;
+            store_goodbye(&bench, 3, "firststay", JOINED_AT + 1000).await;
+            if opts_out {
+                bench.opt_out_and_back_in(MEMBER).await;
+            }
+            store_dated_join(&bench, 4, REJOINED_AT).await;
+            store_goodbye(&bench, 5, "secondstay", REJOINED_AT + 1000).await;
+            let names = names_after_a_start(&bench).await;
+            assert_eq!(names, ["secondstay"], "opts out: {opts_out}");
+        })
+        .await;
+        bench.finish(result).await;
     }
 }

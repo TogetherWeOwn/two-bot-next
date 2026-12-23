@@ -1,6 +1,6 @@
-//! A goodbye after a completed deletion needs proof that the bot saw the whole
-//! stay and that it began after the deletion. A restart empties the bot's
-//! memory, so then only the member's record can give that proof.
+//! A goodbye needs proof that the bot saw the whole stay. After a completed
+//! deletion the stay also has to begin after that. A restart empties the bot's
+//! memory, so only the member's record can give that proof.
 
 use two_bot_core::funnel::now_millis_for_test;
 use two_bot_cutover::deletion_intake::request_member_deletion;
@@ -69,9 +69,16 @@ pub(super) async fn next_start_sends_nothing_more(bench: &Bench) {
 }
 
 async fn goodbyes_after_a_deletion(stay: Join, restarts: bool, due: usize) {
+    assert_eq!(goodbyes_of_a_stay(stay, true, restarts).await, due);
+}
+
+async fn goodbyes_of_a_stay(stay: Join, deleted: bool, restarts: bool) -> usize {
     let bench = Bench::new().await;
+    let mut sent = 0;
     let result = bounded(async {
-        delete_member(&bench, "400000000000000000").await;
+        if deleted {
+            delete_member(&bench, "400000000000000000").await;
+        }
         let joined_at = match stay {
             Join::BeforeTheDeletion => JOINED_AT,
             _ => now_millis_for_test() + 1,
@@ -101,12 +108,13 @@ async fn goodbyes_after_a_deletion(stay: Join, restarts: bool, due: usize) {
             }
             (ws, runner) = bench.start().await;
         }
-        assert_eq!(leaves(&bench, &ws).await, due);
+        sent = leaves(&bench, &ws).await;
         runner.stop().await;
         next_start_sends_nothing_more(&bench).await;
     })
     .await;
     bench.finish(result).await;
+    sent
 }
 
 #[tokio::test]
@@ -149,6 +157,33 @@ async fn onboarding_queue_goodbye_after_a_deletion_needs_a_recorded_join() {
     goodbyes_after_a_deletion(Join::Missed, true, 0).await;
 }
 
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_goodbye_without_a_deletion_needs_a_proven_join_too() {
+    let mut sent = vec![];
+    for (stay, name) in [
+        (Join::WithoutATime, "a join without a time"),
+        (Join::WithoutProof, "a record without proof"),
+        (Join::Missed, "no join"),
+    ] {
+        for restarts in [false, true] {
+            if goodbyes_of_a_stay(stay, false, restarts).await > 0 {
+                sent.push(format!("{name}, restarts: {restarts}"));
+            }
+        }
+    }
+    assert!(sent.is_empty(), "goodbyes without proof: {sent:?}");
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_proven_stay_without_a_deletion_gets_its_goodbye() {
+    for restarts in [false, true] {
+        let sent = goodbyes_of_a_stay(Join::AfterTheDeletion, false, restarts).await;
+        assert_eq!(sent, 1, "restarts: {restarts}");
+    }
+}
+
 /// The member joins and leaves twice after the deletion, and the bot restarts
 /// in both stays.
 #[tokio::test]
@@ -185,9 +220,17 @@ enum Meanwhile {
 }
 
 async fn proof_ends(meanwhile: Meanwhile, restarts: bool) {
+    let sent = goodbyes_after(meanwhile, true, restarts).await;
+    assert_eq!(sent, 0, "{meanwhile:?} {restarts}");
+}
+
+async fn goodbyes_after(meanwhile: Meanwhile, deleted: bool, restarts: bool) -> usize {
     let bench = Bench::new().await;
+    let mut sent = 0;
     let result = bounded(async {
-        delete_member(&bench, "400000000000000000").await;
+        if deleted {
+            delete_member(&bench, "400000000000000000").await;
+        }
         let (ws, runner) = bench.start().await;
         joins(&bench, &ws).await;
         let mut running = Some((ws, runner));
@@ -227,12 +270,13 @@ async fn proof_ends(meanwhile: Meanwhile, restarts: bool) {
             Some(running) => running,
             None => bench.start().await,
         };
-        assert_eq!(leaves(&bench, &ws).await, 0, "{meanwhile:?} {restarts}");
+        sent = leaves(&bench, &ws).await;
         runner.stop().await;
         next_start_sends_nothing_more(&bench).await;
     })
     .await;
     bench.finish(result).await;
+    sent
 }
 
 #[tokio::test]
@@ -240,6 +284,18 @@ async fn proof_ends(meanwhile: Meanwhile, restarts: bool) {
 async fn onboarding_queue_earlier_version_ends_the_proof() {
     proof_ends(Meanwhile::AnEarlierVersionRan, true).await;
     proof_ends(Meanwhile::AnEarlierVersionSawARejoin, true).await;
+}
+
+#[tokio::test]
+#[ignore = "requires guarded disposable agent-testdb; local mock Discord only"]
+async fn onboarding_queue_earlier_version_ends_the_proof_without_a_deletion_too() {
+    for meanwhile in [
+        Meanwhile::AnEarlierVersionRan,
+        Meanwhile::AnEarlierVersionSawARejoin,
+    ] {
+        let sent = goodbyes_after(meanwhile, false, true).await;
+        assert_eq!(sent, 0, "{meanwhile:?}");
+    }
 }
 
 #[tokio::test]
