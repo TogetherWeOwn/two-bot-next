@@ -17,6 +17,8 @@ pub const REDELIVERY_WINDOW_SECONDS: f64 = 300.0;
 /// Second half of the subject of a clear, which ends the history of every reaction on its message.
 const CLEARED: &str = "00000000";
 
+const AUTOMOD_ACTION: &str = "AUTO_MODERATION_ACTION_EXECUTION";
+
 /// Short hashes of what an event is about and of what it says. They end the row's `dedup_key`.
 /// Half of `subject` is the first field that names it, the other half is the rest.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -99,7 +101,7 @@ fn subject_fields(kind: &str) -> Option<&'static [&'static str]> {
         | "GUILD_SOUNDBOARD_SOUND_DELETE" => &["/sound_id"],
         "INVITE_CREATE" | "INVITE_DELETE" => &["/code"],
         // A blocked message has no id, and the same member can be blocked twice for the same words.
-        "AUTO_MODERATION_ACTION_EXECUTION" => &["/message_id", "/rule_id", "/action/type"],
+        AUTOMOD_ACTION => &["/message_id", "/rule_id", "/action/type"],
         "GUILD_UPDATE"
         | "GUILD_DELETE"
         | "GUILD_EMOJIS_UPDATE"
@@ -134,6 +136,11 @@ impl EventIdentity {
             // are told apart by their time and invites by their code.
             fields.remove("content");
             fields.remove("inviter");
+            if kind == AUTOMOD_ACTION {
+                // Several of its other fields quote the message or the rule.
+                let ids = ["user_id", "channel_id", "alert_system_message_id"];
+                fields.retain(|name, _| ids.contains(&name.as_str()));
+            }
         }
         Some(Self {
             subject: short_hash(&outer, 4) + &inner,
