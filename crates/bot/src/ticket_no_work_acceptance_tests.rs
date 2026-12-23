@@ -11,8 +11,8 @@
 //! guidance. These tests pin that distinction at the member-visible surface
 //! (`execute` -> reply) and prove the pre-reservation paths write nothing.
 //!
-//! Uses ONLY agent-testdb and the shared Discord double. Ignored locally
-//! without the test service; explicitly enabled in tickets CI.
+//! Uses ONLY agent-testdb and the shared Discord double. It needs the test
+//! service, which the CI `Test` job starts.
 use super::*;
 use crate::discord_test_common::{MockRest, ScriptedResponse};
 use serde_json::json;

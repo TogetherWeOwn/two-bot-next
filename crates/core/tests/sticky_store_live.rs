@@ -1,7 +1,7 @@
 #![cfg(feature = "db")]
 //! Live sticky store verification (TOG-10082) — agent-testdb only.
 //!
-//! Ignored by default: needs a reachable Postgres. Run with:
+//! Needs a reachable Postgres. Run with:
 //! `cargo test -p two-bot-core --features db sticky_live`
 //!
 //! The default URL targets the documented agent-testdb credential

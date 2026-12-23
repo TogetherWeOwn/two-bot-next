@@ -1,5 +1,5 @@
 //! Combined acceptance uses ONLY agent-testdb and the shared Discord double.
-//! Ignored locally without the test service; explicitly enabled in tickets CI.
+//! It needs the test service, which the CI `Test` job starts.
 use super::*;
 use crate::{
     command_runtime::CommandRuntime,

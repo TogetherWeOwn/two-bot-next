@@ -43,8 +43,7 @@
 //!
 //! # Running
 //!
-//! Ignored by default. The `containment_runtime_` name prefix puts
-//! these tests in the existing CI containment lane:
+//! The CI `Test` job runs these tests. To run only them:
 //!
 //! ```text
 //! cargo test -p two-bot --locked --test containment_worker_soak
