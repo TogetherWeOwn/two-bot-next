@@ -4,15 +4,16 @@ Experiment for [#3464](https://github.com/TogetherWeOwn/two-bot-next/issues/3464
 
 **Verdict: a smaller proven gain.** Sent twice in a row, 13 of 82 cases still leave something extra, down from 69 to 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Eleven of the 13 are extra history rows kept on purpose, and two are an extra line in the role history.
 
-Earlier versions of this page missed five mistakes. All are fixed:
+Earlier versions of this page missed six mistakes. All are fixed:
 
 - The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order).
 - A typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes).
 - Text from [AutoMod actions](#correction-automod-text-in-the-stored-hash) was in a stored hash.
 - So was text from [message edits and polls](#correction-message-text-in-the-hash-of-edits-and-polls).
 - The same event with its JSON fields [in another order](#correction-the-order-of-json-fields) was stored again.
+- When the bot was removed from a server twice within five minutes, [the second removal was lost](#correction-two-removals-of-the-bot).
 
-The last three fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-last-fixes) covers them.
+The last four fixes are newer than the two full replays below. A [short replay](#short-replay-of-the-hash-fixes) covers the first three of them. No replay case removes the bot from a server.
 
 ## What was measured
 
@@ -204,7 +205,18 @@ Now an AutoMod action and an edit put their few values in a fixed order. All oth
 | an AutoMod rule change | 1, **2, 3, 4** | 1, 1, 1, 1 |
 | a new poll | 1, **2, 3, 4** | 1, 1, 1, 1 |
 
-## Short replay of the last fixes
+## Correction: two removals of the bot
+
+Up to `15daea8b0` a removal of the bot from a server counted as a repeat when the last removal was less than 300 seconds old. The [review of `15daea8b0`](https://github.com/TogetherWeOwn/two-bot-next/pull/3500#pullrequestreview-6474890868) found it. The bot is removed, added back 30 seconds later, and removed again 30 seconds after that:
+
+| Version | Stored |
+|---|---|
+| `15daea8b0` | removed, added |
+| Now | removed, added, removed |
+
+A server snapshot lies between the two removals, but a restart records one too, so it can't tell a real removal from a copy. Now every removal keeps its row, as before #3500, and a repeat adds one.
+
+## Short replay of the hash fixes
 
 The real bot at `3c791a6ce` and at `3d8f03390`, side by side, with the same 82 cases and two rounds. Cases that left something extra:
 
@@ -243,7 +255,7 @@ Kept on purpose, because a copy and a real second event look exactly the same an
 - webhook and integration list changes, pin changes, voice effects and thread list syncs
 - automod actions without a message ID
 - message updates without an edit time, as when someone pins a message that was never edited
-- server snapshots
+- server snapshots, and removals of the bot from the server
 - cleared reactions, and a reaction on a message that was cleared within the 300 seconds
 
 Not fixed here:
@@ -297,6 +309,7 @@ python3 compare.py raw/edit-fix-run/3c791a6ce.json.xz raw/edit-fix-run/3d8f03390
 These tests cover the same rule in the test suite:
 
 - `redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves`, `real_repeats_in_one_burst_all_count` and `onboarding_queue_one_goodbye_for_each_real_leave` in `crates/bot/src/gateway_tests`
+- `each_removal_of_the_bot_is_stored` in `crates/bot/src/gateway_lifecycle_capture.rs`
 - the five tests in `crates/bot/src/gateway_edit_capture_tests.rs`, each for both parts of the bot that store edits
 - `field_order_is_not_part_of_the_stored_identity`, `poll_text_is_not_part_of_the_stored_identity`, `automod_text_is_not_part_of_the_stored_identity`, `different_automod_actions_are_all_kept`, `automod_actions_without_a_message_id_are_all_kept`, the 11 tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
 
@@ -307,4 +320,5 @@ These tests cover the same rule in the test suite:
 - `raw/second-run/` has run 2. `raw/quiet-*.json` has the results of `quiet.py`, and `raw/quiet-tests.txt` the output of the tests with the simulated clock.
 - `raw/automod-tests.txt` has the output of the capture tests before and after the AutoMod fix. All IDs are made up.
 - `raw/edit-tests.txt` has the output of the tests of edits, polls and field order before and after those fixes, with the stored keys and rows. `raw/edit-fix-run/` has the short replay.
+- `raw/removal-tests.txt` has the output of the tests before and after the fix for two removals.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.
