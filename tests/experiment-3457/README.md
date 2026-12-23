@@ -2,15 +2,15 @@
 
 This is the measurement for [#3457](https://github.com/TogetherWeOwn/two-bot-next/issues/3457), which asks for 100 times more servers on the same hardware.
 
-**Status: not independently verified.** These are counts from my own runs with simulated servers on one shared machine.
+**Status: not independently verified.** This page covers only the runs stored in this folder. They are my own, with simulated servers on one shared machine. The pull request is a draft for review only, and verifying the runs would not change that.
 
 **In these runs, the 100x target was not reached.** In 4 CPU cores and 8 GiB, today's setup passed three hours with 150 simulated servers. The changed setup passed three hours with 800. Neither number is a proven maximum, so the 5.3 times between them compares two passing runs, not two limits.
 
 ## The full-size runs
 
-All eight runs of the final test are here, including the failure. Runs in one group started in the same second on the same machine.
+All eight runs of the final test are here, including the failure. Runs in one group started in the same second on the same machine. Memory was sampled once a minute.
 
-| Group | Setup | Servers | Measured for | Result | Slowest command to finish | Most memory, of 8,192 MiB |
+| Group | Setup | Servers | Measured for | Result | Slowest command to finish | Highest memory sampled, of 8,192 MiB |
 |---|---|---:|---|---|---:|---:|
 | A | Today | 150 | 1 hour | pass | 0.6 s | 8,036 MiB |
 | A | Changed | 850 | 1 hour | pass | 1.3 s | 7,594 MiB |
@@ -26,10 +26,10 @@ The failed run saved every message, but 25 of its 153,850 commands took over 3 s
 Read these with care:
 
 - **The two runs at 800 are not independent repeats.** They ran together with the run at 750, under the same outside load. They show one good period, not two.
-- **The limit of the changed setup is not known.** 900 passed beside the 850 that failed, so a run near the limit can go either way.
+- **These runs do not show the limit of the changed setup.** 900 passed beside the 850 that failed, so a run near the limit can go either way.
 - **800 was not compared with 850 under equal conditions.** Before group C, I corrected how bots are spaced at start and rebuilt the bot, the test program and the container image. The shared machine was also less busy: its median load was 13 during group C and 24 during group B.
-- **800 was never run beside today's setup.** Groups A and B have both setups, at 850 and 900.
-- **The limit of today's setup is not known either.** No full-size run tried more than 150. One earlier run at 160 ran out of memory after 25 minutes. It used an earlier version of the test with bots that were not full size, beside six other runs. It suggests a limit near 150 but isn't part of the table.
+- **None of these runs had 800 beside today's setup.** Groups A and B have both setups, at 850 and 900.
+- **They do not show the limit of today's setup either.** None of these eight runs tried it above 150. One earlier run at 160 ran out of memory after 25 minutes. It used an earlier version of the test with bots that were not full size, beside six other runs. It suggests a limit near 150 but isn't part of the table.
 
 [`provenance.md`](provenance.md) has the start times, which runs overlapped, which builds were used and what was not recorded. No checksum of the bot was stored for any of these runs.
 
@@ -37,17 +37,17 @@ Read these with care:
 
 The difference is in how the bots are run. Both setups use a bot built from the same source. Nothing here is deployed.
 
-1. **One PgBouncer in front of Postgres.** Each bot keeps about 10 database connections open, nearly all idle, and each costs Postgres about 3 MiB. With PgBouncer, 800 bots shared about 40.
+1. **One PgBouncer in front of Postgres.** Each bot keeps about 10 database connections open, nearly all idle, and each costs about 2 to 3 MiB. With PgBouncer, 800 bots shared about 40.
 2. **One memory arena and one worker thread per bot.** This takes a bot from about 12 MiB to 7.3.
 3. **One bot starts every half second.** Every 15 minutes, each bot runs a cleanup that blocks saving for every server in the database. Bots that start together also clean up together.
 
-The third step came from a failure. At 1,100 servers without it, one run passed an hour, and a later one lost every bot after 15 minutes. The cleanups had queued for up to 9.7 seconds, and a bot stops when it can't save its place within 5.
+The third step came from a failure. At 1,100 servers without it, one run passed an hour, and a later one lost every bot after about 15 minutes. In the bots' logs, which were not kept, the cleanups had queued for up to 9.7 seconds, and a bot stops when it can't save its place within 5.
 
 ## What probably limits it
 
 This part is reasoning from the runs, not a measured limit.
 
-Today's setup came closest to its memory limit. The changed setup failed on slow commands at 850, and used nearly all its memory at 900. TWO Bot is built for one Discord server per process ([ADR 0001](../../docs/adr/0001-discord-framework.md)), so more servers means more processes.
+Both setups came close to the limit of 8,192 MiB. The highest memory sampled was 8,036 MiB for today's setup at 150 servers, and 8,087 MiB for the changed setup at 900. The changed setup also failed once on slow commands, at 850. TWO Bot is built for one Discord server per process ([ADR 0001](../../docs/adr/0001-discord-framework.md)), so more servers means more processes.
 
 100 times 150 is 15,000 servers, or 0.55 MiB each. One bot process needs about 7.3. The changed setup also used 0.64 to 0.86 cores per 1,000 servers, so 15,000 would need about 10 to 13 cores. Getting there means one process that serves many Discord servers and does less than half of the work for each. That is a redesign, so I stopped here.
 
@@ -104,7 +104,7 @@ An XP award and a cleanup can deadlock, which stops the bot that made the award.
 - **Servers with more channels.** A bot's memory grows with the number of active channels. These servers have 8, so real ones with more would fit fewer to a machine.
 - **Other features.** The traffic covers messages, `/rank` and voice. Music, feeds and Steam jobs were off.
 - **A separate database machine.** The database ran inside the same limits as the bots. Disk flushes were off, so disk speed is not part of the result.
-- **Production's database.** PgBouncer was only tried with the Postgres in this test.
+- **Production's database.** These runs used PgBouncer only with the Postgres in this test.
 - **A restart of everything at once.** Spaced starts mean 800 bots take about 7 minutes to come up.
 
 ## Run it again
@@ -128,6 +128,11 @@ python3 run.py repeat --no-lock --run spaced="$BOT"@800 --out "$RUN/after"
 
 `run.py` creates each `--out` folder itself. It refuses one that exists, or one inside a folder that other users can change.
 
-Each result records the bot's checksum, the UTC times, its group and any other runs of this test on the machine. To compare setups side by side, start them together and give both the same `--group` name. Count runs as independent repeats only when they don't overlap.
+Each result records the bot's checksum, UTC times and a group name. To compare setups side by side, start them together and give both the same `--group` name.
+
+Use `started_at` and `ended_at` to tell which runs overlapped, and count only runs that don't overlap as independent repeats. The other two fields can't settle it:
+
+- `other_boxes` is checked twice, just before the measured part and at the end of the run. It misses a run that starts and ends in between.
+- `group` is the same for every run of one command, even when they ran one after another.
 
 `MEASURE=3660` gives the one-hour version. If you stop a run by force, remove its two containers yourself. `docker ps --filter name=experiment-3457` lists them. `run.py search` looks for a setup's limit with short runs.

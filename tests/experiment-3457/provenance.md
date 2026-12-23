@@ -6,7 +6,7 @@ This page says what is known about each row of [`results.jsonl`](results.jsonl),
 
 ## Which runs shared the machine
 
-Runs in one group ran at the same time on one shared host, so they saw the same outside load. They are not independent repeats.
+Groups A, B and C are names I gave to full-size runs that overlapped. They are not the `group` field described below. Runs in one group shared one host and its load, so they are not independent repeats.
 
 ### Full-size runs (`final`)
 
@@ -29,7 +29,7 @@ The machine has 32 CPU threads. Its own log, sampled every 10 minutes, shows how
 | B | 24 | 4 | 83 |
 | C | 13 | 5 | 46 |
 
-A `spaced` run takes 6 to 8 minutes longer to start its bots than a `direct` run. So the measured parts in groups A and B overlap, but don't line up. A small trial with 10 bots also ran until 11:37, during the start of group A.
+In groups A and B, the `spaced` runs took 10 to 11 minutes longer than the `direct` run to start and fill their bots. So the measured parts in groups A and B overlap, but don't line up. A small trial with 10 bots also ran until 11:37, during the start of group A.
 
 ### Earlier runs
 
@@ -43,7 +43,7 @@ A `spaced` run takes 6 to 8 minutes longer to start its bots than a `direct` run
 
 ## Which programs ran
 
-No checksum was recorded for the bot, the test program or the container image. The builds have been deleted, so none can be added now. A new build's checksum would describe the new build, not these runs.
+No checksum was recorded for the bot, the test program or the container image in these 41 runs. The builds have been deleted, so none can be added now. A new build's checksum would describe the new build, not these runs.
 
 | Rows | `bot` | Built from, by the build log and Git history |
 |---|---|---|
@@ -82,6 +82,8 @@ The original files, bot logs and launch logs are not in this repository.
 |---|---|
 | `bot_sha256`, `rig_sha256` | Checksums of the bot and the test program, taken from the copies that run |
 | `image` | ID of the container image |
-| `group` | A name for runs started together. Set it with `--group`. |
-| `box`, `other_boxes` | This run's container, and other containers of this test seen just before the measured part and at the end of the run |
-| `started_at`, `measured_from`, `measured_until`, `ended_at` | UTC times |
+| `group` | One name for each time `run.py` is started, unless you set it with `--group`. Every run of that command shares it, including the ones `--repeat` makes one after another. The same group does not mean that runs overlapped. |
+| `box`, `other_boxes` | This run's container, and other containers of this test seen in two checks: just before the measured part, and at the end of the run. A run that starts and ends between them is missed. A run that fails before the measured part has only the second check. |
+| `started_at`, `measured_from`, `measured_until`, `ended_at` | UTC times. A run that fails early has no measured times. |
+
+To find out which runs overlapped, compare `started_at` and `ended_at` across the result files. An empty `other_boxes` does not prove that a run was alone.
