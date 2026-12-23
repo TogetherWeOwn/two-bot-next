@@ -74,8 +74,9 @@ impl TicketStore {
             "SELECT id, guild_id, COALESCE(channel_id, protected_channel_id) AS channel_id, opener_id, claimed_by, status, created_at, closing_started_at, closed_at, transcript_notice, transcript_notice_receipt FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND status <> 'closed' ORDER BY created_at::timestamptz DESC LIMIT 1"
         ).bind(&self.guild_id).bind(opener_id).fetch_optional(&mut *tx).await?
             .map(decode_ticket).transpose()?;
+        // An opening that was undone gave the member no ticket, so it starts no cooldown.
         let last: Option<(String,)> = sqlx::query_as(
-            "SELECT created_at FROM tickets WHERE guild_id = $1 AND opener_id = $2 ORDER BY created_at::timestamptz DESC LIMIT 1"
+            "SELECT created_at FROM tickets WHERE guild_id = $1 AND opener_id = $2 AND (transcript_notice IS NULL OR transcript_notice_receipt IS NOT NULL) ORDER BY created_at::timestamptz DESC LIMIT 1"
         ).bind(&self.guild_id).bind(opener_id).fetch_optional(&mut *tx).await?;
         let last = last
             .map(|(value,)| timestamp(&value, "created_at"))

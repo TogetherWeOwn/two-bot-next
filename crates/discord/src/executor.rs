@@ -354,6 +354,8 @@ pub struct RawResponse {
 enum CallbackAdmission {
     RecoverReady,
     StopAtCutoff,
+    /// See [`ActionExecutor::starting_by`].
+    StartBy(Instant),
 }
 
 enum SendBudget {
@@ -959,6 +961,12 @@ impl HyperTransport {
                 })
             }
         };
+        if matches!(callback_admission, CallbackAdmission::StartBy(at) if Instant::now() >= at) {
+            if let Some(permit) = permit {
+                complete_early_release(permit, "start_by").await;
+            }
+            return Err(two_bot_core::send_admission::AdmissionError::Blocked.into());
+        }
         let mut unsent = UnsentStrict(if strict {
             permit
                 .take()
@@ -1468,6 +1476,7 @@ struct RewardRole {
 pub struct ActionExecutor {
     inner: Arc<ExecutorInner>,
     pub(crate) rsvp_webhook: Option<Arc<RsvpWebhook>>,
+    start_by: Option<Instant>,
 }
 
 #[cfg(test)]
@@ -1605,6 +1614,7 @@ impl ActionExecutor {
         });
         Ok(Self {
             rsvp_webhook: None,
+            start_by: None,
             inner: Arc::new(ExecutorInner {
                 transport,
                 factory: builder.build(),
@@ -1630,6 +1640,19 @@ impl ActionExecutor {
     pub fn with_rsvp_webhook(mut self, webhook: Option<RsvpWebhook>) -> Self {
         self.rsvp_webhook = webhook.map(Arc::new);
         self
+    }
+
+    /// For a ticket call that is not wanted any more from `end` on. Pacing, a lookup or the
+    /// database can delay an attempt that began in time. If it gets the send lane at `end` or
+    /// later, it gives the lane back, sends nothing and fails as if the lane was taken. With
+    /// the lane in time it keeps its full time for the answer. Calls that retry on their own
+    /// ignore `end`.
+    #[must_use]
+    pub fn starting_by(&self, end: Instant) -> Self {
+        Self {
+            start_by: Some(end),
+            ..self.clone()
+        }
     }
 
     /// Identity snapshots shared with interaction admission and voice handlers.
@@ -1866,11 +1889,19 @@ impl ActionExecutor {
         request: &Request,
         lane: Option<bool>,
     ) -> Result<(RawResponse, bool), DiscordError> {
-        let timeout = self.inner.moderation_timeout;
+        let (wait, admission) = match self.start_by {
+            Some(end) => (
+                end.saturating_duration_since(Instant::now())
+                    .min(self.turn_wait()),
+                CallbackAdmission::StartBy(end),
+            ),
+            None => (self.turn_wait(), CallbackAdmission::RecoverReady),
+        };
         let turns = &self.inner.transport.turns;
         turns
-            .call(self.turn_wait(), || {
-                self.send_with_timeout_for(request, lane, timeout)
+            .call(wait, || {
+                let deadline = Instant::now() + self.inner.moderation_timeout;
+                self.send_with_deadline(request, lane, deadline, admission)
             })
             .await
     }
@@ -3636,7 +3667,9 @@ impl ActionExecutor {
                     .content(Some(&content))
                     .allowed_mentions(Some(&mentions)),
             )?;
-            self.call_once_raw(req, &[200]).await?;
+            let mut res = self.call_once_raw(req, &[200]).await?;
+            mutation_receipt_id(&res.body)?;
+            res.complete().await;
             Ok(())
         })
         .await
@@ -4510,6 +4543,7 @@ impl ActionExecutor {
         let client = self.inner.factory.interaction(application);
         let mentions = AllowedMentions::default();
         let creates_followup = matches!(operation, ReplyOperation::Followup(_));
+        let deletes = matches!(operation, ReplyOperation::DeleteOriginal);
         let req = match operation {
             ReplyOperation::Respond(reply) => {
                 let response = super::interactions::text_response(reply);
@@ -4559,23 +4593,14 @@ impl ActionExecutor {
                 Self::request_of(client.delete_response(interaction_token))?
             }
         };
-        let (res, _) = self.send_with_timeout(&req, None).await?;
-        match res.status {
-            200..=299 if creates_followup => {
-                let message: serde_json::Value =
-                    serde_json::from_slice(&res.body).map_err(|_| {
-                        DiscordError::Unavailable("invalid followup response".to_owned())
-                    })?;
-                let id = message["id"]
-                    .as_str()
-                    .and_then(|id| id.parse::<u64>().ok())
-                    .filter(|id| *id != 0)
-                    .ok_or_else(|| DiscordError::Unavailable("missing followup id".to_owned()))?;
-                Ok(Some(id))
-            }
-            200..=299 => Ok(None),
-            _ => Err(throw_for_status(&res)),
-        }
+        let (mut res, _) = self.send_with_timeout(&req, None).await?;
+        let message_id = match res.status {
+            200..=299 if deletes => None,
+            200..=299 => mutation_receipt_id(&res.body)?.parse().ok(),
+            _ => return Err(throw_for_status(&res)),
+        };
+        res.complete().await;
+        Ok(message_id.filter(|_| creates_followup))
     }
 
     /// Complete an acknowledged interaction by editing its original response.

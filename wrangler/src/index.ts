@@ -195,6 +195,7 @@ export interface Env extends ForwardedFlagEnv, ForwardedDiscordIdEnv, IngressEnv
   TWO_TEXT_COMMANDS?: string;
   TWO_AUTOMOD?: string;
   V12_EFFECTIVE_AT?: string;
+  OPT_OUT_POLICY_EFFECTIVE_AT?: string;
   DISCORD_APPLICATION_ID?: string;
   DISCORD_SESSION_LOBBY_VOICE_CHANNEL_ID?: string;
   BOT_PORT?: string;
@@ -623,6 +624,9 @@ function containerEnvVars(env: Env, port: number): Record<string, string> {
   }
   if (env.V12_EFFECTIVE_AT !== undefined) {
     vars["V12_EFFECTIVE_AT"] = env.V12_EFFECTIVE_AT;
+  }
+  if (env.OPT_OUT_POLICY_EFFECTIVE_AT !== undefined) {
+    vars["OPT_OUT_POLICY_EFFECTIVE_AT"] = env.OPT_OUT_POLICY_EFFECTIVE_AT;
   }
   if (env.TWO_BOT_STEAM_IMPORT_ENABLED === "true" && env.TWO_BOT_STEAM_SOURCE_DATABASE_URL) {
     vars["TWO_BOT_STEAM_SOURCE_DATABASE_URL"] = env.TWO_BOT_STEAM_SOURCE_DATABASE_URL;

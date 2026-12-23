@@ -76,6 +76,8 @@ mod home_stats_acceptance_tests;
 mod mod_preflight_acceptance;
 #[path = "privacy_action_scope_acceptance_tests.rs"]
 mod privacy_action_scope_acceptance_tests;
+#[path = "privacy_opt_out_question_tests.rs"]
+mod privacy_opt_out_question_tests;
 #[path = "schedule_absolute_acceptance_tests.rs"]
 mod schedule_absolute_acceptance;
 #[path = "schedule_absolute_correction_tests.rs"]

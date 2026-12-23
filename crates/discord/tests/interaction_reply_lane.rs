@@ -1,0 +1,268 @@
+#![cfg(feature = "db")]
+//! An interaction reply that Discord confirmed frees the shared send lane, and
+//! one that it did not confirm keeps it (#3526). The PostgreSQL admission, the
+//! transport and the reply router are the real ones. Only Discord is a
+//! loopback double.
+#[allow(dead_code)]
+mod common;
+
+use std::{sync::Arc, time::Duration};
+
+use common::{MockRest, RestRequest, ScriptedResponse};
+use serde_json::json;
+use twilight_model::application::interaction::Interaction;
+use two_bot_core::{
+    router::replies::{InteractionReply, ReplyOperation, ReplyPolicy, ReplyTransport},
+    send_admission::{PgSendAdmission, IN_FLIGHT_LEASE_MS},
+    InteractionRouter, RouterGates,
+};
+use two_bot_discord::{
+    dispatch_interaction, ActionExecutor, DiscordError, DispatchOptions, InteractionReplyTransport,
+};
+use two_bot_testsupport::TestDatabase;
+
+const GUILD: u64 = 1545644954272137297;
+const APPLICATION: u64 = 4;
+const NEXT_CALL: &str = "/api/v10/channels/900/messages";
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reply {
+    /// What the lobby buttons and commands use to complete a deferred reply.
+    FinishDeferred,
+    EditOriginal,
+    EditFollowup,
+    Followup,
+    DeleteOriginal,
+}
+use Reply::*;
+
+const REPLIES: [Reply; 5] = [
+    FinishDeferred,
+    EditOriginal,
+    EditFollowup,
+    Followup,
+    DeleteOriginal,
+];
+
+impl Reply {
+    async fn send(self, rest: &ActionExecutor) -> Result<(), DiscordError> {
+        let content = "done".to_owned();
+        let operation = match self {
+            FinishDeferred => {
+                return rest
+                    .finish_interaction(APPLICATION, "made-up", &content)
+                    .await
+            }
+            EditOriginal => ReplyOperation::EditOriginal { content },
+            EditFollowup => ReplyOperation::EditFollowup {
+                message_id: 700,
+                content,
+            },
+            Followup => ReplyOperation::Followup(InteractionReply::new(content, true)),
+            DeleteOriginal => ReplyOperation::DeleteOriginal,
+        };
+        let command = slash_command();
+        let created = InteractionReplyTransport::new(rest, &command)
+            .execute(operation)
+            .await?;
+        assert_eq!(created, (self == Followup).then_some(700));
+        Ok(())
+    }
+
+    /// What Discord answers when it did the work.
+    fn confirmed(self) -> ScriptedResponse {
+        match self {
+            DeleteOriginal => ScriptedResponse::status(204),
+            _ => ScriptedResponse::json(200, json!({"id": "700"})),
+        }
+    }
+}
+
+fn slash_command() -> Interaction {
+    serde_json::from_value(json!({
+        "id": "5", "application_id": APPLICATION.to_string(), "guild_id": GUILD.to_string(),
+        "type": 2, "token": "made-up", "attachment_size_limit": 10485760, "entitlements": [],
+        "authorizing_integration_owners": {}, "data": {"id": "12", "type": 1, "name": "rank"},
+        "member": {"user": {"id": "500", "username": "member", "discriminator": "0"},
+                   "roles": [], "deaf": false, "mute": false, "flags": 0, "permissions": "0",
+                   "joined_at": "2026-11-29T00:00:00.000000+00:00"},
+    }))
+    .expect("wire command")
+}
+
+/// Answers the next call normally, and the reply with `answer`.
+async fn discord(
+    answer: impl Fn(&RestRequest) -> ScriptedResponse + Send + Sync + 'static,
+) -> MockRest {
+    MockRest::with_responder(move |request| match request.path.as_str() {
+        NEXT_CALL => ScriptedResponse::json(200, json!({"id": "901"})),
+        _ => answer(request),
+    })
+    .await
+}
+
+async fn database() -> TestDatabase {
+    let url = std::env::var("TWO_TEST_DATABASE_URL").expect("test bootstrap required");
+    TestDatabase::create(&url, &sqlx::migrate!("../cutover/migrations"))
+        .await
+        .expect("disposable migrated fixture")
+}
+
+/// One of the bot's processes. Each case uses its own token, so its own lane.
+fn process(db: &TestDatabase, discord: &MockRest, case: &str) -> ActionExecutor {
+    let token = format!("made-up-{case}");
+    let lane = PgSendAdmission::new(db.pool().clone(), &token).unwrap();
+    ActionExecutor::with_admission(token, Some(discord.origin()), Arc::new(lane)).unwrap()
+}
+
+async fn next_call(rest: &ActionExecutor) -> Result<(), DiscordError> {
+    rest.post_message("900", "next", None).await.map(|_| ())
+}
+
+fn refused(result: &Result<(), DiscordError>) -> bool {
+    matches!(result, Err(error) if error.is_admission_blocked())
+}
+
+fn replies_sent(discord: &MockRest) -> usize {
+    let requests = discord.requests();
+    requests.iter().filter(|r| r.path != NEXT_CALL).count()
+}
+
+#[tokio::test]
+async fn a_confirmed_reply_lets_the_next_call_go_out() {
+    let db = database().await;
+    let mut problems = Vec::new();
+    for reply in REPLIES {
+        let discord = discord(move |_| reply.confirmed()).await;
+        let case = format!("{reply:?}");
+        let rest = process(&db, &discord, &case);
+        if let Err(error) = reply.send(&rest).await {
+            problems.push(format!("{case} failed: {error}"));
+        }
+        for (who, rest) in [
+            ("the same process", rest),
+            ("another process", process(&db, &discord, &case)),
+        ] {
+            if let Err(error) = next_call(&rest).await {
+                problems.push(format!("{case}, next call from {who}: {error}"));
+            }
+        }
+        discord.shutdown().await;
+    }
+    assert!(problems.is_empty(), "\n{}", problems.join("\n"));
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_deferred_slash_command_lets_the_next_call_go_out() {
+    let db = database().await;
+    let discord = discord(|request| {
+        if request.path.ends_with("/callback") {
+            ScriptedResponse::status(204)
+        } else {
+            ScriptedResponse::json(200, json!({"id": "700"}))
+        }
+    })
+    .await;
+    let rest = process(&db, &discord, "slash");
+    let router = InteractionRouter::new(RouterGates {
+        configured_guild: Some(GUILD),
+        scorecard: false,
+        automations: false,
+        announcements: false,
+        moderation: false,
+        voice: false,
+        voice_assistant: false,
+        tickets: false,
+        self_roles: false,
+        onboarding_picker: false,
+        session_picker: false,
+    });
+    let command = slash_command();
+    let handled = dispatch_interaction(
+        &router,
+        &command,
+        &InteractionReplyTransport::new(&rest, &command),
+        DispatchOptions {
+            reply_policy: ReplyPolicy::new(Duration::ZERO).unwrap(),
+            ..DispatchOptions::default()
+        },
+        |_, _| async {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            Ok::<_, &str>(InteractionReply::new("done", false))
+        },
+    )
+    .await
+    .expect("deferred, then answered");
+    assert!(handled);
+    let methods: Vec<_> = discord.requests().into_iter().map(|r| r.method).collect();
+    assert_eq!(methods, ["POST", "PATCH"]);
+
+    next_call(&process(&db, &discord, "slash"))
+        .await
+        .expect("next call from another process");
+    next_call(&rest).await.expect("next call");
+    discord.shutdown().await;
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unconfirmed_reply_keeps_the_lane() {
+    let db = database().await;
+    let truncated = ScriptedResponse::json(200, json!({"id": "700"})).truncated_body();
+    let unreadable = ScriptedResponse::json(200, json!("no receipt"));
+    let with_receipt = &[FinishDeferred, EditOriginal, EditFollowup, Followup];
+    for (case, answer, replies) in [
+        ("server-error", ScriptedResponse::status(500), &REPLIES[..]),
+        ("cut-off", truncated, &REPLIES[..]),
+        ("no-receipt", unreadable, &with_receipt[..]),
+    ] {
+        for reply in replies {
+            let answer = answer.clone();
+            let discord = discord(move |_| answer.clone()).await;
+            let lane = format!("{reply:?}-{case}");
+            let sent = reply.send(&process(&db, &discord, &lane)).await;
+            assert!(sent.is_err(), "{lane}: reported as done");
+            let next = next_call(&process(&db, &discord, &lane)).await;
+            assert!(refused(&next), "{lane}: {next:?}");
+            assert_eq!(replies_sent(&discord), 1, "{lane}: sent again");
+            discord.shutdown().await;
+        }
+    }
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_reply_cut_short_keeps_the_lane_until_its_lease_ends() {
+    let db = database().await;
+    for reply in REPLIES {
+        let discord = discord(move |_| reply.confirmed().delayed(Duration::from_secs(30))).await;
+        let case = format!("{reply:?}");
+        let rest = process(&db, &discord, &case);
+        let sending = tokio::spawn(async move { reply.send(&rest).await });
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while replies_sent(&discord) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the reply reached Discord");
+        sending.abort();
+        assert!(sending.await.unwrap_err().is_cancelled());
+
+        let restarted = process(&db, &discord, &case);
+        let next = next_call(&restarted).await;
+        assert!(refused(&next), "{case}: {next:?}");
+        sqlx::query(
+            "UPDATE public.discord_send_admission SET in_flight_since_ms = in_flight_since_ms - $1",
+        )
+        .bind(IN_FLIGHT_LEASE_MS)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        next_call(&restarted).await.expect("the lease ended");
+        assert_eq!(replies_sent(&discord), 1, "{case}: sent again");
+        discord.shutdown().await;
+    }
+    db.close().await.unwrap();
+}

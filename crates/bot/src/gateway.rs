@@ -856,10 +856,15 @@ struct CheckpointLiveness {
     /// commit has passed yet. A heartbeat advance or shutdown flush must not
     /// pass the lowest: the old cursor still lets a RESUME replay it.
     skipped_presence: std::sync::Mutex<Option<(String, u64, u64)>>,
+    /// What the weekly scorecard may call covered.
+    fact_capture: Arc<crate::community_jobs::CaptureSpan>,
 }
 
 impl CheckpointLiveness {
-    fn new(saved: Option<&GatewaySession>) -> Arc<Self> {
+    fn new(
+        saved: Option<&GatewaySession>,
+        fact_capture: Arc<crate::community_jobs::CaptureSpan>,
+    ) -> Arc<Self> {
         let stamp_age_ms = saved.map_or(0, |saved| {
             two_bot_core::funnel::now_millis_for_test()
                 .saturating_sub(saved.updated_at_ms)
@@ -880,6 +885,7 @@ impl CheckpointLiveness {
             shutdown_cursor: std::sync::Mutex::new(None),
             applied_presence: std::sync::Mutex::new(None),
             skipped_presence: std::sync::Mutex::new(None),
+            fact_capture,
         })
     }
 
@@ -1624,10 +1630,20 @@ fn apply_dispatch<I: InviteSource>(
         // the buffer. A failed write never stalls the worker (audit
         // precedent): warn and continue; the scorecard fails closed on
         // missing coverage.
+        let dropped = pipeline.dropped_facts();
         let drained = handle.block_on(tokio::time::timeout(deadline, pipeline.drain_facts()));
+        // A failed or cancelled write can throw away the oldest waiting facts.
+        // A later success cannot bring them back.
+        if let Some(liveness) = presence_outcome.filter(|_| pipeline.dropped_facts() != dropped) {
+            liveness.fact_capture.lost(checkpoint.updated_at_ms);
+        }
         count_community_facts_drain_failure(two_bot_core::metrics::global(), &drained);
         match drained {
-            Ok(Ok(_)) => {}
+            Ok(Ok(_)) => {
+                if let Some(liveness) = presence_outcome {
+                    liveness.fact_capture.stored(checkpoint.updated_at_ms);
+                }
+            }
             Ok(Err(error)) => {
                 if !hold_cursor_on_facts_poison(&error, &mut dispatch_error) {
                     tracing::warn!(
@@ -1878,6 +1894,7 @@ pub struct ShardState {
     pub channel_activity: Option<two_bot::channel_activity::Capture>,
     pub(crate) guild_dispatch_capture: DispatchCapture,
     pub(crate) membership: Option<Arc<Membership>>,
+    pub(crate) fact_capture: Arc<crate::community_jobs::CaptureSpan>,
 }
 
 impl ShardState {
@@ -1912,6 +1929,7 @@ impl From<Arc<RwLock<GatewayState>>> for ShardState {
             channel_activity: None,
             guild_dispatch_capture: DispatchCapture::default(),
             membership: None,
+            fact_capture: Arc::default(),
         }
     }
 }
@@ -1956,6 +1974,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
         channel_activity,
         guild_dispatch_capture,
         membership,
+        fact_capture,
     } = state.into();
     let _dispatch_guard = runtime.as_ref().map(|runtime| runtime.dispatch_guard());
     let _voice_connection = VoiceConnectionGuard(voice.clone());
@@ -2060,7 +2079,7 @@ pub async fn run_shard<I: InviteSource + 'static>(
     let in_flight_rsvp = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let receive_pipeline = Arc::clone(&pipeline);
     let receive_voice = voice.clone();
-    let receive_liveness = CheckpointLiveness::new(saved.as_ref());
+    let receive_liveness = CheckpointLiveness::new(saved.as_ref(), fact_capture);
     let shutdown_liveness = Arc::clone(&receive_liveness);
     let _refresh_owner = RefreshOwner(Arc::clone(&receive_liveness));
     let writer_liveness = Arc::clone(&receive_liveness);
@@ -2298,6 +2317,8 @@ pub async fn run_shard<I: InviteSource + 'static>(
                             }
                         }
                         let same_session = received.as_ref().is_some_and(|prev| prev.session_id == checkpoint.session_id);
+                        let replayed = shard.state() != twilight_gateway::ShardState::Active;
+                        liveness.fact_capture.received(checkpoint.updated_at_ms, missed > 0 || !same_session, replayed);
                         let restart_replay = restart.dispatch(
                             &checkpoint, header.t.as_deref(), same_session,
                             shard.state() == twilight_gateway::ShardState::Active, missed,
@@ -3403,6 +3424,10 @@ mod live_exclusions_acceptance_tests;
 #[cfg(test)]
 #[path = "gateway_deferred_poison_acceptance_tests.rs"]
 mod deferred_poison_acceptance;
+
+#[cfg(test)]
+#[path = "gateway_fact_loss_tests.rs"]
+mod fact_loss_tests;
 
 #[cfg(test)]
 mod tests {
@@ -4552,7 +4577,7 @@ mod shutdown_cursor_tests {
 
     #[test]
     fn only_an_applied_presence_cursor_with_nothing_skipped_below_is_flushed() {
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.skipped(&cursor("a", 44), false);
         assert!(liveness.take_shutdown_cursor().is_none(), "never applied");
 
@@ -4561,7 +4586,7 @@ mod shutdown_cursor_tests {
         liveness.presence_applied("a".into(), 44);
         assert!(liveness.take_shutdown_cursor().is_none(), "skipped below");
 
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.presence_skipped("old".into(), 3);
         liveness.skipped(&cursor("a", 44), false);
         liveness.presence_applied("a".into(), 44);
@@ -4571,7 +4596,7 @@ mod shutdown_cursor_tests {
             Some(44)
         );
 
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.skipped(&cursor("a", 44), true);
         liveness.presence_applied("a".into(), 44);
         assert!(
@@ -4592,13 +4617,13 @@ mod shutdown_cursor_tests {
 
     #[test]
     fn a_commit_past_a_skip_releases_later_advances() {
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.presence_skipped("a".into(), 43);
         assert!(!liveness.advance_allowed(&cursor("a", 45)));
         liveness.committed_through("a", 44);
         assert!(liveness.advance_allowed(&cursor("a", 45)), "released");
 
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.presence_skipped("a".into(), 43);
         liveness.presence_skipped("a".into(), 47);
         liveness.committed_through("a", 44);
@@ -4611,13 +4636,13 @@ mod shutdown_cursor_tests {
         liveness.committed_through("a", 47);
         assert!(liveness.advance_allowed(&cursor("a", 48)), "all passed");
 
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.presence_skipped("a".into(), 43);
         liveness.committed_through("a", 42);
         liveness.committed_through("b", 99);
         assert!(!liveness.advance_allowed(&cursor("a", 43)));
 
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.presence_skipped("a".into(), 43);
         liveness.committed_through("a", 44);
         liveness.skipped(&cursor("a", 45), false);
@@ -4663,21 +4688,21 @@ mod refresh_ownership_tests {
     #[test]
     fn refresh_admission_is_monotonic_and_seeded_from_the_saved_stamp_age() {
         let age = CHECKPOINT_TOUCH_AFTER_MS - 1_000;
-        let liveness = CheckpointLiveness::new(Some(&saved(age)));
+        let liveness = CheckpointLiveness::new(Some(&saved(age)), Arc::default());
         let last = liveness.last_refresh_ms.load(Ordering::Acquire);
         assert!((-age - 1_000..=-age).contains(&last), "seeded from age");
         assert!(!checkpoint_touch_due(last, 0));
         assert!(checkpoint_touch_due(last, 2_000));
 
         for fresh in [None, Some(saved(-3_600_000))] {
-            let liveness = CheckpointLiveness::new(fresh.as_ref());
+            let liveness = CheckpointLiveness::new(fresh.as_ref(), Arc::default());
             let last = liveness.last_refresh_ms.load(Ordering::Acquire);
             assert_eq!(last, 0, "fresh interval");
             assert!(!checkpoint_touch_due(last, CHECKPOINT_TOUCH_AFTER_MS - 1));
             assert!(checkpoint_touch_due(last, CHECKPOINT_TOUCH_AFTER_MS));
         }
 
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.refreshed_now();
         assert!(liveness.last_refresh_ms.load(Ordering::Acquire) >= 0);
     }
@@ -4685,7 +4710,7 @@ mod refresh_ownership_tests {
     #[tokio::test]
     async fn a_stopped_runner_admits_no_refresh() {
         let (store, _server) = silent_store().await;
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.stop_refresh().await;
         liveness.spawn_refresh(store, saved(0), 0);
         assert!(liveness.refresh.lock().unwrap().task.is_none(), "no task");
@@ -4695,7 +4720,7 @@ mod refresh_ownership_tests {
     #[tokio::test]
     async fn stopping_the_runner_cancels_and_joins_the_refresh_in_flight() {
         let (store, _server) = silent_store().await;
-        let liveness = CheckpointLiveness::new(None);
+        let liveness = CheckpointLiveness::new(None, Arc::default());
         liveness.spawn_refresh(store.clone(), saved(0), 7);
         assert!(liveness.in_flight.load(Ordering::Acquire));
         liveness.spawn_refresh(store, saved(0), 8);
