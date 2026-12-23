@@ -4,7 +4,7 @@ Experiment for [#3464](https://github.com/TogetherWeOwn/two-bot-next/issues/3464
 
 **Verdict: a smaller proven gain.** Sent twice in a row, 12 to 13 of 82 cases still leave something extra, down from 69 to 71. Nobody gets a second goodbye. Welcomes and XP were already safe. Every real repeat in the replay still counts. Ten of them are extra history rows kept on purpose, and two are an extra line in the role history. The 13th is a ticket opening that failed in one of four rounds. It fails without this change too.
 
-Earlier versions of this page missed two mistakes. The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order), and a typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes). Both are fixed.
+Earlier versions of this page missed three mistakes. The first version of the change [lost real typing](#correction-typing-that-arrives-out-of-order), a typing repeat after five quiet minutes [could count twice](#correction-a-repeat-after-five-quiet-minutes), and [text from AutoMod was in a stored hash](#correction-automod-text-in-the-stored-hash). All three are fixed. The AutoMod fix is newer than both replays below.
 
 ## What was measured
 
@@ -24,7 +24,7 @@ The last two rows of the results repeat the real repeats as well. They show that
 
 ## Results
 
-There were two runs on two computers, with two rounds each. A range means the rounds differed. In each run the versions ran side by side, so they had the same load. Before is the version before #3500, and Now is the final code.
+There were two runs on two computers, with two rounds each. A range means the rounds differed. In each run the versions ran side by side, so they had the same load. Before is the version before #3500, and Now is `755dc019`, the code before the AutoMod fix.
 
 Cases that left something extra, of 82:
 
@@ -52,7 +52,7 @@ Extra effects:
 
 In run 2, `d5c06d0b` and Now have the same typing, goodbyes and welcomes in every delivery and round. This replay sends each repeat too soon to reach the five-minute limit, so [`quiet.py`](#correction-a-repeat-after-five-quiet-minutes) checks that. The cases that differ between the two are a ticket reply ([#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497)), a custom command and message milestones ([#3507](https://github.com/TogetherWeOwn/two-bot-next/issues/3507)). They also differ between two rounds of one version.
 
-With every event sent once, old and new leave the same effects in both runs. With real repeats they do too, except one reply to a second ticket press. The old version lost it in one round of run 1, and the final code in one round of run 2. That is [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497). Goodbyes, welcomes and typing after real repeats, the same in both runs:
+With every event sent once, old and new leave the same effects in both runs. With real repeats they do too, except one reply to a second ticket press. The old version lost it in one round of run 1, and `755dc019` in one round of run 2. That is [#3497](https://github.com/TogetherWeOwn/two-bot-next/issues/3497). Goodbyes, welcomes and typing after real repeats, the same in both runs:
 
 | Real repeats, each round | Real events | Before | `85b6ddeb` | Now |
 |---|---|---|---|---|
@@ -84,7 +84,7 @@ The bot keeps one row for each member, channel and day, with a total. The first 
 
 Now the running bot remembers in memory which seconds it counted, and adds a second only after its commit succeeds. The row is written as it was before this change, with nothing new stored. `typing, older second last` is the replay case that was missing.
 
-The same typing tests on three builds. The numbers are what the test read, and bold means wrong. Now is `54db4997` here. The final code passes the same tests:
+The same typing tests on three builds. The numbers are what the test read, and bold means wrong. Now is `54db4997` here. The code after all three corrections passes the same tests:
 
 | Check | Right | Before #3500 | `85b6ddeb` | Now |
 |---|---|---|---|---|
@@ -125,7 +125,7 @@ The tests use a simulated clock and the bot's real write to Postgres, with a new
 | 300001 ms later, after someone else typed | **2, 3** | **2**, 2 | **2**, 2 |
 | 300001 ms after the member was erased, both seconds twice | **comes back** | **comes back** | stays erased |
 
-The second to last row is the limit that is left. The other member's typing made the bot forget, so the copy counts once more. Erased typing has the same limit. In a separate check on the final code, both erased seconds came back when they were sent again after someone else's typing. Before #3500, any repeat did both. To stop it, the seconds would have to be kept longer or stored ([#3519](https://github.com/TogetherWeOwn/two-bot-next/issues/3519)).
+The second to last row is the limit that is left. The other member's typing made the bot forget, so the copy counts once more. Erased typing has the same limit. In a separate check on `755dc019`, both erased seconds came back when they were sent again after someone else's typing. Before #3500, any repeat did both. To stop it, the seconds would have to be kept longer or stored ([#3519](https://github.com/TogetherWeOwn/two-bot-next/issues/3519)).
 
 `quiet.py` does the same with the real bot, a fake Discord and real waiting:
 
@@ -139,6 +139,24 @@ The second to last row is the limit that is left. The other member's typing made
 
 The first copy adds nothing even after 900 s, so the running bot does keep a second longer than five minutes when nothing else is stored.
 
+## Correction: AutoMod text in the stored hash
+
+The key of a stored row ends in a hash of what the event says. Up to `ac3083439` that hash left out an AutoMod action's `content`, but covered three other text fields. So text from a member's message was part of a stored hash, and the same action with other text was stored again.
+
+Now the hash covers only the IDs of the message, rule, member, channel and alert, and the action type. The same message, rule and action, sent under successive sequences:
+
+| Sent, in this order | Rows, `ac3083439` | Now |
+|---|---|---|
+| the action | 1 | 1 |
+| with another `content` | 1 | 1 |
+| with another `content` and `matched_content` | **2** | 1 |
+| with another `matched_keyword` | **3** | 1 |
+| with another `custom_message` | **4** | 1 |
+
+An action on another message, by another rule, of another type or with another alert still gets its own row, and a repeat of each adds nothing. Actions without a message ID still keep one row for each delivery.
+
+The hash of a message edit has a similar gap that is not fixed here. It leaves out the message's own text, but covers the rest of the message, such as quoted and forwarded messages, embeds and polls.
+
 ## Where the database tests ran
 
 Every database was a throwaway PostgreSQL 18 with made-up data.
@@ -146,7 +164,7 @@ Every database was a throwaway PostgreSQL 18 with made-up data.
 | What | Where |
 |---|---|
 | Run 1 and the typing tests of the first correction | a development server, in a network with no way out, with programs that GitHub Actions built |
-| Run 2, `quiet.py`, and the tests of the second correction | a Boat cloud machine, each in a network with no way out, with programs built there |
+| Run 2, `quiet.py`, and the tests of the two later corrections | Boat cloud machines, each in a network with no way out, with programs built there |
 | Capture tests, with all the typing tests | also in the `Test` job of the pull request |
 | Gateway tests marked `#[ignore]` | only on the two computers above, because pull request CI skips them |
 
@@ -215,11 +233,12 @@ python3 compare.py raw/before.json.xz raw/85b6ddeb.json.xz   # the typing that t
 These tests cover the same rule in the test suite:
 
 - `redelivery_under_a_new_sequence_leaves_what_one_delivery_leaves`, `real_repeats_in_one_burst_all_count` and `onboarding_queue_one_goodbye_for_each_real_leave` in `crates/bot/src/gateway_tests`
-- the 11 tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
+- `automod_text_is_not_part_of_the_stored_identity`, `different_automod_actions_are_all_kept`, `automod_actions_without_a_message_id_are_all_kept`, the 11 tests from `every_typing_second_counts_in_any_order` to `a_repeat_does_not_bring_erased_typing_back`, `two_connections_store_each_event_once`, `the_same_event_long_after_counts_again` and `events_that_cannot_be_told_apart_are_all_kept` in `crates/cutover/tests/guild_dispatch_capture.rs`
 
 ## Files
 
 - `results.md` has every table that `compare.py` prints for run 2, before and now.
 - `raw/` has run 1, where `after` is `d5c06d0b`, the run of `85b6ddeb`, and the output of the typing tests on those versions.
-- `raw/second-run/` has run 2. `raw/quiet-*.json` has the results of `quiet.py`, and `raw/quiet-tests.txt` the output of the tests with the simulated clock. All IDs are made up.
+- `raw/second-run/` has run 2. `raw/quiet-*.json` has the results of `quiet.py`, and `raw/quiet-tests.txt` the output of the tests with the simulated clock.
+- `raw/automod-tests.txt` has the output of the capture tests before and after the AutoMod fix. All IDs are made up.
 - `late-sticky-copy.patch` fixes [#3506](https://github.com/TogetherWeOwn/two-bot-next/issues/3506) and has its own test. It is not applied because #3451 changes the same file.

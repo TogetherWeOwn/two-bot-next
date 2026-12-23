@@ -55,8 +55,11 @@ adding a second unique constraint.
 
 Discord can also send an event again under a new sequence, or to a second
 connection. Those have a different delivery key, so the key also ends in two short
-hashes: what the event is about, and what it says. Message text and inviters stay out
-of the hashes, and the hashes are deleted with the row. Before an insert, the writer
+hashes: what the event is about, and what it says. The hashes leave out the message's
+own text, inviters, and everything in an AutoMod action except its IDs and action type.
+The hash of a message edit still covers the rest of the message, such as quoted and
+forwarded messages, embeds and polls.
+The hashes are deleted with the row. Before an insert, the writer
 looks at the events about the same thing in time order. An event equal to the one
 right before it, within 300 seconds, is the same event and is not stored again.
 A real second time has something different in between: a member who is banned twice

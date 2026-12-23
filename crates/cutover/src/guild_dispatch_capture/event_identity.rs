@@ -132,7 +132,7 @@ impl EventIdentity {
         };
         let mut said = payload.clone();
         if let Some(fields) = said.as_object_mut() {
-            // The hash is stored. Message text and an inviter who may have opted out stay out of it. Edits
+            // The hash is stored. The message's own text and an inviter who may have opted out stay out of it. Edits
             // are told apart by their time and invites by their code.
             fields.remove("content");
             fields.remove("inviter");
