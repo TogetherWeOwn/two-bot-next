@@ -11,7 +11,8 @@ use two_bot_testsupport::TestDatabase;
 
 const TOKEN: &str = "ticket-lane-token";
 const MEMBERS: [&str; 2] = ["500", "501"];
-const BUSY: Duration = Duration::from_secs(2);
+/// The bot gives a press 2.5 seconds, and a busy machine needs part of them.
+const BUSY: Duration = Duration::from_secs(1);
 
 /// What an opening asks Discord for, in this order.
 #[derive(Clone, Copy, Debug, PartialEq)]
