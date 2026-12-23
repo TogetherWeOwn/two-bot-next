@@ -214,7 +214,10 @@ async fn card_controls_apply_only_to_the_displayed_playback() {
         session.published_card = Some((42, session.play));
         let track = session.queue.current().unwrap().clone();
         for requester in 2..(MAX_UPCOMING as u64 + 2) {
-            session.queue.add(requester, track.clone(), false).unwrap();
+            session
+                .queue
+                .add(NonZeroU64::new(requester).unwrap(), track.clone(), false)
+                .unwrap();
         }
     }
     assert_eq!(press("previous", "42").await.unwrap().status(), 409);
@@ -364,16 +367,7 @@ fn a_live_track_carries_its_hint() {
     .unwrap();
     session.apply(enqueue).unwrap();
     let view = session.card_view();
-    assert_eq!(
-        view.live.as_ref().map(|hint| hint.title.as_str()),
-        Some("Fresh")
-    );
-    let oversized = json!({
-        "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 30_000,
-        "requester": REQUESTER, "live": {"title": "x".repeat(1025), "artist": "Band"},
-    });
-    let enqueue: Control = serde_json::from_value(oversized).unwrap();
-    assert_eq!(Session::new().apply(enqueue), Err(StatusCode::BAD_REQUEST));
+    assert_eq!(json!(view.live)["title"], "Fresh");
 }
 
 /// A song NNTune lacks, as the Worker enqueues it: over the signed control route with a live
@@ -385,7 +379,7 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
     let live = Arc::new(shared(Session::new(), String::new()));
     let app = app(live.clone());
     let track = nntune::track();
-    let body = json!({
+    let mut body = json!({
         "action": "enqueue", "recording_mbid": track.recording_mbid, "duration_ms": 1000,
         "requester": REQUESTER, "requested_at_ms": 1420070400000_u64,
         "live": {"title": "Fresh", "artist": "Band", "release": "Album"},
@@ -394,6 +388,14 @@ async fn a_live_enqueue_shows_its_hint_on_the_card_until_audio_frames_flow() {
         post(&app, KEY, &body.to_string()).await.unwrap().status(),
         StatusCode::NO_CONTENT
     );
+    let queued = || json!(live.lock().unwrap().resume_point());
+    let before = queued();
+    body["live"]["title"] = json!("x".repeat(1025));
+    assert_eq!(
+        post(&app, KEY, &body.to_string()).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(queued(), before);
     let config = CardConfig::from_env(&|key| match key {
         "MUSIC_CARD_MARKER" => Some("abcdefghij0123456789".into()),
         "MUSIC_PLACEHOLDER_IMAGE_URL" => Some("https://media.example/placeholder".into()),
@@ -571,7 +573,7 @@ async fn a_signed_live_play_through_the_worker_reaches_audio_once_and_an_nntune_
     );
     let live = launches.try_recv().expect("the player launched");
     let view = live.lock().unwrap().card_view();
-    assert_eq!(view.live.map(|hint| hint.title), Some("Fresh".into()));
+    assert_eq!(json!(view.live)["title"], "Fresh");
 
     let (client, _, _, plays) = nntune::refusing(nntune::Audio::new(None), None, None);
     let runtime = tokio::runtime::Handle::current();
@@ -906,7 +908,7 @@ async fn similar_uses_the_first_tier_with_an_eligible_recording_and_tolerates_ab
             recording_mbid: seed.clone(),
             duration: Duration::from_secs(1),
         };
-        session.queue.add(1, track, false).unwrap();
+        session.queue.add(NonZeroU64::MIN, track, false).unwrap();
         session.queue.start_next();
         session.queue.finish();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1046,7 +1048,10 @@ pub(super) async fn next_frame(session: &mut Session, client: &Arc<Client>) -> F
 
 pub(super) fn player() -> (Session, Arc<Client>, Arc<std::sync::atomic::AtomicUsize>) {
     let mut session = Session::new();
-    session.queue.add(7, nntune::track(), false).unwrap();
+    session
+        .queue
+        .add(NonZeroU64::new(7).unwrap(), nntune::track(), false)
+        .unwrap();
     session.queue.start_next();
     let (client, _, ended) = nntune::playback(nntune::Audio::new(None));
     (session, client, ended)
@@ -1191,7 +1196,10 @@ async fn control_bounds_body_size_and_read_time() {
 #[tokio::test]
 async fn skip_waits_for_cleanup_before_playing_the_next_track() {
     let (mut session, client, ended) = player();
-    session.queue.add(7, nntune::track(), false).unwrap();
+    session
+        .queue
+        .add(NonZeroU64::new(7).unwrap(), nntune::track(), false)
+        .unwrap();
     let (send, frames) = mpsc::channel(1);
     let (release, cleaning) = tokio::sync::oneshot::channel();
     session.job = Some(Job {
