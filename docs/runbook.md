@@ -2642,28 +2642,129 @@ Ticket transcripts follow the notice in each ticket, not `V12_EFFECTIVE_AT`. A n
 
 No one needs to read a ticket to settle its period, and neither does the bot. If an opening is interrupted, recovery looks at the channel's `last_message_id` after 15 minutes. If the channel never held a message, the notice did not arrive, and recovery deletes the channel. Otherwise the notice may have arrived, so recovery posts the same notice again and waits for Discord's receipt.
 
-Before you deploy migration `0514`, count what its first cleanup will delete. Use a login that belongs only to `two_bot_migrator_ro`. The query runs in a read-only transaction and prints no server, ticket or member. It reads no message or transcript text:
+TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
+
+### Before migration 0514 and any rollback past it
+
+A build without migration `0514`, called an old build here, does not know where an open two-year ticket keeps its channel. If a production deploy fails its health check, the old build comes back [without asking anyone](production-deploy.md#recovery), and the migration stays. So a release that adds `0514` may go out only while a rollback would be safe.
+
+Do steps 1 to 3 before you merge that release, and again before any rollback by hand. If one of them fails, do not merge and do not roll back. Use [the recovery path](#if-the-rollback-is-not-allowed) instead.
+
+#### 1. Suspend every history command
+
+An old build's `backfill-metadata` looks for tickets in `tickets.channel_id` only. After that it goes by the channel's permissions, name and topic. Once someone has changed all three, it reads an open two-year ticket like a public channel and stores what it finds. What counts is the commit the command was built from, not the bot that is running. A command from an old checkout stays unsafe after the release.
+
+These have to stay stopped until step 4 is done:
+
+- `backfill-metadata --apply` for message history
+- `--protected-history=dry-run`, which is the preview, and `--protected-history=apply`
+- `--snapshot=` with `active-threads`, `archived-threads`, `pins`, `reaction-users` or `poll-voters`
+- the workflow `production-statbot-backfill.yml`, which runs the preview and the apply
+- any schedule, container, script or terminal that runs one of these
+- `backfill` and `backfill-messages`, which choose channels by name and never check for tickets, in any build
+
+1. Disable the workflow with `gh workflow disable production-statbot-backfill.yml`.
+2. Cancel its unfinished runs with `gh run cancel <run id>`. Disabling does not stop a run that has started or waits for approval.
+3. The Operator stops every other history command and makes sure nothing can start one. It is safe to stop one at any moment, because a page and its cursor are stored together. A command that is stopped in the middle of a request keeps the bot's send lane for up to a minute.
+
+History is suspended only if all of this is true:
+
+- This prints `disabled_manually`:
+
+  ```sh
+  gh api repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml --jq .state
+  ```
+
+- This prints `0`:
+
+  ```sh
+  gh api 'repos/TogetherWeOwn/two-bot-next/actions/workflows/production-statbot-backfill.yml/runs?per_page=100' --jq '[.workflow_runs[] | select(.status != "completed")] | length'
+  ```
+
+- The Operator has confirmed point 3 in the release record. The database does not show a command that someone started by hand.
+- `last_history_page` in the preflight below is older than the moment you suspended history. A newer time means that something still runs. An old time does not prove that nothing does, because previews and snapshots do not change it.
+
+If one of these is missing, the suspension is not assured and the rollback is not allowed.
+
+#### 2. Take a fresh preflight
+
+Use a login that belongs only to `two_bot_migrator_ro`. The query runs in a read-only transaction and prints counts and times only. It names no server, ticket or member, and it reads no message or transcript text:
 
 ```sh
 PGSSLMODE=verify-full PGSSLROOTCERT=system psql -X -h <host> -p 5432 -U <login> -d <database> -v v12_effective_at=2026-12-02T10:21:42Z -f sql/ticket_transcript_preflight.sql
 ```
 
-- `previously_due` transcripts were saved before v12. The current release already deletes these on time, so anything overdue here is an existing cleanup fault.
-- `newly_affected` transcripts were promised 90 days, and the current release would keep them for two years. `earliest_deadline` is the first promise it breaks. Anything overdue is already past its 90 days, and the first cleanup deletes it.
-- `without_receipt` counts transcripts without a stored receipt for the notice. Releases before `0514` stored none, so it includes all of their tickets. They could only state 90 days, and they saved a transcript only after staff pressed Close on the message that states it.
-- `undecided` must be 0. Cleanup never deletes these.
+The reading allows a release or a rollback only if all of this is true:
 
-Releases before migration `0514` do not read those columns. They post their own 90-day notice in any open ticket whose channel is in `tickets.channel_id`. An open two-year ticket keeps its channel in `tickets.protected_channel_id` instead, so those releases cannot find it, whatever anyone changes on Discord. The database refuses any other placement. If you roll back to one:
+- `as_of` is less than 10 minutes old when you decide.
+- `unresolved` is 0 in every row. It counts openings whose notice is not settled, with or without a transcript. One that has just started settles within seconds, so read again. `interrupted` ones are 15 minutes or older. The bot recovers them by itself, usually within 5 minutes, and waits up to an hour between tries after repeated failures. If one stays, find out why before you go on. Do not edit the row.
+- `undecided` is 0. Cleanup never deletes these transcripts.
+- `ticket_channels_read` is 0. Any other number means that a history command has read a ticket channel. Stop and tell Privacy & Legal.
+- `overdue` is 0 for every kind of transcript, or Privacy & Legal and the Release Reviewer have recorded that they reviewed the count. The first cleanup after the release deletes these transcripts, and nobody can bring them back.
+
+The rows mean:
+
+- `previously_due` transcripts were saved before v12. The old build already deletes these on time, so anything overdue here is an existing cleanup fault.
+- `newly_affected` transcripts were promised 90 days, and the old build would keep them for two years.
+- `without_receipt` counts transcripts without a stored receipt for the notice. Old builds stored none, so it includes all of their tickets. They could only state 90 days, and they saved a transcript only after staff pressed Close on the message that states it.
+- `legacy_no_receipt` counts tickets that an old build opened. They have no receipt either, and nothing is left to settle. `legacy_opening` counts openings that an old build did not finish.
+- `not_sent`, `unanswered`, `delivered` and `undone` are the states of a notice from `0514` on. Only `unanswered` is a send that may or may not have arrived.
+
+#### 3. Check the deadlines
+
+The third table of the preflight gives the first deadline of each kind. It is 72 hours after `requested_at` or `enqueued_at`, and 90 days after a ticket closed. Neither build ever moves these times. Never change them, and never delete and insert a row again to gain time.
+
+A release or a rollback is allowed only if all of this is true:
+
+- `overdue` is 0 for `member_deletions` and `server_purges`. If it is not, the running build cannot finish that work. Find out why first.
+- `earliest` is at least 2 hours away. A production deploy takes about 15 minutes and the next retention pass up to 15 more. A fix has to pass CI before that. Transcripts that are overdue already and were reviewed in step 2 do not hold up a release, because only the release deletes them. Then use the earliest time in the other two rows. They do rule out a rollback by hand.
+- You can finish the rollback, the roll-forward, step 4 and one more retention pass before `earliest`.
+
+While an old build runs, its scheduled retention job goes on deleting members and removed servers. It does not depend on the [check for servers the bot left](#staging-check-for-servers-the-bot-left). That is a separate, read-only report for staging. An old build's report stops with `database shape unsupported` on this schema and says nothing about the queues. Watch these instead:
+
+- A `retention_run` line with `deletions_overdue` 0, within a minute of the start and then every 15 minutes.
+- [Pending deletion counts](#pending-deletion-counts), which work with both builds. Read them after the first pass, and then every hour with a new preflight.
+
+Roll forward at once if one of these happens:
+
+- There was no `retention_run` line for 30 minutes, or two passes in a row logged `retention_run_failed`.
+- `overdue` is above 0 in any row. For `transcripts` that means that the old build has already kept one past its 90 days.
+- `earliest` is less than 2 hours away.
+
+In every build, a server's return cancels its cleanup only once the bot has handled it, and [today only for the configured server](https://github.com/TogetherWeOwn/two-bot-next/pull/3482). A rollback does not change that.
+
+#### 4. Roll forward and start history again
+
+1. Deploy a build with `0514`. After an automatic rollback, `main` still has it, so [dispatch the production deploy](production-deploy.md#recovery) from `main`.
+2. Check that `/readyz` is ready and serves that build. Check that a `retention_run` line has followed, then take a new preflight. Go on only if `unresolved` and `overdue` are 0 and `ticket_channels_read` is still 0. If a transcript is overdue, wait for the ticket cleanup, which runs at the start and then every hour.
+3. Rebuild every history command from a commit where `grep -c protected_channel_id crates/cutover/src/backfill_history.rs` is not 0. Delete older builds and checkouts of it.
+4. Run `gh workflow enable production-statbot-backfill.yml`. The workflow builds from `main`.
+5. Run a preview first. Then apply with the cursor that the preview printed. A stopped command continues from its stored cursor and counts no message twice. If the first request is refused, wait a minute for the send lane.
+
+#### If the rollback is not allowed
+
+Stay on a build with `0514` and go forward. Fix the fault on `main` and let it deploy. If an old build is already running, deploy `main` again as in step 4. A build with `0514` runs a retention pass within seconds of every start, even while it cannot connect to Discord, so deletions go on while the bot restarts. If it logs no `retention_run` line at all and `earliest` is less than 2 hours away, escalate to the Operator and Privacy & Legal. Do not move a deadline, and do not roll back to gain time.
+
+If you cannot be sure that every history command is stopped, close the database to them. This works for every build, for `backfill-metadata` in all the forms above. A command that is running stops at its next page. It is a production write, so it needs the Operator's approval. It also stops [live channel activity](event-store.md#live-channel-activity) for that server until you undo it. Note the old value first:
+
+```sql
+SELECT activity_enabled FROM public.guild_analytics_settings WHERE guild_id = '<server>';
+INSERT INTO public.guild_analytics_settings (guild_id, activity_enabled) VALUES ('<server>', false)
+ON CONFLICT (guild_id) DO UPDATE SET activity_enabled = false, updated_at = clock_timestamp();
+```
+
+Set the old value again after step 4. If there was no row, set `true`, which is the default. This stop does not replace the suspension in step 1, because `backfill` and `backfill-messages` ignore it.
+
+#### What an old build does with two-year tickets
+
+An old build posts its own 90-day notice in any open ticket whose channel is in `tickets.channel_id`. An open two-year ticket keeps its channel in `tickets.protected_channel_id` instead, so an old bot cannot find it, whatever anyone changes on Discord. The database refuses any other placement. While an old build runs:
 
 - Expect two-year tickets to stand still. That release posts nothing there, and its Claim and Close buttons answer `This channel is not a ticket.` The member and staff can still write. If the member tries to open another ticket, that release says the channel is unavailable. Close these tickets after you roll forward.
 - Expect `ticket recovery deferred` warnings for a two-year ticket whose close was interrupted. That release gives the member write access again but cannot reopen the ticket. The next release does.
 - Expect the same warning for an opening that was interrupted while Discord's answer was missing. The notice may have arrived, so that release cannot delete the channel. The member cannot open another ticket until you roll forward.
-- Expect that release's server cleanup to stop with `database shape unsupported`, as it does after every migration it does not know. It resumes after you roll forward.
 - Keep `V12_EFFECTIVE_AT` set, or every other cohort returns to its earlier expiry. While it is set, that release tells staff `2 years` when they close a 90-day ticket. The opening notice still decides when the transcript is deleted after you roll forward.
-- Roll forward before `2027-03-02T10:21:42Z`. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
+- Roll forward before `2027-03-02T10:21:42Z`, or before the `transcripts` deadline in the preflight if that is earlier. From then on, that release keeps transcripts past their 90 days. The next purge after you roll forward deletes them.
 - Do not go back to the legacy bot while two-year tickets exist. Its cleanup deletes transcripts at 90 days.
-
-TODO (2026-12-01) — Keep the pre-v12 expiry branch through `V12_EFFECTIVE_AT + 90 days`; schedule its removal for that date and verify that the legacy cohort has drained before removing it.
 
 ## Persisted ownership control
 

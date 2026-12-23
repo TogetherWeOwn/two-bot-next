@@ -355,6 +355,8 @@ Burst triage:
 
 ## Bounded historical message metadata
 
+A command built without migration `0514` can read an open two-year ticket. Keep every command in this section stopped from before the release that adds `0514` until that release is verified, and during any rollback past it. [How to suspend, confirm and restart](runbook.md#before-migration-0514-and-any-rollback-past-it)
+
 ### Production
 
 Use `production Statbot backfill` after `/readyz` reports `statbot_capture_active: true`
